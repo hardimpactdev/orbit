@@ -74,10 +74,10 @@ class LeaseRunnersTests(unittest.TestCase):
         self.assertEqual(
             ids,
             [
+                "conn-server-test",
                 "conn-server-musl",
                 "rust",
                 "conn-checks-api",
-                "conn-server-test",
                 "nats",
                 "conn-server-lint",
                 "conn-server-flows",
@@ -147,6 +147,7 @@ class LeaseRunnersTests(unittest.TestCase):
                 oidc_request_url=f"{srv.base_url}/oidc?sig=abc",
                 oidc_request_token="gh-oidc-req-token",
                 log=log,
+                allow_loopback=True,
             )
         finally:
             srv.close()
@@ -195,13 +196,89 @@ class LeaseRunnersTests(unittest.TestCase):
                 oidc_request_url=f"{srv.base_url}/oidc",
                 oidc_request_token="tok",
                 log=log,
+                allow_loopback=True,
             )
         finally:
             srv.close()
 
         self.assertEqual(set(out.values()), {"ubuntu-24.04"})
+        self.assertIn("::warning::orbit-linux lease", log.getvalue())
         self.assertIn("HTTP 404", log.getvalue())
         self.assertNotIn("fake.oidc.jwt", log.getvalue())
+
+    def test_malformed_json_roots_redirects_and_non_https_fail_closed(self):
+        # Non-HTTPS production URL is refused when allow_loopback=False.
+        log = io.StringIO()
+        out = lr.resolve_outputs(
+            {"rust"},
+            conn_gpui_core=False,
+            conn_gateway_api=False,
+            conn_decode_check=False,
+            conn_contracts=False,
+            conn_ios=False,
+            proved=False,
+            enabled=True,
+            lease_url="http://127.0.0.1:1/api/v1/ci/runner-lease",
+            audience="orbit-ci-lease",
+            oidc_request_url="http://127.0.0.1:1/oidc",
+            oidc_request_token="tok",
+            log=log,
+            allow_loopback=False,
+        )
+        self.assertEqual(set(out.values()), {"ubuntu-24.04"})
+        self.assertIn("::warning::", log.getvalue())
+
+        # JSON null/array replies and HTTP 302 redirects never raise out of resolve_outputs.
+        for mode in ("null-oidc", "list-lease", "redirect", "bad-status"):
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *args):
+                    pass
+
+                def do_GET(self):
+                    if mode == "null-oidc":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b"null")
+                        return
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"value": "fake.oidc.jwt"}).encode())
+
+                def do_POST(self):
+                    if mode == "list-lease":
+                        self.send_response(200)
+                        self.end_headers()
+                        self.wfile.write(b"[]")
+                    elif mode == "redirect":
+                        self.send_response(302)
+                        self.send_header("Location", "https://evil.example/steal")
+                        self.end_headers()
+                    elif mode == "bad-status":
+                        self.wfile.write(b"NOT_HTTP\r\n\r\n")
+
+            srv = _StubServer(Handler)
+            try:
+                log = io.StringIO()
+                out = lr.resolve_outputs(
+                    {"rust"},
+                    conn_gpui_core=False,
+                    conn_gateway_api=False,
+                    conn_decode_check=False,
+                    conn_contracts=False,
+                    conn_ios=False,
+                    proved=False,
+                    enabled=True,
+                    lease_url=f"{srv.base_url}/api/v1/ci/runner-lease",
+                    audience="orbit-ci-lease",
+                    oidc_request_url=f"{srv.base_url}/oidc",
+                    oidc_request_token="tok",
+                    log=log,
+                    allow_loopback=True,
+                )
+            finally:
+                srv.close()
+            self.assertEqual(set(out.values()), {"ubuntu-24.04"}, mode)
+            self.assertIn("::warning::", log.getvalue(), mode)
 
 
 if __name__ == "__main__":

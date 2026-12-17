@@ -13,8 +13,10 @@ cleanly to GitHub-hosted `ubuntu-24.04`. Never logs or prints raw OIDC tokens.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
+import signal
 import sys
 import urllib.error
 import urllib.parse
@@ -25,13 +27,14 @@ DEFAULT_AUDIENCE = "orbit-ci-lease"
 POOL = "orbit-linux"
 HOSTED_FALLBACK = "ubuntu-24.04"
 ALLOWED_RUNNERS = frozenset({POOL, HOSTED_FALLBACK})
+WALL_CLOCK_TIMEOUT_SECS = 10
 
 # (github_output_key, lease_job_id, priority) — highest-speedup / critical-path jobs first.
 LINUX_JOBS = (
-    ("runner_conn_server_musl", "conn-server-musl", 100),
+    ("runner_conn_server_test", "conn-server-test", 100),
+    ("runner_conn_server_musl", "conn-server-musl", 95),
     ("runner_rust", "rust", 90),
-    ("runner_conn_checks_api", "conn-checks-api", 80),
-    ("runner_conn_server_test", "conn-server-test", 70),
+    ("runner_conn_checks_api", "conn-checks-api", 85),
     ("runner_nats", "nats", 60),
     ("runner_conn_server_lint", "conn-server-lint", 50),
     ("runner_conn_server_flows", "conn-server-flows", 40),
@@ -40,6 +43,25 @@ LINUX_JOBS = (
     ("runner_conn_ios_bindings", "conn-ios-bindings", 10),
     ("runner_conn_checks_contracts", "conn-checks-contracts", 5),
 )
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so Bearer tokens are never forwarded to another origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise ValueError(f"HTTP redirect {code} refused")
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _validate_url(url: str, *, allow_loopback: bool) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme == "https" and parsed.netloc:
+        return
+    if allow_loopback and parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "::1"):
+        return
+    raise ValueError(f"unsupported URL scheme: {parsed.scheme or 'missing'}")
 
 
 def _truthy(value: str | None) -> bool:
@@ -84,7 +106,15 @@ def select_linux_jobs(
     ]
 
 
-def fetch_oidc_token(request_url: str, request_token: str, audience: str, timeout: float = 3.0) -> str:
+def fetch_oidc_token(
+    request_url: str,
+    request_token: str,
+    audience: str,
+    timeout: float = 3.0,
+    *,
+    allow_loopback: bool = False,
+) -> str:
+    _validate_url(request_url, allow_loopback=allow_loopback)
     sep = "&" if "?" in request_url else "?"
     url = f"{request_url}{sep}audience={urllib.parse.quote(audience, safe='')}"
     req = urllib.request.Request(
@@ -96,8 +126,10 @@ def fetch_oidc_token(request_url: str, request_token: str, audience: str, timeou
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
         payload = json.loads(resp.read(65536).decode("utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("OIDC response is not a JSON object")
     token = payload.get("value")
     if not isinstance(token, str) or not token:
         raise ValueError("OIDC response missing value")
@@ -109,7 +141,10 @@ def request_leases(
     oidc_token: str,
     jobs: list[dict[str, object]],
     timeout: float = 4.0,
+    *,
+    allow_loopback: bool = False,
 ) -> dict[str, object]:
+    _validate_url(lease_url, allow_loopback=allow_loopback)
     body = json.dumps({"pool": POOL, "jobs": jobs}).encode("utf-8")
     req = urllib.request.Request(
         lease_url,
@@ -122,12 +157,24 @@ def request_leases(
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _NO_REDIRECT_OPENER.open(req, timeout=timeout) as resp:
         parsed = json.loads(resp.read(65536).decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("lease response is not a JSON object")
     data = parsed.get("data")
     if not isinstance(data, dict) or not isinstance(data.get("assignments"), dict):
         raise ValueError("lease response missing data.assignments")
     return data
+
+
+def _warn_fallback(message: str, *, log=sys.stderr, summary_path: str | None = None) -> None:
+    print(f"::warning::{message}", file=log)
+    if summary_path:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as fh:
+                fh.write(f"> **Warning:** {message}\n")
+        except OSError:
+            pass
 
 
 def resolve_outputs(
@@ -145,6 +192,9 @@ def resolve_outputs(
     oidc_request_url: str | None,
     oidc_request_token: str | None,
     log=sys.stderr,
+    allow_loopback: bool = False,
+    wall_clock_timeout: int = WALL_CLOCK_TIMEOUT_SECS,
+    summary_path: str | None = None,
 ) -> dict[str, str]:
     outputs = {out_key: HOSTED_FALLBACK for out_key, _, _ in LINUX_JOBS}
     if not enabled or proved:
@@ -162,23 +212,53 @@ def resolve_outputs(
         return outputs
 
     if not oidc_request_url or not oidc_request_token:
-        print(
+        _warn_fallback(
             "orbit-linux lease: OIDC request env unavailable; falling back to ubuntu-24.04",
-            file=log,
+            log=log,
+            summary_path=summary_path,
         )
         return outputs
 
+    prev_handler = None
+    alarm_armed = False
+    if wall_clock_timeout > 0 and hasattr(signal, "SIGALRM"):
+        def _on_alarm(_signum, _frame):
+            raise TimeoutError("wall-clock deadline exceeded")
+
+        try:
+            prev_handler = signal.signal(signal.SIGALRM, _on_alarm)
+            signal.alarm(wall_clock_timeout)
+            alarm_armed = True
+        except ValueError:
+            # Non-main thread (e.g. unit test thread); rely on socket timeouts.
+            alarm_armed = False
+
     try:
-        oidc_token = fetch_oidc_token(oidc_request_url, oidc_request_token, audience)
-        data = request_leases(lease_url, oidc_token, jobs)
-    except (urllib.error.URLError, TimeoutError, ValueError, OSError) as err:
+        oidc_token = fetch_oidc_token(
+            oidc_request_url,
+            oidc_request_token,
+            audience,
+            allow_loopback=allow_loopback,
+        )
+        data = request_leases(
+            lease_url,
+            oidc_token,
+            jobs,
+            allow_loopback=allow_loopback,
+        )
+    except Exception as err:  # noqa: BLE001 — fail closed on every network/protocol/shape error
         status = getattr(err, "code", None)
-        detail = f"HTTP {status}" if status is not None else type(err).__name__
-        print(
-            f"orbit-linux lease: endpoint unavailable ({detail}); falling back to ubuntu-24.04",
-            file=log,
+        detail = f"HTTP {status}" if isinstance(status, int) else type(err).__name__
+        _warn_fallback(
+            f"orbit-linux lease: endpoint unavailable ({detail}); falling back to {HOSTED_FALLBACK}",
+            log=log,
+            summary_path=summary_path,
         )
         return outputs
+    finally:
+        if alarm_armed:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, prev_handler)
 
     assignments = data["assignments"]
     id_to_output = {job_id: out_key for out_key, job_id, _ in LINUX_JOBS}
@@ -238,6 +318,7 @@ def main(argv: list[str] | None = None) -> int:
         audience=args.audience,
         oidc_request_url=os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"),
         oidc_request_token=os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN"),
+        summary_path=os.environ.get("GITHUB_STEP_SUMMARY"),
     )
     for key, value in outputs.items():
         print(f"{key}={value}")

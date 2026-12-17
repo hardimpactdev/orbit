@@ -188,8 +188,10 @@ pub async fn allocate_leases(
         .await?;
 
         // 5. Idempotent replay if this (run_id, run_attempt) already recorded assignments.
+        //    Only still-live leases (released_at IS NULL) return `pool`; expired/released grants
+        //    or mismatched job sets fail closed to `fallback_runner`.
         let existing = sql(
-            "SELECT job_key, runner
+            "SELECT job_key, runner, released_at
              FROM ci_runner_leases
              WHERE repository_id = ?1
                AND pool = ?2
@@ -205,15 +207,37 @@ pub async fn allocate_leases(
         .await?;
 
         if !existing.is_empty() {
-            let mut assignments = BTreeMap::new();
-            let mut leased = 0usize;
+            let requested_keys: BTreeSet<String> =
+                jobs_owned.iter().map(|j| j.key.clone()).collect();
+            let mut stored_keys = BTreeSet::new();
+            let mut live_by_key = BTreeMap::new();
             for row in existing {
                 let key: String = row.try_get(0)?;
                 let runner: String = row.try_get(1)?;
-                if runner == pool_s {
-                    leased += 1;
+                let released_at: Option<String> = row.try_get(2)?;
+                stored_keys.insert(key.clone());
+                let effective = if runner == pool_s && released_at.is_none() {
+                    pool_s.clone()
+                } else {
+                    fallback_s.clone()
+                };
+                live_by_key.insert(key, effective);
+            }
+
+            let mut assignments = BTreeMap::new();
+            let mut leased = 0usize;
+            if stored_keys == requested_keys {
+                for (key, runner) in live_by_key {
+                    if runner == pool_s {
+                        leased += 1;
+                    }
+                    assignments.insert(key, runner);
                 }
-                assignments.insert(key, runner);
+            } else {
+                // Canonical job set changed on replay: fail closed to hosted fallback.
+                for key in requested_keys {
+                    assignments.insert(key, fallback_s.clone());
+                }
             }
             let active_after = count_occupied(repository_id, &pool_s).await?;
             return Ok(LeaseAllocation {
@@ -297,35 +321,54 @@ async fn count_occupied(repository_id: i64, pool: &str) -> Result<usize> {
     .select()
     .await?;
 
-    let mut leased_attempts = BTreeSet::new();
-    let active_leased = leased_rows.len();
+    let mut leased_by_attempt: BTreeMap<(i64, i64), usize> = BTreeMap::new();
     for row in leased_rows {
         let r_id: i64 = row.try_get(0)?;
         let r_att: i64 = row.try_get(1)?;
-        leased_attempts.insert((r_id, r_att));
+        *leased_by_attempt.entry((r_id, r_att)).or_default() += 1;
     }
 
-    // Also count active pool jobs observed in `ci_actions_jobs` from unleased attempts (e.g. during
-    // rollout or manual workflow_dispatch) so we never over-subscribe the pool.
-    let obs_active_rows = sql("SELECT run_id, run_attempt, labels
-         FROM ci_actions_jobs
-         WHERE repository_id = ?1
-           AND status != 'completed'")?
+    // Count active pool jobs observed in `ci_actions_jobs` whose parent attempt in
+    // `ci_actions_attempts` is still non-completed (never let a stale child row under a completed
+    // attempt leak pool capacity). For each active attempt, take max(active_leases, active_observed)
+    // so both unleased traffic and mixed/re-run traffic are safely bounded.
+    let obs_active_rows = sql("SELECT j.run_id, j.run_attempt, j.labels
+         FROM ci_actions_jobs j
+         INNER JOIN ci_actions_attempts a
+           ON a.repository_id = j.repository_id
+          AND a.run_id = j.run_id
+          AND a.run_attempt = j.run_attempt
+         WHERE j.repository_id = ?1
+           AND j.status != 'completed'
+           AND a.status != 'completed'")?
     .bind(repository_id)
     .select()
     .await?;
 
-    let mut unleased_observed = 0usize;
+    let mut observed_by_attempt: BTreeMap<(i64, i64), usize> = BTreeMap::new();
     for row in obs_active_rows {
         let r_id: i64 = row.try_get(0)?;
         let r_att: i64 = row.try_get(1)?;
         let labels_raw: String = row.try_get(2)?;
-        if !leased_attempts.contains(&(r_id, r_att)) && labels_contain(&labels_raw, pool) {
-            unleased_observed += 1;
+        if labels_contain(&labels_raw, pool) {
+            *observed_by_attempt.entry((r_id, r_att)).or_default() += 1;
         }
     }
 
-    Ok(active_leased + unleased_observed)
+    let mut attempts = BTreeSet::new();
+    attempts.extend(leased_by_attempt.keys().copied());
+    attempts.extend(observed_by_attempt.keys().copied());
+
+    let total = attempts
+        .into_iter()
+        .map(|att| {
+            let leased = leased_by_attempt.get(&att).copied().unwrap_or(0);
+            let observed = observed_by_attempt.get(&att).copied().unwrap_or(0);
+            leased.max(observed)
+        })
+        .sum();
+
+    Ok(total)
 }
 
 fn labels_contain(labels_json: &str, expected: &str) -> bool {
@@ -380,8 +423,33 @@ mod tests {
         assert_eq!(first.assignments["nats"], "ubuntu-24.04");
         assert_eq!(first.assignments["rust-clippy"], "ubuntu-24.04");
 
-        // Idempotent replay for the same (run_id, run_attempt) returns identical assignments.
+        // Idempotent replay with the same canonical job set while live returns identical assignments.
         let replay = allocate_leases(
+            repo,
+            "orbit-linux",
+            "ubuntu-24.04",
+            1001,
+            1,
+            &[
+                job("rust-clippy", 20),
+                job("conn-server-musl", 100),
+                job("rust", 90),
+                job("conn-checks-api", 80),
+                job("nats", 60),
+            ],
+            3,
+            ttl,
+            now + TimeDelta::seconds(5),
+        )
+        .await
+        .expect("replay lease");
+        assert!(replay.replayed);
+        assert_eq!(replay.leased, 3);
+        assert_eq!(replay.assignments, first.assignments);
+        assert_eq!(replay.active_after, 3);
+
+        // Replay with a different job set fails closed to hosted fallback.
+        let mismatched = allocate_leases(
             repo,
             "orbit-linux",
             "ubuntu-24.04",
@@ -390,13 +458,14 @@ mod tests {
             &[job("nats", 60)],
             3,
             ttl,
-            now + TimeDelta::seconds(5),
+            now + TimeDelta::seconds(6),
         )
         .await
-        .expect("replay lease");
-        assert!(replay.replayed);
-        assert_eq!(replay.assignments, first.assignments);
-        assert_eq!(replay.active_after, 3);
+        .expect("mismatched replay");
+        assert!(mismatched.replayed);
+        assert_eq!(mismatched.leased, 0);
+        assert_eq!(mismatched.assignments["nats"], "ubuntu-24.04");
+        assert_eq!(mismatched.active_after, 3);
 
         // Concurrent second PR while pool is full immediately overflows every job to hosted.
         let second = allocate_leases(
@@ -435,6 +504,35 @@ mod tests {
         assert_eq!(third.active_after, 2);
         assert_eq!(third.assignments["rust"], "orbit-linux");
         assert_eq!(third.assignments["nats"], "orbit-linux");
+
+        // Replaying run 1001 after its leases expired must return hosted fallback, never stale grants.
+        let expired_replay = allocate_leases(
+            repo,
+            "orbit-linux",
+            "ubuntu-24.04",
+            1001,
+            1,
+            &[
+                job("rust-clippy", 20),
+                job("conn-server-musl", 100),
+                job("rust", 90),
+                job("conn-checks-api", 80),
+                job("nats", 60),
+            ],
+            3,
+            ttl,
+            now + TimeDelta::minutes(17),
+        )
+        .await
+        .expect("expired replay");
+        assert!(expired_replay.replayed);
+        assert_eq!(expired_replay.leased, 0);
+        assert!(
+            expired_replay
+                .assignments
+                .values()
+                .all(|v| v == "ubuntu-24.04")
+        );
     }
 
     #[laravel::test(app = crate::testing::testing)]
@@ -582,5 +680,86 @@ mod tests {
         assert_eq!(next.active_after, 3);
         assert_eq!(next.assignments["rust"], "orbit-linux");
         assert_eq!(next.assignments["nats"], "ubuntu-24.04");
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn completed_parent_attempt_with_stale_job_does_not_occupy_capacity() {
+        let now = Utc::now();
+        let repo = 1_486_801_149;
+        let ttl = TimeDelta::minutes(15);
+
+        actions::add_source(repo, 164_772_419, now)
+            .await
+            .expect("source");
+
+        let leased = allocate_leases(
+            repo,
+            "orbit-linux",
+            "ubuntu-24.04",
+            3001,
+            1,
+            &[job("rust", 90)],
+            1,
+            ttl,
+            now,
+        )
+        .await
+        .expect("lease 3001");
+        assert_eq!(leased.leased, 1);
+
+        // Parent attempt is observed completed, while a stale child job row remained non-completed.
+        let completed_attempt = Attempt {
+            repository_id: repo,
+            run_id: 3001,
+            run_attempt: 1,
+            workflow: "CI".to_owned(),
+            head_sha: "c".repeat(40),
+            event: "pull_request".to_owned(),
+            pull_request: Some(55),
+            status: Status::Completed,
+            completed_at: Some(now + TimeDelta::seconds(30)),
+            read_at: now + TimeDelta::seconds(35),
+        };
+        let stale_job = Job {
+            job_id: 301,
+            labels: vec!["orbit-linux".to_owned()],
+            status: Status::InProgress,
+            created_at: now,
+            started_at: Some(now),
+            completed_at: None,
+            runner_id: Some(30),
+            runner_name: Some("orbit-linux-beast-1".to_owned()),
+            conclusion: None,
+            read_at: now + TimeDelta::seconds(10),
+        };
+        actions::record(
+            repo,
+            &[Observed {
+                attempt: completed_attempt,
+                jobs: vec![stale_job],
+            }],
+            &Progress::default(),
+            now + TimeDelta::seconds(35),
+        )
+        .await
+        .expect("record completed with stale job");
+
+        // Next run must see 0 occupied and receive the single slot cleanly.
+        let next = allocate_leases(
+            repo,
+            "orbit-linux",
+            "ubuntu-24.04",
+            3002,
+            1,
+            &[job("rust", 90)],
+            1,
+            ttl,
+            now + TimeDelta::seconds(40),
+        )
+        .await
+        .expect("lease 3002");
+        assert_eq!(next.leased, 1);
+        assert_eq!(next.active_after, 1);
+        assert_eq!(next.assignments["rust"], "orbit-linux");
     }
 }

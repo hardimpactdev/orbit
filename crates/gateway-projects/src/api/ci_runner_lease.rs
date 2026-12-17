@@ -120,12 +120,35 @@ fn configured_workflow_prefix() -> String {
         .unwrap_or_else(|| DEFAULT_WORKFLOW_PREFIX.to_owned())
 }
 
-fn eligible_for_self_hosted(claims: &OidcClaims) -> bool {
-    match claims.event_name.as_str() {
-        "pull_request" => true,
-        "push" => claims.git_ref == "refs/heads/main",
-        _ => false,
+struct LeaseConfig {
+    expected_repo_id: i64,
+    linux_capacity: usize,
+    lease_ttl: TimeDelta,
+    jwks_url: String,
+    audience: String,
+    workflow_prefix: String,
+}
+
+impl LeaseConfig {
+    fn from_env() -> Self {
+        Self {
+            expected_repo_id: configured_repo_id(),
+            linux_capacity: configured_linux_capacity(),
+            lease_ttl: configured_lease_ttl(),
+            jwks_url: configured_jwks_url(),
+            audience: configured_audience(),
+            workflow_prefix: configured_workflow_prefix(),
+        }
     }
+}
+
+/// Only `pull_request` runs lease warm `orbit-linux` slots.
+///
+/// `push` to `main` intentionally stays on GitHub-hosted `ubuntu-24.04` so hosted Rust caches
+/// (which `merge_group` and overflow jobs depend on) keep refreshing on every landing, and
+/// `merge_group` / `workflow_dispatch` stay hosted by policy.
+fn eligible_for_self_hosted(claims: &OidcClaims) -> bool {
+    claims.event_name == "pull_request"
 }
 
 fn oidc_api_error(err: OidcError) -> ApiError {
@@ -143,6 +166,15 @@ pub(super) async fn lease(
     headers: HeaderMap,
     body: Result<Json<LeaseRequestBody>, axum::extract::rejection::JsonRejection>,
 ) -> ApiResult<Json<Value>> {
+    lease_with_config(headers, body, &LeaseConfig::from_env(), jwks_cache()).await
+}
+
+async fn lease_with_config(
+    headers: HeaderMap,
+    body: Result<Json<LeaseRequestBody>, axum::extract::rejection::JsonRejection>,
+    config: &LeaseConfig,
+    cache: &JwksCache,
+) -> ApiResult<Json<Value>> {
     let token = bearer_token(&headers).ok_or_else(|| {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -151,20 +183,16 @@ pub(super) async fn lease(
         )
     })?;
 
-    let jwks_url = configured_jwks_url();
-    let audience = configured_audience();
-    let workflow_prefix = configured_workflow_prefix();
-    let expected_repo_id = configured_repo_id();
     let now = Utc::now();
 
     let claims = oidc::verify_github_oidc_token(
         token,
         oidc::DEFAULT_ISSUER,
-        &audience,
-        expected_repo_id,
-        &workflow_prefix,
-        &jwks_url,
-        jwks_cache(),
+        &config.audience,
+        config.expected_repo_id,
+        &config.workflow_prefix,
+        &config.jwks_url,
+        cache,
         now,
     )
     .await
@@ -205,11 +233,11 @@ pub(super) async fn lease(
         });
     }
 
-    let capacity = configured_linux_capacity();
-    let ttl = configured_lease_ttl();
+    let capacity = config.linux_capacity;
+    let ttl = config.lease_ttl;
 
-    // Events ineligible for self-hosted (e.g. merge_group, workflow_dispatch, non-main push) or
-    // capacity=0 immediately receive all hosted assignments without touching the lease table.
+    // Events ineligible for self-hosted (push, merge_group, workflow_dispatch) or capacity=0
+    // immediately receive all hosted assignments without touching the lease table.
     if capacity == 0 || !eligible_for_self_hosted(&claims) {
         let assignments: BTreeMap<String, String> = requested
             .into_iter()
@@ -267,65 +295,84 @@ mod tests {
         format!("http://{addr}/jwks")
     }
 
-    fn make_claims(run_id: i64, event_name: &str, git_ref: &str) -> Value {
+    fn make_claims(run_id: i64, run_attempt: i64, event_name: &str, git_ref: &str) -> Value {
         let now = chrono::Utc::now().timestamp();
         json!({
             "iss": crate::github::oidc::DEFAULT_ISSUER,
             "aud": crate::github::oidc::DEFAULT_AUDIENCE,
-            "sub": "repo:hardimpactdev/orbit:pull_request",
+            "sub": format!("repo:hardimpactdev/orbit:{event_name}"),
             "iat": now - 5,
             "nbf": now - 5,
             "exp": now + 300,
             "repository": "hardimpactdev/orbit",
             "repository_id": "1486801149",
             "run_id": run_id.to_string(),
-            "run_attempt": "1",
+            "run_attempt": run_attempt.to_string(),
             "event_name": event_name,
             "ref": git_ref,
             "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "actor": "nckrtl",
             "actor_id": "18613261",
-            "job_workflow_ref": "hardimpactdev/orbit/.github/workflows/ci.yml@refs/pull/1/merge"
+            "workflow_ref": format!("hardimpactdev/orbit/.github/workflows/ci.yml@{git_ref}"),
+            "job_workflow_ref": format!("hardimpactdev/orbit/.github/workflows/ci.yml@{git_ref}")
         })
+    }
+
+    fn auth_headers(jwt: &str) -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            format!("Bearer {jwt}").parse().expect("header"),
+        );
+        headers
     }
 
     #[laravel::test(app = crate::app::testing)]
     async fn endpoint_requires_oidc_and_overflows_cleanly(app: Application) {
-        let key = test_rsa_key();
-        let jwks_url = spawn_jwks(jwks_json_for_key("lease-test-key", &key)).await;
-        // Safety: test-only env configuration before HTTP calls in this isolated test.
-        unsafe {
-            std::env::set_var("ORBIT_GITHUB_OIDC_JWKS_URL", &jwks_url);
-            std::env::set_var("ORBIT_CI_LINUX_LEASE_CAPACITY", "2");
-        }
-
-        // Unauthenticated request is rejected with 401 (never 403 peer check).
+        // Unauthenticated HTTP request is rejected with 401 (never 403 peer check).
         let unauth = app
             .request(Method::POST, "/api/v1/ci/runner-lease")
             .json(json!({"pool": "orbit-linux", "jobs": [{"id": "rust", "priority": 90}]}))
             .await;
         assert_eq!(unauth.status(), axum::http::StatusCode::UNAUTHORIZED);
 
+        let key = test_rsa_key();
+        let jwks_url = spawn_jwks(jwks_json_for_key("lease-test-key", &key)).await;
+        let cache = super::JwksCache::new();
+        let config = super::LeaseConfig {
+            expected_repo_id: super::ORBIT.repository_id,
+            linux_capacity: 2,
+            lease_ttl: chrono::TimeDelta::seconds(900),
+            jwks_url,
+            audience: super::oidc::DEFAULT_AUDIENCE.to_owned(),
+            workflow_prefix: super::DEFAULT_WORKFLOW_PREFIX.to_owned(),
+        };
+
         // Authenticated PR run leases up to capacity (2) and overflows job #3 to ubuntu-24.04.
         let jwt1 = sign_oidc_jwt(
             "lease-test-key",
             &key,
-            &make_claims(9001, "pull_request", "refs/pull/1/merge"),
+            &make_claims(9001, 1, "pull_request", "refs/pull/1/merge"),
         );
-        let res1 = app
-            .request(Method::POST, "/api/v1/ci/runner-lease")
-            .header("Authorization", format!("Bearer {jwt1}"))
-            .json(json!({
-                "pool": "orbit-linux",
-                "jobs": [
-                    {"id": "rust-clippy", "priority": 20},
-                    {"id": "conn-server-musl", "priority": 100},
-                    {"id": "rust", "priority": 90}
-                ]
-            }))
-            .await;
-        assert_eq!(res1.status(), axum::http::StatusCode::OK);
-        let body1: Value = serde_json::from_str(&res1.text()).expect("json");
+        let body1 = super::lease_with_config(
+            auth_headers(&jwt1),
+            Ok(axum::Json(
+                serde_json::from_value(json!({
+                    "pool": "orbit-linux",
+                    "jobs": [
+                        {"id": "rust-clippy", "priority": 20},
+                        {"id": "conn-server-musl", "priority": 100},
+                        {"id": "rust", "priority": 90}
+                    ]
+                }))
+                .expect("req"),
+            )),
+            &config,
+            &cache,
+        )
+        .await
+        .expect("res1")
+        .0;
         assert_eq!(body1["data"]["leased"], 2);
         assert_eq!(
             body1["data"]["assignments"]["conn-server-musl"],
@@ -334,51 +381,84 @@ mod tests {
         assert_eq!(body1["data"]["assignments"]["rust"], "orbit-linux");
         assert_eq!(body1["data"]["assignments"]["rust-clippy"], "ubuntu-24.04");
 
-        // Second concurrent PR overflows cleanly to ubuntu-24.04.
-        let jwt2 = sign_oidc_jwt(
-            "lease-test-key",
-            &key,
-            &make_claims(9002, "pull_request", "refs/pull/2/merge"),
-        );
-        let res2 = app
-            .request(Method::POST, "/api/v1/ci/runner-lease")
-            .header("Authorization", format!("Bearer {jwt2}"))
-            .json(json!({
-                "pool": "orbit-linux",
-                "jobs": [{"id": "rust", "priority": 90}]
-            }))
-            .await;
-        assert_eq!(res2.status(), axum::http::StatusCode::OK);
-        let body2: Value = serde_json::from_str(&res2.text()).expect("json");
-        assert_eq!(body2["data"]["leased"], 0);
-        assert_eq!(body2["data"]["assignments"]["rust"], "ubuntu-24.04");
+        // Replay with a different job list fails closed to hosted fallback.
+        let mismatch = super::lease_with_config(
+            auth_headers(&jwt1),
+            Ok(axum::Json(
+                serde_json::from_value(json!({
+                    "pool": "orbit-linux",
+                    "jobs": [{"id": "rust", "priority": 90}]
+                }))
+                .expect("req"),
+            )),
+            &config,
+            &cache,
+        )
+        .await
+        .expect("mismatch")
+        .0;
+        assert_eq!(mismatch["data"]["replayed"], true);
+        assert_eq!(mismatch["data"]["leased"], 0);
+        assert_eq!(mismatch["data"]["assignments"]["rust"], "ubuntu-24.04");
 
-        // merge_group event gets all hosted without consuming capacity.
-        let jwt3 = sign_oidc_jwt(
+        // Second attempt of the same run is allocated independently (overflows while attempt 1 holds 2/2).
+        let jwt1_att2 = sign_oidc_jwt(
             "lease-test-key",
             &key,
-            &make_claims(
+            &make_claims(9001, 2, "pull_request", "refs/pull/1/merge"),
+        );
+        let att2 = super::lease_with_config(
+            auth_headers(&jwt1_att2),
+            Ok(axum::Json(
+                serde_json::from_value(json!({
+                    "pool": "orbit-linux",
+                    "jobs": [{"id": "rust", "priority": 90}]
+                }))
+                .expect("req"),
+            )),
+            &config,
+            &cache,
+        )
+        .await
+        .expect("att2")
+        .0;
+        assert_eq!(att2["data"]["replayed"], false);
+        assert_eq!(att2["data"]["leased"], 0);
+        assert_eq!(att2["data"]["assignments"]["rust"], "ubuntu-24.04");
+
+        // Ineligible events (push to main, feature push, merge_group, workflow_dispatch) get all
+        // hosted assignments without touching capacity.
+        for (run_id, ev, git_ref) in [
+            (
                 9003,
                 "merge_group",
                 "refs/heads/gh-readonly-queue/main/pr-1",
             ),
-        );
-        let res3 = app
-            .request(Method::POST, "/api/v1/ci/runner-lease")
-            .header("Authorization", format!("Bearer {jwt3}"))
-            .json(json!({
-                "pool": "orbit-linux",
-                "jobs": [{"id": "rust", "priority": 90}]
-            }))
-            .await;
-        assert_eq!(res3.status(), axum::http::StatusCode::OK);
-        let body3: Value = serde_json::from_str(&res3.text()).expect("json");
-        assert_eq!(body3["data"]["leased"], 0);
-        assert_eq!(body3["data"]["assignments"]["rust"], "ubuntu-24.04");
-
-        unsafe {
-            std::env::remove_var("ORBIT_GITHUB_OIDC_JWKS_URL");
-            std::env::remove_var("ORBIT_CI_LINUX_LEASE_CAPACITY");
+            (9004, "push", "refs/heads/main"),
+            (9005, "push", "refs/heads/feature"),
+            (9006, "workflow_dispatch", "refs/heads/main"),
+        ] {
+            let jwt = sign_oidc_jwt("lease-test-key", &key, &make_claims(run_id, 1, ev, git_ref));
+            let res = super::lease_with_config(
+                auth_headers(&jwt),
+                Ok(axum::Json(
+                    serde_json::from_value(json!({
+                        "pool": "orbit-linux",
+                        "jobs": [{"id": "rust", "priority": 90}]
+                    }))
+                    .expect("req"),
+                )),
+                &config,
+                &cache,
+            )
+            .await
+            .expect(ev)
+            .0;
+            assert_eq!(res["data"]["leased"], 0, "event {ev}");
+            assert_eq!(
+                res["data"]["assignments"]["rust"], "ubuntu-24.04",
+                "event {ev}"
+            );
         }
     }
 }

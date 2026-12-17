@@ -12,7 +12,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
 use serde::Deserialize;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// Canonical GitHub Actions OIDC issuer.
 pub const DEFAULT_ISSUER: &str = "https://token.actions.githubusercontent.com";
@@ -32,7 +32,10 @@ const MAX_FUTURE_IAT_SECS: i64 = 300;
 /// Normal JWKS cache lifetime.
 const JWKS_TTL: Duration = Duration::from_secs(6 * 3600);
 
-/// Minimum spacing between forced JWKS refreshes on unknown `kid` (blocks `kid`-flood DoS).
+/// Maximum age a cached JWKS may be served during a transient upstream JWKS outage.
+const JWKS_MAX_STALE_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Minimum spacing between JWKS refresh attempts across all cache states (blocks refresh storms).
 const JWKS_MIN_REFRESH: Duration = Duration::from_secs(60);
 
 /// Maximum accepted JWKS response body size.
@@ -110,9 +113,14 @@ struct CachedJwks {
 }
 
 /// Shared in-memory cache of GitHub Actions OIDC RSA public keys.
+///
+/// Uses a dedicated refresh mutex separate from the reader-writer state lock so network fetches
+/// never block concurrent readers, enforces a universal refresh cooldown across cold/stale/fresh
+/// states, and bounds maximum stale key age during transient GitHub JWKS outages.
 #[derive(Debug, Clone, Default)]
 pub struct JwksCache {
     inner: Arc<RwLock<CachedJwks>>,
+    refresh_lock: Arc<Mutex<()>>,
 }
 
 impl JwksCache {
@@ -122,62 +130,69 @@ impl JwksCache {
 
     async fn get_key(&self, jwks_url: &str, kid: &str) -> Result<RsaJwk, OidcError> {
         let now = Instant::now();
-        let (cached_hit, stale, can_refresh) = {
+        {
             let guard = self.inner.read().await;
-            let hit = guard.keys.get(kid).cloned();
             let stale = guard
                 .fetched_at
                 .is_none_or(|t| now.saturating_duration_since(t) >= JWKS_TTL);
+            if !stale && let Some(key) = guard.keys.get(kid).cloned() {
+                return Ok(key);
+            }
             let can_refresh = guard
                 .last_refresh_attempt
                 .is_none_or(|t| now.saturating_duration_since(t) >= JWKS_MIN_REFRESH);
-            (hit, stale, can_refresh)
-        };
-
-        if let Some(key) = cached_hit
-            && !stale
-        {
-            return Ok(key);
+            if !can_refresh {
+                return Self::fallback_or_err(&guard, kid, now, OidcError::UnknownKey);
+            }
         }
 
-        if !stale && !can_refresh {
-            return Err(OidcError::UnknownKey);
-        }
-
-        // Refresh under write lock (double-check after acquiring).
-        let mut guard = self.inner.write().await;
+        // Single-flight refresh outside the RwLock so readers are never blocked on network I/O.
+        let _refresh_guard = self.refresh_lock.lock().await;
         let now = Instant::now();
-        let still_stale = guard
-            .fetched_at
-            .is_none_or(|t| now.saturating_duration_since(t) >= JWKS_TTL);
-        if let Some(key) = guard.keys.get(kid).cloned()
-            && !still_stale
         {
-            return Ok(key);
-        }
-        let still_can_refresh = guard
-            .last_refresh_attempt
-            .is_none_or(|t| now.saturating_duration_since(t) >= JWKS_MIN_REFRESH);
-        if !still_stale && !still_can_refresh {
-            return Err(OidcError::UnknownKey);
+            let mut guard = self.inner.write().await;
+            let still_stale = guard
+                .fetched_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= JWKS_TTL);
+            if !still_stale && let Some(key) = guard.keys.get(kid).cloned() {
+                return Ok(key);
+            }
+            let still_can_refresh = guard
+                .last_refresh_attempt
+                .is_none_or(|t| now.saturating_duration_since(t) >= JWKS_MIN_REFRESH);
+            if !still_can_refresh {
+                return Self::fallback_or_err(&guard, kid, now, OidcError::UnknownKey);
+            }
+            guard.last_refresh_attempt = Some(now);
         }
 
-        guard.last_refresh_attempt = Some(now);
         match fetch_jwks(jwks_url).await {
             Ok(keys) => {
+                let mut guard = self.inner.write().await;
                 guard.keys = keys;
                 guard.fetched_at = Some(Instant::now());
                 guard.keys.get(kid).cloned().ok_or(OidcError::UnknownKey)
             }
             Err(err) => {
-                // If we already had a cached key and only refreshed because TTL lapsed, fall back
-                // to the cached key rather than breaking CI during a transient JWKS blip.
-                if let Some(key) = guard.keys.get(kid).cloned() {
-                    return Ok(key);
-                }
-                Err(err)
+                let guard = self.inner.read().await;
+                Self::fallback_or_err(&guard, kid, Instant::now(), err)
             }
         }
+    }
+
+    fn fallback_or_err(
+        guard: &CachedJwks,
+        kid: &str,
+        now: Instant,
+        err: OidcError,
+    ) -> Result<RsaJwk, OidcError> {
+        if let Some(fetched_at) = guard.fetched_at
+            && now.saturating_duration_since(fetched_at) < JWKS_MAX_STALE_AGE
+            && let Some(key) = guard.keys.get(kid).cloned()
+        {
+            return Ok(key);
+        }
+        Err(err)
     }
 }
 
@@ -221,6 +236,7 @@ struct RawClaims {
     sha: Option<String>,
     actor: Option<String>,
     actor_id: Option<String>,
+    workflow_ref: Option<String>,
     job_workflow_ref: Option<String>,
 }
 
@@ -338,10 +354,32 @@ pub async fn verify_github_oidc_token(
         return Err(OidcError::InvalidRepository);
     }
 
-    let job_workflow_ref = raw.job_workflow_ref.ok_or(OidcError::InvalidWorkflow)?;
-    if !job_workflow_ref.starts_with(expected_workflow_prefix) {
-        return Err(OidcError::InvalidWorkflow);
-    }
+    // Direct `ci.yml` jobs carry `workflow_ref` (and normally also `job_workflow_ref`). Accept
+    // either when only one is emitted, and require every present workflow ref to match the
+    // canonical prefix so caller/callee mismatches are always rejected.
+    let job_workflow_ref = match (raw.workflow_ref, raw.job_workflow_ref) {
+        (Some(wf), Some(jwf)) => {
+            if !wf.starts_with(expected_workflow_prefix)
+                || !jwf.starts_with(expected_workflow_prefix)
+            {
+                return Err(OidcError::InvalidWorkflow);
+            }
+            wf
+        }
+        (Some(wf), None) => {
+            if !wf.starts_with(expected_workflow_prefix) {
+                return Err(OidcError::InvalidWorkflow);
+            }
+            wf
+        }
+        (None, Some(jwf)) => {
+            if !jwf.starts_with(expected_workflow_prefix) {
+                return Err(OidcError::InvalidWorkflow);
+            }
+            jwf
+        }
+        (None, None) => return Err(OidcError::InvalidWorkflow),
+    };
 
     let run_id = raw
         .run_id
@@ -562,6 +600,7 @@ mod tests {
             "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "actor": "nckrtl",
             "actor_id": "18613261",
+            "workflow_ref": "hardimpactdev/orbit/.github/workflows/ci.yml@refs/pull/342/merge",
             "job_workflow_ref": "hardimpactdev/orbit/.github/workflows/ci.yml@refs/pull/342/merge"
         })
     }
@@ -694,5 +733,154 @@ mod tests {
             .unwrap_err(),
             OidcError::Expired
         );
+
+        // Array audience succeeds when expected audience is included.
+        let mut arr_aud = base_claims(now);
+        arr_aud["aud"] = json!(["other", DEFAULT_AUDIENCE]);
+        verify_github_oidc_token(
+            &sign_oidc_jwt("key-1", &key, &arr_aud),
+            DEFAULT_ISSUER,
+            DEFAULT_AUDIENCE,
+            1_486_801_149,
+            workflow_prefix,
+            &jwks_url,
+            &cache,
+            now,
+        )
+        .await
+        .expect("array audience");
+
+        // Direct-job token with only workflow_ref (no job_workflow_ref) succeeds.
+        let mut direct_only = base_claims(now);
+        direct_only
+            .as_object_mut()
+            .expect("obj")
+            .remove("job_workflow_ref");
+        verify_github_oidc_token(
+            &sign_oidc_jwt("key-1", &key, &direct_only),
+            DEFAULT_ISSUER,
+            DEFAULT_AUDIENCE,
+            1_486_801_149,
+            workflow_prefix,
+            &jwks_url,
+            &cache,
+            now,
+        )
+        .await
+        .expect("workflow_ref only");
+
+        // alg: none and HS256 rejected before signature check.
+        for bad_alg in ["none", "HS256"] {
+            let hdr = URL_SAFE_NO_PAD
+                .encode(json!({"alg": bad_alg, "typ": "JWT", "kid": "key-1"}).to_string());
+            let pay = URL_SAFE_NO_PAD.encode(base_claims(now).to_string());
+            let bad = format!("{hdr}.{pay}.AAAA");
+            assert_eq!(
+                verify_github_oidc_token(
+                    &bad,
+                    DEFAULT_ISSUER,
+                    DEFAULT_AUDIENCE,
+                    1_486_801_149,
+                    workflow_prefix,
+                    &jwks_url,
+                    &cache,
+                    now,
+                )
+                .await
+                .unwrap_err(),
+                OidcError::UnsupportedAlgorithm
+            );
+        }
+
+        // Missing kid rejected as malformed.
+        let no_kid_hdr = URL_SAFE_NO_PAD.encode(json!({"alg": "RS256", "typ": "JWT"}).to_string());
+        let pay = URL_SAFE_NO_PAD.encode(base_claims(now).to_string());
+        assert_eq!(
+            verify_github_oidc_token(
+                &format!("{no_kid_hdr}.{pay}.AAAA"),
+                DEFAULT_ISSUER,
+                DEFAULT_AUDIENCE,
+                1_486_801_149,
+                workflow_prefix,
+                &jwks_url,
+                &cache,
+                now,
+            )
+            .await
+            .unwrap_err(),
+            OidcError::Malformed
+        );
+
+        // Future nbf and future iat rejected.
+        let mut future_nbf = base_claims(now);
+        future_nbf["nbf"] = json!(now.timestamp() + 120);
+        assert_eq!(
+            verify_github_oidc_token(
+                &sign_oidc_jwt("key-1", &key, &future_nbf),
+                DEFAULT_ISSUER,
+                DEFAULT_AUDIENCE,
+                1_486_801_149,
+                workflow_prefix,
+                &jwks_url,
+                &cache,
+                now,
+            )
+            .await
+            .unwrap_err(),
+            OidcError::NotYetValid
+        );
+        let mut future_iat = base_claims(now);
+        future_iat["iat"] = json!(now.timestamp() + 600);
+        assert_eq!(
+            verify_github_oidc_token(
+                &sign_oidc_jwt("key-1", &key, &future_iat),
+                DEFAULT_ISSUER,
+                DEFAULT_AUDIENCE,
+                1_486_801_149,
+                workflow_prefix,
+                &jwks_url,
+                &cache,
+                now,
+            )
+            .await
+            .unwrap_err(),
+            OidcError::NotYetValid
+        );
+
+        // Unknown kid inside cooldown window is rejected without hitting JWKS again.
+        assert_eq!(
+            verify_github_oidc_token(
+                &sign_oidc_jwt("unknown-kid", &key, &base_claims(now)),
+                DEFAULT_ISSUER,
+                DEFAULT_AUDIENCE,
+                1_486_801_149,
+                workflow_prefix,
+                "http://127.0.0.1:1/unreachable",
+                &cache,
+                now,
+            )
+            .await
+            .unwrap_err(),
+            OidcError::UnknownKey
+        );
+
+        // Stale cache fallback succeeds within JWKS_MAX_STALE_AGE even if JWKS is unreachable.
+        {
+            let mut guard = cache.inner.write().await;
+            guard.fetched_at = Some(Instant::now() - (JWKS_TTL + Duration::from_secs(60)));
+            guard.last_refresh_attempt = None;
+        }
+        verify_github_oidc_token(
+            &valid,
+            DEFAULT_ISSUER,
+            DEFAULT_AUDIENCE,
+            1_486_801_149,
+            workflow_prefix,
+            "http://127.0.0.1:1/unreachable",
+            &cache,
+            now,
+        )
+        .await
+        .expect("stale fallback within max stale age");
     }
 }
