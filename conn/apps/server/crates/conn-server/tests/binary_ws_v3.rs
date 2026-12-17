@@ -45,6 +45,7 @@ fn temp_state_dir(tag: &str) -> std::path::PathBuf {
 struct TestServer {
     addr: SocketAddr,
     bearer: String,
+    auth: Arc<AuthStore>,
     state_dir: std::path::PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
 }
@@ -70,20 +71,23 @@ async fn start_server(tag: &str, table: MethodTable) -> TestServer {
         .expect("load isolated environment"),
     );
     let auth: Arc<AuthStore> = env.auth.clone();
-    let pairing = auth
-        .issue_pairing_code(None, conn_server::auth::PAIRING_CODE_TTL_MS)
-        .expect("issue pairing code");
+    // Plan 227: an ordinary pairing session no longer enters, so the fixture uses a CLI session
+    // with the standard scopes a paired device had.
     let exchanged = auth
-        .exchange(
-            &pairing.code,
-            None,
-            conn_server::auth::ClientInfo::default(),
-        )
-        .expect("exchange pairing code");
+        .issue_session(conn_server::auth::SessionRequest {
+            scopes: conn_server::auth::STANDARD_SCOPES
+                .iter()
+                .map(|scope| (*scope).to_owned())
+                .collect(),
+            label: Some("binary-ws-v3-test".to_owned()),
+            subject: None,
+            ttl_ms: 60 * 60 * 1000,
+        })
+        .expect("issue cli session");
 
     let state = AppState {
         table: Arc::new(table),
-        auth,
+        auth: auth.clone(),
         descriptor: env.subscribe_descriptor(),
         engine: None,
         deps: Deps::default(),
@@ -107,6 +111,7 @@ async fn start_server(tag: &str, table: MethodTable) -> TestServer {
     TestServer {
         addr,
         bearer: exchanged.token,
+        auth,
         state_dir,
         shutdown: Some(tx),
     }
@@ -225,6 +230,43 @@ fn percentile_ms(samples: &[f64], pct: f64) -> f64 {
     sorted.sort_by(|a, b| a.total_cmp(b));
     let idx = ((sorted.len() - 1) as f64 * pct).round() as usize;
     sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Plan 227: a session an ordinary pairing code granted must not open a WS v3 socket, though
+/// the code and the exchange still work. A CLI session on the same server still enters.
+#[tokio::test]
+async fn binary_ws_v3_refuses_an_ordinary_pairing_session() {
+    let server = start_server("pairing-refused", MethodTable::new()).await;
+    let pairing = server
+        .auth
+        .issue_pairing_code(None, conn_server::auth::PAIRING_CODE_TTL_MS)
+        .expect("issue pairing code");
+    let paired = server
+        .auth
+        .exchange(
+            &pairing.code,
+            None,
+            conn_server::auth::ClientInfo::default(),
+        )
+        .expect("exchange pairing code");
+
+    let url = format!("ws://{}/ws?orchestrationProtocol=3", server.addr);
+    let mut req = url
+        .as_str()
+        .into_client_request()
+        .expect("valid ws url");
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {}", paired.token)).expect("valid auth header"),
+    );
+    let refused = connect_async(req).await;
+    assert!(
+        refused.is_err(),
+        "an ordinary pairing session must not upgrade to WS v3"
+    );
+
+    let mut allowed = ws_connect(&url, &server.bearer).await;
+    let _ = allowed.close(None).await;
 }
 
 #[tokio::test]
