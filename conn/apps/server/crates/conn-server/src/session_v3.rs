@@ -495,10 +495,6 @@ fn start_fetch_turns(
     );
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "RPC dispatch passes explicit request, lane, method table, context, outbox, calls, and gate"
-)]
 fn start_rpc(
     request: RpcRequest,
     rpc_lane: StreamLane,
