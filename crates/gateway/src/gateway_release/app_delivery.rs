@@ -43,6 +43,7 @@ use orbit_proto::{
     macos_signing::{SignedCefRuntimeBinding, is_valid_source_commit},
 };
 use serde_json::{Value, json};
+use tokio::sync::Notify;
 use uuid::Uuid;
 
 use crate::AppState;
@@ -79,9 +80,72 @@ const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
 /// Error code settled when an agent returns a malformed or mismatched `AppInstallReceipt`.
 const ERROR_BAD_RECEIPT: &str = "macos_app_install.bad_receipt";
 
+/// Single-flight coalescer ensuring at most one background reconcile loop runs at a time,
+/// concurrent wakes never get dropped at loop exit, and `deferred_busy` waits wake immediately
+/// when a fresh trigger arrives.
+struct SingleFlightCoalescer {
+    in_flight: AtomicBool,
+    rerun: AtomicBool,
+    notify: Notify,
+}
+
+impl SingleFlightCoalescer {
+    const fn new() -> Self {
+        Self {
+            in_flight: AtomicBool::new(false),
+            rerun: AtomicBool::new(false),
+            notify: Notify::const_new(),
+        }
+    }
+
+    /// Tries to claim the sole in-flight worker slot.
+    ///
+    /// If another worker is already running, marks `rerun`, wakes any `deferred_busy` wait
+    /// immediately, and re-checks the slot to close the exit race without losing a wake.
+    fn try_enter(&self) -> bool {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+        self.rerun.store(true, Ordering::Release);
+        self.notify.notify_one();
+        self.in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn begin_pass(&self) {
+        self.rerun.store(false, Ordering::Release);
+    }
+
+    fn rerun_requested(&self) -> bool {
+        self.rerun.load(Ordering::Acquire)
+    }
+
+    fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+
+    /// Either claims another loop iteration (keeping `in_flight == true`) or atomically releases
+    /// `in_flight` without dropping a concurrent `try_enter` wake.
+    fn should_continue_or_release(&self) -> bool {
+        if self.rerun.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        self.in_flight.store(false, Ordering::Release);
+        self.rerun.load(Ordering::Acquire)
+            && self
+                .in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+}
+
 /// Process-wide single-flight coalescing state for [`spawn_reconcile`].
-static RECONCILE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static RECONCILE_RERUN: AtomicBool = AtomicBool::new(false);
+static RECONCILE_COALESCER: SingleFlightCoalescer = SingleFlightCoalescer::new();
 
 /// Deterministic Hub idempotency key for one `(app, node, commit)` delivery.
 #[must_use]
@@ -115,7 +179,8 @@ pub(crate) struct ReconcileReport {
 /// Internal tuning options for deterministic testing.
 #[derive(Debug, Clone)]
 pub(crate) struct ReconcileOptions<'a> {
-    pub now: DateTime<Utc>,
+    /// Fixed UTC clock for deterministic tests; `None` samples `Utc::now()` fresh at every step.
+    pub now: Option<DateTime<Utc>>,
     pub local_storage_root: Option<&'a Path>,
     /// When `true`, runs best-effort `release_storage::run_prune_with_config` after any delivery
     /// shifts `installed_revision` / `previous_revision` pins.
@@ -125,10 +190,18 @@ pub(crate) struct ReconcileOptions<'a> {
     pub fetch_manifest_fallback: bool,
 }
 
+impl ReconcileOptions<'_> {
+    /// Returns the injected test clock if set, otherwise samples `Utc::now()` fresh.
+    #[must_use]
+    pub(crate) fn current_time(&self) -> DateTime<Utc> {
+        self.now.unwrap_or_else(Utc::now)
+    }
+}
+
 impl Default for ReconcileOptions<'_> {
     fn default() -> Self {
         Self {
-            now: Utc::now(),
+            now: None,
             local_storage_root: None,
             prune_on_shift: true,
             fetch_manifest_fallback: true,
@@ -139,38 +212,50 @@ impl Default for ReconcileOptions<'_> {
 /// Spawns an error-isolated, single-flight background macOS app delivery reconcile pass so
 /// `automation.rs` is never blocked by long downloads or agent installs.
 ///
-/// Concurrent wakes coalesce into at most one follow-up pass. If any node was deferred due to
-/// `macos_node_busy`, waits (with no locks held) for a lock release or bounded delay and wakes
-/// release automation once so `deferred_busy` nodes converge promptly even in webhook-only mode.
+/// Concurrent wakes coalesce into at most one follow-up pass without losing wakes at exit. If any
+/// node was deferred due to `macos_node_busy`, waits (with no locks held) for either a lock
+/// release, an immediate fresh-trigger rerun notification, or a bounded 60s delay.
 pub(crate) fn spawn_reconcile(gateway: AppState, local_storage_root: Option<PathBuf>) {
-    if RECONCILE_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        RECONCILE_RERUN.store(true, Ordering::Release);
+    if !RECONCILE_COALESCER.try_enter() {
         return;
     }
 
     laravel::task::spawn(async move {
-        struct InFlightGuard;
-        impl Drop for InFlightGuard {
+        struct PanicGuard {
+            armed: bool,
+        }
+        impl Drop for PanicGuard {
             fn drop(&mut self) {
-                RECONCILE_IN_FLIGHT.store(false, Ordering::Release);
+                if self.armed {
+                    RECONCILE_COALESCER
+                        .in_flight
+                        .store(false, Ordering::Release);
+                }
             }
         }
-        let _guard = InFlightGuard;
+        let mut guard = PanicGuard { armed: true };
 
         loop {
-            RECONCILE_RERUN.store(false, Ordering::Release);
+            RECONCILE_COALESCER.begin_pass();
             let report = reconcile(&gateway, local_storage_root.as_deref()).await;
 
-            if !report.deferred_busy.is_empty() && !RECONCILE_RERUN.load(Ordering::Acquire) {
-                let mut releases = gateway.locks.releases(Some(Duration::from_secs(60)));
-                let _ = releases.next().await;
-                super::automation::wake().await;
+            if !report.deferred_busy.is_empty() {
+                let rerun_notified = RECONCILE_COALESCER.notified();
+                tokio::pin!(rerun_notified);
+                rerun_notified.as_mut().enable();
+                if !RECONCILE_COALESCER.rerun_requested() {
+                    let mut releases = gateway.locks.releases(Some(Duration::from_secs(60)));
+                    tokio::select! {
+                        _ = releases.next() => {
+                            super::automation::wake().await;
+                        }
+                        () = &mut rerun_notified => {}
+                    }
+                }
             }
 
-            if !RECONCILE_RERUN.swap(false, Ordering::AcqRel) {
+            if !RECONCILE_COALESCER.should_continue_or_release() {
+                guard.armed = false;
                 break;
             }
         }
@@ -327,7 +412,7 @@ pub(crate) async fn reconcile_with_options(
             &latest,
             &paths.archive_key,
             &meta,
-            options.now,
+            options,
             &mut report,
         )
         .await;
@@ -342,7 +427,7 @@ pub(crate) async fn reconcile_with_options(
             &PruneOptions {
                 local_storage_root: options.local_storage_root,
                 artifact_keys: Some(vec![artifact_key]),
-                now: options.now,
+                now: options.current_time(),
                 ..PruneOptions::default()
             },
         )
@@ -476,7 +561,7 @@ async fn reconcile_node(
     latest: &PublicationRecord,
     archive_key: &str,
     meta: &CommanderReleaseMeta,
-    now: DateTime<Utc>,
+    options: &ReconcileOptions<'_>,
     report: &mut ReconcileReport,
 ) -> bool {
     let app_id = app.slug();
@@ -530,7 +615,7 @@ async fn reconcile_node(
                     commit,
                     previous_commit.as_deref(),
                     Some(&op_id.to_string()),
-                    now,
+                    options.current_time(),
                 )
                 .await
                 {
@@ -576,7 +661,7 @@ async fn reconcile_node(
                     commit,
                     previous_commit.as_deref(),
                     Some(&op_id.to_string()),
-                    now,
+                    options.current_time(),
                 )
                 .await
                 {
@@ -611,7 +696,7 @@ async fn reconcile_node(
 
     // 3. Backoff on repeated failure for the SAME `desired_revision` (resets immediately on newer commit).
     if let Some(row) = existing.as_ref()
-        && is_in_failure_backoff(row, commit, now)
+        && is_in_failure_backoff(row, commit, options.current_time())
     {
         report.skipped_backoff.push(node_name.to_owned());
         return false;
@@ -620,8 +705,13 @@ async fn reconcile_node(
     // 4. Respect node busy guards (`macos_node_busy` / Polar / signing / agent update / Node lock).
     match node_is_busy_for_app_delivery(gateway, node_name, NodeLockCheck::Include).await {
         Ok(true) => {
-            if let Err(err) =
-                macos_app_deliveries::record_deferred_busy(node_name, app_id, commit, now).await
+            if let Err(err) = macos_app_deliveries::record_deferred_busy(
+                node_name,
+                app_id,
+                commit,
+                options.current_time(),
+            )
+            .await
             {
                 report.errors.push(format!(
                     "record deferred_busy for {node_name}/{app_id}: {err}"
@@ -645,8 +735,13 @@ async fn reconcile_node(
         if gateway.locks.held(&delivery_lock) {
             report.skipped_in_flight.push(node_name.to_owned());
         } else {
-            if let Err(err) =
-                macos_app_deliveries::record_deferred_busy(node_name, app_id, commit, now).await
+            if let Err(err) = macos_app_deliveries::record_deferred_busy(
+                node_name,
+                app_id,
+                commit,
+                options.current_time(),
+            )
+            .await
             {
                 report.errors.push(format!(
                     "record deferred_busy for {node_name}/{app_id}: {err}"
@@ -661,8 +756,13 @@ async fn reconcile_node(
     match node_is_busy_for_app_delivery(gateway, node_name, NodeLockCheck::AlreadyHeld).await {
         Ok(true) => {
             drop(claim);
-            if let Err(err) =
-                macos_app_deliveries::record_deferred_busy(node_name, app_id, commit, now).await
+            if let Err(err) = macos_app_deliveries::record_deferred_busy(
+                node_name,
+                app_id,
+                commit,
+                options.current_time(),
+            )
+            .await
             {
                 report.errors.push(format!(
                     "record deferred_busy for {node_name}/{app_id}: {err}"
@@ -681,26 +781,30 @@ async fn reconcile_node(
         }
     }
 
-    // 5. Mint short-lived 15-minute presigned GET URL and build/validate sealed `AppInstallOrder`
-    //    BEFORE recording any Operation or claiming `running`.
-    let presigned_url =
-        match storage_cfg
-            .s3(http)
-            .presign_get_at(archive_key, PRESIGN_TTL_SECS, now)
-        {
-            Ok(url) => url,
-            Err(err) => {
-                drop(claim);
-                let redacted =
-                    redact_delivery_error(&format!("presign archive download URL: {err}"));
-                let _ = macos_app_deliveries::mark_failed(
-                    node_name, app_id, commit, None, &redacted, now,
-                )
-                .await;
-                report.failed.push((node_name.to_owned(), redacted));
-                return false;
-            }
-        };
+    // 5. Mint short-lived 15-minute presigned GET URL with a freshly sampled timestamp right
+    //    before sealing `AppInstallOrder`, BEFORE recording any Operation or claiming `running`.
+    let presigned_url = match storage_cfg.s3(http).presign_get_at(
+        archive_key,
+        PRESIGN_TTL_SECS,
+        options.current_time(),
+    ) {
+        Ok(url) => url,
+        Err(err) => {
+            drop(claim);
+            let redacted = redact_delivery_error(&format!("presign archive download URL: {err}"));
+            let _ = macos_app_deliveries::mark_failed(
+                node_name,
+                app_id,
+                commit,
+                None,
+                &redacted,
+                options.current_time(),
+            )
+            .await;
+            report.failed.push((node_name.to_owned(), redacted));
+            return false;
+        }
+    };
 
     let order = AppInstallOrder {
         app,
@@ -719,8 +823,15 @@ async fn reconcile_node(
     if let Err(err) = order.validate() {
         drop(claim);
         let redacted = redact_delivery_error(&format!("validate AppInstallOrder: {err}"));
-        let _ = macos_app_deliveries::mark_failed(node_name, app_id, commit, None, &redacted, now)
-            .await;
+        let _ = macos_app_deliveries::mark_failed(
+            node_name,
+            app_id,
+            commit,
+            None,
+            &redacted,
+            options.current_time(),
+        )
+        .await;
         report.failed.push((node_name.to_owned(), redacted));
         return false;
     }
@@ -758,6 +869,7 @@ async fn reconcile_node(
             }
         }
 
+        let claim_now = options.current_time();
         let op = idb::unkeyed(operations::record(
             node_name,
             action::MACOS_APP_INSTALL,
@@ -773,7 +885,7 @@ async fn reconcile_node(
                 secret_verifier: None,
                 operation_id: op.id,
             },
-            now,
+            claim_now,
         )
         .await?;
         let claimed = macos_app_deliveries::claim_running(
@@ -782,7 +894,7 @@ async fn reconcile_node(
             commit,
             &op.id.to_string(),
             allow_reclaim_stale_running,
-            now,
+            claim_now,
         )
         .await?;
         if !claimed {
@@ -868,7 +980,9 @@ async fn reconcile_node(
     })
     .await;
 
-    // 8. Update `macos_app_deliveries` ledger based on settled Operation outcome.
+    // 8. Update `macos_app_deliveries` ledger based on settled Operation outcome using a freshly
+    //    sampled settlement timestamp so long downloads never shrink backoff windows.
+    let settled_now = options.current_time();
     match settled {
         Ok(finished_op) if finished_op.status == Status::Succeeded => {
             let receipt = finished_op
@@ -885,7 +999,7 @@ async fn reconcile_node(
                 commit,
                 receipt_prev,
                 Some(&op_id_str),
-                now,
+                settled_now,
             )
             .await
             {
@@ -952,7 +1066,7 @@ async fn reconcile_node(
                 commit,
                 Some(&op_id_str),
                 &redacted,
-                now,
+                settled_now,
             )
             .await
             {
@@ -988,7 +1102,7 @@ async fn reconcile_node(
                 commit,
                 Some(&op_id_str),
                 &redacted,
-                now,
+                settled_now,
             )
             .await;
             report.failed.push((node_name.to_owned(), redacted));

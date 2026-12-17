@@ -46,7 +46,7 @@ const S3_SECRET_KEY: &str = "UPCLOUD_TEST_SECRET_KEY_SUPER_SENSITIVE";
 
 fn test_opts(now: DateTime<Utc>) -> ReconcileOptions<'static> {
     ReconcileOptions {
-        now,
+        now: Some(now),
         local_storage_root: None,
         prune_on_shift: false,
         fetch_manifest_fallback: false,
@@ -677,4 +677,62 @@ fn redact_delivery_error_scrubs_presigned_urls_and_credentials() {
     assert!(redacted.contains(
         "https://nl-ams1.upcloudobjects.com/orbit-releases/macos/commander/aaa/conn.zip?<redacted>"
     ));
+}
+
+#[tokio::test]
+async fn single_flight_coalescer_wakes_deferred_wait_immediately_and_never_drops_exit_wake() {
+    let coalescer = SingleFlightCoalescer::new();
+
+    // Worker enters; concurrent caller sets rerun and notifies immediately.
+    assert!(coalescer.try_enter());
+    coalescer.begin_pass();
+
+    // Register notified BEFORE checking rerun_requested (matching spawn_reconcile).
+    let notified = coalescer.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    assert!(!coalescer.rerun_requested());
+
+    // A fresh trigger arrives while the worker is parked on deferred_busy wait.
+    assert!(!coalescer.try_enter());
+    assert!(coalescer.rerun_requested());
+
+    // Waiting on `notified` resolves immediately without waiting 60s.
+    tokio::time::timeout(Duration::from_millis(50), &mut notified)
+        .await
+        .expect("fresh trigger must wake deferred_busy wait immediately");
+
+    // Loop consumes the rerun and continues.
+    assert!(coalescer.should_continue_or_release());
+    coalescer.begin_pass();
+
+    // No further rerun -> cleanly releases `in_flight`.
+    assert!(!coalescer.should_continue_or_release());
+
+    // Exit-race simulation: worker sees `rerun == false` and releases `in_flight`, then a caller
+    // sets `rerun = true` just before `should_continue_or_release` re-checks `rerun` -> worker
+    // re-acquires `in_flight` instead of losing the wake!
+    assert!(coalescer.try_enter());
+    coalescer.begin_pass();
+    coalescer.rerun.store(true, Ordering::Release);
+    assert!(coalescer.should_continue_or_release());
+    coalescer.begin_pass();
+    assert!(!coalescer.should_continue_or_release());
+
+    // After clean exit, a subsequent caller enters normally.
+    assert!(coalescer.try_enter());
+    assert!(!coalescer.should_continue_or_release());
+}
+
+#[tokio::test]
+async fn reconcile_options_default_samples_fresh_clock_across_elapsed_time() {
+    let opts = ReconcileOptions::default();
+    assert!(opts.now.is_none());
+    let t1 = opts.current_time();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let t2 = opts.current_time();
+    assert!(
+        t2 > t1,
+        "default ReconcileOptions must sample fresh Utc::now() (t1={t1}, t2={t2})"
+    );
 }
