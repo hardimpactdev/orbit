@@ -63,6 +63,7 @@ mod panels_load_errors;
 mod panels_takeover;
 mod preview_host;
 mod queue_tray;
+mod railless_shell;
 #[cfg(target_os = "macos")]
 mod render_redraws;
 mod request_order;
@@ -75,7 +76,6 @@ mod status_badges;
 mod terminal_environment;
 mod theme_boot;
 mod timeline;
-mod workspace_rail;
 
 const TEST_WINDOW_WIDTH: f32 = 1440.0;
 const TEST_WINDOW_HEIGHT: f32 = 900.0;

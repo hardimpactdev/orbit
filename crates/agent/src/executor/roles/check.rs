@@ -626,12 +626,16 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
             orbit_agent_tools::agent_install::runtime::sha256_file(Path::new(dest))
                 .is_ok_and(|found| found == *sha256)
         }
+        Step::RuntimeStation { root, id, .. } => {
+            super::runtime::station_installed(Path::new(root), id)
+        }
         // OS check, downloads, runtime and Caddy installs, container hosts, image build, database removal,
         // stock units and waits
         // are not read: the plan digest of the last apply covers them.
         Step::OsRelease { .. }
         | Step::DisableStockUnit { .. }
         | Step::Fetch { .. }
+        | Step::FetchStation { .. }
         | Step::RuntimeRelease { .. }
         | Step::RuntimeAgentCli { .. }
         | Step::RuntimeTool(_)

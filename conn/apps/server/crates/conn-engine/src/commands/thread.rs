@@ -40,14 +40,23 @@ pub(super) fn thread_create(tx: &mut Tx<'_>, command: Value) -> Outcome {
         .get("delegatedFrom")
         .filter(|from| from.is_object())
         .and_then(|from| OrchestrationV2LinkedSender::deserialize(from).ok());
-    // Creating a thread in its own folder is not offered yet (no launch option for it).
+    // A client never binds a folder through `thread.create`: only the engine's own
+    // `existing_folder` launch does, through `LAUNCH_FOLDER`, after it checked the folder.
     if command
         .get(crate::directory::FOLDER_FIELD)
         .is_some_and(|v| !v.is_null())
     {
         return reject("Creating a thread in its own folder is not supported.");
     }
+    let launch_folder = match command.get(crate::directory::LAUNCH_FOLDER) {
+        None | Some(Value::Null) => None,
+        Some(Value::String(path)) => Some(path.clone()),
+        Some(_) => return reject("A launch folder must be a path."),
+    };
     let c: ThreadCreate = decode(command)?;
+    if launch_folder.is_some() && (c.worktree_path.is_some() || c.branch.is_some()) {
+        return reject("A thread in an existing folder cannot also name a worktree or branch.");
+    }
     if tx.thread(&c.thread_id)?.is_some() {
         return reject(format!("Thread {} already exists.", c.thread_id));
     }
@@ -83,6 +92,9 @@ pub(super) fn thread_create(tx: &mut Tx<'_>, command: Value) -> Outcome {
     });
     if let Some(origin) = link_origin {
         thread["linkOrigin"] = origin;
+    }
+    if let Some(folder) = launch_folder {
+        thread[crate::directory::FOLDER_FIELD] = json!(folder);
     }
     // Only the server names a parent: a client's create loses it (`withCreationProvenance`).
     if let Some(from) = delegated_from {

@@ -293,7 +293,7 @@ pub(crate) fn run(turning: usize, theme_id: String, tokens: Tokens, cx: &mut App
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(9.0);
-            let at = point(px(crate::shell::WORKSPACE_RAIL_WIDTH_PX + 120.0), px(320.0));
+            let at = point(px(120.0), px(320.0));
             frame_phase(
                 cx,
                 window,

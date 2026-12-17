@@ -100,6 +100,9 @@ pub(super) enum VirtualItem {
         /// Show Conn's hover meta bar (Copy, Fork, timestamp): the run's terminal assistant
         /// message once the run no longer streams (`terminalAssistantMessageIds`).
         show_meta: bool,
+        /// Reserve the `28px` meta-bar height on a live terminal assistant row (invisible and
+        /// non-interactive until `TurnComplete`) so `streaming -> done` has `0px` layout shift.
+        reserve_meta: bool,
     },
     WorkGroup {
         id: String,
@@ -166,6 +169,7 @@ impl VirtualItem {
                 row_idx,
                 followed_by_work,
                 show_meta,
+                reserve_meta,
             } => {
                 let (id, len, streaming, status) = match &rows[*row_idx].entry {
                     TimelineEntry::Assistant {
@@ -178,8 +182,8 @@ impl VirtualItem {
                     other => (other.id(), 0, false, None),
                 };
                 format!(
-                    "a:{id}:{len}:{}:{streaming}:{status:?}:{}",
-                    *followed_by_work as u8, *show_meta as u8
+                    "a:{id}:{len}:{}:{streaming}:{status:?}:{}:{}",
+                    *followed_by_work as u8, *show_meta as u8, *reserve_meta as u8
                 )
             }
             Self::WorkGroup {
@@ -815,10 +819,15 @@ impl RowCache {
                                 | TimelineEntry::OrbitTask { .. }
                                 | TimelineEntry::Subagent { .. }
                         );
+                    // Reserve the 28px meta slot on the terminal live assistant row so completing
+                    // the turn never inserts height; interim assistant blocks followed by work
+                    // never reserve a stray 28px gap.
+                    let reserve_meta = terminal && !show_meta && !followed_by_work;
                     base_items.push(VirtualItem::Assistant {
                         row_idx: idx,
                         followed_by_work,
                         show_meta,
+                        reserve_meta,
                     });
                     idx += 1;
                 }
@@ -1010,7 +1019,11 @@ impl RowCache {
             }
         }
 
-        if working && working_before_idx.is_none() {
+        // Hide the duplicate trailing `Working` indicator once prose is streaming at the tail;
+        // if a multi-step turn starts another `WorkGroup` after an interim `Assistant`,
+        // `working_before_idx` places `Working` above that live `WorkGroup` as usual.
+        let trailing_assistant = matches!(base_items.last(), Some(VirtualItem::Assistant { .. }));
+        if working && working_before_idx.is_none() && !trailing_assistant {
             items.push(VirtualItem::Working);
         }
         if let Some(fingerprint) = self.worktree_setup
@@ -1431,6 +1444,7 @@ mod tests {
                 row_idx: 6,
                 followed_by_work: false,
                 show_meta: true,
+                reserve_meta: false,
             }
         ));
     }
@@ -1801,5 +1815,145 @@ mod tests {
             cache.estimated_height_above(forty_turns_top, 3_200.0) > 3_200.0,
             "forty short turns should exceed the prefetch runway"
         );
+    }
+
+    #[test]
+    fn hides_trailing_working_during_live_assistant_and_reserves_only_terminal_meta() {
+        let mut cache = RowCache::default();
+        let u1 = TimelineEntry::User {
+            id: "u1".into(),
+            text: "Hello".into(),
+            created_by_agent: false,
+            sender: None,
+            created_at: None,
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: Some("run-1".into()),
+        };
+        let a_streaming = TimelineEntry::Assistant {
+            id: "a1".into(),
+            markdown: "Streaming answer".into(),
+            streaming: true,
+            created_at: None,
+            run_id: Some("run-1".into()),
+            status: ItemStatus::Running,
+        };
+        let tool_live = TimelineEntry::Tool {
+            id: "t1".into(),
+            kind: "command".into(),
+            title: "cargo check".into(),
+            detail: None,
+            status: ItemStatus::Running,
+            output_omitted: false,
+        };
+        let a_final = TimelineEntry::Assistant {
+            id: "a2".into(),
+            markdown: "Final answer".into(),
+            streaming: true,
+            created_at: None,
+            run_id: Some("run-1".into()),
+            status: ItemStatus::Running,
+        };
+
+        // 1. Live turn with trailing Assistant: Working is hidden; terminal assistant reserves meta.
+        cache.sync(
+            &[u1.clone(), a_streaming],
+            &empty_timings(),
+            &empty_checkpoints(),
+            true,
+            false,
+            false,
+        );
+        assert!(
+            !cache
+                .items()
+                .iter()
+                .any(|item| matches!(item, VirtualItem::Working)),
+            "trailing Working must stay hidden when Assistant is last while working"
+        );
+        assert!(matches!(
+            cache.items().last(),
+            Some(VirtualItem::Assistant {
+                show_meta: false,
+                reserve_meta: true,
+                ..
+            })
+        ));
+
+        // 2. Multi-step turn: interim Assistant followed by live WorkGroup restores Working above
+        //    the WorkGroup, and interim Assistant does NOT reserve stray 28px meta height.
+        let a_interim = TimelineEntry::Assistant {
+            id: "a1".into(),
+            markdown: "Let me check that first.".into(),
+            streaming: false,
+            created_at: None,
+            run_id: Some("run-1".into()),
+            status: ItemStatus::Completed,
+        };
+        cache.sync(
+            &[u1.clone(), a_interim.clone(), tool_live],
+            &empty_timings(),
+            &empty_checkpoints(),
+            true,
+            false,
+            false,
+        );
+        assert!(matches!(
+            cache.items(),
+            [
+                VirtualItem::User { .. },
+                VirtualItem::Assistant {
+                    followed_by_work: true,
+                    show_meta: false,
+                    reserve_meta: false,
+                    ..
+                },
+                VirtualItem::Working,
+                VirtualItem::WorkGroup {
+                    has_active: true,
+                    ..
+                },
+            ]
+        ));
+
+        // 3. Final assistant streams after tool completes: Working hidden again; interim still has
+        //    no meta/reserve; terminal live assistant reserves meta.
+        let tool_done = TimelineEntry::Tool {
+            id: "t1".into(),
+            kind: "command".into(),
+            title: "cargo check".into(),
+            detail: None,
+            status: ItemStatus::Completed,
+            output_omitted: false,
+        };
+        cache.sync(
+            &[u1, a_interim, tool_done, a_final],
+            &empty_timings(),
+            &empty_checkpoints(),
+            true,
+            false,
+            false,
+        );
+        assert!(matches!(
+            cache.items(),
+            [
+                VirtualItem::User { .. },
+                VirtualItem::Assistant {
+                    show_meta: false,
+                    reserve_meta: false,
+                    ..
+                },
+                VirtualItem::WorkGroup {
+                    has_active: false,
+                    ..
+                },
+                VirtualItem::Assistant {
+                    show_meta: false,
+                    reserve_meta: true,
+                    ..
+                },
+            ]
+        ));
     }
 }
