@@ -28,6 +28,7 @@ use crate::github::{self, Credentials, GitHubError};
 mod actions_hints;
 mod deploy_events;
 mod merge_events;
+mod pr_hints;
 mod webhook_management;
 
 use webhook_management::refresh_webhook_events;
@@ -742,12 +743,14 @@ async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> Ap
     }
     // Only after the delivery's own reactions and its record; it never changes the reply.
     actions_hints::send(&event, &body).await;
+    pr_hints::send(&event, &body).await;
     Ok(response)
 }
 
 async fn handle_delivery(state: &AppState, event: &str, body: &[u8]) -> ApiResult<Response> {
     if INSTALLATION_EVENTS.contains(&event) {
         let count = refresh(state).await?;
+        pr_hints::purge_after_installation_sync().await;
         return Ok(
             data(json!({"event": event, "handled": "synced", "installations": count}))
                 .into_response(),

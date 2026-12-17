@@ -4,6 +4,7 @@ pub mod ci_runner_lease;
 pub mod github;
 pub mod github_token;
 pub mod projects;
+pub mod pull_requests;
 pub mod scaleset;
 
 #[cfg(test)]

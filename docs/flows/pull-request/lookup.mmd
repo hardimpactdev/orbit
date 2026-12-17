@@ -1,0 +1,31 @@
+sequenceDiagram
+  %% command: pull-request:lookup
+  %% kind: pull_request.lookup
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=resolves tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane GH icon=cloud pill=external tone=green
+  participant C as HTTP<br/>Conn Desktop · iOS · API client
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>projects · pull_requests
+  participant GH as GitHub<br/>GraphQL API
+  C->>G: Resolve PR by repository and number<br/>GET /api/v1/pull-requests/lookup?repository={owner/name}&number={n}
+  Note over G: Check WireGuard peer, Gateway access & query<br/>403 · 422
+  G->>D: Match Orbit Project by repository_identity & check projection
+  alt Project not tracked by Orbit Hub
+    G--xC: 404 not_found
+  else PR found in projection
+    D-->>G: Canonical projected PR entry
+    G-->>C: 200 Pull request entry
+  else older PR missing from projection
+    G->>GH: Fetch authoritative PR summary via ReadCache (viewer-free)
+    alt PR exists on GitHub
+      GH-->>G: Summary
+      G->>D: Upsert into pull_requests projection
+      G-->>C: 200 Pull request entry
+    else PR not found or GitHub unavailable
+      GH--xG: 404 · 502 · 503
+      G--xC: Error reply
+    end
+  end

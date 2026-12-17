@@ -31,6 +31,7 @@ pub mod node_settings;
 pub mod pki;
 pub mod processes;
 pub mod projects;
+pub mod pull_requests;
 pub mod replicas;
 pub mod routes;
 pub mod runner_leases;

@@ -57,6 +57,7 @@ pub const EVENT_TYPES: &[&str] = &[
     "operation.created",
     "operation.updated",
     "activity.created",
+    "pull_request.invalidated",
 ];
 
 /// A committed change's event, before it is decoded for clients.
@@ -336,6 +337,22 @@ pub async fn publish_extension(event: PendingEvent) -> HostResult<()> {
     queue(kind, EventData::Extension { id, audience, data })
         .await
         .map_err(|_| Refusal::new(500, "live.unavailable", "Could not queue the live event."))
+}
+
+/// Opaque fleet invalidation queued after Hub's pull request projection changes.
+///
+/// Intentionally carries no repository name, PR title, or private metadata on the fleet subject;
+/// authorized clients re-fetch via `GET /api/v1/pull-requests`.
+pub async fn pull_request_invalidated() -> db::Result<()> {
+    queue(
+        "pull_request.invalidated",
+        EventData::Core {
+            record_id: "pull-requests".to_owned(),
+            snapshot: "{}".to_owned(),
+            notify_managed: false,
+        },
+    )
+    .await
 }
 
 /// `<record>.created`, with the snapshot read now. Call it after the insert, in the same transaction.

@@ -78,6 +78,9 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
             });
             services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
             services.singleton(|_| async {
+                Ok(orbit_gateway_projects::github::pull_requests::observe::PrObserver::default())
+            });
+            services.singleton(|_| async {
                 Ok(orbit_gateway_projects::github::scaleset::MacosScaleSetHub::default())
             });
             for extension in crate::extensions::registry().iter() {
@@ -355,6 +358,18 @@ pub fn serve(
             let observer = app.resolve::<ActionsObserver>().await?;
             let github_api = state.github_api.to_string();
             laravel::task::spawn(async move { observer.run(&github_api).await });
+            let pr_observer = app
+                .resolve::<orbit_gateway_projects::github::pull_requests::observe::PrObserver>()
+                .await?;
+            let pr_read_cache = app
+                .resolve::<crate::github::read_cache::ReadCache>()
+                .await?;
+            let pr_github_api = state.github_api.to_string();
+            laravel::task::spawn(async move {
+                pr_observer
+                    .run(pr_github_api, (*pr_read_cache).clone())
+                    .await;
+            });
             laravel::task::spawn(crate::gateway_release::automation::run(
                 (*state).clone(),
                 (*release).clone(),

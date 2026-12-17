@@ -24,6 +24,7 @@ pub use orbit_gateway_core::api::operations;
 pub use orbit_gateway_nodes::api::nodes;
 pub use orbit_gateway_processes::api::processes;
 pub use orbit_gateway_projects::api::projects;
+pub use orbit_gateway_projects::api::pull_requests;
 mod realtime;
 pub use orbit_gateway_instances::api::seed_archives;
 pub use orbit_gateway_nodes::api::vpn;
@@ -129,6 +130,7 @@ pub fn routes(route: &mut Router) {
             github::routes(route);
             ci_inventory::routes(route);
             github_token::routes(route);
+            pull_requests::routes(route);
             scaleset::routes(route);
             nodes::routes(route);
             crate::node_maintenance::routes(route);

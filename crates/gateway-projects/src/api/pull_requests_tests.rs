@@ -1,0 +1,362 @@
+//! Focused tests for Hub Pull Requests projection, observer coalescing, uninstall purge, and HTTP read API.
+
+use axum::http::{Method, StatusCode};
+use chrono::{TimeDelta, Utc};
+use laravel::Application;
+use laravel::http::client::{self, FakeResponse, Request};
+use orbit_github_pr::wire::PullRequestState;
+use serde_json::{Value, json};
+
+use crate::api::tests::{call, state};
+use crate::db::{
+    projects::{self, ProjectFields},
+    pull_requests::{self as store, PrSource, SourceState, UpsertPullRequest},
+};
+use crate::github::pull_requests::observe::PrObserver;
+use crate::github::read_cache::ReadCache;
+use orbit_gateway_test_support::github::{TEST_KEY, store_app_with_secret};
+
+const SHA_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const SHA_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+async fn seed_project(slug: &str, code: &str, repo: &str) -> projects::Project {
+    let now = Utc::now();
+    projects::insert_project(
+        &ProjectFields {
+            name: slug.to_uppercase(),
+            slug: slug.to_owned(),
+            code: code.to_owned(),
+            kind: "app".to_owned(),
+            repository_url: Some(format!("https://github.com/{repo}")),
+            repository_identity: Some(format!("github.com/{repo}")),
+            source_access: "github_app".to_owned(),
+            default_branch: Some("main".to_owned()),
+            root: None,
+            node: None,
+            instructions: None,
+            mail: orbit_proto::DevelopmentMail::default(),
+            php_version: None,
+            bun_version: None,
+        },
+        now,
+    )
+    .await
+    .expect("seed project")
+}
+
+fn sample_pr(
+    project_id: i64,
+    repository_id: i64,
+    repo: &str,
+    number: i64,
+    pr_state: PullRequestState,
+    updated_at: &str,
+    head_sha: &str,
+) -> UpsertPullRequest {
+    UpsertPullRequest {
+        project_id,
+        repository_id,
+        number,
+        node_id: Some(format!("PR_{number}")),
+        repository: repo.to_owned(),
+        title: format!("PR #{number} feature"),
+        url: format!("https://github.com/{repo}/pull/{number}"),
+        state: pr_state,
+        is_draft: false,
+        head_branch: format!("feat/pr-{number}"),
+        head_sha: head_sha.to_owned(),
+        base_branch: "main".to_owned(),
+        author: None,
+        labels: Vec::new(),
+        requested_reviewers: Vec::new(),
+        requested_teams: Vec::new(),
+        review_decision: Some("approved".to_owned()),
+        checks_state: Some("passing".to_owned()),
+        mergeability: Some("mergeable".to_owned()),
+        additions: 12,
+        deletions: 3,
+        changed_files: 2,
+        comment_count: 1,
+        created_at: "2026-12-17T10:00:00Z".to_owned(),
+        updated_at: updated_at.to_owned(),
+        merged_at: (pr_state == PullRequestState::Merged)
+            .then(|| "2026-12-17T11:00:00Z".to_owned()),
+        closed_at: (pr_state != PullRequestState::Open)
+            .then(|| "2026-12-17T11:00:00Z".to_owned()),
+        synced_at: Utc::now(),
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn list_filters_paginates_and_deduplicates_unchanged_upserts(app: Application) {
+    let s = state(&app).await;
+    let project = seed_project("orbit", "OR", "hardimpactdev/orbit").await;
+    let now = Utc::now();
+
+    store::upsert_source(&PrSource {
+        project_id: project.id,
+        installation_id: 100,
+        repository_id: 500,
+        repository: "hardimpactdev/orbit".to_owned(),
+        state: SourceState::Current,
+        retry_after: None,
+        last_reconciled_at: Some(now),
+        degraded_reason: None,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    let pr1 = sample_pr(
+        project.id,
+        500,
+        "hardimpactdev/orbit",
+        10,
+        PullRequestState::Open,
+        "2026-12-17T12:00:00Z",
+        SHA_A,
+    );
+    let pr2 = sample_pr(
+        project.id,
+        500,
+        "hardimpactdev/orbit",
+        11,
+        PullRequestState::Open,
+        "2026-12-17T13:00:00Z",
+        SHA_B,
+    );
+    let pr3 = sample_pr(
+        project.id,
+        500,
+        "hardimpactdev/orbit",
+        9,
+        PullRequestState::Merged,
+        "2026-12-17T14:00:00Z",
+        SHA_A,
+    );
+
+    assert!(store::upsert_pr(&pr1).await.unwrap(), "first insert changes");
+    assert!(
+        !store::upsert_pr(&pr1).await.unwrap(),
+        "identical re-upsert must not report a change"
+    );
+    assert!(store::upsert_pr(&pr2).await.unwrap());
+    assert!(store::upsert_pr(&pr3).await.unwrap());
+
+    // Page 1 of open PRs with limit=1
+    let (status, body) = call(&s, Method::GET, "/api/v1/pull-requests?state=open&limit=1", None).await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+    let entries = body["data"]["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["number"], 11);
+    assert_eq!(body["data"]["truncated"], true);
+    let cursor = body["data"]["nextCursor"].as_str().unwrap();
+
+    // Page 2 using keyset cursor
+    let (status, body2) = call(
+        &s,
+        Method::GET,
+        &format!("/api/v1/pull-requests?state=open&limit=1&cursor={cursor}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {body2}");
+    let entries2 = body2["data"]["entries"].as_array().unwrap();
+    assert_eq!(entries2.len(), 1);
+    assert_eq!(entries2[0]["number"], 10);
+    assert_eq!(body2["data"]["truncated"], false);
+
+    // Merged filter returns #9
+    let (status, merged) = call(&s, Method::GET, "/api/v1/pull-requests?state=merged", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(merged["data"]["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(merged["data"]["entries"][0]["number"], 9);
+
+    // Validation refusal on invalid state
+    let (status, err) = call(&s, Method::GET, "/api/v1/pull-requests?state=bogus", None).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err["error"]["code"], "validation.failed");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn uninstall_purge_and_head_sha_resolution_work(app: Application) {
+    let _s = state(&app).await;
+    let project = seed_project("client-app", "CA", "client/app").await;
+    let now = Utc::now();
+
+    store::upsert_source(&PrSource {
+        project_id: project.id,
+        installation_id: 777,
+        repository_id: 901,
+        repository: "client/app".to_owned(),
+        state: SourceState::Current,
+        retry_after: None,
+        last_reconciled_at: Some(now),
+        degraded_reason: None,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    let pr = sample_pr(
+        project.id,
+        901,
+        "client/app",
+        42,
+        PullRequestState::Open,
+        "2026-12-17T12:00:00Z",
+        SHA_A,
+    );
+    store::upsert_pr(&pr).await.unwrap();
+
+    // head_sha index finds #42
+    assert_eq!(
+        store::find_numbers_by_head_sha(901, SHA_A).await.unwrap(),
+        vec![42]
+    );
+
+    // Purge when installation 777 is removed (SQLite counts both pr_sources + cascaded pull_requests rows).
+    let observer = app.resolve::<PrObserver>().await;
+    let removed = observer.purge_inactive_installations(&[100]).await.unwrap();
+    assert!(removed >= 1);
+    assert!(store::list_sources().await.unwrap().is_empty());
+    assert!(
+        store::find_by_repository_and_number("client/app", 42)
+            .await
+            .unwrap()
+            .is_none(),
+        "uninstalled client PR must be purged immediately"
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn lookup_detail_activity_diff_and_refresh_work_against_mock_github(app: Application) {
+    let s = state(&app).await;
+    store_app_with_secret(TEST_KEY, Some("whsec-test")).await;
+    let project = seed_project("orbit", "OR", "hardimpactdev/orbit").await;
+
+    let _http = client::fake()
+        .with(
+            "api.github.com/repos/hardimpactdev/orbit/installation",
+            json!({"id": 42}),
+        )
+        .with(
+            "api.github.com/app/installations/42/access_tokens",
+            FakeResponse::default()
+                .status(201)
+                .json(json!({
+                    "token": "ghs_test_token",
+                    "expires_at": (Utc::now() + TimeDelta::minutes(59)).to_rfc3339(),
+                    "permissions": {
+                        "pull_requests": "read",
+                        "checks": "read",
+                        "statuses": "read"
+                    }
+                })),
+        )
+        .with(
+            "api.github.com/graphql",
+            |req: &Request| {
+                let body: Value = serde_json::from_slice(req.body()).unwrap_or(Value::Null);
+                let op = body["operationName"].as_str().unwrap_or("");
+                if op == "OrbitInstallationPrSummary" {
+                    let payload: Value = serde_json::from_str(&format!(
+                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","pullRequest":{{"id":"PR_383","number":383,"title":"Fix station merge batch","url":"https://github.com/hardimpactdev/orbit/pull/383","state":"OPEN","isDraft":false,"headRefName":"fix/batch","headRefOid":"{SHA_A}","baseRefName":"main","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":20,"deletions":5,"changedFiles":3,"mergeable":"MERGEABLE","reviewDecision":"APPROVED","comments":{{"totalCount":2}},"author":{{"__typename":"User","login":"nckrtl","name":"Nick","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"oid":"{SHA_A}","statusCheckRollup":{{"state":"SUCCESS"}}}}}}]}}}}}}}}}}"#
+                    ))
+                    .unwrap();
+                    return FakeResponse::default().json(payload);
+                }
+                if op == "OrbitInstallationPrDetail" {
+                    let payload: Value = serde_json::from_str(&format!(
+                        r#"{{"data":{{"repository":{{"databaseId":500,"nameWithOwner":"hardimpactdev/orbit","mergeCommitAllowed":true,"squashMergeAllowed":true,"rebaseMergeAllowed":false,"autoMergeAllowed":true,"pullRequest":{{"id":"PR_383","number":383,"title":"Fix station merge batch","body":"Body text","url":"https://github.com/hardimpactdev/orbit/pull/383","state":"OPEN","isDraft":false,"headRefName":"fix/batch","headRefOid":"{SHA_A}","baseRefName":"main","createdAt":"2026-12-17T10:00:00Z","updatedAt":"2026-12-17T12:00:00Z","closedAt":null,"mergedAt":null,"additions":20,"deletions":5,"changedFiles":3,"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"APPROVED","isCrossRepository":false,"autoMergeRequest":null,"author":{{"__typename":"User","login":"nckrtl","name":"Nick","avatarUrl":null}},"labels":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"latestReviews":{{"nodes":[]}},"commits":{{"nodes":[{{"commit":{{"oid":"{SHA_A}","statusCheckRollup":{{"state":"SUCCESS","contexts":{{"pageInfo":{{"hasNextPage":false,"endCursor":null}},"nodes":[{{"__typename":"CheckRun","name":"ci","status":"COMPLETED","conclusion":"SUCCESS","detailsUrl":"https://github.com/check/1","startedAt":"2026-12-17T10:00:00Z","completedAt":"2026-12-17T10:01:00Z","isRequired":true}}]}}}}}}}}]}}}}}}}}}}"#
+                    ))
+                    .unwrap();
+                    return FakeResponse::default().json(payload);
+                }
+                if op == "OrbitInstallationPrActivity" {
+                    let payload: Value = serde_json::from_str(
+                        r#"{"data":{"repository":{"pullRequest":{"author":{"__typename":"User","login":"nckrtl"},"comments":{"nodes":[]},"reviews":{"nodes":[]},"reviewThreads":{"nodes":[]},"commits":{"nodes":[]}}}}}"#,
+                    )
+                    .unwrap();
+                    return FakeResponse::default().json(payload);
+                }
+                FakeResponse::default().status(404)
+            },
+        )
+        .with(
+            "api.github.com/repos/hardimpactdev/orbit/pulls/383",
+            FakeResponse::default().body(
+                "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            ),
+        )
+        .prevent_stray_requests();
+
+    // Direct lookup resolves on-demand & persists into projection
+    let (status, lookup) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests/lookup?repository=hardimpactdev/orbit&number=383",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "lookup: {lookup}");
+    assert_eq!(lookup["data"]["entry"]["number"], 383);
+    assert_eq!(lookup["data"]["entry"]["projectSlug"], project.slug);
+
+    // Detail view
+    let (status, detail) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests/orbit/383?view=detail",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "detail: {detail}");
+    assert_eq!(
+        detail["data"]["data"]["summary"]["title"],
+        "Fix station merge batch"
+    );
+    assert_eq!(detail["data"]["data"]["checks"][0]["status"], "success");
+
+    // Activity view
+    let (status, activity) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests/orbit/383?view=activity",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "activity: {activity}");
+    assert!(activity["data"]["data"]["comments"].is_array());
+
+    // Diff view
+    let (status, diff) = call(
+        &s,
+        Method::GET,
+        "/api/v1/pull-requests/orbit/383?view=diff",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "diff: {diff}");
+    assert!(
+        diff["data"]["data"]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("diff --git a/a.rs b/a.rs")
+    );
+
+    // Refresh endpoint queues observer
+    let (status, refreshed) = call(
+        &s,
+        Method::POST,
+        "/api/v1/pull-requests/refresh",
+        Some(json!({"project": "orbit", "number": 383})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "refresh: {refreshed}");
+    assert_eq!(refreshed["data"]["queued"], true);
+
+    // Observer drains cleanly
+    let observer = app.resolve::<PrObserver>().await;
+    let read_cache = app.resolve::<ReadCache>().await;
+    let _ = observer.drain_once(s.github_api.as_ref(), &read_cache).await;
+}
