@@ -425,7 +425,7 @@ async fn oauth_pkce_state_node_grants_and_pr_write_guards_work(app: Application)
         profile_id: 7,
         github_login: "nckrtl",
         github_user_id: 4242,
-        avatar_url: Some("https://avatars.githubusercontent.com/u/4242".into()),
+        avatar_url: Some("https://avatars.githubusercontent.com/u/4242"),
         access_token: "ghu_live_token_1",
         access_token_expires_at: Some(now + TimeDelta::hours(8)),
         refresh_token: Some("ghr_refresh_1"),

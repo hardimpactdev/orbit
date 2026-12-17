@@ -201,6 +201,7 @@ jobs:
           sparse-checkout: |
             /conn/apps/server/
             /contracts/gateway-operations/
+            /contracts/github-pr/
             /contracts/target-notices/
             /conn/apps/gpui/icons/Conn.icns
           sparse-checkout-cone-mode: false

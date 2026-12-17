@@ -130,6 +130,7 @@ jobs:
           sparse-checkout: |
             /conn/apps/server/
             /contracts/gateway-operations/
+            /contracts/github-pr/
             /contracts/target-notices/
           sparse-checkout-cone-mode: false
 

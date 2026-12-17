@@ -655,6 +655,7 @@ GROUP_WINDOW_DAYS = 7
 STATION_INPUT_PATHS = (
     "conn/apps/server",
     "contracts/gateway-operations",
+    "contracts/github-pr",
     "contracts/target-notices",
     ".github/workflows/station-linux-build.yml",
 )

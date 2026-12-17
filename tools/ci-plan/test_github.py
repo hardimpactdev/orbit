@@ -1422,10 +1422,10 @@ class StationProtectedChecksTests(unittest.TestCase):
         station_tree = "c1" * 20
         mid_tree = "c2" * 20
 
-        def bind_inputs(queue, tree_sha, *, server="s1", gw_ops="g1", notices="n1", wf="w1"):
+        def bind_inputs(queue, tree_sha, *, server="s1", gw_ops="g1", github_pr="p1", notices="n1", wf="w1"):
             conn_t = f"conn-{server}"
             apps_t = f"apps-{server}"
-            contracts_t = f"contracts-{gw_ops}-{notices}"
+            contracts_t = f"contracts-{gw_ops}-{github_pr}-{notices}"
             gh_t = f"gh-{wf}"
             wfs_t = f"wfs-{wf}"
             queue.trees[tree_sha] = [
@@ -1437,6 +1437,7 @@ class StationProtectedChecksTests(unittest.TestCase):
             queue.trees[apps_t] = [{"path": "server", "sha": server}]
             queue.trees[contracts_t] = [
                 {"path": "gateway-operations", "sha": gw_ops},
+                {"path": "github-pr", "sha": github_pr},
                 {"path": "target-notices", "sha": notices},
             ]
             queue.trees[gh_t] = [{"path": "workflows", "sha": wfs_t}]

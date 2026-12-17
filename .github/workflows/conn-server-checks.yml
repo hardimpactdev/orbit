@@ -159,6 +159,7 @@ jobs:
             /.github/workflows/
             /conn/apps/server/
             /contracts/gateway-operations/
+            /contracts/github-pr/
             /contracts/target-notices/
             /docs/openapi.json
           sparse-checkout-cone-mode: false
