@@ -17,3 +17,4 @@ pub mod conn_relay;
 pub mod dependencies;
 #[cfg(target_os = "linux")]
 pub mod scaleset_runner;
+pub mod task_check;

@@ -88,6 +88,17 @@ pub(super) fn foreign_state(name: &str, id: u64) -> bool {
         .is_some_and(|n| n != id)
 }
 
+/// The non-secret variables [`unit`] sets for the server, which `tasks.check` gives its command too. The model key reaches
+/// the server only through the drop-in's `EnvironmentFile`, never through these.
+pub(super) fn check_environment() -> [(&'static str, String); 4] {
+    [
+        ("HOME", HOME.to_owned()),
+        ("XDG_RUNTIME_DIR", format!("/run/user/{AGENT_UID}")),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE", "true".to_owned()),
+        ("CARGO_BUILD_JOBS", CARGO_BUILD_JOBS.to_string()),
+    ]
+}
+
 /// What the Gateway sends for the Instance's server.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Conn {
@@ -1415,5 +1426,22 @@ mod tests {
             LEGACY_BINARY
         );
         fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn the_check_environment_is_the_units_own_and_holds_no_secret() {
+        let u = unit(&roles::tests::settings("orbit"), 12, &conn());
+        for (key, value) in check_environment() {
+            assert!(!key.contains("KEY") && !key.contains("TOKEN"), "{key}");
+            assert!(
+                u.lines()
+                    .any(|line| line == format!("Environment={key}={value}")),
+                "{key} in {u}"
+            );
+        }
+        assert!(
+            !u.contains("EnvironmentFile"),
+            "the model key stays in the drop-in"
+        );
     }
 }
