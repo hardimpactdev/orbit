@@ -1201,19 +1201,15 @@ fn update_required_refusal(instance: &str, entry: &Value, model: &str) -> Option
 }
 
 /// TS `assertProjectWorktree`: an `existing_worktree` launch binds only one of the project's
-/// git worktrees (its root among them), never any folder on the host.
+/// git worktrees (its root among them), never any folder on the host. The engine's launch
+/// applies the same rule for every client; this check answers first with the MCP hint.
 async fn assert_project_worktree(root: &str, worktree_path: &str) -> Result<(), ToolError> {
-    let real = |path: std::path::PathBuf| async move {
-        tokio::fs::canonicalize(&path).await.unwrap_or(path)
-    };
-    let mut worktrees = Vec::new();
-    for worktree in conn_vcs::worktree::list_worktrees(std::path::Path::new(root))
-        .await
-        .unwrap_or_default()
+    if !conn_vcs::worktree::is_project_worktree(
+        std::path::Path::new(root),
+        std::path::Path::new(worktree_path),
+    )
+    .await
     {
-        worktrees.push(real(worktree.path).await);
-    }
-    if worktree_path.is_empty() || !worktrees.contains(&real(worktree_path.into()).await) {
         return Err(fail(
             "invalid_request",
             "worktreePath must be one of the project's git worktrees. conn_worktree_list shows them.",

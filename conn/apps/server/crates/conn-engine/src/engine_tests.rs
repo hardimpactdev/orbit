@@ -43,6 +43,9 @@ mod request_order;
 #[path = "engine_tests/restart_background.rs"]
 mod restart_background;
 
+#[path = "engine_tests/existing_worktree.rs"]
+mod existing_worktree;
+
 const ROOT: &str = "/tmp/conn-engine-project";
 
 struct TempDb(PathBuf);
@@ -6147,6 +6150,78 @@ fn in_worktree(mut input: Value) -> Value {
     input
 }
 
+/// Runs `git` in `dir` with a fixed identity and no hooks or signing.
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// A git repository at `dir` on `main` with one commit, as its canonical path.
+fn git_repo(dir: &Path) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    git_in(dir, &["init", "-q", "-b", "main"]);
+    git_in(dir, &["commit", "-q", "--allow-empty", "-m", "init"]);
+    std::fs::canonicalize(dir).unwrap()
+}
+
+/// A linked worktree of `root` at `path` on a new branch named after its folder.
+fn worktree_add(root: &Path, path: &Path) -> PathBuf {
+    let branch = path.file_name().unwrap().to_str().unwrap();
+    git_in(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            branch,
+            path.to_str().unwrap(),
+        ],
+    );
+    std::fs::canonicalize(path).unwrap()
+}
+
+/// Moves `project` to `root`, as a client's `project.update` does.
+async fn point_project_at(engine: &SqliteEngine, project: &str, root: &Path) {
+    call(
+        engine,
+        "projects.mutate",
+        json!({"type": "project.update", "projectId": project, "workspaceRoot": root}),
+    )
+    .await
+    .unwrap();
+}
+
+/// The project's root as a git repository at `<db>/repo`, with linked worktrees `names` under
+/// `<db>`: the checkouts an `existing_worktree` launch may bind.
+async fn project_checkouts(engine: &SqliteEngine, db: &TempDb, names: &[&str]) -> Vec<PathBuf> {
+    let root = git_repo(&db.0.join("repo"));
+    point_project_at(engine, &project_id(), &root).await;
+    names
+        .iter()
+        .map(|name| worktree_add(&root, &db.0.join(name)))
+        .collect()
+}
+
 fn launch_refusal(result: Result<Value, EngineError<Value>>) -> String {
     match result {
         Err(EngineError::Rejected(error)) => error["message"].as_str().unwrap().to_owned(),
@@ -6401,8 +6476,8 @@ async fn a_receipt_without_an_owner_replays_for_no_thread() {
 async fn a_reused_thread_runs_in_the_launch_checkout() {
     let db = TempDb::new("launch-reuse-checkout");
     let (engine, _) = open(&db);
-    let (a, b) = (db.0.join("checkout-a"), db.0.join("checkout-b"));
-    std::fs::create_dir_all(&b).unwrap();
+    let checkouts = project_checkouts(&engine, &db, &["checkout-a", "checkout-b"]).await;
+    let (a, b) = (checkouts[0].clone(), checkouts[1].clone());
     let mut thread = create("t-ck", "c-ck");
     thread["worktreePath"] = json!(a.to_string_lossy());
     dispatch(&engine, thread).await;
@@ -6536,8 +6611,10 @@ async fn a_replay_returns_no_projection_from_another_project() {
     let scratch = call(&engine, "projects.ensureScratch", json!({}))
         .await
         .unwrap();
-    let folder = db.0.join("home/scratch/2026-11-23-moved");
-    std::fs::create_dir_all(&folder).unwrap();
+    // The thread's own folder is a git worktree of the No project's folder, so the launch
+    // binds one of that project's checkouts.
+    let scratch_root = git_repo(&db.0.join("home/scratch"));
+    let folder = worktree_add(&scratch_root, &scratch_root.join("2026-11-23-moved"));
     let mut input = launch_input("l-moved", "t-moved", "hi");
     input["projectId"] = scratch["projectId"].clone();
     input["workspaceStrategy"] = json!({"type": "existing_worktree",
@@ -6580,13 +6657,14 @@ async fn a_rebound_checkout_refuses_the_first_message() {
     let db = TempDb::new("launch-rebound");
     let host = Arc::new(LaunchHost::default());
     let engine = launch_engine(&db, &host);
+    let checkouts = project_checkouts(&engine, &db, &["checkout-a", "checkout-b"]).await;
     dispatch(&engine, create("t-rb", "c-rb")).await;
     let checkout = |input: &mut Value, path: &std::path::Path| {
         input["workspaceStrategy"] =
             json!({"type": "existing_worktree", "worktreePath": path.to_string_lossy()});
     };
     let mut first = with_attachment(reused(launch_input("l-rb-a", "t-rb", "hi")));
-    checkout(&mut first, &db.0.join("checkout-a"));
+    checkout(&mut first, &checkouts[0]);
     host.hold_claim.store(1, Ordering::SeqCst);
     let launch = engine.launch_thread(first);
     tokio::pin!(launch);
@@ -6595,7 +6673,7 @@ async fn a_rebound_checkout_refuses_the_first_message() {
         () = host.reached.notified() => {}
     }
     let mut second = without_message(reused(launch_input("l-rb-b", "t-rb", "hi")));
-    checkout(&mut second, &db.0.join("checkout-b"));
+    checkout(&mut second, &checkouts[1]);
     engine.launch_thread(second).await.unwrap();
     host.release.notify_one();
     assert_eq!(
@@ -6674,7 +6752,8 @@ async fn a_stray_message_id_does_not_change_admission() {
 async fn a_split_launch_replay_keeps_its_claimed_checkout() {
     let db = TempDb::new("launch-split-checkout");
     let (engine, _) = open(&db);
-    let (a, b) = (db.0.join("checkout-a"), db.0.join("checkout-b"));
+    let checkouts = project_checkouts(&engine, &db, &["checkout-a", "checkout-b"]).await;
+    let (a, b) = (checkouts[0].clone(), checkouts[1].clone());
     // An older build's create-only claim, in checkout A.
     let mut old = create("t-split", "l-split");
     old["worktreePath"] = json!(a.to_string_lossy());

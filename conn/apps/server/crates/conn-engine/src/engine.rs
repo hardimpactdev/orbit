@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -209,6 +209,10 @@ pub struct SqliteEngine {
 
 /// T3's `maxAttempts` for an effect, here for the host's cleanup of a closed thread.
 const CLOSE_ATTEMPTS: u32 = 5;
+
+/// Why an `existing_worktree` launch is refused: its path is not one of the project's git
+/// worktrees.
+const UNMANAGED_WORKTREE: &str = "worktreePath must be one of the project's git worktrees.";
 
 /// What a second open of a store that a live engine holds gets.
 pub const STORE_IN_USE: &str = "store in use: another engine has this database open";
@@ -2015,6 +2019,37 @@ impl Inner {
         })
     }
 
+    /// TS `assertProjectWorktree`, for every client: an `existing_worktree` launch binds only
+    /// one of its project's git worktrees, the root among them. It runs before the launch
+    /// makes, claims or rebinds anything, on a retry too, since the path is what the thread
+    /// binds.
+    async fn refuse_unmanaged_worktree(&self, input: &Value) -> Result<(), (String, bool)> {
+        let project_id = input["projectId"].as_str().unwrap_or_default().to_owned();
+        let root = self
+            .db(move |store| -> Result<Option<String>, String> {
+                let tx = store.tx()?;
+                let project = tx.project(&project_id);
+                tx.rollback();
+                Ok(project?.and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)))
+            })
+            .await
+            .map_err(|e| (e, true))?;
+        let path = input["workspaceStrategy"]["worktreePath"]
+            .as_str()
+            .unwrap_or_default();
+        let managed = match &root {
+            Some(root) => {
+                conn_vcs::worktree::is_project_worktree(Path::new(root), Path::new(path)).await
+            }
+            None => false,
+        };
+        if managed {
+            Ok(())
+        } else {
+            Err((UNMANAGED_WORKTREE.to_owned(), false))
+        }
+    }
+
     /// T3's `replayCommandReceipt`, before the launch makes anything: a receipt proves
     /// execution only for the thread it was recorded against.
     async fn refuse_receipt_for_other_thread(
@@ -2116,6 +2151,7 @@ impl Inner {
             }
             Some("root") => (strategy["branch"].clone(), Value::Null),
             Some("existing_worktree") => {
+                self.refuse_unmanaged_worktree(&input).await?;
                 (strategy["branch"].clone(), strategy["worktreePath"].clone())
             }
             // The worktree is made before the thread exists, so the launch answers once it is
