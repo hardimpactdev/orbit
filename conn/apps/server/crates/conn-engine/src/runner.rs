@@ -63,6 +63,10 @@ pub(crate) struct LiveThread {
     /// The folder the session works in. Kept here: archiving deletes the session rows while a
     /// session a fresh run moved aside still runs (worktree cleanup must not remove it).
     pub(crate) cwd: Option<String>,
+    /// For a thread bound to its own folder: the identity (device, inode) of the directory the
+    /// session started in. A folder renamed away and made again at the same path is another
+    /// directory; the session does not continue there.
+    folder_identity: Mutex<Option<(u64, u64)>>,
     /// `backgroundTasksEndWithProcess`: releasing the session clears its threads' rosters.
     background_tasks_end_with_process: bool,
     /// The agent tools this session got; revoked when its process ends
@@ -1071,6 +1075,7 @@ impl Inner {
                     .unwrap_or_default()
                     .to_owned(),
                 cwd: provider_session["cwd"].as_str().map(str::to_owned),
+                folder_identity: Mutex::new(None),
                 background_tasks_end_with_process: opened.background_tasks_end_with_process,
                 tools,
                 loaded_key: Mutex::new(None),
@@ -1336,8 +1341,10 @@ impl Inner {
         if let Some(worktree) = context.worktree.take() {
             self.ensure_worktree(worktree).await?;
         }
+        let mut folder_identity = None;
         if let Some(folder) = &context.folder {
             crate::directory::verify_folder_async(folder.clone()).await?;
+            folder_identity = crate::directory::folder_identity_async(folder.clone()).await;
         }
         // For a brand-new thread (no historical native conversation to auto-resume), capture
         // the missing baseline in parallel with read-only session open while holding `lease`,
@@ -1494,7 +1501,10 @@ impl Inner {
                 || live.instance != instance
                 || context.fresh
                 || context.leaves_side_conversation
+                || lock(&live.folder_identity).is_some_and(|seen| Some(seen) != folder_identity)
             {
+                // A bound folder replaced at its path is another directory: the warm process
+                // still works in the old one, so it ends and a new session opens at the path.
                 self.close_session(thread_id).await;
             }
         }
@@ -1520,6 +1530,10 @@ impl Inner {
             }
         };
 
+        // The directory the session works in, the first time it serves this bound folder.
+        if let Some(identity) = folder_identity {
+            lock(&live.folder_identity).get_or_insert(identity);
+        }
         // A warm session must still sit in the bound folder itself.
         if let Some(folder) = &context.folder
             && live.cwd.as_deref() != Some(folder.as_str())

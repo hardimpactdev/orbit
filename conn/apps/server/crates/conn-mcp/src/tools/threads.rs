@@ -875,10 +875,32 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
         resolve_interaction_mode(&limits.interaction_mode, str_arg(args, "interactionMode"))?;
     // `root`, `existing_worktree` and `worktree` go to the engine's launch, which makes a new
     // worktree through the server's host before the thread exists.
-    let strategy = args
-        .get("workspaceStrategy")
-        .cloned()
-        .unwrap_or_else(|| json!({"type": "root"}));
+    let strategy = match local_bound_parent(cx, args).await? {
+        // A subagent of a thread bound to its own folder works in that folder (Phase 2G-3):
+        // the engine checks the folder and its switch as for any folder launch.
+        Some(folder) => match args.get("workspaceStrategy") {
+            None => json!({"type": "existing_folder", "folderPath": folder}),
+            Some(strategy)
+                if strategy["type"] == "existing_folder"
+                    && strategy["folderPath"] == folder.as_str() =>
+            {
+                strategy.clone()
+            }
+            Some(_) => {
+                return Err(fail(
+                    "invalid_request",
+                    format!(
+                        "A subagent of a thread bound to the folder {folder} works in that \
+                         folder. Omit workspaceStrategy."
+                    ),
+                ));
+            }
+        },
+        None => args
+            .get("workspaceStrategy")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "root"})),
+    };
     let mut input = json!({
         "commandId": command_id,
         "threadId": command_id,
@@ -925,6 +947,38 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
         "runId": run.map_or(Value::Null, |r| r["id"].clone()),
         "status": run.map_or(Value::Null, |r| r["status"].clone()),
     }))
+}
+
+/// The folder of the local thread a launch names as its parent (`delegatedFrom` in this
+/// environment), when that thread is bound to its own folder. A binding that is not a usable
+/// path still binds: its folder is then empty, and the engine refuses the launch.
+async fn local_bound_parent(cx: &Cx<'_>, args: &Args) -> Result<Option<String>, ToolError> {
+    let Some(from) = args
+        .get("delegatedFrom")
+        .filter(|from| from.is_object())
+        .and_then(|from| from_json::<OrchestrationV2LinkedSender>(from.clone()).ok())
+    else {
+        return Ok(None);
+    };
+    if from.environment_id != cx.config().environment_id {
+        return Ok(None);
+    }
+    let parent = match cx.projection(&from.thread_id).await {
+        Ok(parent) => parent,
+        Err(ToolError::Failure {
+            code: "thread_not_found",
+            ..
+        }) => return Ok(None),
+        Err(other) => return Err(other),
+    };
+    Ok(
+        conn_engine::directory::is_bound(&parent["thread"]).then(|| {
+            parent["thread"][conn_engine::directory::FOLDER_FIELD]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        }),
+    )
 }
 
 /// Whether a launch under `command_id` would make a thread or a run. A launch the engine

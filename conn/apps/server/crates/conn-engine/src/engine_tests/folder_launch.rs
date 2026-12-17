@@ -821,3 +821,140 @@ async fn another_projects_folder_is_found_through_its_link() {
     )
     .await;
 }
+
+/// A retry or reuse of a bound thread with any other strategy is refused: its first message
+/// never runs anywhere but the thread's folder.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bound_thread_is_not_continued_by_another_strategy() {
+    let rig = Rig::new("retry-other-strategy");
+    let folder = rig.dir("work");
+    let (engine, provider) = rig.open(true);
+    accepted(&engine, without_message(rig.launch("l-idle", &folder))).await;
+    for (name, input) in [
+        ("root-retry", rig.root_launch("l-idle")),
+        ("root-reuse", reused(rig.root_launch("l-idle"))),
+    ] {
+        let text = refusal(&engine, input).await;
+        assert!(
+            text.contains("is bound to its own folder"),
+            "{name}: {text}"
+        );
+    }
+    let p = projection(&engine, "l-idle").await;
+    assert_bound(&p, &folder, &rig.project);
+    assert!(run_statuses(&p).is_empty(), "no run started");
+    assert_eq!(session_count(&provider), 0);
+}
+
+/// A bound parent delegates only into its folder: a request that names a checkout is refused
+/// and makes no child.
+#[tokio::test(flavor = "current_thread")]
+async fn a_bound_parent_refuses_a_delegation_that_names_a_checkout() {
+    let rig = Rig::new("child-checkout");
+    let folder = rig.dir("work");
+    let linked = worktree_add(&rig.root, &rig.base.join("project-linked"));
+    let (engine, provider) = rig.open(true);
+    accepted(&engine, rig.launch_with("t1", "hang", &folder)).await;
+    until_running(&engine, &provider, "t1").await;
+    let threads = thread_count(&engine).await;
+    for (id, strategy) in [
+        (
+            "d-tree",
+            json!({"type": "existing_worktree", "worktreePath": linked.to_string_lossy()}),
+        ),
+        ("d-root", json!({"type": "root"})),
+    ] {
+        let mut request = delegate(id, "do it", None);
+        request["workspaceStrategy"] = strategy;
+        let text = refused_dispatch(&engine, request).await;
+        assert!(
+            text.contains("delegates only into that folder"),
+            "{id}: {text}"
+        );
+        assert!(
+            engine
+                .get_thread_projection(format!("thread:delegated-task:{id}").into())
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(thread_count(&engine).await, threads, "no child thread");
+    assert_eq!(cwds(&provider).len(), 1);
+}
+
+/// A fork of a bound thread is a new directory-bound thread: it keeps the folder with the
+/// switch on, and is refused with the switch off or with the folder gone.
+#[tokio::test(flavor = "current_thread")]
+async fn a_fork_of_a_bound_thread_needs_the_switch_and_its_folder() {
+    let rig = Rig::new("fork");
+    let folder = rig.dir("work");
+    let fork = |id: &str, target: &str| {
+        json!({"type": "thread.fork", "commandId": id, "sourceThreadId": "l1",
+            "targetThreadId": target, "sourcePoint": {"type": "run", "runId": "run:l1:1"},
+            "createdBy": "user", "creationSource": "web"})
+    };
+    let (engine, _provider) = rig.open(true);
+    accepted(&engine, rig.launch("l1", &folder)).await;
+    run_to_end(&engine, "l1", "run:l1:1").await;
+    dispatch(&engine, fork("f-on", "t-on")).await;
+    assert_bound(&projection(&engine, "t-on").await, &folder, &rig.project);
+    engine.shutdown().await;
+    drop(engine);
+
+    let (engine, _provider) = rig.open(false);
+    let threads = thread_count(&engine).await;
+    let text = refused_dispatch(&engine, fork("f-off", "t-off")).await;
+    assert!(
+        text.contains("Launching a thread in an existing folder is turned off on this server."),
+        "{text}"
+    );
+    assert!(engine.get_thread_projection("t-off".into()).await.is_err());
+    assert_eq!(thread_count(&engine).await, threads);
+    engine.shutdown().await;
+    drop(engine);
+
+    let (engine, _provider) = rig.open(true);
+    std::fs::remove_dir_all(&folder).unwrap();
+    let text = refused_dispatch(&engine, fork("f-gone", "t-gone")).await;
+    assert!(text.contains("no longer exists"), "{text}");
+    assert!(engine.get_thread_projection("t-gone".into()).await.is_err());
+    assert_eq!(thread_count(&engine).await, threads);
+    assert!(!Path::new(&folder).exists());
+}
+
+/// A bound folder renamed away and made again at its path is another directory: the warm
+/// session ends and the next turn opens a new one there.
+#[tokio::test(flavor = "current_thread")]
+async fn a_replaced_folder_does_not_reuse_the_warm_session() {
+    let rig = Rig::new("replaced");
+    let folder = rig.dir("work");
+    let (engine, provider) = rig.open(true);
+    accepted(&engine, rig.launch("l1", &folder)).await;
+    run_to_end(&engine, "l1", "run:l1:1").await;
+    assert_eq!(session_count(&provider), 1);
+
+    // Same folder: the warm session serves the next turn.
+    dispatch(&engine, message("l1", "l1:same", "again")).await;
+    run_to_end(&engine, "l1", "run:l1:2").await;
+    assert_eq!(
+        session_count(&provider),
+        1,
+        "the warm session served the turn"
+    );
+
+    std::fs::rename(&folder, rig.path("moved")).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    dispatch(&engine, message("l1", "l1:new", "after replace")).await;
+    let p = run_to_end(&engine, "l1", "run:l1:3").await;
+    assert_eq!(
+        run_statuses(&p)[2],
+        ("run:l1:3".to_owned(), "completed".to_owned())
+    );
+    assert_eq!(
+        session_count(&provider),
+        2,
+        "a new session for the new directory"
+    );
+    assert_eq!(cwds(&provider), [json!(folder), json!(folder)]);
+    assert_bound(&p, &folder, &rig.project);
+}

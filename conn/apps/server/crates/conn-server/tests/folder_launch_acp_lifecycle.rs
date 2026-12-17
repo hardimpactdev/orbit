@@ -1,17 +1,33 @@
 //! Launching a thread in an existing folder (Phase 2G-3), with the REAL engine and the REAL
-//! Grok/ACP provider, over a controlled stand-in agent process. No agent CLI, no network, no
-//! account. Needs `node`; a test skips without it.
+//! ACP providers (Grok and Antigravity), over a controlled stand-in agent process. No agent
+//! CLI, no network, no account. Needs `node`; a test skips without it.
 //!
 //! The engine tests use a fake provider and the provider tests start one session. This file
 //! joins them: `Engine::launch_thread` with `{"type": "existing_folder", ...}` and
-//! `message.dispatch` drive the real `AcpProvider`, which starts the stand-in as its agent.
-//! The stand-in logs its own `process.cwd()` on every line, plus the method, the `cwd` of
-//! `session/new` and `session/load`, and the prompt text. Each test compares the logged
-//! folders with the bound folder byte for byte through the whole life of the thread: first
-//! turn, warm follow-up, cold resume on a reopened store, a removed folder, and a shared child.
+//! `message.dispatch` drive the real `AcpProvider` (Grok) or `AntigravityProvider`, which
+//! starts the stand-in as its agent. The stand-in logs its own `process.cwd()` on every line,
+//! plus the method, the `cwd` of `session/new`, `session/load` and `session/resume`, and the
+//! prompt text. Each test compares the logged folders with the bound folder byte for byte
+//! through the whole life of the thread: first turn, a launch retry, a warm follow-up, cold
+//! resume on a reopened store, a removed folder, and a shared child.
 //!
-//! The stand-in advertises `loadSession` only, so a saved conversation comes back through
-//! `session/load`. It never needs a network or a vendor login.
+//! Every scenario runs for three agents, each in its own module so test names stay distinct:
+//!
+//! - `grok`: the agent offers `loadSession`, so a saved conversation comes back through
+//!   `session/load`. Grok opens `session/new` when its process starts.
+//! - `antigravity_resume`: the agent offers `sessionCapabilities.resume` (as `agy` does), so a
+//!   saved conversation comes back through `session/resume`. Antigravity opens `session/new`
+//!   lazily, when the engine asks for the thread, and a cold start sends none.
+//! - `antigravity_load`: Antigravity over an agent that offers `loadSession` only, so the
+//!   saved conversation comes back through `session/load`.
+//!
+//! The stand-in never needs a network or a vendor login.
+
+#![expect(
+    clippy::unwrap_used,
+    clippy::missing_assert_message,
+    reason = "integration test harness"
+)]
 
 use std::{
     path::{Path, PathBuf},
@@ -23,7 +39,7 @@ use std::{
 use conn_contract::{ThreadId, from_json, to_json};
 use conn_engine::{Engine, EngineConfig, EngineError, ProjectConfig, SqliteEngine};
 use conn_provider::Provider;
-use conn_provider_acp::{AcpConfig, AcpProvider, GROK};
+use conn_provider_acp::{AcpConfig, AcpProvider, AntigravityConfig, AntigravityProvider, GROK};
 use serde_json::{Value, json};
 
 /// The text that keeps a stand-in turn open until the engine cancels it.
@@ -33,7 +49,8 @@ const CHILD_TASK: &str = "child-task-marker";
 
 /// A stand-in ACP agent. Every log line holds the process id and the process folder
 /// (`process.cwd()`). Each process owns one session id, so a new process never owns a saved
-/// one. A prompt holding [`HOLD`] stays open until `session/cancel`.
+/// one. A prompt holding [`HOLD`] stays open until `session/cancel`. The agent capabilities
+/// come from the test (`__CAPS__`).
 const STAND_IN: &str = r#"#!/usr/bin/env node
 const fs = require("node:fs");
 const LOG = __LOG__;
@@ -58,7 +75,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
         sessionId: msg.params?.sessionId ?? null, text });
   let result = {};
   if (msg.method === "initialize")
-    result = { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+    result = { protocolVersion: 1, agentCapabilities: __CAPS__ };
   else if (msg.method === "session/new") result = { sessionId };
   else if (msg.method === "session/prompt") {
     if (text.includes("__HOLD__")) { held.push(msg.id); return; }
@@ -72,6 +89,81 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", (l
 });
 process.stdin.on("end", () => process.exit(0));
 "#;
+
+/// Which real provider runs, and what its stand-in agent offers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Agent {
+    /// Grok over an agent that offers `loadSession`.
+    Grok,
+    /// Antigravity over an agent that offers `session/resume` (and `loadSession`).
+    Antigravity,
+    /// Antigravity over an agent that offers `loadSession` only.
+    AntigravityLoad,
+}
+
+impl Agent {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Grok => "grok",
+            Self::Antigravity => "agy-resume",
+            Self::AntigravityLoad => "agy-load",
+        }
+    }
+
+    /// The provider instance id of the selection.
+    fn instance(self) -> &'static str {
+        match self {
+            Self::Grok => "grok",
+            Self::Antigravity | Self::AntigravityLoad => "antigravity",
+        }
+    }
+
+    /// The default model of each flavor, so no model switch goes out.
+    fn model(self) -> &'static str {
+        match self {
+            Self::Grok => "grok-build",
+            Self::Antigravity | Self::AntigravityLoad => "antigravity-default",
+        }
+    }
+
+    /// The executable name. `grok` is a provider CLI name, so the spawn guard needs the
+    /// stand-in to sit under the temp folder, as it does.
+    fn binary(self) -> &'static str {
+        match self {
+            Self::Grok => "grok",
+            Self::Antigravity | Self::AntigravityLoad => "agy",
+        }
+    }
+
+    /// The `agentCapabilities` of `initialize`, as JavaScript text.
+    fn capabilities(self) -> &'static str {
+        match self {
+            Self::Grok | Self::AntigravityLoad => r#"{ loadSession: true }"#,
+            Self::Antigravity => r#"{ loadSession: true, sessionCapabilities: { resume: {} } }"#,
+        }
+    }
+
+    /// The method that brings a saved conversation back on a cold start.
+    fn resume_method(self) -> &'static str {
+        match self {
+            Self::Antigravity => "session/resume",
+            Self::Grok | Self::AntigravityLoad => "session/load",
+        }
+    }
+
+    /// The method a cold start must not use.
+    fn other_resume_method(self) -> &'static str {
+        match self {
+            Self::Antigravity => "session/load",
+            Self::Grok | Self::AntigravityLoad => "session/resume",
+        }
+    }
+
+    /// Antigravity opens `session/new` when the engine asks for the thread, not at start.
+    fn lazy_session_new(self) -> bool {
+        self != Self::Grok
+    }
+}
 
 fn node_available() -> bool {
     Command::new("node")
@@ -135,6 +227,7 @@ fn worktree_add(root: &Path, path: &Path) -> PathBuf {
 /// the engine store. `open` makes a new engine and a new provider on the same store, so a
 /// second call is a server restart. Removed on drop.
 struct Rig {
+    agent: Agent,
     base: PathBuf,
     root: PathBuf,
     binary: PathBuf,
@@ -143,27 +236,28 @@ struct Rig {
 }
 
 impl Rig {
-    fn new(name: &str) -> Self {
+    fn new(agent: Agent, name: &str) -> Self {
         let base = std::env::temp_dir().join(format!(
-            "conn-folder-engine-acp-{name}-{}",
+            "conn-folder-engine-acp-{}-{name}-{}",
+            agent.label(),
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let base = std::fs::canonicalize(&base).unwrap();
         let root = git_repo(&base.join("project"));
-        // The executable is named `grok`, a provider CLI name, so the spawn guard needs the
-        // stand-in to sit under the temp folder, as it does.
         let bin = base.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let binary = bin.join("grok");
+        let binary = bin.join(agent.binary());
         let log = bin.join("agent.log");
         let script = STAND_IN
             .replace("__LOG__", &serde_json::to_string(&log).unwrap())
+            .replace("__CAPS__", agent.capabilities())
             .replace("__HOLD__", HOLD);
         conn_support::test_util::executable(&binary, &script).unwrap();
         Self {
             project: SqliteEngine::project_id_for(&root.to_string_lossy()),
+            agent,
             base,
             root,
             binary,
@@ -171,24 +265,48 @@ impl Rig {
         }
     }
 
-    /// An engine with the folder-launch switch on, over the real Grok/ACP provider that
-    /// starts the stand-in.
+    /// The real provider of the rig's agent, over the stand-in. Antigravity keeps its profile
+    /// in a state folder of its own below the rig.
+    fn provider(&self) -> Arc<dyn Provider> {
+        match self.agent {
+            Agent::Grok => Arc::new(AcpProvider::new(
+                "grok".into(),
+                &GROK,
+                AcpConfig {
+                    binary: self.binary.display().to_string(),
+                    ..AcpConfig::default()
+                },
+            )),
+            Agent::Antigravity | Agent::AntigravityLoad => {
+                Arc::new(AntigravityProvider::for_instance(
+                    "antigravity".into(),
+                    AntigravityConfig {
+                        state_dir: self.base.join("state"),
+                        attachments_dir: None,
+                        self_command: Some("/conn-server".into()),
+                        model_manifest: Default::default(),
+                        status_notifier: Default::default(),
+                        tool_results: None,
+                    },
+                    Some(&json!({
+                        "enabled": true,
+                        "config": {"binaryPath": self.binary.display().to_string()},
+                    })),
+                ))
+            }
+        }
+    }
+
+    /// An engine with the folder-launch switch on, over the real provider that starts the
+    /// stand-in.
     fn open(&self) -> SqliteEngine {
-        let provider: Arc<dyn Provider> = Arc::new(AcpProvider::new(
-            "grok".into(),
-            &GROK,
-            AcpConfig {
-                binary: self.binary.display().to_string(),
-                ..AcpConfig::default()
-            },
-        ));
         let mut config = EngineConfig::new(self.base.join("engine.sqlite"));
         config.home = Some(self.base.join("home"));
         config.projects = vec![ProjectConfig {
             title: "Project".into(),
             workspace_root: self.root.to_string_lossy().into_owned(),
         }];
-        config.providers = vec![provider];
+        config.providers = vec![self.provider()];
         config.folder_launch = true;
         SqliteEngine::open(config).expect("the engine opens")
     }
@@ -210,11 +328,16 @@ impl Rig {
             .to_owned()
     }
 
+    /// The model selection of the rig's agent.
+    fn selection(&self) -> Value {
+        json!({"instanceId": self.agent.instance(), "model": self.agent.model()})
+    }
+
     /// A launch of thread `id` (also its command id) into `folder`, as a client sends it.
     fn launch(&self, id: &str, text: &str, folder: &str) -> Value {
         json!({
             "commandId": id, "threadId": id, "projectId": self.project, "title": "Launched",
-            "modelSelection": {"instanceId": "grok", "model": "grok-build"},
+            "modelSelection": self.selection(),
             "runtimeMode": "full-access", "interactionMode": "default",
             "workspaceStrategy": {"type": "existing_folder", "folderPath": folder},
             "initialMessage": {"messageId": format!("m-{id}"), "text": text, "attachments": []},
@@ -321,8 +444,8 @@ fn same(value: &Value, folder: &str) -> bool {
     value.as_str().map(str::as_bytes) == Some(folder.as_bytes())
 }
 
-/// Every log line of `seen` has the agent's process folder `folder`, and every `session/new`
-/// and `session/load` names it. The lines must not be empty.
+/// Every log line of `seen` has the agent's process folder `folder`, and every `session/new`,
+/// `session/load` and `session/resume` names it. The lines must not be empty.
 fn assert_all_in(seen: &[Value], folder: &str, label: &str) {
     assert!(!seen.is_empty(), "{label}: the agent logged nothing");
     for entry in seen {
@@ -331,7 +454,10 @@ fn assert_all_in(seen: &[Value], folder: &str, label: &str) {
             "{label}: the agent's process folder is {}, not {folder}: {entry}",
             entry["processCwd"]
         );
-        if entry["method"] == "session/new" || entry["method"] == "session/load" {
+        if ["session/new", "session/load", "session/resume"]
+            .iter()
+            .any(|method| entry["method"] == *method)
+        {
             assert!(
                 same(&entry["cwd"], folder),
                 "{label}: {} cwd is {}, not {folder}",
@@ -368,9 +494,11 @@ fn assert_bound(p: &Value, folder: &str, project: &str) {
     assert_eq!(p["thread"]["projectId"], json!(project), "launch project");
 }
 
-/// The whole life of one launch into `folder`: the first turn, a follow-up on the warm session,
-/// and a cold resume on a reopened store. The agent's own folder is `folder` at every step.
+/// The whole life of one launch into `folder`: the first turn, a retry of the launch, a
+/// follow-up on the warm session, and a cold resume on a reopened store. The agent's own
+/// folder is `folder` at every step.
 async fn lifecycle(rig: &Rig, id: &str, folder: &str) {
+    let agent = rig.agent;
     let (run1, run2, run3) = (
         format!("run:{id}:1"),
         format!("run:{id}:2"),
@@ -380,7 +508,8 @@ async fn lifecycle(rig: &Rig, id: &str, folder: &str) {
     // First turn: a new agent process starts in the folder and opens its session there.
     let mark = rig.mark();
     let engine = rig.open();
-    let launched = accepted(&engine, rig.launch(id, "hi first", folder)).await;
+    let input = rig.launch(id, "hi first", folder);
+    let launched = accepted(&engine, input.clone()).await;
     assert_eq!(launched["threadId"], id);
     let p = wait_run(&engine, id, &run1, "completed").await;
     assert_bound(&p, folder, &rig.project);
@@ -389,12 +518,49 @@ async fn lifecycle(rig: &Rig, id: &str, folder: &str) {
     let starts = of_kind(&seen, "start");
     assert_eq!(starts.len(), 1, "{id}: one agent process: {seen:?}");
     assert_eq!(requests(&seen, "session/new").len(), 1, "{id}: {seen:?}");
-    assert!(requests(&seen, "session/load").is_empty(), "{id}: {seen:?}");
+    for method in ["session/load", "session/resume"] {
+        assert!(requests(&seen, method).is_empty(), "{id}: {seen:?}");
+    }
     assert!(
         !prompts_with(&seen, "hi first").is_empty(),
         "{id}: the first prompt reached the agent: {seen:?}"
     );
     let first_pid = starts[0]["pid"].clone();
+
+    // The same launch again (a client retry) replays: no second thread or run, and the agent
+    // sees nothing: no process, no session, no prompt.
+    let threads = shell_threads(&engine).await.as_array().unwrap().len();
+    let mark = rig.mark();
+    let again = accepted(&engine, input).await;
+    assert_eq!(again["threadId"], id, "{id}: the retry names the thread");
+    let p = projection(&engine, id).await;
+    assert_eq!(
+        p["runs"].as_array().map(Vec::len),
+        Some(1),
+        "{id}: a retry makes no second run: {p}"
+    );
+    assert_bound(&p, folder, &rig.project);
+    assert_eq!(
+        shell_threads(&engine).await.as_array().unwrap().len(),
+        threads,
+        "{id}: a retry makes no thread"
+    );
+    let seen = rig.since(mark);
+    assert!(
+        of_kind(&seen, "start").is_empty(),
+        "{id}: the retry started a process: {seen:?}"
+    );
+    for method in [
+        "session/new",
+        "session/load",
+        "session/resume",
+        "session/prompt",
+    ] {
+        assert!(
+            requests(&seen, method).is_empty(),
+            "{id}: the retry sent {method}: {seen:?}"
+        );
+    }
 
     // Follow-up on the same, warm session: no new process, no new session, still in the folder.
     let mark = rig.mark();
@@ -407,10 +573,12 @@ async fn lifecycle(rig: &Rig, id: &str, folder: &str) {
         of_kind(&seen, "start").is_empty(),
         "{id}: the warm turn started a process: {seen:?}"
     );
-    assert!(
-        requests(&seen, "session/new").is_empty() && requests(&seen, "session/load").is_empty(),
-        "{id}: the warm turn opened a session: {seen:?}"
-    );
+    for method in ["session/new", "session/load", "session/resume"] {
+        assert!(
+            requests(&seen, method).is_empty(),
+            "{id}: the warm turn sent {method}: {seen:?}"
+        );
+    }
     assert!(
         !prompts_with(&seen, "again warm").is_empty(),
         "{id}: the warm prompt reached the agent: {seen:?}"
@@ -429,17 +597,29 @@ async fn lifecycle(rig: &Rig, id: &str, folder: &str) {
     let starts = of_kind(&seen, "start");
     assert_eq!(starts.len(), 1, "{id}: a new agent process: {seen:?}");
     assert_ne!(starts[0]["pid"], first_pid, "{id}: not the first process");
-    // The adapter opens its process session, then loads the saved conversation into it.
+    // The saved conversation comes back once, by the method the agent offers, and by no other.
+    let method = agent.resume_method();
     assert_eq!(
-        requests(&seen, "session/load").len(),
+        requests(&seen, method).len(),
         1,
-        "{id}: the saved conversation is loaded once: {seen:?}"
+        "{id}: the saved conversation comes back through {method} once: {seen:?}"
     );
-    for load in requests(&seen, "session/load") {
+    assert!(
+        requests(&seen, agent.other_resume_method()).is_empty(),
+        "{id}: the cold start used the wrong method: {seen:?}"
+    );
+    for load in requests(&seen, method) {
         assert_eq!(
             load["sessionId"].as_str(),
             Some(format!("stub-session-{first_pid}").as_str()),
-            "{id}: the cold start loads the saved conversation"
+            "{id}: the cold start names the saved conversation"
+        );
+    }
+    if agent.lazy_session_new() {
+        // Antigravity opens `session/new` only for a thread with no saved conversation.
+        assert!(
+            requests(&seen, "session/new").is_empty(),
+            "{id}: a cold start made a new session: {seen:?}"
         );
     }
     assert!(
@@ -453,13 +633,12 @@ async fn lifecycle(rig: &Rig, id: &str, folder: &str) {
 
 /// A plain folder, then a second plain folder, on one store: each thread's agent runs in its
 /// own folder through every phase, and the project root gains nothing.
-#[tokio::test(flavor = "current_thread")]
-async fn two_plain_folders_each_run_the_real_agent_in_their_own_folder() {
+async fn two_plain_folders(agent: Agent) {
     if !node_available() {
         eprintln!("skipped: no node");
         return;
     }
-    let rig = Rig::new("two-plain");
+    let rig = Rig::new(agent, "two-plain");
     let (a, b) = (rig.dir("plain/a"), rig.dir("plain/b"));
     assert_ne!(a, b);
     lifecycle(&rig, "l-a", &a).await;
@@ -474,13 +653,12 @@ async fn two_plain_folders_each_run_the_real_agent_in_their_own_folder() {
 
 /// A folder nested inside a Git repository: the agent runs in the nested folder, not in the
 /// repository root, and the repository gains no worktree.
-#[tokio::test(flavor = "current_thread")]
-async fn a_folder_nested_in_a_git_repository_runs_the_real_agent_there() {
+async fn nested_git_folder(agent: Agent) {
     if !node_available() {
         eprintln!("skipped: no node");
         return;
     }
-    let rig = Rig::new("nested-git");
+    let rig = Rig::new(agent, "nested-git");
     let outer = git_repo(Path::new(&rig.dir("outer")));
     let nested = rig.dir("outer/sub/inner");
     assert_ne!(nested, outer.to_str().unwrap());
@@ -492,13 +670,12 @@ async fn a_folder_nested_in_a_git_repository_runs_the_real_agent_there() {
 
 /// An existing `git worktree add` worktree of the project binds as a folder: the agent runs in
 /// the worktree, the thread stores `folderPath` and no `worktreePath`, and no worktree is made.
-#[tokio::test(flavor = "current_thread")]
-async fn an_existing_worktree_runs_the_real_agent_in_that_worktree() {
+async fn existing_worktree(agent: Agent) {
     if !node_available() {
         eprintln!("skipped: no node");
         return;
     }
-    let rig = Rig::new("worktree");
+    let rig = Rig::new(agent, "worktree");
     let linked = worktree_add(&rig.root, &rig.base.join("project-linked"));
     let before = git_in(&rig.root, &["worktree", "list", "--porcelain"]);
     lifecycle(&rig, "l-linked", linked.to_str().unwrap()).await;
@@ -510,13 +687,12 @@ async fn an_existing_worktree_runs_the_real_agent_in_that_worktree() {
 
 /// A missing target is refused before anything starts: no thread, no run, no folder, and the
 /// agent is never started (the log gains nothing), before and after a valid launch.
-#[tokio::test(flavor = "current_thread")]
-async fn a_missing_target_is_refused_and_starts_no_agent() {
+async fn missing_target(agent: Agent) {
     if !node_available() {
         eprintln!("skipped: no node");
         return;
     }
-    let rig = Rig::new("missing");
+    let rig = Rig::new(agent, "missing");
     let missing = rig.path("not/there/yet");
     let engine = rig.open();
 
@@ -569,13 +745,12 @@ async fn a_missing_target_is_refused_and_starts_no_agent() {
 /// A folder removed after a valid launch stops the next turn on the warm session and after a
 /// restart. The saved binding stays, the agent logs nothing new (no process, no session, no
 /// prompt) and the folder is not made again.
-#[tokio::test(flavor = "current_thread")]
-async fn a_removed_folder_stops_warm_and_cold_turns_before_the_agent_starts() {
+async fn removed_folder(agent: Agent) {
     if !node_available() {
         eprintln!("skipped: no node");
         return;
     }
-    let rig = Rig::new("removed");
+    let rig = Rig::new(agent, "removed");
     let folder = rig.dir("work");
     let engine = rig.open();
     accepted(&engine, rig.launch("l1", "hi", &folder)).await;
@@ -618,13 +793,12 @@ async fn a_removed_folder_stops_warm_and_cold_turns_before_the_agent_starts() {
 /// A shared child of a running bound thread inherits the folder: its own agent process starts
 /// there, opens its session there and gets the child's task there. The parent stays open on a
 /// held prompt (the stand-in holds a turn that holds the marker until cancelled).
-#[tokio::test(flavor = "current_thread")]
-async fn a_shared_child_runs_its_own_real_agent_in_the_parent_folder() {
+async fn shared_child(agent: Agent) {
     if !node_available() {
         eprintln!("skipped: no node");
         return;
     }
-    let rig = Rig::new("child");
+    let rig = Rig::new(agent, "child");
     let folder = rig.dir("work");
     let engine = rig.open();
     accepted(&engine, rig.launch("t1", HOLD, &folder)).await;
@@ -648,7 +822,7 @@ async fn a_shared_child_runs_its_own_real_agent_in_the_parent_folder() {
             "type": "delegated_task.request", "commandId": "d1", "parentThreadId": "t1",
             "parentRunId": "run:t1:1", "parentNodeId": "node:run:t1:1:root", "task": CHILD_TASK,
             "title": "Helper",
-            "modelSelection": {"instanceId": "grok", "model": "grok-build"},
+            "modelSelection": rig.selection(),
             "runtimeMode": "full-access", "interactionMode": "default",
             "createdBy": "agent", "creationSource": "mcp",
         }),
@@ -683,3 +857,50 @@ async fn a_shared_child_runs_its_own_real_agent_in_the_parent_folder() {
     // provider's agents stop with it.
     drop(engine);
 }
+
+/// The same scenarios for each agent, in a module of its own: `grok::…`,
+/// `antigravity_resume::…` and `antigravity_load::…`.
+macro_rules! scenarios {
+    ($module:ident, $agent:expr) => {
+        mod $module {
+            use super::{
+                Agent, existing_worktree, missing_target, nested_git_folder, removed_folder,
+                shared_child, two_plain_folders,
+            };
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn two_plain_folders_each_run_the_real_agent_in_their_own_folder() {
+                two_plain_folders($agent).await;
+            }
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn a_folder_nested_in_a_git_repository_runs_the_real_agent_there() {
+                nested_git_folder($agent).await;
+            }
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn an_existing_worktree_runs_the_real_agent_in_that_worktree() {
+                existing_worktree($agent).await;
+            }
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn a_missing_target_is_refused_and_starts_no_agent() {
+                missing_target($agent).await;
+            }
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn a_removed_folder_stops_warm_and_cold_turns_before_the_agent_starts() {
+                removed_folder($agent).await;
+            }
+
+            #[tokio::test(flavor = "current_thread")]
+            async fn a_shared_child_runs_its_own_real_agent_in_the_parent_folder() {
+                shared_child($agent).await;
+            }
+        }
+    };
+}
+
+scenarios!(grok, Agent::Grok);
+scenarios!(antigravity_resume, Agent::Antigravity);
+scenarios!(antigravity_load, Agent::AntigravityLoad);

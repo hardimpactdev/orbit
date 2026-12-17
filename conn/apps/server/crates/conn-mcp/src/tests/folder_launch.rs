@@ -552,3 +552,49 @@ async fn conflicting_choices_are_refused_and_make_nothing() {
     assert_eq!(entries(&x), ["keep.txt"]);
     assert_eq!(entries(&other), other_files);
 }
+
+/// 9. A bound agent's own subagent launch (`conn_thread_launch` with a local `delegatedFrom`)
+/// works in the parent's folder: with no strategy it inherits it, and any other strategy is
+/// refused before a thread or checkout is made.
+#[tokio::test(flavor = "current_thread")]
+async fn a_subagent_launch_of_a_bound_parent_works_in_its_folder() {
+    let host = Arc::new(CountingHost::default());
+    let r = rig(
+        "subagent-launch",
+        true,
+        Some(host.clone() as Arc<dyn conn_engine::EngineHost>),
+    );
+    let f = &r.f;
+    let x = make_folder(f, "subagent-x");
+    let xs = text(&x);
+    let parent = bound_parent(&r, &xs).await;
+    let from = json!({"environmentId": "env-test", "threadId": parent, "title": "Folder"});
+    let mut agent = Client::open(&f.service, parent_caller(&parent)).await;
+    let before = thread_count(f).await;
+    for (key, strategy) in [
+        ("sub-root", json!({"type": "root"})),
+        ("sub-tree", json!({"type": "worktree", "baseRef": "main"})),
+    ] {
+        let mut args = launch_args(&xs, key, Some("child"));
+        args["workspaceStrategy"] = strategy;
+        args["delegatedFrom"] = from.clone();
+        let (_, message) = agent.failure("conn_thread_launch", args).await;
+        assert!(message.contains("works in that folder"), "{key}: {message}");
+    }
+    assert_eq!(
+        thread_count(f).await,
+        before,
+        "no thread for a refused launch"
+    );
+    assert_eq!(host.provisions.load(Ordering::SeqCst), 0, "no checkout");
+
+    let mut args = launch_args(&xs, "sub-inherit", Some("child"));
+    args.as_object_mut().unwrap().remove("workspaceStrategy");
+    args["delegatedFrom"] = from;
+    let launched = agent.ok("conn_thread_launch", args).await;
+    let child = launched["threadId"].as_str().unwrap().to_owned();
+    let thread = thread_of(f, &child).await;
+    assert_eq!(thread["folderPath"], json!(xs), "{thread}");
+    assert!(thread["worktreePath"].is_null(), "{thread}");
+    assert_all_cwd(&policies(&r.provider, 2).await, &xs);
+}

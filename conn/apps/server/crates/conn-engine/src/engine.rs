@@ -1282,18 +1282,22 @@ impl Inner {
     /// checkout after the command. Either way the checkout runs no setup script: the child's
     /// run waits in `preparing` while `/mcp` runs it (`prepared-run.release`). A command
     /// already accepted makes nothing: its child keeps the first checkout.
-    /// A shared child of a thread bound to its own folder is a new directory-bound thread
-    /// (Phase 2G-3): the folder-launch switch must be on and the parent's folder must still be
-    /// exactly where its binding says, before the child or its run is written. A retry of an
-    /// accepted request replays without the check.
+    /// A shared child or a fork of a thread bound to its own folder is a new directory-bound
+    /// thread (Phase 2G-3): the folder-launch switch must be on and the parent's folder must
+    /// still be exactly where its binding says, before the new thread or its run is written. A
+    /// retry of an accepted request replays without the check.
     async fn admit_bound_child(&self, command: &Value) -> Result<(), DispatchError> {
-        if command["type"] != "delegated_task.request"
-            || command["workspaceStrategy"]["type"] == "worktree"
-        {
-            return Ok(());
-        }
+        let parent_field = match command["type"].as_str() {
+            Some("delegated_task.request")
+                if command["workspaceStrategy"]["type"] != "worktree" =>
+            {
+                "parentThreadId"
+            }
+            Some("thread.fork") => "sourceThreadId",
+            _ => return Ok(()),
+        };
         let id = command["commandId"].as_str().unwrap_or_default().to_owned();
-        let parent_id = command["parentThreadId"]
+        let parent_id = command[parent_field]
             .as_str()
             .unwrap_or_default()
             .to_owned();
@@ -1311,6 +1315,15 @@ impl Inner {
         let Some(parent) = parent else {
             return Ok(());
         };
+        // Its child works in the same folder: a request for another checkout is refused, never
+        // ignored.
+        if !command["workspaceStrategy"].is_null() {
+            return Err(DispatchError::Rejected(
+                "A thread bound to its own folder delegates only into that folder. Omit the \
+                 workspace strategy."
+                    .to_owned(),
+            ));
+        }
         if !self.folder_launch {
             return Err(DispatchError::Rejected(
                 crate::directory::FOLDER_LAUNCH_OFF.to_owned(),
@@ -2289,6 +2302,29 @@ impl Inner {
                 false,
             ));
         }
+        // A thread that already exists under this id (a retry, or a reuse) keeps its folder
+        // binding: only an `existing_folder` launch naming that same folder may continue it.
+        let id = thread_id.clone();
+        let stored_folder = self
+            .db(move |store| -> Result<Option<Value>, String> {
+                let tx = store.tx()?;
+                let thread = tx.thread(&id);
+                tx.rollback();
+                Ok(thread?
+                    .filter(crate::directory::is_bound)
+                    .map(|t| t[crate::directory::FOLDER_FIELD].clone()))
+            })
+            .await
+            .map_err(|e| (e, true))?;
+        if stored_folder.is_some() && strategy["type"] != "existing_folder" {
+            return Err((
+                format!(
+                    "Thread {thread_id} is bound to its own folder. A launch retry must name \
+                     that folder with existing_folder."
+                ),
+                false,
+            ));
+        }
         let mut provisioned = None;
         let mut launch_folder = None;
         let (branch, worktree_path) = match strategy["type"].as_str() {
@@ -2333,18 +2369,16 @@ impl Inner {
                 // A retry replays the thread it made: it must still name that thread's folder,
                 // or its first message would run in a folder the caller did not choose now.
                 let id = thread_id.clone();
-                let stored = self
-                    .db(move |store| -> Result<Option<Value>, String> {
+                let existing = self
+                    .db(move |store| -> Result<bool, String> {
                         let tx = store.tx()?;
                         let thread = tx.thread(&id);
                         tx.rollback();
-                        Ok(thread?.map(|t| t[crate::directory::FOLDER_FIELD].clone()))
+                        Ok(thread?.is_some())
                     })
                     .await
                     .map_err(|e| (e, true))?;
-                if let Some(stored) = stored
-                    && stored != json!(folder)
-                {
+                if existing && stored_folder != Some(json!(folder)) {
                     return Err((
                         format!(
                             "Thread {thread_id} is not bound to the folder {folder}. A launch \

@@ -165,6 +165,11 @@ pub fn verify_folder(path: &str) -> Result<(), String> {
     if std::fs::read_dir(path).is_err() {
         return gone("is not accessible");
     }
+    // Listing needs read permission, entering needs search permission: a path through the
+    // folder resolves only when a process may enter it, as a provider must.
+    if std::fs::metadata(Path::new(path).join(".")).is_err() {
+        return gone("is not accessible");
+    }
     Ok(())
 }
 
@@ -226,7 +231,11 @@ pub fn canonical_destination(path: &str) -> Result<String, String> {
         Ok(_) => return Err(refuse_destination(path, "is not a directory")),
         Err(_) => return Err(refuse_destination(path, "is not accessible")),
     }
-    if std::fs::read_dir(canonical).is_err() {
+    // Listing needs read permission and entering needs search permission; a provider must
+    // do both.
+    if std::fs::read_dir(canonical).is_err()
+        || std::fs::metadata(Path::new(canonical).join(".")).is_err()
+    {
         return Err(refuse_destination(path, "is not accessible"));
     }
     check_form(canonical)
@@ -240,6 +249,27 @@ pub async fn canonical_destination_async(path: String) -> Result<String, String>
     tokio::task::spawn_blocking(move || canonical_destination(&path))
         .await
         .unwrap_or_else(|_| Err("The folder check stopped.".to_owned()))
+}
+
+/// The identity (device, inode) of the directory at `path`, on a blocking thread; `None` when
+/// it cannot be read or the platform has none. A folder renamed away and made again at the same
+/// path gets another identity.
+pub async fn folder_identity_async(path: String) -> Option<(u64, u64)> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path).ok().map(|m| (m.dev(), m.ino()))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// The refusal for a consumer that does not serve bound threads yet (terminals, Files,
@@ -476,6 +506,38 @@ mod tests {
             return;
         }
         assert_refused(canonical_destination(&locked), &locked, "is not accessible");
+    }
+
+    /// A folder that can be listed but not entered (mode 0444) is refused at launch and on
+    /// every later use.
+    #[cfg(unix)]
+    #[test]
+    fn destination_refuses_a_dir_that_cannot_be_entered() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let sandbox = Sandbox::new("no-search");
+        let shut = sandbox.mkdir("shut");
+        let stored = canonical_destination(&shut).expect("an open folder is accepted");
+        let _restore = Restore(shut.clone());
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o444)).expect("chmod 444");
+        if std::fs::metadata(Path::new(&shut).join(".")).is_ok() {
+            // Running as root: the mode does not stop entering, so nothing to prove.
+            return;
+        }
+        assert!(
+            std::fs::read_dir(&shut).is_ok(),
+            "the folder can still be listed"
+        );
+        assert_refused(canonical_destination(&shut), &shut, "is not accessible");
+        let later = verify_folder(&stored).expect_err("a saved binding stops too");
+        assert!(later.contains("is not accessible"), "{later}");
     }
 
     #[tokio::test]

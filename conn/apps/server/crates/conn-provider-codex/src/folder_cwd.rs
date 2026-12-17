@@ -6,6 +6,11 @@
 //! `config/read` and `turn/start`. So the stand-in records the `cwd` of every request, and
 //! these tests compare it with the folder byte for byte. The stand-in also records its own
 //! process folder; no test asserts it, because the adapter does not set it.
+//!
+//! The stand-in acts as a worker host: on every `turn/start` it starts a worker process
+//! (`/bin/sh -c 'echo $$; pwd -P'`) with its current directory set to the `cwd` it received. It
+//! logs the folder the worker reports and the worker's process id. A test then observes a
+//! controlled process that really entered the folder, not only a string on the wire.
 
 use std::path::{Path, PathBuf};
 
@@ -19,36 +24,51 @@ use serde_json::{Value, json};
 use crate::{CodexConfig, CodexProvider};
 
 /// A stand-in `codex app-server`. It logs one JSON line per start and per request, and runs
-/// every turn to its end.
+/// every turn to its end. On every `turn/start` it also starts a worker process in the `cwd` it
+/// received, and logs the folder that worker reports (`pwd -P`) and the worker's process id.
 const STAND_IN: &str = r#"#!/usr/bin/env node
 const fs = require("node:fs");
+const cp = require("node:child_process");
 const LOG = __LOG__;
 const log = (entry) => fs.appendFileSync(LOG, `${JSON.stringify({ pid: process.pid, ...entry })}\n`);
 const write = (o) => process.stdout.write(`${JSON.stringify(o)}\n`);
-const thread = { id: "thr-fake", createdAt: 0, updatedAt: 0 };
-const answers = {
-  initialize: { userAgent: "fake-codex/0.0.0" },
-  "thread/start": { thread, model: "m" },
-  "thread/resume": { thread, model: "m" },
-  "config/read": { config: {} },
+const worker = (cwd) => {
+  if (typeof cwd !== "string") return { cwd: null, error: "turn/start carried no cwd" };
+  const r = cp.spawnSync("/bin/sh", ["-c", "echo $$; pwd -P"], { cwd, encoding: "utf8" });
+  if (r.error || r.status !== 0) return { cwd: null, error: String(r.error ?? r.stderr) };
+  const [workerPid, dir] = r.stdout.split("\n");
+  return { cwd: dir, workerPid: Number(workerPid) };
 };
+let threads = 0;
+let turns = 0;
+const thread = (id) => ({ id, createdAt: 0, updatedAt: 0 });
 log({ kind: "start", processCwd: process.cwd(), argv: process.argv.slice(2) });
 require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
   let msg;
   try { msg = JSON.parse(line); } catch { return; }
   if (msg.method === undefined) return;
-  log({ kind: "request", method: msg.method, cwd: msg.params?.cwd ?? null });
+  const params = msg.params ?? {};
+  log({ kind: "request", method: msg.method, cwd: params.cwd ?? null, threadId: params.threadId ?? null });
   if (msg.id === undefined) return;
   if (msg.method === "turn/start") {
-    const turn = { id: "turn-1", status: "inProgress", items: [], startedAt: null };
-    write({ id: msg.id, result: { turn } });
-    write({ method: "item/completed", params: { threadId: "thr-fake", turnId: "turn-1",
-      item: { type: "agentMessage", id: "m-1", text: "ok", phase: "final_answer" } } });
-    write({ method: "turn/completed", params: { threadId: "thr-fake",
-      turn: { id: "turn-1", status: "completed", completedAt: 3 } } });
+    turns += 1;
+    const turnId = `turn-${process.pid}-${turns}`;
+    log({ kind: "worker", threadId: params.threadId ?? null, ...worker(params.cwd) });
+    write({ id: msg.id, result: { turn: { id: turnId, status: "inProgress", items: [], startedAt: null } } });
+    write({ method: "item/completed", params: { threadId: params.threadId, turnId,
+      item: { type: "agentMessage", id: `m-${process.pid}-${turns}`, text: "ok", phase: "final_answer" } } });
+    write({ method: "turn/completed", params: { threadId: params.threadId,
+      turn: { id: turnId, status: "completed", completedAt: 3 } } });
     return;
   }
-  write({ id: msg.id, result: answers[msg.method] ?? {} });
+  let result = {};
+  if (msg.method === "initialize") result = { userAgent: "fake-codex/0.0.0" };
+  else if (msg.method === "thread/start") {
+    threads += 1;
+    result = { thread: thread(`thr-${process.pid}-${threads}`), model: "m" };
+  } else if (msg.method === "thread/resume") result = { thread: thread(params.threadId), model: "m" };
+  else if (msg.method === "config/read") result = { config: {} };
+  write({ id: msg.id, result });
 });
 process.stdin.on("end", () => process.exit(0));
 "#;
@@ -252,6 +272,41 @@ fn assert_folder(entries: &[Value], method: &str, folder: &str, label: &str) {
     }
 }
 
+/// The stand-in started one worker per `turn/start`, and each worker's own folder (`pwd -P`)
+/// equals `folder` byte for byte. A worker is a process of its own, not the app-server.
+fn assert_workers(entries: &[Value], folder: &str, turns: usize, label: &str) {
+    assert_eq!(
+        cwds(entries, "turn/start").len(),
+        turns,
+        "{label}: turn/start count: {entries:?}"
+    );
+    let workers: Vec<&Value> = entries.iter().filter(|e| e["kind"] == "worker").collect();
+    assert_eq!(
+        workers.len(),
+        turns,
+        "{label}: one worker per turn: {entries:?}"
+    );
+    for worker in workers {
+        assert!(
+            worker["error"].is_null(),
+            "{label}: the worker did not start in the folder: {worker}"
+        );
+        assert_eq!(
+            worker["cwd"].as_str().map(str::as_bytes),
+            Some(folder.as_bytes()),
+            "{label}: the worker's own folder"
+        );
+        assert!(
+            worker["workerPid"].as_u64().is_some_and(|pid| pid > 0),
+            "{label}: a worker process ran: {worker}"
+        );
+        assert_ne!(
+            worker["workerPid"], worker["pid"],
+            "{label}: the worker is not the app-server"
+        );
+    }
+}
+
 /// A fresh session start: `thread/start`, then a turn (`config/read`, `turn/start`).
 #[tokio::test(flavor = "current_thread")]
 async fn a_fresh_codex_start_carries_the_bound_folder_as_cwd() {
@@ -282,6 +337,7 @@ async fn a_fresh_codex_start_carries_the_bound_folder_as_cwd() {
             cwds(&seen, "thread/resume").is_empty(),
             "{label}: a fresh start does not resume: {seen:?}"
         );
+        assert_workers(&seen, folder, 1, label);
     }
 }
 
@@ -332,6 +388,15 @@ async fn a_cold_codex_resume_carries_the_bound_folder_as_cwd() {
                 .skip(second_start)
                 .any(|e| e["kind"] == "request" && e["method"] == "thread/resume"),
             "{label}: the new process got thread/resume: {seen:?}"
+        );
+        // The only turn ran in the second process, after the resume: its worker is in the folder.
+        assert_workers(&seen, folder, 1, label);
+        let second_pid = &seen[second_start]["pid"];
+        assert!(
+            seen.iter()
+                .filter(|e| e["kind"] == "worker")
+                .all(|e| e["pid"] == *second_pid),
+            "{label}: the worker came from the new app-server: {seen:?}"
         );
     }
 }
