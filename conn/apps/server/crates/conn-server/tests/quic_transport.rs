@@ -892,37 +892,39 @@ struct ObservedExit {
     at: Instant,
 }
 
-/// Stream 0 reader: forwards every `Exit` with the instant the client observed it. When the
+/// One reply the Stream 0 reader saw. The reader forwards every frame and never judges it, so
+/// the test task reports an unexpected reply instead of losing it to a reader panic.
+#[derive(Debug)]
+enum UrgentReply {
+    Exit(ObservedExit),
+    Pong(u64),
+    Other(ServerFrame),
+}
+
+type UrgentRead = Result<UrgentReply, quinn::ReadExactError>;
+
+/// Stream 0 reader: forwards every reply with the instant the client observed it. When the
 /// stream ends it forwards the read error, so a wait that is cut short names the close code.
 fn spawn_urgent_exit_reader(
     mut recv: quinn::RecvStream,
-) -> (
-    mpsc::Receiver<Result<ObservedExit, quinn::ReadExactError>>,
-    tokio::task::JoinHandle<()>,
-) {
+) -> (mpsc::Receiver<UrgentRead>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(64);
     let task = tokio::spawn(async move {
         loop {
-            let frame = match try_read_framed(&mut recv).await {
-                Ok(frame) => frame,
-                Err(error) => {
-                    let _ = tx.send(Err(error)).await;
-                    return;
-                }
-            };
-            let ServerFrame::Exit {
-                request_id: WireRequestId::Number(id),
-                exit,
-            } = frame
-            else {
-                panic!("unexpected frame on the urgent stream: {frame:?}");
-            };
-            let observed = ObservedExit {
-                id,
-                exit,
-                at: Instant::now(),
-            };
-            if tx.send(Ok(observed)).await.is_err() {
+            let read = try_read_framed(&mut recv).await.map(|frame| match frame {
+                ServerFrame::Exit {
+                    request_id: WireRequestId::Number(id),
+                    exit,
+                } => UrgentReply::Exit(ObservedExit {
+                    id,
+                    exit,
+                    at: Instant::now(),
+                }),
+                ServerFrame::Pong { nonce } => UrgentReply::Pong(nonce),
+                other => UrgentReply::Other(other),
+            });
+            let ended = read.is_err();
+            if tx.send(read).await.is_err() || ended {
                 return;
             }
         }
@@ -930,45 +932,169 @@ fn spawn_urgent_exit_reader(
     (rx, task)
 }
 
-/// Exits observed on Stream 0, looked up by request id in any arrival order.
+/// Ping nonce of the Stream 0 completion barrier.
+const HOL_BARRIER_NONCE: u64 = 0xB0B0;
+
+fn hol_stop_ids(count: usize) -> std::ops::Range<i64> {
+    HOL_STOP_FIRST_ID..HOL_STOP_FIRST_ID + count as i64
+}
+
+/// Exits observed on Stream 0, checked against the exact requests a test sends.
+///
+/// Each expected request may be answered once, across every read, including after its `Exit`
+/// was consumed. A reply for any other request, a second reply, or any other frame fails the
+/// test when it arrives. Results are kept in arrival order until consumed, so legitimate
+/// out-of-order Exits still pass.
 struct ExitLog {
-    rx: mpsc::Receiver<Result<ObservedExit, quinn::ReadExactError>>,
-    seen: Vec<ObservedExit>,
+    rx: mpsc::Receiver<UrgentRead>,
+    reader: Option<tokio::task::JoinHandle<()>>,
+    expected: std::collections::BTreeSet<i64>,
+    answered: std::collections::BTreeSet<i64>,
+    buffered: Vec<ObservedExit>,
+    barrier_reached: bool,
 }
 
 impl ExitLog {
-    fn new(rx: mpsc::Receiver<Result<ObservedExit, quinn::ReadExactError>>) -> Self {
+    fn new(
+        (rx, reader): (mpsc::Receiver<UrgentRead>, tokio::task::JoinHandle<()>),
+        expected: impl IntoIterator<Item = i64>,
+    ) -> Self {
         Self {
             rx,
-            seen: Vec::new(),
+            reader: Some(reader),
+            expected: expected.into_iter().collect(),
+            answered: std::collections::BTreeSet::new(),
+            buffered: Vec::new(),
+            barrier_reached: false,
         }
+    }
+
+    /// Checks one reply as it arrives.
+    fn accept(&mut self, read: UrgentRead) {
+        match read {
+            Ok(UrgentReply::Exit(exit)) => {
+                assert!(
+                    self.expected.contains(&exit.id),
+                    "unexpected Exit for request {} on Stream 0: {:?}",
+                    exit.id,
+                    exit.exit
+                );
+                assert!(
+                    self.answered.insert(exit.id),
+                    "second Exit for request {} on Stream 0: {:?}",
+                    exit.id,
+                    exit.exit
+                );
+                self.buffered.push(exit);
+            }
+            Ok(UrgentReply::Pong(HOL_BARRIER_NONCE)) if !self.barrier_reached => {
+                self.barrier_reached = true;
+            }
+            Ok(UrgentReply::Pong(nonce)) => panic!("unexpected Pong {nonce} on Stream 0"),
+            Ok(UrgentReply::Other(frame)) => panic!("unexpected frame on Stream 0: {frame:?}"),
+            Err(error) => panic!("Stream 0 closed early: {error:?}"),
+        }
+    }
+
+    /// Receives and checks the next reply, bounded by [`HOL_STEP`].
+    async fn receive(&mut self, waiting_for: &str) {
+        let read = tokio::time::timeout(HOL_STEP, self.rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no {waiting_for} on Stream 0 within {HOL_STEP:?}"));
+        match read {
+            Some(read) => self.accept(read),
+            None => self.reader_ended(waiting_for).await,
+        }
+    }
+
+    /// The reader stopped without forwarding a read error: report its panic.
+    async fn reader_ended(&mut self, waiting_for: &str) -> ! {
+        let reader = self.reader.take().expect("Stream 0 reader handle");
+        let joined = tokio::time::timeout(HOL_STEP, reader)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("Stream 0 reader hung while the test waited for {waiting_for}")
+            });
+        panic!("Stream 0 reader ended while the test waited for {waiting_for}: {joined:?}");
     }
 
     async fn wait(&mut self, id: i64) -> ObservedExit {
+        assert!(
+            self.expected.contains(&id),
+            "the test waits for unexpected request {id}"
+        );
         loop {
-            if let Some(pos) = self.seen.iter().position(|exit| exit.id == id) {
-                return self.seen.remove(pos);
+            if let Some(pos) = self.buffered.iter().position(|exit| exit.id == id) {
+                return self.buffered.remove(pos);
             }
-            let next = tokio::time::timeout(HOL_STEP, self.rx.recv())
-                .await
-                .unwrap_or_else(|_| panic!("no Exit for request {id} within {HOL_STEP:?}"))
-                .expect("urgent reader ended");
-            match next {
-                Ok(exit) => self.seen.push(exit),
-                Err(error) => panic!("Stream 0 closed before the Exit for request {id}: {error:?}"),
-            }
+            assert!(
+                !self.answered.contains(&id),
+                "the Exit for request {id} was already consumed"
+            );
+            self.receive(&format!("Exit for request {id}")).await;
         }
     }
 
-    /// Ids of every `Exit` the reader has already forwarded, without waiting.
+    /// Ids of the Exits received and not yet consumed, without waiting.
     fn ready_ids(&mut self) -> Vec<i64> {
-        while let Ok(next) = self.rx.try_recv() {
-            match next {
-                Ok(exit) => self.seen.push(exit),
-                Err(error) => panic!("Stream 0 closed early: {error:?}"),
+        loop {
+            match self.rx.try_recv() {
+                Ok(read) => self.accept(read),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    panic!("Stream 0 reader ended without a read error")
+                }
             }
         }
-        self.seen.iter().map(|exit| exit.id).collect()
+        self.buffered.iter().map(|exit| exit.id).collect()
+    }
+
+    /// Completion barrier on Stream 0. The server answers a Ping inline, behind every reply it
+    /// already wrote to Stream 0, so every such reply is checked before the Pong. After it, each
+    /// expected request must have exactly one consumed Exit and nothing may be left over.
+    async fn barrier(&mut self, urgent_tx: &mpsc::Sender<ClientFrame>) {
+        urgent_tx
+            .send(ClientFrame::Ping {
+                nonce: HOL_BARRIER_NONCE,
+            })
+            .await
+            .expect("queue Stream 0 barrier Ping");
+        while !self.barrier_reached {
+            self.receive("barrier Pong").await;
+        }
+        let leftovers: Vec<_> = self.buffered.iter().map(|exit| exit.id).collect();
+        assert!(
+            leftovers.is_empty(),
+            "Exits received but never consumed: {leftovers:?}"
+        );
+        assert_eq!(
+            self.answered, self.expected,
+            "every expected request must have exactly one Exit"
+        );
+    }
+
+    /// Closes the connection and drains the reader until it ends, so it can never block on a
+    /// full channel. Only the local close may end it; a late reply or another error fails.
+    async fn close_and_drain(mut self, conn: &quinn::Connection) {
+        conn.close(0u32.into(), b"done");
+        loop {
+            let read = tokio::time::timeout(HOL_STEP, self.rx.recv())
+                .await
+                .expect("Stream 0 reader ends after the local close");
+            match read {
+                None => break,
+                Some(Err(quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(
+                    quinn::ConnectionError::LocallyClosed,
+                )))) => {}
+                Some(Err(error)) => panic!("Stream 0 failed during teardown: {error:?}"),
+                Some(Ok(reply)) => panic!("late Stream 0 reply after the barrier: {reply:?}"),
+            }
+        }
+        let reader = self.reader.take().expect("Stream 0 reader handle");
+        tokio::time::timeout(HOL_STEP, reader)
+            .await
+            .expect("Stream 0 reader finishes")
+            .expect("Stream 0 reader");
     }
 }
 
@@ -1124,8 +1250,13 @@ async fn quic_stop_and_live_complete_while_a_bulk_frame_is_held_incomplete() {
     } = connect_three_streams(quic_addr, tls, &server.bearer).await;
 
     let (urgent_tx, urgent_writer) = spawn_urgent_writer(urgent_send);
-    let (exit_rx, urgent_reader) = spawn_urgent_exit_reader(urgent_recv);
-    let mut exits = ExitLog::new(exit_rx);
+    // Exactly these requests get an Exit: the subscription, the urgent Stops and the control.
+    let mut exits = ExitLog::new(
+        spawn_urgent_exit_reader(urgent_recv),
+        [HOL_SUBSCRIBE_ID, CONTROL_STOP_ID]
+            .into_iter()
+            .chain(hol_stop_ids(URGENT_STOPS)),
+    );
     let (mut acked, bulk_reader) = spawn_bulk_ack_reader(bulk_recv, HOL_BULK_CHUNKS);
 
     let blob = incompressible_bytes(HOL_BULK_CHUNK_BYTES, 42);
@@ -1253,13 +1384,13 @@ async fn quic_stop_and_live_complete_while_a_bulk_frame_is_held_incomplete() {
     );
 
     // Every required response is read: now finish Stream 0 and surface any writer or reader error.
+    exits.barrier(&urgent_tx).await;
     drop(urgent_tx);
     let _urgent_send = tokio::time::timeout(HOL_STEP, urgent_writer)
         .await
         .expect("urgent writer finishes")
         .expect("urgent writer");
-    conn.close(0u32.into(), b"done");
-    urgent_reader.await.expect("urgent reader");
+    exits.close_and_drain(&conn).await;
 }
 
 /// Split one binary WS message at the same offset as the QUIC payload. A second data
@@ -1673,8 +1804,11 @@ async fn quic_hol_round(server: &QuicTestServer, bulk_frames: &Arc<[Vec<u8>]>) -
 
     let quic_start = Instant::now();
     let (urgent_tx, urgent_writer) = spawn_urgent_writer(urgent_send);
-    let (exit_rx, urgent_reader) = spawn_urgent_exit_reader(urgent_recv);
-    let mut exits = ExitLog::new(exit_rx);
+    // Exactly these requests get an Exit: the subscription and one Stop per bulk chunk.
+    let mut exits = ExitLog::new(
+        spawn_urgent_exit_reader(urgent_recv),
+        std::iter::once(HOL_SUBSCRIBE_ID).chain(hol_stop_ids(HOL_BULK_CHUNKS)),
+    );
     let (_acked, bulk_reader) = spawn_bulk_ack_reader(bulk_recv, HOL_BULK_CHUNKS);
     let live_reader = spawn_live_reader(realtime_recv, "t-hol-quic", urgent_tx.clone());
     urgent_tx
@@ -1718,6 +1852,7 @@ async fn quic_hol_round(server: &QuicTestServer, bulk_frames: &Arc<[Vec<u8>]>) -
     let quic_subscribe_exit = exits.wait(HOL_SUBSCRIBE_ID).await;
     let total_ms = quic_start.elapsed().as_secs_f64() * 1e3;
     // Every required response, including the last BulkAck, is read: only now finish Stream 0.
+    exits.barrier(&urgent_tx).await;
     drop(urgent_tx);
     let _urgent_send = tokio::time::timeout(HOL_STEP, urgent_writer)
         .await
@@ -1754,8 +1889,7 @@ async fn quic_hol_round(server: &QuicTestServer, bulk_frames: &Arc<[Vec<u8>]>) -
         })
         .count();
 
-    quic_conn.close(0u32.into(), b"done");
-    urgent_reader.await.expect("quic urgent reader");
+    exits.close_and_drain(&quic_conn).await;
     HolRound {
         stop_ms,
         live_gaps_ms: quic_live_run.gaps_ms,
