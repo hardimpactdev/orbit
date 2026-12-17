@@ -447,6 +447,9 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         }),
         refresh_replicas: Some(orbit_gateway_instances::api::instances::replicas::refresh),
         retry_replicas: Some(orbit_gateway_instances::api::instances::replicas::retry_on),
+        retry_deferred_replicas: Some(
+            orbit_gateway_instances::api::instances::replicas::retry_deferred_all,
+        ),
         wake_auto_deploy: Some(|id, reason| {
             Box::pin(async move {
                 if let Ok(wake) = laravel::container::resolve::<AutoDeployWake>().await {

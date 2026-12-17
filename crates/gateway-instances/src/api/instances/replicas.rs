@@ -301,6 +301,16 @@ async fn enable_input(
     Ok(op)
 }
 
+/// Whether an active Gateway self-update or Node lifecycle/converge Operation on `source` or
+/// `destination` should defer an automatic replica refresh so it neither gets killed mid-stream
+/// by a Gateway restart (`operation.interrupted`) nor triggers `tool.agent_update_busy` on the
+/// source node. Deferred refreshes are woken automatically when the blocking Operation finishes.
+async fn rollout_blocks_replica(source: &str, destination: &str) -> db::Result<bool> {
+    Ok(db::has_running_gateway_release().await?
+        || db::has_running_node_operation(source).await?
+        || db::has_running_node_operation(destination).await?)
+}
+
 /// Called only after the deploy commits and releases its locks. Intent is re-read under the
 /// write transaction, so an operator disabling a destination always wins over a late wake.
 pub fn refresh(state: AppState, id: i64) {
@@ -327,6 +337,7 @@ async fn refresh_enabled(state: &AppState, id: i64) -> db::Result<()> {
             if !latest.enabled
                 || latest.source != i.node
                 || latest.revision == records::revision(id).await?
+                || rollout_blocks_replica(&i.node, &latest.destination).await?
             {
                 return Ok(None);
             }
@@ -357,24 +368,45 @@ const NODE_NOT_READY: &[&str] = &[
 /// default's current seed, whatever its failure.
 pub fn retry_all(state: AppState) {
     laravel::task::spawn(async move {
-        if let Err(e) = retry(&state, None).await {
+        if let Err(e) = retry_with(&state, None, true).await {
             tracing::error!(%e, "retry replica refreshes");
         }
     });
 }
 
-/// When `node` came online or newly reported its settings applied: starts a refresh again for each enabled replica
-/// with `node` as source or destination whose last refresh failed because a Node was not ready, or that missed a
-/// deployment.
+/// After a Gateway release finishes without a Linux fleet handover: wakes enabled replicas that
+/// missed a deployment or failed because a Node was not ready, without bypassing the readiness
+/// allowlist or repeated-timeout guard reserved for Gateway boot.
+pub fn retry_deferred_all(state: AppState) {
+    laravel::task::spawn(async move {
+        if let Err(e) = retry_with(&state, None, false).await {
+            tracing::error!(%e, "retry deferred replica refreshes");
+        }
+    });
+}
+
+/// When `node` came online, newly reported its settings applied, or finished a blocking Node
+/// Operation: starts a refresh again for each enabled replica with `node` as source or destination
+/// whose last refresh failed because a Node was not ready, or that missed a deployment.
 pub fn retry_on(state: AppState, node: String) {
     laravel::task::spawn(async move {
-        if let Err(e) = retry(&state, Some(&node)).await {
+        if let Err(e) = retry_with(&state, Some(&node), false).await {
             tracing::error!(%e, node, "retry replica refreshes");
         }
     });
 }
 
+#[cfg(test)]
 pub(crate) async fn retry(state: &AppState, node: Option<&str>) -> db::Result<()> {
+    retry_with(state, node, node.is_none()).await
+}
+
+#[cfg(test)]
+pub(crate) async fn retry_deferred(state: &AppState) -> db::Result<()> {
+    retry_with(state, None, false).await
+}
+
+async fn retry_with(state: &AppState, node: Option<&str>, startup: bool) -> db::Result<()> {
     for (id, destination) in records::enabled(node).await? {
         let result = db::transaction(async |_| {
             let Some(i) = db::instances::get(id).await?.filter(Instance::is_default) else {
@@ -391,24 +423,28 @@ pub(crate) async fn retry(state: &AppState, node: Option<&str>) -> db::Result<()
                 return Ok(None);
             }
             // A missed deployment always counts. Otherwise the last refresh is for the current seed: retry only one
-            // that did not verify, and on a Node signal only one that failed because a Node was not ready.
+            // that did not verify, and outside Gateway startup only one that failed because a Node was not ready.
             if row.revision == records::revision(id).await? {
                 let unready = op
                     .error_code
                     .as_deref()
                     .is_some_and(|c| NODE_NOT_READY.contains(&c));
-                // A transfer that a Node signal retried and that timed out again waits for a deployment or Gateway
-                // start: a flapping Node does not start a full transfer each time it returns.
+                // A transfer that a non-startup signal retried and that timed out again waits for a deployment or
+                // Gateway start: a flapping Node does not start a full transfer each time it returns.
                 let timed_out_again = op.input["retry"] == "node"
                     && op.error_code.as_deref() == Some("operation.timed_out");
                 if (op.status == db::Status::Succeeded && !row.invalid)
-                    || (node.is_some() && (!unready || timed_out_again))
+                    || (!startup && (!unready || timed_out_again))
                 {
                     return Ok(None);
                 }
             }
-            // Wait for the signal instead of recording a refresh that cannot succeed yet.
-            if !state.presence.is_online(&i.node) || !state.presence.is_online(&destination) {
+            // Wait for the signal instead of recording a refresh that cannot succeed yet, or that
+            // would collide with an active Gateway self-update or Node converge.
+            if !state.presence.is_online(&i.node)
+                || !state.presence.is_online(&destination)
+                || rollout_blocks_replica(&i.node, &destination).await?
+            {
                 return Ok(None);
             }
             let cluster = match eligible(state, &i, &destination, Uuid::nil()).await {
@@ -426,7 +462,7 @@ pub(crate) async fn retry(state: &AppState, node: Option<&str>) -> db::Result<()
             if settled_seed(&i).await.is_err() {
                 return Ok(None); // The deployment in flight refreshes it when it succeeds.
             }
-            enable_input(&i, &destination, cluster, node.is_some())
+            enable_input(&i, &destination, cluster, !startup)
                 .await
                 .map(Some)
         })

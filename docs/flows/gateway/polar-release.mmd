@@ -17,7 +17,7 @@ sequenceDiagram
   %%> Provenance verification:
   %%> - Requires a completed, successful latest run and latest attempt of `.github/workflows/ci.yml` triggered by a `push` to `refs/heads/main` on `hardimpactdev/orbit`
   %%> - Verifies hosted `Checks verdict` and hosted `Required checks` in the same `(run_id, run_attempt)`, with unique successful `'Authorize verified Polar build'` strictly after unique successful `'Verify every stage'`
-  %%> - Commits without the marker (absent or `skipped`) are ignored without error; malformed or invalid provenance is audited and skipped without pausing automation
+  %%> - Commits without a completed non-skipped marker (queued/in-progress runs, unfinished steps with `conclusion: null`, absent, or `skipped`) are ignored without error; malformed or invalid provenance is audited and skipped without pausing automation
   alt No affected commit, invalid provenance, or already superseded
     G-->>O: Idle or audited skip<br/>No Operation admitted · older open Polar release settles polar.superseded if a strictly newer commit exists
   else Verified Polar commit on first-parent main

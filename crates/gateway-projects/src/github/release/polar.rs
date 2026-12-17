@@ -640,6 +640,11 @@ impl PolarSource<'_> {
 
     async fn runs_polar_activity(&self, runs: &[WorkflowRun]) -> Result<bool> {
         for run in runs {
+            // In-progress or queued runs have not settled yet; never treat them as failed Polar
+            // authorizations or fetch their unfinished step list.
+            if run.status != "completed" {
+                continue;
+            }
             if self.run_polar_activity(run.id, run.run_attempt).await? {
                 return Ok(true);
             }
@@ -666,8 +671,12 @@ enum PolarIntent {
     Active,
 }
 
-/// Returns [`PolarIntent::Active`] when any `Required checks` job contains a non-skipped
-/// `'Authorize verified Polar build'` step (whether succeeded, failed, or duplicated).
+/// Returns [`PolarIntent::Active`] when any `Required checks` job contains a completed,
+/// non-skipped `'Authorize verified Polar build'` step (whether succeeded, failed, cancelled,
+/// or duplicated).
+///
+/// Queued or in-progress steps (`status != "completed"` or `conclusion == None`) have not
+/// evaluated their `if:` condition yet and must not be mistaken for Polar authorization intent.
 fn detect_polar_intent(jobs: &[WorkflowJob]) -> PolarIntent {
     for job in jobs {
         if job.name != REQUIRED_CHECKS_JOB_NAME {
@@ -675,7 +684,11 @@ fn detect_polar_intent(jobs: &[WorkflowJob]) -> PolarIntent {
         }
         for step in &job.steps {
             if step.name == AUTHORIZE_POLAR_STEP_NAME
-                && step.conclusion.as_deref() != Some("skipped")
+                && step.status == "completed"
+                && step
+                    .conclusion
+                    .as_deref()
+                    .is_some_and(|conclusion| conclusion != "skipped")
             {
                 return PolarIntent::Active;
             }
@@ -1385,6 +1398,224 @@ mod tests {
         assert!(matches!(
             evaluate_revalidation(superseded, SHA_OLD, 900, 1),
             PolarRevalidation::Superseded { newer_commit, .. } if newer_commit == SHA_NEW
+        ));
+    }
+
+    #[test]
+    fn detect_polar_intent_ignores_queued_in_progress_and_skipped_steps() {
+        let make_jobs = |status: &str, conclusion: Value| -> Vec<WorkflowJob> {
+            let steps = json!([
+                {
+                    "name": VERIFY_EVERY_STAGE_STEP_NAME,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "number": 2
+                },
+                {
+                    "name": AUTHORIZE_POLAR_STEP_NAME,
+                    "status": status,
+                    "conclusion": conclusion,
+                    "number": 3
+                }
+            ]);
+            serde_json::from_value(json!([required_job_json(910, 1, SHA_NEW, steps)]))
+                .expect("jobs")
+        };
+
+        // Unrelated queued/in-progress main runs have conclusion: null and status != completed.
+        assert!(matches!(
+            detect_polar_intent(&make_jobs("queued", Value::Null)),
+            PolarIntent::None
+        ));
+        assert!(matches!(
+            detect_polar_intent(&make_jobs("in_progress", Value::Null)),
+            PolarIntent::None
+        ));
+        assert!(matches!(
+            detect_polar_intent(&make_jobs("completed", Value::Null)),
+            PolarIntent::None
+        ));
+        assert!(matches!(
+            detect_polar_intent(&make_jobs("completed", json!("skipped"))),
+            PolarIntent::None
+        ));
+        // Completed non-skipped Polar steps still signal active Polar intent.
+        assert!(matches!(
+            detect_polar_intent(&make_jobs("completed", json!("success"))),
+            PolarIntent::Active
+        ));
+        assert!(matches!(
+            detect_polar_intent(&make_jobs("completed", json!("failure"))),
+            PolarIntent::Active
+        ));
+        assert!(matches!(
+            detect_polar_intent(&make_jobs("completed", json!("cancelled"))),
+            PolarIntent::Active
+        ));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn in_progress_unrelated_main_run_does_not_reject_active_polar_candidate() {
+        let mut run_new_in_progress = run_json(901, 51, 1, SHA_NEW);
+        run_new_in_progress["status"] = json!("in_progress");
+        run_new_in_progress["conclusion"] = Value::Null;
+        let run_old = run_json(900, 50, 1, SHA_OLD);
+
+        // Note: prevent_stray_requests also proves we do NOT even fetch jobs for the in-progress run.
+        let _http = client::fake()
+            .with(
+                "*/repos/hardimpactdev/orbit/commits?*",
+                json!([
+                    {"sha": SHA_NEW, "parents": [{"sha": SHA_OLD}]},
+                    {"sha": SHA_OLD, "parents": []}
+                ]),
+            )
+            .with(
+                "*/actions/workflows/ci.yml/runs?event=push&branch=main&per_page=100",
+                json!({"total_count": 2, "workflow_runs": [run_new_in_progress, run_old]}),
+            )
+            .with(
+                &format!("*/actions/workflows/ci.yml/runs?head_sha={SHA_NEW}*"),
+                json!({"total_count": 1, "workflow_runs": [run_new_in_progress]}),
+            )
+            .with(
+                &format!("*/actions/workflows/ci.yml/runs?head_sha={SHA_OLD}*"),
+                json!({"total_count": 1, "workflow_runs": [run_old]}),
+            )
+            .with("*/actions/runs/900", run_old.clone())
+            .with("*/actions/runs/900/attempts/1", run_old.clone())
+            .with(
+                "*/actions/runs/900/attempts/1/jobs?*",
+                json!({
+                    "total_count": 2,
+                    "jobs": [
+                        verdict_job_json(900, 1, SHA_OLD),
+                        required_job_json(900, 1, SHA_OLD, valid_polar_steps())
+                    ]
+                }),
+            )
+            .with(
+                &format!("*/commits/{SHA_OLD}/check-runs?*"),
+                json!({
+                    "total_count": 1,
+                    "check_runs": [{
+                        "name": DEFAULT_CHECK,
+                        "app": {"slug": "github-actions"},
+                        "head_sha": SHA_OLD,
+                        "status": "completed",
+                        "conclusion": "success"
+                    }]
+                }),
+            )
+            .prevent_stray_requests();
+
+        let s = settings();
+        let inspection = source(&s).inspect().await.expect("inspect");
+        assert_eq!(inspection.branch_head, SHA_NEW);
+        assert!(matches!(
+            evaluate_revalidation(inspection, SHA_OLD, 900, 1),
+            PolarRevalidation::Eligible(_)
+        ));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn completed_unsuccessful_run_with_active_polar_step_still_fails_closed() {
+        let mut failed_polar_run = run_json(901, 51, 1, SHA_NEW);
+        failed_polar_run["status"] = json!("completed");
+        failed_polar_run["conclusion"] = json!("failure");
+        let run_old = run_json(900, 50, 1, SHA_OLD);
+
+        let failed_steps = json!([
+            {
+                "name": VERIFY_EVERY_STAGE_STEP_NAME,
+                "status": "completed",
+                "conclusion": "success",
+                "number": 2
+            },
+            {
+                "name": AUTHORIZE_POLAR_STEP_NAME,
+                "status": "completed",
+                "conclusion": "failure",
+                "number": 3
+            }
+        ]);
+
+        let _http = client::fake()
+            .with(
+                "*/repos/hardimpactdev/orbit/commits?*",
+                json!([
+                    {"sha": SHA_NEW, "parents": [{"sha": SHA_OLD}]},
+                    {"sha": SHA_OLD, "parents": []}
+                ]),
+            )
+            .with(
+                "*/actions/workflows/ci.yml/runs?event=push&branch=main&per_page=100",
+                json!({"total_count": 2, "workflow_runs": [failed_polar_run, run_old]}),
+            )
+            .with(
+                &format!("*/actions/workflows/ci.yml/runs?head_sha={SHA_NEW}*"),
+                json!({"total_count": 1, "workflow_runs": [failed_polar_run]}),
+            )
+            .with(
+                "*/actions/runs/901/attempts/1/jobs?*",
+                json!({
+                    "total_count": 2,
+                    "jobs": [
+                        verdict_job_json(901, 1, SHA_NEW),
+                        required_job_json(901, 1, SHA_NEW, failed_steps)
+                    ]
+                }),
+            )
+            .prevent_stray_requests();
+
+        let s = settings();
+        let inspection = source(&s).inspect().await.expect("inspect");
+        match &inspection.discovery {
+            PolarDiscovery::Rejected(err) => {
+                assert_eq!(err.code, "polar.ci_run_unsuccessful");
+                assert_eq!(err.source_commit.as_deref(), Some(SHA_NEW));
+            }
+            other => panic!("expected fail-closed rejection, got {other:?}"),
+        }
+        assert!(matches!(
+            evaluate_revalidation(inspection, SHA_OLD, 900, 1),
+            PolarRevalidation::Ineligible {
+                code: "polar.ci_run_unsuccessful",
+                ..
+            }
+        ));
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn rerun_in_progress_on_prepared_commit_fails_revalidation_closed() {
+        let mut rerun_in_progress = run_json(900, 50, 2, SHA_OLD);
+        rerun_in_progress["status"] = json!("in_progress");
+        rerun_in_progress["conclusion"] = Value::Null;
+
+        let _http = client::fake()
+            .with(
+                "*/repos/hardimpactdev/orbit/commits?*",
+                json!([{"sha": SHA_OLD, "parents": []}]),
+            )
+            .with(
+                "*/actions/workflows/ci.yml/runs?event=push&branch=main&per_page=100",
+                json!({"total_count": 1, "workflow_runs": [rerun_in_progress]}),
+            )
+            .with(
+                &format!("*/actions/workflows/ci.yml/runs?head_sha={SHA_OLD}*"),
+                json!({"total_count": 1, "workflow_runs": [rerun_in_progress]}),
+            )
+            .prevent_stray_requests();
+
+        let s = settings();
+        let inspection = source(&s).inspect().await.expect("inspect");
+        assert_eq!(inspection.discovery, PolarDiscovery::None);
+        assert!(matches!(
+            evaluate_revalidation(inspection, SHA_OLD, 900, 1),
+            PolarRevalidation::Ineligible {
+                code: "polar.policy_violation",
+                ..
+            }
         ));
     }
 }
