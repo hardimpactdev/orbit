@@ -761,3 +761,5 @@ mod tests {
         assert!(!is_list_item("- "));
     }
 }
+
+// temporary CI benchmark
