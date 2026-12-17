@@ -7,6 +7,10 @@ sync, the signed webhook, destroy and adopt. The Gateway must run with ORBIT_GIT
 (the clone is disposable; never point a real Gateway at this). No request reaches github.com.
 
     python3 app_fixture_proof.py --key test_app_key.pem [--api http://10.232.2.11:8080] [--env /etc/orbit/gateway.env]
+    python3 app_fixture_proof.py --key test_app_key.pem --serve
+
+`--serve` only serves the recorded answers until stopped. The runner's `github_app_fixture` step uses it to adopt the
+synthetic App, so a proof case can send signed webhook deliveries.
 
 The key is the throwaway test key committed under crates/gateway-test-support/fixtures/. The Gateway must recognize its own
 serving address. Before running, assign an unused local address in the clone's WireGuard CIDR, for example
@@ -189,8 +193,12 @@ def main() -> int:
     ap.add_argument("--peer-address", default="10.232.2.99")
     ap.add_argument("--env", default="/etc/orbit/gateway.env")
     ap.add_argument("--unit", default="orbit-gateway")
+    ap.add_argument("--serve", action="store_true", help="only serve the recorded GitHub answers until stopped")
     args = ap.parse_args()
     pem = open(args.key).read()
+    if args.serve:
+        ThreadingHTTPServer(("127.0.0.1", FIXTURE_PORT), fixture_handler(pem)).serve_forever()
+        return 0
     gw = Gateway(args.api)
     peer = Gateway(args.api, source=args.peer_address)
     db_path = env_value(args.env, "ORBIT_DB")

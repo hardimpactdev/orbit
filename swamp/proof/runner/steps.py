@@ -1136,3 +1136,4 @@ import step_ops.slice4  # noqa: E402, F401
 
 import step_ops.slice5  # noqa: E402, F401
 import step_ops.process_egress  # noqa: E402, F401
+import step_ops.github_fixture  # noqa: E402, F401
