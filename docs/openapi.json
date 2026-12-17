@@ -19759,7 +19759,7 @@
         "tags": [
           "GitHub"
         ],
-        "description": "Returns the self-hosted runners GitHub lists for each organization installation of the Gateway's GitHub App and for each observed Actions repository, the Scale Set records that are not cleaned, and the observed Actions sources and jobs. Each GitHub listing uses a fresh read-only installation token (`organization_self_hosted_runners: read` or `administration: read`) that is never stored or returned, is kept for 20 seconds, and fails on its own without failing the read. Answered with `Cache-Control: no-store`. This read starts no Operation and changes nothing; Factory's places are `ci:runners`.",
+        "description": "Returns the self-hosted runners GitHub lists for each organization installation of the Gateway's GitHub App and for each observed Actions repository, the Scale Set records that are not cleaned, and the observed Actions sources and jobs. Each GitHub listing uses a fresh read-only installation token (`organization_self_hosted_runners: read` or `administration: read`) that is never stored or returned, is kept for 20 seconds, and fails on its own without failing the read. Listings run four at a time; one still unfinished after 12 seconds is reported `unavailable`, and the rest of the read is answered. Answered with `Cache-Control: no-store`. This read starts no Operation and changes nothing; Factory's places are `ci:runners`.",
         "responses": {
           "200": {
             "description": "The inventory. It never holds a token, a key, a session or a runner configuration.",
@@ -19876,8 +19876,10 @@
                                   "ok",
                                   "forbidden",
                                   "rate_limited",
+                                  "suspended",
                                   "unavailable"
-                                ]
+                                ],
+                                "description": "How the listing ended. A repository whose installation is suspended is not read."
                               },
                               "error_code": {
                                 "type": [
@@ -19965,7 +19967,8 @@
                                     "type": [
                                       "string",
                                       "null"
-                                    ]
+                                    ],
+                                    "description": "Why the record is quarantined. Credentials, and identifiers such as UUIDs, long hexadecimal IDs and dotted IDs (order IDs, JWTs), are replaced by `[REDACTED]`."
                                   },
                                   "created_at": {
                                     "type": "string",
@@ -20025,7 +20028,8 @@
                                     "type": [
                                       "string",
                                       "null"
-                                    ]
+                                    ],
+                                    "description": "Why the record is quarantined. Credentials, and identifiers such as UUIDs, long hexadecimal IDs and dotted IDs (order IDs, JWTs), are replaced by `[REDACTED]`."
                                   },
                                   "created_at": {
                                     "type": "string",
@@ -20101,7 +20105,8 @@
                                     "type": [
                                       "string",
                                       "null"
-                                    ]
+                                    ],
+                                    "description": "Why the record is quarantined. Credentials, and identifiers such as UUIDs, long hexadecimal IDs and dotted IDs (order IDs, JWTs), are replaced by `[REDACTED]`."
                                   },
                                   "created_at": {
                                     "type": "string",
@@ -20127,7 +20132,7 @@
                           "properties": {
                             "window_hours": {
                               "type": "integer",
-                              "description": "How far back completed jobs are listed, in hours."
+                              "description": "How far back completed jobs are listed, by completion time, in hours."
                             },
                             "sources": {
                               "type": "array",
@@ -20305,7 +20310,7 @@
                                   }
                                 }
                               },
-                              "description": "Jobs GitHub has not reported `completed`, and jobs created within `window_hours`, newest first, at most 200."
+                              "description": "Jobs GitHub has not reported `completed`, however old, and jobs completed within `window_hours`; active jobs first, then by latest activity, newest first; at most 200."
                             }
                           }
                         }

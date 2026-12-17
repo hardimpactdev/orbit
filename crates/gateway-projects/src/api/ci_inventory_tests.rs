@@ -33,6 +33,8 @@ const REPO_INSTALLATION: i64 = 20;
 const SESSION: &str = "synthetic-scaleset-session-5e1d";
 const ORDER: &str = "synthetic-scaleset-order-8a2c";
 const TOKEN_PREFIX: &str = "ghs_inventory_secret_";
+/// What follows the Operation ID in a `ci.scaleset_run` order ID (`<operation>.<kind>.<step>`).
+const ORDER_SUFFIX: &str = ".ci-scaleset-run.run";
 
 /// What the fake GitHub received: method and path with query, and the JSON body of a token request.
 type Log = Arc<Mutex<Vec<(String, Value)>>>;
@@ -102,6 +104,7 @@ async fn mint(
     });
     if let Some(ids) = body["repository_ids"].as_array() {
         reply["repositories"] = ids.iter().map(|id| json!({"id": id})).collect();
+        reply["repository_selection"] = json!("selected");
     }
     Json(reply).into_response()
 }
@@ -145,7 +148,14 @@ async fn org_runners(
     ) {
         return refused;
     }
+    if org.starts_with("acme-stalled") {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
     match org.as_str() {
+        "acme-slow" => {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            Json(json!({"total_count": 1, "runners": [runner(5)]})).into_response()
+        }
         "acme-ok" => {
             let runners: Vec<Value> = if query.get("page").map(String::as_str) == Some("1") {
                 (1..=100).map(runner).collect()
@@ -332,20 +342,25 @@ fn attempt(run_id: i64, status: adb::Status, now: DateTime<Utc>) -> adb::Attempt
     }
 }
 
+/// A job created at `created_at`; completed at `completed_at` when given, otherwise still running.
 fn job(
     job_id: i64,
-    status: adb::Status,
     created_at: DateTime<Utc>,
+    completed_at: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> adb::Job {
-    let done = status == adb::Status::Completed;
+    let done = completed_at.is_some();
     adb::Job {
         job_id,
         labels: vec!["orbit-linux".into()],
-        status,
+        status: if done {
+            adb::Status::Completed
+        } else {
+            adb::Status::InProgress
+        },
         created_at,
         started_at: Some(created_at),
-        completed_at: done.then_some(now),
+        completed_at,
         runner_id: Some(7),
         runner_name: Some("ci-sabre-7".into()),
         conclusion: done.then(|| "success".into()),
@@ -376,7 +391,19 @@ async fn seed_sqlite() {
     mdb::mark_set_cleaned(cleaned_set, now - TimeDelta::hours(3))
         .await
         .unwrap();
-    macos_assignment("orbit-mac-busy", 900, Some(1), now).await;
+    let busy = macos_assignment("orbit-mac-busy", 900, Some(1), now).await;
+    // The reason `macos.rs` stores when the Technician is offline, naming the order it could not verify.
+    mdb::mark_assignment_quarantined(
+        busy,
+        true,
+        false,
+        &format!(
+            "Technician node nick is offline; cannot verify cleanup for order {busy}{ORDER_SUFFIX}"
+        ),
+        now,
+    )
+    .await
+    .unwrap();
     let done = macos_assignment("orbit-mac-done", 901, None, now - TimeDelta::hours(3)).await;
     mdb::mark_assignment_cleaned(done, now - TimeDelta::hours(3))
         .await
@@ -405,12 +432,19 @@ async fn seed_sqlite() {
         .unwrap();
     let old = now - TimeDelta::days(3);
     let observed = [
-        // An old attempt still running: its active job stays, its old completed job does not.
+        // An old attempt still running: its active job stays however old; a job completed 25 hours ago does not,
+        // and one created 25 hours ago but completed an hour ago does.
         adb::Observed {
             attempt: attempt(1, adb::Status::InProgress, now),
             jobs: vec![
-                job(10, adb::Status::InProgress, old, now),
-                job(11, adb::Status::Completed, old, now),
+                job(10, old, None, now),
+                job(11, old, Some(now - TimeDelta::hours(25)), now),
+                job(
+                    12,
+                    now - TimeDelta::hours(25),
+                    Some(now - TimeDelta::hours(1)),
+                    now,
+                ),
             ],
         },
         // A recent completed attempt stays.
@@ -418,8 +452,8 @@ async fn seed_sqlite() {
             attempt: attempt(2, adb::Status::Completed, now),
             jobs: vec![job(
                 20,
-                adb::Status::Completed,
                 now - TimeDelta::hours(1),
+                Some(now - TimeDelta::minutes(30)),
                 now,
             )],
         },
@@ -434,6 +468,7 @@ fn assert_no_secret(text: &str) {
         TOKEN_PREFIX,
         SESSION,
         ORDER,
+        ORDER_SUFFIX,
         "eyJ",
         "BEGIN RSA",
         "session_id",
@@ -475,6 +510,12 @@ fn assert_sqlite_parts(data: &Value) {
     assert_eq!(assignments[0]["job_name"], "orbit-mac-busy");
     assert_eq!(assignments[0]["job_id"], 900);
     assert_eq!(assignments[0]["host_slot"], 1);
+    assert_eq!(assignments[0]["phase"], "quarantined");
+    assert_eq!(
+        assignments[0]["quarantine_reason"],
+        "Technician node nick is offline; cannot verify cleanup for order [REDACTED]",
+        "the order the reason named is not answered"
+    );
 
     let actions = &data["actions"];
     assert_eq!(actions["window_hours"], 24);
@@ -493,10 +534,10 @@ fn assert_sqlite_parts(data: &Value) {
         .collect();
     assert_eq!(
         jobs,
-        vec![20, 10],
-        "recent completed first, old active kept, old completed left out"
+        vec![10, 20, 12],
+        "active first, then latest completion; a job completed 25 hours ago is left out"
     );
-    let recent = &actions["jobs"][0];
+    let recent = &actions["jobs"][1];
     assert_eq!(recent["repository"], "hardimpactdev/orbit");
     assert_eq!(recent["workflow"], "CI");
     assert_eq!(recent["pull_request"], 330);
@@ -733,4 +774,180 @@ async fn a_repository_token_must_cover_only_that_repository(_app: Application) {
     let read = inventory::runners(&api, &credentials, &invalid_account).await;
     assert_eq!(read.status, ReadStatus::Unavailable);
     assert!(received(&api).is_empty());
+}
+
+#[test]
+fn quarantine_reasons_keep_prose_and_drop_identifiers() {
+    use super::sanitize_reason;
+    let op = "1d8998a2-e691-4fe1-9aa9-b55af651ac21";
+    assert_eq!(
+        sanitize_reason(&format!(
+            "Technician node nick is offline; cannot verify cleanup for order {op}{ORDER_SUFFIX}"
+        )),
+        "Technician node nick is offline; cannot verify cleanup for order [REDACTED]"
+    );
+    assert_eq!(
+        sanitize_reason(&format!("cleanup failed for order {op}.")),
+        "cleanup failed for order [REDACTED]."
+    );
+    assert_eq!(
+        sanitize_reason(
+            "session 0123456789abcdef0123456789abcdef gone (eyJhbGciOi.eyJzdWIiOiIxIn0.c2lnbmF0dXJl)"
+        ),
+        "session [REDACTED] gone ([REDACTED])"
+    );
+    for kept in [
+        "technician cleanup unverified",
+        "Scale Set orbit-ci-sabre-1 on node sabre timed out after 120s",
+        "assignment orbit-mac-busy in phase WaitingCompletion lacks persisted order_id",
+    ] {
+        assert_eq!(sanitize_reason(kept), kept);
+    }
+    let long = "word ".repeat(200);
+    assert_eq!(sanitize_reason(&long).chars().count(), 501);
+}
+
+#[laravel::test(app = with_github)]
+async fn a_suspended_installation_s_repositories_are_not_read(app: Application) {
+    let s = state(&app).await;
+    store_app(TEST_KEY).await;
+    let observe = |suspended: bool| async move {
+        let installations = [installation(
+            REPO_INSTALLATION,
+            "hardimpactdev",
+            true,
+            suspended,
+        )];
+        db::github::observe(77, &installations, Utc::now())
+            .await
+            .unwrap();
+    };
+    observe(false).await;
+    seed_sqlite().await;
+
+    // Read once while active, so the repository's listing is cached.
+    let body = inventory(&s).await;
+    let repository = &body["data"]["repositories"][0];
+    assert_eq!(repository["status"], "ok");
+    let asked = received(&s.github_api).len();
+    assert!(asked > 0);
+
+    observe(true).await;
+    let body = inventory(&s).await;
+    let data = &body["data"];
+    assert_eq!(
+        data["repositories"],
+        json!([{
+            "repository": "hardimpactdev/orbit", "repository_id": ORBIT, "installation_id": REPO_INSTALLATION,
+            "status": "suspended", "error_code": null, "runners": [],
+        }]),
+        "neither GitHub nor the cached listing is used"
+    );
+    assert_eq!(data["organizations"][0]["status"], "suspended");
+    assert_eq!(received(&s.github_api).len(), asked, "GitHub is not asked");
+    assert_sqlite_parts(data);
+}
+
+#[laravel::test(app = with_github)]
+async fn stalled_listings_end_at_the_shared_deadline_with_the_rest_intact(app: Application) {
+    let s = state(&app).await;
+    store_app(TEST_KEY).await;
+    let installations = [
+        installation(11, "acme-ok", true, false),
+        installation(41, "acme-stalled-1", true, false),
+        installation(42, "acme-stalled-2", true, false),
+    ];
+    db::github::observe(77, &installations, Utc::now())
+        .await
+        .unwrap();
+    seed_sqlite().await;
+
+    let started = Instant::now();
+    let body = inventory(&s).await;
+    let took = started.elapsed();
+    // Both stalled listings ran at once and ended together at the deadline, well inside the route's 30 seconds.
+    assert!(took >= super::GITHUB_DEADLINE, "{took:?}");
+    assert!(
+        took < super::GITHUB_DEADLINE + Duration::from_secs(5),
+        "{took:?}"
+    );
+
+    let data = &body["data"];
+    let status = |i: usize| {
+        let org = &data["organizations"][i];
+        (
+            org["account"].clone(),
+            org["status"].clone(),
+            org["error_code"].clone(),
+        )
+    };
+    assert_eq!(status(0), (json!("acme-ok"), json!("ok"), Value::Null));
+    for i in [1, 2] {
+        assert_eq!(status(i).1, "unavailable");
+        assert_eq!(status(i).2, "github.unavailable");
+        assert_eq!(data["organizations"][i]["runners"], json!([]));
+    }
+    assert_eq!(
+        data["organizations"][0]["runners"]
+            .as_array()
+            .unwrap()
+            .len(),
+        101
+    );
+    assert_eq!(data["repositories"][0]["status"], "ok");
+    assert_sqlite_parts(data);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn runners_all_keeps_finished_listings_and_marks_the_rest_unavailable(_app: Application) {
+    let credentials = Credentials::new(77, TEST_KEY.into());
+    let api = start_github();
+    let targets = [
+        Target::Organization {
+            installation_id: 11,
+            account: "acme-ok".into(),
+        },
+        Target::Organization {
+            installation_id: 41,
+            account: "acme-stalled-1".into(),
+        },
+    ];
+    let started = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let reads = inventory::runners_all(&api, &credentials, &targets, deadline).await;
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(reads[0].status, ReadStatus::Ok);
+    assert_eq!(reads[0].runners.len(), 101);
+    assert_eq!(reads[1].status, ReadStatus::Unavailable);
+    assert!(reads[1].runners.is_empty());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_dropped_read_caches_nothing(_app: Application) {
+    let credentials = Credentials::new(77, TEST_KEY.into());
+    let target = Target::Organization {
+        installation_id: 43,
+        account: "acme-slow".into(),
+    };
+    let api = start_github();
+    let cache = inventory::Cache::default();
+    let now = Instant::now();
+    let cut = tokio::time::timeout(
+        Duration::from_millis(200),
+        cache.read(&api, &credentials, &target, now),
+    )
+    .await;
+    assert!(cut.is_err(), "the read is still waiting on GitHub");
+    let mints = |api: &str| {
+        received(api)
+            .iter()
+            .filter(|(p, _)| p.starts_with("POST"))
+            .count()
+    };
+    assert_eq!(mints(&api), 1);
+    // The next read, within the TTL, reads GitHub again instead of answering a false entry.
+    let read = cache.read(&api, &credentials, &target, now).await;
+    assert_eq!(read.status, ReadStatus::Ok);
+    assert_eq!(read.runners.len(), 1);
+    assert_eq!(mints(&api), 2);
 }

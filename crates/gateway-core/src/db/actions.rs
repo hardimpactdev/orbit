@@ -759,8 +759,10 @@ pub struct ListedJob {
     pub read_at: DateTime<Utc>,
 }
 
-/// Every job GitHub has not reported `completed`, and every job created at or after `since`, newest first, at most
-/// [`RECENT_JOBS_LIMIT`]. A job whose stored labels do not read as a list of strings lists none.
+/// Every job GitHub has not reported `completed`, however old, and every job completed at or after `since` (by its
+/// creation when GitHub gave no completion time), at most [`RECENT_JOBS_LIMIT`]. Active jobs come first, so the limit
+/// never drops one for a finished job; each group is ordered by its latest activity (completion, start, creation),
+/// newest first, then by job ID. A job whose stored labels do not read as a list of strings lists none.
 pub async fn recent_jobs(since: DateTime<Utc>) -> Result<Vec<ListedJob>> {
     sql("SELECT j.repository_id, j.run_id, j.run_attempt, j.job_id, a.workflow, a.head_sha, a.event,
             a.pull_request, j.labels, j.status, j.conclusion, j.runner_id, j.runner_name, j.created_at,
@@ -768,8 +770,9 @@ pub async fn recent_jobs(since: DateTime<Utc>) -> Result<Vec<ListedJob>> {
          FROM ci_actions_jobs j
          JOIN ci_actions_attempts a ON a.repository_id = j.repository_id AND a.run_id = j.run_id
             AND a.run_attempt = j.run_attempt
-         WHERE j.status != 'completed' OR j.created_at >= ?1
-         ORDER BY j.created_at DESC, j.job_id DESC
+         WHERE j.status != 'completed' OR COALESCE(j.completed_at, j.created_at) >= ?1
+         ORDER BY j.status = 'completed',
+            COALESCE(j.completed_at, j.started_at, j.created_at) DESC, j.job_id DESC
          LIMIT ?2")?
     .bind(ts(since))
     .bind(RECENT_JOBS_LIMIT)
@@ -807,16 +810,33 @@ mod tests {
     use crate::db;
 
     #[laravel::test(app = crate::testing::testing)]
-    async fn recent_jobs_keep_active_and_recent_jobs_newest_first() {
+    async fn recent_jobs_keep_active_jobs_and_jobs_completed_in_the_window() {
         sources().await;
-        let old = |job: Job| Job {
-            created_at: at(-3 * 24 * 60),
-            ..job
+        let day = 24 * 60;
+        let job = |job_id: i64, created: i64, completed: Option<i64>| {
+            let base = Job {
+                created_at: at(created),
+                ..assigned(job_id, 5, 2)
+            };
+            match completed {
+                Some(minute) => Job {
+                    status: Status::Completed,
+                    completed_at: Some(at(minute)),
+                    conclusion: Some("success".into()),
+                    ..base
+                },
+                None => base,
+            }
         };
-        // An old run attempt still in progress: its active job stays, its old completed job does not.
+        // An old attempt still running: its active job stays however old; of its two finished jobs, the one created
+        // 25 hours ago but completed an hour ago stays, the one completed 25 hours ago does not.
         store(
             run(ORBIT, 1, 1, Status::InProgress, 2),
-            vec![old(assigned(10, 5, 2)), old(completed(11, 5, 2))],
+            vec![
+                job(10, -3 * day, None),
+                job(11, -3 * day, Some(-day - 60)),
+                job(12, -day - 60, Some(-60)),
+            ],
         )
         .await;
         // A recent completed run attempt stays.
@@ -831,15 +851,21 @@ mod tests {
             .await
             .unwrap();
 
-        let listed = recent_jobs(at(-24 * 60)).await.unwrap();
+        let listed = recent_jobs(at(-day)).await.unwrap();
         let ids: Vec<_> = listed.iter().map(|j| j.job_id).collect();
-        assert_eq!(ids, vec![20, 10]);
-        assert_eq!(listed[0].workflow, "CI");
-        assert_eq!(listed[0].pull_request, Some(264));
-        assert_eq!(listed[0].status, Status::Completed);
-        assert!(listed[0].labels.is_empty(), "malformed labels list none");
-        assert_eq!(listed[1].labels, vec!["self-hosted", "orbit"]);
-        assert_eq!(listed[1].runner_name.as_deref(), Some("orbit-runner-5"));
+        assert_eq!(
+            ids,
+            vec![10, 20, 12],
+            "active first, then latest completion first"
+        );
+        assert_eq!(listed[0].status, Status::InProgress);
+        assert_eq!(listed[0].labels, vec!["self-hosted", "orbit"]);
+        assert_eq!(listed[0].runner_name.as_deref(), Some("orbit-runner-5"));
+        assert_eq!(listed[1].workflow, "CI");
+        assert_eq!(listed[1].pull_request, Some(264));
+        assert_eq!(listed[1].status, Status::Completed);
+        assert!(listed[1].labels.is_empty(), "malformed labels list none");
+        assert_eq!(listed[2].completed_at, Some(at(-60)));
     }
 
     const ORBIT: i64 = 1_486_801_149;

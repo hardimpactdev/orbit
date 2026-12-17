@@ -15,6 +15,7 @@ use std::{
 };
 
 use chrono::Utc;
+use futures::stream::{self, StreamExt};
 use laravel::http::client::reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -100,6 +101,34 @@ impl RunnerRead {
             runners: Vec::new(),
         }
     }
+}
+
+/// Listings read at once by [`runners_all`].
+pub const CONCURRENCY: usize = 4;
+
+/// The runners of every target, in order, read [`CONCURRENCY`] at a time. A listing still unfinished at `deadline`
+/// is dropped (its read stops and caches nothing) and reported [`ReadStatus::Unavailable`]; every listing finished
+/// by then keeps its result.
+pub async fn runners_all(
+    api: &str,
+    credentials: &Credentials,
+    targets: &[Target],
+    deadline: tokio::time::Instant,
+) -> Vec<RunnerRead> {
+    let mut reads: Vec<Option<RunnerRead>> = vec![None; targets.len()];
+    let listings: Vec<_> = targets
+        .iter()
+        .enumerate()
+        .map(|(index, target)| async move { (index, runners(api, credentials, target).await) })
+        .collect();
+    let mut pending = stream::iter(listings).buffer_unordered(CONCURRENCY);
+    while let Ok(Some((index, read))) = tokio::time::timeout_at(deadline, pending.next()).await {
+        reads[index] = Some(read);
+    }
+    reads
+        .into_iter()
+        .map(|read| read.unwrap_or_else(|| RunnerRead::failed(ReadStatus::Unavailable)))
+        .collect()
 }
 
 /// The runners of `target`, reused for [`TTL`] per GitHub API, App and target.
@@ -285,20 +314,26 @@ async fn mint(
     .map_err(|_| ReadStatus::Unavailable)?;
     refused(&answer)?;
     let reply: Value = answer.json().map_err(|_| ReadStatus::Unavailable)?;
-    let audience = match target {
-        Target::Organization { .. } => true,
-        Target::Repository { repository_id, .. } => match &reply["repositories"] {
-            Value::Null => true,
-            Value::Array(repositories) => {
-                matches!(repositories.as_slice(), [only] if only["id"].as_i64() == Some(*repository_id))
-            }
-            _ => false,
-        },
-    };
     let (token, _) = checked(&reply, &grant(target), Utc::now())
-        .filter(|_| audience)
+        .filter(|_| audience_ok(&reply, target))
         .ok_or(ReadStatus::Unavailable)?;
     Ok(Zeroizing::new(token))
+}
+
+/// Whether a mint answer covers only what `target` lists: any organization token, and for a repository a token whose
+/// `repository_selection` is `selected` and whose `repositories` are exactly that one repository ID. A missing,
+/// `null`, empty or wider list, or an all-repositories grant, fails closed.
+pub(crate) fn audience_ok(reply: &Value, target: &Target) -> bool {
+    match target {
+        Target::Organization { .. } => true,
+        Target::Repository { repository_id, .. } => {
+            reply["repository_selection"].as_str() == Some("selected")
+                && matches!(
+                    reply["repositories"].as_array().map(Vec::as_slice),
+                    Some([only]) if only["id"].as_i64() == Some(*repository_id)
+                )
+        }
+    }
 }
 
 /// Why GitHub refused an answer, `Ok` for a success.
@@ -403,6 +438,37 @@ mod tests {
             mint_body(&repo),
             json!({"repository_ids": [9], "permissions": {"administration": "read"}})
         );
+    }
+
+    #[test]
+    fn a_repository_token_must_be_selected_for_exactly_that_repository() {
+        let repo = Target::Repository {
+            installation_id: 1,
+            repository_id: 9,
+            repository: "acme/shop".into(),
+        };
+        let org = Target::Organization {
+            installation_id: 1,
+            account: "acme".into(),
+        };
+        assert!(audience_ok(
+            &json!({"repository_selection": "selected", "repositories": [{"id": 9}]}),
+            &repo
+        ));
+        assert!(audience_ok(&json!({}), &org));
+        for bad in [
+            json!({"repository_selection": "selected"}),
+            json!({"repository_selection": "selected", "repositories": null}),
+            json!({"repository_selection": "all", "repositories": [{"id": 9}]}),
+            json!({"repositories": [{"id": 9}]}),
+            json!({"repository_selection": "selected", "repositories": []}),
+            json!({"repository_selection": "selected", "repositories": [{"id": 9}, {"id": 10}]}),
+            json!({"repository_selection": "selected", "repositories": [{"id": 10}]}),
+            json!({"repository_selection": "selected", "repositories": [{"id": "9"}]}),
+            json!({"repository_selection": "selected", "repositories": {"id": 9}}),
+        ] {
+            assert!(!audience_ok(&bad, &repo), "{bad}");
+        }
     }
 
     #[test]

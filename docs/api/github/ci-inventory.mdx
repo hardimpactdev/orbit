@@ -17,21 +17,21 @@ curl -s "$GATEWAY/api/v1/ci/inventory"
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `ci-inventory`.
 - **Read only**: Starts no Operation, writes nothing, and answers with `Cache-Control: no-store`. It is separate from Factory's [`ci:runners`](/api/factory/ci-runners), which lists Factory's runner places.
 - **Organizations**: One entry per organization installation of the App, as last observed by [`github:app:sync`](/api/github/app-sync) or an installation webhook. User installations are left out. A suspended installation is listed as `suspended` without a GitHub call. For any other installation the Gateway mints an installation token that asks only for `organization_self_hosted_runners: read` and lists `/orgs/{account}/actions/runners`.
-- **Repositories**: One entry per observed [Actions source](/concepts/github-app#actions-observation) whose `owner/name` the Gateway knows. The Gateway mints a token for that one repository ID that asks only for `administration: read` and lists `/repos/{owner}/{name}/actions/runners`.
-- **Tokens**: The Gateway accepts a minted token only when GitHub grants exactly the read permission it asked for (plus GitHub's implicit `metadata: read`) for at most one hour. The token is used for that listing only. It is never stored, logged, or returned.
-- **Paging and cache**: Each listing reads up to 5 pages of 100 runners. The Gateway keeps each listing for 20 seconds per GitHub API, App, and installation, so a client that polls does not read GitHub on every request. Concurrent requests for the same listing share one read.
+- **Repositories**: One entry per observed [Actions source](/concepts/github-app#actions-observation) whose `owner/name` the Gateway knows. The Gateway mints a token for that one repository ID that asks only for `administration: read` and lists `/repos/{owner}/{name}/actions/runners`. When the source's installation is suspended, the repository is listed as `suspended` without a GitHub call or a cached listing.
+- **Tokens**: The Gateway accepts a minted token only when GitHub grants exactly the read permission it asked for (plus GitHub's implicit `metadata: read`) for at most one hour. A repository token must also be `selected` for exactly that one repository; a token for all repositories or several is refused. The token is used for that listing only. It is never stored, logged, or returned.
+- **Paging and cache**: Each listing reads up to 5 pages of 100 runners. The Gateway keeps each listing for 20 seconds per GitHub API, App, and installation, so a client that polls does not read GitHub on every request. Concurrent requests for the same listing share one read. Up to four listings run at once, and all of them share a 12-second deadline, well inside the request's 30-second limit. A listing still unfinished then is reported `unavailable` and caches nothing. Every finished listing and the stored inventory are still answered.
 - **Failures**: Each organization and repository carries its own `status` and `error_code`. One failed listing never fails the request.
 - **Without a GitHub App**: `github_app_configured` is `false`, and `organizations` and `repositories` are empty. `scalesets` and `actions` are still returned.
-- **Scale Sets**: Linux Scale Set proofs, native macOS Scale Sets, and native macOS assignments that are not `cleaned` (in progress or quarantined), most recently updated first. Sessions, orders, and runner configurations are never returned.
-- **Actions**: The observed sources, as in [`github:app:show`](/api/github/app-show), and their jobs that GitHub has not reported `completed` or that were created within `window_hours` (24), newest first, at most 200.
+- **Scale Sets**: Linux Scale Set proofs, native macOS Scale Sets, and native macOS assignments that are not `cleaned` (in progress or quarantined), most recently updated first. Sessions, orders, and runner configurations are never returned. In `quarantine_reason`, credentials and identifiers (any word holding a UUID, a run of 20 or more hexadecimal digits, or a dotted ID of 20 or more characters such as an order ID or a JWT) are replaced by `[REDACTED]`, and the text is cut after 500 characters.
+- **Actions**: The observed sources, as in [`github:app:show`](/api/github/app-show), and their jobs: every job GitHub has not reported `completed`, however old, and every job completed within `window_hours` (24). Active jobs come first, then the rest by latest activity, newest first, at most 200.
 
 | Listing `status` | `error_code` | Meaning |
 | --- | --- | --- |
 | `ok` | `null` | `runners` lists every runner read. |
 | `forbidden` | `github.permission_missing` | GitHub answered `403`, `404`, or `422`: the installation lacks the read permission or does not cover the target. |
 | `rate_limited` | `github.rate_limited` | GitHub's primary or secondary rate limit applies. |
-| `suspended` | `null` | The installation is suspended. GitHub was not asked. Organizations only. |
-| `unavailable` | `github.unavailable` | GitHub could not be reached, failed, granted a different permission, or answered something the Gateway does not accept. |
+| `suspended` | `null` | The installation is suspended. GitHub was not asked. |
+| `unavailable` | `github.unavailable` | GitHub could not be reached, failed, did not finish within the 12-second deadline, granted a different permission or repository set, or answered something the Gateway does not accept. |
 
 ## Flow
 

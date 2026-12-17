@@ -4,15 +4,21 @@
 //!   that holds only `organization_self_hosted_runners: read`. A suspended installation is listed without a GitHub
 //!   call.
 //! - `repositories`: each observed Actions source whose `owner/name` the Gateway knows, read with a token for that
-//!   one repository ID that holds only `administration: read`.
+//!   one repository ID that holds only `administration: read`. A repository whose installation is suspended is listed
+//!   without a GitHub call or a cached listing.
 //! - `scalesets`: the non-cleaned Linux Scale Set proofs and native macOS Scale Sets and assignments in SQLite.
 //! - `actions`: the observed Actions sources and their active and recent jobs in SQLite.
 //!
-//! One organization or repository GitHub refuses carries its own status and never fails the read. Without a GitHub
+//! The GitHub listings run [`inventory::CONCURRENCY`] at a time under one [`GITHUB_DEADLINE`], so a stalled GitHub
+//! never costs the stored inventory. One organization or repository GitHub refuses carries its own status and never
+//! fails the read. Without a GitHub
 //! App the read still answers the SQLite parts. No token, JWT, session, order or JIT configuration is in the answer.
 //! The read starts no Operation and writes nothing; it is separate from Factory's `ci:runners`.
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 
 use axum::{
     http::header,
@@ -31,6 +37,10 @@ use crate::github::{
     actions::observe::WINDOW,
     inventory::{self, ReadStatus, RunnerRead, Target},
 };
+
+/// How long the GitHub listings of one read may take together, well inside the route's 30-second limit so the stored
+/// inventory is always answered. A listing still unfinished then is reported `unavailable`.
+pub const GITHUB_DEADLINE: Duration = Duration::from_secs(12);
 
 pub fn routes(route: &mut super::Api<'_>) {
     route.get("ci:inventory", "/ci/inventory", show);
@@ -65,57 +75,69 @@ async fn show(state: Inject<AppState>) -> ApiResult<Response> {
     let mut repositories = Vec::new();
     if let Some(app) = app {
         let installations = app.installations.unwrap_or_default();
-        let credentials = Credentials::new(app.identity.app_id, app.private_key.into_inner());
+        let suspended: HashSet<i64> = installations
+            .iter()
+            .filter(|i| i.suspended)
+            .map(|i| i.id)
+            .collect();
+        // Each listing, with the target to read, or none for a suspended installation GitHub is not asked about.
+        let mut listings: Vec<(Value, Option<Target>)> = Vec::new();
         for installation in installations
             .iter()
             .filter(|i| i.account_type == db::github::OwnerType::Organization)
         {
-            let read = if installation.suspended {
-                RunnerRead {
-                    status: ReadStatus::Suspended,
-                    runners: Vec::new(),
-                }
-            } else {
-                inventory::runners(
-                    &state.github_api,
-                    &credentials,
-                    &Target::Organization {
-                        installation_id: installation.id,
-                        account: installation.account.clone(),
-                    },
-                )
-                .await
-            };
-            organizations.push(json!({
-                "account": installation.account,
-                "installation_id": installation.id,
-                "status": read.status,
-                "error_code": read.status.error_code(),
-                "runners": read.runners,
-            }));
+            let target = (!installation.suspended).then(|| Target::Organization {
+                installation_id: installation.id,
+                account: installation.account.clone(),
+            });
+            let entry =
+                json!({"account": installation.account, "installation_id": installation.id});
+            listings.push((entry, target));
         }
+        let organization_count = listings.len();
         for source in &sources {
             let Some(repository) = names.get(&source.repository_id) else {
                 continue;
             };
-            let read = inventory::runners(
-                &state.github_api,
-                &credentials,
-                &Target::Repository {
+            let target =
+                (!suspended.contains(&source.installation_id)).then(|| Target::Repository {
                     installation_id: source.installation_id,
                     repository_id: source.repository_id,
                     repository: repository.clone(),
-                },
-            )
-            .await;
-            repositories.push(json!({
+                });
+            let entry = json!({
                 "repository": repository,
                 "repository_id": source.repository_id,
                 "installation_id": source.installation_id,
-                "status": read.status,
-                "error_code": read.status.error_code(),
-                "runners": read.runners,
-            }));
+            });
+            listings.push((entry, target));
+        }
+
+        let credentials = Credentials::new(app.identity.app_id, app.private_key.into_inner());
+        let targets: Vec<Target> = listings.iter().filter_map(|(_, t)| t.clone()).collect();
+        let deadline = tokio::time::Instant::now() + GITHUB_DEADLINE;
+        let mut reads = inventory::runners_all(&state.github_api, &credentials, &targets, deadline)
+            .await
+            .into_iter();
+        for (index, (mut entry, target)) in listings.into_iter().enumerate() {
+            let read = match target {
+                Some(_) => reads.next().unwrap_or(RunnerRead {
+                    status: ReadStatus::Unavailable,
+                    runners: Vec::new(),
+                }),
+                None => RunnerRead {
+                    status: ReadStatus::Suspended,
+                    runners: Vec::new(),
+                },
+            };
+            entry["status"] = json!(read.status);
+            entry["error_code"] = json!(read.status.error_code());
+            entry["runners"] = json!(read.runners);
+            if index < organization_count {
+                organizations.push(entry);
+            } else {
+                repositories.push(entry);
+            }
         }
     }
 
@@ -131,7 +153,7 @@ async fn show(state: Inject<AppState>) -> ApiResult<Response> {
                 "runner_name": p.runner_name,
                 "job_name": p.job_name,
                 "phase": p.phase.as_str(),
-                "quarantine_reason": p.quarantine_reason,
+                "quarantine_reason": p.quarantine_reason.as_deref().map(sanitize_reason),
                 "created_at": p.created_at,
                 "updated_at": p.updated_at,
             })
@@ -148,7 +170,7 @@ async fn show(state: Inject<AppState>) -> ApiResult<Response> {
                 "scale_set_name": s.scale_set_name,
                 "scale_set_id": s.scale_set_id,
                 "phase": s.phase.as_str(),
-                "quarantine_reason": s.quarantine_reason,
+                "quarantine_reason": s.quarantine_reason.as_deref().map(sanitize_reason),
                 "created_at": s.created_at,
                 "updated_at": s.updated_at,
             })
@@ -168,7 +190,7 @@ async fn show(state: Inject<AppState>) -> ApiResult<Response> {
                 "job_name": a.job_name,
                 "job_id": a.job_id,
                 "phase": a.phase.as_str(),
-                "quarantine_reason": a.quarantine_reason,
+                "quarantine_reason": a.quarantine_reason.as_deref().map(sanitize_reason),
                 "created_at": a.created_at,
                 "updated_at": a.updated_at,
             })
@@ -234,6 +256,65 @@ async fn show(state: Inject<AppState>) -> ApiResult<Response> {
         })),
     )
         .into_response())
+}
+
+/// The longest quarantine reason answered, in characters; a longer one is cut and ends in `…`.
+const REASON_LIMIT: usize = 500;
+
+/// A stored quarantine reason as `ci:inventory` answers it. Reasons are free text written by the Scale Set workers and
+/// can name an order, run, session or Operation, or carry an upstream error. Credentials are redacted first, then
+/// every identifier-like word (one holding a UUID, a run of 20 or more hex digits, or a dotted ID of 20 or more
+/// characters such as an order ID or a JWT) is replaced, so stored records written before this read are covered too.
+pub(crate) fn sanitize_reason(reason: &str) -> String {
+    let redacted = orbit_redact::redact_credentials(reason);
+    let mut out = String::with_capacity(redacted.len());
+    let mut word = String::new();
+    let flush = |word: &mut String, out: &mut String| {
+        // A sentence's closing dots are not part of the word.
+        let core = word.trim_end_matches('.');
+        if identifier_like(core) {
+            out.push_str(orbit_redact::REDACTED);
+            out.push_str(&word[core.len()..]);
+        } else {
+            out.push_str(word);
+        }
+        word.clear();
+    };
+    for c in redacted.chars() {
+        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    if out.chars().count() > REASON_LIMIT {
+        out = out.chars().take(REASON_LIMIT).collect::<String>() + "…";
+    }
+    out
+}
+
+/// Whether a word of letters, digits, `-`, `_` and `.` looks like an identifier rather than prose.
+fn identifier_like(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let hyphenated_uuid = bytes.windows(36).any(|w| {
+        w.iter().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => *b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    });
+    let mut hex_run = 0usize;
+    let long_hex = bytes.iter().any(|b| {
+        hex_run = if b.is_ascii_hexdigit() {
+            hex_run + 1
+        } else {
+            0
+        };
+        hex_run >= 20
+    });
+    let dotted = word.len() >= 20 && word.matches('.').count() >= 2;
+    hyphenated_uuid || long_hex || dotted
 }
 
 /// The `owner/name` of each repository ID the Gateway knows: the approved Orbit repository, then each Scale Set
