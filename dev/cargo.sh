@@ -24,6 +24,14 @@ if command -v getent >/dev/null 2>&1; then
   [ -n "$passwd_home" ] && real_home="$passwd_home"
 fi
 export MIG_REAL_HOME="${MIG_REAL_HOME:-$real_home}"
+
+# The build slots need Linux, flock and bash 4.1 or later (`exec {fd}>>`). Elsewhere, such as macOS with bash 3.2,
+# run plain cargo before sourcing them.
+if [ "$(uname -s)" != Linux ] || ! command -v flock >/dev/null 2>&1 ||
+  [ "$((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1]))" -lt 401 ]; then
+  echo "dev/cargo.sh: no build slots here (needs Linux, flock and bash 4.1+); running plain cargo" >&2
+  exec cargo "$@"
+fi
 # shellcheck source=dev/fanout/fanout-slots.sh
 . "$here/fanout/fanout-slots.sh"
 
