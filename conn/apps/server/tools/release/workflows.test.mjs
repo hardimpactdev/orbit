@@ -1,6 +1,6 @@
 // Pull request jobs run on GitHub-hosted runners (with seven reviewed self-hosted macOS CI
-// opt-in exceptions, all behind ORBIT_NICK_CI_ENABLED: ci.yml macos-agent and
-// release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos (temporarily on orbit-mini-vm), conn-ios-checks.yml
+// opt-in exceptions, all on orbit-nick behind ORBIT_NICK_CI_ENABLED: ci.yml macos-agent and
+// release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos, conn-ios-checks.yml
 // apple, and apple-signing-inputs.yml build-station/build-commander; plus the two reviewed
 // conn-server-release.yml macOS jobs macos and verify-signed on orbit-nick):
 // node --test tools/release/workflows.test.mjs
@@ -112,8 +112,8 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   for (const reviewed of reviewedList) {
     const flagVar = "ORBIT_NICK_CI_ENABLED";
     const otherFlagVar = "ORBIT_MINI_VM_ENABLED";
-    const runnerLabel = trustedMacLabel(reviewed);
-    const otherRunnerLabel = runnerLabel === "orbit-nick" ? "orbit-mini-vm" : "orbit-nick";
+    const runnerLabel = "orbit-nick";
+    const otherRunnerLabel = "orbit-mini-vm";
     NodeAssert.equal(R.hostedRunsOn(reviewed.runsOn), false, reviewed.workflow);
     const makeDoc = (jobName = reviewed.job, expr = reviewed.runsOn) =>
       (reviewed.allowWorkflowCall ? callable : workflow)(`  ${jobName}:\n    runs-on: ${expr}\n`);
@@ -244,17 +244,13 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   }
 });
 
-function trustedMacLabel({ workflow, job }) {
-  return workflow === ".github/workflows/conn-gpui-checks.yml" && job === "macos" ? "orbit-mini-vm" : "orbit-nick";
-}
-
 test("workflows: only the owner can rerun a verified app PR on a self-hosted Mac", () => {
-  const normalized = new Set();
+  const expressions = new Set();
   for (const reviewed of R.REVIEWED_PR_SELF_HOSTED_RUNS_ON) {
     const { job, runsOn } = reviewed;
-    const trusted = trustedMacLabel(reviewed);
-    normalized.add(runsOn.replace(`'${trusted}'`, "'orbit-nick'"));
-    NodeAssert.equal(normalized.size, 1, job);
+    const trusted = "orbit-nick";
+    expressions.add(runsOn);
+    NodeAssert.equal(expressions.size, 1, job);
     // All other checks pass for a verified same-repo app PR. Read its trigger alternatives
     // and runner labels from the reviewed expression, independently of the merge queue.
     const triggers = runsOn.match(/github\.actor_id == '331678173' && \(github\.triggering_actor == '([^']+)' \|\| github\.triggering_actor == '([^']+)'\) && github\.event\.sender\.type/);
@@ -282,7 +278,7 @@ const rel = (file) => NodePath.relative(NodePath.resolve(here, "../../../../..")
  * - Orbit's nightly Core YAML job (schedule and manual runs on main, an isolated task runner that
  *   is not the signing Mac, contents: read only);
  * - The seven reviewed macOS CI/build opt-in jobs under `REVIEWED_PR_SELF_HOSTED_RUNS_ON`
- *   (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`, temporarily `orbit-mini-vm` for GPUI):
+ *   (`ORBIT_NICK_CI_ENABLED` -> `orbit-nick`):
  *   - `.github/workflows/ci.yml` `macos-agent`,
  *   - `.github/workflows/ci.yml` `release-agent-darwin`,
  *   - `.github/workflows/macos-ipc.yml` `swift`,

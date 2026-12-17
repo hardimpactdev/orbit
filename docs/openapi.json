@@ -29283,7 +29283,8 @@
           "webhook_route_id",
           "installations",
           "installations_status",
-          "observed_at"
+          "observed_at",
+          "actions_observation"
         ],
         "properties": {
           "status": {
@@ -29405,6 +29406,59 @@
             ],
             "format": "date-time",
             "description": "UTC timestamp of the last installation sync, or null before the first sync."
+          },
+          "actions_observation": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "repository_id",
+                "installation_id",
+                "state",
+                "last_reconciled_at",
+                "active_attempts",
+                "last_refusal_code"
+              ],
+              "properties": {
+                "repository_id": {
+                  "type": "integer",
+                  "description": "GitHub repository ID of the observed source."
+                },
+                "installation_id": {
+                  "type": "integer",
+                  "description": "GitHub App installation ID the source is read through."
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "current",
+                    "rate_limited",
+                    "unknown"
+                  ],
+                  "description": "`current` after a complete read, `rate_limited` while GitHub limits requests, or `unknown` while authorization fails or before the first complete read."
+                },
+                "last_reconciled_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time",
+                  "description": "When the last complete reconciliation of the source finished, or null."
+                },
+                "active_attempts": {
+                  "type": "integer",
+                  "description": "Stored run attempts that GitHub has not yet reported as completed."
+                },
+                "last_refusal_code": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The code of the last read GitHub refused, or null."
+                }
+              }
+            },
+            "description": "GitHub Actions observation, one entry per observed source. Empty, or its source `unknown`, before the first complete reconciliation."
           }
         }
       },
@@ -30499,6 +30553,7 @@
               "check_failed",
               "publish_failed",
               "start_failed",
+              "wake_failed",
               "review_limit"
             ]
           },

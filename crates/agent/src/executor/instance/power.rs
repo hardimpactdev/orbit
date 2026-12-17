@@ -698,6 +698,10 @@ struct WakeParams {
     /// When true, clears `boot.autostart=false` so a `never_sleep` default restores normal Incus autostart behavior.
     #[serde(default)]
     restore_autostart: bool,
+    /// When true, for a task step that talks to the Instance's Conn Server next, the wake also waits until that server
+    /// answers ([`super::conn::ensure_ready`]).
+    #[serde(default)]
+    conn: bool,
 }
 
 impl WakeParams {
@@ -1051,6 +1055,10 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
         visitors: Visitors::Release,
     };
     let (how, receipt) = wake_selected(ctx, p.instance_id, p.production, wake)?;
+    if !p.production && p.conn {
+        let project = project_of(&ctx.roles, p.instance_id)?;
+        super::conn::ensure_ready(&project, &container_name(p.instance_id))?;
+    }
     if !p.production && p.restore_autostart {
         let project = project_of(&ctx.roles, p.instance_id)?;
         let _ = super::incus::set_boot_autostart(&project, &container_name(p.instance_id), None)?;
@@ -1291,6 +1299,17 @@ mod tests {
             "dev_servers": [{"process_id": 9, "name": "vite"}]}}))
         .unwrap();
         assert_eq!(p.dev_env.unwrap().domain.as_deref(), Some("a.orbit"));
+        // Only a task step's wake also waits for the Conn Server.
+        assert!(
+            !parse::<WakeParams>(&json!({"instance_id": 3}))
+                .unwrap()
+                .conn
+        );
+        assert!(
+            parse::<WakeParams>(&json!({"instance_id": 3, "conn": true}))
+                .unwrap()
+                .conn
+        );
         assert_eq!(
             checked_id(0).unwrap_err(),
             "params.instance_id must be positive"

@@ -362,7 +362,13 @@ fn each_refusal_is_classified() {
         )
     };
     let reset = now + TimeDelta::minutes(17);
-    let limit = |kind, retry_at| Some(ReadError::RateLimited(RateLimit { kind, retry_at }));
+    let limit = |kind, retry_at, stated| {
+        Some(ReadError::RateLimited(RateLimit {
+            kind,
+            retry_at,
+            stated,
+        }))
+    };
 
     assert_eq!(
         classify(200, &[("x-ratelimit-remaining", "0")], Value::Null),
@@ -391,11 +397,16 @@ fn each_refusal_is_classified() {
     ];
     assert_eq!(
         classify(403, &primary, json!({"message": "API rate limit exceeded"})),
-        limit(RateLimitKind::Primary, reset)
+        limit(RateLimitKind::Primary, reset, true)
     );
     assert_eq!(
         classify(429, &primary, Value::Null),
-        limit(RateLimitKind::Primary, reset)
+        limit(RateLimitKind::Primary, reset, true)
+    );
+    // A spent budget without a usable reset names no time: a minute, which the caller may lengthen.
+    assert_eq!(
+        classify(403, &[("x-ratelimit-remaining", "0")], Value::Null),
+        limit(RateLimitKind::Primary, now + TimeDelta::seconds(60), false)
     );
     // Secondary: retry-after wins over everything; a named secondary limit or a bare 429 waits a minute.
     assert_eq!(
@@ -404,7 +415,7 @@ fn each_refusal_is_classified() {
             &[("retry-after", "30"), ("x-ratelimit-remaining", "0")],
             Value::Null
         ),
-        limit(RateLimitKind::Secondary, now + TimeDelta::seconds(30))
+        limit(RateLimitKind::Secondary, now + TimeDelta::seconds(30), true)
     );
     assert_eq!(
         classify(
@@ -412,11 +423,19 @@ fn each_refusal_is_classified() {
             &[("x-ratelimit-remaining", "12")],
             json!({"message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again."})
         ),
-        limit(RateLimitKind::Secondary, now + TimeDelta::seconds(60))
+        limit(
+            RateLimitKind::Secondary,
+            now + TimeDelta::seconds(60),
+            false
+        )
     );
     assert_eq!(
         classify(429, &[], Value::Null),
-        limit(RateLimitKind::Secondary, now + TimeDelta::seconds(60))
+        limit(
+            RateLimitKind::Secondary,
+            now + TimeDelta::seconds(60),
+            false
+        )
     );
     // Transient.
     for status in [500, 502, 503, 504] {
@@ -461,6 +480,7 @@ async fn reads_report_authorization_rate_limits_and_5xx_from_github() {
         Err(ReadError::RateLimited(RateLimit {
             kind: RateLimitKind::Primary,
             retry_at,
+            stated: true,
         })) => {
             assert_eq!(retry_at.timestamp(), reset);
         }
