@@ -1090,7 +1090,11 @@ pub fn wake(ctx: &Context, params: &Value) -> Result<Value, String> {
     let (how, receipt) = wake_selected(ctx, p.instance_id, p.production, wake)?;
     if !p.production && p.conn {
         let project = project_of(&ctx.roles, p.instance_id)?;
-        super::conn::ensure_ready(&project, &container_name(p.instance_id))?;
+        super::conn::ensure_ready(
+            &ctx.roles.effective(),
+            &project,
+            &container_name(p.instance_id),
+        )?;
     }
     if !p.production && p.restore_autostart {
         let project = project_of(&ctx.roles, p.instance_id)?;

@@ -227,37 +227,67 @@ fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Reconciles existing development Instances after `app-dev` converges its shared runtime: syncs any pending model
-/// forwarding files and triggers a non-disruptive targeted `server.refreshProviders` pass on running Conn Servers that
-/// were not just restarted when either agent CLI links changed or an enabled host-installed provider still reports
-/// `installed != true`. Best-effort per Instance so a single unreachable guest never fails node convergence.
-pub(crate) fn reconcile_conn_after_runtime(ctx: &Context, s: &Settings, runtime_cli_changed: bool) {
+/// Reconciles existing development Instances after `app-dev` converges its shared runtime:
+/// - Stopped containers: syncs pending model forwarding files and migrates legacy
+///   `/opt/conn-server/current/conn-server` `ExecStart` lines to `<runtime_root>/conn-server/current/conn-server`
+///   without starting the container.
+/// - Frozen containers: left untouched.
+/// - Running containers: migrates unit files (non-disruptive `daemon-reload`), syncs model
+///   forwarding files, restarts idle (`active_turns == 0`) Conn Servers running an older binary
+///   while deferring busy or probe-failed instances (fail-closed), and triggers targeted
+///   `server.refreshProviders` when not restarted.
+/// - Runs a best-effort `runtime::prune` pass afterwards if any container restarted or the Station
+///   changed so unreferenced older Station folders are reclaimed promptly.
+pub(crate) fn reconcile_conn_after_runtime(
+    ctx: &Context,
+    s: &Settings,
+    runtime_cli_changed: bool,
+    station_changed: bool,
+) {
     let available = super::roles::runtime::installed_agent_drivers(s);
+    let mut any_station_restarted = false;
     for project in dev_projects(s) {
-        if let Err(error) =
-            reconcile_project_after_runtime(ctx, &project, &available, runtime_cli_changed)
-        {
-            tracing::warn!(%project, %error, "post-runtime Conn provider reconciliation failed");
+        match reconcile_project_after_runtime(ctx, s, &project, &available, runtime_cli_changed) {
+            Ok(restarted) => any_station_restarted |= restarted,
+            Err(error) => {
+                tracing::warn!(%project, %error, "post-runtime Conn reconciliation failed");
+            }
         }
+    }
+    if any_station_restarted || station_changed {
+        super::roles::runtime::prune_after_reconcile(s);
     }
 }
 
 fn reconcile_project_after_runtime(
     ctx: &Context,
+    s: &Settings,
     project: &str,
     available: &[&str],
     runtime_cli_changed: bool,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let names = dev_container_names(project)?;
+    let mut any_station_restarted = false;
     reconcile_dev_containers_with(
         &names,
         |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
         |id, name, state| match state {
             "Running" => {
-                let restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
+                let unit_migrated = conn::migrate_stopped_unit(s, project, name)?;
+                let model_restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
+                let station_restarted = conn::reconcile_running_station(
+                    s,
+                    project,
+                    name,
+                    id,
+                    unit_migrated && !model_restarted,
+                )?;
+                any_station_restarted |= station_restarted;
+                let restarted = model_restarted || station_restarted;
                 if !restarted
                     && !available.is_empty()
                     && let Err(error) = conn::refresh_providers_if_needed(
+                        s,
                         project,
                         name,
                         id,
@@ -273,12 +303,16 @@ fn reconcile_project_after_runtime(
                 }
                 Ok(())
             }
-            "Stopped" => rebind::sync_model_env(ctx, project, name).map(|_| ()),
+            "Stopped" => {
+                rebind::sync_model_env(ctx, project, name)?;
+                let _ = conn::migrate_stopped_unit(s, project, name)?;
+                Ok(())
+            }
             _ => Ok(()),
         },
         "Instance Conn reconciliation after runtime failed",
     );
-    Ok(())
+    Ok(any_station_restarted)
 }
 
 /// The node's bare mirror of an Instance's repository: Git fetches there, never in the container.

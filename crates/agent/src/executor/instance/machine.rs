@@ -1157,7 +1157,13 @@ impl Machine for Container<'_> {
                 own_machine_id(&self.project, &self.name)?;
                 // The seed holds its default's unit and proxy port; the copy starts with its own.
                 if let Some(conn) = &self.conn {
-                    super::conn::prepare_copy(&self.project, &self.name, self.id, conn)?;
+                    super::conn::prepare_copy(
+                        &self.ctx.roles,
+                        &self.project,
+                        &self.name,
+                        self.id,
+                        conn,
+                    )?;
                 }
             }
             // A seed archive may come from another node. Each local copy gets its own model key.

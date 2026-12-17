@@ -27,6 +27,42 @@ pub mod zram_unit;
 
 pub use runner::{Run, run};
 
+/// An ephemeral presigned download URL held in memory during a converge or role-add run.
+///
+/// Never serialized to disk, redacted to a constant placeholder in [`std::fmt::Debug`] so
+/// `plan_digest` and `NodeState.settings` stay invariant across URL rotation and offline
+/// observer reads, and ignored in [`PartialEq`].
+#[derive(Clone, Default)]
+pub struct EphemeralUrl(Option<String>);
+
+impl EphemeralUrl {
+    pub fn none() -> Self {
+        Self(None)
+    }
+
+    pub fn new(url: String) -> Self {
+        Self(Some(url))
+    }
+
+    pub fn as_deref(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+impl std::fmt::Debug for EphemeralUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<ephemeral>")
+    }
+}
+
+impl PartialEq for EphemeralUrl {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for EphemeralUrl {}
+
 /// Node settings the role steps need (from the agent's environment, overlaid with any Gateway
 /// [`orbit_proto::RoleSettings`] persisted under `<state>/role-settings.json`).
 #[derive(Debug, Clone)]
@@ -84,6 +120,13 @@ pub struct Settings {
     /// The PHP and Bun minors the Gateway last sent for the node's app roles (persisted under `<state>/runtimes.json`).
     /// `None` until a Gateway sends a set: the node then serves the default PHP minor alone.
     pub runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
+    /// The dynamic Conn Server ("Station") identity persisted under `<state>/station.json` after a
+    /// successful install, or staged in memory during `app-dev` converge. `None` falls back to
+    /// embedded `pins::CONN_SERVER`.
+    pub station: Option<orbit_proto::station::StationIdentity>,
+    /// Ephemeral presigned HTTPS download URL for [`Self::station`]. Held in memory only, never
+    /// persisted to disk, and redacted in `Debug`.
+    pub station_url: EphemeralUrl,
     /// The Fleet Root CA and this node's intermediate CA the Gateway last delivered, for a node that serves sites
     /// (persisted under `<state>/pki.json`). Caddy issues the private sites' certificates with them, and the Instance
     /// images carry the root.
@@ -204,6 +247,14 @@ impl Settings {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         }
+        if out.station.is_none() {
+            out.station = std::fs::read(self.station_path())
+                .ok()
+                .and_then(|bytes| {
+                    serde_json::from_slice::<orbit_proto::station::StationIdentity>(&bytes).ok()
+                })
+                .filter(|identity| identity.validate().is_ok());
+        }
         if out.role_settings.is_some() {
             return out;
         }
@@ -246,6 +297,35 @@ impl Settings {
     /// Where the agent persists the Gateway-sent [`orbit_proto::runtimes::NodeRuntimes`] across restarts.
     pub fn runtimes_path(&self) -> String {
         format!("{}/runtimes.json", self.state)
+    }
+
+    /// Where the agent persists the verified [`orbit_proto::station::StationIdentity`] across restarts
+    /// (never contains the ephemeral download URL).
+    pub fn station_path(&self) -> String {
+        format!("{}/station.json", self.state)
+    }
+
+    /// Returns a copy of `self` with `pin` staged in memory for planning and execution without
+    /// writing `<state>/station.json` yet.
+    pub fn with_station_pin(&self, pin: &orbit_proto::station::StationPin) -> Self {
+        let mut out = self.clone();
+        out.station = Some(pin.identity.clone());
+        out.station_url = EphemeralUrl::new(pin.url.clone());
+        out
+    }
+
+    /// Persists `station` atomically (mode 0600) to `<state>/station.json` after the Station
+    /// release is verified and published on disk.
+    pub fn save_station(
+        &self,
+        station: &orbit_proto::station::StationIdentity,
+    ) -> Result<(), String> {
+        station
+            .validate()
+            .map_err(|e| format!("invalid station identity: {e}"))?;
+        let bytes =
+            serde_json::to_vec(station).map_err(|e| format!("encode the station identity: {e}"))?;
+        write_private(&self.state, &self.station_path(), &bytes)
     }
 
     /// The PHP and Bun minors the node serves: the Gateway's last set, else the default PHP minor alone.
@@ -369,6 +449,25 @@ pub enum Step {
         url: String,
         sha256: String,
         dest: String,
+    },
+    /// One dynamic Station archive downloaded to `dest` from an ephemeral presigned HTTPS `url`
+    /// with exact byte-cap and SHA-256 verification. Skips download when `<root>/conn-server/<id>`
+    /// is already installed or `dest` already matches `sha256` and `bytes`. `url` is excluded from
+    /// `Debug` and [`check::plan_digest`].
+    FetchStation {
+        root: String,
+        id: String,
+        sha256: String,
+        bytes: u64,
+        url: EphemeralUrl,
+        dest: String,
+    },
+    /// One Conn Server ("Station") release unpacked from `archive` into `<root>/conn-server/<id>`,
+    /// validated and smoke-tested before atomic publish ([`runtime::install_station`]).
+    RuntimeStation {
+        root: String,
+        id: String,
+        archive: String,
     },
     /// One PHP or Bun patch release of `minor` unpacked from its pinned archive at `<root>/<language>/<version>`, checked
     /// before it is published and (PHP) again whenever it exists, so its minor link only ever flips to a checked
@@ -853,6 +952,8 @@ pub(crate) mod tests {
             release_pool_size: None,
             role_settings: None,
             runtimes: None,
+            station: None,
+            station_url: EphemeralUrl::none(),
             pki: None,
             agent: AgentBinary {
                 path: format!("/opt/{prefix}-agent/0123456789ab/bin/orbit-agent"),
@@ -867,7 +968,9 @@ pub(crate) mod tests {
             Step::RuntimePrune {
                 root, cache_dir, ..
             } => vec![root.clone(), cache_dir.clone()],
-            Step::RuntimeAgentCli { root, .. } | Step::RuntimeRelease { root, .. } => {
+            Step::RuntimeAgentCli { root, .. }
+            | Step::RuntimeRelease { root, .. }
+            | Step::RuntimeStation { root, .. } => {
                 vec![root.clone()]
             }
             Step::RuntimeTool(tool) => vec![tool.paths()[0].to_owned()],
@@ -890,7 +993,7 @@ pub(crate) mod tests {
             // The distribution's unit: the step creates and removes nothing.
             Step::DisableStockUnit { .. } => vec![],
             // The cache belongs to every role of the node.
-            Step::Fetch { .. } => vec![],
+            Step::Fetch { .. } | Step::FetchStation { .. } => vec![],
             Step::IncusInstall { nested_conf, .. } => vec![nested_conf.clone()],
             Step::InstanceHostFree(r) | Step::InstanceHostRemove(r) => vec![
                 r.project.clone(),

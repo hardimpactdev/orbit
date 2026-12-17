@@ -904,6 +904,7 @@ fn layout(php: &[(&str, &str)], bun: &[(&str, &str)]) -> Layout {
         codex: "0.177.1".into(),
         agy: "1.5.30".into(),
         grok: "2.0.21".into(),
+        conn_server: None,
         vp_home_id: "11111111111a".into(),
         view: "aaaaaaaaaaa1".into(),
         cache_files: BTreeSet::new(),
@@ -2531,4 +2532,90 @@ fn a_busy_unpacked_program_is_started_again_once_it_is_free() {
         "{error:?}"
     );
     assert_eq!(starts.get(), 6);
+}
+
+#[test]
+fn runtime_prune_preserves_conn_server_current_and_proc_refs_even_on_app_prod_colocation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("opt/orbit-runtime");
+    let cache_dir = tmp.path().join("cache");
+    let proc_dir = tmp.path().join("proc");
+    let no_incus = tmp.path().join("no-incus");
+    let socket = no_incus.join("unix.socket");
+
+    let current_sha = "1".repeat(40);
+    let active_old_sha = "2".repeat(40);
+    let unused_old_sha = "3".repeat(40);
+    let unused_semver = "0.7.3";
+
+    dirs(
+        &root,
+        &[
+            &format!("conn-server/{current_sha}"),
+            &format!("conn-server/{active_old_sha}"),
+            &format!("conn-server/{unused_old_sha}"),
+            &format!("conn-server/{unused_semver}"),
+            "conn-server/custom-keep",
+        ],
+    );
+    symlink(&current_sha, root.join("conn-server/current")).unwrap();
+    fs::create_dir_all(&cache_dir).unwrap();
+
+    // Simulate a running container process whose /proc/<pid>/exe and /proc/<pid>/maps reference
+    // `active_old_sha` (mid-turn Station process still on the previous commit).
+    let pid_dir = proc_dir.join("4242");
+    fs::create_dir_all(&pid_dir).unwrap();
+    let old_bin = root.join(format!("conn-server/{active_old_sha}/conn-server"));
+    fs::write(&old_bin, b"bin").unwrap();
+    symlink(&old_bin, pid_dir.join("exe")).unwrap();
+    fs::write(
+        pid_dir.join("maps"),
+        format!(
+            "7f0000-7f1000 r-xp 00000000 00:00 0 {}\n",
+            old_bin.display()
+        ),
+    )
+    .unwrap();
+
+    // `app_prod` calls RuntimePrune with `keep.conn_server == None` (co-located host invariant!).
+    let app_prod_keep = layout(&[("8.5", "8.5.13")], &[]);
+    assert_eq!(app_prod_keep.conn_server, None);
+
+    assert_eq!(
+        prune_with(
+            &root,
+            &cache_dir,
+            &app_prod_keep,
+            &proc_dir,
+            &socket,
+            &no_incus
+        ),
+        Ok(true)
+    );
+
+    // `current` symlink + its target, active mid-turn process ref, and non-version folder stay.
+    assert!(root.join("conn-server/current").symlink_metadata().is_ok());
+    assert!(root.join(format!("conn-server/{current_sha}")).is_dir());
+    assert!(root.join(format!("conn-server/{active_old_sha}")).is_dir());
+    assert!(root.join("conn-server/custom-keep").is_dir());
+
+    // Both unreferenced 40-hex SHA and unreferenced semver ID are pruned.
+    assert!(!root.join(format!("conn-server/{unused_old_sha}")).exists());
+    assert!(!root.join(format!("conn-server/{unused_semver}")).exists());
+
+    // Once the mid-turn process exits, the next prune reclaims `active_old_sha`.
+    fs::remove_dir_all(&pid_dir).unwrap();
+    assert_eq!(
+        prune_with(
+            &root,
+            &cache_dir,
+            &app_prod_keep,
+            &proc_dir,
+            &socket,
+            &no_incus
+        ),
+        Ok(true)
+    );
+    assert!(root.join(format!("conn-server/{current_sha}")).is_dir());
+    assert!(!root.join(format!("conn-server/{active_old_sha}")).exists());
 }

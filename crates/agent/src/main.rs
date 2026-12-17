@@ -133,6 +133,8 @@ impl Config {
                 release_pool_size: None,
                 role_settings: None,
                 runtimes: None,
+                station: None,
+                station_url: executor::roles::EphemeralUrl::none(),
                 pki: None,
                 agent: executor::roles::AgentBinary::current()
                     .context("read the running agent binary")?,
@@ -639,6 +641,8 @@ mod tests {
                 release_pool_size: None,
                 role_settings: None,
                 runtimes: None,
+                station: None,
+                station_url: executor::roles::EphemeralUrl::none(),
                 pki: None,
                 agent: executor::roles::AgentBinary::current().unwrap(),
                 wireguard_interface: None,

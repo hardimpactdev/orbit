@@ -42,6 +42,8 @@ pub(super) fn describe(step: &Step) -> String {
         }
         Step::Link { path, target } => format!("link {path} -> {target}"),
         Step::Fetch { dest, .. } => format!("fetch {dest}"),
+        Step::FetchStation { id, .. } => format!("fetch station {id}"),
+        Step::RuntimeStation { id, .. } => format!("runtime conn-server {id}"),
         Step::RuntimeRelease {
             language, version, ..
         } => format!("runtime {} {version}", language.folder()),
@@ -206,6 +208,32 @@ impl Run {
             Step::Fetch { url, sha256, dest } => {
                 let changed = fetch(url, sha256, Path::new(dest))?;
                 self.mark(dest, changed);
+                Ok(changed)
+            }
+            Step::FetchStation {
+                root,
+                id,
+                sha256,
+                bytes,
+                url,
+                dest,
+            } => {
+                let changed = fetch_station(
+                    Path::new(root),
+                    id,
+                    sha256,
+                    *bytes,
+                    url.as_deref(),
+                    Path::new(dest),
+                )?;
+                self.mark(dest, changed);
+                Ok(changed)
+            }
+            Step::RuntimeStation { root, id, archive } => {
+                let changed =
+                    super::runtime::install_station(Path::new(root), id, Path::new(archive))?;
+                self.mark(root, changed);
+                self.mark(archive, changed);
                 Ok(changed)
             }
             Step::RuntimeRelease {
@@ -981,6 +1009,102 @@ fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String> {
         fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o644))
             .map_err(|error| format!("set artifact mode: {error}"))?;
         fs::rename(&part, dest).map_err(|error| format!("publish artifact: {error}"))?;
+        Ok(true)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&part);
+    }
+    result
+}
+
+/// Downloads a dynamic Station archive with exact byte-cap and SHA-256 verification.
+///
+/// Skips download if `<root>/conn-server/<id>` is already installed and valid, or if `dest`
+/// already holds the exact verified archive (`len == bytes` and `sha256` matches). Never logs
+/// or echoes `url` (or its query string) in errors.
+fn fetch_station(
+    root: &Path,
+    id: &str,
+    sha256: &str,
+    bytes: u64,
+    url: Option<&str>,
+    dest: &Path,
+) -> Result<bool, String> {
+    fetch_station_with(
+        root,
+        id,
+        sha256,
+        bytes,
+        url,
+        dest,
+        orbit_host::download::Transport::Https,
+    )
+}
+
+fn fetch_station_with(
+    root: &Path,
+    id: &str,
+    sha256: &str,
+    bytes: u64,
+    url: Option<&str>,
+    dest: &Path,
+    transport: orbit_host::download::Transport,
+) -> Result<bool, String> {
+    use orbit_agent_tools::agent_install::runtime::sha256_file;
+    use orbit_host::download::{Download, Transport};
+
+    if super::runtime::station_installed(root, id) {
+        return Ok(false);
+    }
+    if fs::metadata(dest).is_ok_and(|meta| meta.is_file() && meta.len() == bytes)
+        && sha256_file(dest).is_ok_and(|found| found == sha256)
+    {
+        return Ok(false);
+    }
+    if bytes == 0 || bytes > orbit_proto::station::MAX_STATION_BYTES {
+        return Err(format!(
+            "invalid Station {id} byte size {bytes} (limit {})",
+            orbit_proto::station::MAX_STATION_BYTES
+        ));
+    }
+    let Some(url) = url else {
+        return Err(format!(
+            "Station {id} archive is not installed or cached and no download URL was provided"
+        ));
+    };
+    if matches!(transport, Transport::Https) {
+        orbit_proto::station::validate_url(url).map_err(str::to_owned)?;
+    }
+    let folder = dest.parent().ok_or("download destination has no parent")?;
+    fs::create_dir_all(folder).map_err(|error| format!("create {}: {error}", folder.display()))?;
+    let part = folder.join(format!(".download-{}", uuid::Uuid::new_v4()));
+    orbit_host::download::fetch(
+        &Download {
+            url,
+            timeout: std::time::Duration::from_secs(900),
+            max_bytes: bytes,
+            transport,
+        },
+        &part,
+    )
+    .map_err(|error| orbit_redact::redact_credentials(&error))?;
+    let result = (|| {
+        let actual_bytes = fs::metadata(&part)
+            .map_err(|error| format!("stat Station artifact: {error}"))?
+            .len();
+        if actual_bytes != bytes {
+            return Err(format!(
+                "downloaded Station artifact size mismatch: got {actual_bytes} bytes, expected {bytes}"
+            ));
+        }
+        let found =
+            sha256_file(&part).map_err(|error| format!("read Station artifact: {error}"))?;
+        if found != sha256 {
+            return Err("downloaded Station artifact checksum mismatch".into());
+        }
+        fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+            .map_err(|error| format!("set Station artifact mode: {error}"))?;
+        fs::rename(&part, dest).map_err(|error| format!("publish Station artifact: {error}"))?;
         Ok(true)
     })();
     if result.is_err() {
@@ -1838,5 +1962,146 @@ exit 1
         fs::write(&file, "ID=ubuntu\nVERSION_CODENAME=$(id)\n").unwrap();
         let err = check_os_release(&file, &releases).unwrap_err();
         assert!(err.starts_with("role.os_unsupported:"), "{err}");
+    }
+
+    #[test]
+    fn fetch_station_skips_when_installed_or_cached_enforces_bytes_and_sha256_and_redacts_url() {
+        use sha2::Digest as _;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("opt/orbit-runtime");
+        let dest = dir.path().join("cache/station.tar.gz");
+        let id = "a".repeat(40);
+        let body = b"station-archive-payload";
+        let sha256: String = sha2::Sha256::digest(body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let bytes = body.len() as u64;
+
+        // Helper serving one HTTP response on loopback.
+        let serve = |payload: Vec<u8>| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut req = String::new();
+                while !req.ends_with("\r\n\r\n") {
+                    if reader.read_line(&mut req).unwrap() == 0 {
+                        break;
+                    }
+                }
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&payload).unwrap();
+            });
+            format!("http://{addr}/station.tar.gz?X-Amz-Signature=topsecret123")
+        };
+
+        // Plaintext HTTP rejected by production HTTPS-only fetch_station, without echoing secret.
+        let http_url = "http://s3.example.test/station.tar.gz?X-Amz-Signature=topsecret123";
+        let err = fetch_station(&root, &id, &sha256, bytes, Some(http_url), &dest).unwrap_err();
+        assert!(!err.contains("topsecret123"), "{err}");
+        assert!(!dest.exists());
+
+        // Oversized stream rejected by exact byte cap; temp file cleaned up.
+        let oversized_url = serve(b"station-archive-payload-EXTRA".to_vec());
+        let err = fetch_station_with(
+            &root,
+            &id,
+            &sha256,
+            bytes,
+            Some(&oversized_url),
+            &dest,
+            orbit_host::download::Transport::HttpOrHttps,
+        )
+        .unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
+        assert!(!err.contains("topsecret123"), "{err}");
+        assert!(!dest.exists());
+
+        // Truncated stream rejected by exact size check.
+        let short_url = serve(b"short".to_vec());
+        let err = fetch_station_with(
+            &root,
+            &id,
+            &sha256,
+            bytes,
+            Some(&short_url),
+            &dest,
+            orbit_host::download::Transport::HttpOrHttps,
+        )
+        .unwrap_err();
+        assert!(err.contains("size mismatch"), "{err}");
+        assert!(!dest.exists());
+
+        // Wrong checksum rejected.
+        let wrong_body_url = serve(b"station-archive-corrupt".to_vec());
+        let err = fetch_station_with(
+            &root,
+            &id,
+            &sha256,
+            bytes,
+            Some(&wrong_body_url),
+            &dest,
+            orbit_host::download::Transport::HttpOrHttps,
+        )
+        .unwrap_err();
+        assert!(err.contains("checksum mismatch"), "{err}");
+        assert!(!dest.exists());
+
+        // Valid download succeeds and publishes dest.
+        let good_url = serve(body.to_vec());
+        assert_eq!(
+            fetch_station_with(
+                &root,
+                &id,
+                &sha256,
+                bytes,
+                Some(&good_url),
+                &dest,
+                orbit_host::download::Transport::HttpOrHttps,
+            ),
+            Ok(true)
+        );
+        assert_eq!(fs::read(&dest).unwrap(), body);
+
+        // Cached hit skips download even with url=None.
+        assert_eq!(
+            fetch_station(&root, &id, &sha256, bytes, None, &dest),
+            Ok(false)
+        );
+
+        // Installed release skips download even when cache is gone and url=None.
+        fs::remove_file(&dest).unwrap();
+        let installed = root.join("conn-server").join(&id);
+        for (rel, exec) in [
+            ("conn-server", true),
+            ("chrome.json", false),
+            ("sdk-host/index.mjs", false),
+            ("sdk-host/drivers/claude.mjs", false),
+            (
+                "sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                false,
+            ),
+        ] {
+            let p = installed.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"ok").unwrap();
+            if exec {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        assert_eq!(
+            fetch_station(&root, &id, &sha256, bytes, None, &dest),
+            Ok(false)
+        );
     }
 }

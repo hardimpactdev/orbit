@@ -63,6 +63,9 @@ struct Params {
     /// The PHP and Bun minors the node's app roles serve: the default PHP minor and each minor an Instance selects.
     #[serde(default)]
     runtimes: Option<orbit_proto::runtimes::NodeRuntimes>,
+    /// The dynamic Conn Server ("Station") pin the Gateway wants on `app-dev` nodes.
+    #[serde(default)]
+    station: Option<orbit_proto::station::StationPin>,
     /// The public Fleet Root CA to install in the host trust store.
     #[serde(default)]
     fleet_root_ca: Option<String>,
@@ -95,7 +98,7 @@ pub(super) fn converge_with(
         configure_apt,
         install_fleet_root_ca,
         configure_firewall,
-        |_, _, _| {},
+        |_, _, _, _| {},
     )
 }
 
@@ -105,7 +108,7 @@ fn converge_with_post_app_dev(
     configure_apt: impl FnOnce() -> Result<(), String>,
     install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
     configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
-    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, bool),
+    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, bool, bool),
 ) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
@@ -114,6 +117,11 @@ fn converge_with_post_app_dev(
     if let Some(rs) = &p.settings {
         rs.validate()
             .map_err(|e| format!("invalid settings: {e}"))?;
+    }
+    if let Some(station) = &p.station {
+        station
+            .validate()
+            .map_err(|e| format!("invalid station: {e}"))?;
     }
     let fleet_root_ca = p
         .fleet_root_ca
@@ -129,6 +137,12 @@ fn converge_with_post_app_dev(
     let s = role::resolve_settings(&ctx.roles, p.settings)?
         .with_runtimes(p.runtimes)?
         .with_pki(p.pki)?;
+    // Stage any incoming StationPin in memory only; `<state>/station.json` is written only after
+    // `app-dev` successfully installs, verifies, and flips `conn-server/current`.
+    let plan_settings = match &p.station {
+        Some(pin) => s.with_station_pin(pin),
+        None => s.clone(),
+    };
     if let Some(servers) = &p.database_servers {
         let recorded: Vec<(&str, database_server::Recorded)> = servers
             .iter()
@@ -141,10 +155,11 @@ fn converge_with_post_app_dev(
             .collect();
         database_server::sync_active(&database_server::active_servers_file(&s.state), &recorded)?;
     }
-    let before = observe(&s, &ctx.node, &ctx.session_key);
+    let before = observe(&plan_settings, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
     let mut app_dev_ready = false;
     let mut runtime_cli_changed = false;
+    let mut station_changed = false;
     // One run for every role: a path one role changes restarts the services of the roles after it.
     let mut run = roles::Run::default();
     if let Some(instances) = p.instances {
@@ -164,7 +179,12 @@ fn converge_with_post_app_dev(
             continue;
         }
         let started = Instant::now();
-        let outcome = match role::apply(&s, name, &roles::install(name, &s), &mut run) {
+        let outcome = match role::apply(
+            &plan_settings,
+            name,
+            &roles::install(name, &plan_settings),
+            &mut run,
+        ) {
             Ok(steps) => {
                 let changed: Vec<&Value> = steps
                     .iter()
@@ -172,11 +192,23 @@ fn converge_with_post_app_dev(
                     .map(|st| &st["step"])
                     .collect();
                 if name == "app-dev" {
+                    if let Some(pin) = &p.station
+                        && let Err(error) = s.save_station(&pin.identity)
+                    {
+                        let _ = run.take_problems();
+                        outcomes.insert(
+                            name.clone(),
+                            failed_role(&ActionError::from(error), started),
+                        );
+                        break;
+                    }
                     app_dev_ready = true;
                     let changed_names: Vec<&str> =
                         changed.iter().filter_map(|v| v.as_str()).collect();
                     runtime_cli_changed |=
-                        roles::runtime::agent_cli_step_changed(&s, &changed_names);
+                        roles::runtime::agent_cli_step_changed(&plan_settings, &changed_names);
+                    station_changed |=
+                        roles::runtime::station_step_changed(&plan_settings, &changed_names);
                 }
                 let mut outcome = json!({
                     "status": "converged",
@@ -205,7 +237,7 @@ fn converge_with_post_app_dev(
     let state = observe(&s, &ctx.node, &ctx.session_key);
     drop(lock);
     if app_dev_ready {
-        reconcile_after_app_dev(ctx, &s, runtime_cli_changed);
+        reconcile_after_app_dev(ctx, &s.effective(), runtime_cli_changed, station_changed);
     }
     Ok(json!({"roles": outcomes, "state": state}))
 }
@@ -481,10 +513,80 @@ mod tests {
             || Ok(()),
             |_, _| unreachable!(),
             crate::executor::firewall::reconcile,
-            |_, _, _| called.set(true),
+            |_, _, _, _| called.set(true),
         )
         .unwrap();
         assert!(!called.get());
+        std::fs::remove_dir_all(&ctx.roles.state).unwrap();
+    }
+
+    #[test]
+    fn converge_rejects_invalid_station_pin_and_never_persists_uninstalled_station() {
+        let ctx = ctx();
+
+        // Invalid commit SHA is refused before locking or mutating state.
+        let bad_commit = json!({
+            "roles": ["gateway"],
+            "station": {
+                "commit": "not-a-sha",
+                "sha256": "b".repeat(64),
+                "bytes": 1024,
+                "url": "https://s3.example.test/station.tar.gz?X-Amz-Signature=secret"
+            }
+        });
+        let err = converge_for_test(&ctx, &bad_commit).unwrap_err();
+        assert!(err.starts_with("invalid station:"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+
+        // Plaintext HTTP URL is refused.
+        let bad_url = json!({
+            "roles": ["gateway"],
+            "station": {
+                "commit": "a".repeat(40),
+                "sha256": "b".repeat(64),
+                "bytes": 1024,
+                "url": "http://s3.example.test/station.tar.gz?token=secret"
+            }
+        });
+        let err = converge_for_test(&ctx, &bad_url).unwrap_err();
+        assert!(err.starts_with("invalid station:"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+
+        // Converging a non-app-dev role with a valid StationPin does not write station.json
+        // and NodeState.station stays absent (truthful reporting: Station not installed).
+        let valid_pin = json!({
+            "roles": ["gateway"],
+            "station": {
+                "commit": "a".repeat(40),
+                "sha256": "b".repeat(64),
+                "bytes": 1024,
+                "url": "https://s3.example.test/station.tar.gz?X-Amz-Signature=secret"
+            }
+        });
+        let out = converge_for_test(&ctx, &valid_pin).unwrap();
+        assert!(out["state"].get("station").is_none(), "{out}");
+        assert!(!std::path::Path::new(&ctx.roles.station_path()).exists());
+        assert!(!out.to_string().contains("secret"), "{out}");
+
+        // Station step change detection covers fetch, unpack, and current symlink flip.
+        let s = crate::executor::roles::tests::settings("orbit");
+        assert!(roles::runtime::station_step_changed(
+            &s,
+            &["fetch station aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        ));
+        assert!(roles::runtime::station_step_changed(
+            &s,
+            &["runtime conn-server 0.7.3"]
+        ));
+        assert!(roles::runtime::station_step_changed(
+            &s,
+            &["link /opt/orbit-runtime/conn-server/current -> 0.7.3"]
+        ));
+        assert!(!roles::runtime::station_step_changed(
+            &s,
+            &["runtime claude 2.1.346"]
+        ));
+
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
 }
