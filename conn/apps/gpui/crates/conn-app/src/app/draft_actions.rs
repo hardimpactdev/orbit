@@ -112,6 +112,8 @@ impl ConnApp {
         window: Option<&mut Window>,
         cx: &mut Context<'_, Self>,
     ) -> String {
+        self.user_selected_thread = true;
+        self.pending_restore_thread_id = None;
         let template = self.shell.threads_for_project(&project_id).next();
         let project_model = self
             .shell
@@ -471,6 +473,16 @@ impl ConnApp {
     /// Drops parked drafts nothing opens and that hold nothing, then saves the drafts file when
     /// it changed. Runs after every change to the drafts and once a second.
     pub(super) fn settle_drafts(&mut self, cx: &mut Context<'_, Self>) {
+        self.settle_drafts_inner(false, cx);
+    }
+
+    /// Writes `drafts.json` synchronously on the calling thread when dirty (used right before
+    /// relaunching for an update).
+    pub(super) fn flush_drafts_sync(&mut self, cx: &mut Context<'_, Self>) {
+        self.settle_drafts_inner(true, cx);
+    }
+
+    fn settle_drafts_inner(&mut self, sync_write: bool, cx: &mut Context<'_, Self>) {
         let contents: HashMap<String, DraftContent> =
             self.chat.read(cx).saved_drafts(cx).into_iter().collect();
         let mut with_content = HashSet::new();
@@ -497,38 +509,38 @@ impl ConnApp {
         if self.saved_drafts_json.as_deref() == Some(json.as_str()) {
             return;
         }
-        #[cfg(test)]
-        {
+        if cfg!(test) || sync_write {
             match conn_ui::prefs::write_private_file(path, &json) {
                 Ok(()) => self.saved_drafts_json = Some(json),
                 Err(err) => eprintln!("drafts: could not save {}: {err}", path.display()),
             }
-        }
-        #[cfg(not(test))]
-        {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            use std::sync::{Mutex, OnceLock};
+        } else {
+            #[cfg(not(test))]
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                use std::sync::{Mutex, OnceLock};
 
-            static WRITE_GEN: AtomicU64 = AtomicU64::new(0);
-            static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+                static WRITE_GEN: AtomicU64 = AtomicU64::new(0);
+                static WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-            self.saved_drafts_json = Some(json.clone());
-            let path = path.clone();
-            let generation = WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
-            cx.background_executor()
-                .spawn(async move {
-                    let _guard = WRITE_LOCK
-                        .get_or_init(|| Mutex::new(()))
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    if WRITE_GEN.load(Ordering::Acquire) != generation {
-                        return;
-                    }
-                    if let Err(err) = conn_ui::prefs::write_private_file(&path, &json) {
-                        eprintln!("drafts: could not save {}: {err}", path.display());
-                    }
-                })
-                .detach();
+                self.saved_drafts_json = Some(json.clone());
+                let path = path.clone();
+                let generation = WRITE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+                cx.background_executor()
+                    .spawn(async move {
+                        let _guard = WRITE_LOCK
+                            .get_or_init(|| Mutex::new(()))
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if WRITE_GEN.load(Ordering::Acquire) != generation {
+                            return;
+                        }
+                        if let Err(err) = conn_ui::prefs::write_private_file(&path, &json) {
+                            eprintln!("drafts: could not save {}: {err}", path.display());
+                        }
+                    })
+                    .detach();
+            }
         }
     }
 

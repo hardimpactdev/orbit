@@ -28,6 +28,7 @@ pub(crate) use conn_panel_browser::preview_host;
 #[cfg(any(test, feature = "badge-bench"))]
 mod render_stats;
 pub(crate) use conn_panel_browser::runtime_warmup;
+mod session_state;
 pub(crate) use conn_settings_ui as settings;
 mod shell;
 mod sidebar;
@@ -39,6 +40,7 @@ mod theme_boot;
 mod turning;
 #[cfg(test)]
 mod ui_tests;
+mod update_check;
 mod vibrancy;
 
 use std::sync::Arc;
@@ -52,8 +54,7 @@ use gpui_kit::http_client::{
     http,
 };
 use gpui_kit::{
-    AppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
-    WindowOptions, point, px, size,
+    AppContext as _, TitlebarOptions, WindowBackgroundAppearance, WindowOptions, point, px, size,
 };
 
 /// Default request timeout for GPUI asset fetches (avatars, remote images).
@@ -204,6 +205,9 @@ fn main() {
 
     stderr_log::install();
     panic_log::install();
+    // Capture the canonical `.app` install path and launch-time commit SHA once at startup,
+    // before Orbit's silent `macos.app_install` swap can rename the running bundle on disk.
+    let running_bundle = update_check::RunningBundle::detect_at_launch();
     #[cfg(target_os = "macos")]
     if !early_zone_status.is_verified_at_slot_zero() {
         log::warn!(
@@ -266,22 +270,23 @@ fn main() {
             return;
         }
         let server = live::startup_server();
+        let session = session_state::SessionState::load();
         app::register_keybindings(cx);
         terminal_settings::init(cx);
         menus::install(cx);
         app::start_frame_log(cx);
 
         // `CONN_GPUI_WINDOW=x,y,width,height` (points, top-left origin) places the window
-        // exactly, so captures line up with a reference app at the same frame.
-        let bounds = live::window_from_env().map_or_else(
-            || {
-                Bounds::centered(
-                    None,
-                    size(px(DEFAULT_WINDOW_WIDTH_PX), px(DEFAULT_WINDOW_HEIGHT_PX)),
-                    cx,
-                )
-            },
-            |[x, y, w, h]| Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+        // exactly, so captures line up with a reference app at the same frame. Otherwise restore
+        // the last saved window bounds (clamped against currently attached displays).
+        let (window_bounds, display_id) = session_state::resolve_startup_window_bounds(
+            live::window_from_env(),
+            session.window.as_ref(),
+            DEFAULT_WINDOW_WIDTH_PX,
+            DEFAULT_WINDOW_HEIGHT_PX,
+            MIN_WINDOW_WIDTH_PX,
+            MIN_WINDOW_HEIGHT_PX,
+            cx,
         );
 
         #[expect(
@@ -290,7 +295,8 @@ fn main() {
         )]
         let (window, app) = gpui_kit::open_window(
             WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
+                display_id,
                 titlebar: Some(TitlebarOptions {
                     title: Some("Conn".into()),
                     appears_transparent: true,
@@ -309,7 +315,16 @@ fn main() {
             cx,
             move |window, cx| {
                 cx.new(|cx| {
-                    ConnApp::new_with_boot_theme(theme.id, tokens, boot, server, window, cx)
+                    ConnApp::new_with_boot_state(
+                        theme.id,
+                        tokens,
+                        boot,
+                        session,
+                        running_bundle,
+                        server,
+                        window,
+                        cx,
+                    )
                 })
             },
         )

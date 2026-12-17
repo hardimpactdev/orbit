@@ -46,6 +46,7 @@ gpui-pre = { version = "=0.3.11", default-features = false, features = ["hot-rel
 futures.workspace = true
 image.workspace = true
 log = "0.4"
+plist.workspace = true
 raw-window-handle.workspace = true
 reqwest.workspace = true
 serde.workspace = true

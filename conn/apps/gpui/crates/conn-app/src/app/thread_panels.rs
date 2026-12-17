@@ -90,6 +90,24 @@ impl ConnApp {
     /// Writes every thread's panel a little after the last change, off the UI thread.
     pub(super) fn save_thread_panels(&mut self, cx: &mut Context<'_, Self>) {
         self.schedule_thread_panel_save(THREAD_PANEL_SAVE_DELAY, cx);
+        self.schedule_session_state_save(cx);
+    }
+
+    /// Writes `thread-panels.json` synchronously on the calling thread when dirty (used right
+    /// before relaunching for an update).
+    pub(super) fn flush_thread_panels_sync(&mut self, cx: &gpui_kit::App) {
+        self.panel_saves.scheduled = None;
+        let Some(path) = self.panel_saves.path.clone() else {
+            return;
+        };
+        let layout = self.current_thread_panels(cx);
+        if self.panel_saves.written.as_ref() == Some(&layout) {
+            return;
+        }
+        if write_layout(&path, &layout.to_json()) {
+            self.panel_saves.written = Some(layout);
+            self.panel_saves.dirty = false;
+        }
     }
 
     fn schedule_thread_panel_save(&mut self, delay: Duration, cx: &mut Context<'_, Self>) {

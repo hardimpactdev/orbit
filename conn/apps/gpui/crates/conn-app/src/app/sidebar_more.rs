@@ -188,7 +188,7 @@ impl SidebarState {
         }
     }
 
-    fn save(&self) {
+    pub(super) fn save(&self) {
         let Some(path) = &self.prefs_path else {
             return;
         };
