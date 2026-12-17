@@ -2781,3 +2781,195 @@ async fn accepted_claude_launch_replays_after_update_required() {
         }
     );
 }
+
+/// A synthetic private marker in the model slug and the prompt: neither may reach
+/// `task_refusal`.
+const PRIVATE_MARKER: &str = "private-marker-7f3a9c";
+
+/// A call's MCP reply: its serialized failure object when it failed, else its success.
+async fn reply_of(c: &mut Client<'_>, tool: &str, args: Value) -> Result<Value, Value> {
+    let reply = c
+        .request("tools/call", json!({"name": tool, "arguments": args}))
+        .await;
+    let result = &reply["result"];
+    if result["isError"] == true {
+        Err(serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap())
+    } else {
+        Ok(result["structuredContent"].clone())
+    }
+}
+
+/// Asserts a refused launch's legacy `code` and `message` and its `task_refusal`: one of the
+/// two codes, with a single printable line of at most 512 bytes that names no private input.
+fn assert_task_refusal(failure: &Value, expected: &str) {
+    assert_eq!(failure["_tag"], "OrchestratorMcpFailure", "{failure}");
+    assert_eq!(failure["code"], "invalid_request", "{failure}");
+    assert!(
+        failure["message"].as_str().is_some_and(|m| !m.is_empty()),
+        "{failure}"
+    );
+    let refusal = &failure["task_refusal"];
+    assert!(refusal.is_object(), "task_refusal missing: {failure}");
+    assert_eq!(refusal["code"], expected, "{failure}");
+    assert_eq!(refusal.as_object().unwrap().len(), 2, "{refusal}");
+    let text = refusal["message"].as_str().unwrap_or_default();
+    assert!(!text.trim().is_empty() && text.len() <= 512, "{refusal}");
+    assert!(!text.chars().any(char::is_control), "{refusal}");
+    let serialized = refusal.to_string().to_lowercase();
+    for private in [
+        PRIVATE_MARKER,
+        "xhigh",
+        "2.1.280",
+        "2.1.200",
+        CLAUDE_INSTANCE,
+        "research-west",
+    ] {
+        assert!(!serialized.contains(private), "{private} leaked: {refusal}");
+    }
+}
+
+/// A Station whose Claude instance offers Sonnet, and a private-marker model at low and medium,
+/// and lists Opus only as needing Claude Code 2.1.280.
+fn refusal_station(name: &str) -> (ClaudeStation, String) {
+    let private_model = format!("claude-{PRIVATE_MARKER}");
+    let s = claude_station(
+        name,
+        vec![
+            claude_model(SONNET, Some(&["low", "medium", "high"]), false),
+            claude_model(&private_model, Some(&["low", "medium"]), false),
+        ],
+    );
+    s.set_entry(update_required("2.1.200", &[(OPUS, json!("2.1.280"))]));
+    (s, private_model)
+}
+
+/// A Claude launch of a model the instance cannot run carries `model_refused` beside the
+/// legacy refusal, with and without a prompt, and makes no thread, run, session or turn.
+#[tokio::test(flavor = "current_thread")]
+async fn task_safe_refusal_marks_claude_launch_model() {
+    let (s, _) = refusal_station("task-refusal-launch-model");
+    let mut c = Client::open(&s.0.f.service, client(true)).await;
+    let before = s.work(&mut c, &[]).await;
+    let prompt = format!("secret prompt {PRIVATE_MARKER}");
+    for (key, message) in [("model-1", Some(prompt.as_str())), ("model-2", None)] {
+        let failure = reply_of(
+            &mut c,
+            "conn_thread_launch",
+            claude_plain(key, OPUS, message),
+        )
+        .await
+        .expect_err("the launch was accepted");
+        assert_task_refusal(&failure, "model_refused");
+        assert_upgrade_refusal(
+            failure["code"].as_str().unwrap(),
+            failure["message"].as_str().unwrap(),
+            OPUS,
+            Some("2.1.200"),
+        );
+        assert_eq!(s.work(&mut c, &[]).await, before, "{key} started work");
+    }
+}
+
+/// A Claude launch at an effort the model does not offer carries `effort_refused`; the legacy
+/// message still names the model, the marker never reaches `task_refusal`, nothing starts, and
+/// the corrected launch under the same request ID succeeds unmarked.
+#[tokio::test(flavor = "current_thread")]
+async fn task_safe_refusal_marks_claude_launch_effort() {
+    let (s, private_model) = refusal_station("task-refusal-launch-effort");
+    let mut c = Client::open(&s.0.f.service, client(true)).await;
+    let before = s.work(&mut c, &[]).await;
+    let prompt = format!("secret prompt {PRIVATE_MARKER}");
+    let failure = reply_of(
+        &mut c,
+        "conn_thread_launch",
+        claude_launch(
+            "effort-1",
+            &private_model,
+            json!({"effort": "xhigh"}),
+            Some(&prompt),
+        ),
+    )
+    .await
+    .expect_err("the launch was accepted");
+    assert_task_refusal(&failure, "effort_refused");
+    assert!(
+        failure["message"]
+            .as_str()
+            .unwrap()
+            .contains(&private_model),
+        "{failure}"
+    );
+    assert_eq!(s.work(&mut c, &[]).await, before);
+
+    let launched = reply_of(
+        &mut c,
+        "conn_thread_launch",
+        claude_launch(
+            "effort-1",
+            &private_model,
+            json!({"effort": "low"}),
+            Some("hello"),
+        ),
+    )
+    .await
+    .expect("the corrected launch");
+    assert!(launched.get("task_refusal").is_none(), "{launched}");
+    settle(&mut c, &launched).await;
+}
+
+/// An accepted launch and unrelated launch failures carry no `task_refusal`.
+#[tokio::test(flavor = "current_thread")]
+async fn task_safe_refusal_leaves_other_launches_unmarked() {
+    let (s, _) = refusal_station("task-refusal-launch-other");
+    let mut c = Client::open(&s.0.f.service, client(true)).await;
+    let launched = reply_of(
+        &mut c,
+        "conn_thread_launch",
+        claude_plain("plain-1", SONNET, Some("hello")),
+    )
+    .await
+    .expect("an available model launches");
+    assert!(launched.get("task_refusal").is_none(), "{launched}");
+    settle(&mut c, &launched).await;
+
+    let mut bad_path = claude_plain("unrelated-1", SONNET, Some("hello"));
+    bad_path["workspaceStrategy"] =
+        json!({"type": "existing_worktree", "worktreePath": "/nonexistent/private"});
+    let mut unknown = claude_plain("unrelated-2", SONNET, Some("hello"));
+    unknown["projectId"] = json!("no-such-project");
+    for args in [bad_path, unknown] {
+        let failure = reply_of(&mut c, "conn_thread_launch", args.clone())
+            .await
+            .expect_err("the launch was accepted");
+        assert!(failure.get("task_refusal").is_none(), "{args}: {failure}");
+    }
+}
+
+/// A Codex launch refused for its effort carries `effort_refused` and starts nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn task_safe_refusal_marks_codex_launch_effort() {
+    let s = codex_station(
+        "task-refusal-codex-launch",
+        vec![codex_model("private-model", Some(&["low", "medium"]))],
+    );
+    let mut c = Client::open(&s.f.service, client(true)).await;
+    let before = s.work(&mut c, &[]).await;
+    let failure = reply_of(
+        &mut c,
+        "conn_thread_launch",
+        codex_launch(
+            "codex-1",
+            "private-model",
+            json!({"reasoningEffort": "xhigh"}),
+        ),
+    )
+    .await
+    .expect_err("the launch was accepted");
+    assert_task_refusal(&failure, "effort_refused");
+    assert!(
+        !failure["task_refusal"]
+            .to_string()
+            .contains("private-model")
+    );
+    assert_eq!(s.work(&mut c, &[]).await, before);
+}

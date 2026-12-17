@@ -5,7 +5,7 @@
 //! - busy/unanswered/failed/missing-candidate refusals, duplicate/restarted start and Finish recovery;
 //! - cancellation cleanup (VM destroy + slot release) and automated old-path regression.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -57,6 +57,10 @@ struct ConnMcpState {
     /// Number of upcoming `conn_thread_send` replies to fail (HTTP 504) AFTER Conn has already
     /// accepted and recorded the run, modelling a slow/dropped ack across relay or network.
     drop_send_replies: AtomicUsize,
+    /// Tool results with which the next `conn_thread_launch` calls refuse, before any thread exists.
+    refuse_launches: Mutex<VecDeque<Value>>,
+    /// Tool results with which the next `conn_thread_send` calls refuse, before Conn accepts a run.
+    refuse_sends: Mutex<VecDeque<Value>>,
 }
 
 struct LocalConn(String);
@@ -106,6 +110,9 @@ async fn conn_mcp_handler(
         }
         "conn_thread_launch" => {
             assert_eq!(params["arguments"]["projectId"], "proj-ws");
+            if let Some(refused) = state.refuse_launches.lock().unwrap().pop_front() {
+                return Json(json!({"jsonrpc": "2.0", "id": 1, "result": refused})).into_response();
+            }
             let req_id = params["arguments"]["clientRequestId"]
                 .as_str()
                 .unwrap()
@@ -122,6 +129,9 @@ async fn conn_mcp_handler(
             json!({"threadId": thread_id, "runId": null})
         }
         "conn_thread_send" => {
+            if let Some(refused) = state.refuse_sends.lock().unwrap().pop_front() {
+                return Json(json!({"jsonrpc": "2.0", "id": 1, "result": refused})).into_response();
+            }
             let args = &params["arguments"];
             let thread_id = args["threadId"].as_str().unwrap().to_owned();
             let message = args["message"].as_str().unwrap().to_owned();
@@ -1926,4 +1936,452 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
         )
     );
     assert_refused(&check, &shown);
+}
+
+// The Conn Server refuses a task's model or effort on its first turn (`docs/api/task/start.mdx`):
+// the task keeps `turn_failed`, its Instance and its pending turn, and only the exact coded
+// refusal with a safe text names its cause in the attention message.
+
+/// Fixed Conn Server text for a model refusal (`conn-mcp` `task_refusal.rs`).
+const MODEL_REFUSAL: &str = "The Conn Server cannot run the task's model on its provider instance. Choose a model the instance lists as available.";
+/// Fixed Conn Server text for an effort refusal.
+const EFFORT_REFUSAL: &str = "The Conn Server does not accept the task's reasoning effort for its model. Choose an effort the model lists as available.";
+/// A synthetic private marker in the Conn Server's legacy message and in malformed refusals. No
+/// task surface or record ever holds it.
+const PRIVATE: &str = "orbit-private-7d2a4";
+/// The attention message of any other failed first turn.
+const GENERIC: &str = "Conn did not acknowledge the agent prompt. Use task:start to retry it.";
+
+/// A refused tool result as the Conn Server serializes it: the legacy `code` and `message`, and
+/// `task_refusal` when given.
+fn conn_failure(task_refusal: Option<Value>) -> Value {
+    let mut failure = json!({
+        "_tag": "OrchestratorMcpFailure",
+        "code": "invalid_request",
+        "message": format!("Model {PRIVATE} is not available on instance codex-{PRIVATE}."),
+    });
+    if let Some(marker) = task_refusal {
+        failure["task_refusal"] = marker;
+    }
+    json!({"content": [{"type": "text", "text": failure.to_string()}], "isError": true})
+}
+
+fn conn_refused(code: &str, message: &str) -> Value {
+    conn_failure(Some(json!({"code": code, "message": message})))
+}
+
+async fn conn_server(state: &Arc<ConnMcpState>) -> (String, tokio::task::JoinHandle<()>) {
+    let router = Router::new()
+        .route("/mcp", post(conn_mcp_handler))
+        .with_state(Arc::clone(state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (origin, server)
+}
+
+/// A Gateway whose node answers `task:turn` with the real relay against `origin`, and answers the
+/// relay's error unchanged as the agent's call server does.
+fn relay_app(origin: String) -> Application {
+    let relay = Arc::new(Relay::new(LocalConn(origin), "/srv/workspace").unwrap());
+    let runtime = tokio::runtime::Handle::current();
+    crate::app::testing_mcp_with(move |state| {
+        let relay = Arc::clone(&relay);
+        let rt = runtime.clone();
+        let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_TURN => {
+                let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
+                let relay = Arc::clone(&relay);
+                let rt = rt.clone();
+                let reply = std::thread::spawn(move || rt.block_on(relay.task_turn(call)))
+                    .join()
+                    .unwrap()
+                    .map_err(orbit_proto::ActionError::from)?;
+                Ok(serde_json::to_value(reply).unwrap())
+            }
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// The `task.updated` events of `task` committed since the last call, as clients receive them.
+async fn task_updates(app: &Application, task: i64) -> Vec<Value> {
+    let state = app.resolve::<crate::AppState>().await;
+    let events = Mutex::new(Vec::new());
+    crate::realtime::drain(&state, |subject, payload| {
+        if subject.ends_with(".events.task.updated") {
+            let event: Value = serde_json::from_slice(&payload).unwrap();
+            assert!(!event.to_string().contains(PRIVATE), "{event}");
+            if event["id"] == task {
+                events.lock().unwrap().push(event);
+            }
+        }
+        async { true }
+    })
+    .await;
+    events.into_inner().unwrap()
+}
+
+/// The attention messages of `task`'s `task.updated` events since the last call.
+async fn attention_events(app: &Application, task: i64) -> Vec<Value> {
+    task_updates(app, task)
+        .await
+        .into_iter()
+        .map(|event| event["data"]["attention"]["message"].clone())
+        .collect()
+}
+
+/// Starts `task` and waits for its `tasks.provision`, which succeeds whether or not Conn takes the turn.
+async fn start_turn(app: &Application, s: &TestState, task: &Value) {
+    let (status, started) = start(s, task).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let op = lifecycle_done(app, &started["data"], "tasks.provision").await;
+    assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded);
+}
+
+/// Checks the same attention on `task:show`, `task:list` and the implementer agent, and that no
+/// response or record holds [`PRIVATE`].
+async fn assert_attention(s: &TestState, task: i64, message: Option<&str>, agent: &str) -> Value {
+    let shown = show(s, &json!(task)).await;
+    let (status, listed) = call(s, Method::GET, T, None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    let listed = listed["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == task)
+        .cloned()
+        .unwrap();
+    let (status, agents) = call(s, Method::GET, &format!("{T}/{task}/agents"), None).await;
+    assert_eq!(status, StatusCode::OK, "{agents}");
+    for view in [&shown, &listed] {
+        match message {
+            Some(message) => {
+                assert_eq!(view["needs_attention"], true, "{view}");
+                assert_eq!(view["attention"]["reason"], "turn_failed", "{view}");
+                assert_eq!(view["attention"]["message"], message, "{view}");
+            }
+            None => {
+                assert_eq!(view["needs_attention"], false, "{view}");
+                assert!(view["attention"].is_null(), "{view}");
+            }
+        }
+    }
+    assert_eq!(agents["data"][0]["state"], agent, "{agents}");
+    let records = db::sql(
+        "SELECT COALESCE((SELECT GROUP_CONCAT(COALESCE(params, '') || COALESCE(result, '') || COALESCE(error, ''), ' ') FROM operations), '')
+            || COALESCE((SELECT GROUP_CONCAT(state, ' ') FROM task_workflows), '')
+            || COALESCE((SELECT GROUP_CONCAT(COALESCE(attention_message, ''), ' ') FROM tasks), '')",
+    )
+    .unwrap()
+    .scalar::<String>()
+    .await
+    .unwrap()
+    .unwrap();
+    for surface in [
+        shown.to_string(),
+        listed.to_string(),
+        agents.to_string(),
+        records,
+    ] {
+        assert!(!surface.contains(PRIVATE), "{surface}");
+    }
+    shown
+}
+
+async fn task_instance_of(task: i64) -> i64 {
+    db::sql("SELECT instance_id FROM task_instances WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .scalar::<i64>()
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// A launch the Conn Server refuses for the task's model makes no thread and sends no prompt. The
+/// task shows `model_refused` and the Conn Server's text on show, list and `task.updated`, keeps its
+/// Instance and pending turn, and `task:start` resends that turn once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_launch_shows_the_conn_server_model_refusal_and_start_resends_the_turn() {
+    let conn_state = Arc::new(ConnMcpState::default());
+    let (origin, server) = conn_server(&conn_state).await;
+    let app = relay_app(origin);
+
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        branch_from_main().await;
+        node(&s, MAC, "macos", true).await;
+        let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let created = interactive_todo(&s, project, json!({})).await;
+        let task_id = created["id"].as_i64().unwrap();
+        let instance_id =
+            seed_mac_task_instance(project, task_id, &format!("task-{task_id}-model")).await;
+
+        conn_state
+            .refuse_launches
+            .lock()
+            .unwrap()
+            .push_back(conn_refused("model_refused", MODEL_REFUSAL));
+        task_updates(&app, task_id).await;
+        start_turn(&app, &s, &created).await;
+
+        let expected = format!("model_refused {MODEL_REFUSAL}");
+        let refused = assert_attention(&s, task_id, Some(&expected), "failed").await;
+        let messages = attention_events(&app, task_id).await;
+        assert_eq!(messages.last(), Some(&json!(expected)), "{messages:?}");
+        assert!(!messages.contains(&json!(GENERIC)), "{messages:?}");
+        assert_eq!(refused["interactive"]["phase"], "dispatch_failed");
+        assert!(refused["interactive"]["agent"]["thread_id"].is_null());
+        let pending = refused["interactive"]["pending_request_id"]
+            .as_str()
+            .expect("the refused turn stays pending")
+            .to_owned();
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 0);
+        assert!(conn_state.sends.lock().unwrap().is_empty());
+        assert_eq!(task_instance_of(task_id).await, instance_id);
+
+        // `task:start` resends the same turn on the same Instance; the acknowledgement clears it.
+        start_turn(&app, &s, &created).await;
+        let accepted = assert_attention(&s, task_id, None, "working").await;
+        let messages = attention_events(&app, task_id).await;
+        assert_eq!(messages.last(), Some(&Value::Null), "{messages:?}");
+        assert_eq!(accepted["interactive"]["agent"]["thread_id"], "thread-1");
+        assert!(accepted["interactive"]["pending_request_id"].is_null());
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        assert!(
+            conn_state
+                .launched_by_request
+                .lock()
+                .unwrap()
+                .contains_key(&pending)
+        );
+        assert!(conn_state.by_request.lock().unwrap().contains_key(&pending));
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 1);
+        assert_eq!(task_instance_of(task_id).await, instance_id);
+
+        // The accepted turn ends as before.
+        let run = conn_state.sends.lock().unwrap()[0].1.clone();
+        finish(
+            instance_id as u64,
+            "ev-model-done",
+            "thread-1",
+            run,
+            delivery_receipt(COMMIT_1),
+        )
+        .await;
+        let idle = assert_attention(&s, task_id, None, "idle").await;
+        assert_eq!(idle["interactive"]["phase"], "idle");
+        assert_eq!(idle["interactive"]["candidate_commit"], COMMIT_1);
+    })
+    .await;
+    server.abort();
+}
+
+/// A first queued prompt the Conn Server refuses for the task's effort starts no run and can leave
+/// the launched thread idle. The task shows `effort_refused` and the text. A resend whose
+/// acknowledgement is lost takes the generic message, and the next one reuses the same thread and
+/// run without delivering the prompt twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_first_send_shows_the_conn_server_effort_refusal_and_never_duplicates_the_prompt()
+{
+    let conn_state = Arc::new(ConnMcpState::default());
+    let (origin, server) = conn_server(&conn_state).await;
+    let app = relay_app(origin);
+
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        branch_from_main().await;
+        node(&s, MAC, "macos", true).await;
+        let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let auto = todo(&s, project, json!({})).await;
+        let task_id = auto["id"].as_i64().unwrap();
+        let instance_id =
+            seed_mac_task_instance(project, task_id, &format!("task-{task_id}-effort")).await;
+
+        conn_state
+            .refuse_sends
+            .lock()
+            .unwrap()
+            .push_back(conn_refused("effort_refused", EFFORT_REFUSAL));
+        task_updates(&app, task_id).await;
+        start_turn(&app, &s, &auto).await;
+
+        let expected = format!("effort_refused {EFFORT_REFUSAL}");
+        assert_attention(&s, task_id, Some(&expected), "failed").await;
+        let messages = attention_events(&app, task_id).await;
+        assert_eq!(messages.last(), Some(&json!(expected)), "{messages:?}");
+        // The thread exists and stays idle: Conn accepted no run.
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        assert!(conn_state.sends.lock().unwrap().is_empty());
+        assert!(conn_state.by_request.lock().unwrap().is_empty());
+        assert_eq!(task_instance_of(task_id).await, instance_id);
+
+        // Conn takes the resent prompt but its acknowledgement is lost.
+        conn_state.drop_send_replies.store(1, Ordering::SeqCst);
+        start_turn(&app, &s, &auto).await;
+        assert_attention(&s, task_id, Some(GENERIC), "failed").await;
+        let messages = attention_events(&app, task_id).await;
+        assert_eq!(messages.last(), Some(&json!(GENERIC)), "{messages:?}");
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 1);
+
+        // The next resend reuses the thread and the run; nothing is delivered again.
+        start_turn(&app, &s, &auto).await;
+        assert_attention(&s, task_id, None, "working").await;
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 1);
+        assert_eq!(conn_state.launched_by_request.lock().unwrap().len(), 1);
+        assert_eq!(task_instance_of(task_id).await, instance_id);
+    })
+    .await;
+    server.abort();
+}
+
+/// Old Conn Servers, the generic `invalid_request` code alone and every malformed or unbounded
+/// refusal keep the generic message through the real relay; a 512-byte multibyte refusal is shown
+/// unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unmarked_or_malformed_conn_refusals_keep_the_generic_turn_failure() {
+    let conn_state = Arc::new(ConnMcpState::default());
+    let (origin, server) = conn_server(&conn_state).await;
+    let app = relay_app(origin);
+
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        branch_from_main().await;
+        node(&s, MAC, "macos", true).await;
+        let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        let created = interactive_todo(&s, project, json!({})).await;
+        let task_id = created["id"].as_i64().unwrap();
+        seed_mac_task_instance(project, task_id, &format!("task-{task_id}-generic")).await;
+
+        let over = format!("{}é", "a".repeat(511));
+        assert_eq!(over.len(), 513);
+        for refused in [
+            // An old Conn Server: the legacy code and message alone.
+            conn_failure(None),
+            conn_refused("invalid_request", MODEL_REFUSAL),
+            conn_refused("tasks.model_refused", MODEL_REFUSAL),
+            conn_refused("model_refused", &over),
+            conn_refused("model_refused", ""),
+            conn_refused("model_refused", &format!("{MODEL_REFUSAL}\n{PRIVATE}")),
+            conn_refused(
+                "effort_refused",
+                &format!("{EFFORT_REFUSAL}\u{1b}{PRIVATE}"),
+            ),
+            conn_failure(Some(
+                json!({"code": "model_refused", "message": MODEL_REFUSAL, "detail": PRIVATE}),
+            )),
+            conn_failure(Some(json!({"code": "model_refused"}))),
+        ] {
+            conn_state
+                .refuse_launches
+                .lock()
+                .unwrap()
+                .push_back(refused.clone());
+            start_turn(&app, &s, &created).await;
+            assert_attention(&s, task_id, Some(GENERIC), "failed").await;
+            assert_eq!(conn_state.launches.load(Ordering::SeqCst), 0, "{refused}");
+        }
+
+        let at_bound = format!("{}é", "a".repeat(510));
+        assert_eq!(at_bound.len(), 512);
+        conn_state
+            .refuse_launches
+            .lock()
+            .unwrap()
+            .push_back(conn_refused("effort_refused", &at_bound));
+        start_turn(&app, &s, &created).await;
+        assert_attention(
+            &s,
+            task_id,
+            Some(&format!("effort_refused {at_bound}")),
+            "failed",
+        )
+        .await;
+
+        start_turn(&app, &s, &created).await;
+        assert_attention(&s, task_id, None, "working").await;
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        assert_eq!(conn_state.sends.lock().unwrap().len(), 1);
+    })
+    .await;
+    server.abort();
+}
+
+/// The Gateway checks the coded refusal again: only the exact RPC code, `: ` and a safe text of at
+/// most 512 bytes names the cause. An old agent's generic refusal, a prefixed or unspaced code and
+/// a long, blank or multiline text keep the generic message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gateway_checks_the_coded_refusal_again() {
+    let at_bound = format!("{}ü", "b".repeat(510));
+    let answers: Arc<Mutex<VecDeque<Result<Value, String>>>> = Arc::new(Mutex::new(
+        [
+            "conn.prompt_refused: Conn refused conn_thread_launch".to_owned(),
+            format!("conn.unavailable: tasks.model_refused: {PRIVATE}"),
+            format!("tasks.model_refused:{PRIVATE}"),
+            format!("tasks.model_refused {PRIVATE}"),
+            format!("model_refused {PRIVATE}"),
+            format!("tasks.model_refused: {PRIVATE}{}", "c".repeat(512)),
+            "tasks.model_refused:  \t ".to_owned(),
+            format!("tasks.effort_refused: {PRIVATE}\nmore"),
+            format!("tasks.effort_refused: {PRIVATE}\u{2028}"),
+            format!("tasks.effort_refused: {at_bound}"),
+        ]
+        .into_iter()
+        .map(Err)
+        .chain([Ok(
+            json!({"thread_id": "thread-9", "run_id": "run:thread-9:1"}),
+        )])
+        .collect(),
+    ));
+    let queued = Arc::clone(&answers);
+    let app = crate::app::testing_mcp_with(move |state| {
+        let answers = Arc::clone(&queued);
+        let agent = Agent::new(move |kind, _| match kind {
+            rpc::kind::TASK_TURN => answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("an answer")
+                .map_err(orbit_proto::ActionError::from),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    });
+
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        branch_from_main().await;
+        node(&s, MAC, "macos", true).await;
+        let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let auto = todo(&s, project, json!({})).await;
+        let task_id = auto["id"].as_i64().unwrap();
+        seed_mac_task_instance(project, task_id, &format!("task-{task_id}-coded")).await;
+
+        while answers.lock().unwrap().len() > 2 {
+            start_turn(&app, &s, &auto).await;
+            assert_attention(&s, task_id, Some(GENERIC), "failed").await;
+        }
+        start_turn(&app, &s, &auto).await;
+        assert_attention(
+            &s,
+            task_id,
+            Some(&format!("effort_refused {at_bound}")),
+            "failed",
+        )
+        .await;
+        start_turn(&app, &s, &auto).await;
+        assert_attention(&s, task_id, None, "working").await;
+    })
+    .await;
 }

@@ -8,6 +8,17 @@
 # more round or a new implementer turn after the refusal's `check_failed`, the per-subtask and per-fixup counts, an
 # interactive task counting only after `task:finish`, and the count kept across a nudge, a reload and a restart are
 # proven by the Tasks workflow tests in crates/ext-tasks/src/workflow/review_guard_tests.rs.
+#
+# The Conn Server's model or effort refusal (`model_refused`, `effort_refused`; see docs/api/task/start.mdx, "When the
+# Conn Server refuses the model") is proven here only as its published contract: `turn_failed` stays the attention
+# reason and neither the task nor its attention gains a field. Provisioning is not proof of either refusal: the cases
+# above stop at the task's own copy, and a first turn their clone cannot hand off proves nothing about why it failed.
+# The live refusal is `pending` below, because no public input chooses a task's model or effort and a fan-out clone has
+# no Conn Server provider instance that refuses one. Until it runs, these tests hold the refusal: the Station's marker in
+# conn/apps/server/crates/conn-mcp (tools/task_refusal.rs, tests/threads_handoff.rs, tests/thread_send.rs), orbit-agent's
+# relay, bounds, old peers and lost acknowledgements in crates/agent/tests/conn_relay.rs, the Gateway's exact-code mapping
+# in crates/ext-tasks/src/workflow/tests.rs, and a refused launch, a refused first send, the resent turn, redaction and the
+# generic fallback in crates/gateway/src/api/tasks_interactive_tests.rs.
 command: task:start
 chart: task/start
 target: gateway
@@ -26,7 +37,7 @@ cases:
       - "a repeated start is admitted (no lock held) and keeps waiting"
       - "an untouched todo task is never started"
       - "after the default's deploy succeeds, the task-bound resume clones the reserved name: the task's own record shows its Instance and no wait"
-      - "provisioning is proved without the implementer's provider: the task is running on its own copy; a failed first turn shows as turn_failed and is not counted as success"
+      - "provisioning is proved without the implementer's provider: the task is running on its own copy; a first turn that fails shows as turn_failed, is not counted as success and proves no model or effort refusal"
     summary: >-
       Hold the default's deploy by pausing the app-dev agent, start a todo task and see it wait, release the agent,
       and wait on the task itself until its start resumed into its own copy.
@@ -119,7 +130,7 @@ cases:
                   - {path: data.name, contains: "task-${waiting.id}-"}
                   - {path: data.status, equals: active}
           # Provisioning only. The implementer's first turn needs a provider the clone may not have; a failed turn
-          # shows as turn_failed and is not counted as a successful implementation.
+          # shows as turn_failed and is not counted as a successful implementation, nor as a model or effort refusal.
           - api:
               method: GET
               path: "tasks/${waiting.id}"
@@ -806,3 +817,131 @@ cases:
             json:
               - {path: data.needs_attention, equals: false}
               - {path: data.attention, is_null: true}
+
+  - id: start-conn-refusal-contract
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "GET /api/v1/openapi.json keeps turn_failed among the TaskAttention reasons, and TaskAttention keeps only reason, message and since"
+      - "the Task schema and the task response gain no task_refusal field"
+      - "a task never started shows needs_attention false and no attention, and reading it starts no Operation"
+      - "published contract only: this case proves neither refusal, which is the pending case start-conn-refusal-shows-reason-and-start-resends"
+    summary: >-
+      Read the served API document for the unchanged turn_failed attention and task shape the Conn Server's refusal
+      relies on, and check that a task outside any first turn carries no attention, with no Operation started.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-conn-refusal}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof Conn refusal contract}
+    act:
+      - api:
+          method: GET
+          path: openapi.json
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: components.schemas.TaskAttention.properties.reason.enum, contains: turn_failed}
+              - {path: components.schemas.TaskAttention.properties, has_keys: [reason, message, since], len: 3}
+              - {path: components.schemas.Task.properties, lacks_keys: [task_refusal]}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: "tasks/${task.id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, lacks_keys: [task_refusal]}
+              - {path: data.needs_attention, equals: false}
+              - {path: data.attention, is_null: true}
+
+  # The live refusal. Both refusal points share this case: which one runs depends only on the task Instance's Conn
+  # Server (a provider instance that cannot run the role profile's model refuses the launch; one that lacks its effort
+  # refuses the first queued send). The title carries a synthetic private marker; it reaches the implementer's prompt
+  # and must never appear in the attention message.
+  - id: start-conn-refusal-shows-reason-and-start-resends
+    batch: enrolled-nodes
+    exclusive: true
+    pending: "not run: needs a task Instance whose Conn Server has a provider instance that refuses the task role profile's model (launch refusal, model_refused) or effort (first queued send refusal, effort_refused). No public task, Project or task:start input chooses the model or effort (role profiles are out of scope), and a fan-out clone's task Instance has no such provider instance, so this waits for the installed proof (2H). Provisioning alone does not stand in for it. Until then the refusal is held by the Conn Server, orbit-agent and Gateway tests named in this file's header."
+    timeout: 1800
+    covers:
+      - "a refused launch or first queued send fails the turn: the task keeps running on its Instance and needs attention with reason turn_failed"
+      - "the attention message is model_refused or effort_refused, one space and the Conn Server's text unchanged, the same in task:show and task:list"
+      - "the attention message carries no part of the task's title or prompt (synthetic private marker)"
+      - "a repeated task:start resends the turn on the same Instance and, refused again, shows the same message"
+    summary: >-
+      Start a task whose Conn Server refuses its model or effort, see turn_failed with the short code and the Conn
+      Server's text in show and list without the private marker, then start it again and see the same Instance and message.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture: {as: refused, project_id: "${proj.id}", title: Proof refusal PROOF-PRIVATE-7f3c19}
+    stages:
+      # Reads in this case carry no `request: none`: a running task's workflow may start Operations of its own.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${refused.id}/start"
+              operation_seconds: 900
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+          - api:
+              method: GET
+              path: "tasks/${refused.id}"
+              until_seconds: 900
+              save: {data.instance_id: task_instance, data.attention.message: refusal}
+              expect:
+                status: 200
+                json:
+                  - {path: data.attention.reason, equals: turn_failed}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${refused.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.instance_id, not_null: true}
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: turn_failed}
+                  - {path: data.attention.message, matches: "^(model_refused|effort_refused) [^\\s][^\\x00-\\x1f\\x7f]*$"}
+                  - {path: data.attention.message, not_contains: PROOF-PRIVATE-7f3c19}
+                  - {path: data, lacks_keys: [task_refusal]}
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}"}
+              expect:
+                status: 200
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.attention.reason, equals: turn_failed}
+                  - {path: data.0.attention.message, equals: "${refusal}"}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${refused.id}/start"
+              operation_seconds: 900
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${refused.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.instance_id, equals: "${task_instance}"}
+                  - {path: data.attention.reason, equals: turn_failed}
+                  - {path: data.attention.message, equals: "${refusal}"}

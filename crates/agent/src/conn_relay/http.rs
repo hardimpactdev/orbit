@@ -482,6 +482,8 @@ async fn tool<T: DeserializeOwned>(
         is_error: bool,
         // On refusal it has a different shape. Decode only after success.
         structured_content: Option<Box<serde_json::value::RawValue>>,
+        // Read only on refusal, for a marked model or effort refusal.
+        content: Option<Box<serde_json::value::RawValue>>,
     }
 
     let response = mcp_send(mcp.try_clone().ok_or(MCP_INVALID)?.json(&json!({
@@ -508,10 +510,74 @@ async fn tool<T: DeserializeOwned>(
     } else {
         serde_json::from_slice(&body).map_err(|_| MCP_INVALID)?
     };
-    let result = reply
-        .result
-        .filter(|r| !r.is_error)
-        .ok_or_else(|| format!("conn.prompt_refused: Conn refused {name}"))?;
+    let refused = || format!("conn.prompt_refused: Conn refused {name}");
+    let result = reply.result.ok_or_else(refused)?;
+    if result.is_error {
+        let marked = matches!(name, "conn_thread_launch" | "conn_thread_send")
+            .then(|| result.content.as_deref().and_then(task_refusal))
+            .flatten();
+        return Err(marked.unwrap_or_else(refused));
+    }
     serde_json::from_str(result.structured_content.ok_or(MCP_INVALID)?.get())
         .map_err(|_| MCP_INVALID.into())
+}
+
+/// The longest `task_refusal.message` relayed, in UTF-8 bytes, counted before the code is added.
+const MAX_TASK_REFUSAL: usize = 512;
+
+/// A launch's or first send's marked model or effort refusal as the coded task error
+/// `tasks.model_refused: <text>` or `tasks.effort_refused: <text>`, with the Conn Server's text
+/// unchanged. `content` is the refused tool result's `content`: exactly one text item holding an
+/// `OrchestratorMcpFailure` with a `task_refusal` member. `None` for anything else, which takes
+/// the generic refusal: the legacy `code` and `message` are never read or forwarded.
+fn task_refusal(content: &serde_json::value::RawValue) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Text<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        #[serde(borrow)]
+        text: std::borrow::Cow<'a, str>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Failure {
+        #[serde(rename = "_tag")]
+        tag: String,
+        task_refusal: Option<Marker>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Marker {
+        code: String,
+        message: String,
+    }
+
+    let [item]: [Text; 1] = serde_json::from_str(content.get()).ok()?;
+    if item.kind != "text" {
+        return None;
+    }
+    let failure: Failure = serde_json::from_str(&item.text).ok()?;
+    if failure.tag != "OrchestratorMcpFailure" {
+        return None;
+    }
+    let marker = failure.task_refusal?;
+    let code = match marker.code.as_str() {
+        "model_refused" => orbit_proto::rpc::TASK_MODEL_REFUSED,
+        "effort_refused" => orbit_proto::rpc::TASK_EFFORT_REFUSED,
+        _ => return None,
+    };
+    safe_refusal(&marker.message).then(|| {
+        orbit_proto::ActionError::coded(code, &marker.message)
+            .message()
+            .to_owned()
+    })
+}
+
+/// Whether `text` may be relayed as a refusal: one nonblank line of printable characters of at
+/// most [`MAX_TASK_REFUSAL`] UTF-8 bytes. Nothing is trimmed, replaced or shortened to fit.
+fn safe_refusal(text: &str) -> bool {
+    text.len() <= MAX_TASK_REFUSAL
+        && !text.trim().is_empty()
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
 }
