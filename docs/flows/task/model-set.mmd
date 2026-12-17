@@ -1,0 +1,57 @@
+sequenceDiagram
+  %% command: task:model-set
+  %% kind: tasks.model_set
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records
+  C->>G: task:model-set<br/>PUT /api/v1/tasks/{task}/models/{role}
+  %%> Request:
+  %%> - `PUT /api/v1/tasks/{task}/models/{role}` with `{ "expected_revision": <n>, "provider_instance_id": "<instance id>", "model": "<model id>", "effort"?: "<effort>" }`; `role` is `implementer` or `reviewer`
+  %%> - `expected_revision` is the `revision` of the task's selection you last read, or `0` when the task has no selection of its own for the role yet
+  %%> - MCP: `tools/call` `task-model-set` with `{ "task": <id>, "role": "...", "expected_revision": <n>, "provider_instance_id": "...", "model": "...", "effort"?: "..." }`
+  Note over G: Authenticate and read the body<br/>switch · task · role · selection
+  %%> Checks:
+  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`)
+  %%> - the body is a JSON object with no unknown field, and the role is `implementer` or `reviewer` (`422 validation_failed`)
+  %%> - `expected_revision` is required and is a whole number of `0` or more (`422 validation_failed`)
+  %%> - `provider_instance_id` has 1 to 64 characters from `A-Z a-z 0-9 _ . -` and starts with a letter or digit; `model` has 1 to 255 characters with no whitespace or control character and is stored exactly as sent, so a tiered ID such as `gemini-3-pro-high` or `claude-opus-5-5[1m]` is never normalized; `effort`, when sent, has 1 to 64 characters from `A-Z a-z 0-9 _ . -` (`422 validation_failed` with each field's messages)
+  %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`), because a subtask has no agents of its own
+  %%> - the task has not ended (`409 tasks.ended`); a task in any other status takes the change, including one past its first turn
+  %%> - no other start, turn, finish, cancel, complete or model change holds the task (`409 extension.busy`), so two calls at the same moment never both run
+  %%> - a task whose Instance runs under a start with its own `allowed_models` takes only a model from that list (`422 tasks.model_not_allowed`); the list is never widened. Without such a list, or before the task has an Instance, every well-formed model passes
+  alt refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
+  else accepted
+    G->>D: Compare with the task's selection for the role<br/>same values · else expected_revision against revision
+    %%> Checks:
+    %%> - when the submitted provider instance, model and effort equal the saved selection exactly, the call is a duplicate submission and succeeds whatever `expected_revision` says; nothing changes
+    %%> - otherwise `expected_revision` must equal the saved `revision`, or `0` when the task has no selection for the role (`409 tasks.model_revision_conflict` with `details.current_revision`); a stale edit never overwrites a newer selection, and nothing changes
+    alt same selection already saved (duplicate submission)
+      G-->>C: 200 OK<br/>same record · revision and updated_at unchanged
+      %%> Result:
+      %%> - the reply is identical to the first one, so a retry after a lost reply is safe
+    else expected_revision is stale
+      G--xC: Error reply<br/>409 tasks.model_revision_conflict · current_revision
+      %%> Errors:
+      %%> - read the task's selection, take its `revision` and send the choice again with that `expected_revision`; the earlier selection and every recorded turn stay as they were
+    else new or changed selection
+      G->>D: Save the role's selection for this task<br/>one row per task and role · every field updated on conflict · revision +1 · task.updated
+      %%> What it does:
+      %%> - inserts the task's selection for the role at revision `1`; when the task already has one, updates the provider instance, the model and the effort together, adds `1` to the revision and sets `updated_at`
+      %%> - an omitted or `null` `effort` saves no effort, so the Conn Server uses the model's own default and no effort option is sent
+      %%> - the Gateway does not check the choice against the models a Conn Server offers, because it cannot see them; the Conn Server decides when the turn reaches it
+      G->>D: Rewrite the task Instance's model guard<br/>requested allowed_models · else the role models
+      %%> What it does:
+      %%> - when the task has an Instance, the AI router's model guard for it is written again from the start's own policy: its `allowed_models`, or the effective models of both roles when the start named none, with the same `max_requests`
+      G-->>C: 200 OK<br/>task_id · role · provider_instance_id · model · effort · source task · revision · updated_at
+    end
+    %%> Effect on turns:
+    %%> - the effective selection for a role is, in order: this task's selection, the Project's `task_models` default for the role, then the built-in default (`claudeAgent` `claude-opus-5-5`, effort `medium` for the implementer and `high` for the reviewer)
+    %%> - the choice freezes when the Gateway builds the next relay request for that role (see `task/turn`); it never rewrites an earlier turn, and each turn keeps the selection it was sent with
+    %%> - a task that is not started yet uses its effective selection when it starts (see `task/start`); a running or waiting task uses it for its next turn
+    %%> - the Conn Server decides which models and efforts it offers: when it refuses the chosen model or effort, the refusal reaches the task as `model_refused` or `effort_refused` in a `turn_failed` attention (the shipped refusal path in `task/start`), with no fallback and no substitute; setting a new selection with this operation and retrying uses the new one
+  end

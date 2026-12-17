@@ -857,7 +857,17 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
         })?;
     // An instance the settings do not enable is refused by the engine's dispatch with T3's
     // text (`ThreadManagementProviderInstanceDisabledError`); T3 checks nothing else here.
-    let model_selection = normalize_selection(model_selection);
+    let mut model_selection = normalize_selection(model_selection);
+    // A neutral `effort` becomes the driver's option, checked against the listing. A retry of a
+    // launch the engine already handled replays its receipt, so it only drops `effort`: a later
+    // change of the listing must not refuse a launch that was accepted.
+    if args.get("modelSelection").is_some() && model_selection.get("effort").is_some() {
+        if starts_new_work(cx, &command_id, str_arg(args, "message").is_some()).await? {
+            resolve_neutral_effort(cx, &mut model_selection)?;
+        } else if let Some(map) = model_selection.as_object_mut() {
+            map.remove("effort");
+        }
+    }
     // A caller's own Codex or Claude effort must be one the model lists now, and a Claude model
     // one the instance's CLI can run, before new work starts. A delegate launch keeps its own
     // admission.
@@ -1120,6 +1130,127 @@ pub(super) fn check_claude_ranked_effort(cx: &Cx<'_>, selection: &Value) -> Resu
         Some(refusal) => Err(fail("invalid_request", refusal)),
         None => Ok(()),
     }
+}
+
+/// The option a driver's models name their reasoning effort with, for a neutral `effort`.
+/// Another driver names it `effort` too, when its model lists a select of that name.
+fn effort_option_of(driver: &str) -> &'static str {
+    match driver {
+        "codex" => CODEX_EFFORT,
+        _ => CLAUDE_EFFORT,
+    }
+}
+
+/// Turns a selection's neutral `effort` into its driver's effort option and removes `effort`.
+/// A selection without one is left alone.
+///
+/// The instance's driver, not its ID, picks the option (`claudeAgent` `effort`, `codex`
+/// `reasoningEffort`), so a custom instance ID works. The effort must be one of the choices the
+/// model lists now. Nothing is normalized, defaulted or substituted: an instance the settings
+/// do not enable, a model not listed under its exact slug, a model with no effort choices or an
+/// effort it does not list is refused with the typed `task_refusal` a task shows. An
+/// `options` entry for the same option beside `effort` is an invalid request.
+pub(super) fn resolve_neutral_effort(cx: &Cx<'_>, selection: &mut Value) -> Result<(), ToolError> {
+    let Some(map) = selection.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(effort) = map.remove("effort") else {
+        return Ok(());
+    };
+    let refused = |kind, message: String| fail("invalid_request", message).task_refusal(kind);
+    let requested = effort
+        .as_str()
+        .filter(|effort| !effort.trim().is_empty() && effort.trim() == *effort)
+        .ok_or_else(|| {
+            refused(
+                TaskRefusal::Effort,
+                "The selection's effort must be nonblank text without outer spaces.".to_owned(),
+            )
+        })?;
+    let (Some(instance), Some(model)) = (
+        selection["instanceId"].as_str(),
+        selection["model"].as_str(),
+    ) else {
+        return Err(fail(
+            "invalid_request",
+            "A selection with an effort needs an instanceId and a model.",
+        ));
+    };
+    let providers = (cx.config().providers)();
+    let provider = providers
+        .iter()
+        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
+        .ok_or_else(|| {
+            refused(
+                TaskRefusal::Model,
+                format!("Provider instance {instance} is not available. orchestrator_capabilities lists the instances."),
+            )
+        })?;
+    let listed = provider["models"]
+        .as_array()
+        .and_then(|models| models.iter().find(|m| m["slug"] == model))
+        .ok_or_else(|| {
+            refused(
+                TaskRefusal::Model,
+                format!("Model {model} is not listed on instance {instance}. orchestrator_capabilities lists the models."),
+            )
+        })?;
+    let driver = provider["driver"].as_str().unwrap_or_default();
+    let option = effort_option_of(driver);
+    let allowed: Vec<&str> = listed["capabilities"]["optionDescriptors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["id"] == option && d["type"] == "select")
+        .and_then(|d| d["options"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c["id"].as_str())
+        .filter(|id| !id.trim().is_empty())
+        .collect();
+    if allowed.is_empty() {
+        return Err(refused(
+            TaskRefusal::Effort,
+            format!(
+                "Model {model} on {driver} instance {instance} lists no {option} choices, so it takes no effort. orchestrator_capabilities lists each model's current options."
+            ),
+        ));
+    }
+    if !allowed.contains(&requested) {
+        return Err(refused(
+            TaskRefusal::Effort,
+            format!(
+                "Model {model} on {driver} instance {instance} does not support {option} \"{requested}\". Choose one of: {}. orchestrator_capabilities lists each model's current options.",
+                allowed.join(", ")
+            ),
+        ));
+    }
+    let named = |id: &str| id.trim() == option;
+    let given = match &selection["options"] {
+        Value::Array(list) => list.iter().any(|o| o["id"].as_str().is_some_and(named)),
+        Value::Object(map) => map.keys().any(|id| named(id)),
+        _ => false,
+    };
+    if given {
+        return Err(fail(
+            "invalid_request",
+            format!("Pass the effort once: either effort or options.{option}, not both."),
+        ));
+    }
+    match &mut selection["options"] {
+        Value::Array(list) => list.push(json!({"id": option, "value": requested})),
+        Value::Object(map) => {
+            map.insert(option.to_owned(), json!(requested));
+        }
+        options @ Value::Null => *options = json!({ option: requested }),
+        _ => {
+            return Err(fail(
+                "invalid_request",
+                "A selection's options must be an object or an array.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The refusal for `requested` on a Claude instance's listing entry: only a model listed under

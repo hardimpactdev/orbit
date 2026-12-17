@@ -30,6 +30,25 @@ description: "Update one or more fields on a Project."
 
 - **`nested_fleet`**: `null`, or `{api, nodes, gateway?, inner_size?, memory?, swap?}`. `api` is the inner Gateway's `http://<private IPv4>:<port>`, and `nodes` lists the inner app nodes. The Project's plain Instances stay plain. A change applies at each nested Instance's next fleet phase. Clearing it while a nested Instance exists returns `409 project.nested_fleet_in_use`. See [Nested-fleet defaults](/concepts/projects-and-instances#nested-fleet-defaults).
 
+## Task models setting
+
+With the [Tasks](/concepts/tasks) extension, `task_models` sets the default model for each task role. Send it as a field of `project:update`, like the other task settings:
+
+```json
+{
+  "task_models": {
+    "implementer": { "provider_instance_id": "codex-work", "model": "gpt-5.5", "effort": "high" },
+    "reviewer": null
+  }
+}
+```
+
+- **Roles**: `implementer` and `reviewer`. Send only the roles you want to change. A role set to `null` goes back to the built-in default.
+- **Selection**: `provider_instance_id`, `model` and optional `effort` follow the rules of [`task:model-set`](/api/task/model-set#request). Orbit stores the model exactly as sent, and omitting `effort` means the model's own default.
+- **Order**: A task's own choice from [`task:model-set`](/api/task/model-set) wins over this default, and this default wins over the built-in one. The setting changes only turns that start after it is saved.
+- **Reading it**: [`project:show`](/api/project/show) returns the effective value for each role under `settings.task_models`, with `source` `project` when the Project sets it and `default` when the built-in default applies.
+- **Refusals**: An unknown role or field, or an invalid selection, returns `422 validation.failed`. Orbit does not check the model against what a Conn Server offers; the Conn Server refuses an unavailable model or effort when the turn reaches it.
+
 ## Converting a generic Project
 
 A `generic` Project that starts to track a Git repository keeps its identity when it is converted in place. Send a repository `type` together with `repository_url`, `source_access`, `default_branch`, and `root`, and nothing else:

@@ -8,7 +8,7 @@ use axum::{
 use orbit_agent::conn_relay::{Access, Instances, Relay, Session};
 use orbit_proto::{
     conn::ReceiptFile,
-    rpc::{TaskTurn, TaskTurnTarget},
+    rpc::{TaskTurn, TaskTurnModel, TaskTurnTarget},
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -131,6 +131,12 @@ struct Station {
     /// The client request IDs of prompts Conn accepted: a retried send with one is answered
     /// with its earlier run and delivers nothing again.
     delivered: std::sync::Mutex<Vec<String>>,
+    /// A refusal `conn_thread_configure` answers with, when set; else it accepts.
+    configure: std::sync::Mutex<Option<Reply>>,
+    /// The selection the thread holds, as the last launch or configure saved it.
+    saved: std::sync::Mutex<Value>,
+    /// An older Conn Server: it stores a neutral `effort` as an unknown key and ignores it.
+    old: std::sync::atomic::AtomicBool,
 }
 
 impl Station {
@@ -141,7 +147,23 @@ impl Station {
             send: std::sync::Mutex::new(send.into()),
             calls: Default::default(),
             delivered: Default::default(),
+            configure: Default::default(),
+            saved: Default::default(),
+            old: Default::default(),
         })
+    }
+
+    /// Saves a selection as the Conn Server does: a neutral `effort` becomes an option of the
+    /// driver and `effort` is gone. An older one keeps the selection as it came.
+    fn save(&self, selection: &Value) -> Value {
+        let mut saved = selection.clone();
+        if !self.old.load(std::sync::atomic::Ordering::SeqCst)
+            && let Some(effort) = saved.as_object_mut().and_then(|map| map.remove("effort"))
+        {
+            saved["options"] = json!([{"id": "driverEffort", "value": effort}]);
+        }
+        *self.saved.lock().unwrap() = saved.clone();
+        saved
     }
 
     fn names(&self) -> Vec<String> {
@@ -192,7 +214,29 @@ async fn station(
             "projects": [{"id": "project-1", "workspaceRoot": "/srv/workspace"}],
             "nextCursor": null
         }))),
-        "conn_thread_launch" => next(&station.launch),
+        "conn_thread_configure" if arguments.get("modelSelection").is_none() => {
+            Reply::Result(success(json!({
+                "threadId": arguments["threadId"],
+                "modelSelection": station.saved.lock().unwrap().clone()
+            })))
+        }
+        "conn_thread_configure" => match station.configure.lock().unwrap().clone() {
+            Some(refusal) => refusal,
+            None => {
+                station.save(&arguments["modelSelection"]);
+                Reply::Result(success(json!({"sequence": 1})))
+            }
+        },
+        "conn_thread_launch" => {
+            let saved = station.save(&arguments["modelSelection"]);
+            match next(&station.launch) {
+                Reply::Result(mut result) if result["isError"] == false => {
+                    result["structuredContent"]["modelSelection"] = saved;
+                    Reply::Result(result)
+                }
+                other => other,
+            }
+        }
         "conn_thread_send" => {
             let reply = next(&station.send);
             let accepted = match &reply {
@@ -276,24 +320,41 @@ fn refused(code: &str, message: &str) -> Reply {
     Reply::Result(failure(Some(json!({"code": code, "message": message}))))
 }
 
-fn new_turn(request_id: uuid::Uuid) -> TaskTurn {
+fn model(instance: &str, model: &str, effort: Option<&str>) -> TaskTurnModel {
+    TaskTurnModel {
+        instance_id: instance.into(),
+        model: model.into(),
+        effort: effort.map(str::to_owned),
+    }
+}
+
+fn turn_to(request_id: uuid::Uuid, target: TaskTurnTarget) -> TaskTurn {
     TaskTurn {
         instance_id: 7,
         request_id,
-        target: TaskTurnTarget::New {
-            title: "Task".into(),
-            model: orbit_proto::rpc::TaskTurnModel {
-                instance_id: "codex".into(),
-                model: format!("gpt-{PRIVATE}"),
-                options: [(
-                    "reasoningEffort".to_owned(),
-                    orbit_proto::rpc::ModelOption::Text("ultra".into()),
-                )]
-                .into(),
-            },
-        },
+        target,
         prompt: format!("Implement the task. {PRIVATE}"),
     }
+}
+
+fn new_turn_on(model: TaskTurnModel) -> TaskTurn {
+    turn_to(
+        uuid::Uuid::new_v4(),
+        TaskTurnTarget::New {
+            title: "Task".into(),
+            model,
+        },
+    )
+}
+
+fn new_turn(request_id: uuid::Uuid) -> TaskTurn {
+    turn_to(
+        request_id,
+        TaskTurnTarget::New {
+            title: "Task".into(),
+            model: model("codex", &format!("gpt-{PRIVATE}"), Some("ultra")),
+        },
+    )
 }
 
 /// Runs `turns` against `station` with one relay.
@@ -606,7 +667,10 @@ async fn task_refusal_retries_are_idempotent_after_a_lost_acknowledgement() {
     );
     assert_eq!(*station.delivered.lock().unwrap(), [request.to_string()]);
     let calls = station.calls.lock().unwrap().clone();
-    for (name, arguments) in calls.iter().filter(|(name, _)| name != "conn_project_list") {
+    for (name, arguments) in calls
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "conn_thread_launch" | "conn_thread_send"))
+    {
         assert_eq!(arguments["clientRequestId"], request.to_string(), "{name}");
     }
 
@@ -642,4 +706,178 @@ async fn task_refusal_an_accepted_first_turn_is_dispatched() {
         assert_eq!(accepted.run_id, "run:task-thread:1");
         assert_eq!(station.names(), SENT);
     }
+}
+
+/// Runs one turn against a Station that accepts the launch and the prompt. Returns the result
+/// and the tool calls the Station saw.
+async fn one_turn_on(
+    station: std::sync::Arc<Station>,
+    turn: TaskTurn,
+) -> (
+    Result<orbit_proto::rpc::TaskTurnReply, String>,
+    Vec<(String, Value)>,
+) {
+    let [result] = turns(&station, vec![turn]).await.try_into().unwrap();
+    let calls = station.calls.lock().unwrap().clone();
+    (result, calls)
+}
+
+async fn one_turn(
+    turn: TaskTurn,
+) -> (
+    Result<orbit_proto::rpc::TaskTurnReply, String>,
+    Vec<(String, Value)>,
+) {
+    one_turn_on(
+        Station::new(false, vec![launched()], vec![Reply::Result(sent())]),
+        turn,
+    )
+    .await
+}
+
+/// The arguments of the first call named `name`.
+fn arguments(calls: &[(String, Value)], name: &str) -> Value {
+    calls
+        .iter()
+        .find(|(call, _)| call == name)
+        .unwrap_or_else(|| panic!("no {name} call in {calls:?}"))
+        .1
+        .clone()
+}
+
+#[tokio::test]
+async fn model_selection_sends_the_effort_neutral_for_any_instance_and_model() {
+    for (instance, name, effort) in [
+        // A custom instance ID: the Conn Server maps the effort by its driver, not the Technician.
+        ("codex-work", "gpt-5.5", "high"),
+        ("claudeAgent", "claude-opus-5-5", "low"),
+        // Tiered IDs and efforts go verbatim.
+        ("claudeAgent", "claude-opus-5-5[1m]", "xhigh"),
+    ] {
+        let (result, calls) = one_turn(new_turn_on(model(instance, name, Some(effort)))).await;
+        result.unwrap();
+        assert_eq!(
+            arguments(&calls, "conn_thread_launch")["modelSelection"],
+            json!({"instanceId": instance, "model": name, "effort": effort})
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_selection_an_omitted_effort_sends_no_effort() {
+    let (result, calls) = one_turn(new_turn_on(model("codex-work", "gpt-5.5", None))).await;
+    result.unwrap();
+    assert_eq!(
+        arguments(&calls, "conn_thread_launch")["modelSelection"],
+        json!({"instanceId": "codex-work", "model": "gpt-5.5"})
+    );
+}
+
+/// An older Conn Server takes the unknown `effort` key and runs the model's default effort. The
+/// Technician sees the saved selection still holds `effort` and refuses the turn.
+#[tokio::test]
+async fn model_selection_an_older_station_that_ignores_the_effort_is_refused() {
+    let station = Station::new(false, vec![launched()], vec![Reply::Result(sent())]);
+    station.old.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (result, calls) = one_turn_on(
+        station,
+        new_turn_on(model("codex-work", "gpt-5.5", Some("high"))),
+    )
+    .await;
+    assert_eq!(
+        result.unwrap_err(),
+        "tasks.effort_refused: The Conn Server did not apply the task's reasoning effort. Update the Conn Server."
+    );
+    assert!(calls.iter().all(|(name, _)| name != "conn_thread_send"));
+
+    // Without an effort there is nothing to ignore.
+    let station = Station::new(false, vec![launched()], vec![Reply::Result(sent())]);
+    station.old.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (result, _) = one_turn_on(station, new_turn_on(model("codex-work", "gpt-5.5", None))).await;
+    result.unwrap();
+}
+
+#[tokio::test]
+async fn model_selection_configure_selects_the_model_then_sends_the_prompt() {
+    let request = uuid::Uuid::new_v4();
+    let (result, calls) = one_turn(turn_to(
+        request,
+        TaskTurnTarget::Configure {
+            thread_id: "task-thread".into(),
+            model: model("codex-work", "gpt-5.5", Some("low")),
+        },
+    ))
+    .await;
+    let accepted = result.unwrap();
+    assert_eq!(
+        (accepted.thread_id.as_str(), accepted.run_id.as_str()),
+        ("task-thread", "run:task-thread:1")
+    );
+    let names: Vec<&str> = calls.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "conn_thread_configure",
+            // The read back that shows the effort was applied.
+            "conn_thread_configure",
+            "conn_thread_send"
+        ]
+    );
+    assert_eq!(
+        calls[0].1,
+        json!({
+            "threadId": "task-thread",
+            "modelSelection": {"instanceId": "codex-work", "model": "gpt-5.5", "effort": "low"}
+        })
+    );
+    assert_eq!(calls[1].1, json!({"threadId": "task-thread"}));
+    assert_eq!(calls[2].1["threadId"], "task-thread");
+    assert_eq!(calls[2].1["clientRequestId"], request.to_string());
+    assert_eq!(calls[2].1["mode"], "queue");
+}
+
+#[tokio::test]
+async fn model_selection_configure_without_effort_sends_none_and_reads_nothing_back() {
+    let (result, calls) = one_turn(turn_to(
+        uuid::Uuid::new_v4(),
+        TaskTurnTarget::Configure {
+            thread_id: "task-thread".into(),
+            model: model("claudeAgent", "claude-opus-5-5", None),
+        },
+    ))
+    .await;
+    result.unwrap();
+    let names: Vec<&str> = calls.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["conn_thread_configure", "conn_thread_send"]);
+    assert_eq!(
+        calls[0].1["modelSelection"],
+        json!({"instanceId": "claudeAgent", "model": "claude-opus-5-5"})
+    );
+}
+
+#[tokio::test]
+async fn model_selection_a_refused_configure_relays_the_station_refusal_and_sends_nothing() {
+    // A Station that refuses `conn_thread_configure` with a marked effort refusal.
+    let station = Station::new(false, vec![launched()], vec![Reply::Result(sent())]);
+    station
+        .configure
+        .lock()
+        .unwrap()
+        .replace(refused("effort_refused", EFFORT_TEXT));
+    let (result, _) = one_turn_on(
+        station.clone(),
+        turn_to(
+            uuid::Uuid::new_v4(),
+            TaskTurnTarget::Configure {
+                thread_id: "task-thread".into(),
+                model: model("codex-work", "gpt-5.5", Some("low")),
+            },
+        ),
+    )
+    .await;
+    assert_eq!(
+        result.unwrap_err(),
+        format!("tasks.effort_refused: {EFFORT_TEXT}")
+    );
+    assert_eq!(station.names(), ["conn_thread_configure"]);
 }

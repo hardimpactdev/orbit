@@ -11,11 +11,31 @@ List every Orbit-managed agent run recorded for a task, including pull-only toke
 curl -s "$GATEWAY/api/v1/tasks/1/agents"
 ```
 
+Each agent carries its `turns`:
+
+```json
+{
+  "turns": [
+    { "provider_instance_id": "claudeAgent", "model": "claude-opus-5-5", "effort": "medium", "accepted": true, "created_at": "2026-12-17T09:00:00Z" },
+    { "provider_instance_id": "codex-work", "model": "gpt-5.5", "effort": null, "accepted": false, "created_at": "2026-12-17T09:40:00Z" }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `provider_instance_id` | The provider instance the turn was sent to. |
+| `model` | The model ID, exactly as chosen. |
+| `effort` | The effort level, or `null` when the model's own default applied. |
+| `accepted` | Whether the Conn Server accepted the turn. A refused turn stays `false`, and its selection never counts as the one the thread runs. |
+| `created_at` | When the Gateway froze the selection and sent the turn. |
+
 ## Behavior
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
 - **Pull-only usage**: Usage is pulled from Conn Server through `orbit-agent` on demand or at turn boundaries—no periodic blind polling.
+- **Turns**: Each agent has `turns`, the provider instance, model and effort of every turn the Gateway sent, oldest first. A turn keeps the selection it was sent with: a later [`task:model-set`](/api/task/model-set) or Project default change never rewrites it.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-agent-list` when `tasks` is enabled.
 
 ## Error codes

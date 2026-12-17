@@ -77,6 +77,15 @@ impl TaskPolicy {
         let _lock = host.lock(super::SLUG, &lock_key(id)).await?;
         write(host, id, self.0).await
     }
+
+    /// Whether the Instance has a task guard: one was written and not yet removed.
+    ///
+    /// # Errors
+    ///
+    /// Refuses when the guard records cannot be read.
+    pub async fn guarded(host: &dyn Host, id: i64) -> HostResult<bool> {
+        marked(host, id).await
+    }
 }
 
 pub(super) async fn route(host: Inject<dyn Host>, body: Bytes) -> HostResult<Response> {

@@ -1,6 +1,9 @@
 use laravel::Application;
 use orbit_extension::AcceptedTaskTurn;
-use orbit_proto::conn::ReceiptFile;
+use orbit_proto::{
+    conn::ReceiptFile,
+    rpc::{TaskTurnModel, TaskTurnTarget},
+};
 
 use super::*;
 
@@ -1206,87 +1209,235 @@ async fn reconcile_flags_an_unpublished_merge_round(_app: Application) {
     assert_eq!(recovery_of(group.id).await, Recovery::None);
 }
 
-fn agent_with_profile(role: Role, provider: &str, model: &str, effort: &str) -> Agent {
-    Agent {
-        id: 1,
-        scope_id: 1,
-        role,
-        scope: AgentScope::PerSubtask,
+fn selection(provider: &str, model: &str, effort: Option<&str>) -> crate::roles::Selection {
+    crate::roles::Selection {
         provider: provider.into(),
         model: model.into(),
-        effort: effort.into(),
-        state: "idle".into(),
-        environment_id: None,
-        conversation_id: None,
-        created_at: "2026-12-15T00:00:00Z".into(),
-        usage: None,
-        line_diff: None,
-        scope_status: TaskStatus::Running,
+        effort: effort.map(str::to_owned),
     }
 }
 
-#[test]
-fn role_profiles_default_to_opus_medium_implementer_and_high_reviewer() {
-    assert_eq!(
-        Role::Implementer.profile(),
-        ("claudeAgent", "claude-opus-5-5", "medium")
-    );
-    assert_eq!(
-        Role::Reviewer.profile(),
-        ("claudeAgent", "claude-opus-5-5", "high")
-    );
+fn turn_model(provider: &str, model: &str, effort: Option<&str>) -> TaskTurnModel {
+    selection(provider, model, effort).turn_model()
 }
 
-#[test]
-fn agent_target_maps_effort_option_key_by_provider() {
-    let implementer = agent_with_profile(
-        Role::Implementer,
-        "claudeAgent",
-        "claude-opus-5-5",
-        "medium",
-    );
-    assert_eq!(
-        implementer.target("Fix checkout"),
-        TaskTurnTarget::New {
-            title: "Implementer agent · Fix checkout".into(),
-            model: TaskTurnModel {
-                instance_id: "claudeAgent".into(),
-                model: "claude-opus-5-5".into(),
-                options: [("effort".into(), ModelOption::Text("medium".into()))].into(),
-            },
-        }
-    );
+async fn set_role(task: i64, role: Role, value: Value) -> Value {
+    let input = crate::roles::SetInput::parse(&value).unwrap();
+    crate::roles::save(task, role, input).await.unwrap().0
+}
 
-    let reviewer = agent_with_profile(Role::Reviewer, "claudeAgent", "claude-opus-5-5", "high");
+async fn running_task(title: &'static str) -> i64 {
+    tasks_store::insert(
+        &tasks_store::New {
+            project_id: 1,
+            parent: None,
+            title,
+            brief: "Fix the checkout",
+            status: "running",
+            deliverables: None,
+            issue: None,
+            pr_mode: None,
+            runner: None,
+            mode: None,
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn freeze(task: i64, agent: i64, request: Uuid) -> TaskTurnTarget {
+    let agent = store::agent(agent).await.unwrap();
+    crate::roles::freeze(task, 1, &agent, "Fix checkout".into(), request)
+        .await
+        .unwrap()
+}
+
+/// Without a task override or Project default, a role runs the former fixed profile: the base behavior.
+#[laravel::test(app = app)]
+async fn a_role_without_a_choice_runs_the_builtin_default(_app: Application) {
+    project().await;
+    let id = running_task("Builtin").await;
+    let agent = store::agent_for(id, id, Role::Reviewer, AgentScope::PerTaskGroup)
+        .await
+        .unwrap();
     assert_eq!(
-        reviewer.target("Fix checkout"),
+        freeze(id, agent, Uuid::new_v4()).await,
         TaskTurnTarget::New {
             title: "Reviewer agent · Fix checkout".into(),
-            model: TaskTurnModel {
-                instance_id: "claudeAgent".into(),
-                model: "claude-opus-5-5".into(),
-                options: [("effort".into(), ModelOption::Text("high".into()))].into(),
-            },
+            model: turn_model("claudeAgent", "claude-opus-5-5", Some("high")),
         }
     );
-
-    let persisted_codex = agent_with_profile(Role::Implementer, "codex", "gpt-6.2-sol", "high");
     assert_eq!(
-        persisted_codex.target("Fix checkout"),
-        TaskTurnTarget::New {
-            title: "Implementer agent · Fix checkout".into(),
-            model: TaskTurnModel {
-                instance_id: "codex".into(),
-                model: "gpt-6.2-sol".into(),
-                options: [("reasoningEffort".into(), ModelOption::Text("high".into()))].into(),
-            },
-        }
+        crate::roles::required_models(id, 1).await.unwrap(),
+        vec!["claude-opus-5-5"]
     );
 }
 
-#[test]
-fn required_models_deduplicates_shared_role_models() {
-    assert_eq!(required_models(), vec!["claude-opus-5-5"]);
+/// A task override beats the Project default, which beats the built-in default. The relay request names the exact
+/// instance, model and effort, with no provider option keys, and the start policy needs the effective models.
+#[laravel::test(app = app)]
+async fn a_task_override_beats_the_project_default_on_the_next_request(_app: Application) {
+    project().await;
+    let id = running_task("Precedence").await;
+    crate::roles::set_project(
+        1,
+        &json!({"implementer": {"provider_instance_id": "codex", "model": "gpt-6.2-astra", "effort": "high"}}),
+    )
+    .await
+    .unwrap();
+    let implementer = store::agent_for(id, id, Role::Implementer, AgentScope::PerTaskGroup)
+        .await
+        .unwrap();
+    assert_eq!(
+        freeze(id, implementer, Uuid::new_v4()).await,
+        TaskTurnTarget::New {
+            title: "Implementer agent · Fix checkout".into(),
+            model: turn_model("codex", "gpt-6.2-astra", Some("high")),
+        }
+    );
+    let set = set_role(
+        id,
+        Role::Implementer,
+        json!({"provider_instance_id": "codex-work", "model": "gemini-3-pro-high", "expected_revision": 0}),
+    )
+    .await;
+    assert_eq!(set["revision"], 1);
+    assert_eq!(set["effort"], Value::Null);
+    // No turn ran on the refused or unsent launch: the next request launches with the override.
+    assert_eq!(
+        freeze(id, implementer, Uuid::new_v4()).await,
+        TaskTurnTarget::New {
+            title: "Implementer agent · Fix checkout".into(),
+            model: turn_model("codex-work", "gemini-3-pro-high", None),
+        }
+    );
+    assert_eq!(
+        store::agent(implementer).await.unwrap().launch_selection(),
+        selection("codex-work", "gemini-3-pro-high", None)
+    );
+    assert_eq!(
+        crate::roles::required_models(id, 1).await.unwrap(),
+        vec!["gemini-3-pro-high", "claude-opus-5-5"]
+    );
+}
+
+/// A change after turn one reconfigures the existing thread on the next request only. The earlier turn keeps its
+/// recorded selection, a refused reconfigure is sent again, and a replay of an accepted request keeps its selection.
+#[laravel::test(app = app)]
+async fn a_change_after_turn_one_reconfigures_only_the_next_request(_app: Application) {
+    project().await;
+    let id = running_task("After turn one").await;
+    let agent = store::agent_for(id, id, Role::Implementer, AgentScope::PerTaskGroup)
+        .await
+        .unwrap();
+    let first = Uuid::new_v4();
+    assert!(matches!(
+        freeze(id, agent, first).await,
+        TaskTurnTarget::New { .. }
+    ));
+    store::accept(
+        agent,
+        &AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: "thread-1".into(),
+            run_id: "run-1".into(),
+        },
+    )
+    .await
+    .unwrap();
+    crate::roles::accepted(first).await.unwrap();
+    // Unchanged: the thread keeps running as it is.
+    assert_eq!(
+        freeze(id, agent, Uuid::new_v4()).await,
+        TaskTurnTarget::Existing {
+            thread_id: "thread-1".into()
+        }
+    );
+
+    set_role(
+        id,
+        Role::Implementer,
+        json!({"provider_instance_id": "codex-work", "model": "gpt-6.2-sol", "effort": "xhigh", "expected_revision": 0}),
+    )
+    .await;
+    let configure = TaskTurnTarget::Configure {
+        thread_id: "thread-1".into(),
+        model: turn_model("codex-work", "gpt-6.2-sol", Some("xhigh")),
+    };
+    // The Station refuses the first attempt: it stays unaccepted, so the next request configures again.
+    let refused = Uuid::new_v4();
+    assert_eq!(freeze(id, agent, refused).await, configure);
+    assert_eq!(freeze(id, agent, Uuid::new_v4()).await, configure);
+    let second = Uuid::new_v4();
+    assert_eq!(freeze(id, agent, second).await, configure);
+    crate::roles::accepted(second).await.unwrap();
+
+    // A later change does not rewrite the accepted request: its replay is the identical request.
+    set_role(
+        id,
+        Role::Implementer,
+        json!({"provider_instance_id": "claudeAgent", "model": "claude-sonnet-5-5", "expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(freeze(id, agent, second).await, configure);
+    assert_eq!(
+        freeze(id, agent, Uuid::new_v4()).await,
+        TaskTurnTarget::Configure {
+            thread_id: "thread-1".into(),
+            model: turn_model("claudeAgent", "claude-sonnet-5-5", None),
+        }
+    );
+
+    let turns = crate::roles::turns(agent).await.unwrap();
+    assert_eq!(turns[0]["model"], "claude-opus-5-5");
+    assert_eq!(turns[0]["effort"], "medium");
+    assert_eq!(turns[0]["accepted"], true);
+    assert!(
+        turns
+            .iter()
+            .any(|t| t["model"] == "gpt-6.2-sol" && t["accepted"] == true)
+    );
+    // The thread's launch selection is never rewritten.
+    assert_eq!(
+        store::agent(agent).await.unwrap().launch_selection(),
+        selection("claudeAgent", "claude-opus-5-5", Some("medium"))
+    );
+}
+
+/// An identical submission answers the current record; any other change needs the current revision.
+#[laravel::test(app = app)]
+async fn a_stale_edit_never_overwrites_a_newer_selection(_app: Application) {
+    project().await;
+    let id = running_task("Stale").await;
+    let first = json!({"provider_instance_id": "codex", "model": "gpt-a", "effort": "high", "expected_revision": 0});
+    let created = set_role(id, Role::Reviewer, first.clone()).await;
+    assert_eq!(set_role(id, Role::Reviewer, first.clone()).await, created);
+    let newer = set_role(
+        id,
+        Role::Reviewer,
+        json!({"provider_instance_id": "codex", "model": "gpt-b", "expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(newer["revision"], 2);
+    let stale = crate::roles::save(
+        id,
+        Role::Reviewer,
+        crate::roles::SetInput::parse(
+            &json!({"provider_instance_id": "codex", "model": "gpt-c", "expected_revision": 1}),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(stale.code, "tasks.model_revision_conflict");
+    assert_eq!(stale.details.unwrap()["current_revision"], 2);
+    let (current, source) = crate::roles::effective(id, 1, Role::Reviewer)
+        .await
+        .unwrap();
+    assert_eq!(current, selection("codex", "gpt-b", None));
+    assert_eq!(source, crate::roles::Source::Task);
 }
 
 #[test]

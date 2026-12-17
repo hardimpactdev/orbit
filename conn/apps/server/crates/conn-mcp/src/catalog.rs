@@ -566,7 +566,20 @@ mod tests {
             serde_json::from_str(include_str!("../fixtures/ts-tools-list.json")).unwrap();
         let live = dump["result"]["tools"].as_array().unwrap();
         for line in lines() {
-            let ours: Value = serde_json::from_str(line).unwrap();
+            let mut ours: Value = serde_json::from_str(line).unwrap();
+            // One advertised difference from TS: the neutral `effort` of a launch's and a
+            // configure's `modelSelection`, which the Station maps to its driver's option
+            // (`threads::resolve_neutral_effort`). Checked here, then compared without it.
+            if let Some("conn_thread_launch" | "conn_thread_configure") = ours["name"].as_str() {
+                let properties =
+                    &mut ours["inputSchema"]["properties"]["modelSelection"]["properties"];
+                assert_eq!(
+                    properties.as_object_mut().unwrap().remove("effort"),
+                    Some(json!({"type": "string"})),
+                    "{}",
+                    ours["name"]
+                );
+            }
             // The dump is an outside client's list with links off: the tools that act as a
             // thread, and those that only serve links, are missing.
             if !offered_with_links(line_name(line), true, false) {

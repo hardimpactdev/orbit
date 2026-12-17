@@ -360,7 +360,10 @@ pub(super) async fn configure(cx: &Cx<'_>, args: &Args) -> ToolResult {
         }));
     };
     cx.writes_threads(&[str_arg(args, "threadId")]).await?;
-    let selection = threads::normalize_selection(selection.clone());
+    let mut selection = threads::normalize_selection(selection.clone());
+    // A neutral `effort` becomes the driver's option, or the call is refused before it changes
+    // the thread.
+    threads::resolve_neutral_effort(cx, &mut selection)?;
     let (id, projection) = read_thread(cx, args).await?;
     if before_first_prompt(&projection) {
         check_idle_effort(threads::check_codex_effort(cx, &selection))?;

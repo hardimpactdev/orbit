@@ -142,6 +142,12 @@ The copy serves a private HTTPS preview at `https://{reserved name}.{private suf
 
 The preview lives as long as the task's Instance: through Finish, check, review and an open pull request. [`task:cancel`](/api/task/cancel) or [`task:complete`](/api/task/complete) destroys the Instance and withdraws its Route. Packages, macOS runners, production Instances and public domains never get a task preview.
 
+## Models for the implementer and the reviewer
+
+Each task has two agent roles, `implementer` and `reviewer`. A role uses the first of these when the Gateway builds its next request: the task's own choice from [`task:model-set`](/api/task/model-set), the Project's `task_models` default (see [`project:update`](/api/project/update#task-models-setting)), then the built-in default, `claudeAgent` with `claude-opus-5-5` at effort `medium` for the implementer and `high` for the reviewer.
+
+You can change a task's choice at any time until it ends. The change applies to the next turn of that role, and every earlier turn keeps the selection it was sent with ([`task:agent:list`](/api/task/agent-list) shows each turn's `turns` record). The Gateway and `orbit-agent` pass the provider instance, model and effort as they are. The task's Conn Server maps the effort to the option its driver uses, and it refuses a model or effort it does not offer: the turn then fails with `model_refused` or `effort_refused` and Orbit uses no other model. A refused change of model leaves the thread on its earlier selection, so the next turn applies the change again.
+
 ## Pull-only usage and model pricing
 
 Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn Server through `orbit-agent` when queried or at turn boundaries rather than running a blind periodic polling loop. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
@@ -154,6 +160,7 @@ Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn
 | [`task:create`](/api/task/create) | `task-create` | Create a task or append a subtask. |
 | [`task:show`](/api/task/show) | `task-show` | Show one task or subtask. |
 | [`task:update`](/api/task/update) | `task-update` | Update a task or subtask. |
+| [`task:model-set`](/api/task/model-set) | `task-model-set` | Set the provider instance, model and effort of a task's implementer or reviewer for its next turn (`tasks.model_set`). |
 | [`task:destroy`](/api/task/destroy) | `task-destroy` | Delete a subtask. |
 | [`task:start`](/api/task/start) | `task-start` | Start a task (`tasks.provision`). |
 | [`task:turn`](/api/task/turn) | `task-turn` | Send a follow-up edit turn to an interactive task (`tasks.turn`). |

@@ -49,7 +49,7 @@ impl Start {
                 crate::validation("Send an optional list of allowed_models and max_requests.")
             })?
         };
-        start.policy()?;
+        start.policy(&[])?;
         Ok(start)
     }
 
@@ -57,19 +57,21 @@ impl Start {
         self.allowed_models.is_some() || self.max_requests.is_some()
     }
 
-    fn policy(&self) -> HostResult<Option<TaskPolicy>> {
-        if !self.requested() {
-            return Ok(None);
-        }
-        let models = self.allowed_models.clone().unwrap_or_else(default_models);
-        for required in workflow::required_models() {
+    /// The model guard for a task whose roles run `required`: the requested allowlist, which must hold every role
+    /// model, or else exactly the role models.
+    fn policy(&self, required: &[String]) -> HostResult<TaskPolicy> {
+        let models = self
+            .allowed_models
+            .clone()
+            .unwrap_or_else(|| required.to_vec());
+        for required in required {
             if !models.iter().any(|model| model == required) {
                 return Err(crate::validation(format!(
                     "allowed_models must include the task role model {required}."
                 )));
             }
         }
-        TaskPolicy::new(models, self.max_requests).map(Some)
+        TaskPolicy::new(models, self.max_requests)
     }
 
     /// The policy a waiting start stored with its wait.
@@ -85,11 +87,47 @@ impl Start {
     }
 }
 
-fn default_models() -> Vec<String> {
-    workflow::required_models()
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
+/// Checks that the start policy the task's Instance runs under allows `model` for a role. A requested allowlist is
+/// never widened: a model outside it is refused. Without an Instance or a requested allowlist every model passes.
+pub(crate) async fn policy_allows(task: i64, model: &str) -> HostResult<()> {
+    let Some(start) = applied(task).await? else {
+        return Ok(());
+    };
+    match &start.allowed_models {
+        Some(models) if !models.iter().any(|m| m == model) => Err(Refusal::new(
+            422,
+            "tasks.model_not_allowed",
+            format!(
+                "The task started with allowed_models that do not include {model}. Choose one of its allowed models."
+            ),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Rewrites the task Instance's model guard for the task's current role models, keeping its requested policy and its
+/// request count. An Instance without a guard has none to rewrite.
+pub(crate) async fn reapply_policy(host: &dyn Host, task: i64, project: i64) -> HostResult<()> {
+    let Some(instance) = store::task_instance(task)
+        .await?
+        .and_then(|b| b.instance_id)
+    else {
+        return Ok(());
+    };
+    if !TaskPolicy::guarded(host, instance).await? {
+        return Ok(());
+    }
+    let start = applied(task).await?.unwrap_or_default();
+    let required = crate::roles::required_models(task, project).await?;
+    start.policy(&required)?.apply(host, instance).await
+}
+
+async fn applied(task: i64) -> HostResult<Option<Start>> {
+    store::applied_policy(task)
+        .await?
+        .as_deref()
+        .map(Start::stored)
+        .transpose()
 }
 
 async fn group(id: i64) -> HostResult<Row> {
@@ -228,6 +266,10 @@ pub(crate) async fn start(
     let task = group(id).await?;
     let instance = store::task_instance(id).await?.and_then(|i| i.instance_id);
     check_start(&task, instance)?;
+    // A requested policy must allow the role models the task runs now, before any Operation starts.
+    if start.requested() {
+        start.policy(&crate::roles::required_models(id, task.project_id).await?)?;
+    }
     // A task that already has its Instance no longer needs its runner node to take a new one.
     if instance.is_none()
         && let Target::Mac(runner) = target(&*host, &task).await?
@@ -632,7 +674,11 @@ async fn provision(
         (_, Some(stored)) => Start::stored(stored)?,
         (start, None) => start.unwrap_or_default(),
     };
-    let policy = start.policy()?;
+    let required = crate::roles::required_models(id, project).await?;
+    let policy = start
+        .requested()
+        .then(|| start.policy(&required))
+        .transpose()?;
     if let Some(instance) = binding.instance_id {
         if host
             .instance(instance)
@@ -641,6 +687,7 @@ async fn provision(
         {
             if let Some(policy) = policy {
                 policy.apply(&**host, instance).await?;
+                store::set_applied_policy(id, start.stored_text().as_deref()).await?;
             }
             return Ok(Provisioned::Instance(instance));
         }
@@ -787,11 +834,13 @@ async fn provision(
     }
     let policy = match policy {
         Some(policy) => policy,
-        None => TaskPolicy::new(default_models(), None)?,
+        None => start.policy(&required)?,
     };
     policy.apply(&**host, instance).await?;
+    let applied = start.stored_text();
     tasks::transaction(async {
         store::provisioned(id, instance, Utc::now()).await?;
+        store::set_applied_policy(id, applied.as_deref()).await?;
         clear_start_failed(id).await?;
         workflow::changed(id).await
     })

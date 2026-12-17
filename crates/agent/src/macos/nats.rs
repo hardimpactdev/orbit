@@ -1783,6 +1783,12 @@ mod tests {
                     .unwrap();
             }
             None => return axum::http::StatusCode::ACCEPTED.into_response(),
+            Some("orchestrator_capabilities") => json!({
+                "providers": [{
+                    "providerInstanceId": "codex", "driverKind": "codex",
+                    "models": [{"id": "gpt"}]
+                }]
+            }),
             Some("conn_project_list") => json!({
                 "projects": [{"id": "project-1", "workspaceRoot": "/Users/Shared/srv/workspace"}],
                 "nextCursor": null
@@ -1847,7 +1853,7 @@ mod tests {
                 model: rpc::TaskTurnModel {
                     instance_id: "codex".into(),
                     model: "gpt".into(),
-                    options: BTreeMap::new(),
+                    effort: None,
                 },
             },
             prompt: "Do it".into(),

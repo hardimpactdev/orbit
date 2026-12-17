@@ -80,6 +80,8 @@ sequenceDiagram
   opt interactive task (mode: interactive)
     loop user-directed edit turns on the same guest and agent
       G->>I: Interactive implementer turn<br/>task:start first turn · task:turn follow-ups · see task/turn
+      %%> What it does:
+      %%> - every turn uses the implementer's effective selection at the moment its request is built: the task's own choice from `task:model-set` (see `task/model-set`), else the Project's `task_models` default, else the built-in default; earlier turns keep the selection they were sent with
       I-->>G: Turn finished<br/>interactive idle · optional delivery receipt · no early check or review
     end
     C->>G: task:finish<br/>tasks.finish · see task/finish
@@ -87,6 +89,8 @@ sequenceDiagram
   end
   loop each subtask in position order, or the task's own deliverables
     G->>I: Implementer agent turn<br/>running
+    %%> What it does:
+    %%> - the implementer and the reviewer each use their own effective selection: the task's own choice from `task:model-set`, else the Project's `task_models` default, else the built-in default; the choice freezes when the Gateway builds the turn's request, and a change applies from the next one
     I-->>G: Delivery receipt<br/>candidate commit
     alt delivery names the commit the reviewer last rejected on this work
       Note over G: Refuse without running the check<br/>nothing changed since the review
