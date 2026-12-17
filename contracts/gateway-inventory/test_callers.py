@@ -8,7 +8,9 @@ the scanner on today's code, not on a synthetic tree. Run from the repository ro
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import re
 import shutil
@@ -452,6 +454,411 @@ class Regressions(Mutations):
                  for e in callers.dev_scope(self.tmp, callers.load(self.tmp))}
         self.assertEqual(scope["conn/tools/design-labs"], 1)
         self.assertTrue(all(e["reason"] for e in callers.load(self.tmp)["dev_scope"]))
+
+
+UNSUPPORTED_NOT_GAP = [
+    "conn-environment-cleanup", "conn-environment-list", "conn-environment-renew",
+    "conn-instance-create", "conn-instance-destroy", "conn-instance-name-check",
+    "conn-instance-work", "conn-managed-broadcasting-auth", "conn-managed-token-create",
+    "conn-pairing-list", "conn-pairing-revoke", "conn-profile-settings-update",
+    "conn-project-branches", "conn-project-list", "conn-realtime-show", "conn-reservation-create",
+    "conn-reservation-finalize", "conn-reservation-release", "conn-reservation-show",
+    "conn-task-list", "conn-task-show", "conn-thread-list", "instance-complete"]
+GAP_IDS = ["conn-managed-ack", "conn-managed-authority", "conn-managed-introspect",
+           "conn-managed-realtime", "conn-pairing-create", "conn-pairing-show", "conn-thread-record"]
+COUNTS = {"unresolved": 0, "replaced": 7, "removal": 11, "excluded": 2, "station": 13,
+          "station_gap": 7, "replaced_with_loss": 5}
+NOT_DECIDED = ("release 2214 id {} ({} {}) is unsupported and has no Commander decision, station "
+               "entry or GAP retirement")
+
+
+def run(*argv: str) -> tuple[int, str]:
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        code = callers.main(list(argv))
+    return code, out.getvalue()
+
+
+class CommanderReal(unittest.TestCase):
+    """The checked-in tree: every Commander request Hub does not serve has a decision."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = callers.document_from(ROOT)
+        cls.calls, _, _ = callers.inventory(ROOT, cls.doc)
+        cls.view = callers.commander_view(ROOT, callers.load(ROOT), cls.calls, cls.doc)
+
+    def test_no_request_is_unresolved_and_the_counts_are_exact(self):
+        self.assertEqual(self.view["problems"], [])
+        self.assertEqual(self.view["counts"], COUNTS)
+        self.assertEqual(len(self.view["requests"]), 30 + 3)
+        by = {}
+        for r in self.view["requests"]:
+            by.setdefault(r["status"], []).append(r["request"] or f"{r['method']} {r['path']}")
+        self.assertEqual(sorted(by["station"]), sorted(GAP_IDS + [
+            "conn-environment-cleanup", "conn-environment-renew", "conn-managed-broadcasting-auth",
+            "conn-managed-token-create", "conn-pairing-list", "conn-pairing-revoke"]))
+        self.assertEqual(sorted(by["excluded"]), ["DELETE /api/v1/conn/me/push-device/{}",
+                                                  "PUT /api/v1/conn/me/push-device"])
+        self.assertEqual(sorted(by["replaced"]), [
+            "conn-environment-list", "conn-instance-create", "conn-profile-settings-update",
+            "conn-project-list", "conn-realtime-show", "conn-task-list", "conn-task-show"])
+        self.assertIn("GET /api/v1/conn/panels", by["removal"])
+
+    def test_every_unsupported_release_id_and_live_gap_is_accounted_for_once(self):
+        ids = [r["request"] for r in self.view["requests"] if r["request"]]
+        self.assertEqual(sorted(ids), sorted(UNSUPPORTED_NOT_GAP + GAP_IDS))
+        self.assertEqual(len(ids), len(set(ids)))
+        unsupported = [h["id"] for h in self.doc["historical"] if h["support"] == "unsupported"]
+        self.assertEqual(sorted(unsupported), sorted(ids))
+
+    def test_every_replacement_is_served_and_every_removal_waits_for_nick(self):
+        data = callers.load(ROOT)["commander"]
+        for d in data["decisions"]:
+            if d["decision"] == "replaced":
+                for op in d["with"]:
+                    served, _ = callers.lookup(self.doc, op["method"], op["path"])
+                    self.assertEqual(served["id"], op["operationId"], op)
+                self.assertTrue(d["equivalence"])
+                if "lost" in d:
+                    self.assertEqual((d["lost"]["adopted"], d["lost"]["decide"]), (False, "Nick"))
+                    self.assertTrue(d["lost"]["what"] and d["lost"]["owner"] and d["lost"]["impact"])
+            else:
+                self.assertEqual((d["adopted"], d["decide"]), (False, "Nick"))
+                self.assertTrue(d["owner"] and d["impact"])
+
+    def test_the_subcommand_lists_every_request_and_exits_zero(self):
+        code, out = run("commander")
+        self.assertEqual(code, 0, out)
+        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 11, excluded 2, station 13 "
+                      "(7 GAP)", out)
+        self.assertEqual(len([l for l in out.splitlines() if not l.startswith("commander:")]), 33)
+        self.assertNotIn("UNRESOLVED", out)
+        self.assertNotIn("FAIL", out)
+        code, out = run("commander", "--json", "-")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["counts"], COUNTS)
+
+    def test_the_check_summary_carries_the_commander_counts(self):
+        code, out = run("check")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(json.loads(out.removeprefix("callers: "))["commander"], COUNTS)
+
+
+class Commander(Mutations):
+    """Each Commander rule fails with its exact line, on a disposable sparse copy."""
+
+    def block(self, change) -> None:
+        path = self.tmp / callers.DATA
+        data = json.loads(path.read_text())
+        change(data["commander"])
+        path.write_text(json.dumps(data))
+
+    @staticmethod
+    def decision(block: dict, request: str) -> dict:
+        return next(d for d in block["decisions"] if d.get("request") == request)
+
+    def test_the_sparse_copy_passes_with_the_block(self):
+        self.assertEqual(problems(self.tmp), [])
+        self.assertTrue(callers.load(self.tmp)["commander"]["decisions"])
+
+    def test_baseline_without_decisions_the_exact_unresolved_list(self):
+        def empty(block):
+            block["decisions"], block["excluded"], block["station"] = [], [], []
+        self.block(empty)
+        found = problems(self.tmp)
+        old = {h["id"]: h for h in callers.document_from(self.tmp)["historical"]}
+        expected = [NOT_DECIDED.format(i, old[i]["method"], old[i]["path"])
+                    for i in UNSUPPORTED_NOT_GAP]
+        expected += [
+            f"unclassified Commander call: GET /api/v1/conn/panels (conn-orbit) at {PANELS}:201",
+            f"unclassified Commander call: PUT /api/v1/conn/me/push-device (iPhone PushRegistration) "
+            f"at {PUSH}:125",
+            "unclassified Commander call: DELETE /api/v1/conn/me/push-device/{} (iPhone "
+            f"PushRegistration) at {PUSH}:105"]
+        self.assertEqual(found, expected)
+        self.assertEqual(len(found), 26)
+        code, out = run("commander", "--root", str(self.tmp))
+        self.assertEqual(code, 1)
+        self.assertIn("commander: unresolved 26, replaced 0 (0 with loss), removal 0, excluded 0, station 7 "
+                      "(7 GAP)", out)
+        self.assertEqual(out.count("UNRESOLVED"), 26)
+
+    def test_without_the_block_nothing_passes_and_nothing_crashes(self):
+        path = self.tmp / callers.DATA
+        data = json.loads(path.read_text())
+        del data["commander"]
+        path.write_text(json.dumps(data))
+        found = problems(self.tmp)
+        self.assertEqual(found[0], "callers.json has no `commander` block: every Commander request "
+                                   "Hub does not serve needs a decision")
+        self.assertEqual(sum(f.startswith("release 2214 id ") for f in found), 23)
+        self.assertEqual(sum(f.startswith("unclassified client for an unsupported call: ")
+                             for f in found), 11)
+        self.assertEqual(len(found), 1 + 23 + 11)
+        self.assertEqual(run("commander", "--root", str(self.tmp))[0], 1)
+
+    def test_an_invented_unmapped_commander_call_is_rejected(self):
+        # A row and a baseline entry admit the call to the other checks; only commander catches it.
+        path = self.tmp / TOOLBAR
+        text = path.read_text()
+        path.write_text(text + '\npub fn widgets() -> (&\'static str, &\'static str) {\n'
+                        '    ("GET", "/api/v1/conn/widgets")\n}\n')
+        line = (text + '\npub fn widgets() -> (&\'static str, &\'static str) {\n').count("\n") + 1
+        data = json.loads((self.tmp / callers.DATA).read_text())
+        data["rows"].append({
+            "consumer": "Desktop web toolbar", "file": TOOLBAR, "owner": "none: not served",
+            "site": {"kind": "literal", "method": "GET", "shape": "/api/v1/conn/widgets"},
+            "status": "retirement-candidate",
+            "retirement": {"owner": "Desktop", "decision": "a reviewer's note",
+                           "reason": "a new call the Gateway does not serve, with an owner"}})
+        data["unsupported"].append({
+            "caller": "Desktop web toolbar", "file": TOOLBAR, "method": "GET",
+            "path": "/api/v1/conn/widgets", "status": "retirement-candidate", "sites": 1,
+            "why": "an invented call for the test"})
+        (self.tmp / callers.DATA).write_text(json.dumps(data))
+        self.assertEqual(problems(self.tmp), [
+            f"unclassified Commander call: GET /api/v1/conn/widgets (Desktop web toolbar) at "
+            f"{TOOLBAR}:{line}"])
+        code, out = run("commander", "--root", str(self.tmp))
+        self.assertEqual(code, 1)
+        self.assertIn(f"UNRESOLVED Desktop web toolbar (live call at {TOOLBAR}:{line}): GET "
+                      "/api/v1/conn/widgets  no decision", out)
+
+    def test_a_gap_call_from_an_unlisted_client_is_rejected(self):
+        self.block(lambda b: b["clients"].remove("iPhone PushRegistration"))
+        found = problems(self.tmp)
+        self.assertEqual(found[:2], [
+            f"unclassified client for an unsupported call: iPhone PushRegistration PUT "
+            f"/api/v1/conn/me/push-device at {PUSH}:125; list it in commander.clients or "
+            "commander.station_clients",
+            "unclassified client for an unsupported call: iPhone PushRegistration DELETE "
+            f"/api/v1/conn/me/push-device/{{}} at {PUSH}:105; list it in commander.clients or "
+            "commander.station_clients"])
+        self.assertEqual(len(found), 4, found)  # and both exclusions are now stale
+        self.assertTrue(all(f.startswith("stale Commander exclusion") for f in found[2:]), found)
+
+    def test_a_replacement_that_is_not_served_fails(self):
+        def change(block):
+            self.decision(block, "conn-task-list")["with"] = [
+                {"operationId": "task-search", "method": "GET", "path": "/api/v1/tasks/search"}]
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-task-list: replacement task-search GET /api/v1/tasks/search is "
+            "not served by docs/openapi.json",
+            f"commander decision conn-task-list: {CLIENT} holds no shipped supported call GET "
+            "/api/v1/tasks/search"])
+
+    def test_a_replacement_with_the_wrong_operation_id_fails(self):
+        def change(block):
+            self.decision(block, "conn-task-list")["with"][0]["operationId"] = "task-index"
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-task-list: replacement GET /api/v1/tasks is served as "
+            "task-list, not task-index"])
+
+    def test_a_replacement_that_the_route_lost_fails(self):
+        path = self.tmp / callers.OPENAPI
+        doc = json.loads(path.read_text())
+        del doc["paths"]["/api/v1/realtime"]["get"]
+        path.write_text(json.dumps(doc))
+        found = problems(self.tmp)
+        self.assertIn("commander decision conn-realtime-show: replacement realtime-show GET "
+                      "/api/v1/realtime is not served by docs/openapi.json", found)
+
+    def test_a_replacement_whose_call_site_does_not_call_it_fails(self):
+        def change(block):
+            self.decision(block, "conn-task-show")["call_site"] = {"file": THREAD_START,
+                                                                   "fn": "create_thread_instance"}
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            f"commander decision conn-task-show: {THREAD_START} holds no shipped supported call "
+            "GET /api/v1/tasks/{task}"])
+
+    def test_a_call_site_function_that_is_missing_or_calls_nothing_fails(self):
+        def change(block):
+            self.decision(block, "conn-task-show")["call_site"]["fn"] = "no_such_fn"
+            self.decision(block, "conn-project-list")["call_site"]["fn"] = "is_startable"
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            f"commander decision conn-project-list: fn is_startable in {THREAD_START} makes no "
+            "Gateway call",
+            f"commander decision conn-task-show: fn no_such_fn not found in {CLIENT}"])
+
+    def test_a_replacement_needs_an_equivalence(self):
+        def change(block):
+            self.decision(block, "conn-task-show")["equivalence"] = " "
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-task-show: a replacement needs a concrete `equivalence`"])
+
+    def test_a_removal_that_is_adopted_fails(self):
+        def change(block):
+            self.decision(block, "conn-thread-list")["adopted"] = True
+            self.decision(block, "conn-instance-work")["decide"] = "someone"
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander removal conn-instance-work: decide must be Nick",
+            "commander removal conn-thread-list: adopted must be false until Nick decides"])
+
+    def test_a_replacement_that_loses_fields_waits_for_nick(self):
+        def change(block):
+            self.decision(block, "conn-task-show")["lost"]["adopted"] = True
+            lost = self.decision(block, "conn-task-list")["lost"]
+            lost["owner"], lost["decide"] = "", "the lead"
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-task-list: `lost` needs an owner",
+            "commander decision conn-task-list: `lost` decide must be Nick",
+            "commander decision conn-task-show: `lost` adopted must be false until Nick decides"])
+
+    def test_a_removal_without_an_owner_or_impact_fails(self):
+        def change(block):
+            d = self.decision(block, "conn-thread-list")
+            d["owner"], d["impact"] = "", "   "
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander removal conn-thread-list: needs an owner",
+            "commander removal conn-thread-list: needs an impact"])
+
+    def test_a_removal_with_an_unserved_partial_fails(self):
+        def change(block):
+            self.decision(block, "conn-instance-destroy")["partial"][0]["path"] = \
+                "/api/v1/instances/{instance}/destroy"
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-instance-destroy: partial instance-destroy DELETE "
+            "/api/v1/instances/{instance}/destroy is not served by docs/openapi.json"])
+
+    def test_a_decision_for_a_served_path_fails(self):
+        path = self.tmp / callers.OPENAPI
+        doc = json.loads(path.read_text())
+        doc["paths"]["/api/v1/conn/projects"] = {"get": {"operationId": "conn-project-list-v2"}}
+        path.write_text(json.dumps(doc))
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-project-list: GET /api/v1/conn/projects is served "
+            "(conn-project-list-v2); it is not a gap"])
+
+    def test_a_live_call_that_the_document_now_serves_fails_both_ways(self):
+        path = self.tmp / callers.OPENAPI
+        doc = json.loads(path.read_text())
+        doc["paths"]["/api/v1/conn/panels"] = {"get": {"operationId": "conn-panel-list"}}
+        path.write_text(json.dumps(doc))
+        self.assertEqual(problems(self.tmp), [
+            "now served: GET /api/v1/conn/panels is conn-panel-list; mark it supported",
+            "commander decision conn-orbit GET /api/v1/conn/panels: GET /api/v1/conn/panels is "
+            "served (conn-panel-list); it is not a gap"])
+
+    def test_a_decision_for_a_call_that_is_gone_is_stale(self):
+        def change(block):
+            block["decisions"].append({
+                "call": "conn-orbit", "method": "GET", "path": "/api/v1/conn/gone",
+                "decision": "removal", "owner": "Conn shared core (conn-orbit)", "adopted": False,
+                "decide": "Nick", "impact": "a call that no client makes any more"})
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "stale commander decision: conn-orbit GET /api/v1/conn/gone is not an unsupported "
+            "call any Commander client makes"])
+
+    def test_an_unknown_release_id_fails_and_leaves_the_real_one_undecided(self):
+        def change(block):
+            self.decision(block, "conn-thread-list")["request"] = "conn-thread-listing"
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-thread-listing: not an unsupported release 2214 id",
+            NOT_DECIDED.format("conn-thread-list", "GET", "/api/v1/conn/threads")])
+
+    def test_a_missing_release_id_fails(self):
+        self.block(lambda b: b["decisions"].remove(self.decision(b, "instance-complete")))
+        self.assertEqual(problems(self.tmp), [
+            NOT_DECIDED.format("instance-complete", "POST", "/api/v1/instances/{instance}/complete")])
+
+    def test_a_decision_with_another_methods_path_than_release_2214_fails(self):
+        def change(block):
+            self.decision(block, "conn-thread-list")["method"] = "POST"
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-thread-list: POST /api/v1/conn/threads differs from release "
+            "2214's GET /api/v1/conn/threads"])
+
+    def test_a_request_decided_twice_or_also_in_station_or_gap_fails(self):
+        def change(block):
+            block["decisions"].append(dict(self.decision(block, "conn-thread-list")))
+            block["decisions"].append({"request": "conn-managed-ack", "method": "POST",
+                                       "path": "/api/v1/conn/managed/ack", "decision": "removal",
+                                       "owner": "x", "impact": "y", "adopted": False,
+                                       "decide": "Nick"})
+            block["station"].append({"request": "conn-task-show", "owner": "Conn Server",
+                                     "reason": "a station id that is also decided"})
+            block["station"].append({"request": "conn-thread-record", "owner": "Conn Server",
+                                     "reason": "a GAP id that inventory.json already owns"})
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-thread-list: decided more than once",
+            "commander decision conn-managed-ack: a GAP id is owned by its inventory.json "
+            "retirement, not by a decision",
+            "commander station entry conn-task-show: listed or decided more than once",
+            "commander station entry conn-thread-record: a GAP id is owned by its inventory.json "
+            "retirement, not here"])
+
+    def test_a_station_entry_needs_an_owner_a_reason_and_a_real_id(self):
+        def change(block):
+            block["station"][0]["owner"] = ""
+            block["station"].append({"request": "conn-me", "owner": "Conn Server", "reason": "x"})
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander station entry conn-environment-cleanup: needs an owner",
+            "commander station entry conn-me: not an unsupported release 2214 id"])
+
+    def test_excluding_a_call_that_is_not_the_push_pair_fails(self):
+        def change(block):
+            block["excluded"].append({"caller": "conn-orbit", "method": "GET",
+                                      "path": "/api/v1/conn/panels", "owner": "2D-4",
+                                      "reason": "an exclusion that nobody owns"})
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "Commander exclusion not allowed: conn-orbit GET /api/v1/conn/panels; only the iPhone "
+            "push-device calls owned by 2D-4 may be excluded",
+            "Commander call GET /api/v1/conn/panels (conn-orbit) is both decided and excluded"])
+
+    def test_excluding_the_push_pair_under_another_owner_fails(self):
+        def change(block):
+            block["excluded"][0]["owner"] = "Conn iPhone"
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "Commander exclusion not allowed: iPhone PushRegistration PUT "
+            "/api/v1/conn/me/push-device; only the iPhone push-device calls owned by 2D-4 may be "
+            "excluded"])
+
+    def test_an_exclusion_for_a_call_nobody_makes_is_stale(self):
+        # Drop the DELETE call's row and baseline entry: no record is left for its exclusion.
+        path = self.tmp / callers.DATA
+        data = json.loads(path.read_text())
+        data["rows"] = [r for r in data["rows"]
+                        if r["site"]["shape"] != "/api/v1/conn/me/push-device/{}"]
+        data["unsupported"] = [u for u in data["unsupported"]
+                               if u["path"] != "/api/v1/conn/me/push-device/{device}"]
+        path.write_text(json.dumps(data))
+        found = problems(self.tmp)
+        self.assertIn("stale Commander exclusion: iPhone PushRegistration DELETE "
+                      "/api/v1/conn/me/push-device/{device} is not called any more; remove the "
+                      "entry", found)
+
+    def test_a_duplicate_exclusion_fails(self):
+        self.block(lambda b: b["excluded"].append(dict(b["excluded"][0])))
+        self.assertEqual(problems(self.tmp), [
+            "Commander exclusion iPhone PushRegistration PUT /api/v1/conn/me/push-device: listed "
+            "more than once"])
+
+    def test_a_decision_naming_a_call_without_method_and_path_fails(self):
+        def change(block):
+            block["decisions"].append({"request": "conn-thread-list", "call": "conn-orbit",
+                                       "method": "GET", "path": "/api/v1/conn/threads"})
+        self.block(change)
+        self.assertEqual(problems(self.tmp), [
+            "commander decision needs exactly one of request and call: {'request': "
+            "'conn-thread-list', 'call': 'conn-orbit', 'method': 'GET', 'path': "
+            "'/api/v1/conn/threads'}"])
 
 
 if __name__ == "__main__":

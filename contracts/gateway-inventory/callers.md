@@ -10,7 +10,8 @@
 - the document now serves a gap;
 - an unsupported call (any gap) is not in the reviewed `unsupported` baseline, or has more call sites than its entry names;
 - a baseline entry's call is gone (a stale exception);
-- a call row whose path the scanner could not read (`{dynamic}`, or method `?`) names no calls.
+- a call row whose path the scanner could not read (`{dynamic}`, or method `?`) names no calls;
+- a Commander request that Hub does not serve has no decision in `commander` (see [Commander decisions](#commander-decisions)), or a decision is invalid.
 
 The inventory (`../gateway_inventory.py`) joins the result to each operation. You can also run it alone:
 
@@ -18,6 +19,7 @@ The inventory (`../gateway_inventory.py`) joins the result to each operation. Yo
 python3 -I contracts/gateway-inventory/callers.py check            # exit 0 ok, 1 FAIL lines, 2 unreadable input
 python3 -I contracts/gateway-inventory/callers.py report --json -  # every call record, classified non-call and dev scope
 python3 -I contracts/gateway-inventory/callers.py files            # the files a sparse --root copy needs
+python3 -I contracts/gateway-inventory/callers.py commander        # each Commander request and its decision; exit 1 if one is unresolved
 python3 -I contracts/gateway-inventory/test_callers.py             # the real tree, then mutations of a sparse copy
 python3 -I contracts/gateway-inventory/test_production_hub.py      # new unsupported Commander and Station calls
 ```
@@ -93,7 +95,64 @@ Of the 104 rows, 74 give 78 call records and 30 make no call. Ten of those 30 tr
 
 The `unsupported` baseline holds these 11 gap calls, one site each. It was checked against `docs/openapi.json` at this tree: none of them is served by method and path, and `GET /api/v1/instances/resolve` is served. The `/conn/projects` and `/conn/tasks` paths, branch and instance-name checks named in older docs are not sent by any shipped client (only doc comments and a fixture name them). The fixtures in `fixtures.rs` are not calls.
 
-The release 2214 list of 46 ids is history, not coverage. This file uses it only to name the seven GAP calls.
+The release 2214 list of 46 ids is history, not coverage. This file uses it to name the seven GAP calls and, below, to list the requests Conn once made that Hub does not serve.
+
+## Commander decisions
+
+Commander is Conn Desktop, the iPhone app and the shared core they use (`conn-orbit`, `conn-ffi`). Station is Conn Server. The `commander` block in `callers.json` decides each request that Commander makes or made and that `docs/openapi.json` does not serve (Orbit plan 227, Phase 2D-5). It adds no route and changes no client.
+
+A request is either a live gap call (a status in `GAP_STATUSES`) from a client in `commander.clients`, or a release 2214 id that `operations.txt` marks `unsupported`. Each one ends in exactly one state:
+
+| State | Meaning | What the check requires |
+| --- | --- | --- |
+| `replaced` | Served operations now do the work | Each `with` operation is served under that operationId, method and path. The `call_site` file has a shipped `supported` call for each one, and its `fn` makes a Gateway call. `equivalence` says what the derivation does. The request itself is not served. |
+| `replaced` with `lost` | As above, but fields or behavior are gone | `lost` names `what`, `owner` and `impact`. It stays `adopted: false` with `decide: "Nick"`, because the lost part is a removal. |
+| `removal` | No served operation does the work | `owner` and `impact`, `adopted: false`, `decide: "Nick"`. `partial` may name served operations that keep part of it. |
+| `excluded` | Another slice owns it | Only the iPhone push-device pair, owner `2D-4`. |
+| `station` | Conn Server owns it | A GAP id with its `inventory.json` retirement, or a `commander.station` entry with an owner and a reason. |
+
+The check fails on a gap call from a client in neither `clients` nor `station_clients`, on an unclassified Commander call, on an unsupported id with no state or with two, on a decision whose request Hub serves, and on a decision or exclusion whose call is gone. A decision is not an approval. Nothing here authorizes a removal: Nick decides each `removal` and `lost` before any adoption.
+
+### Before and after
+
+With `decisions`, `excluded` and `station` emptied in a disposable copy, `commander` exits 1 with 26 unresolved requests. They are the 23 unsupported release 2214 ids that are not GAP ids, plus three live calls: `GET /api/v1/conn/panels` (`panels.rs:201`) and the iPhone's `PUT` and `DELETE` `me/push-device`. The 7 GAP ids are already Station's. `test_callers.py` asserts that exact list.
+
+At this tree, `commander` lists 33 requests and exits 0: 0 unresolved, 7 replaced (5 with loss), 11 removals, 2 excluded and 13 Station (7 GAP).
+
+### Replaced
+
+| Request | Served replacement | Call site | Lost (Nick decides) |
+| --- | --- | --- | --- |
+| `GET /conn/tasks` (`conn-task-list`) | `task-list` `GET /api/v1/tasks` | `conn-orbit/src/client.rs` `list_page` | `pull_request` and `last_activity_at` on each row: no iPhone pull request chip |
+| `GET /conn/tasks/{task}` (`conn-task-show`) | `task-show` `GET /api/v1/tasks/{task}` | `client.rs` `get_task` | `metrics`, linked agents and `pull_request`: the iPhone task detail and running timers lose them. `task-agent-list` is served, but no client calls it. |
+| `GET /conn/projects` (`conn-project-list`) | `project-list` and `instance-list` | `thread_start.rs` `conn_projects_including_unavailable` | Readiness checks, `node_id`, domain suffix and the reason a Project cannot start |
+| `POST /conn/projects/{project}/instances` (`conn-instance-create`) | `instance-create` `POST /api/v1/instances` | `thread_start.rs` `create_thread_instance` | A new branch from another base (refused with `instance.branch_base_unsupported`) and the result's pairing |
+| `GET /conn/environments` (`conn-environment-list`) | `node-list`, `instance-list` and `project-list` | `fleet.rs` `list_fleet` | `registered_at`, and registrations that are neither a Node nor an Instance |
+| `GET /conn/realtime` (`conn-realtime-show`) | `realtime-show` `GET /api/v1/realtime` | `realtime.rs` `get_config` | none |
+| `PUT /conn/profiles/{profile}/settings` (`conn-profile-settings-update`) | `conn-profile-settings-patch` `PATCH`, with a version per section | `profile.rs` `send_section_patches` | none: no client sends `PUT` |
+
+No shipped Desktop or iPhone screen calls the thread-start exports (`projects`, `project_branches`, `check_instance_name`, `start_project_thread`, the reservations) at this tree. They exist in `conn-orbit` and as UniFFI exports only. Their losses would show only if a thread-start screen returns.
+
+### Removals proposed (not adopted)
+
+| Request | Owner | Impact |
+| --- | --- | --- |
+| `GET /conn/projects/{project}/branches` | Orbit Hub | Derived from `project-list` and `instance-list`: only the default branch and branches with an Instance, and never a pull request |
+| `GET /conn/projects/{project}/instances/check` | Conn shared core | The local name rules and `instance-list` stay. The domain preview and `DomainInvalid` are lost, and `instance-create` remains the real gate. |
+| The four `/conn/…reservations` requests | Conn shared core | The stubs return `Unsupported` or do nothing. No pre-warmed Instance; a start creates its Instance on demand. |
+| `POST /conn/instances/{id}/destroy` | Conn shared core | No caller. `instance-destroy` (`DELETE /api/v1/instances/{instance}`) is served, but the allowlist has no arm for it. |
+| `GET /conn/instances/{id}/work` | Conn shared core | No caller and no served operation |
+| `GET /conn/threads` | Conn shared core | No caller and no served operation. Threads come from each Station. |
+| `POST /instances/{instance}/complete` | Conn (`operations.txt`) | No caller, and this tree names no earlier one |
+| `GET /api/v1/conn/panels` (live, test-only) | Conn shared core | Only tests run `list_panels`, and the allowlist refuses it. Desktop panels come from the profile settings `panels` section. |
+
+Doc comments in `conn-orbit`, `conn-ffi` and the generated `conn_ffi.swift` still name the old `/conn/projects`, `/conn/tasks`, branch and instance-check routes. The code behind them calls the served routes above. The comments are Rust, which is outside this slice.
+
+### Station, 2D-4 and document 245
+
+The 11-entry `unsupported` baseline from the production caller guard (#192) holds 8 Station calls, the 2D-4 push pair and one Commander call, `GET /api/v1/conn/panels`. Orbit document 245 lists ten `/api/v1/conn` gaps: managed access, pairing, title and attention uploads, and phone push. Mapped onto the baseline, they are the 8 Station calls and the push pair. The only Commander gap that is not in 245 is the test-only panels call. Every request that 245 names has its owner elsewhere. This mapping is inferred from the plan's summary of 245: this tree holds only the reference "Orbit decisions 221/245", and the document itself was not read here.
+
+Of release 2214's 30 unsupported ids, 7 are GAP ids (Station), 6 more are Station's with no caller (environment cleanup and renew, managed broadcasting auth and tokens, pairing list and revoke), and 17 are decided above.
 
 ## Limits
 
@@ -105,3 +164,5 @@ The scanner checks source text, not runtime behavior:
 - External and custom panels that hold `api.send` can relay requests (including below `/api/v1`) through the panel bridge. Their calls are unknown here. Only the grants are inventoried.
 - `dev_scope` is not checked for calls.
 - Nothing here measures live traffic.
+- A Commander decision's `equivalence` and `lost` compare fields with the documented schemas in `docs/openapi.json`. A live Hub that sends fields the document does not name is not seen. The check proves that each replacement is served, called from its call site and not itself a gap. It does not prove that the meaning is the same.
+- Without `--catalogue`, the router is read statically (`gateway_inventory.py`). Exporting the catalogue needs a Gateway test build.
