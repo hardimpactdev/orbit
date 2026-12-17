@@ -734,10 +734,113 @@ pub async fn jobs(repository_id: i64, run_id: i64, run_attempt: i64) -> Result<V
     .collect()
 }
 
+/// The most jobs [`recent_jobs`] lists.
+pub const RECENT_JOBS_LIMIT: i64 = 200;
+
+/// One stored job with the facts of its run attempt, as `ci:inventory` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedJob {
+    pub repository_id: i64,
+    pub run_id: i64,
+    pub run_attempt: i64,
+    pub job_id: i64,
+    pub workflow: String,
+    pub head_sha: String,
+    pub event: String,
+    pub pull_request: Option<i64>,
+    pub labels: Vec<String>,
+    pub status: Status,
+    pub conclusion: Option<String>,
+    pub runner_id: Option<i64>,
+    pub runner_name: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub read_at: DateTime<Utc>,
+}
+
+/// Every job GitHub has not reported `completed`, and every job created at or after `since`, newest first, at most
+/// [`RECENT_JOBS_LIMIT`]. A job whose stored labels do not read as a list of strings lists none.
+pub async fn recent_jobs(since: DateTime<Utc>) -> Result<Vec<ListedJob>> {
+    sql("SELECT j.repository_id, j.run_id, j.run_attempt, j.job_id, a.workflow, a.head_sha, a.event,
+            a.pull_request, j.labels, j.status, j.conclusion, j.runner_id, j.runner_name, j.created_at,
+            j.started_at, j.completed_at, j.read_at
+         FROM ci_actions_jobs j
+         JOIN ci_actions_attempts a ON a.repository_id = j.repository_id AND a.run_id = j.run_id
+            AND a.run_attempt = j.run_attempt
+         WHERE j.status != 'completed' OR j.created_at >= ?1
+         ORDER BY j.created_at DESC, j.job_id DESC
+         LIMIT ?2")?
+    .bind(ts(since))
+    .bind(RECENT_JOBS_LIMIT)
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        let labels: String = r.try_get(8)?;
+        Ok(ListedJob {
+            repository_id: r.try_get(0)?,
+            run_id: r.try_get(1)?,
+            run_attempt: r.try_get(2)?,
+            job_id: r.try_get(3)?,
+            workflow: r.try_get(4)?,
+            head_sha: r.try_get(5)?,
+            event: r.try_get(6)?,
+            pull_request: r.try_get(7)?,
+            labels: serde_json::from_str(&labels).unwrap_or_default(),
+            status: status(r, 9)?,
+            conclusion: r.try_get(10)?,
+            runner_id: r.try_get(11)?,
+            runner_name: r.try_get(12)?,
+            created_at: time(r, 13)?,
+            started_at: opt_time(r, 14)?,
+            completed_at: opt_time(r, 15)?,
+            read_at: time(r, 16)?,
+        })
+    })
+    .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::db;
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn recent_jobs_keep_active_and_recent_jobs_newest_first() {
+        sources().await;
+        let old = |job: Job| Job {
+            created_at: at(-3 * 24 * 60),
+            ..job
+        };
+        // An old run attempt still in progress: its active job stays, its old completed job does not.
+        store(
+            run(ORBIT, 1, 1, Status::InProgress, 2),
+            vec![old(assigned(10, 5, 2)), old(completed(11, 5, 2))],
+        )
+        .await;
+        // A recent completed run attempt stays.
+        store(
+            run(ORBIT, 2, 1, Status::Completed, 3),
+            vec![completed(20, 6, 3)],
+        )
+        .await;
+        sql("UPDATE ci_actions_jobs SET labels = 'not json' WHERE job_id = 20")
+            .unwrap()
+            .statement()
+            .await
+            .unwrap();
+
+        let listed = recent_jobs(at(-24 * 60)).await.unwrap();
+        let ids: Vec<_> = listed.iter().map(|j| j.job_id).collect();
+        assert_eq!(ids, vec![20, 10]);
+        assert_eq!(listed[0].workflow, "CI");
+        assert_eq!(listed[0].pull_request, Some(264));
+        assert_eq!(listed[0].status, Status::Completed);
+        assert!(listed[0].labels.is_empty(), "malformed labels list none");
+        assert_eq!(listed[1].labels, vec!["self-hosted", "orbit"]);
+        assert_eq!(listed[1].runner_name.as_deref(), Some("orbit-runner-5"));
+    }
 
     const ORBIT: i64 = 1_486_801_149;
     const INSTALLATION: i64 = 164_772_419;

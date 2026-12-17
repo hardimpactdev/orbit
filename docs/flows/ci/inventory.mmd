@@ -1,0 +1,54 @@
+sequenceDiagram
+  %% command: ci:inventory
+  %% kind: ci.inventory
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=server pill=target tone=amber
+  %% lane GH icon=cloud pill=external tone=green
+  participant C as HTTP / MCP<br/>API client
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>Gateway records
+  participant GH as GitHub API<br/>api.github.com
+  C->>G: Show CI runner inventory<br/>GET /api/v1/ci/inventory
+  %%> Request:
+  %%> - `GET /api/v1/ci/inventory`, or MCP tool `ci-inventory`
+  Note over G: Check WireGuard peer & access<br/>403
+  %%> Checks:
+  %%> - requires WireGuard peer identity and Gateway access (`403`)
+  G->>D: Read Scale Sets, Actions & App<br/>ci_scaleset_* · ci_actions_* · github_app
+  %%> What it reads:
+  %%> - Linux proofs, macOS Scale Sets and macOS assignments that are not `cleaned`, most recently updated first
+  %%> - Actions sources, and jobs that are not `completed` or were created in the last 24 hours (at most 200)
+  %%> - the stored GitHub App and its last observed installations
+  %%> Not included:
+  %%> - no session, order, request, JIT configuration or token column is read
+  alt GitHub App stored
+    loop each organization installation
+      alt suspended
+        Note over G: Listed as suspended<br/>no GitHub call
+      else active
+        G->>GH: Mint read token & list runners<br/>organization_self_hosted_runners:read · ≤5 pages
+        %%> What it does:
+        %%> - reuses the listing for 20 seconds per GitHub API, App and installation
+        %%> - mints a token asking only `organization_self_hosted_runners: read` and accepts it only with exactly that grant (plus `metadata: read`) for at most an hour
+        %%> - lists `/orgs/{account}/actions/runners` 100 a page, up to 5 pages
+        %%> Result:
+        %%> - `forbidden` (`github.permission_missing`) on `403`, `404` or `422`; `rate_limited` (`github.rate_limited`) on a rate limit; `unavailable` (`github.unavailable`) otherwise
+        GH-->>G: Runners or refusal
+      end
+    end
+    loop each Actions source with a known owner/name
+      G->>GH: Mint repository token & list runners<br/>repository_ids:[id] · administration:read · ≤5 pages
+      %%> What it does:
+      %%> - mints a token for that one repository ID asking only `administration: read`
+      %%> - lists `/repos/{owner}/{name}/actions/runners` with the same paging, cache and failure statuses
+      GH-->>G: Runners or refusal
+    end
+  else no GitHub App
+    Note over G: Empty organizations & repositories<br/>github_app_configured: false
+  end
+  G-->>C: 200 Inventory (Cache-Control: no-store)<br/>organizations · repositories · scalesets · actions
+  %%> Result:
+  %%> - one failed organization or repository never fails the read
+  %%> - starts no Operation and writes nothing; no token, JWT, session or JIT configuration is returned

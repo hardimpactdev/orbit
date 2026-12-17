@@ -1,4 +1,5 @@
 pub use orbit_gateway_core::api::*;
+pub mod ci_inventory;
 pub mod github;
 pub mod github_token;
 pub mod projects;
