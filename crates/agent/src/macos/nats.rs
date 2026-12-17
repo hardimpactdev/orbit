@@ -1797,7 +1797,11 @@ mod tests {
             }),
             Some("conn_thread_launch") => {
                 assert_eq!(request["params"]["arguments"]["projectId"], "project-1");
-                json!({"threadId": "thread-1"})
+                // A current Conn Server: it checked the selection and saved it without `exact`.
+                json!({
+                    "threadId": "thread-1",
+                    "modelSelection": {"instanceId": "codex", "model": "gpt", "options": []}
+                })
             }
             Some(_) => {
                 json!({"threadId": "thread-1", "runId": "run:thread-1:1", "status": "queued"})
