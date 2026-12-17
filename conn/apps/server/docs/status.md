@@ -414,6 +414,21 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Saved thread folders: checkpoints, rewind and cleanup (Phase 2G-10, 2026-12-17)
+
+A thread bound to its own folder (`folderPath`) never has a checkpoint taken, files restored or
+a checkout removed around it. The first turn's early baseline and every run capture skip a bound
+thread: no ref is written in the folder or in a Git checkout around it, and the run's checkpoint
+is `missing`. `checkpoint.rollback` that restores files is refused on a bound thread
+(`BOUND_FOLDER_RESTORE_MESSAGE`). Conversation-only rewind still works and deletes no ref. A
+managed worktree that holds another thread's bound folder is no isolated restore. Worktree
+cleanup reads every stored binding from the thread records, deleted threads included. Any
+binding at or below a worktree keeps it, and so does a binding that names no path. It checks
+before Git, again under the checkout's lease, and once more right before removal. A bound
+thread's stray `worktreePath` is never a cleanup candidate. Deleting a bound thread changes no
+file. Proof: `engine_tests::bound_checkpoint` and `worktree_cleanup::bound_tests` (both fail on
+the base).
+
 ## Saved thread folders (Phase 2G-2, 2026-12-17)
 
 A thread can carry an optional `folderPath`: the canonical absolute path of its own existing

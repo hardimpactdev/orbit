@@ -127,6 +127,8 @@ struct CaptureContext {
     driver: String,
     preserved: BTreeSet<u64>,
     side_chat: bool,
+    /// The thread is bound to its own folder: nothing there is captured.
+    bound: bool,
 }
 
 /// `files` capped as on the T3 wire, with `filesTotal` when cut.
@@ -230,6 +232,7 @@ fn read_capture_context(
             .unwrap_or("claudeAgent")
             .to_owned(),
         side_chat: thread["lineage"]["sideChat"] == true,
+        bound: crate::directory::is_bound(&thread),
         run,
         root,
         scope,
@@ -388,8 +391,9 @@ impl Inner {
         let ordinal = ctx.run["ordinal"].as_u64().unwrap_or(1);
         let baseline_ordinal = ordinal.saturating_sub(1);
         let _held = checkpoints.workspace(&cwd).await;
-        // Side chats share the parent's worktree: a snapshot would hold the parent's edits.
-        let folder = if ctx.side_chat {
+        // Side chats share the parent's worktree: a snapshot would hold the parent's edits. A
+        // bound folder is never captured: a ref would enroll the Git checkout around it.
+        let folder = if ctx.side_chat || ctx.bound {
             Probe::Missing
         } else {
             probe(&path).await

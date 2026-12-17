@@ -36,6 +36,10 @@ pub(crate) const SHARED_WORKSPACE_RESTORE_MESSAGE: &str = "File restore requires
 /// Not in T3, which restores a checkpoint into the scope's folder whichever checkout took it.
 pub(crate) const OTHER_CHECKOUT_RESTORE_MESSAGE: &str = "File restore needs the checkout this checkpoint was taken in, and the thread has moved to another checkout since. Rewind the conversation without restoring files instead.";
 
+/// Not in T3: a thread bound to its own folder (`folderPath`) never restores files there or in
+/// the checkout around it. Its conversation can still be rewound.
+pub(crate) const BOUND_FOLDER_RESTORE_MESSAGE: &str = "File restore is not available for a thread bound to its own folder. Rewind the conversation without restoring files instead.";
+
 /// Whether another checkout than the scope's folder now took `checkpoint`, or one the log
 /// cannot tell. Worktrees of one repository share its refs, so restoring it here would put
 /// that checkout's files into this one and remove what only this one has.
@@ -89,6 +93,9 @@ fn contains(parent: &Path, child: &Path) -> bool {
 /// `isCheckpointRestoreIsolated`: the thread has its own worktree, the scope works in it, and
 /// no other thread's folders overlap it. Reads the file system: call it on the store thread.
 pub(crate) fn restore_isolated(tx: &Tx<'_>, thread: &Value, scope: &Value) -> StoreResult<bool> {
+    if crate::directory::is_bound(thread) {
+        return Ok(false);
+    }
     let Some(worktree) = thread["worktreePath"].as_str() else {
         return Ok(false);
     };
@@ -125,6 +132,14 @@ pub(crate) fn restore_isolated(tx: &Tx<'_>, thread: &Value, scope: &Value) -> St
             }
         }
         let mut paths: Vec<String> = vec![];
+        // Another thread's own folder inside this worktree is never overwritten; a binding
+        // that names no path cannot be placed, so nothing counts as isolated.
+        if crate::directory::is_bound(&other) {
+            match other[crate::directory::FOLDER_FIELD].as_str() {
+                Some(path) => paths.push(path.to_owned()),
+                None => return Ok(false),
+            }
+        }
         if let Some(path) = other["worktreePath"].as_str() {
             paths.push(path.to_owned());
         }
@@ -252,6 +267,9 @@ pub(crate) fn checkpoint_rollback(tx: &mut Tx<'_>, command: Value) -> Outcome {
         return rejected(format!(
             "Checkpoint {checkpoint_id} belongs to scope {target_scope_id}, not {scope_id}."
         ));
+    }
+    if restore_files != Some(false) && crate::directory::is_bound(&thread) {
+        return rejected(BOUND_FOLDER_RESTORE_MESSAGE);
     }
     if restore_files != Some(false) && !restore_isolated(tx, &thread, &scope)? {
         return rejected(SHARED_WORKSPACE_RESTORE_MESSAGE);
@@ -424,6 +442,8 @@ struct RollbackContext {
     stale: Vec<Value>,
     isolated: bool,
     captured_elsewhere: bool,
+    /// The thread is bound to its own folder: no file or ref there is touched.
+    bound: bool,
 }
 
 enum RollbackFailure {
@@ -523,6 +543,7 @@ fn read_context(
     stale.sort_by_key(|c| c["ordinalWithinScope"].as_u64().unwrap_or(0));
     let isolated = restore_isolated(tx, &thread, &scope)?;
     let captured_elsewhere = captured_elsewhere(tx, tid, &checkpoint, &scope)?;
+    let bound = crate::directory::is_bound(&thread);
     Ok(Ok(RollbackContext {
         thread,
         provider_thread,
@@ -535,6 +556,7 @@ fn read_context(
         stale,
         isolated,
         captured_elsewhere,
+        bound,
     }))
 }
 
@@ -716,6 +738,9 @@ impl Inner {
             })
         };
         let restore_files = request.restore_files != Some(false);
+        if restore_files && context.bound {
+            return Err(RollbackFailure::Invalid("bound-folder-restore"));
+        }
         if restore_files && !context.isolated {
             return Err(RollbackFailure::Shared);
         }
@@ -828,7 +853,9 @@ impl Inner {
         };
 
         let cwd = context.scope["cwd"].as_str().unwrap_or_default().to_owned();
-        if let Some(checkpoints) = &self.checkpoints {
+        // A bound thread's rewind is conversation only: no file, and no ref in the checkout
+        // around its folder, is touched.
+        if let Some(checkpoints) = self.checkpoints.as_ref().filter(|_| !context.bound) {
             let _held = checkpoints.workspace(&cwd).await;
             // The store stays locked until the files and refs are done, even if the engine
             // drops meanwhile. A dropped engine's rollback touches nothing.

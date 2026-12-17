@@ -13,12 +13,13 @@ const SHELL_REPLAY_BUDGET_BYTES: i64 = 8 * 1024 * 1024;
 
 /// The shell fields worktree cleanup reads; the rest is dropped as each row is read.
 fn cleanup_fields(mut shell: Value) -> Value {
-    const KEPT: [&str; 25] = [
+    const KEPT: [&str; 26] = [
         "id",
         "projectId",
         "title",
         "branch",
         "worktreePath",
+        "folderPath",
         "lineage",
         "status",
         "activeRunId",
@@ -189,6 +190,39 @@ impl StoreRead<'_> {
                 title: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
                 worktree_path: row.get(3)?,
             })
+        })
+        .map_err(err)?
+        .map(|row| row.map_err(err))
+        .collect()
+    }
+
+    /// Every stored thread's folder binding, deleted threads included, as `(thread id,
+    /// folderPath)`, read from the thread records themselves, not their shells: worktree
+    /// cleanup keeps any checkout that holds one. A binding that is not a string comes back
+    /// as stored, or as `true` when it cannot be read.
+    pub(crate) fn folder_bindings(&self) -> StoreResult<Vec<(String, Value)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, json_type(thread, '$.folderPath'), json_extract(thread, '$.folderPath')
+                 FROM threads WHERE json_type(thread, '$.folderPath') IS NOT NULL
+                   AND json_type(thread, '$.folderPath') != 'null' ORDER BY rowid",
+            )
+            .map_err(err)?;
+        stmt.query_map([], |row| {
+            let id: String = row.get(0)?;
+            let kind: String = row.get(1)?;
+            let raw: rusqlite::types::Value = row.get(2)?;
+            let binding = match (kind.as_str(), raw) {
+                ("text", rusqlite::types::Value::Text(path)) => Value::String(path),
+                (_, rusqlite::types::Value::Text(json)) => {
+                    serde_json::from_str(&json).unwrap_or(Value::Bool(true))
+                }
+                (_, rusqlite::types::Value::Integer(n)) => Value::from(n),
+                (_, rusqlite::types::Value::Real(n)) => Value::from(n),
+                _ => Value::Bool(true),
+            };
+            Ok((id, binding))
         })
         .map_err(err)?
         .map(|row| row.map_err(err))

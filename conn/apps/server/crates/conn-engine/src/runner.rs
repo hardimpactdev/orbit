@@ -1344,9 +1344,11 @@ impl Inner {
         // joining strictly before `start_turn` so no tool write can contaminate the baseline.
         // Declared after `lease` and wrapped in `EarlyBaselineGuard` so any early `?` return
         // aborts the task before `lease` drops.
+        // A bound folder takes no baseline: a capture would enroll the Git checkout around it.
         let mut early_baseline = if self.checkpoints.is_some()
             && context.provider_thread.is_none()
             && context.thread["lineage"]["sideChat"] != true
+            && context.folder.is_none()
             && let Some(cwd) = context.cwd.clone()
         {
             let scope_id = crate::checkpoint::scope_id(thread_id);
