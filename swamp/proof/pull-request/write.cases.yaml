@@ -1,0 +1,80 @@
+# Hub-backed pull request write mutation endpoints gated by per-device can_write_github grants.
+command: pull-request:action
+commands:
+  - pull-request:comment
+  - pull-request:review
+  - pull-request:reply
+  - pull-request:resolution
+  - pull-request:reaction
+  - pull-request:edit
+chart: pull-request/write
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: pr-writes-refused-without-device-grant
+    batch: fresh-fleet
+    covers:
+      - "All 7 pull request write endpoints fail closed with 403 github.write_denied when can_write_github is false"
+    summary: Verify all 7 pull request write endpoints refuse callers lacking can_write_github without starting Operations.
+    act:
+      - api:
+          method: POST
+          path: pull-requests/missing-proof-project/1/actions
+          body: {action: ready_for_review}
+          expect:
+            status: 403
+            code: github.write_denied
+            request: none
+      - api:
+          method: POST
+          path: pull-requests/missing-proof-project/1/comment
+          body: {body: hello}
+          expect:
+            status: 403
+            code: github.write_denied
+            request: none
+      - api:
+          method: POST
+          path: pull-requests/missing-proof-project/1/review
+          body: {verdict: COMMENT, body: hello}
+          expect:
+            status: 403
+            code: github.write_denied
+            request: none
+      - api:
+          method: POST
+          path: pull-requests/missing-proof-project/1/reply
+          body: {commentId: '1', body: hello}
+          expect:
+            status: 403
+            code: github.write_denied
+            request: none
+      - api:
+          method: POST
+          path: pull-requests/missing-proof-project/1/resolution
+          body: {threadId: 'PRRT_1', resolved: true}
+          expect:
+            status: 403
+            code: github.write_denied
+            request: none
+      - api:
+          method: POST
+          path: pull-requests/missing-proof-project/1/reaction
+          body: {targetId: 'IC_1', content: THUMBS_UP, add: true}
+          expect:
+            status: 403
+            code: github.write_denied
+            request: none
+      - api:
+          method: POST
+          path: pull-requests/missing-proof-project/1/edit
+          body: {title: Updated}
+          expect:
+            status: 403
+            code: github.write_denied
+            request: none
+    expect:
+      - unchanged: {since: act, what: [operations]}

@@ -37,6 +37,9 @@ impl ConnApp {
                     conn_desktop::orbit::OrbitRealtimeEvent::ProfileChanged => {
                         app.sync_orbit_profile(true, cx);
                     }
+                    conn_desktop::orbit::OrbitRealtimeEvent::PullRequestsInvalidated => {
+                        // Bridged web panels receive `orbit.pull_requests.invalidation` directly over SSE.
+                    }
                 });
                 if alive.is_err() {
                     break;

@@ -78,6 +78,9 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
             });
             services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
             services.singleton(|_| async {
+                Ok(orbit_gateway_projects::github::pull_requests::observe::PrObserver::default())
+            });
+            services.singleton(|_| async {
                 Ok(orbit_gateway_projects::github::scaleset::MacosScaleSetHub::default())
             });
             for extension in crate::extensions::registry().iter() {
@@ -355,6 +358,18 @@ pub fn serve(
             let observer = app.resolve::<ActionsObserver>().await?;
             let github_api = state.github_api.to_string();
             laravel::task::spawn(async move { observer.run(&github_api).await });
+            let pr_observer = app
+                .resolve::<orbit_gateway_projects::github::pull_requests::observe::PrObserver>()
+                .await?;
+            let pr_read_cache = app
+                .resolve::<crate::github::read_cache::ReadCache>()
+                .await?;
+            let pr_github_api = state.github_api.to_string();
+            laravel::task::spawn(async move {
+                pr_observer
+                    .run(pr_github_api, (*pr_read_cache).clone())
+                    .await;
+            });
             laravel::task::spawn(crate::gateway_release::automation::run(
                 (*state).clone(),
                 (*release).clone(),
@@ -909,6 +924,14 @@ mod tests {
             "DROP TABLE instance_nested".to_owned(),
             "DROP TABLE project_nested_fleets".to_owned(),
             "DROP TABLE github_webhook_deliveries".to_owned(),
+            "DROP TABLE github_node_grants".to_owned(),
+            "DROP TABLE github_oauth_states".to_owned(),
+            "DROP TABLE github_personal_tokens".to_owned(),
+            "DROP TABLE github_user_tokens".to_owned(),
+            "DROP TABLE github_app_oauth".to_owned(),
+            "DROP TABLE pull_requests".to_owned(),
+            "DROP TABLE pr_sources".to_owned(),
+            "ALTER TABLE projects DROP COLUMN pr_actor".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_route_id".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_configured_at".to_owned(),

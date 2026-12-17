@@ -28,6 +28,7 @@ use crate::github::{self, Credentials, GitHubError};
 mod actions_hints;
 mod deploy_events;
 mod merge_events;
+mod pr_hints;
 mod webhook_management;
 
 use webhook_management::refresh_webhook_events;
@@ -391,6 +392,7 @@ fn manifest(r: &Registration) -> Value {
         "url": HOMEPAGE,
         "description": "Lets this Orbit Gateway read repositories for clones and deployments.",
         "redirect_url": format!("{}/api/v1/github/app/callback", r.gateway_url),
+        "callback_urls": [format!("{}/api/v1/github/oauth/callback", r.gateway_url)],
         "public": true,
         "default_permissions": {
             "actions": "read",
@@ -529,6 +531,12 @@ async fn callback(
     if !stored {
         return Err(registration_invalid("the Gateway already has a GitHub App"));
     }
+    if let (Some(client_id), Some(client_secret)) = (
+        registered.client_id.as_deref(),
+        registered.client_secret.as_deref(),
+    ) {
+        let _ = crate::db::github_auth::set_app_oauth(client_id, client_secret, Utc::now()).await;
+    }
     let app = stored_app().await?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
@@ -665,6 +673,7 @@ pub async fn destroy_data(state: &AppState) -> ApiResult<Value> {
         .await?;
     }
     let mut app = gdb::delete_app().await?.ok_or_else(app_missing)?;
+    let _ = crate::db::github_auth::delete_app_oauth().await;
     app.webhook_secret = None;
     app.webhook_domain = None;
     app.webhook_route_id = None;
@@ -742,12 +751,26 @@ async fn webhook(state: Inject<AppState>, headers: HeaderMap, body: Bytes) -> Ap
     }
     // Only after the delivery's own reactions and its record; it never changes the reply.
     actions_hints::send(&event, &body).await;
+    pr_hints::send(&event, &body).await;
     Ok(response)
 }
 
 async fn handle_delivery(state: &AppState, event: &str, body: &[u8]) -> ApiResult<Response> {
+    if event == "github_app_authorization" {
+        if let Ok(payload) = serde_json::from_slice::<Value>(body)
+            && payload.get("action").and_then(Value::as_str) == Some("revoked")
+            && let Some(user_id) = payload
+                .get("sender")
+                .and_then(|s| s.get("id"))
+                .and_then(Value::as_i64)
+        {
+            let _ = crate::db::github_auth::delete_user_token_by_github_user_id(user_id).await;
+        }
+        return Ok(data(json!({"event": event, "handled": "revoked"})).into_response());
+    }
     if INSTALLATION_EVENTS.contains(&event) {
         let count = refresh(state).await?;
+        pr_hints::purge_after_installation_sync().await;
         return Ok(
             data(json!({"event": event, "handled": "synced", "installations": count}))
                 .into_response(),

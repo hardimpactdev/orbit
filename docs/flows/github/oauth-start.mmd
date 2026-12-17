@@ -1,0 +1,15 @@
+sequenceDiagram
+  %% command: github:oauth:start
+  %% kind: github.oauth_start
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=oauth tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP<br/>Conn Desktop · iOS (http_only)
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>github_app_oauth · github_oauth_states
+  C->>G: Start user-to-server GitHub OAuth<br/>POST /api/v1/github/oauth/start
+  Note over G: Check WireGuard caller, bound profile & OAuth config<br/>403 · 409 · no-store
+  G->>D: Store SHA-256(state), encrypted PKCE verifier, caller node & 10m expiry
+  D-->>G: State persisted
+  G-->>C: 200 Authorize URL<br/>authorize_url (PKCE S256, WireGuard callback)

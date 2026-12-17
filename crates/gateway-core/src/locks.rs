@@ -73,6 +73,8 @@ pub enum ResourceKind {
     GitHubWebhook,
     /// One in-flight handler for a signed GitHub delivery GUID.
     GitHubDelivery,
+    /// Serializes OAuth user-token refreshes per profile so single-use refresh tokens never race.
+    GitHubUserRefresh,
     /// Exclusive Max-1 guard for bounded CI Scale Set proofs (global and per-node).
     CiScaleSet,
     /// One in-flight macOS release signing run on the signing host.

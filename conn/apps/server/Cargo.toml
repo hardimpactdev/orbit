@@ -45,6 +45,7 @@ conn-devices = { path = "crates/conn-devices" }
 jiff = { version = "1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 conn-source-control = { path = "crates/conn-source-control" }
 conn-source-control-core = { path = "crates/conn-source-control-core" }
+orbit-github-pr = { path = "../../../contracts/github-pr" }
 
 serde = { version = "1", features = ["derive"] }
 # Shared contract crates are also built by the clients and decode-check. Keep their JSON

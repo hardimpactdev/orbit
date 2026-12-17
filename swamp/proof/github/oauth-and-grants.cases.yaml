@@ -1,0 +1,100 @@
+# Hub-owned GitHub OAuth, personal credentials, per-device write grants, and per-project PR actor settings.
+command: github:oauth:status
+commands:
+  - github:app:oauth:set
+  - github:oauth:start
+  - github:oauth:callback
+  - github:oauth:disconnect
+  - github:personal-auth:set
+  - github:personal-auth:delete
+  - github:node-grant:list
+  - github:node-grant:set
+  - project:pr-actor:set
+chart: github/oauth-status
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: oauth-personal-auth-grants-and-pr-actor-guards
+    batch: fresh-fleet
+    covers:
+      - "GET /api/v1/github/oauth/status reports disconnected state cleanly"
+      - "POST /api/v1/github/oauth/start refuses when GitHub App OAuth credentials are unconfigured"
+      - "GET /api/v1/github/oauth/callback rejects invalid state cleanly"
+      - "PUT /api/v1/github/app/oauth validates client credentials"
+      - "DELETE /api/v1/github/oauth and DELETE /api/v1/github/personal-auth are idempotent when disconnected"
+      - "PUT /api/v1/github/personal-auth rejects blank credentials"
+      - "GET /api/v1/github/node-grants lists grants and PUT /api/v1/github/node-grants/{node} rejects unknown nodes"
+      - "PUT /api/v1/projects/{project}/pr-actor rejects unknown projects"
+    summary: Verify GitHub OAuth, personal auth, node write grant, and project PR actor endpoints on a clean Gateway.
+    act:
+      - api:
+          method: GET
+          path: github/oauth/status
+          expect:
+            status: 200
+            request: none
+      - api:
+          method: POST
+          path: github/oauth/start
+          body: {}
+          expect:
+            status: 503
+            request: none
+      - api:
+          method: GET
+          path: github/oauth/callback
+          query: {code: invalid, state: invalid}
+          expect:
+            status: 400
+            request: none
+      - api:
+          method: PUT
+          path: github/app/oauth
+          body: {client_id: '', client_secret: ''}
+          expect:
+            status: 422
+            request: none
+      - api:
+          method: DELETE
+          path: github/oauth
+          expect:
+            status: 200
+            request: none
+      - api:
+          method: PUT
+          path: github/personal-auth
+          body: {value: ''}
+          expect:
+            status: 422
+            request: none
+      - api:
+          method: DELETE
+          path: github/personal-auth
+          expect:
+            status: 200
+            request: none
+      - api:
+          method: GET
+          path: github/node-grants
+          expect:
+            status: 200
+            request: none
+      - api:
+          method: PUT
+          path: github/node-grants/missing-proof-node
+          body: {can_write_github: false}
+          expect:
+            status: 404
+            request: none
+      - api:
+          method: PUT
+          path: projects/missing-proof-project/pr-actor
+          body: {pr_actor: github_app}
+          expect:
+            status: 404
+            request: none
+    expect:
+      - unchanged: {since: act, what: [operations]}

@@ -706,7 +706,7 @@ fn right_panel_tab_icon(tab: &RightPanelTab) -> IconName {
         RightPanelTab::Database => IconName::Database,
         RightPanelTab::Mcp | RightPanelTab::Addon(_) => IconName::Plug,
         RightPanelTab::Tasks => IconName::Check,
-        RightPanelTab::PullRequest | RightPanelTab::PullRequests => IconName::GitPullRequest,
+        RightPanelTab::PullRequests => IconName::GitPullRequest,
         RightPanelTab::LinkedItems => IconName::ExternalLink,
         RightPanelTab::Device => IconName::Smartphone,
         RightPanelTab::File => IconName::File,

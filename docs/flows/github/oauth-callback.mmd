@@ -1,0 +1,23 @@
+sequenceDiagram
+  %% command: github:oauth:callback
+  %% kind: github.oauth_callback
+  autonumber
+  %% lane C icon=terminal pill=browser tone=gray
+  %% lane G icon=gateway pill=oauth tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane GH icon=cloud pill=oauth tone=amber
+  participant C as Browser on WireGuard Node<br/>identify_caller only
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>github_oauth_states · github_user_tokens
+  participant GH as GitHub<br/>login/oauth/access_token · /user
+  C->>G: GitHub redirect with code & state<br/>GET /api/v1/github/oauth/callback
+  Note over G: Verify WireGuard node & atomic single-use state<br/>400 · 403 · no-store
+  G->>D: Atomically take state by SHA-256(state) and verify caller node + profile
+  D-->>G: PKCE verifier & profile_id
+  G->>GH: Exchange authorization code + PKCE verifier for user token
+  GH-->>G: ghu_ access token + ghr_ refresh token
+  G->>GH: Read /user identity (login, id, avatar_url)
+  GH-->>G: GitHub viewer identity
+  G->>D: Store encrypted access & refresh tokens for profile_id
+  D-->>G: Saved
+  G-->>C: 200 HTML completion page (no tokens exposed)
