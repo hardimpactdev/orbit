@@ -3899,6 +3899,155 @@ def run_step(script, env, *, cwd=None):
         return done.returncode, output.read_text(), summary.read_text(), done.stdout + done.stderr
 
 
+# A stand-in `gh` for builds-main (a duplicate of test_github.FAKE_GH_SOURCE). State lives in the JSON file
+# named by FAKE_GH_STATE. A lock upload must come from a file (`--input <path>`, with a Content-Length);
+# `--input -` streams stdin chunked and is refused with HTTP 400, as uploads.github.com does.
+FAKE_GH_SOURCE = r'''#!/usr/bin/env python3
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
+
+STATE = Path(os.environ["FAKE_GH_STATE"])
+state = json.loads(STATE.read_text())
+args = sys.argv[1:]
+state["calls"].append(args)
+
+
+def done(code=0, message=""):
+    STATE.write_text(json.dumps(state))
+    if message:
+        sys.stderr.write(message + "\n")
+    sys.exit(code)
+
+
+def add(name, body, label="", status="uploaded"):
+    state["next_id"] += 1
+    state["assets"].append({"id": state["next_id"], "name": name, "state": status, "label": label, "size": len(body),
+                            "digest": "sha256:" + hashlib.sha256(body).hexdigest(), "body": body.hex(),
+                            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+
+def show(value):
+    sys.stdout.write(json.dumps(value))
+    done()
+
+
+if args[:1] == ["api"] and "--method" not in args:
+    path = args[1]
+    if path.endswith("/releases/tags/builds-main"):
+        show({"id": 7})
+    if path.endswith("/releases/7"):
+        show({"id": 7, "upload_url": "https://uploads.github.com/repos/hardimpactdev/orbit/releases/7/assets{?name,label}"})
+    if path.endswith("/releases/7/assets?per_page=100") and args[2:] == ["--paginate", "--slurp"]:
+        show([[{k: v for k, v in asset.items() if k != "body"} for asset in state["assets"]]])
+elif args[:3] == ["api", "--method", "POST"]:
+    if args[3:5] != ["-H", "Content-Type: text/plain"] or len(args) != 8 or args[6] != "--input":
+        done(2, f"fake gh: unexpected POST {args}")
+    url, source = args[5], args[7]
+    if not url.startswith("https://uploads.github.com/repos/hardimpactdev/orbit/releases/7/assets?"):
+        done(2, f"fake gh: unexpected upload URL {url}")
+    query = dict(parse_qsl(urlsplit(url).query))
+    post = {"input": source, "name": query["name"], "label": query["label"]}
+    state["posts"].append(post)
+    if source == "-":
+        post["outcome"] = "400"
+        done(1, "gh: Bad Content-Length (HTTP 400)")
+    body = Path(source).read_bytes()
+    post.update(body=body.hex(), content_length=len(body))
+    if state["race_once"]:
+        state["race_once"] = False
+        post["outcome"] = "422"
+        done(1, "already_exists (HTTP 422)")
+    if any(asset["name"] == query["name"] for asset in state["assets"]):
+        post["outcome"] = "422"
+        done(1, "already_exists (HTTP 422)")
+    if state["lock_post_error"]:
+        post["outcome"] = state["lock_post_error"]
+        done(1, f"gh: lock upload failed (HTTP {state['lock_post_error']})")
+    add(query["name"], body, query["label"])
+    post["outcome"] = "ok"
+    state["events"].append(["lock", query["label"]])
+    show({})
+elif args[:3] == ["api", "--method", "DELETE"]:
+    asset_id = int(args[3].rsplit("/", 1)[1])
+    row = next((asset for asset in state["assets"] if asset["id"] == asset_id), None)
+    if row is None:
+        done(1, "Not Found (HTTP 404)")
+    state["assets"].remove(row)
+    state["events"].append(["delete", row["name"]])
+    done()
+elif args[:3] == ["release", "upload", "builds-main"] and args[3] == "--repo" and len(args) == 6:
+    path = Path(args[5])
+    if any(asset["name"] == path.name for asset in state["assets"]):
+        done(1, "already_exists (HTTP 422)")
+    state["events"].append(["upload", path.name])
+    if path.name in state["fail_upload"]:
+        add(path.name, path.read_bytes(), status="starter")
+        done(1, "connection reset (HTTP 502)")
+    add(path.name, path.read_bytes())
+    done()
+done(2, f"fake gh: unexpected call {args}")
+'''
+CI_PLAN = Path(__file__).resolve().parent
+PUBLISH_SHA = "5" * 40
+PUBLISH_ENV = {
+    "GITHUB_REPOSITORY": "hardimpactdev/orbit", "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main",
+    "GITHUB_SHA": PUBLISH_SHA, "GITHUB_RUN_ID": "900", "GITHUB_RUN_ATTEMPT": "1",
+    "GITHUB_WORKFLOW_REF": "hardimpactdev/orbit/.github/workflows/station-linux.yml@refs/heads/main",
+}
+
+
+def run_upload_step(step, *, sha256=None, **fake_state):
+    """A workflow step's `run:` exactly as GitHub's runner runs it (bash -e {0} without a `shell`,
+    bash --noprofile --norc -eo pipefail {0} for `shell: bash`), in a copy of tools/ci-plan with
+    builds-main on, a staged Station pair and a fake `gh` first on PATH. Returns a dict: status, the
+    GITHUB_OUTPUT text, the log, the fake's final state, the archive digest and the asset names."""
+    shell = step.get("shell")
+    if shell is None:
+        argv = ["bash", "-e"]
+    elif shell == "bash":
+        argv = ["bash", "--noprofile", "--norc", "-eo", "pipefail"]
+    else:
+        raise AssertionError(f"the upload step uses shell {shell!r}, which this test does not model")
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        plan = root / "tools" / "ci-plan"
+        shutil.copytree(CI_PLAN, plan, ignore=shutil.ignore_patterns("__pycache__"))
+        (plan / "publishing.json").write_text('{"builds-main": true, "static-php": false, "core-yaml-nightly": false}')
+        runner_temp = root / "runner"
+        staged = runner_temp / "station"
+        staged.mkdir(parents=True)
+        archive, sidecar = github.station_names(PUBLISH_SHA)
+        digest = github.hashlib.sha256(b"station archive bytes").hexdigest()
+        (staged / archive).write_bytes(b"station archive bytes")
+        (staged / sidecar).write_bytes(f"{digest}  {archive}\n".encode())
+        bin_dir, state_file = root / "fake-bin", root / "fake-gh-state.json"
+        bin_dir.mkdir()
+        (bin_dir / "gh").write_text(FAKE_GH_SOURCE)
+        (bin_dir / "gh").chmod(0o755)
+        state_file.write_text(json.dumps({
+            "assets": [], "next_id": 1000, "events": [], "posts": [], "calls": [], "fail_upload": [],
+            "lock_post_error": None, "race_once": False, **fake_state}))
+        output, summary, script = root / "output", root / "summary", root / "step.sh"
+        output.touch()
+        summary.touch()
+        script.write_text(step["run"])
+        done = subprocess.run(
+            [*argv, str(script)], cwd=root, capture_output=True, text=True, timeout=120,
+            env={"PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "HOME": folder, **PUBLISH_ENV,
+                 "RUNNER_TEMP": str(runner_temp), "GITHUB_OUTPUT": str(output), "GITHUB_STEP_SUMMARY": str(summary),
+                 "GH_TOKEN": "dummy", "SHA256": digest if sha256 is None else sha256,
+                 "FAKE_GH_STATE": str(state_file)})
+        state = json.loads(state_file.read_text())
+        return {"status": done.returncode, "output": output.read_text(), "log": done.stdout + done.stderr,
+                "fake": state, "digest": digest, "names": sorted(asset["name"] for asset in state["assets"]),
+                "archive": archive, "sidecar": sidecar}
+
+
 class StationWorkflowTests(unittest.TestCase):
     """The Linux Agent Station's main publication (station-linux.yml), its shared build
     (station-linux-build.yml) and ci.yml's pull request and merge group check."""
@@ -4412,6 +4561,65 @@ class StationWorkflowTests(unittest.TestCase):
                 self.assertIn("a" * 40, summary)
                 self.assertIn(stage, summary + out)
                 self.assertIn("::error::", out)
+
+    # ---- the upload step as the runner runs it ------------------------------------------------
+
+    def upload_step(self):
+        return self.steps(self.station()["jobs"]["publish"])["Upload the Linux Station pair to builds-main"]
+
+    def test_the_upload_step_publishes_the_pair_and_outputs_the_verified_digest(self):
+        result = run_upload_step(self.upload_step())
+        self.assertEqual(result["status"], 0, result["log"])
+        self.assertEqual(result["output"].splitlines(), [f"sha256={result['digest']}"])
+        self.assertEqual(result["names"], sorted([result["archive"], result["sidecar"]]))  # and no lock left
+        posts = result["fake"]["posts"]
+        self.assertEqual([(p["input"] != "-", p["outcome"]) for p in posts], [(True, "ok")])
+        self.assertEqual(bytes.fromhex(posts[0]["body"]), b"900-1-publish\n")
+        self.assertEqual(result["fake"]["events"], [
+            ["lock", "900-1-publish"], ["upload", result["archive"]], ["upload", result["sidecar"]],
+            ["delete", github.STATION_LOCK]])
+
+    def test_the_upload_step_survives_a_lost_lock_creation_race(self):
+        result = run_upload_step(self.upload_step(), race_once=True)  # 422 on the first POST, gone on the next list
+        self.assertEqual(result["status"], 0, result["log"])
+        self.assertEqual([p["outcome"] for p in result["fake"]["posts"]], ["422", "ok"])
+        self.assertEqual(result["output"].splitlines(), [f"sha256={result['digest']}"])
+        self.assertEqual(result["names"], sorted([result["archive"], result["sidecar"]]))
+
+    def test_a_failed_publication_fails_the_step_and_outputs_no_digest(self):
+        sidecar = github.station_names(PUBLISH_SHA)[1]
+        cases = {"lock upload 500": {"lock_post_error": "500"}, "lock upload 403": {"lock_post_error": "403"},
+                 "sidecar upload fails": {"fail_upload": [sidecar]}}
+        for case, fake_state in cases.items():
+            with self.subTest(case):
+                result = run_upload_step(self.upload_step(), **fake_state)
+                self.assertNotEqual(result["status"], 0, "tee must not mask the publisher's exit status")
+                self.assertNotIn("sha256=", result["output"])
+                self.assertNotIn(github.STATION_LOCK, result["names"])  # the lock never outlives the run
+        report = self.steps(self.station()["jobs"]["publish"])["Report the failed stage"]
+        self.assertEqual(report["if"], "failure()")
+        status, _, summary, _ = run_step(report["run"], {"GITHUB_SHA": PUBLISH_SHA})
+        self.assertEqual(status, 0)
+        self.assertIn(PUBLISH_SHA, summary)
+        self.assertIn("stage: upload", summary)
+
+    def test_a_digest_other_than_the_staged_archives_publishes_nothing(self):
+        for case, sha256 in (("another digest", "0" * 64), ("empty digest", "")):
+            with self.subTest(case):
+                result = run_upload_step(self.upload_step(), sha256=sha256)
+                self.assertNotEqual(result["status"], 0)
+                self.assertNotIn("sha256=", result["output"])
+                self.assertEqual(result["names"], [])
+                self.assertEqual(result["fake"]["events"], [])
+                self.assertEqual(result["fake"]["posts"], [])
+
+    def test_verification_and_retention_run_only_after_the_job_before_them_succeeded(self):
+        jobs = self.station()["jobs"]
+        self.assertIn("needs.publish.result == 'success'", jobs["verify"]["if"])
+        self.assertIn("publish", as_list(jobs["verify"]["needs"]))
+        self.assertIn("needs.verify.result == 'success'", jobs["prune"]["if"])
+        self.assertIn("verify", as_list(jobs["prune"]["needs"]))
+        self.assertEqual(jobs["verify"]["name"], "Verify Linux Station archive")
 
 
 if __name__ == "__main__":

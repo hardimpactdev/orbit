@@ -773,6 +773,7 @@ class FakeRelease:
         self.next_id = 1000
         self.writes = []
         self.fail_upload = set()  # names whose upload GitHub leaves as `starter`
+        self.lock_bodies = []  # the exact bytes of every accepted lock upload
 
     def add(self, name, data, state="uploaded", label="", created_at="2026-12-16T00:00:00Z"):
         self.next_id += 1
@@ -802,10 +803,17 @@ class FakeRelease:
         if args[:3] == ["api", "--method", "POST"]:
             query = dict(part.split("=", 1) for part in args[5].split("?", 1)[1].split("&"))
             name, label = query["name"], query["label"]
+            # Real `gh api --input -` streams stdin chunked, without a Content-Length, and
+            # uploads.github.com refuses it. Only a file (`--input <path>`) is accepted.
+            source = args[args.index("--input") + 1] if "--input" in args else "-"
+            if source == "-" or input_text is not None:
+                raise subprocess.CalledProcessError(1, "gh", stderr="gh: Bad Content-Length (HTTP 400)")
             if any(row["name"] == name for row in self.rows):
                 raise subprocess.CalledProcessError(1, "gh", stderr="already_exists (HTTP 422)")
+            body = Path(source).read_bytes()
             self.writes.append(("lock", label))
-            self.add(name, input_text.encode(), label=label, created_at=self.now_text)
+            self.lock_bodies.append(body)
+            self.add(name, body, label=label, created_at=self.now_text)
             return "{}"
         raise AssertionError(f"unexpected gh call {args}")
 
@@ -877,6 +885,12 @@ class StationPublisherTests(unittest.TestCase):
         self.assertEqual([w for w in release.writes if w[0] != "lock"],
                          [("upload", self.archive), ("upload", self.sidecar), ("delete", github.STATION_LOCK)])
         self.assertEqual(release.writes[0], ("lock", "900-1-publish"))
+
+    def test_lock_body_is_the_holder_and_one_lf_read_from_a_file(self):
+        release = FakeRelease()
+        folder, _ = self.stage()
+        self.run_publish(release, folder)
+        self.assertEqual(release.lock_bodies, [b"900-1-publish\n"])
 
     def test_complete_matching_pair_is_accepted_without_a_write(self):
         release = FakeRelease()
@@ -1111,6 +1125,283 @@ MAIN_SHA = "7" * 40  # the final main commit
 GROUP_SHA = "6" * 40  # a merge group commit GitHub recorded under another SHA
 RELEASED_TREE = "a1" * 20
 REPO = "hardimpactdev/orbit"
+
+
+FAKE_GH_SOURCE = r'''#!/usr/bin/env python3
+"""A stand-in `gh` for builds-main. State lives in the JSON file named by FAKE_GH_STATE. It models what
+uploads.github.com does: a lock upload must come from a file (`--input <path>`, with a Content-Length);
+`--input -` streams stdin chunked and is refused with HTTP 400."""
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit
+
+STATE = Path(os.environ["FAKE_GH_STATE"])
+state = json.loads(STATE.read_text())
+args = sys.argv[1:]
+state["calls"].append(args)
+
+
+def done(code=0, message=""):
+    STATE.write_text(json.dumps(state))
+    if message:
+        sys.stderr.write(message + "\n")
+    sys.exit(code)
+
+
+def add(name, body, label="", status="uploaded"):
+    state["next_id"] += 1
+    state["assets"].append({"id": state["next_id"], "name": name, "state": status, "label": label, "size": len(body),
+                            "digest": "sha256:" + hashlib.sha256(body).hexdigest(), "body": body.hex(),
+                            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())})
+
+
+def show(value):
+    sys.stdout.write(json.dumps(value))
+    done()
+
+
+if args[:1] == ["api"] and "--method" not in args:
+    path = args[1]
+    if path.endswith("/releases/tags/builds-main"):
+        show({"id": 7})
+    if path.endswith("/releases/7"):
+        show({"id": 7, "upload_url": "https://uploads.github.com/repos/hardimpactdev/orbit/releases/7/assets{?name,label}"})
+    if path.endswith("/releases/7/assets?per_page=100") and args[2:] == ["--paginate", "--slurp"]:
+        show([[{k: v for k, v in asset.items() if k != "body"} for asset in state["assets"]]])
+elif args[:3] == ["api", "--method", "POST"]:
+    if args[3:5] != ["-H", "Content-Type: text/plain"] or len(args) != 8 or args[6] != "--input":
+        done(2, f"fake gh: unexpected POST {args}")
+    url, source = args[5], args[7]
+    if not url.startswith("https://uploads.github.com/repos/hardimpactdev/orbit/releases/7/assets?"):
+        done(2, f"fake gh: unexpected upload URL {url}")
+    query = dict(parse_qsl(urlsplit(url).query))
+    post = {"input": source, "name": query["name"], "label": query["label"]}
+    state["posts"].append(post)
+    if source == "-":
+        post["outcome"] = "400"
+        done(1, "gh: Bad Content-Length (HTTP 400)")
+    body = Path(source).read_bytes()
+    post.update(body=body.hex(), content_length=len(body))
+    if state["race_once"]:
+        state["race_once"] = False
+        post["outcome"] = "422"
+        done(1, "already_exists (HTTP 422)")
+    if any(asset["name"] == query["name"] for asset in state["assets"]):
+        post["outcome"] = "422"
+        done(1, "already_exists (HTTP 422)")
+    if state["lock_post_error"]:
+        post["outcome"] = state["lock_post_error"]
+        done(1, f"gh: lock upload failed (HTTP {state['lock_post_error']})")
+    add(query["name"], body, query["label"])
+    post["outcome"] = "ok"
+    state["events"].append(["lock", query["label"]])
+    show({})
+elif args[:3] == ["api", "--method", "DELETE"]:
+    asset_id = int(args[3].rsplit("/", 1)[1])
+    row = next((asset for asset in state["assets"] if asset["id"] == asset_id), None)
+    if row is None:
+        done(1, "Not Found (HTTP 404)")
+    state["assets"].remove(row)
+    state["events"].append(["delete", row["name"]])
+    done()
+elif args[:3] == ["release", "upload", "builds-main"] and args[3] == "--repo" and len(args) == 6:
+    path = Path(args[5])
+    if any(asset["name"] == path.name for asset in state["assets"]):
+        done(1, "already_exists (HTTP 422)")
+    state["events"].append(["upload", path.name])
+    if path.name in state["fail_upload"]:
+        add(path.name, path.read_bytes(), status="starter")
+        done(1, "connection reset (HTTP 502)")
+    add(path.name, path.read_bytes())
+    done()
+done(2, f"fake gh: unexpected call {args}")
+'''
+
+
+class FakeGh:
+    """The fake `gh` above on a private PATH directory, with its state in a JSON file."""
+
+    def __init__(self, root):
+        self.bin = Path(root) / "fake-bin"
+        self.bin.mkdir()
+        (self.bin / "gh").write_text(FAKE_GH_SOURCE)
+        (self.bin / "gh").chmod(0o755)
+        self.state_file = Path(root) / "fake-gh-state.json"
+        self.state_file.write_text(json.dumps({
+            "assets": [], "next_id": 1000, "events": [], "posts": [], "calls": [], "fail_upload": [],
+            "lock_post_error": None, "race_once": False}))
+
+    def state(self):
+        return json.loads(self.state_file.read_text())
+
+    def edit(self, **changes):
+        self.state_file.write_text(json.dumps({**self.state(), **changes}))
+
+    def add(self, name, body=b"", label="", status="uploaded", age=0):
+        state = self.state()
+        state["next_id"] += 1
+        created = github.time.strftime("%Y-%m-%dT%H:%M:%SZ", github.time.gmtime(github.time.time() - age))
+        state["assets"].append({"id": state["next_id"], "name": name, "state": status, "label": label,
+                                "size": len(body), "digest": "sha256:" + github.hashlib.sha256(body).hexdigest(),
+                                "body": body.hex(), "created_at": created})
+        self.state_file.write_text(json.dumps(state))
+
+    def drop(self, name):
+        state = self.state()
+        state["assets"] = [asset for asset in state["assets"] if asset["name"] != name]
+        self.state_file.write_text(json.dumps(state))
+
+    def names(self):
+        return sorted(asset["name"] for asset in self.state()["assets"])
+
+    def asset(self, name):
+        return next(asset for asset in self.state()["assets"] if asset["name"] == name)
+
+    def environ(self):
+        return {"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "FAKE_GH_STATE": str(self.state_file)}
+
+
+class StationLockCommandTests(unittest.TestCase):
+    """The lock upload and the publisher through the real github.gh -> subprocess boundary, against a
+    fake `gh` executable that refuses `--input -` as uploads.github.com does (HTTP 400)."""
+
+    HOLDER = "900-1-publish"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.tmp = Path(directory.name)
+        self.fake = FakeGh(self.tmp)
+        switches = self.tmp / "publishing.json"
+        switches.write_text('{"builds-main": true, "static-php": false, "core-yaml-nightly": false}')
+        for patcher in (patch.object(github.publishing, "FILE", switches),
+                        patch.dict(os.environ, {**STATION_ENV, **self.fake.environ()})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.sleeps = []
+        sleeper = patch.object(github.time, "sleep", self.sleep)
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
+        self.on_sleep = lambda: None
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.on_sleep()
+
+    def acquire(self, **options):
+        return github.acquire_station_lock("hardimpactdev/orbit", 7, self.HOLDER, **options)
+
+    def stage(self, data=b"station archive bytes"):
+        folder = self.tmp / "stage"
+        folder.mkdir(exist_ok=True)
+        archive, sidecar = github.station_names(STATION_SHA)
+        digest = github.hashlib.sha256(data).hexdigest()
+        (folder / archive).write_bytes(data)
+        (folder / sidecar).write_bytes(github.station_sidecar(digest, archive))
+        return folder, digest
+
+    def test_lock_is_uploaded_from_a_file_with_exactly_the_holder_and_one_lf(self):
+        self.acquire()
+        self.assertEqual(self.fake.names(), [github.STATION_LOCK])
+        lock = self.fake.asset(github.STATION_LOCK)
+        self.assertEqual(lock["label"], self.HOLDER)
+        self.assertEqual(bytes.fromhex(lock["body"]), b"900-1-publish\n")
+        posts = self.fake.state()["posts"]
+        self.assertEqual([(p["input"] != "-", p["outcome"]) for p in posts], [(True, "ok")])  # never `--input -`
+        self.assertEqual(posts[0]["content_length"], len(b"900-1-publish\n"))
+        self.assertEqual((posts[0]["name"], posts[0]["label"]), (github.STATION_LOCK, self.HOLDER))
+        self.assertFalse(Path(posts[0]["input"]).exists(), "the temporary lock file was left behind")
+        self.assertEqual(self.sleeps, [])
+
+    def test_the_lock_upload_names_the_text_upload_to_the_release_assets_url(self):
+        self.acquire()
+        call = next(c for c in self.fake.state()["calls"] if c[:3] == ["api", "--method", "POST"])
+        self.assertEqual(call[3:5], ["-H", "Content-Type: text/plain"])
+        self.assertTrue(call[5].startswith("https://uploads.github.com/repos/hardimpactdev/orbit/releases/7/assets?"))
+        self.assertEqual(call[6], "--input")
+        self.assertNotEqual(call[7], "-")
+
+    def test_a_lost_creation_race_retries_without_waiting(self):
+        self.fake.edit(race_once=True)  # another job created the lock a moment first, then released it
+        self.acquire()
+        posts = self.fake.state()["posts"]
+        self.assertEqual([p["outcome"] for p in posts], ["422", "ok"])
+        self.assertEqual(self.sleeps, [])
+        self.assertEqual(self.fake.asset(github.STATION_LOCK)["label"], self.HOLDER)
+        self.assertFalse(any(Path(p["input"]).exists() for p in posts))
+
+    def test_a_live_lock_of_another_run_is_waited_for_then_taken(self):
+        self.fake.add(github.STATION_LOCK, b"700-2-prune\n", label="700-2-prune")
+        self.on_sleep = lambda: self.fake.drop(github.STATION_LOCK)  # the other run releases it
+        self.acquire()
+        self.assertEqual(self.sleeps, [github.LOCK_POLL_SECONDS])
+        lock = self.fake.asset(github.STATION_LOCK)
+        self.assertEqual((lock["label"], bytes.fromhex(lock["body"])), (self.HOLDER, b"900-1-publish\n"))
+        self.assertEqual(self.fake.state()["events"], [["lock", self.HOLDER]])
+
+    def test_a_live_foreign_lock_times_out_and_is_left_untouched(self):
+        self.fake.add(github.STATION_LOCK, b"700-2-prune\n", label="700-2-prune")
+        with self.assertRaisesRegex(github.StationError, "held the lock"):
+            self.acquire(wait=0)
+        state = self.fake.state()
+        self.assertEqual(state["posts"], [])
+        self.assertEqual(state["events"], [])
+        self.assertEqual(self.fake.asset(github.STATION_LOCK)["label"], "700-2-prune")
+        self.assertEqual(self.sleeps, [])
+
+    def test_a_genuine_upload_error_is_raised_and_not_retried(self):
+        for code in ("500", "403"):
+            with self.subTest(code):
+                self.fake.edit(lock_post_error=code, posts=[], events=[])
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    self.acquire()
+                self.assertIn(f"(HTTP {code})", caught.exception.stderr)
+                self.assertEqual([p["outcome"] for p in self.fake.state()["posts"]], [code])
+                self.assertEqual(self.sleeps, [])
+                self.assertEqual(self.fake.names(), [])
+
+    def test_a_stale_lock_and_our_own_leftover_are_deleted_then_the_lock_is_taken(self):
+        for label, age in (("700-2-prune", github.LOCK_STALE_SECONDS + 600), (self.HOLDER, 0)):
+            with self.subTest(label):
+                self.fake.edit(assets=[], events=[], posts=[])
+                self.fake.add(github.STATION_LOCK, f"{label}\n".encode(), label=label, age=age)
+                self.acquire()
+                self.assertEqual(self.fake.state()["events"], [["delete", github.STATION_LOCK], ["lock", self.HOLDER]])
+                self.assertEqual(self.fake.asset(github.STATION_LOCK)["label"], self.HOLDER)
+                self.assertEqual(self.sleeps, [])
+
+    def test_publish_takes_the_lock_first_uploads_the_pair_and_releases_the_lock(self):
+        folder, digest = self.stage()
+        archive, sidecar = github.station_names(STATION_SHA)
+        self.assertEqual(github.station_publish(folder, STATION_SHA, expected=digest), digest)
+        self.assertEqual(self.fake.state()["events"], [
+            ["lock", self.HOLDER], ["upload", archive], ["upload", sidecar], ["delete", github.STATION_LOCK]])
+        self.assertEqual(self.fake.names(), sorted([archive, sidecar]))
+        self.assertEqual(bytes.fromhex(self.fake.asset(sidecar)["body"]), github.station_sidecar(digest, archive))
+        self.assertEqual([p["outcome"] for p in self.fake.state()["posts"]], ["ok"])
+
+    def test_publish_releases_the_lock_when_an_upload_fails(self):
+        folder, _ = self.stage()
+        archive, sidecar = github.station_names(STATION_SHA)
+        self.fake.edit(fail_upload=[sidecar])
+        with self.assertRaises(subprocess.CalledProcessError):
+            github.station_publish(folder, STATION_SHA)
+        events = self.fake.state()["events"]
+        self.assertEqual(events[0], ["lock", self.HOLDER])
+        self.assertEqual(events[-1], ["delete", github.STATION_LOCK])
+        self.assertNotIn(github.STATION_LOCK, self.fake.names())
+
+    def test_publish_stops_when_the_lock_cannot_be_created(self):
+        folder, _ = self.stage()
+        self.fake.edit(lock_post_error="500")
+        with self.assertRaises(subprocess.CalledProcessError):
+            github.station_publish(folder, STATION_SHA)
+        self.assertEqual(self.fake.state()["events"], [])
+        self.assertEqual(self.fake.names(), [])
 
 
 class FakeQueue:

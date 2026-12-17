@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote, urlencode
 
@@ -695,6 +696,18 @@ def lock_age(asset, now):
     return now - stamp
 
 
+def create_lock_asset(release_id, holder):
+    """Upload the lock asset, labelled and holding `holder` and one LF.
+
+    The body goes through a file: `gh api --input -` streams stdin without a Content-Length, and
+    uploads.github.com refuses that upload (HTTP 400 Bad Content-Length)."""
+    with tempfile.TemporaryDirectory() as folder:
+        body = Path(folder) / STATION_LOCK
+        body.write_bytes(f"{holder}\n".encode())
+        gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
+           upload_url(release_id, STATION_LOCK, holder), "--input", str(body))
+
+
 def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sleep=None, now=None):
     """Hold the Station mutation lock, waiting for another run's job to release it."""
     sleep, now = sleep or time.sleep, now or time.time
@@ -705,8 +718,7 @@ def acquire_station_lock(repo, release_id, holder, *, wait=LOCK_WAIT_SECONDS, sl
         lock = next((a for a in assets(release_id) if a.get("name") == STATION_LOCK), None)
         if lock is None:
             try:
-                gh("api", "--method", "POST", "-H", "Content-Type: text/plain",
-                   upload_url(release_id, STATION_LOCK, holder), "--input", "-", input_text=f"{holder}\n")
+                create_lock_asset(release_id, holder)
                 return
             except subprocess.CalledProcessError as error:
                 if "(HTTP 422)" not in error.stderr:

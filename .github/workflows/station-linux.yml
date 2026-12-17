@@ -173,7 +173,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA256: ${{ needs.build.outputs.sha256 }}
-        run: python3 tools/ci-plan/github.py station-publish "$RUNNER_TEMP/station" "$GITHUB_SHA" --sha256 "$SHA256" | tee -a "$GITHUB_OUTPUT"
+        # bash with pipefail: the publisher's own exit status decides the step, never tee's. The
+        # output is the verified digest only after the publisher confirmed it.
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 tools/ci-plan/github.py station-publish "$RUNNER_TEMP/station" "$GITHUB_SHA" --sha256 "$SHA256" | tee "$RUNNER_TEMP/published"
+          if [[ ! "$SHA256" =~ ^[0-9a-f]{64}$ ]] || ! grep -qx "sha256=$SHA256" "$RUNNER_TEMP/published"; then
+            echo "::error::station-publish did not confirm the verified sha256 '$SHA256'"
+            exit 1
+          fi
+          echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
       - name: Report the failed stage
         if: failure()
         run: |
