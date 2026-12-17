@@ -21,10 +21,10 @@
 //!   or fleet release automation.
 
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use orbit_gateway_core::db::{
     self, Operation,
     activities::{self, NewActivity},
@@ -61,6 +61,20 @@ const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
 /// webhook-driven release automation.
 pub(crate) const INSPECT_RETRY_BACKOFF: Duration = Duration::from_secs(60);
 
+/// Minimum coalescing cooldown after the last successful Polar iOS delivery (15 minutes).
+///
+/// First-ever installs (no prior succeeded `macos.polar_release` operation) skip this cooldown
+/// and proceed after [`POLAR_BURST_DEBOUNCE`].
+pub(crate) const POLAR_DELIVERY_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
+/// Burst debounce window after first observing a brand-new verified Polar commit before starting
+/// the heavy Xcode build on `nick` (2 minutes).
+pub(crate) const POLAR_BURST_DEBOUNCE: Duration = Duration::from_secs(2 * 60);
+
+/// Maximum cumulative burst-debounce wait before admitting the latest verified commit even under
+/// continuous back-to-back merges (6 minutes).
+pub(crate) const POLAR_BURST_DEBOUNCE_MAX_WAIT: Duration = Duration::from_secs(6 * 60);
+
 /// Error code settled when a strictly newer verified Polar commit supersedes an open older one.
 pub(crate) const ERROR_SUPERSEDED: &str = "polar.superseded";
 
@@ -87,6 +101,108 @@ static POLAR_WAKE: OnceLock<Arc<Notify>> = OnceLock::new();
 
 pub(crate) fn polar_wake() -> &'static Arc<Notify> {
     POLAR_WAKE.get_or_init(|| Arc::new(Notify::new()))
+}
+
+/// Process-local burst-debounce tracker shared by background [`reconcile`] calls.
+static POLAR_DEBOUNCE: OnceLock<Mutex<PolarDebounceState>> = OnceLock::new();
+
+fn global_debounce_state() -> &'static Mutex<PolarDebounceState> {
+    POLAR_DEBOUNCE.get_or_init(|| Mutex::new(PolarDebounceState::default()))
+}
+
+/// Coalescing timing controls for automated Polar iOS delivery admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PolarDeliveryTiming {
+    /// Minimum cooldown after the last successful Polar delivery before starting a newer build.
+    pub cooldown: Duration,
+    /// Burst debounce window after observing a brand-new verified Polar commit before starting
+    /// the Xcode build on `nick`.
+    pub burst_debounce: Duration,
+    /// Upper bound on cumulative burst-debounce resets so continuous merges cannot starve Polar
+    /// delivery forever.
+    pub burst_debounce_max_wait: Duration,
+}
+
+impl Default for PolarDeliveryTiming {
+    fn default() -> Self {
+        Self {
+            cooldown: POLAR_DELIVERY_COOLDOWN,
+            burst_debounce: POLAR_BURST_DEBOUNCE,
+            burst_debounce_max_wait: POLAR_BURST_DEBOUNCE_MAX_WAIT,
+        }
+    }
+}
+
+/// In-memory burst-debounce state tracking the current contiguous burst of un-admitted Polar commits.
+#[derive(Debug, Default)]
+pub(crate) struct PolarDebounceState {
+    burst_started_at: Option<tokio::time::Instant>,
+    pending_commit: Option<String>,
+    commit_first_seen_at: Option<tokio::time::Instant>,
+}
+
+impl PolarDebounceState {
+    /// Records observation of `commit` at `now` and returns the debounce deadline if admission
+    /// should still wait for burst settling, or `None` once the debounce or max-wait cap elapsed.
+    fn observe(
+        &mut self,
+        commit: &str,
+        now: tokio::time::Instant,
+        timing: PolarDeliveryTiming,
+    ) -> Option<tokio::time::Instant> {
+        if timing.burst_debounce.is_zero() {
+            return None;
+        }
+        let burst_start = *self.burst_started_at.get_or_insert(now);
+        let commit_seen = if self.pending_commit.as_deref() == Some(commit) {
+            *self.commit_first_seen_at.get_or_insert(now)
+        } else {
+            self.pending_commit = Some(commit.to_owned());
+            self.commit_first_seen_at = Some(now);
+            now
+        };
+        let deadline = match (
+            commit_seen.checked_add(timing.burst_debounce),
+            burst_start.checked_add(timing.burst_debounce_max_wait),
+        ) {
+            (Some(c), Some(m)) => c.min(m),
+            (Some(c), None) => c,
+            (None, Some(m)) => m,
+            (None, None) => return None,
+        };
+        (now < deadline).then_some(deadline)
+    }
+
+    fn clear(&mut self) {
+        self.burst_started_at = None;
+        self.pending_commit = None;
+        self.commit_first_seen_at = None;
+    }
+}
+
+/// Options controlling Polar reconciliation timing, test clocks, and explicit `force` bypass.
+#[derive(Debug, Default)]
+pub(crate) struct PolarReconcileOptions<'a> {
+    pub timing: PolarDeliveryTiming,
+    /// When `true`, bypasses both the 15-minute cooldown and 2-minute burst debounce immediately.
+    pub force: bool,
+    /// Fixed UTC clock for deterministic tests; `None` samples `Utc::now()`.
+    pub now_utc: Option<DateTime<Utc>>,
+    /// Fixed monotonic instant for deterministic tests; `None` samples `tokio::time::Instant::now()`.
+    pub now_instant: Option<tokio::time::Instant>,
+    /// Optional isolated burst-debounce tracker for deterministic tests; `None` uses the
+    /// process-wide [`POLAR_DEBOUNCE`] tracker.
+    pub debounce_state: Option<&'a Mutex<PolarDebounceState>>,
+}
+
+impl PolarReconcileOptions<'_> {
+    fn current_utc(&self) -> DateTime<Utc> {
+        self.now_utc.unwrap_or_else(Utc::now)
+    }
+
+    fn current_instant(&self) -> tokio::time::Instant {
+        self.now_instant.unwrap_or_else(tokio::time::Instant::now)
+    }
 }
 
 /// Exclusive in-process lock key held ONLY while a Polar order is actively dispatched to `nick`.
@@ -344,7 +460,8 @@ pub(crate) enum PolarReconcileOutcome {
     Idle,
     /// Admitted and started a durable background `macos.polar_release` Operation.
     Started(Uuid),
-    /// GitHub inspection failed transiently; recheck no later than `deadline`.
+    /// GitHub inspection failed transiently or Polar delivery is deferred inside its coalescing
+    /// cooldown/debounce window; recheck no later than `deadline`.
     RetryAfter(tokio::time::Instant),
 }
 
@@ -352,11 +469,39 @@ pub(crate) enum PolarReconcileOutcome {
 /// automation loop without ever blocking Gateway releases, fleet rollouts, or `mini` signing.
 ///
 /// Admits at most one durable `macos.polar_release` Operation per `auto:commander-ios-arm64:<commit>`
-/// and spawns its background recovery/delivery loop.
+/// and spawns its background recovery/delivery loop. Pass `force = true` from explicit manual
+/// flush helpers to bypass both the 15-minute post-delivery cooldown and 2-minute burst debounce.
 pub(crate) async fn reconcile<G, GF>(
     gateway: &AppState,
     target_agent_sha: Option<&str>,
     inspection: &PolarInspection,
+    force: bool,
+    gate_open: G,
+) -> db::Result<PolarReconcileOutcome>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+{
+    reconcile_with_options(
+        gateway,
+        target_agent_sha,
+        inspection,
+        &PolarReconcileOptions {
+            force,
+            ..PolarReconcileOptions::default()
+        },
+        gate_open,
+    )
+    .await
+}
+
+/// Reconciles Polar delivery with injectable timing, clocks, and debounce state for deterministic
+/// tests and manual flush overrides.
+pub(crate) async fn reconcile_with_options<G, GF>(
+    gateway: &AppState,
+    target_agent_sha: Option<&str>,
+    inspection: &PolarInspection,
+    options: &PolarReconcileOptions<'_>,
     mut gate_open: G,
 ) -> db::Result<PolarReconcileOutcome>
 where
@@ -367,9 +512,22 @@ where
         return Ok(PolarReconcileOutcome::Idle);
     }
 
+    let debounce: &Mutex<PolarDebounceState> = match options.debounce_state {
+        Some(state) => state,
+        None => global_debounce_state(),
+    };
+    let clear_debounce = || {
+        let mut state = debounce.lock().unwrap_or_else(|e| e.into_inner());
+        state.clear();
+    };
+
     let candidate = match &inspection.discovery {
-        PolarDiscovery::None => return Ok(PolarReconcileOutcome::Idle),
+        PolarDiscovery::None => {
+            clear_debounce();
+            return Ok(PolarReconcileOutcome::Idle);
+        }
         PolarDiscovery::Rejected(err) => {
+            clear_debounce();
             record_rejection_if_new(err).await?;
             return Ok(PolarReconcileOutcome::Idle);
         }
@@ -397,6 +555,7 @@ where
     if let Some(existing) =
         idb::find(&hub.idempotency_scope, action::MACOS_POLAR_RELEASE, &key).await?
     {
+        clear_debounce();
         if let Some(op) = db::get_operation(existing.operation_id).await?
             && op.status.is_open()
         {
@@ -408,6 +567,7 @@ where
     if let Some(newer) =
         newer_or_equal_delivered_on_main(inspection, &candidate.source_commit).await?
     {
+        clear_debounce();
         record_audit_if_new(
             candidate,
             &key,
@@ -459,6 +619,42 @@ where
             }
         };
 
+    // If an older Polar operation is already open, wake it immediately so it revalidates and
+    // yields cleanly before `deliver` rather than deferring the supersession signal.
+    if open_polar_operation().await?.is_some() {
+        polar_wake().notify_one();
+        return Ok(PolarReconcileOutcome::Idle);
+    }
+
+    // Apply 15-minute post-delivery cooldown and 2-minute burst debounce (with max-wait cap)
+    // unless `force` is set.
+    if !options.force {
+        let now_utc = options.current_utc();
+        let now_instant = options.current_instant();
+        let cooldown_wait =
+            polar_cooldown_deadline(now_utc, now_instant, options.timing.cooldown).await?;
+        let debounce_wait = {
+            let mut state = debounce.lock().unwrap_or_else(|e| e.into_inner());
+            state.observe(&candidate.source_commit, now_instant, options.timing)
+        };
+        let wait_until = match (cooldown_wait, debounce_wait) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(deadline) = wait_until {
+            tracing::debug!(
+                commit = %candidate.source_commit,
+                cooldown_active = cooldown_wait.is_some(),
+                debounce_active = debounce_wait.is_some(),
+                wait_secs = deadline.saturating_duration_since(now_instant).as_secs(),
+                "deferring Polar iOS release inside coalescing cooldown/debounce window"
+            );
+            return Ok(PolarReconcileOutcome::RetryAfter(deadline));
+        }
+    }
+
     if !gate_open().await? {
         return Ok(PolarReconcileOutcome::Idle);
     }
@@ -466,6 +662,7 @@ where
     let input_json = serde_json::to_value(&input)
         .map_err(|err| laravel::Error::msg(format!("serialize PolarOperationInput: {err}")))?;
     let fingerprint = format!("polar:{}", candidate.source_commit);
+    let admit_now = options.current_utc();
 
     let admitted = db::transaction(async |_| {
         if idb::find(&hub.idempotency_scope, action::MACOS_POLAR_RELEASE, &key)
@@ -494,7 +691,7 @@ where
                 secret_verifier: None,
                 operation_id: op.id,
             },
-            Utc::now(),
+            admit_now,
         )
         .await?;
         Ok(AdmissionOutcome::Admitted(Box::new(op)))
@@ -502,13 +699,17 @@ where
     .await?;
 
     match admitted {
-        AdmissionOutcome::AlreadyExists => Ok(PolarReconcileOutcome::Idle),
+        AdmissionOutcome::AlreadyExists => {
+            clear_debounce();
+            Ok(PolarReconcileOutcome::Idle)
+        }
         AdmissionOutcome::OtherOpen => {
             // Wake the currently open older Polar operation so it revalidates and yields cleanly.
             polar_wake().notify_one();
             Ok(PolarReconcileOutcome::Idle)
         }
         AdmissionOutcome::Admitted(op) => {
+            clear_debounce();
             let op = *op;
             let op_id = op.id;
             operations::run(gateway, op, move |state| {
@@ -1502,6 +1703,57 @@ async fn open_polar_operation() -> db::Result<Option<Uuid>> {
     .scalar()
     .await?;
     Ok(id.and_then(|s| s.parse().ok()))
+}
+
+/// Returns the settlement timestamp of the most recent succeeded `macos.polar_release` operation,
+/// or `None` when Polar has never been delivered yet.
+async fn last_successful_polar_delivery_at() -> db::Result<Option<DateTime<Utc>>> {
+    let row = db::sql(
+        "SELECT COALESCE(finished_at, created_at)
+         FROM operations
+         WHERE kind = ?1 AND status = 'succeeded'
+         ORDER BY COALESCE(finished_at, created_at) DESC, rowid DESC
+         LIMIT 1",
+    )?
+    .bind(kinds::MACOS_POLAR_RELEASE)
+    .select_one()
+    .await?;
+    match row {
+        Some(row) => db::opt_time(&row, 0),
+        None => Ok(None),
+    }
+}
+
+/// Computes the monotonic deadline until the post-delivery Polar cooldown expires, or `None` when
+/// no prior delivery exists, the stored `delivered_at` is skewed into the future
+/// (`now_utc < delivered_at`), or the cooldown has already elapsed.
+async fn polar_cooldown_deadline(
+    now_utc: DateTime<Utc>,
+    now_instant: tokio::time::Instant,
+    cooldown: Duration,
+) -> db::Result<Option<tokio::time::Instant>> {
+    if cooldown.is_zero() {
+        return Ok(None);
+    }
+    let Some(delivered_at) = last_successful_polar_delivery_at().await? else {
+        return Ok(None);
+    };
+    if now_utc < delivered_at {
+        return Ok(None);
+    }
+    let Some(cooldown_delta) = TimeDelta::from_std(cooldown).ok() else {
+        return Ok(None);
+    };
+    let elapsed = now_utc - delivered_at;
+    if elapsed >= cooldown_delta {
+        return Ok(None);
+    }
+    let Some(remaining) = (cooldown_delta - elapsed).to_std().ok() else {
+        return Ok(None);
+    };
+    Ok((!remaining.is_zero())
+        .then(|| now_instant.checked_add(remaining))
+        .flatten())
 }
 
 /// Returns a previously succeeded Polar commit if it equals or descends from `candidate_commit` on

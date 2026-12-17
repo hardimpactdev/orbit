@@ -35,9 +35,13 @@ use crate::gateway_release::polar::polar_lock_key;
 
 const COMMIT_V1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const COMMIT_V2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const COMMIT_V3: &str = "cccccccccccccccccccccccccccccccccccccccc";
+const COMMIT_V4: &str = "dddddddddddddddddddddddddddddddddddddddd";
 const AGENT_COMMIT: &str = "2222222222222222222222222222222222222222";
 const ARCHIVE_SHA_V1: &str = "11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff";
 const ARCHIVE_SHA_V2: &str = "223344556677889900aabbccddeeff00112233445566778899aabbccddeeff11";
+const ARCHIVE_SHA_V3: &str = "44556677889900aabbccddeeff00112233445566778899aabbccddeeff112233";
+const ARCHIVE_SHA_V4: &str = "556677889900aabbccddeeff00112233445566778899aabbccddeeff11223344";
 const CEF_SHA: &str = "3344556677889900aabbccddeeff00112233445566778899aabbccddeeff1122";
 const S3_HOST: &str = "nl-ams1.upcloudobjects.com";
 const S3_ENDPOINT: &str = "https://nl-ams1.upcloudobjects.com";
@@ -50,6 +54,8 @@ fn test_opts(now: DateTime<Utc>) -> ReconcileOptions<'static> {
         local_storage_root: None,
         prune_on_shift: false,
         fetch_manifest_fallback: false,
+        cooldown: APP_DELIVERY_COOLDOWN,
+        force: false,
     }
 }
 
@@ -342,12 +348,25 @@ async fn delivers_skips_converged_and_tracks_previous_revision_on_upgrade(app: A
     assert!(r2.installed.is_empty());
     assert_eq!(seen_orders.lock().expect("lock").len(), 1);
 
-    // Pass 3: Publish V2 and reconcile -> upgrades nick and shifts V1 into `previous_revision`!
-    let t2 = t0 + TimeDelta::minutes(5);
-    publish_commander_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t2).await;
+    // Pass 3: Publish V2 within 15m cooldown -> deferred cleanly; after 15m -> upgrades nick and
+    // shifts V1 into `previous_revision`!
+    let t_early = t0 + TimeDelta::minutes(5);
+    publish_commander_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t_early).await;
 
+    let r_early = reconcile_with_options(&gateway, &test_opts(t_early)).await;
+    assert_eq!(r_early.cooldown_deferred, vec![POLAR_HOST]);
+    assert_eq!(
+        r_early.next_cooldown_wake,
+        Some(Duration::from_secs(10 * 60))
+    );
+    assert!(r_early.installed.is_empty());
+    assert_eq!(seen_orders.lock().expect("lock").len(), 1);
+
+    let t2 = t0 + TimeDelta::minutes(15);
     let r3 = reconcile_with_options(&gateway, &test_opts(t2)).await;
     assert_eq!(r3.installed, vec![POLAR_HOST]);
+    assert!(r3.cooldown_deferred.is_empty());
+    assert!(r3.next_cooldown_wake.is_none());
     assert_eq!(seen_orders.lock().expect("lock").len(), 2);
 
     let ledger_v2 = macos_app_deliveries::get(POLAR_HOST, "commander")
@@ -897,9 +916,29 @@ async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publica
     );
     assert_eq!(seen_orders.lock().expect("lock").len(), 2);
 
-    // Pass 3: Publish Station V2 -> upgrades both Macs and shifts V1 into previous_revision.
-    let t2 = t0 + TimeDelta::minutes(5);
-    publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 21_000_000, t2, true).await;
+    // Pass 3: Publish Station V2 inside cooldown -> deferred; after 15m -> upgrades both Macs and
+    // shifts V1 into previous_revision.
+    let t_early = t0 + TimeDelta::minutes(5);
+    publish_station_release(
+        COMMIT_V2,
+        "0.8.2",
+        ARCHIVE_SHA_V2,
+        21_000_000,
+        t_early,
+        true,
+    )
+    .await;
+    let r_early = reconcile_with_options(&gateway, &test_opts(t_early)).await;
+    assert_eq!(
+        r_early.apps[&ApprovedMacApp::Station].cooldown_deferred,
+        vec![POLAR_HOST, SIGNING_HOST]
+    );
+    assert_eq!(
+        r_early.next_cooldown_wake,
+        Some(Duration::from_secs(10 * 60))
+    );
+
+    let t2 = t0 + TimeDelta::minutes(15);
     let r3 = reconcile_with_options(&gateway, &test_opts(t2)).await;
     assert_eq!(
         r3.apps[&ApprovedMacApp::Station].installed,
@@ -1034,4 +1073,389 @@ fn extract_meta_from_json_rejects_cef_binding_on_station() {
         extract_meta_from_json(ApprovedMacApp::Station, &station_with_cef).is_none(),
         "Station metadata with signed_cef_runtime must be rejected"
     );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn cooldown_coalesces_intermediate_commits_and_jumps_straight_to_latest_after_15m(
+    app: Application,
+) {
+    let installed_commits: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let installed_c = Arc::clone(&installed_commits);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        let prev = if order.source_commit == COMMIT_V1 {
+            None
+        } else {
+            Some(COMMIT_V1)
+        };
+        installed_c
+            .lock()
+            .expect("lock")
+            .push(order.source_commit.clone());
+        Ok(ok_install_receipt(&order, prev))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    // First-ever install (`installed_at.is_none()`) bypasses cooldown immediately!
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert_eq!(r1.installed, vec![POLAR_HOST]);
+    assert!(r1.cooldown_deferred.is_empty());
+    assert!(r1.next_cooldown_wake.is_none());
+
+    // Publish V2 at +3m, V3 at +8m, V4 at +12m inside the 15-minute cooldown window.
+    let t_v2 = t0 + TimeDelta::minutes(3);
+    publish_commander_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t_v2).await;
+    let r_v2 = reconcile_with_options(&gateway, &test_opts(t_v2)).await;
+    assert!(r_v2.installed.is_empty());
+    assert_eq!(r_v2.cooldown_deferred, vec![POLAR_HOST]);
+    assert_eq!(r_v2.next_cooldown_wake, Some(Duration::from_secs(12 * 60)));
+
+    let t_v3 = t0 + TimeDelta::minutes(8);
+    publish_commander_release(COMMIT_V3, "0.9.3", ARCHIVE_SHA_V3, 52_000_000, t_v3).await;
+    let r_v3 = reconcile_with_options(&gateway, &test_opts(t_v3)).await;
+    assert!(r_v3.installed.is_empty());
+    assert_eq!(r_v3.cooldown_deferred, vec![POLAR_HOST]);
+    assert_eq!(r_v3.next_cooldown_wake, Some(Duration::from_secs(7 * 60)));
+
+    let t_v4 = t0 + TimeDelta::minutes(12);
+    publish_commander_release(COMMIT_V4, "0.9.4", ARCHIVE_SHA_V4, 53_000_000, t_v4).await;
+    let r_v4 = reconcile_with_options(&gateway, &test_opts(t_v4)).await;
+    assert!(r_v4.installed.is_empty());
+    assert_eq!(r_v4.cooldown_deferred, vec![POLAR_HOST]);
+    assert_eq!(r_v4.next_cooldown_wake, Some(Duration::from_secs(3 * 60)));
+
+    // Verify ledger was NOT mutated into failure/busy and zero attempts were burned.
+    let mid_row = macos_app_deliveries::get(POLAR_HOST, "commander")
+        .await
+        .unwrap()
+        .expect("ledger row");
+    assert_eq!(mid_row.status, DeliveryStatus::Installed);
+    assert_eq!(mid_row.installed_revision.as_deref(), Some(COMMIT_V1));
+    assert_eq!(mid_row.attempts, 0);
+    assert!(mid_row.last_error.is_none());
+
+    // Exactly at +15m, cooldown expires and jumps straight from V1 -> V4 (skipping V2 & V3)!
+    let t_ready = t0 + TimeDelta::minutes(15);
+    let r_ready = reconcile_with_options(&gateway, &test_opts(t_ready)).await;
+    assert_eq!(r_ready.installed, vec![POLAR_HOST]);
+    assert!(r_ready.cooldown_deferred.is_empty());
+    assert!(r_ready.next_cooldown_wake.is_none());
+
+    assert_eq!(
+        *installed_commits.lock().expect("lock"),
+        vec![COMMIT_V1.to_owned(), COMMIT_V4.to_owned()],
+        "must skip intermediate V2 and V3 and jump straight to latest V4"
+    );
+    let final_row = macos_app_deliveries::get(POLAR_HOST, "commander")
+        .await
+        .unwrap()
+        .expect("ledger row");
+    assert_eq!(final_row.status, DeliveryStatus::Installed);
+    assert_eq!(final_row.installed_revision.as_deref(), Some(COMMIT_V4));
+    assert_eq!(final_row.previous_revision.as_deref(), Some(COMMIT_V1));
+    assert_eq!(final_row.attempts, 0);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn cooldown_is_independent_per_node_and_app_and_tracks_shortest_wake(app: Application) {
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    // Install Commander V1 on nick at t0.
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    let r0 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert_eq!(
+        r0.apps[&ApprovedMacApp::Commander].installed,
+        vec![POLAR_HOST]
+    );
+
+    // At t0 + 5m: enroll mini (first-ever Commander install) AND publish Station V1 (first-ever
+    // Station install on both Macs). Neither may be delayed by nick's Commander cooldown!
+    let t1 = t0 + TimeDelta::minutes(5);
+    setup_macos_node(
+        &gateway,
+        &agent,
+        SIGNING_HOST,
+        "10.44.0.11",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    publish_station_release(COMMIT_V1, "0.8.1", ARCHIVE_SHA_V1, 20_000_000, t1, true).await;
+    let r1 = reconcile_with_options(&gateway, &test_opts(t1)).await;
+    assert_eq!(
+        r1.apps[&ApprovedMacApp::Commander].installed,
+        vec![SIGNING_HOST]
+    );
+    assert_eq!(
+        r1.apps[&ApprovedMacApp::Commander].skipped_up_to_date,
+        vec![POLAR_HOST]
+    );
+    assert_eq!(
+        r1.apps[&ApprovedMacApp::Station].installed,
+        vec![POLAR_HOST, SIGNING_HOST]
+    );
+
+    // At t0 + 10m: publish Commander V2 and Station V2.
+    // - nick/commander installed at t0      -> 5m remaining
+    // - mini/commander installed at t0 + 5m -> 10m remaining
+    // - nick/station   installed at t0 + 5m -> 10m remaining
+    // - mini/station   installed at t0 + 5m -> 10m remaining
+    // Shortest wake across all deferred (node, app) pairs MUST be 5m!
+    let t2 = t0 + TimeDelta::minutes(10);
+    publish_commander_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t2).await;
+    publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 21_000_000, t2, true).await;
+    let r2 = reconcile_with_options(&gateway, &test_opts(t2)).await;
+    assert!(r2.installed.is_empty());
+    assert_eq!(
+        r2.apps[&ApprovedMacApp::Commander].cooldown_deferred,
+        vec![POLAR_HOST, SIGNING_HOST]
+    );
+    assert_eq!(
+        r2.apps[&ApprovedMacApp::Commander].next_cooldown_wake,
+        Some(Duration::from_secs(5 * 60))
+    );
+    assert_eq!(
+        r2.apps[&ApprovedMacApp::Station].cooldown_deferred,
+        vec![POLAR_HOST, SIGNING_HOST]
+    );
+    assert_eq!(
+        r2.apps[&ApprovedMacApp::Station].next_cooldown_wake,
+        Some(Duration::from_secs(10 * 60))
+    );
+    assert_eq!(r2.next_cooldown_wake, Some(Duration::from_secs(5 * 60)));
+
+    // At t0 + 15m: nick/commander upgrades while mini/commander and both Station installs remain
+    // deferred for 5 more minutes!
+    let t3 = t0 + TimeDelta::minutes(15);
+    let r3 = reconcile_with_options(&gateway, &test_opts(t3)).await;
+    assert_eq!(
+        r3.apps[&ApprovedMacApp::Commander].installed,
+        vec![POLAR_HOST]
+    );
+    assert_eq!(
+        r3.apps[&ApprovedMacApp::Commander].cooldown_deferred,
+        vec![SIGNING_HOST]
+    );
+    assert_eq!(
+        r3.apps[&ApprovedMacApp::Station].cooldown_deferred,
+        vec![POLAR_HOST, SIGNING_HOST]
+    );
+    assert_eq!(r3.next_cooldown_wake, Some(Duration::from_secs(5 * 60)));
+
+    // At t0 + 20m: remaining (node, app) pairs converge cleanly!
+    let t4 = t0 + TimeDelta::minutes(20);
+    let r4 = reconcile_with_options(&gateway, &test_opts(t4)).await;
+    assert_eq!(
+        r4.apps[&ApprovedMacApp::Commander].installed,
+        vec![SIGNING_HOST]
+    );
+    assert_eq!(
+        r4.apps[&ApprovedMacApp::Station].installed,
+        vec![POLAR_HOST, SIGNING_HOST]
+    );
+    assert!(r4.next_cooldown_wake.is_none());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn force_override_bypasses_app_delivery_cooldown_immediately(app: Application) {
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert_eq!(r1.installed, vec![POLAR_HOST]);
+
+    // Publish hotfix V2 only 1 minute later.
+    let t_hotfix = t0 + TimeDelta::minutes(1);
+    publish_commander_release(COMMIT_V2, "0.9.2", ARCHIVE_SHA_V2, 51_000_000, t_hotfix).await;
+
+    // Normal reconcile defers with 14m remaining.
+    let r_normal = reconcile_with_options(&gateway, &test_opts(t_hotfix)).await;
+    assert_eq!(r_normal.cooldown_deferred, vec![POLAR_HOST]);
+    assert_eq!(
+        r_normal.next_cooldown_wake,
+        Some(Duration::from_secs(14 * 60))
+    );
+
+    // Forced reconcile bypasses cooldown immediately!
+    let mut forced_opts = test_opts(t_hotfix);
+    forced_opts.force = true;
+    let r_forced = reconcile_with_options(&gateway, &forced_opts).await;
+    assert_eq!(r_forced.installed, vec![POLAR_HOST]);
+    assert!(r_forced.cooldown_deferred.is_empty());
+    assert!(r_forced.next_cooldown_wake.is_none());
+
+    let row = macos_app_deliveries::get(POLAR_HOST, "commander")
+        .await
+        .unwrap()
+        .expect("row");
+    assert_eq!(row.installed_revision.as_deref(), Some(COMMIT_V2));
+    assert_eq!(row.previous_revision.as_deref(), Some(COMMIT_V1));
+}
+
+#[tokio::test]
+async fn single_flight_coalescer_wakes_on_cooldown_expiry_and_preserves_force_override() {
+    tokio::time::pause();
+    let coalescer = Arc::new(SingleFlightCoalescer::new());
+
+    // 1. Cooldown sleep expiry triggers an automatic follow-up pass without dropping wakes.
+    assert!(coalescer.try_enter_with_force(false));
+    let worker_c = Arc::clone(&coalescer);
+    let pass_flags: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+    let flags_c = Arc::clone(&pass_flags);
+    let parked = Arc::new(Notify::new());
+    let parked_c = Arc::clone(&parked);
+
+    let handle = tokio::spawn(async move {
+        let mut pass = 0u32;
+        loop {
+            let force = worker_c.begin_pass();
+            flags_c.lock().expect("lock").push(force);
+            pass += 1;
+
+            let next_cooldown = match pass {
+                // Pass 1: parks on a 15-minute cooldown; will wake on sleep expiry.
+                1 => Some(Duration::from_secs(15 * 60)),
+                // Pass 2: parks on a 15-minute cooldown; external `force: true` trigger wakes it early!
+                2 => Some(Duration::from_secs(15 * 60)),
+                // Pass 3: forced pass succeeds, no further cooldown.
+                _ => None,
+            };
+
+            if let Some(remaining) = next_cooldown {
+                let rerun_notified = worker_c.notified();
+                tokio::pin!(rerun_notified);
+                rerun_notified.as_mut().enable();
+                if !worker_c.rerun_requested() {
+                    parked_c.notify_one();
+                    tokio::select! {
+                        () = tokio::time::sleep(remaining) => {
+                            worker_c.request_rerun();
+                        }
+                        () = &mut rerun_notified => {}
+                    }
+                }
+            }
+
+            if !worker_c.should_continue_or_release() {
+                break;
+            }
+        }
+    });
+
+    // Wait deterministically until Pass 1 is parked in `tokio::select!`.
+    parked.notified().await;
+    assert_eq!(*pass_flags.lock().expect("lock"), vec![false]);
+
+    // Advance paused clock past 15 minutes -> Pass 1's sleep expires -> Pass 2 runs and parks.
+    tokio::time::advance(Duration::from_secs(15 * 60) + Duration::from_millis(1)).await;
+    parked.notified().await;
+    assert_eq!(*pass_flags.lock().expect("lock"), vec![false, false]);
+
+    // Trigger an urgent forced flush while Pass 2 is parked -> wakes immediately with `force = true`!
+    assert!(
+        !coalescer.try_enter_with_force(true),
+        "must coalesce into active worker without spawning a second loop"
+    );
+    handle.await.expect("worker exits cleanly");
+    assert_eq!(
+        *pass_flags.lock().expect("lock"),
+        vec![false, false, true],
+        "pass 3 must observe force = true from the coalesced wake"
+    );
+
+    // Slot is cleanly released after exit.
+    assert!(coalescer.try_enter_with_force(true));
+    assert!(coalescer.begin_pass());
+    assert!(!coalescer.should_continue_or_release());
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn future_skewed_installed_at_treats_cooldown_as_expired(app: Application) {
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    let skewed_future = t0 + TimeDelta::hours(2);
+    configure_s3_storage().await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    // Install V1 with a future-skewed wall clock (simulating NTP/RTC stepping backward later).
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    let r1 = reconcile_with_options(&gateway, &test_opts(skewed_future)).await;
+    assert_eq!(r1.installed, vec![POLAR_HOST]);
+
+    // Publish V2 and reconcile at `t0` (`now < installed_at`): cooldown MUST be treated as
+    // expired rather than stalling for 2h + 15m!
+    publish_commander_release(
+        COMMIT_V2,
+        "0.9.2",
+        ARCHIVE_SHA_V2,
+        51_000_000,
+        t0 + TimeDelta::seconds(10),
+    )
+    .await;
+    let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(10))).await;
+    assert_eq!(r2.installed, vec![POLAR_HOST]);
+    assert!(r2.cooldown_deferred.is_empty());
+    assert!(r2.next_cooldown_wake.is_none());
 }

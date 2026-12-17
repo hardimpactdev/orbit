@@ -1017,6 +1017,7 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                     &gateway,
                     target_agent_sha.as_deref(),
                     &inspection,
+                    false,
                     || async {
                         let current = release
                             .settings
