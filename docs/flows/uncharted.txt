@@ -6,7 +6,6 @@ ai-router/setup.cases.yaml
 ai-router/task-guard.cases.yaml
 analytics/manage.cases.yaml
 cluster/create.cases.yaml
-cluster/router-set.cases.yaml
 cluster/router-unset.cases.yaml
 conn/environment-register.cases.yaml
 database/update.cases.yaml
