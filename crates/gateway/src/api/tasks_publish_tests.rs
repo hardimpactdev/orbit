@@ -16,6 +16,7 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use laravel::Application;
+use orbit_gateway_projects::github::actions::observe::{ActionsObserver, ORBIT};
 use orbit_proto::{
     ActionError, action,
     conn::{Event, Observation, ReceiptFile},
@@ -217,6 +218,8 @@ impl Git {
             action::INSTANCE_DESTROY | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
                 Ok(json!({}))
             }
+            // A published task that only waits parks its task instance (`task/park-and-wake`): freeze only.
+            action::INSTANCE_SLEEP_FROZEN => Ok(json!({"sleep": "frozen", "plan": "ready"})),
             _ => panic!("unexpected task order {kind}"),
         }
     }
@@ -235,7 +238,8 @@ impl GitHub {
             "state": "open", "draft": draft, "user": {"login": "orbit-acme[bot]", "type": "Bot"},
             "head": {"ref": branch, "sha": self.git.remote_head(branch).expect("the branch was pushed first"),
                      "repo": {"full_name": "acme/shop"}},
-            "base": {"ref": "main", "sha": self.git.base, "repo": {"full_name": "acme/shop"}},
+            "base": {"ref": "main", "sha": self.git.base,
+                     "repo": {"full_name": "acme/shop", "id": ORBIT.repository_id}},
         })
     }
 
@@ -480,6 +484,26 @@ async fn publication_result(app: &Application, s: &TestState, task: &Value) -> V
     }
 }
 
+/// Waits until task instance `instance` sleeps, after its task parked.
+async fn parked(app: &Application, instance: i64) {
+    let state = app.resolve::<AppState>().await;
+    let mut releases = state.locks.releases(Some(Duration::from_secs(10)));
+    while crate::db::instances::get(instance)
+        .await
+        .unwrap()
+        .unwrap()
+        .power
+        != "asleep"
+    {
+        assert!(releases.next().await, "the published task did not park");
+    }
+    let sleep = crate::db::latest_instance_operation(instance, crate::operations::power::SLEEP)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sleep.input["freeze_only"], true);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
 async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_release_mode() {
@@ -584,6 +608,9 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_rel
         let published = publication_result(&app, &s, &task).await;
         assert_eq!(published["pull_request"]["number"], 41, "{published}");
         assert_eq!(published["pull_request"]["commit"], git.candidate);
+        // The committed publication asked the Actions observer for the published head.
+        let observer = app.resolve::<ActionsObserver>().await;
+        assert!(observer.wants(ORBIT.repository_id, &git.candidate));
         assert_eq!(
             git.remote_head(&branch).as_deref(),
             Some(git.candidate.as_str())
@@ -591,6 +618,9 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_rel
         for kind in ["tasks.sync", "tasks.publish", "tasks.pr_ready"] {
             assert_eq!(last_op(kind).await.unwrap().status, db::Status::Succeeded);
         }
+        // Published and only waiting: the task parks, through the freeze-only sleep, and stays waiting for review.
+        parked(&app, i64::try_from(instance).unwrap()).await;
+        assert_eq!(show(&s, &task).await["status"], "waiting_for_review");
 
         let (manual, instance, branch) =
             checked_task(&app, &s, project, Some("review_before_pr"), &git.candidate).await;

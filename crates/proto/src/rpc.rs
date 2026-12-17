@@ -351,6 +351,14 @@ pub struct TaskTurn {
     pub prompt: String,
 }
 
+/// [`TaskTurn`] error code: the task Instance's Conn Server refused the task's model, as it
+/// launched the thread or accepted the first prompt. The text after `code: ` is the Conn Server's
+/// own safe refusal text, unchanged (`docs/api/task/start.mdx`).
+pub const TASK_MODEL_REFUSED: &str = "tasks.model_refused";
+/// [`TaskTurn`] error code: the task Instance's Conn Server refused the task's reasoning effort.
+/// Carries the Conn Server's safe text as [`TASK_MODEL_REFUSED`] does.
+pub const TASK_EFFORT_REFUSED: &str = "tasks.effort_refused";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TaskTurnTarget {

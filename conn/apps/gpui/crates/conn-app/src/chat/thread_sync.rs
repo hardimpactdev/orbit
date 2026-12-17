@@ -62,7 +62,7 @@ impl ChatView {
             self.seen_optimistic_ids.clear();
             self.scroll_pinned_away = false;
             self.last_scroll_up = false;
-            self.last_observed_scroll_top = ListOffset::default();
+            self.mouse_down_scroll_top = None;
             self.reset_card_state();
             self.list_state.reset(0);
             self.list_state.set_follow_mode(FollowMode::Tail);
@@ -94,7 +94,7 @@ impl ChatView {
             self.seen_optimistic_ids.clear();
             self.scroll_pinned_away = false;
             self.last_scroll_up = false;
-            self.last_observed_scroll_top = ListOffset::default();
+            self.mouse_down_scroll_top = None;
             self.queue.forget_pointer();
             self.working_started_at_ms = None;
             self.reset_card_state();
@@ -382,7 +382,7 @@ impl ChatView {
                 });
             }
         }
-        self.last_observed_scroll_top = self.list_state.logical_scroll_top();
+        self.mouse_down_scroll_top = None;
     }
 
     /// Starts timing the open of `thread_id` for `CONN_GPUI_PERF_LOG` (logs its first paint).

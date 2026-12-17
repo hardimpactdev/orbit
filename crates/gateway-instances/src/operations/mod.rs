@@ -43,6 +43,11 @@ pub fn resumable(state: &crate::AppState, op: &crate::db::Operation) -> Option<J
                 .unwrap_or(crate::db::deployments::origin::MANUAL)
                 .to_owned(),
         )),
+        // A task instance's freeze-only sleep resumes, so the Instance stays held until the node's answer is recorded: a
+        // step that comes after the restart goes through the wake. The node answers the same order from its journal.
+        power::SLEEP if op.input["freeze_only"] == true => {
+            Box::pin(power::sleep_frozen(s, int("instance_id")?))
+        }
         transfer::TRANSFER => {
             let plan = transfer::Plan::from_input(&op.input)?;
             Box::pin(async move { transfer::transfer(s, plan).await })

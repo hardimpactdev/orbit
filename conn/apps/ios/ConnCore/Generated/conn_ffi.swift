@@ -6707,15 +6707,29 @@ public struct FfiHubTaskState: Equatable, Hashable {
     public var power: FfiTaskPower
     public var setup: FfiTaskSetup
     public var station: FfiTaskStation
+    /**
+     * Hub's admitted transitions in Hub order, unfiltered. An empty list grants nothing.
+     */
     public var availableActions: [FfiTaskAction]
+    /**
+     * The current verified approval while Hub offers `RequestChanges`, exactly as Hub sent it.
+     */
+    public var reviewApprovalId: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(power: FfiTaskPower, setup: FfiTaskSetup, station: FfiTaskStation, availableActions: [FfiTaskAction]) {
+    public init(power: FfiTaskPower, setup: FfiTaskSetup, station: FfiTaskStation, 
+        /**
+         * Hub's admitted transitions in Hub order, unfiltered. An empty list grants nothing.
+         */availableActions: [FfiTaskAction], 
+        /**
+         * The current verified approval while Hub offers `RequestChanges`, exactly as Hub sent it.
+         */reviewApprovalId: String?) {
         self.power = power
         self.setup = setup
         self.station = station
         self.availableActions = availableActions
+        self.reviewApprovalId = reviewApprovalId
     }
 
     
@@ -6737,7 +6751,8 @@ public struct FfiConverterTypeFfiHubTaskState: FfiConverterRustBuffer {
                 power: FfiConverterTypeFfiTaskPower.read(from: &buf), 
                 setup: FfiConverterTypeFfiTaskSetup.read(from: &buf), 
                 station: FfiConverterTypeFfiTaskStation.read(from: &buf), 
-                availableActions: FfiConverterSequenceTypeFfiTaskAction.read(from: &buf)
+                availableActions: FfiConverterSequenceTypeFfiTaskAction.read(from: &buf), 
+                reviewApprovalId: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -6746,6 +6761,7 @@ public struct FfiConverterTypeFfiHubTaskState: FfiConverterRustBuffer {
         FfiConverterTypeFfiTaskSetup.write(value.setup, into: &buf)
         FfiConverterTypeFfiTaskStation.write(value.station, into: &buf)
         FfiConverterSequenceTypeFfiTaskAction.write(value.availableActions, into: &buf)
+        FfiConverterOptionString.write(value.reviewApprovalId, into: &buf)
     }
 }
 
@@ -17836,6 +17852,7 @@ public enum FfiTaskAction: Equatable, Hashable {
     case start
     case complete
     case cancel
+    case requestChanges
 
 
 
@@ -17865,6 +17882,8 @@ public struct FfiConverterTypeFfiTaskAction: FfiConverterRustBuffer {
         
         case 4: return .cancel
         
+        case 5: return .requestChanges
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -17887,6 +17906,10 @@ public struct FfiConverterTypeFfiTaskAction: FfiConverterRustBuffer {
         
         case .cancel:
             writeInt(&buf, Int32(4))
+        
+        
+        case .requestChanges:
+            writeInt(&buf, Int32(5))
         
         }
     }

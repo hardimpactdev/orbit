@@ -493,6 +493,9 @@ pub(super) async fn files(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
     use conn_contract::source::{FilesAction, SourceLines, workspace_relative};
     let caller = cx.require_thread(name)?;
     cx.writing_caller().await?;
+    // Workspace-relative paths mean nothing for a thread in its own folder yet: the panel
+    // would read them against the project root.
+    refuse_bound(&cx.projection(&caller.thread_id).await?["thread"], name)?;
     let broker = cx
         .config()
         .features
@@ -555,6 +558,7 @@ pub(super) async fn definition(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .ok_or_else(|| fail("unavailable", "Workspace files are unavailable."))?;
     let projection = cx.projection(&caller.thread_id).await?;
     let thread = &projection["thread"];
+    refuse_bound(thread, "files_definition")?;
     let project = super::worktree::project(cx, thread).await?;
     let root = thread["worktreePath"]
         .as_str()
@@ -567,4 +571,10 @@ pub(super) async fn definition(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .await
         .map_err(|e| fail("definition_unavailable", e))?;
     Ok(json!({"targets":targets}))
+}
+
+/// The panel path tools refuse a thread bound to its own folder, with no project-root
+/// fallback ([`conn_engine::directory`]).
+fn refuse_bound(thread: &Value, tool: &str) -> Result<(), ToolError> {
+    conn_engine::directory::refuse_bound(thread, tool).map_err(|m| fail("capability_denied", m))
 }

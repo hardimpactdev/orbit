@@ -77,9 +77,9 @@ sequenceDiagram
       %%> - a successful check on the release branch, or a published release with the build tag, wakes Gateway release automation when the repository is the release source
       %%> How:
       %%> - the handler only schedules: source reads, admission, and Operations run in the workers it wakes
-      %% not built yet: Actions observation hints (step 1.5); `check_run`, `check_suite` and `push` on a repository the Hub observes also send the source and head SHA to Actions observation as a hint, after this match and without changing the reply or the delivery record (see `ci/actions-observe`)
-      %%> Actions observation (being built):
-      %%> - `check_run`, `check_suite`, and `push` on an observed repository will also hint Actions observation to re-read that head over REST; the hint changes nothing above and never this reply (see `ci/actions-observe`)
+      %%> Actions observation:
+      %%> - after the match and the delivery record, `check_run`, `check_suite`, and `push` on an observed repository also hint Actions observation to re-read that head over REST (see `ci/actions-observe`)
+      %%> - the hint changes nothing above, never this reply, and never fails, delays, or retries the delivery; unsigned and duplicate deliveries send none
       %%> Failure:
       %%> - an error answers `500`, `502`, or `503` and records no GUID, so GitHub can redeliver
       Note over GW: Record delivery<br/>GUID · event · received_at

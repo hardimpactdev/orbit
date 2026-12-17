@@ -40,6 +40,13 @@ pub(super) fn thread_create(tx: &mut Tx<'_>, command: Value) -> Outcome {
         .get("delegatedFrom")
         .filter(|from| from.is_object())
         .and_then(|from| OrchestrationV2LinkedSender::deserialize(from).ok());
+    // Creating a thread in its own folder is not offered yet (no launch option for it).
+    if command
+        .get(crate::directory::FOLDER_FIELD)
+        .is_some_and(|v| !v.is_null())
+    {
+        return reject("Creating a thread in its own folder is not supported.");
+    }
     let c: ThreadCreate = decode(command)?;
     if tx.thread(&c.thread_id)?.is_some() {
         return reject(format!("Thread {} already exists.", c.thread_id));
@@ -455,6 +462,19 @@ pub(super) fn thread_metadata_update(tx: &mut Tx<'_>, mut command: Value) -> Out
     let workspace_changed = command
         .get("worktreePath")
         .is_some_and(|p| *p != old["worktreePath"]);
+    // A bound thread stays in its folder: no managed checkout joins the binding.
+    if workspace_changed && crate::directory::is_bound(&old) {
+        return reject(format!(
+            "Thread {} is bound to its own folder; it cannot move to a managed worktree.",
+            c.thread_id
+        ));
+    }
+    if command
+        .get(crate::directory::FOLDER_FIELD)
+        .is_some_and(|v| *v != old[crate::directory::FOLDER_FIELD])
+    {
+        return reject("Changing a thread's folder is not supported.");
+    }
     if workspace_changed
         && tx
             .entities(&c.thread_id, "providerThreads")?

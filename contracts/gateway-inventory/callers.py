@@ -307,6 +307,9 @@ def scan_text(text: str, rel: str, extractors: list[dict], methods: list[dict] |
         number, _, test = lines[index]
         site = {"file": rel, "line": number, "kind": kind, "method": method,
                 "shape": shape(path), "test": test, "fn": names[index]}
+        if "{dynamic}" in path:
+            # The scanner could not read the path: a row must say which calls it makes.
+            site["dynamic"] = True
         if via is not None:
             site["via"] = via
         sites.append(site)
@@ -648,8 +651,9 @@ def inventory(root: Path, document: dict) -> tuple[list[dict], list[dict], list[
     claimed: set[int] = set()
     calls_out: list[dict] = []
     other: list[dict] = []
-    loose: list[str] = []
     seen: dict[tuple, str] = {}
+    baseline, loose = baseline_entries(data)
+    gaps: dict[tuple, list[str]] = {}
 
     for row in data["rows"]:
         problems = row_problems(row) + word_problems(root, row)
@@ -681,6 +685,11 @@ def inventory(root: Path, document: dict) -> tuple[list[dict], list[dict], list[
             "kind": site["kind"], "status": row["status"], "scope": row.get("scope", "hub"),
             "contract_owner": row["owner"], "fixture": row.get("fixture"), "note": row.get("note"),
         }
+        if row["status"] in CALL_STATUSES and not row.get("calls") and \
+                (site["method"] not in METHODS or any(sites[i].get("dynamic") for i in matches)):
+            problems.append(f"unclassified dynamic route: {site['method']} {site['shape']} "
+                            f"({row['consumer']}) at {base['source']} is a gap until its row "
+                            f"names the calls it makes")
         if row["status"] not in CALL_STATUSES:
             other.append({**base, "id": None, "method": None, "path": None,
                           "retirement": row.get("retirement"), "problems": problems})
@@ -708,11 +717,31 @@ def inventory(root: Path, document: dict) -> tuple[list[dict], list[dict], list[
                         len(retirement.get("reason", "")) < 20:
                     mine.append(f"gap without a retirement owner and a concrete reason: {name} "
                                 f"({row['consumer']})")
+            if status in GAP_STATUSES:
+                key = (row["consumer"], row["file"], call["method"], shape(call["path"]), status)
+                gaps.setdefault(key, []).extend(str(n) for n in lines)
+                entry = baseline.get(key)
+                if entry is None:
+                    mine.append(f"unsupported Hub call outside the reviewed baseline: "
+                                f"{row['consumer']} {name} ({status}) at {base['source']}; the "
+                                f"served API has no such route, so add the route or remove the call")
+                elif entry.get("sites") != len(matches) and len(matches) == expected:
+                    # A raised row `count` cannot grow a gap: the baseline names its sites too.
+                    mine.append(f"unsupported Hub call {row['consumer']} {name} ({status}) has "
+                                f"{len(matches)} call sites in {row['file']} (lines "
+                                f"{', '.join(map(str, lines)) or 'none'}), its baseline entry "
+                                f"names {entry.get('sites')}")
             known = served or old or {}
             calls_out.append({**base, "id": known.get("id"), "method": call["method"],
                               "path": known.get("path", call["path"]),
                               "retirement": retirement, "problems": mine})
 
+    for key, entry in baseline.items():
+        if key not in gaps:
+            consumer, file, method, path, status = key
+            loose.append(f"stale unsupported exception: {consumer} {method} {entry['path']} "
+                         f"({status}) is no longer called from {file}; remove it from the "
+                         f"baseline in callers.json")
     for i, s in enumerate(sites):
         if i not in claimed and not s["test"]:
             via = f" via {s['via']}" if s.get("via") and s["method"] == "?" else ""
@@ -723,6 +752,26 @@ def inventory(root: Path, document: dict) -> tuple[list[dict], list[dict], list[
         record = non_caller(root, check)
         other.append(record)
     return calls_out, other, loose
+
+
+def baseline_entries(data: dict) -> tuple[dict[tuple, dict], list[str]]:
+    """The reviewed, exact list of unsupported Hub calls (`unsupported` in callers.json), keyed by
+    caller, file, method, path shape and status, and the problems of the list itself."""
+    out: dict[tuple, dict] = {}
+    problems: list[str] = []
+    for entry in data.get("unsupported", []):
+        where = f"{entry.get('caller')} {entry.get('method')} {entry.get('path')}"
+        if entry.get("status") not in GAP_STATUSES or entry.get("method") not in METHODS or \
+                not str(entry.get("path", "")).startswith("/api/v1/") or not entry.get("file") or \
+                not isinstance(entry.get("sites"), int) or entry["sites"] < 1:
+            problems.append(f"bad unsupported baseline entry: {where} ({entry})")
+            continue
+        key = (entry.get("caller"), entry["file"], entry["method"], shape(entry["path"]),
+               entry["status"])
+        if key in out:
+            problems.append(f"two unsupported baseline entries for {where} in {entry['file']}")
+        out[key] = entry
+    return out, problems
 
 
 def validate(root: Path, document: dict) -> list[dict]:
@@ -800,6 +849,11 @@ def counts(calls: list[dict], other: list[dict]) -> dict:
         "historical_gap_ids_called": sorted({r["id"] for r in shipped
                                              if r["status"] in GAP_STATUSES and r["id"]}),
         "calls_without_id": sorted({f"{r['method']} {r['path']}" for r in shipped if not r["id"]}),
+        # Each client's call records, and every unsupported one with its call site.
+        "use_records_by_client": dict(sorted(
+            (c, sum(r["client"] == c for r in shipped)) for c in {r["client"] for r in shipped})),
+        "unsupported_calls": sorted(f"{r['client']} {r['method']} {r['path']} ({r['status']}) at "
+                                    f"{r['source']}" for r in shipped if r["status"] in GAP_STATUSES),
         "classified_non_calls": len(other),
     }
 

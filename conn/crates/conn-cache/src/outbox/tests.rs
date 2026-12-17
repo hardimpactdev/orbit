@@ -702,3 +702,86 @@ async fn dedicated_outbox_migrates_legacy_rows_and_does_not_block_on_cache_write
     assert_eq!(sent.text, "zero contention");
     ok(cache_tx.rollback().await);
 }
+
+#[tokio::test]
+async fn dedicated_outbox_does_not_reimport_delivered_or_cancelled_legacy_rows_on_reopen() {
+    let dir = ok(tempfile::tempdir());
+    let cache_path = dir.path().join("threads.sqlite3");
+    let dedicated_path = outbox_path(&cache_path);
+
+    let legacy = open(&cache_path, scope("a", "env")).await;
+    let delivered = ok(legacy.enqueue(message("t1", "already delivered")).await);
+    let cancelled = ok(legacy.enqueue(message("t1", "user cancelled")).await);
+    // Simulate legacy cleanup failing (or racing an exclusive lock on `threads.sqlite3`) after the
+    // dedicated outbox transaction commits.
+    ok(sqlx::query(
+        "CREATE TRIGGER block_legacy_delete BEFORE DELETE ON outbox
+         BEGIN
+           SELECT RAISE(ABORT, 'cleanup blocked');
+         END;",
+    )
+    .execute(&legacy.pool)
+    .await);
+
+    let dedicated =
+        ok(Outbox::open_dedicated(&dedicated_path, Some(&cache_path), scope("a", "env")).await);
+    assert_eq!(
+        ok(dedicated.list().await).len(),
+        2,
+        "both legacy rows import despite cleanup failure"
+    );
+    assert_eq!(
+        ok(legacy.list().await).len(),
+        2,
+        "legacy rows remain when cleanup is blocked"
+    );
+
+    ok(dedicated
+        .reconcile("t1", [delivered.message_id.as_str()])
+        .await);
+    ok(dedicated.cancel(&cancelled.message_id).await);
+    assert!(
+        ok(dedicated.list().await).is_empty(),
+        "delivered and cancelled entries are removed from the dedicated outbox"
+    );
+    dedicated.close().await;
+
+    // Reopening while the stale legacy rows are still present must not reimport either row.
+    let reopened =
+        ok(Outbox::open_dedicated(&dedicated_path, Some(&cache_path), scope("a", "env")).await);
+    assert!(
+        ok(reopened.list().await).is_empty(),
+        "delivered and cancelled legacy rows must not be reimported on reopen"
+    );
+    assert_eq!(
+        ok(legacy.list().await).len(),
+        2,
+        "stale legacy rows stay untouched while cleanup remains blocked"
+    );
+    reopened.close().await;
+
+    // Once legacy cleanup can proceed, reopening removes the stale rows without reimporting them,
+    // while still importing a genuinely new legacy row.
+    ok(sqlx::query("DROP TRIGGER block_legacy_delete")
+        .execute(&legacy.pool)
+        .await);
+    let fresh = ok(legacy.enqueue(message("t1", "unseen legacy row")).await);
+    let reopened_after_unblock =
+        ok(Outbox::open_dedicated(&dedicated_path, Some(&cache_path), scope("a", "env")).await);
+    let entries = ok(reopened_after_unblock.list().await);
+    assert_eq!(
+        entries.len(),
+        1,
+        "only the previously unseen legacy row should import"
+    );
+    assert_eq!(
+        entries[0].message_id, fresh.message_id,
+        "new legacy row matches"
+    );
+    assert!(
+        ok(legacy.list().await).is_empty(),
+        "legacy outbox is drained once cleanup succeeds"
+    );
+    reopened_after_unblock.close().await;
+    legacy.close().await;
+}

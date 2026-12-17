@@ -6,10 +6,10 @@ name: CI
 # other check job to be skipped. The release jobs build only after that verdict passes; Required
 # checks then judges the checks and the release jobs together. Conn's checks are callable
 # workflows beside this file. Every job runs without secrets on a GitHub-hosted runner, except
-# the reviewed macOS self-hosted opt-ins (`ci.yml`'s `macos-agent` and
+# the reviewed macOS self-hosted opt-ins on `orbit-nick` (`ci.yml`'s `macos-agent` and
 # `release-agent-darwin`, `macos-ipc.yml`'s `swift`, `conn-gpui-checks.yml`'s `macos`,
 # `conn-ios-checks.yml`'s `apple`, and `apple-signing-inputs.yml`'s `build-station` and
-# `build-commander`). GPUI uses `orbit-mini-vm` temporarily. The other six use `orbit-nick`.
+# `build-commander`).
 # All require `ORBIT_NICK_CI_ENABLED` on hardimpactdev/orbit for
 # trusted human same-repo PRs, same-repo PRs from `orbit-nckrtl[bot]` (user ID 331678173)
 # including reruns by owner `nckrtl`, human pushes to main, or verified
@@ -536,7 +536,7 @@ jobs:
           node-version: 24
       - run: python3 flows/check.py
       - run: python3 -m unittest discover -s flows
-      - run: node --test flows/render_test.mjs
+      - run: node --test flows/render_test.mjs ../tools/sequence-diagram/test/conn-site.test.mjs
       - run: npm install --global mint@4.3.153
       - run: python3 flows/build.py --check
       - run: mint validate
@@ -637,7 +637,7 @@ jobs:
           python3 -I contracts/gateway-inventory/callers.py check
           python3 -I contracts/gateway_inventory.py check --require-callers | tee -a "$GITHUB_STEP_SUMMARY"
           python3 -I tools/ci-plan/gate_names.py check | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py
+          python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py contracts/gateway-inventory/test_production_hub.py
 
   conn-gpui:
     name: Conn core and GPUI

@@ -27,6 +27,7 @@ pub mod citations;
 mod clock;
 mod commands;
 mod composer_context;
+pub mod directory;
 mod dirty_watch;
 mod effect_worker;
 mod usage;
@@ -668,6 +669,12 @@ pub trait Engine: Send + Sync {
         _thread_id: ThreadId,
     ) -> BoxFuture<'_, Result<Value, EngineError<GetThreadProjectionError>>> {
         unsupported("orchestration.getThreadProjection")
+    }
+
+    /// Whether the thread's stored row binds it to its own folder ([`directory::is_bound`]),
+    /// valid or not. Consumers that do not serve bound threads refuse them with it.
+    fn thread_folder_bound(&self, _thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(std::future::ready(Ok(false)))
     }
 
     /// The thread's worktree, from its stored row; `None` for a thread without one.

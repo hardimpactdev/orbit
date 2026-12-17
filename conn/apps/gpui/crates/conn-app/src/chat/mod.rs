@@ -434,9 +434,10 @@ pub(crate) struct ChatView {
     scroll_pinned_away: bool,
     /// Direction of the most recent scroll wheel gesture (`true` = upward / toward older items).
     last_scroll_up: bool,
-    /// Last `logical_scroll_top` observed before mouse interactions, to detect scrollbar track
-    /// clicks that bypass `ListState`'s wheel handler.
-    last_observed_scroll_top: gpui_kit::ListOffset,
+    /// `logical_scroll_top` captured at the start of a left mouse press inside the timeline,
+    /// used on mouse-up to detect scrollbar track clicks that bypass `ListState`'s wheel handler
+    /// without firing on unrelated clicks or layout-driven `scroll_to_end()` shifts.
+    mouse_down_scroll_top: Option<gpui_kit::ListOffset>,
     composer: Entity<Composer>,
     _input_sub: Subscription,
     /// Live connection for card actions (answers, secrets, omitted tool output).
@@ -789,7 +790,7 @@ impl ChatView {
             seen_optimistic_ids: HashSet::new(),
             scroll_pinned_away: false,
             last_scroll_up: false,
-            last_observed_scroll_top: gpui_kit::ListOffset::default(),
+            mouse_down_scroll_top: None,
             composer,
             _input_sub: input_sub,
             connection,
@@ -1326,6 +1327,22 @@ impl ChatView {
                         view.last_scroll_up = dy > px(0.0);
                     });
                 });
+                let downs = view.clone();
+                window.on_mouse_event(move |event: &gpui_kit::MouseDownEvent, phase, _, cx| {
+                    if phase != gpui_kit::DispatchPhase::Capture
+                        || event.button != gpui_kit::MouseButton::Left
+                    {
+                        return;
+                    }
+                    let _ = downs.update(cx, |view, _| {
+                        let in_timeline = view
+                            .timeline_bounds
+                            .get()
+                            .is_some_and(|bounds| bounds.contains(&event.position));
+                        view.mouse_down_scroll_top =
+                            in_timeline.then(|| view.list_state.logical_scroll_top());
+                    });
+                });
                 let ups = view;
                 window.on_mouse_event(move |event: &gpui_kit::MouseUpEvent, phase, _, cx| {
                     if phase != gpui_kit::DispatchPhase::Capture
@@ -1334,24 +1351,28 @@ impl ChatView {
                         return;
                     }
                     let _ = ups.update(cx, |view, cx| {
-                        // Scrollbar drags and track clicks bypass the wheel callback.
+                        // Scrollbar drags and track clicks bypass the wheel callback. Compare
+                        // against the scroll offset captured at mouse-down inside the timeline so
+                        // unrelated clicks or prior layout `scroll_to_end()` shifts never fire a
+                        // spurious `timeline_scrolled`.
+                        let start_top = view.mouse_down_scroll_top.take();
                         let current_top = view.list_state.logical_scroll_top();
-                        let moved = current_top != view.last_observed_scroll_top;
+                        let moved = start_top.is_some_and(|before| current_top != before);
                         if view.list_state.is_scrollbar_dragging() || moved {
-                            if current_top.item_ix < view.last_observed_scroll_top.item_ix
-                                || (current_top.item_ix == view.last_observed_scroll_top.item_ix
-                                    && current_top.offset_in_item
-                                        < view.last_observed_scroll_top.offset_in_item)
-                            {
-                                view.last_scroll_up = true;
-                                view.scroll_pinned_away = true;
-                                view.list_state.set_follow_mode(FollowMode::Normal);
-                            } else if moved {
-                                view.last_scroll_up = false;
+                            if let Some(before) = start_top {
+                                if current_top.item_ix < before.item_ix
+                                    || (current_top.item_ix == before.item_ix
+                                        && current_top.offset_in_item < before.offset_in_item)
+                                {
+                                    view.last_scroll_up = true;
+                                    view.scroll_pinned_away = true;
+                                    view.list_state.set_follow_mode(FollowMode::Normal);
+                                } else if moved {
+                                    view.last_scroll_up = false;
+                                }
                             }
                             view.timeline_scrolled(cx);
                         }
-                        view.last_observed_scroll_top = view.list_state.logical_scroll_top();
                         view.stop_selection_autoscroll();
                     });
                 });

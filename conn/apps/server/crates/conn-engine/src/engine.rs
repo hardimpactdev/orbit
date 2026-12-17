@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -209,6 +209,10 @@ pub struct SqliteEngine {
 
 /// T3's `maxAttempts` for an effect, here for the host's cleanup of a closed thread.
 const CLOSE_ATTEMPTS: u32 = 5;
+
+/// Why an `existing_worktree` launch is refused: its path is not one of the project's git
+/// worktrees.
+const UNMANAGED_WORKTREE: &str = "worktreePath must be one of the project's git worktrees.";
 
 /// What a second open of a store that a live engine holds gets.
 pub const STORE_IN_USE: &str = "store in use: another engine has this database open";
@@ -1289,19 +1293,28 @@ impl Inner {
             .unwrap_or_default()
             .to_owned();
         let id = command_id.clone();
-        let (seen, found) = self
+        let (seen, found, bound) = self
             .db_store(
-                move |store| -> Result<(bool, Option<ChildCheckout>), String> {
+                move |store| -> Result<(bool, Option<ChildCheckout>, bool), String> {
                     let seen = store.receipt(&id)?.is_some();
                     let tx = store.tx()?;
+                    let bound = tx
+                        .thread(&parent_id)?
+                        .is_some_and(|t| crate::directory::is_bound(&t));
                     let found = child_checkout(&tx, &parent_id, &parent_run_id);
                     tx.rollback();
-                    Ok((seen, found?))
+                    Ok((seen, found?, bound))
                 },
             )
             .await?;
         if seen {
             return Ok((command, None));
+        }
+        // A thread in its own folder makes no managed checkout for its children.
+        if bound {
+            return Err(DispatchError::Rejected(
+                "A thread bound to its own folder cannot delegate into a new worktree.".into(),
+            ));
         }
         // The handler's refusals that need no write are checked first, so a command it would
         // refuse makes no checkout: no parent, project or running parent run, or no task.
@@ -2033,6 +2046,37 @@ impl Inner {
         })
     }
 
+    /// TS `assertProjectWorktree`, for every client: an `existing_worktree` launch binds only
+    /// one of its project's git worktrees, the root among them. It runs before the launch
+    /// makes, claims or rebinds anything, on a retry too, since the path is what the thread
+    /// binds.
+    async fn refuse_unmanaged_worktree(&self, input: &Value) -> Result<(), (String, bool)> {
+        let project_id = input["projectId"].as_str().unwrap_or_default().to_owned();
+        let root = self
+            .db(move |store| -> Result<Option<String>, String> {
+                let tx = store.tx()?;
+                let project = tx.project(&project_id);
+                tx.rollback();
+                Ok(project?.and_then(|p| p["workspaceRoot"].as_str().map(str::to_owned)))
+            })
+            .await
+            .map_err(|e| (e, true))?;
+        let path = input["workspaceStrategy"]["worktreePath"]
+            .as_str()
+            .unwrap_or_default();
+        let managed = match &root {
+            Some(root) => {
+                conn_vcs::worktree::is_project_worktree(Path::new(root), Path::new(path)).await
+            }
+            None => false,
+        };
+        if managed {
+            Ok(())
+        } else {
+            Err((UNMANAGED_WORKTREE.to_owned(), false))
+        }
+    }
+
     /// T3's `replayCommandReceipt`, before the launch makes anything: a receipt proves
     /// execution only for the thread it was recorded against.
     async fn refuse_receipt_for_other_thread(
@@ -2134,6 +2178,7 @@ impl Inner {
             }
             Some("root") => (strategy["branch"].clone(), Value::Null),
             Some("existing_worktree") => {
+                self.refuse_unmanaged_worktree(&input).await?;
                 (strategy["branch"].clone(), strategy["worktreePath"].clone())
             }
             // The worktree is made before the thread exists, so the launch answers once it is
@@ -2592,6 +2637,19 @@ fn projection_error(
 }
 
 impl Engine for SqliteEngine {
+    fn thread_folder_bound(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
+        let id = thread_id.to_owned();
+        Box::pin(async move {
+            self.inner
+                .read(move |store| {
+                    Ok(store
+                        .thread_record(&id)?
+                        .is_some_and(|t| crate::directory::is_bound(&t)))
+                })
+                .await
+        })
+    }
+
     fn thread_worktree(
         &self,
         thread_id: &str,
@@ -2603,6 +2661,11 @@ impl Engine for SqliteEngine {
                     let Some(thread) = store.thread_record(&id)? else {
                         return Ok(None);
                     };
+                    // A bound folder is never a managed checkout, even beside a stray
+                    // `worktreePath`: nothing restores or owns it.
+                    if crate::directory::is_bound(&thread) {
+                        return Ok(None);
+                    }
                     let Some(worktree_path) = thread["worktreePath"].as_str() else {
                         return Ok(None);
                     };
@@ -3384,6 +3447,32 @@ impl Inner {
             pause.reached.notify_one();
             pause.resume.notified().await;
         }
+    }
+}
+
+#[cfg(any(test, feature = "fake-provider"))]
+impl SqliteEngine {
+    /// Test support: writes `fields` into a stored thread row through the event log, as a
+    /// record that another server version saved reads (the folder binding refusal tests).
+    #[doc(hidden)]
+    pub async fn seed_thread_fields(&self, thread_id: &str, fields: Value) -> Result<(), String> {
+        let tid = thread_id.to_owned();
+        self.inner
+            .write(move |tx| {
+                let mut row = tx.thread(&tid)?.ok_or("no such thread")?;
+                if let (Some(row), Some(fields)) = (row.as_object_mut(), fields.as_object()) {
+                    for (key, value) in fields {
+                        row.insert(key.clone(), value.clone());
+                    }
+                }
+                tx.append(crate::store::Draft::new(
+                    &tid,
+                    "thread.metadata-updated",
+                    row,
+                ))?;
+                Ok(())
+            })
+            .await
     }
 }
 

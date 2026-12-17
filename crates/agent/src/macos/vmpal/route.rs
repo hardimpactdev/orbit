@@ -730,14 +730,36 @@ pub(crate) mod fake {
 
     /// A private, non-loopback IPv4 address of this host that stands in for the Orbit tunnel address, with its
     /// interface. Loopback cannot stand in: VMPal's forward holds `127.0.0.1` on the same port.
+    ///
+    /// The tests prove a closed endpoint by its refusal, so the first private address that refuses a port nothing holds
+    /// is taken, whatever order the host lists its interfaces in. A host's own WireGuard tunnel address may drop such a
+    /// connection instead; only when every private address does is the first one taken.
     pub(crate) fn stand_in() -> Option<(String, Ipv4Addr)> {
-        let found = interfaces().into_iter().find(|(_, addr)| addr.is_private());
+        let private: Vec<_> = interfaces()
+            .into_iter()
+            .filter(|(_, addr)| addr.is_private())
+            .collect();
+        let found = private
+            .iter()
+            .find(|(_, addr)| refuses_a_closed_port(*addr))
+            .or(private.first())
+            .cloned();
         if found.is_none() {
             eprintln!(
                 "no private IPv4 address on this host: the route proof needs one and is skipped"
             );
         }
         found
+    }
+
+    /// Whether `addr` refuses a connection to a port that was just bound there and released.
+    fn refuses_a_closed_port(addr: Ipv4Addr) -> bool {
+        TcpListener::bind((addr, 0))
+            .and_then(|probe| probe.local_addr())
+            .is_ok_and(|at| match at {
+                std::net::SocketAddr::V4(at) => refuses_now(at),
+                std::net::SocketAddr::V6(_) => false,
+            })
     }
 
     /// Routes that admit only `listen`.
@@ -1035,6 +1057,17 @@ pub(crate) mod fake {
             }
         }
     }
+
+    /// Whether a just-closed listener on `at` is gone on any address, including a tunnel address that drops a
+    /// connection to a closed port instead of refusing it: the endpoint binds again once any concurrent `fork()` child
+    /// has released it, and, released, establishes no connection.
+    pub(crate) fn closed_endpoint(at: SocketAddrV4) -> bool {
+        let Ok(released) = bind_released(at) else {
+            return false;
+        };
+        drop(released);
+        unreachable(at)
+    }
 }
 
 #[cfg(test)]
@@ -1071,11 +1104,12 @@ mod tests {
         let large = vec![b'x'; 256 * 1024];
         assert_eq!(echo(&mut stream, &large), large);
         assert_eq!(echo(&mut stream, b"second turn"), b"second turn");
-        // The route listens on the advertised address alone: every other address of this host refuses the port,
-        // except loopback, where VMPal's forward (here the fake guest) holds it.
+        // The route listens on the advertised address alone: no other address of this host connects on the port,
+        // except loopback, where VMPal's forward (here the fake guest) holds it. A tunnel address may drop the
+        // connection rather than refuse it, so the proof is that none is established.
         for (_, other) in interfaces() {
             if other != listen && !other.is_loopback() {
-                assert!(refused(SocketAddrV4::new(other, at.port())), "{other}");
+                assert!(unreachable(SocketAddrV4::new(other, at.port())), "{other}");
             }
         }
         routes.close(7);
@@ -1444,7 +1478,7 @@ mod tests {
         assert_eq!(closed, vec![7]);
         assert_eq!(admit.batch_calls.load(Ordering::SeqCst), 1);
         assert!(ended(&mut stream7), "affected live stream closed");
-        assert!(refused(at7), "affected listener closed");
+        assert!(closed_endpoint(at7), "affected listener closed");
         assert_eq!(routes.at(7), None);
 
         // Instance 8 stays open and its live stream keeps flowing untouched.
@@ -1456,7 +1490,7 @@ mod tests {
         admit.allowed.lock().unwrap().remove(&addr_b);
         assert_eq!(routes.revalidate(), vec![8]);
         assert!(ended(&mut stream8));
-        assert!(refused(at8));
+        assert!(closed_endpoint(at8));
         assert!(routes.instances().is_empty());
     }
 

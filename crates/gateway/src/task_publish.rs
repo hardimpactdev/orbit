@@ -1,6 +1,6 @@
 //! Task publication services exposed only through the typed extension Host.
 
-use orbit_extension::{HostResult, Refusal, ReviewedPullRequest, TaskPullRequest};
+use orbit_extension::{HostResult, PublishedPullRequest, Refusal, ReviewedPullRequest};
 use orbit_proto::{
     action,
     instance_check::{Commit, MergeRound},
@@ -238,7 +238,7 @@ pub(crate) async fn ready(
     state: &AppState,
     id: i64,
     review: ReviewedPullRequest,
-) -> HostResult<TaskPullRequest> {
+) -> HostResult<PublishedPullRequest> {
     let target = target(id, review.commit.clone()).await?;
     let app = gdb::app().await.map_err(ApiError::from)?.ok_or_else(|| {
         Refusal::conflict(
