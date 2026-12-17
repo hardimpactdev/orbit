@@ -242,22 +242,18 @@ impl SetInput {
             }
         }
         let selection = Selection::read(map, "", &mut errors);
-        let expected_revision = match map.get("expected_revision") {
-            Some(v) => match v.as_i64().filter(|n| *n >= 0) {
-                Some(n) => Some(n),
-                None => {
-                    errors.add("expected_revision", "must be an integer of at least 0");
-                    None
-                }
-            },
-            None => {
-                errors.add(
-                    "expected_revision",
-                    "is required: 0 when the task has no selection for the role yet",
-                );
-                None
-            }
-        };
+        let expected_revision = map
+            .get("expected_revision")
+            .map(|v| v.as_i64().filter(|n| *n >= 0));
+        match expected_revision {
+            None => errors.add(
+                "expected_revision",
+                "is required: 0 when the task has no selection for the role yet",
+            ),
+            Some(None) => errors.add("expected_revision", "must be an integer of at least 0"),
+            Some(Some(_)) => {}
+        }
+        let expected_revision = expected_revision.flatten();
         if !errors.is_empty() {
             return Err(errors.refusal());
         }
@@ -592,13 +588,13 @@ pub(crate) async fn turns(agent: i64) -> HostResult<Vec<Value>> {
 mod tests {
     use super::*;
 
-    fn parse(body: Value) -> HostResult<SetInput> {
-        SetInput::parse(&body)
+    fn parse(body: &Value) -> HostResult<SetInput> {
+        SetInput::parse(body)
     }
 
     #[test]
     fn a_selection_keeps_tiered_ids_verbatim_and_effort_optional() {
-        let input = parse(json!({
+        let input = parse(&json!({
             "provider_instance_id": "codex-work",
             "model": "claude-opus-5-5[1m]",
             "expected_revision": 0,
@@ -607,7 +603,7 @@ mod tests {
         assert_eq!(input.selection.provider, "codex-work");
         assert_eq!(input.selection.model, "claude-opus-5-5[1m]");
         assert_eq!(input.selection.effort, None);
-        let input = parse(json!({
+        let input = parse(&json!({
             "provider_instance_id": "antigravity",
             "model": "gemini-3-pro-high",
             "effort": "xhigh",
@@ -628,7 +624,7 @@ mod tests {
 
     #[test]
     fn a_malformed_selection_is_refused_by_field() {
-        let refused = parse(json!({
+        let refused = parse(&json!({
             "provider_instance_id": "-bad id",
             "model": "two words",
             "effort": "",
@@ -646,7 +642,7 @@ mod tests {
         ] {
             assert!(fields[field].is_array(), "{field}: {fields}");
         }
-        assert_eq!(parse(json!("x")).unwrap_err().code, "validation_failed");
+        assert_eq!(parse(&json!("x")).unwrap_err().code, "validation_failed");
         assert_eq!(role("planner").unwrap_err().code, "validation_failed");
         assert_eq!(role("reviewer").unwrap(), Role::Reviewer);
     }

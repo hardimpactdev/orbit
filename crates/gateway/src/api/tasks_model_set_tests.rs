@@ -914,7 +914,7 @@ async fn a_station_refusal_stays_visible_with_no_fallback_and_a_new_choice_is_us
             conn.deliveries().is_empty(),
             "no turn was accepted and none was substituted"
         );
-        assert_eq!(conn.models(), [x1.clone()]);
+        assert_eq!(conn.models(), std::slice::from_ref(&x1));
 
         set(
             &s,
