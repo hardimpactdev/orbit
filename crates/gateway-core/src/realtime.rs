@@ -644,7 +644,9 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
         return serde_json::from_str::<Value>(snapshot).ok();
     }
     match kind {
-        "cluster.created" | "cluster.updated" => serde_json::from_str(snapshot).ok(),
+        "cluster.created" | "cluster.updated" | "pull_request.invalidated" => {
+            serde_json::from_str(snapshot).ok()
+        }
         "node.created" | "node.updated" => {
             let n: StoredNode = serde_json::from_str(snapshot).ok()?;
             let now = Utc::now();

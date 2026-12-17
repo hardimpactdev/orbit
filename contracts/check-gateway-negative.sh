@@ -99,7 +99,7 @@ copy_paths=(
   docs/openapi.json contracts/conn-me.json contracts/conn-profiles.json contracts/conn-session.json
   contracts/realtime-auth.json contracts/gateway-operations
   contracts/Cargo.toml contracts/Cargo.lock contracts/rust-toolchain.toml contracts/gateway-openapi
-  contracts/target-notices
+  contracts/github-pr contracts/target-notices
   conn/Cargo.toml conn/Cargo.lock conn/rust-toolchain.toml conn/.cargo conn/crates
   conn/apps/server/Cargo.toml conn/apps/server/rust-toolchain.toml
   conn/apps/server/crates/conn-gateway-api conn/apps/server/crates/conn-contract
