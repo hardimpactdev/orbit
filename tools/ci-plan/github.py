@@ -650,27 +650,35 @@ def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
 
 # How far before the released commit's time a merge group run may have started (a busy queue).
 GROUP_WINDOW_DAYS = 7
+# Exact repository paths whose bytes define the Linux Station archive (matches
+# station-linux-build.yml's sparse checkout plus the build workflow itself).
+STATION_INPUT_PATHS = (
+    "conn/apps/server",
+    "contracts/gateway-operations",
+    "contracts/target-notices",
+    ".github/workflows/station-linux-build.yml",
+)
 
 
-def station_merge_group(sha):
-    """The protected merge-group ci.yml run that validated exactly the bytes of main commit `sha`.
+def _station_inputs_match(tree, expected, entries):
+    return all(object_at(tree, path, entries) == sha for path, sha in expected.items())
 
-    The merge queue tests a temporary commit on gh-readonly-queue/main/... and then merges it into
-    main. Normally main moves to that very commit, so its run's head is `sha`. Where GitHub records
-    another SHA, the group commit must have exactly `sha`'s tree: the tested final bytes, including
-    ci.yml, tools/ci-plan and the Station's build workflow, are the released ones. Runs of exactly
-    `sha` win; otherwise the latest canonical group run with that tree decides (a busy queue's
-    other groups have other trees). That run, in its latest attempt, must be completed and
-    successful, must have called only ci.yml's trusted workflows at its own commit, the Station build
-    among them, and its Required checks, Checks verdict and both Linux Station check jobs must each
-    have succeeded once. Nothing else stands in: a pull request run, a fork, another workflow, or a
-    bypass push with no merge group refuses. General proof reuse (proof_runs) is unchanged."""
+
+def _verify_station_merge_group(sha):
+    """Inspect the latest canonical merge-group ci.yml run for commit `sha` (or its tree).
+
+    Always requires a completed, successful canonical merge-group run that called only trusted
+    workflows at its own commit and passed `Required checks` and `Checks verdict`. Raises
+    `StationError` immediately if any Station check ran and failed/cancelled. Returns whether
+    all `STATION_CHECKS` also passed on this commit (with `station_error` if they were omitted)."""
     repo = STATION_REPOSITORY
     workflow = WORKFLOW.rsplit("/", 1)[1]
     released = api(f"git/commits/{sha}")
     tree = text(released, "tree", "sha")
     if not COMMIT.fullmatch(tree):
         raise StationError(f"GitHub gave no tree for {sha}")
+    parents = [field(parent, "sha") for parent in listed(field(released, "parents") or [])]
+    first_parent = parents[0] if parents and COMMIT.fullmatch(parents[0] or "") else None
 
     def canonical(run):
         return (field(run, "path") == WORKFLOW and field(run, "event") == "merge_group"
@@ -728,12 +736,56 @@ def station_merge_group(sha):
             raise StationError(f"{WORKFLOW} run {run['id']} called {path or 'an unnamed workflow'}, not a trusted "
                                f"workflow at its own commit {head}")
         called.add(callee)
-    if ".github/workflows/station-linux-build.yml" not in called:
-        raise StationError(f"{WORKFLOW} run {run['id']} did not run the Station build at {head}")
-    problem = one_success(attempt_jobs(run["id"], attempt), (CHECK, VERDICT, *STATION_CHECKS))
-    if problem:
-        raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {problem}")
-    return {"run_id": run["id"], "run_attempt": attempt, "head_sha": head}
+    jobs = attempt_jobs(run["id"], attempt)
+    gate_problem = one_success(jobs, (CHECK, VERDICT))
+    if gate_problem:
+        raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {gate_problem}")
+    station_problem = one_success(jobs, STATION_CHECKS)
+    if ".github/workflows/station-linux-build.yml" in called:
+        if station_problem is not None:
+            raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {station_problem}")
+        return {"run_id": run["id"], "run_attempt": attempt, "head_sha": head,
+                "tree": tree, "first_parent": first_parent, "station_verified": True, "station_error": None}
+    # Never walk past a Station job that ran and failed/cancelled on this commit.
+    for name in STATION_CHECKS:
+        conclusions = jobs.get(name)
+        if conclusions and any(c not in ("skipped", "success") for c in conclusions):
+            raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: "
+                               f"{name} is {conclusions}, not one success")
+    err = f"{WORKFLOW} run {run['id']} did not run the Station build at {head}"
+    return {"run_id": run["id"], "run_attempt": attempt, "head_sha": head,
+            "tree": tree, "first_parent": first_parent, "station_verified": False, "station_error": err}
+
+
+def station_merge_group(sha):
+    """The protected merge-group ci.yml run that validated the Linux Station bytes of main commit `sha`.
+
+    Checks `sha`'s own canonical merge-group run first. When a mixed merge-queue batch landed a
+    non-Station PR after a Station PR (so `sha`'s own merge-group diff omitted Station), walks at
+    most `MAX_BATCH_STEPS` first-parent batch commits, requiring every step along the chain to pass
+    a canonical merge-group run and carry bit-for-bit identical `STATION_INPUT_PATHS` trees until
+    reaching the ancestor whose canonical merge-group run passed all `STATION_CHECKS`."""
+    current = _verify_station_merge_group(sha)
+    if current["station_verified"]:
+        return {"run_id": current["run_id"], "run_attempt": current["run_attempt"], "head_sha": current["head_sha"]}
+    first_parent = current["first_parent"]
+    if not first_parent:
+        raise StationError(current["station_error"])
+    entries = {}
+    expected_inputs = {path: object_at(current["tree"], path, entries) for path in STATION_INPUT_PATHS}
+    if None in expected_inputs.values():
+        raise StationError(current["station_error"])
+    step_sha = first_parent
+    for _ in range(MAX_BATCH_STEPS - 1):
+        step = _verify_station_merge_group(step_sha)
+        if not _station_inputs_match(step["tree"], expected_inputs, entries):
+            raise StationError(f"{current['station_error']} (Station inputs changed between {step_sha} and {sha})")
+        if step["station_verified"]:
+            return {"run_id": step["run_id"], "run_attempt": step["run_attempt"], "head_sha": step["head_sha"]}
+        if not step["first_parent"]:
+            break
+        step_sha = step["first_parent"]
+    raise StationError(current["station_error"])
 
 
 def station_protected_checks(sha, *, environ=None, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
