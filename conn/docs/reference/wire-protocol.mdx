@@ -3,9 +3,9 @@ title: "Wire Protocol"
 description: "Effect 4 RPC over /ws?orchestrationProtocol=2, ack-driven flow control, frame parts, MethodTable registration, and capabilities gating."
 ---
 
-All real-time communication between Conn clients (`crates/conn-client` used by Desktop and iPhone) and Conn Server (`apps/server`) runs over a single authenticated WebSocket at **`/ws?orchestrationProtocol=2`** speaking **Effect 4 RPC** JSON framing owned by `apps/server/crates/conn-ws` and `apps/server/crates/conn-contract`.
+All real-time communication between Conn clients (`crates/conn-client` used by Desktop and iPhone) and Conn Server (`apps/server`) runs over an authenticated transport negotiating either **Binary WS v3 / QUIC (`orchestrationProtocol=3`, `conn-proto`)** or the legacy **Effect 4 RPC JSON WebSocket (`/ws?orchestrationProtocol=2`)** owned by `apps/server/crates/conn-ws` and `apps/server/crates/conn-contract`.
 
-`conn-client` connects with `yawc` (`rustls-ring`), enabling RFC 7692 `permessage-deflate` compression so large snapshots and diffs transfer efficiently even over mobile links.
+`conn-client` connects with `quinn` (QUIC over WireGuard) and `yawc` (`rustls-ring`, RFC 7692 `permessage-deflate` WebSocket), automatically racing QUIC against Binary WS v3 and falling back cleanly to JSON WS v2 for older servers.
 
 ## Authentication and pairing
 
@@ -13,7 +13,16 @@ All real-time communication between Conn clients (`crates/conn-client` used by D
 2. **Orbit session handoff:** For Orbit-managed containers and hosts, clients fetch a scoped session directly from Orbit Gateway (`GET /api/v1/conn/environments/{id}/session`) over WireGuard HTTPS with no pairing card.
 3. **WebSocket ticket upgrade:** Before opening `/ws?orchestrationProtocol=2`, the client exchanges its HTTP session bearer for a short-lived WebSocket upgrade ticket.
 
-## Frame envelopes (`conn-ws`)
+## Binary WS v3 & QUIC transport (`orchestrationProtocol=3`)
+
+In `ProtocolPreference::Auto` mode, `conn-client` discovers server capabilities via `/.well-known/t3/environment` and negotiates the fastest supported transport:
+
+- **Binary framing (`conn-proto`):** Serializes canonical `Turn`, `TurnItem`, `LiveFrame`, and RPC envelopes with `postcard` and `lz4_flex` compression (for payloads > 4 KiB) over `/ws?orchestrationProtocol=3` or QUIC.
+- **3-stream QUIC multiplexing (`quinn`):** Separates traffic onto three prioritized streams — `0: Urgent RPC` (Send/Stop/Ack), `1: Realtime LiveFrame` (16 ms streaming deltas), and `2: Bulk` (large snapshots, diffs, PTY floods) — eliminating TCP head-of-line blocking over WireGuard.
+- **Safe connect race & fail-closed trust:** When QUIC is advertised, `conn-client` gives QUIC a **250 ms** head-start before racing a concurrent Binary WS v3 handshake (cancelling the loser prior to subscribing so subscriptions never duplicate). Certificate/pin mismatches return `QuicConnectError::TrustRejected` and **never** silently downgrade to WebSocket; 0-RTT early data is disabled. Transport failures populate a 60 s per-endpoint `UdpNegativeHint`, and TCP-only Incus guests disable QUIC advertisement via `CONN_QUIC=0`.
+- **Bounded wake/foreground probes:** After macOS wake or iOS foregrounding, `conn-client` runs a bounded 1.5 s `Command::Probe { rebind_quic }` health check rather than tearing down healthy sockets blindly.
+
+## Frame envelopes (`conn-ws`, JSON WS v2)
 
 Every WebSocket text message carries either a single JSON frame object tagged by `_tag` or a JSON array of frames. Request IDs are numeric counters (`i64`) echoed verbatim (strings are also accepted).
 

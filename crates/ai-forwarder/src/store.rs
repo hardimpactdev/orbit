@@ -98,6 +98,17 @@ impl GuardStore {
         Ok(())
     }
 
+    /// The task policy of an Instance, or `None` when it has none.
+    /// # Errors
+    /// Returns an error if `JetStream` cannot read the entry or the entry is unreadable.
+    pub async fn read_task(&self, instance_id: i64) -> anyhow::Result<Option<TaskGuard>> {
+        self.0
+            .get(task_key(instance_id))
+            .await?
+            .map(|body| Ok(serde_json::from_slice::<TaskEntry>(&body)?.guard))
+            .transpose()
+    }
+
     /// Writes a task policy, preserving its request count on update. Callers hold the Instance guard lock.
     /// # Errors
     /// Returns an error if `JetStream` cannot read or write the entry, or the stored data is invalid.

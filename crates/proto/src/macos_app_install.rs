@@ -104,71 +104,96 @@ pub mod error_code {
 pub enum ApprovedMacApp {
     /// Conn GPUI desktop Commander (`Conn GPUI.app`, `com.nckrtl.conn`, team `9SVJ4SYB9B`).
     Commander,
+    /// Conn Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`, team `9SVJ4SYB9B`).
+    Station,
 }
 
 impl ApprovedMacApp {
-    /// Stable lowercase identifier used for local state and rollback paths.
+    /// Stable lowercase identifier used for ledger rows, local state, and rollback paths.
     #[must_use]
     pub const fn slug(self) -> &'static str {
         match self {
             Self::Commander => "commander",
+            Self::Station => "station",
+        }
+    }
+
+    /// Stable lowercase identifier matching `macos_app_deliveries.app_id` and wire serialization.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        self.slug()
+    }
+
+    /// Underlying approved signing bundle metadata for this macOS app.
+    #[must_use]
+    pub const fn bundle(self) -> ApprovedBundle {
+        match self {
+            Self::Commander => ApprovedBundle::ConnGpui,
+            Self::Station => ApprovedBundle::Station,
         }
     }
 
     /// Exact `CFBundleIdentifier` and signed CodeDirectory identifier required for this app.
     #[must_use]
     pub const fn bundle_id(self) -> &'static str {
-        match self {
-            Self::Commander => ApprovedBundle::ConnGpui.bundle_id(),
-        }
+        self.bundle().bundle_id()
     }
 
     /// Exact top-level `.app` directory name inside the archive and target Applications folder.
     #[must_use]
     pub const fn app_name(self) -> &'static str {
-        match self {
-            Self::Commander => ApprovedBundle::ConnGpui.bundle_name(),
-        }
+        self.bundle().bundle_name()
     }
 
     /// Exact Apple Developer TeamIdentifier required on every signed target in this app.
     #[must_use]
     pub const fn team_id(self) -> &'static str {
         match self {
-            Self::Commander => TRUSTED_TEAM_ID,
+            Self::Commander | Self::Station => TRUSTED_TEAM_ID,
         }
     }
 
     /// Exact `CFBundleExecutable` value expected in `Contents/Info.plist`.
     #[must_use]
     pub const fn executable_name(self) -> &'static str {
-        match self {
-            Self::Commander => ApprovedBundle::ConnGpui.executable_name(),
-        }
+        self.bundle().executable_name()
     }
 
     /// Bundle-relative path of the main executable (`Contents/MacOS/<CFBundleExecutable>`).
     #[must_use]
     pub const fn main_executable_path(self) -> &'static str {
-        match self {
-            Self::Commander => ApprovedBundle::ConnGpui.main_executable_path(),
-        }
+        self.bundle().main_executable_path()
+    }
+
+    /// Exact `CFBundleIconFile` base name expected in `Contents/Info.plist` (without `.icns`).
+    #[must_use]
+    pub const fn icon_name(self) -> &'static str {
+        self.bundle().icon_name()
+    }
+
+    /// Bundle-relative path of the macOS icon file (`Contents/Resources/<icon_name>.icns`).
+    #[must_use]
+    pub const fn icon_relative_path(self) -> &'static str {
+        self.bundle().icon_relative_path()
+    }
+
+    /// Returns whether `value` from `Contents/Info.plist`'s `CFBundleIconFile` key matches this
+    /// app's expected icon (accepting either `<name>` or `<name>.icns`).
+    #[must_use]
+    pub fn matches_icon_plist_value(self, value: &str) -> bool {
+        self.bundle().matches_icon_plist_value(value)
     }
 
     /// Exact `Contents/Info.plist` key carrying the immutable 40-character lowercase Git commit SHA.
     #[must_use]
     pub const fn source_commit_plist_key(self) -> &'static str {
-        match self {
-            Self::Commander => ApprovedBundle::ConnGpui.source_commit_plist_key(),
-        }
+        self.bundle().source_commit_plist_key()
     }
 
     /// Exact nested helpers expected inside this bundle.
     #[must_use]
     pub const fn expected_helpers(self) -> &'static [ApprovedHelper] {
-        match self {
-            Self::Commander => ApprovedBundle::ConnGpui.required_helpers(),
-        }
+        self.bundle().required_helpers()
     }
 
     /// Exact bundle-relative paths of all expected nested helper executables.
@@ -182,16 +207,24 @@ impl ApprovedMacApp {
         ];
         match self {
             Self::Commander => COMMANDER_HELPER_PATHS,
+            Self::Station => &[],
         }
+    }
+
+    /// Whether `expected_cef_runtime` may be supplied on an [`AppInstallOrder`] for this app.
+    #[must_use]
+    pub const fn allows_cef_runtime(self) -> bool {
+        self.bundle().requires_signed_cef_runtime()
     }
 
     /// Whether `restart_if_running = true` is permitted for this app.
     ///
-    /// Always `false` for [`Self::Commander`] so an active desktop GUI session is never force-killed.
+    /// Always `false` for [`Self::Commander`] and [`Self::Station`] so active desktop sessions and
+    /// running `conn-server` processes are never force-killed during atomic `.app` swaps.
     #[must_use]
     pub const fn allows_restart_if_running(self) -> bool {
         match self {
-            Self::Commander => false,
+            Self::Commander | Self::Station => false,
         }
     }
 
@@ -547,6 +580,12 @@ impl AppInstallOrder {
             ));
         }
         if let Some(cef) = &self.expected_cef_runtime {
+            if !self.app.allows_cef_runtime() {
+                return Err(format!(
+                    "expected_cef_runtime is not permitted for approved app {:?}",
+                    self.app
+                ));
+            }
             cef.validate()?;
         }
         if self.allowed_download_hosts.is_empty()
@@ -910,11 +949,126 @@ mod tests {
     #[test]
     fn approved_commander_metadata_matches_signing_policy() {
         let app = ApprovedMacApp::Commander;
+        assert_eq!(app.slug(), "commander");
+        assert_eq!(app.id(), "commander");
+        assert_eq!(app.bundle(), ApprovedBundle::ConnGpui);
         assert_eq!(app.bundle_id(), "com.nckrtl.conn");
         assert_eq!(app.app_name(), "Conn GPUI.app");
         assert_eq!(app.team_id(), "9SVJ4SYB9B");
+        assert_eq!(app.executable_name(), "conn-app");
+        assert_eq!(app.main_executable_path(), "Contents/MacOS/conn-app");
+        assert_eq!(app.icon_name(), "Conn");
+        assert_eq!(app.icon_relative_path(), "Contents/Resources/Conn.icns");
+        assert!(app.matches_icon_plist_value("Conn"));
+        assert!(app.matches_icon_plist_value("Conn.icns"));
+        assert!(!app.matches_icon_plist_value("AppIcon"));
+        assert_eq!(app.source_commit_plist_key(), "OrbitSourceCommit");
         assert_eq!(app.expected_helpers().len(), 4);
         assert_eq!(app.expected_helper_paths().len(), 4);
+        assert!(app.allows_cef_runtime());
         assert!(!app.allows_restart_if_running());
+    }
+
+    #[test]
+    fn approved_station_metadata_matches_signing_policy() {
+        let app = ApprovedMacApp::Station;
+        assert_eq!(app.slug(), "station");
+        assert_eq!(app.id(), "station");
+        assert_eq!(app.bundle(), ApprovedBundle::Station);
+        assert_eq!(app.bundle_id(), "com.nckrtl.conn-server");
+        assert_eq!(app.app_name(), "Conn Server.app");
+        assert_eq!(app.team_id(), "9SVJ4SYB9B");
+        assert_eq!(app.executable_name(), "conn-server");
+        assert_eq!(app.main_executable_path(), "Contents/MacOS/conn-server");
+        assert_eq!(app.icon_name(), "AppIcon");
+        assert_eq!(app.icon_relative_path(), "Contents/Resources/AppIcon.icns");
+        assert!(app.matches_icon_plist_value("AppIcon"));
+        assert!(app.matches_icon_plist_value("AppIcon.icns"));
+        assert!(!app.matches_icon_plist_value("Conn"));
+        assert_eq!(app.source_commit_plist_key(), "ConnServerCommit");
+        assert!(app.expected_helpers().is_empty());
+        assert!(app.expected_helper_paths().is_empty());
+        assert!(!app.allows_cef_runtime());
+        assert!(!app.allows_restart_if_running());
+    }
+
+    #[test]
+    fn valid_station_order_and_receipt_round_trip_and_reject_cef_or_restart() {
+        let station_order = AppInstallOrder {
+            app: ApprovedMacApp::Station,
+            source_commit: SAMPLE_COMMIT.into(),
+            release_version: "0.8.1".into(),
+            download_url: format!(
+                "https://orbit-releases.eu-central.upcloudobjects.com/macos/station/{SAMPLE_COMMIT}/conn-station-macos-arm64.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={SECRET_SIG}"
+            ),
+            allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
+            expected_archive_sha256: SAMPLE_SHA.into(),
+            expected_archive_bytes: 18_500_000,
+            expected_bundle_id: "com.nckrtl.conn-server".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: MacAppInstallScope::Applications,
+            restart_if_running: false,
+        };
+        station_order.validate().expect("valid station order");
+
+        let wire = serde_json::to_value(&station_order).expect("serialize");
+        assert_eq!(wire["app"], json!("station"));
+        assert!(wire.get("expected_cef_runtime").is_none());
+        let decoded: AppInstallOrder = serde_json::from_value(wire).expect("deserialize");
+        assert_eq!(decoded, station_order);
+        decoded.validate().expect("decoded station order valid");
+
+        // UserApplications scope is also valid for Station.
+        let mut user_scope_order = station_order.clone();
+        user_scope_order.install_scope = MacAppInstallScope::UserApplications;
+        user_scope_order
+            .validate()
+            .expect("station user_applications scope valid");
+
+        // Station must reject expected_cef_runtime.
+        let mut with_cef = station_order.clone();
+        with_cef.expected_cef_runtime = sample_order().expected_cef_runtime;
+        assert!(
+            with_cef.validate().is_err(),
+            "Station must reject expected_cef_runtime"
+        );
+
+        // Station must reject Commander bundle ID.
+        let mut wrong_bundle = station_order.clone();
+        wrong_bundle.expected_bundle_id = "com.nckrtl.conn".into();
+        assert!(wrong_bundle.validate().is_err());
+
+        // Station must reject restart_if_running = true.
+        let mut bad_restart = station_order.clone();
+        bad_restart.restart_if_running = true;
+        assert!(bad_restart.validate().is_err());
+
+        // Valid Station receipt matches /Applications/Conn Server.app and rejects Commander path.
+        let receipt = AppInstallReceipt {
+            app: ApprovedMacApp::Station,
+            outcome: AppInstallOutcome::Installed,
+            source_commit: SAMPLE_COMMIT.into(),
+            release_version: "0.8.1".into(),
+            archive_sha256: SAMPLE_SHA.into(),
+            install_path: "/Applications/Conn Server.app".into(),
+            previous_commit: Some(PREV_COMMIT.into()),
+            running_relaunch_needed: true,
+        };
+        receipt
+            .validate_against(&station_order)
+            .expect("valid station receipt");
+
+        let mut wrong_path = receipt.clone();
+        wrong_path.install_path = "/Applications/Conn GPUI.app".into();
+        assert!(wrong_path.validate_against(&station_order).is_err());
+
+        let user_receipt = AppInstallReceipt {
+            install_path: "/Users/nick/Applications/Conn Server.app".into(),
+            ..receipt
+        };
+        user_receipt
+            .validate_against(&user_scope_order)
+            .expect("valid user_applications station receipt");
     }
 }

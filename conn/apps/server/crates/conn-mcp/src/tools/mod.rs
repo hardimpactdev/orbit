@@ -229,7 +229,6 @@ pub(crate) const HANDLED: &[&str] = &[
     "conn_project_clone",
     "conn_environment_read",
     "conn_environment_links",
-    "conn_environment_unlink",
     "conn_environment_preferences_update",
 ];
 
@@ -397,7 +396,6 @@ async fn call_in(cx: &Cx<'_>, name: &str, args: Args) -> ToolResult {
         "conn_project_clone" => projects::clone(cx, &args).await,
         "conn_environment_read" => Ok(projects::environment(cx)),
         "conn_environment_links" => crate::peers::links(cx).await,
-        "conn_environment_unlink" => crate::peers::unlink(cx, &args).await,
         "conn_environment_preferences_update" => crate::peers::preferences_update(cx, &args).await,
         "conn_thread_list" => threads::list(cx, &args).await,
         "conn_thread_read" => threads::read(cx, &args).await,
@@ -759,7 +757,28 @@ pub(crate) async fn dispatch_to(
     command: Value,
 ) -> Result<u64, ToolError> {
     let command: Command = from_json(command).map_err(|e| internal(format!("bad command: {e}")))?;
-    match engine.dispatch(command).await {
+    dispatch_result(engine.dispatch(command).await)
+}
+
+/// [`dispatch_to`] of a `thread.create` whose thread starts bound to `folder`
+/// ([`conn_engine::Engine::create_thread_in_folder`]).
+pub(crate) async fn dispatch_in_folder_to(
+    engine: &dyn conn_engine::Engine,
+    command: Value,
+    folder: String,
+) -> Result<u64, ToolError> {
+    let command: Command = from_json(command).map_err(|e| internal(format!("bad command: {e}")))?;
+    dispatch_result(engine.create_thread_in_folder(command, folder).await)
+}
+
+/// A dispatch's sequence, or its refusal as a tool error.
+fn dispatch_result(
+    result: Result<
+        conn_contract::DispatchCommandResult,
+        EngineError<conn_contract::DispatchCommandError>,
+    >,
+) -> Result<u64, ToolError> {
+    match result {
         Ok(result) => Ok(conn_contract::to_json(&result)["sequence"]
             .as_u64()
             .unwrap_or(0)),

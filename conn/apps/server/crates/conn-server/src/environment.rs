@@ -405,12 +405,11 @@ pub fn capabilities(server_restart: bool) -> ExecutionEnvironmentCapabilities {
     // projects.listIgnoredFiles, with `query` (conn-files entries::list_ignored).
     capabilities.ignored_file_listing = Some(true);
     capabilities.ignored_file_search = Some(true);
-    // Links to other environments (`crate::peers`), `/mcp` narrowing an OAuth client by
-    // `T3-Mode-Limit`, the link fence (`linkOrigin`), and peer-link pairing codes.
-    capabilities.peer_links = Some(true);
+    // `/mcp` narrowing an OAuth client by `T3-Mode-Limit`, and the link fence (`linkOrigin`).
+    // `peerLinks` and `peerLinkPairingCodes` stay off: this server creates, forgets and answers
+    // no peer link (Orbit grants the access). `peerLinks.list` still answers.
     capabilities.mcp_mode_limit_header = Some(true);
     capabilities.link_fence = Some(true);
-    capabilities.peer_link_pairing_codes = Some(true);
     // Served features mobile gates on: `/clear` dispatch (`freshContext` in conn-engine),
     // one-time and fresh-session schedules (conn-features), PR watches, issue links and the
     // per-command output stream.
@@ -512,8 +511,6 @@ mod tests {
                 "mcpModeLimitHeader",
                 "modelCatalogRefresh",
                 "oneTimeSchedules",
-                "peerLinkPairingCodes",
-                "peerLinks",
                 "pullRequestChecks",
                 "pullRequests",
                 "scheduledTaskThreadModes",

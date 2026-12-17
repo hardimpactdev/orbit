@@ -5,7 +5,8 @@
 use std::time::Duration;
 
 use conn_client::{
-    ClientError, ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig,
+    ClientError, ClientEvent, Connection, ConnectionStatus, Credential, ProtocolPreference,
+    ServerConfig, StartOptions,
 };
 use conn_contract::OrchestrationV2ThreadStreamItem as Item;
 use conn_ws::{Exit, FromClient, FromServer, Request, encode_server_frame};
@@ -199,7 +200,14 @@ async fn recovers_sends_and_thread_after_server_restart() -> Result<(), Box<dyn 
         http_base_url: url::Url::parse(&format!("http://{addr}"))?,
         credential: Credential::Bearer("test-bearer".to_owned()),
     };
-    let (conn, mut events) = Connection::start(config, &tokio::runtime::Handle::current());
+    let (conn, mut events) = Connection::start_with_options(
+        config,
+        &tokio::runtime::Handle::current(),
+        StartOptions {
+            protocol: ProtocolPreference::JsonWsV2,
+            ..StartOptions::default()
+        },
+    );
     assert!(
         wait_for_status(&mut events, |s| matches!(s, ConnectionStatus::Connected)).await,
         "the client connects"
@@ -358,7 +366,14 @@ async fn fails_a_call_that_is_unsafe_to_repeat_when_the_session_drops()
         http_base_url: url::Url::parse(&format!("http://{addr}"))?,
         credential: Credential::Bearer("test-bearer".to_owned()),
     };
-    let (conn, mut events) = Connection::start(config, &tokio::runtime::Handle::current());
+    let (conn, mut events) = Connection::start_with_options(
+        config,
+        &tokio::runtime::Handle::current(),
+        StartOptions {
+            protocol: ProtocolPreference::JsonWsV2,
+            ..StartOptions::default()
+        },
+    );
     assert!(
         wait_for_status(&mut events, |s| matches!(s, ConnectionStatus::Connected)).await,
         "the client connects"
@@ -507,7 +522,14 @@ async fn malformed_seq_reconnect_recovers_snapshot_and_keeps_same_id_retry()
         http_base_url: url::Url::parse(&format!("http://{addr}"))?,
         credential: Credential::Bearer("test-bearer".to_owned()),
     };
-    let (conn, mut events) = Connection::start(config, &tokio::runtime::Handle::current());
+    let (conn, mut events) = Connection::start_with_options(
+        config,
+        &tokio::runtime::Handle::current(),
+        StartOptions {
+            protocol: ProtocolPreference::JsonWsV2,
+            ..StartOptions::default()
+        },
+    );
     assert!(
         wait_for_status(&mut events, |s| matches!(s, ConnectionStatus::Connected)).await,
         "client connects on session 1"
@@ -739,7 +761,14 @@ async fn store_owned_malformed_seq_preserves_committed_cursor_on_reconnect()
         http_base_url: url::Url::parse(&format!("http://{addr}"))?,
         credential: Credential::Bearer("test-bearer".to_owned()),
     };
-    let (conn, mut events) = Connection::start(config, &tokio::runtime::Handle::current());
+    let (conn, mut events) = Connection::start_with_options(
+        config,
+        &tokio::runtime::Handle::current(),
+        StartOptions {
+            protocol: ProtocolPreference::JsonWsV2,
+            ..StartOptions::default()
+        },
+    );
     assert!(
         wait_for_status(&mut events, |s| matches!(s, ConnectionStatus::Connected)).await,
         "client connects on session 1"

@@ -87,6 +87,48 @@ pub struct TurnItem {
     pub metadata_json: Option<Vec<u8>>,
 }
 
+impl TurnItem {
+    /// Returns `true` when `metadata_json` marks this item's full tool output as tiered/omitted
+    /// (`"outputOmitted":true`), signaling clients to enable lazy `orchestration.getTurnItem`
+    /// expansion without requiring a JSON DOM parser in `conn-proto`.
+    #[must_use]
+    pub fn is_output_omitted(&self) -> bool {
+        let Some(meta) = self.metadata_json.as_deref() else {
+            return false;
+        };
+        let Ok(text) = std::str::from_utf8(meta) else {
+            return false;
+        };
+        text.contains("\"outputOmitted\":true") || text.contains("\"outputOmitted\": true")
+    }
+}
+
+/// Lifecycle state of a thread in the v3 storage engine (active history vs. 14-day pruned stub).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ThreadPruneState {
+    /// Thread retains full hot turn history.
+    Active,
+    /// Thread body was pruned after the retention window; durable stub metadata & lineage remain.
+    PrunedStub { pruned_at_ms: i64 },
+}
+
+/// Bounded immutable segment of a [`Turn`] keyed by `(thread_id, generation, turn_idx, seg_idx)`.
+/// Splitting long agent turns (e.g. > 64 items or > 256 KiB) into segments prevents silent item
+/// drops, poison-turn decode cliffs, and quadratic mid-turn draft rewrites.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnSegment {
+    pub thread_id: String,
+    pub generation: u64,
+    pub turn_idx: u64,
+    pub seg_idx: u32,
+    pub revision: u64,
+    pub turn_id: String,
+    pub status: TurnStatus,
+    pub created_at_ms: i64,
+    pub completed_at_ms: Option<i64>,
+    pub items: Vec<TurnItem>,
+}
+
 /// One canonical immutable or in-progress turn of a thread.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Turn {
@@ -165,5 +207,12 @@ pub enum LiveFrame {
         turn_idx: u64,
         turn_id: String,
         sequence: i64,
+    },
+    /// Signals that a thread's storage `generation` advanced (e.g. 14-day settled-thread
+    /// stubbing or compaction), instructing clients to evict cached turns for older generations.
+    ThreadInvalidated {
+        thread_id: String,
+        generation: u64,
+        pruned_at_ms: Option<i64>,
     },
 }

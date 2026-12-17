@@ -19,6 +19,9 @@ mod bounded_snapshots;
 #[path = "engine_tests/claude_control.rs"]
 mod claude_control;
 
+#[path = "engine_tests/cold_output.rs"]
+mod cold_output;
+
 #[path = "engine_tests/codex_wake.rs"]
 mod codex_wake;
 
@@ -51,6 +54,12 @@ mod directory_binding;
 
 #[path = "engine_tests/existing_worktree.rs"]
 mod existing_worktree;
+
+#[path = "engine_tests/folder_launch.rs"]
+mod folder_launch;
+
+#[path = "engine_tests/folder_identity.rs"]
+mod folder_identity;
 
 const ROOT: &str = "/tmp/conn-engine-project";
 
@@ -7172,7 +7181,7 @@ async fn until_provider_turn<E: serde::Serialize>(
 #[tokio::test(flavor = "current_thread")]
 async fn working_threads_include_archived_runs_and_skip_idle_threads() {
     let db = TempDb::new("working");
-    let (engine, _) = open(&db);
+    let (engine, provider) = open(&db);
     dispatch(&engine, create("t1", "c1")).await;
     dispatch(&engine, create("t2", "c2")).await;
     assert_eq!(engine.working_threads().await.unwrap(), []);
@@ -7193,12 +7202,75 @@ async fn working_threads_include_archived_runs_and_skip_idle_threads() {
         engine.working_threads().await.unwrap(),
         std::slice::from_ref(&working)
     );
+    // The archive's session detach runs later, on the effect worker. Hold it before it runs, so
+    // the read below sees the archived thread while its run is still active; hold it again after
+    // it ran, before its settlement, to read what the detach did.
+    let (before_tx, before) = tokio::sync::oneshot::channel();
+    let (run_detach, before_rx) = tokio::sync::oneshot::channel();
+    let (after_tx, after) = tokio::sync::oneshot::channel();
+    let (settle_detach, after_rx) = tokio::sync::oneshot::channel();
+    {
+        let mut hooks = crate::lock(&engine.inner().worker_hooks);
+        hooks.run_pause = Some(("provider-session.detach", before_tx, before_rx));
+        hooks.settle_pause = Some(("provider-session.detach", after_tx, after_rx));
+    }
+    let closes = provider.closed.load(std::sync::atomic::Ordering::SeqCst);
     dispatch(
         &engine,
         json!({"type": "thread.archive", "commandId": "c4", "threadId": "t1"}),
     )
     .await;
-    assert_eq!(engine.working_threads().await.unwrap(), [working]);
+    timeout(Duration::from_secs(5), before)
+        .await
+        .expect("the detach reaches its barrier")
+        .unwrap();
+    // One read transaction: the thread, its run and the list come from the same snapshot.
+    let view = |engine: &SqliteEngine| {
+        let inner = engine.inner().clone();
+        async move {
+            inner
+                .read(|store| {
+                    let archived = !store.thread("t1")?.unwrap_or_default()["archivedAt"].is_null();
+                    let status = store.entities("t1", "runs")?[0]["status"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned();
+                    Ok((archived, status, store.working_threads()?))
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let (archived, status, listed) = view(&engine).await;
+    assert!(archived, "t1 is archived");
+    assert_eq!(status, "running", "held before the detach");
+    assert_eq!(listed, std::slice::from_ref(&working));
+
+    // Released, the detach runs. What the list then shows follows the run's actual status.
+    run_detach.send(()).unwrap();
+    timeout(Duration::from_secs(5), after)
+        .await
+        .expect("the detach ran")
+        .unwrap();
+    let closed = provider.closed.load(std::sync::atomic::Ordering::SeqCst) > closes;
+    settle_detach.send(()).unwrap();
+    if closed {
+        // The session closed with the run open: the pump stores its end (its end-event control).
+        until_run_ends(&mut thread).await;
+    }
+    let (archived, status, listed) = view(&engine).await;
+    assert!(archived, "t1 stays archived");
+    let active = ["preparing", "starting", "running", "waiting"].contains(&status.as_str());
+    assert!(
+        closed || active,
+        "no session closed, yet the run is {status}"
+    );
+    let expected: &[crate::WorkingThread] = if active {
+        std::slice::from_ref(&working)
+    } else {
+        &[]
+    };
+    assert_eq!(listed, expected, "closed {closed}, run status {status}");
 }
 
 #[tokio::test(flavor = "current_thread")]

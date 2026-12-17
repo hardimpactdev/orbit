@@ -362,22 +362,30 @@ pub const TASK_EFFORT_REFUSED: &str = "tasks.effort_refused";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TaskTurnTarget {
-    Existing { thread_id: String },
-    New { title: String, model: TaskTurnModel },
+    Existing {
+        thread_id: String,
+    },
+    New {
+        title: String,
+        model: TaskTurnModel,
+    },
+    /// Re-selects the model of an existing thread, then sends the prompt.
+    Configure {
+        thread_id: String,
+        model: TaskTurnModel,
+    },
 }
 
+/// The model a task turn asks for. The Technician maps `effort` to the option its Conn Server
+/// advertises for this provider instance and model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskTurnModel {
     pub instance_id: String,
     pub model: String,
-    pub options: std::collections::BTreeMap<String, ModelOption>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ModelOption {
-    Text(String),
-    Enabled(bool),
+    /// `None` leaves the Conn Server's model default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -722,6 +730,69 @@ mod tests {
             username: "shop".into(),
             password: "pw-canary-1234".into(),
         }
+    }
+
+    fn task_model(effort: Option<&str>) -> TaskTurnModel {
+        TaskTurnModel {
+            instance_id: "codex-work".into(),
+            model: "gpt-5.5".into(),
+            effort: effort.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_task_turn_target_round_trips_every_variant() {
+        let targets = [
+            TaskTurnTarget::Existing {
+                thread_id: "t1".into(),
+            },
+            TaskTurnTarget::New {
+                title: "Task".into(),
+                model: task_model(Some("high")),
+            },
+            TaskTurnTarget::Configure {
+                thread_id: "t1".into(),
+                model: task_model(None),
+            },
+        ];
+        for target in targets {
+            let wire = serde_json::to_value(&target).unwrap();
+            let back: TaskTurnTarget = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(back, target, "{wire}");
+        }
+        assert_eq!(
+            serde_json::to_value(TaskTurnTarget::Configure {
+                thread_id: "t1".into(),
+                model: task_model(Some("low")),
+            })
+            .unwrap(),
+            json!({"type": "configure", "thread_id": "t1",
+                "model": {"instance_id": "codex-work", "model": "gpt-5.5", "effort": "low"}})
+        );
+    }
+
+    #[test]
+    fn an_omitted_effort_is_not_serialized() {
+        let wire = serde_json::to_value(task_model(None)).unwrap();
+        assert_eq!(
+            wire,
+            json!({"instance_id": "codex-work", "model": "gpt-5.5"})
+        );
+        let back: TaskTurnModel = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.effort, None);
+    }
+
+    #[test]
+    fn an_old_new_target_with_options_is_refused() {
+        let old = json!({"type": "new", "title": "Task", "model": {
+            "instance_id": "codex", "model": "m", "options": {"effort": "high"}}});
+        assert!(serde_json::from_value::<TaskTurnTarget>(old).is_err());
+    }
+
+    #[test]
+    fn an_unknown_task_turn_target_is_refused() {
+        let unknown = json!({"type": "rotate", "thread_id": "t1"});
+        assert!(serde_json::from_value::<TaskTurnTarget>(unknown).is_err());
     }
 
     #[test]

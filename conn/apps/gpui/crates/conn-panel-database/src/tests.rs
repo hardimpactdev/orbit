@@ -423,6 +423,71 @@ fn the_toolbar_is_49px_tall_with_and_without_a_connection(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn a_query_with_no_rows_still_counts_them_and_an_error_is_a_plain_notice(cx: &mut TestAppContext) {
+    let scenario = Scenario {
+        env: true,
+        ..Scenario::default()
+    };
+    let (window, panel, _folder) = open_panel(cx, scenario, "dark-ocean");
+    let fixture = lab_fixture();
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            let reply = Ok((vec!["?column?".to_owned()], Vec::new()));
+            show_lab_workspace(panel, &fixture, "select 1 where 1 = 0", reply);
+            cx.notify();
+        });
+    });
+    frames(cx, window);
+    // The lab shows `Rows 0`, not a bare `Rows`, and the table's column count beside Structure.
+    assert!(shown(cx, window, "db-result-tabs-rows-count"));
+    assert!(shown(cx, window, "db-result-tabs-structure-count"));
+    // 10px above and below a 17px line, and the 1px border under it.
+    assert_eq!(
+        bounds(cx, window, "db-results-header").size.height,
+        px(38.0)
+    );
+    assert!(labelled(cx, window, "Refresh"));
+
+    cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            let reply = Err("no such table: nope");
+            show_lab_workspace(panel, &fixture, "select * from nope", reply);
+            cx.notify();
+        });
+    });
+    frames(cx, window);
+    assert!(shown(cx, window, "db-query-error"));
+    assert!(labelled(cx, window, "no such table: nope"));
+    // A failed query has no rows to count.
+    assert!(!shown(cx, window, "db-result-tabs-rows-count"));
+}
+
+#[gpui_kit::test]
+fn the_open_vault_database_is_checked_in_the_menu(cx: &mut TestAppContext) {
+    let scenario = Scenario {
+        env: true,
+        vault: 1,
+        ..Scenario::default()
+    };
+    let (window, panel, _folder) = open_panel(cx, scenario, "dark-ocean");
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.select_connection("vault:1", cx)));
+    frames(cx, window);
+    assert_eq!(selected_id(cx, &panel).as_deref(), Some("vault:1"));
+    open_menu(cx, window);
+    assert!(shown(cx, window, "db-conn-check-vault:1"));
+}
+
+#[gpui_kit::test]
+fn without_a_project_the_panel_shows_only_the_shared_empty_state(cx: &mut TestAppContext) {
+    let (window, panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.set_project(None, None, cx)));
+    frames(cx, window);
+    assert!(shown(cx, window, "db-no-project"));
+    assert!(shown(cx, window, "db-no-project-title"));
+    assert!(!shown(cx, window, "db-toolbar"));
+}
+
+#[gpui_kit::test]
 fn the_form_is_centred_and_spaces_its_fields_and_buttons(cx: &mut TestAppContext) {
     let (window, _panel, _folder) = open_panel(cx, Scenario::default(), "dark-ocean");
     click(cx, window, "db-add-btn");
@@ -854,13 +919,14 @@ fn render_design_screenshots() {
     let mut ctx = gpui_kit::HeadlessAppContext::with_platform(
         // `current_platform(true)` needs the main thread, which libtest does not give a test.
         std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
-        std::sync::Arc::new(()),
+        std::sync::Arc::new(conn_assets::superhero::AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
     for (theme, label) in [("dark-ocean", "dark-ocean"), ("t3-code-light", "light")] {
         let tokens = tokens_for(theme);
         let (window, panel) = ctx.update(|cx| {
             gpui_kit::init(cx);
+            conn_assets::fonts::register(cx);
             conn_ui::theme::apply_kit_theme(&tokens, cx);
             gpui_kit::open_window(
                 WindowOptions {
@@ -965,13 +1031,14 @@ fn render_connection_menu_screenshots() {
     std::fs::create_dir_all(dir).expect("an output folder");
     let mut ctx = gpui_kit::HeadlessAppContext::with_platform(
         std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
-        std::sync::Arc::new(()),
+        std::sync::Arc::new(conn_assets::superhero::AppAssets),
         gpui_kit::platform::current_headless_renderer,
     );
     for (theme, label) in [("dark-ocean", "dark-ocean"), ("t3-code-light", "light")] {
         let tokens = tokens_for(theme);
         let (window, panel) = ctx.update(|cx| {
             gpui_kit::init(cx);
+            conn_assets::fonts::register(cx);
             conn_ui::theme::apply_kit_theme(&tokens, cx);
             gpui_kit::open_window(
                 WindowOptions {
@@ -1055,4 +1122,333 @@ fn render_connection_menu_screenshots() {
         .expect("a window");
         shoot(&mut ctx, "menu-no-matches");
     }
+}
+
+/// The desktop lab's dummy Postgres (`lab-gpui/src/database.ts`): its tables, the `tasks` columns
+/// and the rows `select * from "tasks" limit 100` returns, so a render shows what the lab shows.
+#[derive(serde::Deserialize)]
+struct LabFixture {
+    tables: Vec<String>,
+    columns: Vec<conn_database::DatabaseColumn>,
+    result_columns: Vec<String>,
+    rows: Vec<conn_database::DatabaseRow>,
+    duration_ms: f64,
+}
+
+fn lab_fixture() -> LabFixture {
+    serde_json::from_str(include_str!("lab_fixture.json")).expect("the lab fixture")
+}
+
+/// The lab's `.env` database (`envDatabase` in `databaseFixture.ts`).
+fn lab_env_folder() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    std::fs::write(
+        dir.path().join(".env"),
+        "DB_CONNECTION=pgsql\nDB_HOST=app-db.orbit\nDB_PORT=5432\nDB_DATABASE=conn_app\nDB_USERNAME=conn\n",
+    )
+    .expect("a .env file");
+    dir
+}
+
+/// The lab's Vault database (`vaultDatabase` in `databaseFixture.ts`).
+fn lab_vault_connection() -> PanelConnection {
+    let mut connection = vault_connection(1);
+    connection.id = "vault:orbit".to_owned();
+    connection.name = "Orbit development".to_owned();
+    connection.connection.host = "orbit-db".to_owned();
+    connection.connection.database = "orbit_dev".to_owned();
+    connection
+}
+
+/// What a finished load of the open connection would leave: its tables, `tasks` picked, and the
+/// query `reply` for `sql` (rows, or an error).
+fn show_lab_workspace(
+    panel: &mut DatabasePanel,
+    fixture: &LabFixture,
+    sql: &str,
+    reply: Result<(Vec<String>, Vec<conn_database::DatabaseRow>), &str>,
+) {
+    let connection = panel.selected_connection().expect("an open connection");
+    let key = conn_database::api::connection_key(&connection);
+    let nonce = panel.refresh_nonce;
+    panel.tables_load = Some(super::KeyedLoad {
+        key: format!("{key}:{nonce}"),
+        loading: false,
+        data: Some(fixture.tables.clone()),
+        error: None,
+    });
+    panel.picked = Some(super::PickedTable {
+        key: key.clone(),
+        table: "tasks".to_owned(),
+    });
+    panel.columns_load = Some(super::KeyedLoad {
+        key: format!("{key}:tasks:{nonce}"),
+        loading: false,
+        data: Some(fixture.columns.clone()),
+        error: None,
+    });
+    let project = panel.project_key.clone().expect("a project");
+    panel
+        .store
+        .set_sql(&project, &connection.id, sql.to_owned());
+    panel.synced_sql = None;
+    panel.tab = "rows";
+    panel.query = Some(match reply {
+        Ok((columns, rows)) => super::QueryState {
+            key,
+            running: false,
+            result: Some(conn_database::api::DatabaseQueryResult {
+                row_count: rows.len(),
+                columns,
+                rows,
+                truncated: false,
+                duration_ms: fixture.duration_ms,
+            }),
+            error: None,
+        },
+        Err(error) => super::QueryState {
+            key,
+            running: false,
+            result: None,
+            error: Some(error.to_owned()),
+        },
+    });
+}
+
+/// Renders the states the desktop lab shows (`?panel=database`) at the lab's panel size, in Dark
+/// Ocean and Light, for a side-by-side check against the lab's own screenshots. It opens no window
+/// on screen and takes no focus.
+///
+/// `CONN_DB_SHOTS_DIR=<dir> CONN_DB_SHOTS_PREFIX=after cargo test -p conn-panel-database
+/// render_lab_parity_screenshots -- --ignored`
+#[test]
+#[cfg(target_os = "macos")]
+#[ignore = "writes PNGs; set CONN_DB_SHOTS_DIR"]
+fn render_lab_parity_screenshots() {
+    use gpui_kit::Focusable as _;
+    use gpui_kit::test::TestEventExt as _;
+
+    const LAB_WIDTH_PX: f32 = 596.0;
+    const LAB_HEIGHT_PX: f32 = 803.0;
+    const LAB_SQL: &str = "select * from \"tasks\" limit 100";
+    let Some(dir) = std::env::var_os("CONN_DB_SHOTS_DIR") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    std::fs::create_dir_all(dir).expect("an output folder");
+    let prefix = std::env::var("CONN_DB_SHOTS_PREFIX").unwrap_or_else(|_| "native".to_owned());
+    let fixture = lab_fixture();
+    let rows = || Ok((fixture.result_columns.clone(), fixture.rows.clone()));
+    let mut ctx = gpui_kit::HeadlessAppContext::with_platform(
+        std::sync::Arc::new(gpui_apple::AppleTextSystem::new()),
+        std::sync::Arc::new(conn_assets::superhero::AppAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    for (theme, label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+        let tokens = tokens_for(theme);
+        let (window, frame) = ctx.update(|cx| {
+            gpui_kit::init(cx);
+            conn_assets::fonts::register(cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Point::default(),
+                        size(px(LAB_WIDTH_PX), px(LAB_HEIGHT_PX)),
+                    ))),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| {
+                    let panel = cx.new(|cx| DatabasePanel::new(tokens.clone(), window, cx));
+                    let background = conn_ui::color::to_hsla(tokens.shell_card);
+                    cx.new(|_| LabFrame { panel, background })
+                },
+            )
+            .expect("a window")
+        });
+        let panel = ctx.update(|cx| frame.read(cx).panel.clone());
+        let env_folder = lab_env_folder();
+        let bare_folder = project_folder(false);
+        let settle = |ctx: &mut gpui_kit::HeadlessAppContext| {
+            for _ in 0..3 {
+                ctx.update_window(window, |_, w, c| w.render_frame(c))
+                    .expect("a frame");
+                ctx.run_until_parked();
+            }
+        };
+        let shoot = |ctx: &mut gpui_kit::HeadlessAppContext, name: &str| {
+            settle(ctx);
+            let image = ctx.capture_screenshot(window).expect("a screenshot");
+            image
+                .save(dir.join(format!("{prefix}-{name}-{label}.png")))
+                .expect("a saved PNG");
+        };
+        let hover = |ctx: &mut gpui_kit::HeadlessAppContext, at: Point<Pixels>| {
+            ctx.update_window(window, |_, w, c| w.pointer_move(at, None, c))
+                .expect("a pointer move");
+            settle(ctx);
+        };
+        let center_of = |ctx: &mut gpui_kit::HeadlessAppContext, id: &'static str| {
+            ctx.update_window(window, |_, w, _| w.find(id).bounds().center())
+                .expect("a window")
+        };
+        let set = |ctx: &mut gpui_kit::HeadlessAppContext,
+                   root: Option<&Path>,
+                   vault: bool,
+                   edit: &dyn Fn(&mut DatabasePanel, &mut gpui_kit::Context<'_, DatabasePanel>)| {
+            ctx.update(|cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.store = DatabaseStore::default();
+                    panel.vault_connections.clear();
+                    panel.vault_status = None;
+                    panel.editing = None;
+                    panel.menu_open = false;
+                    panel.project_key = None;
+                    panel.workspace_root = None;
+                    if let Some(root) = root {
+                        panel.set_project(
+                            Some(PROJECT.to_owned()),
+                            Some(root.to_string_lossy().into_owned()),
+                            cx,
+                        );
+                    }
+                    if vault {
+                        let token = panel.begin_vault_load_for_test();
+                        panel.finish_vault_load_for_test(token, vec![lab_vault_connection()], cx);
+                    }
+                    edit(panel, cx);
+                    cx.notify();
+                });
+            });
+        };
+        let away = point_at(4.0, LAB_HEIGHT_PX - 4.0);
+
+        // The lab's first view: `.env` open on `tasks`, its rows.
+        set(&mut ctx, Some(env_folder.path()), true, &|panel, _| {
+            show_lab_workspace(panel, &fixture, LAB_SQL, rows());
+        });
+        hover(&mut ctx, away);
+        shoot(&mut ctx, "connected");
+        for (name, id) in [
+            ("hover-tool", "db-refresh-btn"),
+            ("hover-run", "db-run-btn"),
+            ("hover-picker", "db-connection-trigger"),
+        ] {
+            let at = center_of(&mut ctx, id);
+            hover(&mut ctx, at);
+            shoot(&mut ctx, name);
+        }
+        hover(&mut ctx, away);
+        ctx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                let handle = panel.filter_input.read(cx).focus_handle(cx);
+                window.focus(&handle, cx);
+            });
+        })
+        .expect("a window");
+        shoot(&mut ctx, "search-focus");
+        ctx.update_window(window, |_, window, cx| {
+            window.blur(cx);
+            panel.update(cx, |panel, cx| {
+                panel.tab = "structure";
+                cx.notify();
+            });
+        })
+        .expect("a window");
+        shoot(&mut ctx, "structure");
+        ctx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.tab = "rows";
+                panel.toggle_menu(window, cx);
+            });
+        })
+        .expect("a window");
+        shoot(&mut ctx, "menu");
+
+        // Vault's database open: its mark in the trigger, and the menu's check beside it.
+        set(&mut ctx, Some(env_folder.path()), true, &|panel, cx| {
+            panel.select_connection("vault:orbit", cx);
+            show_lab_workspace(panel, &fixture, LAB_SQL, Ok((Vec::new(), Vec::new())));
+            panel.query = None;
+        });
+        shoot(&mut ctx, "vault-connected");
+        ctx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.toggle_menu(window, cx));
+        })
+        .expect("a window");
+        shoot(&mut ctx, "vault-menu");
+
+        // A failing query, then one that returns no rows.
+        set(&mut ctx, Some(env_folder.path()), true, &|panel, cx| {
+            panel.select_connection("vault:orbit", cx);
+            show_lab_workspace(
+                panel,
+                &fixture,
+                "select * from nope",
+                Err("no such table: nope"),
+            );
+        });
+        shoot(&mut ctx, "query-error");
+        set(&mut ctx, Some(env_folder.path()), true, &|panel, cx| {
+            panel.select_connection("vault:orbit", cx);
+            show_lab_workspace(
+                panel,
+                &fixture,
+                "select 1 where 1 = 0",
+                Ok((vec!["?column?".to_owned()], Vec::new())),
+            );
+        });
+        shoot(&mut ctx, "zero-rows");
+
+        // The Add connection form, seeded from `.env` as the lab's "Add connection…" is.
+        set(&mut ctx, Some(env_folder.path()), true, &|panel, cx| {
+            panel.select_connection("vault:orbit", cx);
+        });
+        ctx.update_window(window, |_, window, cx| {
+            panel.update(cx, |panel, cx| panel.begin_add_connection(true, window, cx));
+        })
+        .expect("a window");
+        shoot(&mut ctx, "form");
+        let at = center_of(&mut ctx, "db-form-cancel");
+        hover(&mut ctx, at);
+        shoot(&mut ctx, "form-hover-cancel");
+        hover(&mut ctx, away);
+
+        // No database at all, then databases but none open, then no project.
+        set(&mut ctx, Some(bare_folder.path()), false, &|_, _| {});
+        shoot(&mut ctx, "empty");
+        set(&mut ctx, Some(env_folder.path()), true, &|panel, cx| {
+            panel.disconnect(cx);
+        });
+        shoot(&mut ctx, "pick");
+        set(&mut ctx, None, false, &|_, _| {});
+        shoot(&mut ctx, "no-project");
+    }
+}
+
+/// The app's card behind the panel, which paints no background of its own.
+struct LabFrame {
+    panel: Entity<DatabasePanel>,
+    background: gpui_kit::Hsla,
+}
+
+impl gpui_kit::Render for LabFrame {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        _: &mut gpui_kit::Context<'_, Self>,
+    ) -> impl gpui_kit::IntoElement {
+        use gpui_kit::{ParentElement as _, Styled as _};
+        gpui_kit::div()
+            .size_full()
+            .bg(self.background)
+            .child(self.panel.clone())
+    }
+}
+
+fn point_at(x: f32, y: f32) -> Point<Pixels> {
+    gpui_kit::point(px(x), px(y))
 }

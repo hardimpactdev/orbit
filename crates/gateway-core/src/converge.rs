@@ -11,7 +11,7 @@
 //! show both, so drift is visible whenever a report arrives, not only during a converge. See
 //! `dev/converge-contract.md`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Deref;
 use std::sync::{Arc, RwLock};
 
@@ -47,7 +47,7 @@ impl Deref for Observation {
 }
 
 /// The newest state each node put into the node state bucket, fed by [`crate::presence`].
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct NodeStates {
     reports: Arc<RwLock<HashMap<String, Received>>>,
     /// The last report from the node state bucket alone: a converge receipt never replaces it.
@@ -159,6 +159,35 @@ impl NodeStates {
             },
             at,
         ))
+    }
+
+    /// Distinct [`orbit_proto::station::StationIdentity::digest`] values currently reported by
+    /// known nodes (including both bucket reports and converge receipts), used by S3 retention
+    /// pruning so no active Linux Station revision is deleted while any host still reports it.
+    #[must_use]
+    pub fn reported_station_digests(&self) -> BTreeSet<String> {
+        let mut digests = BTreeSet::new();
+        for (state, _) in self
+            .reports
+            .read()
+            .expect("node state read lock is not poisoned")
+            .values()
+        {
+            if let Some(digest) = state.station.as_ref() {
+                digests.insert(digest.clone());
+            }
+        }
+        for (state, _) in self
+            .reported
+            .read()
+            .expect("node state read lock is not poisoned")
+            .values()
+        {
+            if let Some(digest) = state.station.as_ref() {
+                digests.insert(digest.clone());
+            }
+        }
+        digests
     }
 }
 
@@ -298,6 +327,9 @@ pub struct Desired {
     /// ([`runtimes`]). A node whose reported `runtimes` differs needs its roles converged. `None` compares nothing, and
     /// neither does an agent that reports no runtime set: it predates versioned runtimes and cannot serve one.
     pub runtimes: Option<String>,
+    /// The [`orbit_proto::station::StationIdentity::digest`] an `app-dev` node should report when
+    /// Hub has an active S3-published Linux Station. `None` compares nothing.
+    pub station: Option<String>,
     /// The public Fleet Root CA PEM Linux nodes should trust.
     pub fleet_root_ca: Option<String>,
     /// Gateway transport configuration, when planning a converge.
@@ -312,6 +344,7 @@ impl Default for Desired {
             role_settings: orbit_proto::RoleSettings::default().digest(),
             pki: None,
             runtimes: None,
+            station: None,
             fleet_root_ca: None,
             transport_ports: None,
         }
@@ -324,6 +357,17 @@ impl Desired {
         s.role_settings.as_deref() == Some(self.role_settings.as_str())
             && self.pki.as_ref().is_none_or(|d| s.pki.as_ref() == Some(d))
             && runtimes_match(self.runtimes.as_deref(), s.runtimes.as_deref())
+    }
+
+    /// Whether `role` matches the node's reported role settings, PKI, runtime set, and (for
+    /// `app-dev`) active Linux Station digest.
+    fn role_matches(&self, role: &str, s: &NodeState) -> bool {
+        self.settings_match(s)
+            && (role != "app-dev"
+                || self
+                    .station
+                    .as_deref()
+                    .is_none_or(|expected| s.station.as_deref() == Some(expected)))
     }
 
     fn fleet_root_ca_hashes<'a>(
@@ -367,6 +411,28 @@ pub async fn runtimes_digest(node: &db::Node) -> db::Result<Option<String>> {
     Ok(runtimes(node).await?.map(|r| r.digest()))
 }
 
+/// The active S3-published Linux Station [`orbit_proto::station::StationIdentity::digest`] that
+/// `node` should report when it is a managed Linux node holding a non-removing `app-dev` role.
+/// Returns `Ok(None)` when S3 release storage is unconfigured or no Linux Station has been
+/// published yet.
+pub async fn station_digest(node: &db::Node) -> db::Result<Option<String>> {
+    let eligible = node.agent
+        && node.platform == "linux"
+        && node
+            .roles
+            .iter()
+            .any(|r| r.status != "removing" && r.role == "app-dev");
+    if !eligible {
+        return Ok(None);
+    }
+    let active = crate::release_storage::config::active_linux_station()
+        .await
+        .map_err(|err| laravel::Error::msg(err.to_string()))?;
+    Ok(active
+        .and_then(|record| record.station_identity())
+        .map(|identity| identity.digest()))
+}
+
 /// What a node should have now: every assigned role that is not being removed, and every Tool
 /// it records. The PKI is compared only by a converge, which can issue it.
 pub fn desired(node: &db::Node, tools: &[db::tools::Tool], fleet_root_ca: Option<&str>) -> Desired {
@@ -381,6 +447,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool], fleet_root_ca: Option
         role_settings: node.settings.digest(),
         pki: None,
         runtimes: None,
+        station: None,
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         transport_ports: None,
     }
@@ -456,7 +523,6 @@ fn compare_items(
     ports: Option<TransportPorts>,
 ) -> Vec<Item> {
     let mut out = Vec::new();
-    let settings_match = |s: &NodeState| desired.settings_match(s);
     for role in ROLES {
         let wanted = desired.roles.iter().any(|d| d == role);
         let reported = observed.and_then(|s| s.roles.get(*role));
@@ -466,11 +532,13 @@ fn compare_items(
         let seen = match (observed, reported) {
             (None, _) => None,
             (Some(_), None) => Some("absent"),
-            (Some(s), Some(r)) if r.in_sync() && (!wanted || settings_match(s)) => Some("in_sync"),
+            (Some(s), Some(r)) if r.in_sync() && (!wanted || desired.role_matches(role, s)) => {
+                Some("in_sync")
+            }
             (Some(_), Some(r)) if r.applied.is_none() => Some("not_applied"),
             (Some(s), Some(r))
                 if r.applied.as_deref() != Some(r.planned.as_str())
-                    || (wanted && !settings_match(s)) =>
+                    || (wanted && !desired.role_matches(role, s)) =>
             {
                 Some("changed")
             }
@@ -673,13 +741,12 @@ pub fn plan(
         firewall,
         ..Plan::default()
     };
-    let settings_match = |s: &NodeState| desired.settings_match(s);
     for role in ROLES
         .iter()
         .filter(|r| desired.roles.iter().any(|d| d == *r))
     {
         let in_sync = observed
-            .filter(|s| settings_match(s))
+            .filter(|s| desired.role_matches(role, s))
             .and_then(|s| s.roles.get(*role))
             .is_some_and(|r| r.in_sync());
         if in_sync {
@@ -752,6 +819,7 @@ mod tests {
             role_settings: Some(orbit_proto::RoleSettings::default().digest()),
             pki: None,
             runtimes: None,
+            station: None,
             bridge_address: None,
             apt_repositories: Default::default(),
             firewall: None,
@@ -1124,5 +1192,86 @@ mod tests {
         states.record(newest.clone(), now);
         states.record_receipt(receipt, now);
         assert_eq!(states.fresh("n1", now), Some(newest));
+    }
+
+    #[test]
+    fn station_digest_drift_scopes_only_to_app_dev_and_ignores_when_unconfigured() {
+        let mut state = observed();
+        state.roles = BTreeMap::from([
+            ("database".into(), role(true)),
+            ("app-dev".into(), role(true)),
+            ("app-prod".into(), role(true)),
+        ]);
+        let desired_digest = orbit_proto::station::StationIdentity {
+            commit: "a".repeat(40),
+            sha256: "1".repeat(64),
+            bytes: 4096,
+        }
+        .digest();
+        let older_digest = orbit_proto::station::StationIdentity {
+            commit: "b".repeat(40),
+            sha256: "2".repeat(64),
+            bytes: 4096,
+        }
+        .digest();
+
+        // 1. No active S3 station (`desired.station = None`) -> zero false drift whether
+        //    observed.station is None or Some(...).
+        let unconfigured = Desired {
+            roles: vec!["database".into(), "app-dev".into(), "app-prod".into()],
+            station: None,
+            ..Default::default()
+        };
+        assert!(plan(&unconfigured, Some(&state), None, false).is_empty());
+        assert!(
+            items(&unconfigured, Some(&state))
+                .iter()
+                .all(|item| item.matches)
+        );
+        state.station = Some(older_digest.clone());
+        assert!(plan(&unconfigured, Some(&state), None, false).is_empty());
+
+        // 2. Active S3 station configured (`desired.station = Some(desired_digest)`), node reports
+        //    older digest or None -> ONLY `app-dev` is drifted/planned; `database` & `app-prod`
+        //    stay in_sync/unchanged.
+        let with_station = Desired {
+            roles: vec!["database".into(), "app-dev".into(), "app-prod".into()],
+            station: Some(desired_digest.clone()),
+            ..Default::default()
+        };
+        for observed_station in [None, Some(older_digest)] {
+            state.station = observed_station;
+            let p = plan(&with_station, Some(&state), None, false);
+            assert_eq!(p.roles, vec!["app-dev"]);
+            assert!(p.unchanged.contains(&"role:database".to_owned()));
+            assert!(p.unchanged.contains(&"role:app-prod".to_owned()));
+
+            let drift_items = items(&with_station, Some(&state));
+            let by_role: HashMap<&str, &Item> = drift_items
+                .iter()
+                .map(|i| (i.resource.as_str(), i))
+                .collect();
+            assert!(by_role["database"].matches);
+            assert!(by_role["app-prod"].matches);
+            assert!(!by_role["app-dev"].matches);
+            assert_eq!(by_role["app-dev"].observed.as_deref(), Some("changed"));
+        }
+
+        // 3. Node reports matching Station digest -> everything in sync / unchanged.
+        state.station = Some(desired_digest.clone());
+        assert!(plan(&with_station, Some(&state), None, false).is_empty());
+        assert!(
+            items(&with_station, Some(&state))
+                .iter()
+                .all(|item| item.matches)
+        );
+
+        // 4. NodeStates::reported_station_digests collects digests across known nodes.
+        let states = NodeStates::default();
+        states.record(state, Utc::now());
+        assert_eq!(
+            states.reported_station_digests(),
+            BTreeSet::from([desired_digest])
+        );
     }
 }

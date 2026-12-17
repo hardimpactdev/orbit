@@ -674,6 +674,36 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
         Some(cef_rev)
     );
 
+    let linux_station = ArtifactKey::LinuxStation
+        .object_paths(&sha, &format!("orbit-station-{sha}-linux-x86_64.tar.gz"))
+        .expect("linux station paths");
+    assert_eq!(linux_station.prefix, format!("linux/station/{sha}/"));
+    assert_eq!(
+        linux_station.archive_key,
+        format!("linux/station/{sha}/orbit-station-{sha}-linux-x86_64.tar.gz")
+    );
+    assert_eq!(
+        linux_station.checksum_key,
+        format!("linux/station/{sha}/orbit-station-{sha}-linux-x86_64.tar.gz.sha256")
+    );
+    assert_eq!(
+        linux_station.manifest_key,
+        format!("linux/station/{sha}/manifest.json")
+    );
+    assert_eq!(
+        ArtifactKey::parse("linux/station"),
+        Ok(ArtifactKey::LinuxStation)
+    );
+    assert_eq!(
+        ArtifactKey::LinuxStation.revision_from_object_key(&linux_station.archive_key),
+        Some(sha.clone())
+    );
+    assert!(
+        ArtifactKey::LinuxStation
+            .object_paths("not-a-sha", "orbit-station.tar.gz")
+            .is_err()
+    );
+
     let st = ArtifactKey::Static("docs-bundle".into())
         .object_paths("v1.2.3", "bundle.tar.gz")
         .expect("static paths");
@@ -1361,6 +1391,7 @@ async fn max5_pruner_preserves_pins_in_flight_grace_and_deletes_reverse_commit_o
                 max_releases_override: Some(5),
                 grace_window: Duration::from_secs(10 * 60),
                 now: prune_now,
+                node_states: None,
             },
         )
         .await;
@@ -2089,6 +2120,547 @@ async fn scoped_local_prune_for_commander_never_touches_station_directories() {
                 "station dir {sta_op} must NOT be touched by commander-scoped prune"
             );
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_macos_app_deliveries() {
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 5
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure S3");
+
+            let dest = mock.destination();
+            let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+            let base_time = Utc
+                .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
+                .single()
+                .expect("base_time");
+            let prune_now = base_time + TimeDelta::hours(2);
+
+            // Publish 9 Commander releases: r1 (oldest) .. r9 (newest), all past grace window.
+            // Top-5 = r5..r9.
+            // r1: unpinned -> MUST BE PRUNED.
+            // r2: referenced by `macos_app_deliveries.previous_revision` -> MUST BE KEPT.
+            // r3: referenced by `macos_app_deliveries.installed_revision` -> MUST BE KEPT.
+            // r4: referenced by `macos_app_deliveries.desired_revision` -> MUST BE KEPT.
+            let mut shas = Vec::new();
+            for idx in 1u8..=9 {
+                let commit = commit_sha(0x50 + idx);
+                let filename = "conn-commander-macos-arm64.zip";
+                let bytes = format!("PK\x03\x04commander-release-{idx}").into_bytes();
+                let digest = sha256_hex(&bytes);
+                let file_path = tmp.path().join(format!("commander-{idx}.zip"));
+                std::fs::write(&file_path, &bytes).expect("write");
+
+                let pub_time = base_time + TimeDelta::minutes(i64::from(idx));
+                mock.state.lock().expect("state").fixed_last_modified = Some(pub_time);
+
+                let req = PublishRequest {
+                    artifact_key: ArtifactKey::MacosCommander,
+                    revision: &commit,
+                    archive_filename: filename,
+                    archive_path: &file_path,
+                    expected_sha256: &digest,
+                    expected_bytes: bytes.len() as u64,
+                    signing_operation_id: None,
+                    metadata: json!({"release_version": format!("0.8.{idx}")}),
+                };
+                publish_artifact_with_options(&s3, &req, 64 * 1024, pub_time)
+                    .await
+                    .expect("publish");
+                shas.push(commit);
+            }
+
+            // Insert enrolled Mac node and record delivery ledger referencing r2 (previous),
+            // r3 (installed), and r4 (desired).
+            db::insert_node("nick", "10.44.0.12", &[], base_time)
+                .await
+                .expect("insert nick");
+            db::sql(
+                "INSERT INTO macos_app_deliveries
+                    (node_id, app_id, desired_revision, installed_revision, previous_revision,
+                     status, attempts, updated_at, installed_at)
+                 VALUES ('nick', 'commander', ?1, ?2, ?3, 'deferred_busy', 0, ?4, ?4)",
+            )
+            .expect("sql")
+            .bind(&shas[3]) // r4: desired_revision
+            .bind(&shas[2]) // r3: installed_revision
+            .bind(&shas[1]) // r2: previous_revision
+            .bind(db::ts(base_time))
+            .update()
+            .await
+            .expect("insert macos_app_deliveries");
+
+            let report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(vec![ArtifactKey::MacosCommander]),
+                    now: prune_now,
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+
+            assert!(
+                report.errors.is_empty(),
+                "prune errors: {:?}",
+                report.errors
+            );
+            let summary = report
+                .artifacts
+                .iter()
+                .find(|a| a.artifact_key == "macos/commander")
+                .expect("commander summary");
+
+            // ONLY r1 (shas[0]) is pruned! r2, r3, r4 (ledger pins) + r5..r9 (Top-5) stay in S3!
+            assert_eq!(summary.pruned_s3_revisions, vec![shas[0].clone()]);
+            for (idx, sha) in shas.iter().enumerate().skip(1) {
+                assert!(
+                    summary.kept_revisions.contains(sha),
+                    "expected r{} ({}) to remain kept; kept={:?}",
+                    idx + 1,
+                    sha,
+                    summary.kept_revisions
+                );
+            }
+            for pin_idx in [1usize, 2, 3] {
+                assert!(
+                    summary.pinned_revisions.contains(&shas[pin_idx]),
+                    "expected r{} ({}) to be in pinned_revisions; pinned={:?}",
+                    pin_idx + 1,
+                    shas[pin_idx],
+                    summary.pinned_revisions
+                );
+            }
+
+            let remaining_keys: BTreeSet<String> = mock
+                .state
+                .lock()
+                .expect("state")
+                .objects
+                .keys()
+                .cloned()
+                .collect();
+            assert!(
+                !remaining_keys.iter().any(|k| k.contains(&shas[0])),
+                "r1 objects must be deleted from S3"
+            );
+            for pin_idx in [1usize, 2, 3] {
+                assert!(
+                    remaining_keys.iter().any(|k| k.contains(&shas[pin_idx])),
+                    "pinned r{} objects must survive in S3",
+                    pin_idx + 1
+                );
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn max5_pruner_protects_station_revisions_from_macos_app_deliveries() {
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 5
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure S3");
+
+            let dest = mock.destination();
+            let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+            let base_time = Utc
+                .with_ymd_and_hms(2026, 12, 17, 11, 0, 0)
+                .single()
+                .expect("base_time");
+            let prune_now = base_time + TimeDelta::hours(2);
+
+            // Publish 9 Station releases: r1 (oldest) .. r9 (newest), all past grace window.
+            // Top-5 = r5..r9.
+            // r1: unpinned -> MUST BE PRUNED.
+            // r2: referenced by `macos_app_deliveries.previous_revision` (app_id = 'station') -> KEPT.
+            // r3: referenced by `macos_app_deliveries.installed_revision` (app_id = 'station') -> KEPT.
+            // r4: referenced by `macos_app_deliveries.desired_revision` (app_id = 'station') -> KEPT.
+            let mut shas = Vec::new();
+            for idx in 1u8..=9 {
+                let commit = commit_sha(0x70 + idx);
+                let filename = "conn-station-macos-arm64.zip";
+                let bytes = format!("PK\x03\x04station-release-{idx}").into_bytes();
+                let digest = sha256_hex(&bytes);
+                let file_path = tmp.path().join(format!("station-{idx}.zip"));
+                std::fs::write(&file_path, &bytes).expect("write");
+
+                let pub_time = base_time + TimeDelta::minutes(i64::from(idx));
+                mock.state.lock().expect("state").fixed_last_modified = Some(pub_time);
+
+                let req = PublishRequest {
+                    artifact_key: ArtifactKey::MacosStation,
+                    revision: &commit,
+                    archive_filename: filename,
+                    archive_path: &file_path,
+                    expected_sha256: &digest,
+                    expected_bytes: bytes.len() as u64,
+                    signing_operation_id: None,
+                    metadata: json!({"release_version": format!("0.9.{idx}")}),
+                };
+                publish_artifact_with_options(&s3, &req, 64 * 1024, pub_time)
+                    .await
+                    .expect("publish station");
+                shas.push(commit);
+            }
+
+            db::insert_node("mini", "10.44.0.11", &[], base_time)
+                .await
+                .expect("insert mini");
+            db::sql(
+                "INSERT INTO macos_app_deliveries
+                    (node_id, app_id, desired_revision, installed_revision, previous_revision,
+                     status, attempts, updated_at, installed_at)
+                 VALUES ('mini', 'station', ?1, ?2, ?3, 'deferred_busy', 0, ?4, ?4)",
+            )
+            .expect("sql")
+            .bind(&shas[3]) // r4: desired_revision
+            .bind(&shas[2]) // r3: installed_revision
+            .bind(&shas[1]) // r2: previous_revision
+            .bind(db::ts(base_time))
+            .update()
+            .await
+            .expect("insert station macos_app_deliveries");
+
+            let report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(vec![ArtifactKey::MacosStation]),
+                    now: prune_now,
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+
+            assert!(
+                report.errors.is_empty(),
+                "prune errors: {:?}",
+                report.errors
+            );
+            let summary = report
+                .artifacts
+                .iter()
+                .find(|a| a.artifact_key == "macos/station")
+                .expect("station summary");
+
+            // ONLY r1 (shas[0]) is pruned! r2, r3, r4 (station ledger pins) + r5..r9 (Top-5) survive!
+            assert_eq!(summary.pruned_s3_revisions, vec![shas[0].clone()]);
+            for (idx, sha) in shas.iter().enumerate().skip(1) {
+                assert!(
+                    summary.kept_revisions.contains(sha),
+                    "expected station r{} ({}) to remain kept; kept={:?}",
+                    idx + 1,
+                    sha,
+                    summary.kept_revisions
+                );
+            }
+            for pin_idx in [1usize, 2, 3] {
+                assert!(
+                    summary.pinned_revisions.contains(&shas[pin_idx]),
+                    "expected station r{} ({}) in pinned_revisions; pinned={:?}",
+                    pin_idx + 1,
+                    shas[pin_idx],
+                    summary.pinned_revisions
+                );
+            }
+
+            let remaining_keys: BTreeSet<String> = mock
+                .state
+                .lock()
+                .expect("state")
+                .objects
+                .keys()
+                .cloned()
+                .collect();
+            assert!(
+                !remaining_keys.iter().any(|k| k.contains(&shas[0])),
+                "unpinned station r1 objects must be deleted from S3"
+            );
+            for pin_idx in [1usize, 2, 3] {
+                assert!(
+                    remaining_keys.iter().any(|k| k.contains(&shas[pin_idx])),
+                    "pinned station r{} objects must survive in S3",
+                    pin_idx + 1
+                );
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn linux_station_publish_and_max5_prune_protects_active_and_node_reported_pins() {
+    let mock = MockS3::start().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let app = test_app_in_memory();
+
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            // Before S3 is configured, active_linux_station returns None.
+            assert_eq!(config::active_linux_station().await.unwrap(), None);
+
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 5
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure");
+
+            let destination = mock.destination();
+            let s3 = S3Client::new(&mock.client, &destination, mock.credentials());
+            let base_time = Utc.with_ymd_and_hms(2026, 12, 17, 10, 0, 0).unwrap();
+            mock.state.lock().expect("state").fixed_last_modified = Some(base_time);
+
+            let mut commits = Vec::new();
+            let mut digests = Vec::new();
+            for idx in 0u8..7 {
+                let commit = commit_sha(0x60 + idx);
+                let filename = format!("orbit-station-{commit}-linux-x86_64.tar.gz");
+                let payload = format!("linux-station-archive-{idx}");
+                let archive_path = tmp.path().join(&filename);
+                std::fs::write(&archive_path, payload.as_bytes()).expect("write archive");
+                let sha256 = HEXLOWER.encode(&Sha256::digest(payload.as_bytes()));
+                let bytes = payload.len() as u64;
+                let published_at = base_time + TimeDelta::minutes(i64::from(idx));
+                mock.state.lock().expect("state").fixed_last_modified = Some(published_at);
+
+                let outcome = publish_artifact_with_options(
+                    &s3,
+                    &PublishRequest {
+                        artifact_key: ArtifactKey::LinuxStation,
+                        revision: &commit,
+                        archive_filename: &filename,
+                        archive_path: &archive_path,
+                        expected_sha256: &sha256,
+                        expected_bytes: bytes,
+                        signing_operation_id: None,
+                        metadata: json!({"source": "builds-main", "platform": "linux-x86_64"}),
+                    },
+                    64 * 1024,
+                    published_at,
+                )
+                .await
+                .expect("publish linux station");
+
+                let record = outcome.record();
+                assert_eq!(record.artifact_key, "linux/station");
+                assert_eq!(record.revision, commit);
+                assert_eq!(
+                    record.archive_key(),
+                    format!("linux/station/{commit}/{filename}")
+                );
+                let id = record.station_identity().expect("valid station identity");
+                digests.push(id.digest());
+                commits.push(commit);
+            }
+
+            // Active Linux Station must be the newest (7th) published revision.
+            let active = config::active_linux_station()
+                .await
+                .expect("active_linux_station")
+                .expect("some active");
+            assert_eq!(active.revision, commits[6]);
+
+            // Simulate an online/known Linux app-dev node still reporting the OLDEST revision
+            // (commits[0]) via NodeState.station!
+            let node_states = crate::converge::NodeStates::default();
+            let mut node_report = orbit_proto::state::NodeState {
+                apt_auto_upgrades_disabled: None,
+                fleet_root_ca_sha256: None,
+                reboot_required: false,
+                kernel: None,
+                time: None,
+                dns: None,
+                wireguard_peer: None,
+                instance_power: Default::default(),
+                node: "dev-host-1".into(),
+                observed_at: base_time + TimeDelta::minutes(10),
+                tool_names: BTreeMap::new(),
+                tool_updates: BTreeMap::new(),
+                tool_updates_checked_at: None,
+                roles: BTreeMap::new(),
+                tools: BTreeMap::new(),
+                settings: "s".into(),
+                role_settings: None,
+                pki: None,
+                runtimes: None,
+                station: Some(digests[0].clone()),
+                bridge_address: None,
+                apt_repositories: Default::default(),
+                firewall: None,
+                reserved: BTreeMap::new(),
+            };
+            node_states.record(node_report.clone(), base_time + TimeDelta::minutes(10));
+
+            // Defense-in-depth fail-closed guard: omitting `node_states` skips S3 deletion for
+            // `linux/station` so no caller can accidentally prune a revision active on a host.
+            let prune_now = base_time + TimeDelta::hours(2);
+            let guarded_report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(vec![ArtifactKey::LinuxStation]),
+                    now: prune_now,
+                    node_states: None,
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+            assert!(
+                guarded_report.errors.is_empty(),
+                "errors: {:?}",
+                guarded_report.errors
+            );
+            assert!(guarded_report.artifacts[0].pruned_s3_revisions.is_empty());
+            assert_eq!(guarded_report.artifacts[0].pruned_s3_objects, 0);
+            assert!(
+                mock.state
+                    .lock()
+                    .expect("state")
+                    .objects
+                    .contains_key(&format!("linux/station/{}/manifest.json", commits[1])),
+                "linux/station objects must survive when node_states is omitted"
+            );
+
+            // Prune past the 10-minute grace window with `node_states`: commits[2..=6] are Top-5,
+            // commits[6] is active pin, and commits[0] is protected by dev-host-1! Only commits[1]
+            // is pruned.
+            let report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(vec![ArtifactKey::LinuxStation]),
+                    now: prune_now,
+                    node_states: Some(&node_states),
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+
+            assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+            assert_eq!(report.artifacts.len(), 1);
+            let summary = &report.artifacts[0];
+            assert_eq!(summary.artifact_key, "linux/station");
+            assert!(summary.pinned_revisions.contains(&commits[0]));
+            assert!(summary.pinned_revisions.contains(&commits[6]));
+            assert_eq!(summary.pruned_s3_revisions, vec![commits[1].clone()]);
+            assert_eq!(summary.pruned_s3_objects, 3);
+
+            // commits[0] and commits[2..=6] remain in S3; commits[1] is gone and marked pruned.
+            {
+                let st = mock.state.lock().expect("state");
+                assert!(
+                    st.objects
+                        .contains_key(&format!("linux/station/{}/manifest.json", commits[0]))
+                );
+                assert!(
+                    !st.objects
+                        .contains_key(&format!("linux/station/{}/manifest.json", commits[1]))
+                );
+                for (idx, commit) in commits.iter().enumerate().skip(2) {
+                    assert!(
+                        st.objects
+                            .contains_key(&format!("linux/station/{commit}/manifest.json")),
+                        "expected Top-5 revision {idx} to remain in S3"
+                    );
+                }
+            }
+            assert!(
+                config::find_publication("linux/station", &commits[1])
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pruned_at
+                    .is_some()
+            );
+
+            // Once dev-host-1 converges to commits[6], a subsequent prune deletes commits[0].
+            node_report.station = Some(digests[6].clone());
+            node_states.record(node_report, prune_now);
+            let report2 = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(vec![ArtifactKey::LinuxStation]),
+                    now: prune_now + TimeDelta::minutes(1),
+                    node_states: Some(&node_states),
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+            assert!(report2.errors.is_empty(), "errors: {:?}", report2.errors);
+            assert_eq!(
+                report2.artifacts[0].pruned_s3_revisions,
+                vec![commits[0].clone()]
+            );
+            assert!(
+                !mock
+                    .state
+                    .lock()
+                    .expect("state")
+                    .objects
+                    .contains_key(&format!("linux/station/{}/manifest.json", commits[0]))
+            );
+        })
+        .await;
     })
     .await;
 }

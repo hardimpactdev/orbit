@@ -158,6 +158,7 @@ pub(crate) enum Effect<C> {
         credential: Option<FfiCredential>,
     },
     Disconnect(C),
+    Probe(C),
     Reconnect(C),
     Save(Option<FfiSavedSession>),
     FetchEnvironment {
@@ -600,6 +601,11 @@ impl<C: SessionCore> Machine<C> {
     /// The app came back to the foreground. A connection that is up or coming up, and has not
     /// been through the background since, is left alone: nudging it would tear down a working
     /// socket and every stream on it (a cold launch's first `.active` did exactly that).
+    ///
+    /// When returning from the background while `Connected` or `Connecting`, emit a bounded
+    /// liveness [`Effect::Probe`] (with QUIC UDP rebind) instead of unconditionally tearing down
+    /// the socket: healthy sockets stay up with zero stream churn, while dead/reclaimed sockets
+    /// trigger an immediate 0-backoff reconnect within ~1.5 s.
     pub(crate) fn foreground(&mut self) -> Effects<C> {
         let live = self.attempt.as_ref().is_some_and(|a| {
             matches!(
@@ -611,6 +617,19 @@ impl<C: SessionCore> Machine<C> {
             return Vec::new();
         }
         self.backgrounded = false;
+        if live {
+            let mut fx: Effects<C> = self
+                .attempt
+                .as_mut()
+                .map(|a| {
+                    a.failed_tries = 0;
+                    a.start_retries = 0;
+                    a.core.clone().map(Effect::Probe).into_iter().collect()
+                })
+                .unwrap_or_default();
+            self.begin_grace(&mut fx);
+            return fx;
+        }
         self.retry()
     }
 
@@ -1102,6 +1121,7 @@ impl ConnSession {
     fn apply(&self, effect: Effect<Arc<ConnCore>>) {
         match effect {
             Effect::Disconnect(core) => core.disconnect(),
+            Effect::Probe(core) => core.probe(true),
             Effect::Reconnect(core) => core.reconnect(),
             Effect::Save(session) => self.listener.on_save(session),
             Effect::Start {
@@ -2329,30 +2349,45 @@ mod tests {
     }
 
     /// A launch's first foreground leaves a working connection alone; one after the background
-    /// reconnects, since the socket may have died meanwhile.
+    /// probes liveness without blindly tearing down a working socket, while a disconnected
+    /// connection retries immediately.
     #[test]
-    fn foreground_reconnects_only_after_the_background() {
+    fn foreground_probes_live_connection_only_after_the_background() {
         let mut m = Machine::<FakeCore>::new();
         let _ = m.launch(None);
         let _ = m.attached(1, FakeCore::default(), "http://agent/".into(), None);
         let _ = m.status(1, FfiConnectionStatus::Connected);
+        let probes =
+            |fx: &Effects<FakeCore>| fx.iter().filter(|e| matches!(e, Effect::Probe(_))).count();
         let reconnects = |fx: &Effects<FakeCore>| {
             fx.iter()
                 .filter(|e| matches!(e, Effect::Reconnect(_)))
                 .count()
         };
-        assert_eq!(
-            reconnects(&m.foreground()),
-            0,
-            "a cold launch keeps its connection"
-        );
+        let first = m.foreground();
+        assert_eq!(probes(&first), 0, "a cold launch keeps its connection");
+        assert_eq!(reconnects(&first), 0);
+
         let _ = m.background();
+        let after_bg = m.foreground();
         assert_eq!(
-            reconnects(&m.foreground()),
+            probes(&after_bg),
             1,
-            "back from the background: reconnect"
+            "back from the background while live: bounded liveness probe"
         );
-        assert_eq!(reconnects(&m.foreground()), 0, "once");
+        assert_eq!(
+            reconnects(&after_bg),
+            0,
+            "live socket must not be blindly torn down on foreground"
+        );
+        let second = m.foreground();
+        assert_eq!(probes(&second), 0, "once");
+        assert_eq!(reconnects(&second), 0);
+
+        // If the connection was already Reconnecting, foreground still retries immediately.
+        let _ = m.status(1, reconnecting(1));
+        let while_reconnecting = m.foreground();
+        assert_eq!(reconnects(&while_reconnecting), 1);
     }
 
     #[test]

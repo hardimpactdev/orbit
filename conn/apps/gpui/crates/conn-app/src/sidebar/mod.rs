@@ -1,9 +1,8 @@
-//! Workspace rail, thread sidebar views, and shared project favicon/monogram helpers.
+//! Thread sidebar views and shared project favicon/monogram helpers.
 
 pub(crate) mod drafts;
 pub(crate) mod hover_card;
 pub(crate) mod hover_card_state;
-pub(crate) mod rail;
 pub(crate) mod row_status;
 pub(crate) mod submenu_placement;
 #[cfg(test)]
@@ -11,7 +10,6 @@ mod submenu_shots;
 pub(crate) mod thread_list;
 pub(crate) mod thread_menu;
 pub(crate) mod tree;
-pub(crate) mod workspace_order;
 
 use conn_contract::{ProjectIconColor, ProjectProjectIcon};
 use conn_state::ProjectShell;

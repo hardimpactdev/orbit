@@ -109,6 +109,12 @@ pub struct ProductContract {
     /// Whether `build_job` itself is unique to the new signing workflow (true for Station; false
     /// for Darwin Technician because `Build orbit-agent for macOS` also ran historically).
     pub build_job_implies_signing_intent: bool,
+    /// Whether `build_job` runs strictly after `Checks verdict` (true for Station and Commander,
+    /// which build inside `apple-signing-inputs.yml`; false for Darwin Technician, whose
+    /// `Build orbit-agent for macOS` runs in parallel with `Checks verdict` via `needs: [plan]`,
+    /// while `attest_job` runs inside `apple-signing-inputs` only after BOTH `Checks verdict` and
+    /// `build_job` succeed).
+    pub build_after_checks_verdict: bool,
     /// Maximum outer GitHub Actions artifact ZIP size in bytes.
     pub max_outer_zip_bytes: u64,
     /// Maximum inner unsigned archive size in bytes enforced by `orbit_proto::macos_signing`.
@@ -136,6 +142,7 @@ const AGENT_STATION_CONTRACT: ProductContract = ProductContract {
         "Confirm verified Station artifact record",
     ],
     build_job_implies_signing_intent: true,
+    build_after_checks_verdict: true,
     max_outer_zip_bytes: MAX_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
     max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
 };
@@ -155,6 +162,7 @@ const DARWIN_TECHNICIAN_CONTRACT: ProductContract = ProductContract {
         "Confirm verified Darwin Technician artifact record",
     ],
     build_job_implies_signing_intent: false,
+    build_after_checks_verdict: false,
     max_outer_zip_bytes: MAX_BINARY_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
     max_inner_payload_bytes: MAX_BINARY_ARCHIVE_BYTES,
 };
@@ -183,6 +191,7 @@ const COMMANDER_CONTRACT: ProductContract = ProductContract {
         "Confirm verified Commander artifact record",
     ],
     build_job_implies_signing_intent: true,
+    build_after_checks_verdict: true,
     max_outer_zip_bytes: MAX_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
     max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
 };
@@ -1428,15 +1437,32 @@ fn verify_product_in_run(
         );
     }
 
-    // Enforce strict causal ordering within the same run/attempt:
-    // Checks verdict -> build_job -> attest_job -> verify_job -> Required checks.
-    if build_job.started_at < checks_verdict.completed_at {
+    // Enforce exact causal DAG ordering within the same run/attempt matching
+    // `.github/workflows/ci.yml`:
+    // - AgentStation & Commander (built inside `apple-signing-inputs.yml` after `verdict`):
+    //   Checks verdict -> build_job -> attest_job -> verify_job -> Required checks.
+    // - DarwinTechnician (`Build orbit-agent for macOS` runs in parallel with `Checks verdict`
+    //   via `needs: [plan]`, and `apple-signing-inputs` runs `attest_job` only after BOTH
+    //   `Checks verdict` and `build_job` succeed):
+    //   {Checks verdict, build_job} -> attest_job -> verify_job -> Required checks.
+    if contract.build_after_checks_verdict {
+        if build_job.started_at < checks_verdict.completed_at {
+            return reject(
+                "macos_signing.ci_job_order_invalid",
+                None,
+                format!(
+                    "producer job {:?} started before {:?} completed",
+                    contract.build_job, CHECKS_VERDICT_JOB_NAME
+                ),
+            );
+        }
+    } else if attest_job.started_at < checks_verdict.completed_at {
         return reject(
             "macos_signing.ci_job_order_invalid",
             None,
             format!(
-                "producer job {:?} started before {:?} completed",
-                contract.build_job, CHECKS_VERDICT_JOB_NAME
+                "attestation job {:?} started before {:?} completed",
+                contract.attest_job, CHECKS_VERDICT_JOB_NAME
             ),
         );
     }
@@ -4563,5 +4589,255 @@ mod tests {
             &make_job(&["ubuntu-24.04"], Some("Default")),
             RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
         ));
+    }
+
+    #[test]
+    fn enforces_per_product_causal_dag_ordering_for_parallel_darwin_technician_build() {
+        let now = Utc::now();
+        let t0 = now - TimeDelta::minutes(10);
+        let run_id = 9801;
+        let attempt = 1;
+        let run = WorkflowRun {
+            id: run_id,
+            run_number: 98,
+            run_attempt: attempt,
+            path: SIGNING_WORKFLOW_PATH.to_owned(),
+            event: "push".to_owned(),
+            head_branch: Some(BRANCH.to_owned()),
+            head_sha: COMMIT_A.to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            created_at: t0,
+            repository: RunRepository {
+                id: REPO_ID,
+                full_name: APPROVED_REPOSITORY.to_owned(),
+            },
+            head_repository: Some(RunRepository {
+                id: REPO_ID,
+                full_name: APPROVED_REPOSITORY.to_owned(),
+            }),
+        };
+
+        let job = |id: i64,
+                   name: &str,
+                   label: &str,
+                   group: &str,
+                   start_secs: i64,
+                   end_secs: i64,
+                   steps: &[&str]| WorkflowJob {
+            id,
+            run_id,
+            run_attempt: attempt,
+            head_sha: COMMIT_A.to_owned(),
+            name: name.to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            started_at: Some(t0 + TimeDelta::seconds(start_secs)),
+            completed_at: Some(t0 + TimeDelta::seconds(end_secs)),
+            labels: vec![label.to_owned()],
+            runner_group_name: Some(group.to_owned()),
+            steps: steps
+                .iter()
+                .map(|step| WorkflowStep {
+                    name: (*step).to_owned(),
+                    status: "completed".to_owned(),
+                    conclusion: Some("success".to_owned()),
+                })
+                .collect(),
+        };
+
+        let artifact =
+            |product: SigningProduct, created_secs: i64, updated_secs: i64| WorkflowArtifact {
+                id: 98001,
+                name: product.contract().verified_artifact_name(run_id, attempt),
+                size_in_bytes: 2048,
+                expired: false,
+                digest: Some(sample_digest(0xab)),
+                created_at: t0 + TimeDelta::seconds(created_secs),
+                updated_at: t0 + TimeDelta::seconds(updated_secs),
+                expires_at: Some(now + TimeDelta::days(7)),
+                workflow_run: Some(ArtifactWorkflowRun {
+                    id: run_id,
+                    repository_id: REPO_ID,
+                    head_repository_id: REPO_ID,
+                    head_branch: Some(BRANCH.to_owned()),
+                    head_sha: COMMIT_A.to_owned(),
+                }),
+            };
+
+        let build_fixture = |product: SigningProduct,
+                             verdict: (i64, i64),
+                             build: (i64, i64),
+                             attest: (i64, i64),
+                             verify: (i64, i64),
+                             required: (i64, i64)| {
+            let contract = product.contract();
+            let jobs = vec![
+                job(
+                    10,
+                    CHECKS_VERDICT_JOB_NAME,
+                    "ubuntu-24.04",
+                    "GitHub Actions",
+                    verdict.0,
+                    verdict.1,
+                    &[],
+                ),
+                job(
+                    11,
+                    contract.build_job,
+                    "orbit-nick",
+                    "Default",
+                    build.0,
+                    build.1,
+                    &[],
+                ),
+                job(
+                    12,
+                    contract.attest_job,
+                    "ubuntu-24.04",
+                    "GitHub Actions",
+                    attest.0,
+                    attest.1,
+                    &[],
+                ),
+                job(
+                    13,
+                    contract.verify_job,
+                    "ubuntu-24.04",
+                    "GitHub Actions",
+                    verify.0,
+                    verify.1,
+                    contract.verify_steps,
+                ),
+                job(
+                    14,
+                    REQUIRED_CHECKS_JOB_NAME,
+                    "ubuntu-24.04",
+                    "GitHub Actions",
+                    required.0,
+                    required.1,
+                    &[],
+                ),
+            ];
+            let artifacts = vec![artifact(product, verify.0 + 1, verify.1 - 1)];
+            (jobs, artifacts)
+        };
+
+        // 1a. DarwinTechnician PASSES when `Build orbit-agent for macOS` starts before
+        //     `Checks verdict` completes and finishes BEFORE `Checks verdict` completes,
+        //     as long as `attest_job` starts at/after BOTH complete.
+        let (jobs, artifacts) = build_fixture(
+            SigningProduct::DarwinTechnician,
+            (0, 20),
+            (2, 8),
+            (20, 30),
+            (30, 40),
+            (40, 50),
+        );
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::DarwinTechnician,
+                &run,
+                COMMIT_A,
+                true,
+                &jobs,
+                &artifacts,
+                now,
+            ),
+            ProductDiscovery::Candidate(cand) if cand.product == SigningProduct::DarwinTechnician
+        ));
+
+        // 1b. DarwinTechnician PASSES when `Build orbit-agent for macOS` starts before
+        //     `Checks verdict` completes and finishes AFTER `Checks verdict` completes,
+        //     as long as `attest_job` starts at/after BOTH complete.
+        let (jobs, artifacts) = build_fixture(
+            SigningProduct::DarwinTechnician,
+            (0, 10),
+            (2, 25),
+            (25, 35),
+            (35, 45),
+            (45, 55),
+        );
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::DarwinTechnician,
+                &run,
+                COMMIT_A,
+                true,
+                &jobs,
+                &artifacts,
+                now,
+            ),
+            ProductDiscovery::Candidate(cand) if cand.product == SigningProduct::DarwinTechnician
+        ));
+
+        // 2. DarwinTechnician REJECTS when `Attest Darwin Technician provenance` starts before
+        //    `Checks verdict` completes (even though `Build orbit-agent for macOS` already finished).
+        let (jobs, artifacts) = build_fixture(
+            SigningProduct::DarwinTechnician,
+            (0, 20),
+            (2, 8),
+            (19, 30),
+            (30, 40),
+            (40, 50),
+        );
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::DarwinTechnician,
+                &run,
+                COMMIT_A,
+                true,
+                &jobs,
+                &artifacts,
+                now,
+            ),
+            ProductDiscovery::Rejected(err)
+                if err.code == "macos_signing.ci_job_order_invalid"
+                    && err.message.contains("attestation job")
+                    && err.message.contains(CHECKS_VERDICT_JOB_NAME)
+        ));
+
+        // 3. DarwinTechnician REJECTS when `Attest Darwin Technician provenance` starts before
+        //    `Build orbit-agent for macOS` completes (even though `Checks verdict` already finished).
+        let (jobs, artifacts) = build_fixture(
+            SigningProduct::DarwinTechnician,
+            (0, 10),
+            (2, 25),
+            (24, 35),
+            (35, 45),
+            (45, 55),
+        );
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::DarwinTechnician,
+                &run,
+                COMMIT_A,
+                true,
+                &jobs,
+                &artifacts,
+                now,
+            ),
+            ProductDiscovery::Rejected(err)
+                if err.code == "macos_signing.ci_job_order_invalid"
+                    && err.message.contains("attestation job")
+                    && err.message.contains(DARWIN_TECHNICIAN_CONTRACT.build_job)
+        ));
+
+        // 4. AgentStation and Commander STILL REJECT when `build_job` starts before
+        //    `Checks verdict` completes (even if `attest_job` starts after both complete).
+        for product in [SigningProduct::AgentStation, SigningProduct::Commander] {
+            let (jobs, artifacts) =
+                build_fixture(product, (0, 20), (19, 25), (25, 35), (35, 45), (45, 55));
+            assert!(
+                matches!(
+                    verify_product_in_run(product, &run, COMMIT_A, true, &jobs, &artifacts, now),
+                    ProductDiscovery::Rejected(err)
+                        if err.code == "macos_signing.ci_job_order_invalid"
+                            && err.message.contains("producer job")
+                            && err.message.contains(CHECKS_VERDICT_JOB_NAME)
+                ),
+                "{product:?} must reject build_job starting before Checks verdict completed"
+            );
+        }
     }
 }

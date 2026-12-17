@@ -5,7 +5,7 @@ use super::{Settings, Step, ai_forwarder, caddy, instances, mailpit, runtime};
 
 pub fn install(s: &Settings) -> Vec<Step> {
     let mut steps = caddy::install(s);
-    steps.extend(runtime::install(s));
+    steps.extend(runtime::install_dev(s));
     steps.push(super::fetch(
         &super::pins::PHP_DATA_BRIDGE,
         crate::executor::instance::php_bridge::cache(&s.prefix),
@@ -112,5 +112,67 @@ mod tests {
         assert!(host < forwarder);
         assert!(steps.iter().any(|st| matches!(st,
             Step::Service { unit, .. } if unit == "orbit-mailpit.service")));
+    }
+
+    #[test]
+    fn conn_server_station_is_gated_to_app_dev_and_plan_digest_ignores_ephemeral_url() {
+        let base = settings("orbit");
+        let dev_steps = install(&base);
+        let prod_steps = super::super::app_prod::install(&base);
+
+        // Fallback (no StationPin) installs embedded pins::CONN_SERVER on app-dev only.
+        assert!(dev_steps.iter().any(|st| matches!(
+            st,
+            Step::RuntimeStation { id, .. } if id == super::super::pins::CONN_SERVER_VERSION
+        )));
+        assert!(dev_steps.iter().any(|st| matches!(
+            st,
+            Step::Link { path, target }
+                if path == "/opt/orbit-runtime/conn-server/current"
+                    && target == super::super::pins::CONN_SERVER_VERSION
+        )));
+        assert!(
+            !prod_steps
+                .iter()
+                .any(|st| matches!(st, Step::RuntimeStation { .. } | Step::FetchStation { .. }))
+        );
+        assert!(!prod_steps.iter().any(|st| matches!(
+            st,
+            Step::Link { path, .. } if path.contains("conn-server")
+        )));
+
+        // Dynamic StationPin: rotating presigned URL (or offline None URL) produces identical plan_digest,
+        // and the URL never leaks into Debug output.
+        let identity = orbit_proto::station::StationIdentity {
+            commit: "a".repeat(40),
+            sha256: "b".repeat(64),
+            bytes: 42_000_000,
+        };
+        let pin1 = orbit_proto::station::StationPin {
+            identity: identity.clone(),
+            url: "https://s3.example.test/station.tar.gz?X-Amz-Signature=first-secret".into(),
+        };
+        let pin2 = orbit_proto::station::StationPin {
+            identity: identity.clone(),
+            url: "https://s3.example.test/station.tar.gz?X-Amz-Signature=second-secret".into(),
+        };
+        let s1 = base.with_station_pin(&pin1);
+        let s2 = base.with_station_pin(&pin2);
+        let mut offline = base.clone();
+        offline.station = Some(identity);
+
+        let steps1 = install(&s1);
+        let steps2 = install(&s2);
+        let steps_offline = install(&offline);
+
+        let d1 = super::super::check::plan_digest(&steps1);
+        let d2 = super::super::check::plan_digest(&steps2);
+        let d_off = super::super::check::plan_digest(&steps_offline);
+        assert_eq!(d1, d2);
+        assert_eq!(d1, d_off);
+
+        let dbg = format!("{steps1:?} {s1:?}");
+        assert!(!dbg.contains("first-secret"), "{dbg}");
+        assert!(!dbg.contains("X-Amz-Signature"), "{dbg}");
     }
 }

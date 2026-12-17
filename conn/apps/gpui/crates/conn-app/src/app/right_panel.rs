@@ -20,8 +20,8 @@ impl ConnApp {
             && !self.visible_right_panel_tabs().is_empty()
             && self.command_palette.is_none()
             && self.settings_modal.is_none()
-            && self.workspace_editor.is_none()
             && self.image_viewer.is_none()
+            && self.diagram_viewer.is_none()
     }
 
     pub(super) fn sync_browser_visibility(&self, cx: &mut Context<'_, Self>) {
@@ -804,10 +804,8 @@ impl ConnApp {
     pub(super) fn shortcut_blocking_layer_open(&self, cx: &App) -> bool {
         self.settings_modal.is_some()
             || self.command_palette.is_some()
-            || self.workspace_editor.is_some()
             || self.image_viewer.is_some()
             || self.thread_menu.is_some()
-            || self.rail_menu.is_some()
             || self.sidebar_filter_menu_open
             || self.chat.read(cx).model_picker_open(cx)
     }
@@ -865,31 +863,11 @@ impl ConnApp {
         self.sync_preview_host(cx);
     }
 
-    /// Toggles the right panel when clicking the already-active tab toggle, or
-    /// opens and switches to `tab` otherwise.
-    pub(crate) fn activate_or_toggle_right_panel_tab(
-        &mut self,
-        tab: RightPanelTab,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let tab = self.tab_for_shown_thread(tab);
-        if self.layout.right_panel_open && self.layout.right_panel_tab == tab {
-            self.layout.right_panel_open = false;
-            self.right_panel_maximized = false;
-            self.sync_chat(cx);
-            self.sync_browser_visibility(cx);
-            self.save_thread_panels(cx);
-            cx.notify();
-        } else {
-            self.select_right_panel_tab(tab, cx);
-        }
-    }
-
     /// Applies one pointer move of a seam drag: the width follows the pointer between its
     /// minimum and what the window leaves (`LayoutState::drag_sidebar_width`).
     pub(super) fn apply_seam_drag(&mut self, drag: SeamDrag, x: f32, y: f32, viewport: (f32, f32)) {
         let (viewport_w, viewport_h) = viewport;
-        let rail = crate::shell::WORKSPACE_RAIL_WIDTH_PX;
+        let rail = 0.0;
         match drag {
             SeamDrag::TerminalDrawer { from_y, start } => {
                 self.terminal_drawer_height =
@@ -910,7 +888,7 @@ impl ConnApp {
     /// sidebar leave (`getPreviewPanelMaxWidth`).
     pub(super) fn right_panel_effective_width(&self, viewport_w: f32) -> f32 {
         let left = if self.layout.sidebar_open {
-            crate::shell::WORKSPACE_RAIL_WIDTH_PX + self.layout.sidebar_width
+            self.layout.sidebar_width
         } else {
             0.0
         };

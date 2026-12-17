@@ -32,6 +32,7 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | `publish_failed` | The approved commit could not be published. Retrying it with `task:start` is being built; until then `task:complete` publishes it and ends the task. A merge of the pull request ends the task and clears the flag. |
 | `wake_failed` | The task instance was asleep and could not be woken for the step that needed it (the message has the wake's error). The step waits; `task:start` requests the wake again, and the wake's end resumes the step. |
 | `review_limit` | The reviewer requested changes three times on the same piece of work. The implementer's next turn is held with the reviewer's last findings, shown in the message. `task:start` sends it for one more round. |
+| `review_blocked` | The reviewer could not verify the candidate commit because its task instance lacks a capability or environment it needs, such as the Gateway API, a Swamp `proof-verify` run, a macOS runtime or network access. The message names the candidate, the missing capability, the reason and the evidence that would verify it. The task stays `reviewing` and the review of the same commit is held. `task:start` sends it, with the operator's optional `evidence` for that commit. See [blocked reviews](#a-blocked-review-waits-for-the-same-commit). |
 | `ci_failed` | CI stayed red after three fixup rounds in a row on the open pull request. |
 | `cleanup_failed` | The pull request merged, but the teardown did not finish. Retry with `task:complete`; the Gateway also retries at its next start. |
 | `pull_request_merged` | The pull request merged while the task was still `running` or `reviewing`. Its agents keep working and nothing more is published; the task ends by itself once their round is approved. End it sooner with `task:complete`, or `task:cancel`. |
@@ -45,6 +46,17 @@ Each piece of work, meaning the current subtask or the task itself when it has n
 - **Interactive tasks** count only the reviews after [`task:finish`](/api/task/finish). The user's own edit turns before it are not review rounds.
 
 The count and the rejected commit are saved with the task's workflow, so a nudge, a retry through `task:start` and a Gateway restart keep them. A restart never sends a turn the limit holds.
+
+### A blocked review waits for the same commit
+
+A reviewer that cannot verify the candidate commit in its task instance writes a `blocked` review receipt instead of approving it unverified or requesting changes the implementer cannot make. Typical reasons are a check that needs the Gateway API, a Swamp `proof-verify` run, another operating system or runtime, or network or GitHub access. The receipt names the reviewed `commit`, the missing `capability`, the `reason` and the `required_evidence` that would verify the commit.
+
+- **The candidate stays.** The Gateway records the receipt with the task's other handoffs and keeps the checked commit as the candidate. No implementer turn is sent, so the unchanged delivery refusal never applies.
+- **No round is counted.** A blocked review is neither an approval nor a rejection, so it does not count toward the three rejections and keeps the rejected commit of the last change request. It never passes an approval gate: nothing is published or merged on it.
+- **The task waits.** The task stays `reviewing` with its task instance, flagged `review_blocked`. The reviewer's next turn on the same commit is held with what blocked the last review, and nothing sends it, including a Gateway restart. An automated Linux task instance parks meanwhile and frees its task slot.
+- **`task:start` reviews the same commit again.** [`task:start`](/api/task/start) sends that reviewer turn. It does not check the commit again or start an implementer turn. When the operator verified the commit elsewhere, for example with a proof run on a host that has the capability, its optional `evidence` field goes into the review's prompt with the candidate's SHA. The reviewer approves, requests changes or reports `blocked` again.
+
+The same rules apply to a subtask, the whole task, a fixup round, a conflict round from `task:resolve-conflicts` and a correction round from `task:request-changes`. Each round keeps its own pinned commits and reviewer.
 
 <div className="flow-at" data-chart="task/lifecycle"></div>
 
@@ -104,6 +116,18 @@ Parking only freezes the task instance, so its agents' Conn threads survive for 
 
 <div className="flow-at" data-chart="task/park-and-wake"></div>
 
+### Wake a task instance on request
+
+Reading a task never wakes it. [`task:show`](/api/task/show), [`task:list`](/api/task/list), [`task:agent:list`](/api/task/agent-list) and the task's live events report what the Gateway has recorded, however often a person or Hub reads them: no wake, no Conn session, and no step of the task starts, resumes or advances.
+
+`hub.instance_state` tells a task instance's situation apart from the task's status, its power, its setup and Station: `unassigned`, `creating`, `asleep`, `waking`, `awake`, `failed`, `removing`, `missing` or `unknown`. `waking` means a task wake is requested or running, never just any Operation that holds the task instance. An awake task instance can still wait for setup or Station, and the task's lifecycle status, the task instance's power, its setup and Station each change on their own. `creating` also covers the short time after the task's restricted copy exists and before the Gateway records it on the task. The new `instance_state` and `instance_id` fields and the `wake` action are additions: clients that ignore unknown fields and actions keep working. `hub.instance_id` names the verified task instance the state describes, and is `null` when none is verified, including for that unrecorded copy, which grants nothing and is never wakeable. See [Task instance state](/api/task/show#task-instance-state).
+
+To look at a parked task, for example to open its agents in Station, a caller with Gateway access and node access to the task instance's node sends [`task:wake`](/api/task/wake) with a `request_id` and the `hub.instance_id` from the read. Hub offers the `wake` action only for a sleeping task instance that nothing else holds. The Gateway checks the task and its task instance again under the task lock, and refuses a task instance that is not the one named, even a replacement with the same name and node. It wakes the named task instance with the same `tasks.wake` Operation as the automatic wake above, so an explicit and an automatic wake never run side by side and repeated requests share one Operation. The wake job checks the task instance once more before it reaches the node, and fails its Operation with `tasks.instance_unavailable` when the task holds another one. The explicit wake changes nothing else: no turn, check or publication starts, no workflow step advances, the task keeps its status and flags, and the task instance is not parked again when the wake ends.
+
+A request with the same `request_id`, task and `instance_id` returns the Operation the first one got, and the same `request_id` with another task or another `instance_id` is refused `409 tasks.idempotency_conflict`. The Gateway records the wake and the `request_id` together before it sends anything to the node. When it cannot, the Operation fails with nothing sent, and the same `request_id` starts the wake once on a retry. After a Gateway restart, a wake that was cut off replays as failed, and a new `request_id` tries again.
+
+<div className="flow-at" data-chart="task/wake"></div>
+
 <Note>
 Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, fixup rounds for red CI, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds and conflict rounds also need the Factory extension on; conflict rounds do not need its `auto_merge` setting.
 </Note>
@@ -133,7 +157,7 @@ If a gate cannot proceed automatically, the task is flagged `needs_attention` so
 
 Each prompt the Gateway sends an agent ends with its **handoff ID**, the Conn request ID the Gateway generated for that dispatch before sending it, and the exact command that writes the receipt: `~/.orbit/orbit-receipt <handoff-id>` with the receipt's JSON in a here-document (`<<'EOF'`), so no receipt file is left in the checkout for the check to refuse. The agent never needs to look up its Conn run. Orbit installs the helper and its skill (`~/.orbit/receipt/SKILL.md`) in every task instance, owned by the agent user. The helper needs only `git` and Python 3.9 or later, which Linux and macOS task instances both have.
 
-The helper refuses a handoff ID that cannot be one file name (`/`, `\`, `..`, spaces or control characters); the Gateway, not the helper, matches it against the handoff IDs it dispatched. The helper checks the receipt as the Gateway reads it: valid JSON, one object with no unknown field and every required field, nonblank text, a full commit SHA, an `approved` review with no blocking findings and a `title` and `body`, and a `changes_requested` review with at least one finding. A missing or blank commit is filled from the checkout's `HEAD`: `candidate_commit` for a delivery, `commit` for a review. A refused receipt prints each field's error and writes nothing. An accepted one is written atomically to `<git-common-dir>/orbit/receipts/<handoff-id>.json`, so a receipt written from a linked `git worktree` lands in the main checkout's `.git`, where the node reads it.
+The helper refuses a handoff ID that cannot be one file name (`/`, `\`, `..`, spaces or control characters); the Gateway, not the helper, matches it against the handoff IDs it dispatched. The helper checks the receipt as the Gateway reads it: valid JSON, one object with no unknown field and every required field, nonblank text, a full commit SHA, an `approved` review with no blocking findings and a `title` and `body`, a `changes_requested` review with at least one finding, and a `blocked` review with a nonblank `capability` and `reason`, at least one nonblank `required_evidence` entry, and no `blocking_findings`, `title` or `body` field. Only a `blocked` review has `capability`, `reason` or `required_evidence`. A missing or blank commit is filled from the checkout's `HEAD`: `candidate_commit` for a delivery, `commit` for a review. A refused receipt prints each field's error and writes nothing. An accepted one is written atomically to `<git-common-dir>/orbit/receipts/<handoff-id>.json`, so a receipt written from a linked `git worktree` lands in the main checkout's `.git`, where the node reads it.
 
 When the work settles, the Gateway asks the task instance's node for the receipt under each handoff ID of the step's dispatches, newest first, one exact file per call (`task.receipt`), and stops at the first usable one. The call carries only the Instance and the handoff ID, a UUID, so it names one file in the receipts folder and never a path. It runs before the Gateway's database transaction; a workflow that moved on meanwhile is left as it is. A node that does not answer fails the settle's observation, which comes back later; it never reads as a missing receipt. Without a usable receipt it sends one reminder, a new dispatch with its own handoff ID, saying why: no receipt under the handoff ID, invalid JSON or the field that failed, a file over 128 KiB, or a review of another commit than the checked one, with both SHAs. A second settle without one flags `missing_receipt` with the same diagnosis. An interactive turn may end without a receipt.
 
@@ -153,9 +177,15 @@ The copy serves a private HTTPS preview at `https://{reserved name}.{private suf
 
 The preview lives as long as the task's Instance: through Finish, check, review and an open pull request. [`task:cancel`](/api/task/cancel) or [`task:complete`](/api/task/complete) destroys the Instance and withdraws its Route. Packages, macOS runners, production Instances and public domains never get a task preview.
 
+## Models for the implementer and the reviewer
+
+Each task has two agent roles, `implementer` and `reviewer`. A role uses the first of these when the Gateway builds its next request: the task's own choice from [`task:model-set`](/api/task/model-set), the Project's `task_models` default (see [`project:update`](/api/project/update#task-models-setting)), then the built-in default, `claudeAgent` with `claude-opus-5-5` at effort `medium` for the implementer and `high` for the reviewer.
+
+You can change a task's choice at any time until it ends. The change applies to the next turn of that role, and every earlier turn keeps the selection it was sent with ([`task:agent:list`](/api/task/agent-list) shows each turn's `turns` record). The Gateway and `orbit-agent` pass the provider instance, model and effort as they are. The task's Conn Server maps the effort to the option its driver uses, and it refuses a model or effort it does not offer: the turn then fails with `model_refused` or `effort_refused` and Orbit uses no other model. A refused request keeps the state `refused`, and the thread stays on its earlier selection. Set a new selection and send the same turn again with its `request_id` and prompt: the retry uses the new selection and goes back to `accepted`. A request whose outcome is unknown, or that is already `accepted`, replays with the selection it was frozen with. When the task Instance runs under a model guard, the Gateway reconciles it with the turn's model at dispatch: a default guard takes the model, and a requested `allowed_models` list is never widened (see [`task:model-set`](/api/task/model-set#model-guard)).
+
 ## Pull-only usage and model pricing
 
-Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn Server through `orbit-agent` when queried or at turn boundaries rather than running a blind periodic polling loop. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
+Usage and line-diff metrics are **pull-only**: the Gateway pulls them from Conn Server through `orbit-agent` at workflow checkpoints (an agent's turn ends, a subtask is approved, the task completes) and prices usage that Conn did not cost. It never runs a periodic polling loop, and a read never pulls: [`task:show`](/api/task/show), [`task:list`](/api/task/list), [`task:agent:list`](/api/task/agent-list) and live updates answer what the last checkpoint stored, without opening a Conn session or waking the task instance. Inspect agent runs and usage with [`task:agent:list`](/api/task/agent-list), and manage model cost rates with [`model-price:list`](/api/model-price/list) and [`model-price:create`](/api/model-price/create).
 
 ## Endpoints
 
@@ -165,6 +195,7 @@ Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn
 | [`task:create`](/api/task/create) | `task-create` | Create a task or append a subtask. |
 | [`task:show`](/api/task/show) | `task-show` | Show one task or subtask. |
 | [`task:update`](/api/task/update) | `task-update` | Update a task or subtask. |
+| [`task:model-set`](/api/task/model-set) | `task-model-set` | Set the provider instance, model and effort of a task's implementer or reviewer for its next turn (`tasks.model_set`). |
 | [`task:destroy`](/api/task/destroy) | `task-destroy` | Delete a subtask. |
 | [`task:start`](/api/task/start) | `task-start` | Start a task (`tasks.provision`). |
 | [`task:turn`](/api/task/turn) | `task-turn` | Send a follow-up edit turn to an interactive task (`tasks.turn`). |
@@ -173,6 +204,7 @@ Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn
 | [`task:complete`](/api/task/complete) | `task-complete` | Finish the cleanup of a task whose pull request merged (`tasks.complete`). |
 | [`task:request-changes`](/api/task/request-changes) | `task-request-changes` | Send an approved task held before publication back for a correction round (`tasks.request_changes`). |
 | [`task:resolve-conflicts`](/api/task/resolve-conflicts) | `task-resolve-conflicts` | Ask the task's implementer to resolve a conflict GitHub confirmed on its published pull request, or retry that fix's publication (`tasks.resolve_conflicts`). |
+| [`task:wake`](/api/task/wake) | `task-wake` | Wake a task's sleeping task instance without moving the task on (`tasks.wake`). |
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |
 | [`model-price:list`](/api/model-price/list) | `model-price-list` | List configured model prices. |
 | [`model-price:create`](/api/model-price/create) | `model-price-create` | Create a model price record. |

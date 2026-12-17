@@ -42,6 +42,10 @@ getrandom.workspace = true
 regex-syntax.workspace = true
 # Workspace dirty watcher (`src/dirty_watch.rs`); already in Cargo.lock via conn-files.
 notify = "8.2"
+# Cold tool-output daily pack compression & integrity (`src/cold_pack.rs`); pure-Rust workspace deps.
+flate2.workspace = true
+sha2.workspace = true
+hex.workspace = true
 
 [features]
 # A scripted provider (`fake::FakeProvider`) for the examples and `replay_server`.

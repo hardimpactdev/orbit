@@ -2774,9 +2774,12 @@ impl conn_engine::EngineHost for CredentialHost {
 
 mod delegate_worktree;
 mod feature_ports;
+mod folder_launch;
+mod folder_launch_children;
 mod idle_configure;
 mod membership;
 mod peers;
+mod task_selection;
 mod thread_read;
 mod thread_send;
 mod threads_handoff;

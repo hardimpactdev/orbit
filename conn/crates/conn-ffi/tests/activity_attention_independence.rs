@@ -129,11 +129,13 @@ fn shell_threads() -> Vec<Value> {
 
 /// Serves the shell above and reports every dispatched command's payload.
 async fn serve(listener: TcpListener, calls: mpsc::UnboundedSender<Value>) {
-    let Ok((tcp, _)) = listener.accept().await else {
-        return;
-    };
-    let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
-        return;
+    let mut ws = loop {
+        let Ok((tcp, _)) = listener.accept().await else {
+            return;
+        };
+        if let Ok(ws) = tokio_tungstenite::accept_async(tcp).await {
+            break ws;
+        }
     };
     while let Some(Ok(Message::Text(text))) = ws.next().await {
         let Ok(frames) = conn_ws::decode_client_message(&text) else {

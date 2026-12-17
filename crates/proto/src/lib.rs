@@ -51,6 +51,7 @@ pub mod runtimes;
 pub mod scaleset;
 pub mod seal;
 pub mod state;
+pub mod station;
 pub mod storage;
 pub mod tool_pins;
 pub mod version;

@@ -108,6 +108,7 @@ words!(pub AttentionReason {
     StartFailed = "start_failed",
     WakeFailed = "wake_failed",
     ReviewLimit = "review_limit",
+    ReviewBlocked = "review_blocked",
     CleanupFailed = "cleanup_failed",
     PullRequestMerged = "pull_request_merged",
 });
@@ -173,6 +174,9 @@ pub enum AttentionReason {
     /// The reviewer requested changes three times on the same piece of work; the next implementer turn waits for
     /// `task:start`.
     ReviewLimit,
+    /// The reviewer could not verify the candidate commit because a capability or environment it needs is missing; the
+    /// review of the same commit waits for `task:start`.
+    ReviewBlocked,
     /// The pull request merged, but the task Instance could not be removed; `task:complete` retries.
     CleanupFailed,
     /// The pull request merged while the task was not only waiting for it; `task:complete` or `task:cancel` ends it.

@@ -1158,69 +1158,99 @@ fn sustained_paging_slides_both_edges_without_duplicate_requests() {
     assert_eq!(drawn_turns(&previous).last(), Some(&(TURNS - 1)));
     assert!(previous.entries.len() <= 75);
     assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 0);
-    for newer in [false, true] {
-        let mut steps = 0;
-        while if newer {
-            previous.has_newer
-        } else {
-            previous.has_earlier
-        } {
-            let before = drawn_turns(&previous);
-            let edge = if newer { before.last() } else { before.first() }
-                .copied()
-                .expect("boundary");
-            let _ = state.handle_control(PumpControl::HistoryAnchor(
-                LONG.into(),
-                Some(format!("turn-item:user-{edge}")),
-            ));
-            let calls = served.load(std::sync::atomic::Ordering::SeqCst);
-            let direction = || {
-                if newer {
-                    History::Newer
-                } else {
-                    History::Older
-                }
-            };
-            for _ in 0..5 {
-                let _ = state.handle_control(PumpControl::LoadHistory(LONG.into(), direction()));
-            }
-            let next = navigate(&rt, &mut state, &mut ctrl, direction());
-            assert!(!next.history_failed);
-            assert!(
-                next.entries.len() <= 3 * 75,
-                "projected {} entries",
-                next.entries.len()
-            );
-            assert!(state.thread(LONG).expect("held").entries.len() <= 3 * 75);
-            let after = drawn_turns(&next);
-            assert!(
-                after.contains(&edge),
-                "reading anchor {edge} survived {after:?}"
-            );
-            assert!(
-                after.windows(2).all(|pair| pair[1] == pair[0] + 1),
-                "continuous turns: {after:?}"
-            );
-            assert!(if newer {
-                next.entries.last() != previous.entries.last() && after.last() >= before.last()
-            } else {
-                after.first() < before.first()
-            });
-            assert!(served.load(std::sync::atomic::Ordering::SeqCst) <= calls + 1);
-            previous = next;
-            steps += 1;
-            // Local reads stop at five prompts and can end partway through a turn.
-            assert!(
-                steps <= TURNS / 5 + 2,
-                "stalled at {after:?}, newer={newer}"
-            );
+    // Phase 1: sustained upward paging loads every older page back to turn 0 while keeping all
+    // already-loaded newer turns in memory (no tail eviction, no refetch when scrolling back down).
+    let mut up_steps = 0;
+    while previous.has_earlier {
+        let before = drawn_turns(&previous);
+        let edge = *before.first().expect("boundary");
+        let _ = state.handle_control(PumpControl::HistoryAnchor(
+            LONG.into(),
+            Some(format!("turn-item:user-{edge}")),
+        ));
+        let calls = served.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..5 {
+            let _ = state.handle_control(PumpControl::LoadHistory(LONG.into(), History::Older));
         }
-        assert!(steps > 12);
+        let next = navigate(&rt, &mut state, &mut ctrl, History::Older);
+        assert!(!next.history_failed);
+        assert!(
+            !next.has_newer,
+            "scrolling upward must retain already-loaded newer turns"
+        );
+        let after = drawn_turns(&next);
+        assert!(
+            after.contains(&edge),
+            "reading anchor {edge} survived {after:?}"
+        );
+        assert!(
+            after.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "continuous turns: {after:?}"
+        );
+        assert!(after.first() < before.first());
+        assert_eq!(after.last(), Some(&(TURNS - 1)));
+        assert!(served.load(std::sync::atomic::Ordering::SeqCst) <= calls + 1);
+        previous = next;
+        up_steps += 1;
+        assert!(
+            up_steps <= TURNS / 5 + 2,
+            "stalled at {after:?}, newer=false"
+        );
     }
+    assert!(up_steps > 12);
+    assert_eq!(drawn_turns(&previous).first(), Some(&0));
     assert_eq!(drawn_turns(&previous).last(), Some(&(TURNS - 1)));
     assert!(!previous.has_newer);
-    // The device serves the return trip, including pages evicted from memory.
-    assert!(served.load(std::sync::atomic::Ordering::SeqCst) <= TURNS.div_ceil(12) + 1);
+
+    // Phase 2: on a freshly opened thread (tail only in memory), a disconnected seek to turn 0
+    // followed by sustained downward paging appends newer pages back to the live tail while
+    // keeping older pages loaded.
+    let dir2 = tempfile::tempdir().expect("dir2");
+    let (mut state, mut ctrl, served) = windowed_pump(&rt, dir2.path());
+    previous = navigate(&rt, &mut state, &mut ctrl, seek(Some(0), "top"));
+    assert!(previous.has_newer);
+    let mut down_steps = 0;
+    while previous.has_newer {
+        let before = drawn_turns(&previous);
+        let edge = *before.last().expect("boundary");
+        let _ = state.handle_control(PumpControl::HistoryAnchor(
+            LONG.into(),
+            Some(format!("turn-item:user-{edge}")),
+        ));
+        let calls = served.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..5 {
+            let _ = state.handle_control(PumpControl::LoadHistory(LONG.into(), History::Newer));
+        }
+        let next = navigate(&rt, &mut state, &mut ctrl, History::Newer);
+        assert!(!next.history_failed);
+        let after = drawn_turns(&next);
+        assert!(
+            after.contains(&edge),
+            "reading anchor {edge} survived {after:?}"
+        );
+        assert!(
+            after.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "continuous turns: {after:?}"
+        );
+        assert!(next.entries.last() != previous.entries.last() && after.last() >= before.last());
+        assert_eq!(
+            after.first(),
+            before.first(),
+            "scrolling downward after seek retains loaded older turns"
+        );
+        assert!(served.load(std::sync::atomic::Ordering::SeqCst) <= calls + 1);
+        previous = next;
+        down_steps += 1;
+        assert!(
+            down_steps <= TURNS / 5 + 2,
+            "stalled at {after:?}, newer=true"
+        );
+    }
+    assert!(down_steps > 12);
+    assert_eq!(drawn_turns(&previous).last(), Some(&(TURNS - 1)));
+    assert!(!previous.has_newer);
+    // The device serves the return trip from cache without re-fetching every turn from server.
+    assert!(served.load(std::sync::atomic::Ordering::SeqCst) <= TURNS.div_ceil(12) + 2);
 }
 
 #[test]
@@ -1482,12 +1512,14 @@ fn offline_paging_needs_no_prompt_boundary() {
         current = navigate(&rt, &mut state, &mut ctrl, History::Older);
         assert!(current.has_earlier && !current.history_failed);
         assert_ne!(current.entries.first(), previous.entries.first());
-        assert!(current.entries.len() <= 225);
+        assert_eq!(
+            current.entries.last(),
+            previous.entries.last(),
+            "paging upward retains already-loaded tail rows"
+        );
+        assert!(current.entries.len() > previous.entries.len());
     }
-    assert!(current.has_newer);
-    let next = navigate(&rt, &mut state, &mut ctrl, History::Newer);
-    assert!(!next.history_failed);
-    assert_ne!(next.entries.last(), current.entries.last());
+    assert!(!current.has_newer);
     let latest = navigate(&rt, &mut state, &mut ctrl, seek(None, "offline"));
     assert!(!latest.has_newer && !latest.history_failed);
 }

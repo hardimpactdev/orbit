@@ -581,6 +581,33 @@ impl ApprovedBundle {
         }
     }
 
+    /// Exact `CFBundleIconFile` base name expected in `Contents/Info.plist` (without `.icns`).
+    #[must_use]
+    pub const fn icon_name(self) -> &'static str {
+        match self {
+            Self::Station => "AppIcon",
+            Self::ConnGpui => "Conn",
+        }
+    }
+
+    /// Bundle-relative path of the macOS icon file (`Contents/Resources/<icon_name>.icns`).
+    #[must_use]
+    pub const fn icon_relative_path(self) -> &'static str {
+        match self {
+            Self::Station => "Contents/Resources/AppIcon.icns",
+            Self::ConnGpui => "Contents/Resources/Conn.icns",
+        }
+    }
+
+    /// Returns whether `value` from `Contents/Info.plist`'s `CFBundleIconFile` key matches this
+    /// bundle's expected icon (accepting either `<name>` or `<name>.icns`, matching Apple's
+    /// `CFBundleIconFile` resolution semantics).
+    #[must_use]
+    pub fn matches_icon_plist_value(self, value: &str) -> bool {
+        let normalized = value.strip_suffix(".icns").unwrap_or(value);
+        normalized == self.icon_name()
+    }
+
     /// Exact `Contents/Info.plist` key carrying the immutable 40-character lowercase Git commit SHA.
     #[must_use]
     pub const fn source_commit_plist_key(self) -> &'static str {
@@ -1784,6 +1811,28 @@ mod tests {
             ApprovedBundle::ConnGpui.source_commit_plist_key(),
             "OrbitSourceCommit"
         );
+        assert_eq!(ApprovedBundle::Station.icon_name(), "AppIcon");
+        assert_eq!(
+            ApprovedBundle::Station.icon_relative_path(),
+            "Contents/Resources/AppIcon.icns"
+        );
+        assert!(ApprovedBundle::Station.matches_icon_plist_value("AppIcon"));
+        assert!(ApprovedBundle::Station.matches_icon_plist_value("AppIcon.icns"));
+        assert!(!ApprovedBundle::Station.matches_icon_plist_value("Conn"));
+        assert!(!ApprovedBundle::Station.matches_icon_plist_value("AppIcon.png"));
+        assert!(!ApprovedBundle::Station.matches_icon_plist_value("AppIcon.icns.icns"));
+        assert!(!ApprovedBundle::Station.matches_icon_plist_value(""));
+
+        assert_eq!(ApprovedBundle::ConnGpui.icon_name(), "Conn");
+        assert_eq!(
+            ApprovedBundle::ConnGpui.icon_relative_path(),
+            "Contents/Resources/Conn.icns"
+        );
+        assert!(ApprovedBundle::ConnGpui.matches_icon_plist_value("Conn"));
+        assert!(ApprovedBundle::ConnGpui.matches_icon_plist_value("Conn.icns"));
+        assert!(!ApprovedBundle::ConnGpui.matches_icon_plist_value("AppIcon"));
+        assert!(!ApprovedBundle::ConnGpui.matches_icon_plist_value("Conn.png"));
+        assert!(!ApprovedBundle::ConnGpui.matches_icon_plist_value(""));
         assert!(ApprovedBundle::Station.is_release_signing_enabled());
         assert!(ApprovedBundle::ConnGpui.is_release_signing_enabled());
         assert!(!ApprovedBundle::Station.requires_signed_cef_runtime());

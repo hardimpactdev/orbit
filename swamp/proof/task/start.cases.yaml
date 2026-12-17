@@ -11,6 +11,13 @@
 # interactive task counting only after `task:finish`, and the count kept across a nudge, a reload and a restart are
 # proven by the Tasks workflow tests in crates/ext-tasks/src/workflow/review_guard_tests.rs.
 #
+# A blocked review (`review_blocked`) is proven here only as the same published contract: the served API document names
+# the reason. Not proven here, for the same reason: the reviewer's `blocked` receipt keeping the candidate, counting no
+# round, sending no implementer turn, waiting through a restart, and `task:start` sending the held review of the same
+# commit, also in conflict and correction rounds. Those are proven by
+# crates/ext-tasks/src/workflow/blocked_review_tests.rs and the wake test
+# `a_reviewer_turn_held_by_a_blocked_review_wakes_nothing_until_task_start_releases_it`.
+#
 # Parking (`task/park-and-wake`) is proven here only where no agent loop is needed: a flagged `running` task never parks,
 # so its task instance is still awake when the operator puts it to sleep. Not proven here, for the same reason as the
 # review loop: a published task parking on its own, re-parking after a round, the freeze-only sleep refusing a container
@@ -1150,6 +1157,7 @@ cases:
     exclusive: true
     covers:
       - "GET /api/v1/openapi.json lists review_limit among the TaskAttention reasons"
+      - "GET /api/v1/openapi.json lists review_blocked among the TaskAttention reasons"
       - "a task the review round guard never stopped shows needs_attention false and no attention"
       - "POST /api/v1/tasks/{task}/request-changes still refuses a task that holds no approval with 409 tasks.not_correctable"
     summary: >-
@@ -1169,6 +1177,7 @@ cases:
             request: none
             json:
               - {path: components.schemas.TaskAttention.properties.reason.enum, contains: review_limit}
+              - {path: components.schemas.TaskAttention.properties.reason.enum, contains: review_blocked}
               - {path: components.schemas.TaskAttention.properties.reason.enum, contains: check_failed}
       - api:
           method: POST

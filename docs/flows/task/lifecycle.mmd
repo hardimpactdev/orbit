@@ -48,7 +48,17 @@ sequenceDiagram
       Note over G: Start follows the retry or todo guard<br/>check runner admission for a new Instance even when queued
       G-->>C: Lifecycle, attention, readiness and actions<br/>independent of Station availability
     end
-    Note over G: Report power and setup separately without waking<br/>Station requires awake, ready, online, direct access and matching conversation
+    Note over G: Report power, setup and instance_state separately without waking<br/>Station requires awake, ready, online, direct access and matching conversation
+    %%> What it does:
+    %%> - `hub.instance_state` tells `unassigned`, `creating`, `asleep`, `waking`, `awake`, `failed`, `removing`, `missing` and `unknown` apart; `waking` is a task wake only, never another Operation that holds the task instance (see `task/wake`)
+    %%> - `hub.instance_id` names the verified task instance that state describes, and is null when none is verified, including for a restricted copy that exists under the task's reserved name before the task records it: that copy reads `creating`, grants nothing and is never wakeable
+    %%> - reads, lists and live events never wake the task instance, acquire a Conn session, or start, resume or advance the task
+    opt wake a sleeping task instance on request
+      C->>G: task:wake<br/>POST /api/v1/tasks/{task}/wake · request_id and the read's hub.instance_id · see task/wake
+      G->>I: Wake through the shared tasks.wake Operation<br/>offered only for a sleeping Linux task instance nothing else holds · rechecked under the task lock, and refused when the task instance is not the one named
+      %%> What it does:
+      %%> - the explicit wake changes only power: no turn, check or publication starts, the status and flags stay, and the task instance is not parked again when it ends. Lifecycle, power, setup and Station stay independent facts; the wake moves no workflow step
+    end
     C->>G: task:agent:list<br/>GET /api/v1/tasks/{task}/agents
     G-->>C: Persisted environment and thread links<br/>history survives teardown
   end
@@ -81,6 +91,8 @@ sequenceDiagram
   opt interactive task (mode: interactive)
     loop user-directed edit turns on the same guest and agent
       G->>I: Interactive implementer turn<br/>task:start first turn · task:turn follow-ups · see task/turn
+      %%> What it does:
+      %%> - every turn uses the implementer's effective selection at the moment its request is built: the task's own choice from `task:model-set` (see `task/model-set`), else the Project's `task_models` default, else the built-in default; earlier turns keep the selection they were sent with
       I-->>G: Turn finished<br/>interactive idle · optional delivery receipt · no early check or review
     end
     C->>G: task:finish<br/>tasks.finish · see task/finish
@@ -88,6 +100,8 @@ sequenceDiagram
   end
   loop each subtask in position order, or the task's own deliverables
     G->>I: Implementer agent turn<br/>running
+    %%> What it does:
+    %%> - the implementer and the reviewer each use their own effective selection: the task's own choice from `task:model-set`, else the Project's `task_models` default, else the built-in default; the choice freezes when the Gateway builds the turn's request, and a change applies from the next one
     I-->>G: Delivery receipt<br/>candidate commit
     alt delivery names the commit the reviewer last rejected on this work
       Note over G: Refuse without running the check<br/>nothing changed since the review
@@ -124,6 +138,17 @@ sequenceDiagram
           %%> What it does:
           %%> - the review rounds and their findings stay readable in the task's history
         end
+      else blocked: the reviewer could not verify the commit
+        G->>D: Keep the candidate and flag needs_attention<br/>review_blocked · no round counted · no implementer turn sent
+        %%> What it does:
+        %%> - the reviewer lacks a capability or environment the verification needs (for example the Gateway API, a Swamp `proof-verify` run, macOS or network access); its `blocked` receipt names the reviewed commit, `capability`, `reason` and a nonempty `required_evidence` list, and must name the checked commit like any review
+        %%> - records the receipt with the task's handoffs and keeps the checked commit as the candidate; the round count and the rejected commit do not change, and nothing is approved, published or merged on it
+        %%> - the task stays `reviewing`; its message names the candidate, the capability, the reason and the required evidence. The reviewer's next turn on the same commit is held by the review round guard with what blocked the last review, and nothing sends it, a Gateway restart included; an automated Linux task instance parks meanwhile and frees its slot (see `task/park-and-wake`)
+        C->>G: task:start<br/>optional evidence for the candidate · see task/start
+        G->>I: Send the held reviewer turn<br/>same candidate · operator's evidence · no check · no implementer turn
+        %%> What it does:
+        %%> - `evidence` is what the operator verified elsewhere for this commit, for example a proof run on another host; the released review's prompt carries it with the candidate's SHA
+        %%> - the reviewer approves, requests changes or reports `blocked` again; only a change request counts as a round
       else approved
         G->>D: Mark the subtask completed<br/>round count reset · next subtask, if any
       end
@@ -137,7 +162,8 @@ sequenceDiagram
   %%> What it does:
   %%> - a nudge after a turn that ended without a valid receipt stays in the same implementer turn: the count and the rejected commit are unchanged, and a nudged delivery of the rejected commit is refused like any other
   %%> - `task:start` after `turn_failed` or `missing_receipt` resends the same turn on the same piece of work and keeps both; after `review_limit` it sends the held turn with the count kept at three; after a `check_failed` that ended on the unchanged candidate refusal it sends the implementer one new turn with the refusal and the last findings instead of checking the same commit again, with the failed check count back to zero and the round count kept (see `task/start`)
-  %%> - both live in the task's stored workflow record, so a Gateway restart keeps them; the restart's recovery never sends a turn held by `review_limit`
+  %%> - `task:start` after `review_blocked` sends the held reviewer turn on the same candidate and keeps both
+  %%> - both live in the task's stored workflow record, so a Gateway restart keeps them; the restart's recovery never sends a turn held by `review_limit` or `review_blocked`
   %%> - an interactive task runs this loop after `task:finish`, so the same refusal and limit apply there; the user-directed `task:turn` edits before `task:finish` are not review rounds
   %%> - a new piece of work (the next subtask, a `task:request-changes` correction, a fixup round on the open pull request) starts at zero with no rejected commit; an approval resets the count
   G->>D: Mark waiting_for_review<br/>approved commit · review_approval_id

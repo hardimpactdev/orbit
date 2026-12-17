@@ -89,6 +89,7 @@ impl ChatView {
                     cx.emit(ChatEvent::OpenDeepLink(url));
                 });
             })),
+            diagrams: Some(self.diagram_options(cx)),
             prose: None,
             // The caller of a row sets its scope: only assistant text takes part in selection.
             selection: None,
@@ -377,7 +378,10 @@ impl ChatView {
                 }
             }
             VirtualItem::Assistant {
-                row_idx, show_meta, ..
+                row_idx,
+                show_meta,
+                reserve_meta,
+                ..
             } => {
                 let row = &rows[*row_idx];
                 if let TimelineEntry::Assistant {
@@ -435,6 +439,13 @@ impl ChatView {
                             &group,
                             cx,
                         ));
+                    } else if *reserve_meta {
+                        let slot = div()
+                            .id(SharedString::from(format!("assistant-meta-reserve-{id}")))
+                            .h(px(ASSISTANT_META_HEIGHT_PX));
+                        #[cfg(test)]
+                        let slot = gpui_kit::TestSupportExt::test_support(slot);
+                        inner = inner.child(slot);
                     }
                     #[cfg(test)]
                     let inner = gpui_kit::TestSupportExt::test_support(inner);
@@ -516,7 +527,13 @@ impl ChatView {
                 .block_tail(item)
                 .map_or(0.0, |tail| timeline_spacing::space_between(tail, next)),
             None => {
-                timeline_spacing::END_GAP_PX - COMPOSER_CARD_INSET_PX + self.composer_height_applied
+                let extra_tail_pad = if self.last_visible_item_index() == Some(idx) {
+                    self.applied_turn_tail_pad()
+                } else {
+                    0.0
+                };
+                timeline_spacing::END_GAP_PX + extra_tail_pad - COMPOSER_CARD_INSET_PX
+                    + self.composer_height_applied
             }
         };
         outer = outer.pb(px(space_below.max(0.0)));
@@ -556,9 +573,13 @@ impl ChatView {
                     divider: false,
                 },
             },
-            VirtualItem::Assistant { show_meta, .. } => Tail::block(
+            VirtualItem::Assistant {
+                show_meta,
+                reserve_meta,
+                ..
+            } => Tail::block(
                 BODY_INK_BOTTOM_PX
-                    + if *show_meta {
+                    + if *show_meta || *reserve_meta {
                         ASSISTANT_META_HEIGHT_PX
                     } else {
                         0.0
@@ -874,6 +895,24 @@ impl Render for ChatView {
                 self.list_state.remeasure_items(count - 1..count);
             }
         }
+        let pending_tail_pad = self
+            .turn_tail
+            .borrow_mut()
+            .as_mut()
+            .and_then(|tail| tail.pending_extra_pad_px.take());
+        if let Some(next_pad) = pending_tail_pad {
+            let changed = self.turn_tail.borrow_mut().as_mut().is_some_and(|tail| {
+                if (next_pad - tail.applied_extra_pad_px).abs() > 0.25 {
+                    tail.applied_extra_pad_px = next_pad;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed && let Some(last_ix) = self.last_visible_item_index() {
+                self.list_state.remeasure_items(last_ix..last_ix + 1);
+            }
+        }
         let empty = self.cache.items().is_empty() && self.toc_entries().is_empty();
         let timeline: AnyElement = if empty && !self.synchronized {
             let muted = hsla(self.tokens.muted_foreground);
@@ -962,17 +1001,29 @@ impl Render for ChatView {
                 .min_w_0()
                 .overflow_hidden()
                 .on_scroll(cx.listener(|this, event: &gpui_kit::ScrollEvent, _, cx| {
-                    // When the loaded tail fits inside the viewport (`total_height <= viewport`),
-                    // `List` may clamp scroll delta 0 -> 0 without invoking its scroll handler.
-                    // Handle upward wheel here so older history still loads reliably.
+                    // Always pin away from tail-follow immediately on any upward wheel gesture
+                    // (avoiding the `cx.defer` window before `scroll_handler` runs), and when the
+                    // loaded tail fits inside the viewport (`total_height <= viewport`), `List`
+                    // may clamp delta 0 -> 0 without invoking its scroll handler so trigger
+                    // `timeline_scrolled` here too.
                     let dy = event.delta.pixel_delta(px(20.0)).y;
-                    if dy > px(0.0) && this.has_more_history {
+                    if dy > px(0.0) {
                         this.last_scroll_up = true;
                         this.scroll_pinned_away = true;
                         this.list_state
                             .set_follow_mode(gpui_kit::FollowMode::Normal);
-                        this.timeline_scrolled(cx);
+                        if this.has_more_history {
+                            this.timeline_scrolled(cx);
+                        }
                         cx.notify();
+                    } else if dy < px(0.0) {
+                        this.last_scroll_up = false;
+                        if !this.has_newer_history && this.viewport_at_end() {
+                            this.scroll_pinned_away = false;
+                            this.list_state.set_follow_mode(gpui_kit::FollowMode::Tail);
+                            this.timeline_scrolled(cx);
+                            cx.notify();
+                        }
                     }
                 }))
                 .on_mouse_down(
@@ -1005,6 +1056,93 @@ impl Render for ChatView {
                     .size_full(),
                 )
                 .child(virtual_list);
+            // Measure the active turn's tail height immediately after `virtual_list` prepaints so
+            // the per-turn `180px` high-water mark stays exact without yanking a scrolled-up user.
+            if let Some(uid) = self
+                .turn_tail
+                .borrow()
+                .as_ref()
+                .and_then(|tail| tail.user_entry_id.clone())
+                && let (Some(u_ix), Some(last_ix)) = (
+                    self.find_user_item_index(&uid),
+                    self.last_visible_item_index(),
+                )
+            {
+                let items = self.cache.items();
+                let rows = self.cache.rows();
+                let user_space_below = if u_ix < last_ix {
+                    timeline_spacing::next_lead(items, u_ix, rows, self.is_light())
+                        .and_then(|next| {
+                            self.block_tail(&items[u_ix])
+                                .map(|tail| timeline_spacing::space_between(tail, next))
+                        })
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let applied_extra_pad = self.applied_turn_tail_pad();
+                let last_pb_without_end_gap = (timeline_spacing::END_GAP_PX + applied_extra_pad
+                    - COMPOSER_CARD_INSET_PX
+                    + self.composer_height_applied)
+                    .max(0.0)
+                    - timeline_spacing::END_GAP_PX;
+                let working = self.working;
+                let manual_expansion = self.active_turn_has_manual_expansion(u_ix);
+                let tail_list_state = list_state.clone();
+                let turn_tail = Rc::clone(&self.turn_tail);
+                container = container.child(
+                    gpui_kit::canvas(
+                        move |_, window, _| {
+                            let actual_tail_px: Option<f32> = if u_ix >= last_ix {
+                                Some(timeline_spacing::END_GAP_PX)
+                            } else if let Some(last_bounds) =
+                                tail_list_state.bounds_for_item(last_ix)
+                            {
+                                if let Some(user_bounds) = tail_list_state.bounds_for_item(u_ix) {
+                                    let span =
+                                        f32::from(last_bounds.bottom() - user_bounds.bottom());
+                                    Some(
+                                        (span + user_space_below - last_pb_without_end_gap)
+                                            .max(timeline_spacing::END_GAP_PX),
+                                    )
+                                } else if u_ix < tail_list_state.logical_scroll_top().item_ix {
+                                    let viewport_top = tail_list_state.viewport_bounds().top();
+                                    let visible_tail =
+                                        f32::from(last_bounds.bottom() - viewport_top)
+                                            - last_pb_without_end_gap;
+                                    Some(visible_tail.max(timeline_spacing::END_GAP_PX))
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            if let Some(actual_tail_px) = actual_tail_px
+                                && let Ok(mut guard) = turn_tail.try_borrow_mut()
+                                && let Some(tail) = guard.as_mut()
+                            {
+                                if working
+                                    && !manual_expansion
+                                    && actual_tail_px > tail.high_water_mark_px
+                                {
+                                    tail.high_water_mark_px = actual_tail_px;
+                                }
+                                let desired_extra_pad =
+                                    (tail.high_water_mark_px - actual_tail_px).max(0.0);
+                                if (desired_extra_pad - tail.applied_extra_pad_px).abs() > 0.25 {
+                                    tail.pending_extra_pad_px = Some(desired_extra_pad);
+                                    window.refresh();
+                                }
+                            }
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_0(),
+                );
+            }
             // The scrollbar and the jump pill stay above the composer the timeline runs under.
             let mut above_composer = div()
                 .absolute()

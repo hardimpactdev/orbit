@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use futures::{Stream, TryStreamExt as _};
 use orbit_proto::conn::{LineDiff, Usage};
-use orbit_proto::rpc::{TaskMetricsReply, TaskTurn, TaskTurnReply, TaskTurnTarget};
+use orbit_proto::rpc::{TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -348,6 +348,7 @@ impl std::fmt::Display for EventError {
 #[serde(rename_all = "camelCase")]
 struct Thread {
     thread_id: String,
+    model_selection: Option<serde_json::Value>,
 }
 
 #[derive(serde::Deserialize)]
@@ -375,24 +376,37 @@ async fn prompt(
     let thread_id = match call.target {
         TaskTurnTarget::Existing { thread_id } => thread_id,
         TaskTurnTarget::New { title, model } => {
+            let selection = model_selection(&model);
             let project_id = workspace_project(mcp, workspace).await?;
-            tool::<Thread>(
+            let launched = tool::<Thread>(
                 mcp,
                 "conn_thread_launch",
                 json!({
                     "projectId": project_id,
                     "title": title,
                     "runtimeMode": "full-access",
-                    "modelSelection": {
-                        "instanceId": model.instance_id,
-                        "model": model.model,
-                        "options": model.options
-                    },
+                    "modelSelection": selection,
                     "clientRequestId": call.request_id
                 }),
             )
-            .await?
-            .thread_id
+            .await?;
+            selection_applied(&model, launched.model_selection.as_ref())?;
+            launched.thread_id
+        }
+        TaskTurnTarget::Configure { thread_id, model } => {
+            let selection = model_selection(&model);
+            tool::<serde::de::IgnoredAny>(
+                mcp,
+                "conn_thread_configure",
+                json!({"threadId": thread_id, "modelSelection": selection}),
+            )
+            .await?;
+            // Read back what the Conn Server saved: it shows whether the selection was checked.
+            let saved =
+                tool::<Thread>(mcp, "conn_thread_configure", json!({"threadId": thread_id}))
+                    .await?;
+            selection_applied(&model, saved.model_selection.as_ref())?;
+            thread_id
         }
     };
     if !super::file_id(&thread_id) {
@@ -423,6 +437,72 @@ async fn prompt(
         thread_id,
         run_id: sent.run_id,
     })
+}
+
+/// The text for an effort an older Conn Server accepted and did not apply.
+const EFFORT_NOT_APPLIED_TEXT: &str =
+    "The Conn Server did not apply the task's reasoning effort. Update the Conn Server.";
+
+/// The coded task error for a refusal made on the Station side.
+fn refuse(code: &str, text: &str) -> String {
+    orbit_proto::ActionError::coded(code, text)
+        .message()
+        .to_owned()
+}
+
+/// The text for a selection an older Conn Server accepted and did not check.
+const SELECTION_NOT_CHECKED_TEXT: &str =
+    "The Conn Server did not check the task's model. Update the Conn Server.";
+
+/// The `modelSelection` that `conn_thread_launch` and `conn_thread_configure` take. `exact`
+/// asks the Conn Server to check the instance and the model against what it lists, with or
+/// without an effort. The reasoning effort goes on as the neutral `effort`: the Conn Server
+/// maps it to the option its model advertises and refuses a model or effort it does not list.
+/// Nothing here knows a driver's option IDs or models.
+fn model_selection(model: &TaskTurnModel) -> serde_json::Value {
+    let mut selection = json!({
+        "instanceId": model.instance_id,
+        "model": model.model,
+        "exact": true
+    });
+    if let Some(effort) = &model.effort {
+        selection["effort"] = json!(effort);
+    }
+    selection
+}
+
+/// Refuses a thread whose saved selection shows that the Conn Server did not check or apply the
+/// task's selection. A Conn Server that takes `exact` and the neutral `effort` checks the
+/// selection, turns the effort into the model's option and leaves neither key behind. An older
+/// one stores the unknown keys and ignores them, so the thread would run on any model and on the
+/// model's default effort without a word.
+fn selection_applied(
+    model: &TaskTurnModel,
+    saved: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    if model.effort.is_some() {
+        let applied = saved.is_some_and(|saved| {
+            saved.get("effort").is_none()
+                && match saved.get("options") {
+                    Some(serde_json::Value::Array(options)) => !options.is_empty(),
+                    Some(serde_json::Value::Object(options)) => !options.is_empty(),
+                    _ => false,
+                }
+        });
+        if !applied {
+            return Err(refuse(
+                orbit_proto::rpc::TASK_EFFORT_REFUSED,
+                EFFORT_NOT_APPLIED_TEXT,
+            ));
+        }
+    }
+    match saved {
+        Some(saved) if saved.get("exact").is_none() => Ok(()),
+        _ => Err(refuse(
+            orbit_proto::rpc::TASK_MODEL_REFUSED,
+            SELECTION_NOT_CHECKED_TEXT,
+        )),
+    }
 }
 
 async fn workspace_project(mcp: &RequestBuilder, workspace: &str) -> Result<String, String> {
@@ -508,9 +588,12 @@ async fn tool<T: DeserializeOwned>(
     let refused = || format!("conn.prompt_refused: Conn refused {name}");
     let result = reply.result.ok_or_else(refused)?;
     if result.is_error {
-        let marked = matches!(name, "conn_thread_launch" | "conn_thread_send")
-            .then(|| result.content.as_deref().and_then(task_refusal))
-            .flatten();
+        let marked = matches!(
+            name,
+            "conn_thread_launch" | "conn_thread_configure" | "conn_thread_send"
+        )
+        .then(|| result.content.as_deref().and_then(task_refusal))
+        .flatten();
         return Err(marked.unwrap_or_else(refused));
     }
     serde_json::from_str(result.structured_content.ok_or(MCP_INVALID)?.get())

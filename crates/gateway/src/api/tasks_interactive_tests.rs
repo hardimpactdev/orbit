@@ -122,7 +122,8 @@ async fn conn_mcp_handler(
                 launched.insert(req_id, id.clone());
                 id
             };
-            json!({"threadId": thread_id, "runId": null})
+            json!({"threadId": thread_id, "runId": null,
+                "modelSelection": station_selection(&params["arguments"]["modelSelection"])})
         }
         "conn_thread_send" => {
             if let Some(refused) = state.refuse_sends.lock().unwrap().pop_front() {
@@ -162,6 +163,16 @@ async fn conn_mcp_handler(
     };
     Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": false, "structuredContent": result}}))
         .into_response()
+}
+
+/// The selection a current Conn Server saves for a launch: the neutral `effort` becomes its driver's option.
+pub(super) fn station_selection(sent: &Value) -> Value {
+    let mut saved =
+        json!({"instanceId": sent["instanceId"], "model": sent["model"], "options": []});
+    if let Some(effort) = sent["effort"].as_str() {
+        saved["options"] = json!([{"id": "effort", "value": effort}]);
+    }
+    saved
 }
 
 fn queue_app() -> Application {
@@ -1877,10 +1888,16 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
         .statement()
         .await
         .unwrap();
-    let order = |application: &str, commit: &str, command: Option<&str>, instance: &Value| {
+    // Each Finish seeds its own task instance on `task-<task>-check`, which the order names as its branch.
+    let order = |application: &str,
+                 commit: &str,
+                 command: Option<&str>,
+                 instance: &Value,
+                 shown: &Value| {
         json!({
             "instance_id": instance, "candidate_commit": commit,
             "application": application, "command": command,
+            "branch": format!("task-{}-check", shown["id"]),
         })
     };
 
@@ -1890,7 +1907,13 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
         finish_and_capture_check(&app, &s, project, MAC, None, COMMIT_1).await;
     assert_eq!(
         params,
-        order("/srv/workspace", COMMIT_1, None, &params["instance_id"])
+        order(
+            "/srv/workspace",
+            COMMIT_1,
+            None,
+            &params["instance_id"],
+            &shown
+        )
     );
     assert_checked(&check, &shown);
 
@@ -1899,7 +1922,13 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
         finish_and_capture_check(&app, &s, project, MAC, None, COMMIT_2).await;
     assert_eq!(
         params,
-        order("/srv/workspace", COMMIT_2, None, &params["instance_id"])
+        order(
+            "/srv/workspace",
+            COMMIT_2,
+            None,
+            &params["instance_id"],
+            &shown
+        )
     );
     assert_refused(&check, &shown);
 
@@ -1913,7 +1942,8 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
             "/srv/workspace/apps/hud",
             COMMIT_1,
             Some("swift test"),
-            &params["instance_id"]
+            &params["instance_id"],
+            &shown
         )
     );
     assert_refused(&check, &shown);
@@ -1927,7 +1957,8 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
             "/srv/workspace/apps/desk",
             COMMIT_1,
             Some("swift test"),
-            &params["instance_id"]
+            &params["instance_id"],
+            &shown
         )
     );
     assert_checked(&check, &shown);
@@ -1942,7 +1973,8 @@ async fn mac_commandless_check_verifies_the_candidate_at_the_checkout_root(app: 
             "/srv/workspace/apps/hud",
             COMMIT_1,
             None,
-            &params["instance_id"]
+            &params["instance_id"],
+            &shown
         )
     );
     assert_refused(&check, &shown);

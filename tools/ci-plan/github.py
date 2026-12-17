@@ -15,6 +15,7 @@ import time
 from urllib.parse import quote, urlencode
 
 import publishing
+import surfaces
 
 TAG = "builds-main"
 CHECK = "Required checks"
@@ -38,6 +39,18 @@ TRUSTED = (
     "monorepo",
     "conn/apps/gpui/panels/bundled-panels.txt",
 )
+# Prose-only files inside a trusted folder that no check, build, or test executes (derived from
+# surfaces.TRUSTED_PROSE so prose pin updates preserve proof reuse without duplicating paths).
+def _trusted_excluded():
+    grouped = defaultdict(set)
+    for prose in surfaces.TRUSTED_PROSE:
+        folder, sep, leaf = prose.rpartition("/")
+        if sep and folder in TRUSTED:
+            grouped[folder].add(leaf)
+    return {folder: frozenset(leaves) for folder, leaves in grouped.items()}
+
+
+TRUSTED_EXCLUDED = _trusted_excluded()
 # Bumped whenever a proof's meaning changes, so proofs from older CI never match.
 PROOF_VERSION = "v3"
 # Only Linux publishes a Gateway. The agent also builds for Apple silicon Macs, whose pre-signing
@@ -131,10 +144,40 @@ def commit_tree(sha):
     return text(api(f"git/commits/{sha}"), "tree", "sha")
 
 
+def trusted_value(tree, path, entries=None):
+    """Git identity of trusted input `path` in `tree`, excluding regular-file prose in TRUSTED_EXCLUDED."""
+    entries = {} if entries is None else entries
+    sha = object_at(tree, path, entries)
+    if sha is None:
+        return None
+    excluded = TRUSTED_EXCLUDED.get(path)
+    if not excluded:
+        return sha
+    tree_key = ("full", sha)
+    if tree_key not in entries:
+        raw_tree = listed(field(api(f"git/trees/{sha}"), "tree"))
+        entries[tree_key] = [
+            (text(e, "path"), text(e, "sha") or None, text(e, "mode") or "100644", text(e, "type") or "blob")
+            for e in raw_tree
+        ]
+    items = []
+    for name, entry_sha, mode, kind in entries[tree_key]:
+        if not name or entry_sha is None:
+            return None
+        if name in excluded:
+            # Exempt content edits to a regular file only; mode/type changes (symlink, submodule, dir) fail closed.
+            if mode != "100644" or kind != "blob":
+                return None
+            continue
+        items.append((name, mode, kind, entry_sha))
+    items.sort()
+    return tuple(items) if items else None
+
+
 def carries(tree, trusted):
     """`tree` holds main's own copy of every trusted input."""
     entries = {}
-    return bool(tree) and all(object_at(tree, path, entries) == sha for path, sha in trusted.items())
+    return bool(tree) and all(trusted_value(tree, path, entries) == expected for path, expected in trusted.items())
 
 
 def runs_mains_ci(run, trusted):
@@ -246,7 +289,7 @@ def proof_runs(tree, base_tree, plan_digest, *, merge_group_only=False):
             # A run whose commit changes the CI definition could name and pass any proof it likes.
             if trusted is None:
                 entries = {}
-                trusted = {path: object_at(base_tree, path, entries) for path in TRUSTED}
+                trusted = {path: trusted_value(base_tree, path, entries) for path in TRUSTED}
             if (None in trusted.values() or not tested_for_main(run, tree, base_tree, repo, trusted)
                     or not runs_mains_ci(run, trusted)):
                 continue
@@ -281,8 +324,8 @@ def _git_out(root, *args):
 def proved_batch(root, head_sha, base_sha, push_digest, *, max_steps=MAX_BATCH_STEPS):
     """Whether a batched main push `base_sha..head_sha` (2..=max_steps first-parent commits) is
     proved step-by-step by canonical merge-group runs, with every intermediate commit carrying the
-    same trusted CI definition, never requiring a clean run, AND the final commit's proven plan
-    matching `push_digest` so every check in the combined push plan actually ran on `head_sha`."""
+    same trusted CI definition, never requiring a clean run, and the union of step selections
+    covering every check required by the combined push plan."""
     if not (COMMIT.fullmatch(head_sha or "") and COMMIT.fullmatch(base_sha or "")):
         return False
     if not re.fullmatch(r"[0-9a-f]{16}", push_digest or ""):
@@ -292,42 +335,71 @@ def proved_batch(root, head_sha, base_sha, push_digest, *, max_steps=MAX_BATCH_S
     try:
         commits = _git_out(root, "rev-list", "--first-parent", "--reverse", f"{base_sha}..{head_sha}").decode().splitlines()
         if not (2 <= len(commits) <= max_steps) or commits[-1] != head_sha:
+            print(f"proved_batch: refused ({len(commits)} first-parent commits, expected 2..={max_steps})", file=sys.stderr)
             return False
         first_parent = _git_out(root, "rev-parse", f"{commits[0]}^1").decode().strip()
         if first_parent != base_sha:
+            print("proved_batch: refused (first commit parent does not match base_sha)", file=sys.stderr)
             return False
         base_tree = _git_out(root, "rev-parse", f"{base_sha}^{{tree}}").decode().strip()
-    except subprocess.CalledProcessError:
+        push_raw = _git_out(root, "diff", "--no-renames", "--name-only", "-z", base_sha, head_sha, "--")
+    except subprocess.CalledProcessError as error:
+        print(f"proved_batch: refused (git failed: {error})", file=sys.stderr)
         return False
 
     entries = {}
-    trusted = {path: object_at(base_tree, path, entries) for path in TRUSTED}
+    trusted = {path: trusted_value(base_tree, path, entries) for path in TRUSTED}
     if None in trusted.values():
+        print("proved_batch: refused (missing trusted input at base_tree)", file=sys.stderr)
         return False
 
     import plan as ci_plan
 
+    push_changed = set(push_raw.decode().split("\0")) - {""}
+    push_orbit, push_selection = ci_plan.plan_paths(root, push_changed, base=base_sha)
+    push_outputs = ci_plan.outputs(push_orbit, push_selection)
+    if push_outputs["clean"] or push_outputs["plan_digest"] != push_digest:
+        print(
+            f"proved_batch: refused (combined push clean={push_outputs['clean']} "
+            f"digest={push_outputs['plan_digest']} expected={push_digest})",
+            file=sys.stderr,
+        )
+        return False
+    push_selected = set(json.loads(push_outputs.get("selected", "[]")))
+
     parent = base_sha
     parent_tree = base_tree
-    for idx, commit in enumerate(commits):
+    covered_selected = set()
+    for commit in commits:
         try:
             step_tree = _git_out(root, "rev-parse", f"{commit}^{{tree}}").decode().strip()
             raw_changed = _git_out(root, "diff", "--no-renames", "--name-only", "-z", parent, commit, "--")
-        except subprocess.CalledProcessError:
+        except subprocess.CalledProcessError as error:
+            print(f"proved_batch: refused (git failed at {commit[:12]}: {error})", file=sys.stderr)
             return False
         if not carries(step_tree, trusted):
+            print(f"proved_batch: refused (trusted CI inputs drifted at {commit[:12]})", file=sys.stderr)
             return False
         changed = set(raw_changed.decode().split("\0")) - {""}
         orbit, selection = ci_plan.plan_paths(root, changed, base=parent)
         step_outputs = ci_plan.outputs(orbit, selection)
         if step_outputs["clean"]:
-            return False
-        if idx == len(commits) - 1 and step_outputs["plan_digest"] != push_digest:
+            print(f"proved_batch: refused (step {commit[:12]} requires clean run)", file=sys.stderr)
             return False
         if not proved(step_tree, parent_tree, step_outputs["plan_digest"], merge_group_only=True):
+            print(
+                f"proved_batch: refused (no canonical merge_group proof for {commit[:12]} "
+                f"digest={step_outputs['plan_digest']})",
+                file=sys.stderr,
+            )
             return False
+        covered_selected.update(json.loads(step_outputs.get("selected", "[]")))
         parent = commit
         parent_tree = step_tree
+    missing = sorted(push_selected - covered_selected)
+    if missing:
+        print(f"proved_batch: refused (combined push checks not covered by batch steps: {missing})", file=sys.stderr)
+        return False
     return True
 
 
@@ -528,7 +600,7 @@ STATION_CHECKS = ("Linux Station archive / Linux Station archive",
 # How long the guard waits for ci.yml's own main push run of the commit to finish. Past this the
 # Station run fails at stage selection; a full rerun after ci.yml finished publishes it.
 CHECKS_WAIT_SECONDS = 5 * 60 * 60
-CHECKS_POLL_SECONDS = 60
+CHECKS_POLL_SECONDS = 15
 
 
 def one_success(jobs, names):
@@ -578,27 +650,35 @@ def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
 
 # How far before the released commit's time a merge group run may have started (a busy queue).
 GROUP_WINDOW_DAYS = 7
+# Exact repository paths whose bytes define the Linux Station archive (matches
+# station-linux-build.yml's sparse checkout plus the build workflow itself).
+STATION_INPUT_PATHS = (
+    "conn/apps/server",
+    "contracts/gateway-operations",
+    "contracts/target-notices",
+    ".github/workflows/station-linux-build.yml",
+)
 
 
-def station_merge_group(sha):
-    """The protected merge-group ci.yml run that validated exactly the bytes of main commit `sha`.
+def _station_inputs_match(tree, expected, entries):
+    return all(object_at(tree, path, entries) == sha for path, sha in expected.items())
 
-    The merge queue tests a temporary commit on gh-readonly-queue/main/... and then merges it into
-    main. Normally main moves to that very commit, so its run's head is `sha`. Where GitHub records
-    another SHA, the group commit must have exactly `sha`'s tree: the tested final bytes, including
-    ci.yml, tools/ci-plan and the Station's build workflow, are the released ones. Runs of exactly
-    `sha` win; otherwise the latest canonical group run with that tree decides (a busy queue's
-    other groups have other trees). That run, in its latest attempt, must be completed and
-    successful, must have called only ci.yml's trusted workflows at its own commit, the Station build
-    among them, and its Required checks, Checks verdict and both Linux Station check jobs must each
-    have succeeded once. Nothing else stands in: a pull request run, a fork, another workflow, or a
-    bypass push with no merge group refuses. General proof reuse (proof_runs) is unchanged."""
+
+def _verify_station_merge_group(sha):
+    """Inspect the latest canonical merge-group ci.yml run for commit `sha` (or its tree).
+
+    Always requires a completed, successful canonical merge-group run that called only trusted
+    workflows at its own commit and passed `Required checks` and `Checks verdict`. Raises
+    `StationError` immediately if any Station check ran and failed/cancelled. Returns whether
+    all `STATION_CHECKS` also passed on this commit (with `station_error` if they were omitted)."""
     repo = STATION_REPOSITORY
     workflow = WORKFLOW.rsplit("/", 1)[1]
     released = api(f"git/commits/{sha}")
     tree = text(released, "tree", "sha")
     if not COMMIT.fullmatch(tree):
         raise StationError(f"GitHub gave no tree for {sha}")
+    parents = [field(parent, "sha") for parent in listed(field(released, "parents") or [])]
+    first_parent = parents[0] if parents and COMMIT.fullmatch(parents[0] or "") else None
 
     def canonical(run):
         return (field(run, "path") == WORKFLOW and field(run, "event") == "merge_group"
@@ -656,12 +736,56 @@ def station_merge_group(sha):
             raise StationError(f"{WORKFLOW} run {run['id']} called {path or 'an unnamed workflow'}, not a trusted "
                                f"workflow at its own commit {head}")
         called.add(callee)
-    if ".github/workflows/station-linux-build.yml" not in called:
-        raise StationError(f"{WORKFLOW} run {run['id']} did not run the Station build at {head}")
-    problem = one_success(attempt_jobs(run["id"], attempt), (CHECK, VERDICT, *STATION_CHECKS))
-    if problem:
-        raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {problem}")
-    return {"run_id": run["id"], "run_attempt": attempt, "head_sha": head}
+    jobs = attempt_jobs(run["id"], attempt)
+    gate_problem = one_success(jobs, (CHECK, VERDICT))
+    if gate_problem:
+        raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {gate_problem}")
+    station_problem = one_success(jobs, STATION_CHECKS)
+    if ".github/workflows/station-linux-build.yml" in called:
+        if station_problem is not None:
+            raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: {station_problem}")
+        return {"run_id": run["id"], "run_attempt": attempt, "head_sha": head,
+                "tree": tree, "first_parent": first_parent, "station_verified": True, "station_error": None}
+    # Never walk past a Station job that ran and failed/cancelled on this commit.
+    for name in STATION_CHECKS:
+        conclusions = jobs.get(name)
+        if conclusions and any(c not in ("skipped", "success") for c in conclusions):
+            raise StationError(f"{WORKFLOW} merge-group run {run['id']} attempt {attempt}: "
+                               f"{name} is {conclusions}, not one success")
+    err = f"{WORKFLOW} run {run['id']} did not run the Station build at {head}"
+    return {"run_id": run["id"], "run_attempt": attempt, "head_sha": head,
+            "tree": tree, "first_parent": first_parent, "station_verified": False, "station_error": err}
+
+
+def station_merge_group(sha):
+    """The protected merge-group ci.yml run that validated the Linux Station bytes of main commit `sha`.
+
+    Checks `sha`'s own canonical merge-group run first. When a mixed merge-queue batch landed a
+    non-Station PR after a Station PR (so `sha`'s own merge-group diff omitted Station), walks at
+    most `MAX_BATCH_STEPS` first-parent batch commits, requiring every step along the chain to pass
+    a canonical merge-group run and carry bit-for-bit identical `STATION_INPUT_PATHS` trees until
+    reaching the ancestor whose canonical merge-group run passed all `STATION_CHECKS`."""
+    current = _verify_station_merge_group(sha)
+    if current["station_verified"]:
+        return {"run_id": current["run_id"], "run_attempt": current["run_attempt"], "head_sha": current["head_sha"]}
+    first_parent = current["first_parent"]
+    if not first_parent:
+        raise StationError(current["station_error"])
+    entries = {}
+    expected_inputs = {path: object_at(current["tree"], path, entries) for path in STATION_INPUT_PATHS}
+    if None in expected_inputs.values():
+        raise StationError(current["station_error"])
+    step_sha = first_parent
+    for _ in range(MAX_BATCH_STEPS - 1):
+        step = _verify_station_merge_group(step_sha)
+        if not _station_inputs_match(step["tree"], expected_inputs, entries):
+            raise StationError(f"{current['station_error']} (Station inputs changed between {step_sha} and {sha})")
+        if step["station_verified"]:
+            return {"run_id": step["run_id"], "run_attempt": step["run_attempt"], "head_sha": step["head_sha"]}
+        if not step["first_parent"]:
+            break
+        step_sha = step["first_parent"]
+    raise StationError(current["station_error"])
 
 
 def station_protected_checks(sha, *, environ=None, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):

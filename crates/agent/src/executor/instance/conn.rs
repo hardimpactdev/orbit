@@ -1,9 +1,12 @@
-//! The Conn Server of a development Instance, as Orbit's `instance.t3` step and its guest session calls run it.
+//! The Conn Server ("Station") of a development Instance, served from the host's shared read-only
+//! runtime mount `/opt/<prefix>-runtime/conn-server/current/conn-server`.
 //!
-//! - `instance.create`'s `conn` phase ([`start`]): the pinned server in the container under `/opt/conn-server/<version>`
-//!   (`current` links it), its unit `conn-server.service` run by `agent` on the container's loopback port 3773 with a state
-//!   folder of the Instance's own, the proxy device `conn` that publishes it on the node's private address at the port the
-//!   Gateway reserved, and the workspace added as its project once. Answers the server's environment id.
+//! - `instance.create`'s `conn` phase ([`start`]): ensures the host runtime holds an active Station
+//!   (falling back to embedded `pins::CONN_SERVER` on cold start), writes `conn-server.service`
+//!   run by `agent` on the container's loopback port 3773 with a state folder of the Instance's
+//!   own, starts/restarts the service against the host's canonical pinned binary, removes legacy
+//!   `/opt/conn-server` inside the guest once running from the host mount, publishes the `conn`
+//!   proxy device, and adds the workspace as its project once. Answers `{environment_id, version}`.
 //! - Before a copy's first start ([`prepare_copy`]): the copy's own proxy port and unit. The seed holds its default's, and
 //!   two proxies on one port would stop the copy's start.
 //! - `conn.session_issue` ([`session_issue`]): one session that lasts until revoked, through the server's own CLI as
@@ -16,15 +19,15 @@
 //! line, a file or an error.
 
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use orbit_agent::conn_guest::{
-    self, ENVIRONMENT_PATH, IssueParams, MAX_ANSWER, RevokeParams, http, issue, text,
+    self, ENVIRONMENT_PATH, IssueParams, MAX_ANSWER, RevokeParams, TurnActivity, http, issue, text,
 };
-use orbit_incus::{DeviceRequest, FileOwner, FilePath, Local, LocalCommand};
+use orbit_incus::{DeviceRequest, FileKind, FileOwner, FilePath, Local, LocalCommand};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -32,7 +35,7 @@ use zeroize::Zeroizing;
 use super::incus::{self, exec, incus_error};
 use super::rebind::sync_model_env;
 use super::{AGENT_UID, WORKSPACE, container_name, parse, project_of};
-use crate::executor::roles::{self, pins};
+use crate::executor::roles;
 use crate::executor::{Context, instance_lock};
 
 /// The server's port inside the container, on loopback only.
@@ -41,10 +44,20 @@ pub const PORT: u16 = 3773;
 pub const DEVICE: &str = "conn";
 pub(crate) const UNIT: &str = "conn-server.service";
 pub(super) const UNIT_PATH: &str = "/etc/systemd/system/conn-server.service";
-const ROOT: &str = "/opt/conn-server";
-const BINARY: &str = "/opt/conn-server/current/conn-server";
+const LEGACY_ROOT: &str = "/opt/conn-server";
+const LEGACY_BINARY: &str = "/opt/conn-server/current/conn-server";
 const USER: &str = "agent";
 const HOME: &str = "/home/agent";
+
+/// Shared host runtime path to the active Conn Server binary inside every development container.
+pub(crate) fn runtime_binary(s: &roles::Settings) -> String {
+    format!(
+        "{}/{}/current/{}",
+        roles::runtime::root(s),
+        roles::runtime::station::DIR_NAME,
+        roles::runtime::station::BINARY_NAME
+    )
+}
 /// Limit concurrent compiler processes under the 8 GiB development Instance ceiling.
 const CARGO_BUILD_JOBS: u8 = 2;
 const ROOT_FILE: FileOwner = FileOwner {
@@ -73,6 +86,17 @@ pub(super) fn foreign_state(name: &str, id: u64) -> bool {
         .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         .and_then(|n| n.parse::<u64>().ok())
         .is_some_and(|n| n != id)
+}
+
+/// The non-secret variables [`unit`] sets for the server, which `tasks.check` gives its command too. The model key reaches
+/// the server only through the drop-in's `EnvironmentFile`, never through these.
+pub(super) fn check_environment() -> [(&'static str, String); 4] {
+    [
+        ("HOME", HOME.to_owned()),
+        ("XDG_RUNTIME_DIR", format!("/run/user/{AGENT_UID}")),
+        ("AGY_CLI_DISABLE_AUTO_UPDATE", "true".to_owned()),
+        ("CARGO_BUILD_JOBS", CARGO_BUILD_JOBS.to_string()),
+    ]
 }
 
 /// What the Gateway sends for the Instance's server.
@@ -124,15 +148,20 @@ fn label(l: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(&c))
 }
 
-/// The unit that runs the server as `agent`.
-pub fn unit(id: u64, conn: &Conn) -> String {
+/// The unit that runs the server as `agent` from `<runtime_root>/conn-server/current/conn-server`.
+///
+/// The Incus proxy device (`conn`) only forwards TCP (`tcp:127.0.0.1:3773`), so `CONN_QUIC=0`
+/// stops the guest server from binding or advertising an unreachable loopback UDP listener.
+pub fn unit(s: &roles::Settings, id: u64, conn: &Conn) -> String {
+    let binary = runtime_binary(s);
     format!(
         "# Managed by Orbit.\n[Unit]\nDescription=Conn Server\nAfter=network.target user@{AGENT_UID}.service\n\
          Requires=user@{AGENT_UID}.service\n\n\
          [Service]\nUser={USER}\nEnvironment=HOME={HOME}\nEnvironment=XDG_RUNTIME_DIR=/run/user/{AGENT_UID}\n\
          Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\nEnvironment=CARGO_BUILD_JOBS={CARGO_BUILD_JOBS}\n\
+         Environment=CONN_QUIC=0\n\
          WorkingDirectory={WORKSPACE}\nOOMPolicy=continue\n\
-         ExecStart={BINARY} serve --host 127.0.0.1 --port {PORT} --base-dir {state} --label {label} --no-browser\n\
+         ExecStart={binary} serve --host 127.0.0.1 --port {PORT} --base-dir {state} --label {label} --no-browser\n\
          ExecStartPost=/bin/sh -c 'i=0; while [ \"$i\" -lt 550 ]; do /usr/bin/curl -q --fail --silent --output /dev/null --max-time 2 http://127.0.0.1:{PORT}{ENVIRONMENT_PATH} && exit 0; sleep 0.1; i=$((i+1)); done; exit 1'\nTimeoutStartSec=60\n\
          Restart=always\nRestartSec=2\n\n[Install]\nWantedBy=multi-user.target\n",
         state = state_dir(id),
@@ -141,8 +170,14 @@ pub fn unit(id: u64, conn: &Conn) -> String {
 }
 
 /// Before a copy's first start: its own unit and proxy port in place of its seed's.
-pub fn prepare_copy(project: &str, name: &str, id: u64, conn: &Conn) -> Result<(), String> {
-    write_unit(&Local::default(), project, name, &unit(id, conn))?;
+pub fn prepare_copy(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    conn: &Conn,
+) -> Result<(), String> {
+    write_unit(&Local::default(), project, name, &unit(s, id, conn))?;
     publish(project, name, conn)
 }
 
@@ -269,8 +304,11 @@ fn start_service(
     Ok(())
 }
 
-/// The `conn` phase: the server installed, running and published, and the workspace its project. `source` is the default
-/// a copy came from, whose state folder the copy does not use. Answers `{environment_id, version}`.
+/// The `conn` phase: ensures the host shared Station is installed, writes the unit pointing at
+/// `<runtime_root>/conn-server/current/conn-server`, starts/restarts the service against the
+/// resolved pinned binary, cleans up legacy `/opt/conn-server` once confirmed running from the
+/// host runtime, publishes the proxy, and registers the workspace project.
+/// Answers `{environment_id, version}`.
 pub fn start(
     ctx: &Context,
     project: &str,
@@ -279,19 +317,21 @@ pub fn start(
     source: Option<u64>,
     conn: &Conn,
 ) -> Result<Value, String> {
+    let s = ctx.roles.effective();
     let client = Local::default();
-    let binary = install(ctx, &client, project, name)?;
+    let (active_id, pinned_binary) = roles::runtime::ensure_host_station(&s)?;
     let environment_changed = sync_model_env(ctx, project, name)?;
-    let changed = write_unit(&client, project, name, &unit(id, conn))? || environment_changed;
+    let changed = write_unit(&client, project, name, &unit(&s, id, conn))? || environment_changed;
     start_service(
         changed,
-        &binary,
+        &pinned_binary,
         "/var/lib/systemd/linger",
         "/etc/systemd/system/multi-user.target.wants",
         |secs, argv| exec(project, name, secs, argv),
     )?;
-    // Only now that the server runs the new release are the older ones unused; a failed restart keeps them.
-    prune_releases(&client, project, name, pins::CONN_SERVER_VERSION);
+    // Best-effort one-time cleanup of legacy per-container `/opt/conn-server` only after the
+    // service is confirmed running from `<runtime_root>/conn-server/...`.
+    cleanup_legacy_guest_install(&client, project, name, &roles::runtime::root(&s));
     publish(project, name, conn)?;
     let environment = conn_guest::environment(conn.address())?.id;
     if let Some(src) = source.filter(|s| *s != id) {
@@ -324,13 +364,14 @@ pub fn start(
         .is_none()
     {
         let state = state_dir(id);
+        let binary = runtime_binary(&s);
         agent_command(
             &client,
             project,
             name,
             60,
             &[
-                BINARY,
+                &binary,
                 "project",
                 "add",
                 WORKSPACE,
@@ -348,265 +389,297 @@ pub fn start(
         };
         put_file(&client, mark, owner, 2, &b"1\n"[..], 30)?;
     }
-    Ok(json!({"environment_id": environment, "version": pins::CONN_SERVER_VERSION}))
+    Ok(json!({"environment_id": environment, "version": active_id}))
 }
 
-/// The pinned server in the container: unpacked once per version from the node's cached release, `current` pointing at
-/// it.
-fn install(ctx: &Context, client: &Local, project: &str, name: &str) -> Result<String, String> {
-    const STAGE: &str = "/opt/conn-server/.stage";
-    const ARCHIVE: &str = "/opt/conn-server/.stage/release.tar.gz";
-    let version = pins::CONN_SERVER_VERSION;
-    let release = format!("{ROOT}/{version}");
-    let binary = format!("{release}/conn-server");
-    let path = FilePath::new(project, name, &binary).map_err(incus_error)?;
-    if client
-        .stat_file(path, Instant::now() + Duration::from_secs(15))
-        .map_err(incus_error)?
-        .is_none()
-    {
-        let cached = format!(
-            "{}/conn-server/{}.tar.gz",
-            ctx.roles.cache(),
-            pins::CONN_SERVER.sha256
-        );
-        roles::runner::run(&[roles::fetch(&pins::CONN_SERVER, cached.clone())])
-            .map_err(|e| format!("conn.server_unavailable: {e}"))?;
-        let file = File::open(&cached).map_err(|e| format!("open Conn release: {e}"))?;
-        let size = file
-            .metadata()
-            .map_err(|e| format!("stat Conn release: {e}"))?
-            .len();
-        exec(project, name, 30, &["rm", "-rf", "--", STAGE])?;
-        exec(project, name, 15, &["mkdir", "-p", "--", STAGE])?;
-        let archive = FilePath::new(project, name, ARCHIVE).map_err(incus_error)?;
-        put_file(
-            client,
-            archive,
-            FileOwner {
-                mode: 0o600,
-                ..ROOT_FILE
-            },
-            size,
-            file,
-            180,
-        )?;
-        exec(
-            project,
-            name,
-            180,
-            &[
-                "tar",
-                "-xzf",
-                ARCHIVE,
-                "-C",
-                STAGE,
-                "--strip-components=1",
-                "--no-same-owner",
-            ],
-        )?;
-        client
-            .delete_file(archive, Instant::now() + Duration::from_secs(15))
-            .map_err(incus_error)?;
-        exec(project, name, 15, &["chmod", "-R", "go-w", STAGE])?;
-        exec(project, name, 15, &["mv", "-T", STAGE, &release])?;
-    }
-    let current_link =
-        FilePath::new(project, name, "/opt/conn-server/current").map_err(incus_error)?;
-    let already_linked = client
-        .read_symlink(current_link, Instant::now() + Duration::from_secs(15))
-        .map_err(incus_error)?
-        .as_deref()
-        == Some(version);
-    if !already_linked {
-        exec(
-            project,
-            name,
-            15,
-            &[
-                "sh",
-                "-c",
-                "ln -sfn -- \"$1\" /opt/conn-server/current.new && mv -T /opt/conn-server/current.new /opt/conn-server/current",
-                "sh",
-                version,
-            ],
-        )?;
-    }
-    Ok(binary)
-}
-
-/// Whether `name` has the shape of a release folder [`install`] makes under [`ROOT`]: a version such as `0.7.3`, three
-/// dot-separated runs of ASCII digits, optionally followed by `-` and a pre-release of dot-separated, non-empty runs of
-/// ASCII letters and digits. `current`, `.stage`, `current.new` and any other hidden or unknown entry never match.
-fn is_release_name(name: &str) -> bool {
-    let (core, pre) = match name.split_once('-') {
-        Some((core, pre)) => (core, Some(pre)),
-        None => (name, None),
-    };
-    let run =
-        |part: &str, byte: fn(&u8) -> bool| !part.is_empty() && part.bytes().all(|b| byte(&b));
-    let mut parts = core.split('.');
-    let three = (0..3).all(|_| {
-        parts
-            .next()
-            .is_some_and(|part| run(part, u8::is_ascii_digit))
-    }) && parts.next().is_none();
-    three
-        && pre.is_none_or(|pre| {
-            pre.split('.')
-                .all(|part| run(part, u8::is_ascii_alphanumeric))
-        })
-}
-
-/// The guest's `/opt/conn-server` as pruning sees it, by absolute path.
-trait Releases {
-    /// The kind of `path`, never following a link at `path` itself; `None` when it is absent.
-    fn kind(&mut self, path: &str) -> Result<Option<orbit_incus::FileKind>, String>;
-    /// The target of the `current` link.
-    fn current(&mut self) -> Result<Option<String>, String>;
-    /// The names in [`ROOT`].
-    fn list(&mut self) -> Result<Vec<String>, String>;
-    /// Removes the folder `path` and what it holds.
-    fn remove(&mut self, path: &str) -> Result<(), String>;
-}
-
-/// [`Releases`] in a container, through Incus's file API.
-struct GuestReleases<'a> {
-    client: &'a Local,
-    project: &'a str,
-    name: &'a str,
-    deadline: Instant,
-}
-
-impl GuestReleases<'_> {
-    fn path<'p>(&'p self, path: &'p str) -> Result<FilePath<'p>, String> {
-        FilePath::new(self.project, self.name, path).map_err(failure)
-    }
-}
-
-fn failure(error: orbit_incus::Failure) -> String {
-    format!("{}: {}", error.code, error.detail)
-}
-
-impl Releases for GuestReleases<'_> {
-    fn kind(&mut self, path: &str) -> Result<Option<orbit_incus::FileKind>, String> {
-        let file = self.path(path)?;
-        Ok(self
-            .client
-            .stat_file(file, self.deadline)
-            .map_err(failure)?
-            .map(|info| info.kind))
-    }
-
-    fn current(&mut self) -> Result<Option<String>, String> {
-        let file = self.path(CURRENT)?;
-        self.client
-            .read_symlink(file, self.deadline)
-            .map_err(failure)
-    }
-
-    fn list(&mut self) -> Result<Vec<String>, String> {
-        let file = self.path(ROOT)?;
-        self.client.list_files(file, self.deadline).map_err(failure)
-    }
-
-    fn remove(&mut self, path: &str) -> Result<(), String> {
-        let file = self.path(path)?;
-        self.client
-            .delete_tree(file, self.deadline)
-            .map(drop)
-            .map_err(failure)
-    }
-}
-
-const CURRENT: &str = "/opt/conn-server/current";
-
-/// What [`prune_releases_with`] did: the release folders it removed and those it could not, with why.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct Pruned {
-    removed: Vec<String>,
-    failed: Vec<(String, String)>,
-}
-
-/// Removes every release folder under [`ROOT`] but `active`. It first proves that `active` is what serves, and stops
-/// with the reason, removing nothing, unless all of these hold:
-///
-/// - [`ROOT`] is a folder, not a link elsewhere;
-/// - `current` names `active`, relative (`0.7.3`, as [`install`] writes it) or resolved (`/opt/conn-server/0.7.3`, as
-///   Incus reports it);
-/// - `active`'s folder is a folder, and its `conn-server` a regular file, neither a link: a seed whose
-///   `0.7.3/conn-server` links to `../0.7.2/conn-server` still runs `0.7.2`'s binary, and that folder must stay.
-///
-/// Then only an entry [`is_release_name`] accepts and that is itself a folder goes: `current`, `.stage`, hidden entries,
-/// links, regular files and unknown names stay. A failed read or removal of one entry is recorded and the rest still run.
-fn prune_releases_with(active: &str, guest: &mut impl Releases) -> Result<Pruned, String> {
-    use orbit_incus::FileKind::{Directory, File};
-
-    let mut expect = |path: &str, wanted: orbit_incus::FileKind| match guest.kind(path)? {
-        Some(kind) if kind == wanted => Ok(()),
-        held => Err(format!("{path} is {held:?}, not {wanted:?}")),
-    };
-    if !is_release_name(active) {
-        return Err(format!("{active} is not a release name"));
-    }
-    expect(ROOT, Directory)?;
-    let release = format!("{ROOT}/{active}");
-    expect(&release, Directory)?;
-    expect(&format!("{release}/conn-server"), File)?;
-    let current = guest.current()?;
-    let target = current.as_deref().map(|target| {
-        target
-            .strip_prefix(ROOT)
-            .and_then(|rest| rest.strip_prefix('/'))
-            .unwrap_or(target)
-    });
-    if target != Some(active) {
-        return Err(format!("{CURRENT} names {current:?}, not {active}"));
-    }
-    let mut pruned = Pruned::default();
-    for entry in guest.list()? {
-        if entry == active || !is_release_name(&entry) {
-            continue;
-        }
-        let path = format!("{ROOT}/{entry}");
-        let outcome = match guest.kind(&path) {
-            Ok(Some(Directory)) => guest.remove(&path).map(|()| true),
-            Ok(_) => Ok(false),
-            Err(error) => Err(error),
+/// Rewrites `ExecStart=` in a `conn-server.service` unit from legacy `/opt/conn-server/current/conn-server`
+/// (or another `.../conn-server/current/conn-server`) to `target_binary`, preserving `--base-dir`,
+/// `--label`, and every other flag, environment variable, and line verbatim.
+/// Returns `Some(updated)` only if the unit changed.
+pub(crate) fn rewrite_unit_exec_start(unit_text: &str, target_binary: &str) -> Option<String> {
+    let mut changed = false;
+    let mut out = String::with_capacity(unit_text.len() + 32);
+    for segment in unit_text.split_inclusive('\n') {
+        let (line, newline) = match segment.strip_suffix('\n') {
+            Some(line) => (line, "\n"),
+            None => (segment, ""),
         };
-        match outcome {
-            Ok(true) => pruned.removed.push(entry),
-            Ok(false) => {}
-            Err(error) => pruned.failed.push((entry, error)),
+        if let Some(rest) = line.strip_prefix("ExecStart=") {
+            let split_at = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let (binary, args) = rest.split_at(split_at);
+            let is_conn_binary =
+                binary == LEGACY_BINARY || binary.ends_with("/conn-server/current/conn-server");
+            if is_conn_binary && binary != target_binary {
+                out.push_str("ExecStart=");
+                out.push_str(target_binary);
+                out.push_str(args);
+                out.push_str(newline);
+                changed = true;
+                continue;
+            }
         }
+        out.push_str(segment);
     }
-    Ok(pruned)
+    changed.then_some(out)
 }
 
-/// Removes the release folders older than `active` from `/opt/conn-server` after the server runs `active`, so releases
-/// do not pile up ([`prune_releases_with`]). Never fails: a refusal or an error is logged as a warning, and the next start
-/// tries again.
-fn prune_releases(client: &Local, project: &str, name: &str, active: &str) {
-    let mut guest = GuestReleases {
+/// Migrates a container's `conn-server.service` unit in place (without starting or restarting the
+/// container) if its `ExecStart` still points at legacy `/opt/conn-server/current/conn-server`.
+/// Returns `Ok(true)` if the unit file was rewritten.
+pub(super) fn migrate_unit_if_needed(
+    client: &Local,
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+) -> Result<bool, String> {
+    let path = FilePath::new(project, name, UNIT_PATH).map_err(incus_error)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut existing = Vec::new();
+    let Some(_) = client
+        .get_file(path, &mut existing, deadline)
+        .map_err(incus_error)?
+    else {
+        return Ok(false);
+    };
+    let text = String::from_utf8_lossy(&existing);
+    let target_binary = runtime_binary(s);
+    let Some(updated) = rewrite_unit_exec_start(&text, &target_binary) else {
+        return Ok(false);
+    };
+    put_file(
         client,
+        path,
+        ROOT_FILE,
+        updated.len() as u64,
+        updated.as_bytes(),
+        30,
+    )?;
+    Ok(true)
+}
+
+/// Migrates a stopped container's `conn-server.service` unit file in place without starting it.
+pub(super) fn migrate_stopped_unit(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+) -> Result<bool, String> {
+    migrate_unit_if_needed(&Local::default(), s, project, name)
+}
+
+/// Reads the live executable path (`/proc/$MainPID/exe`) of `conn-server.service` inside a running
+/// container. Returns `Ok(None)` when the unit is not active or has no live `MainPID`.
+const READ_SERVICE_EXE_SCRIPT: &str = r#"
+set -eu
+unit=$1
+props=$(systemctl show --property=ActiveState --property=MainPID -- "$unit")
+active=$(printf '%s\n' "$props" | sed -n 's/^ActiveState=//p')
+pid=$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')
+case "$pid" in
+    ''|*[!0-9]*) exit 0 ;;
+esac
+if [ "$active" = active ] && [ "$pid" -ne 0 ]; then
+    readlink -n "/proc/$pid/exe" 2>/dev/null || true
+fi
+"#;
+
+fn running_service_exe(project: &str, name: &str) -> Result<Option<String>, String> {
+    let out = exec(
         project,
         name,
-        deadline: Instant::now() + Duration::from_secs(30),
+        15,
+        &["sh", "-c", READ_SERVICE_EXE_SCRIPT, "sh", UNIT],
+    )?;
+    let exe = out.trim();
+    Ok((!exe.is_empty()).then(|| exe.to_owned()))
+}
+
+/// Whether `exe` (from `/proc/$MainPID/exe`) proves `conn-server.service` is running from the
+/// shared host runtime `<runtime_root>/conn-server/...` rather than legacy `/opt/conn-server`.
+pub(crate) fn running_from_runtime(exe: &str, runtime_root: &str) -> bool {
+    let cleaned = exe.strip_suffix(" (deleted)").unwrap_or(exe);
+    let prefix = format!("{runtime_root}/{}/", roles::runtime::station::DIR_NAME);
+    cleaned.starts_with(&prefix) && !cleaned.starts_with(&format!("{LEGACY_ROOT}/"))
+}
+
+/// Best-effort one-time removal of legacy `/opt/conn-server` inside a running container, ONLY after
+/// confirming `conn-server.service` is running from `<runtime_root>/conn-server/...` and
+/// `/opt/conn-server` is a real directory (never following a symlink).
+fn cleanup_legacy_guest_install(client: &Local, project: &str, name: &str, runtime_root: &str) {
+    let Ok(Some(exe)) = running_service_exe(project, name) else {
+        return;
     };
-    let pruned = match prune_releases_with(active, &mut guest) {
-        Ok(pruned) => pruned,
-        Err(error) => {
-            tracing::warn!(%project, container = %name, %error,
-                "skipped pruning old Conn Server releases; continuing");
-            return;
-        }
-    };
-    for release in &pruned.removed {
-        tracing::info!(%project, container = %name, %release, "pruned old Conn Server release");
+    if !running_from_runtime(&exe, runtime_root) {
+        return;
     }
-    for (release, error) in &pruned.failed {
-        tracing::warn!(%project, container = %name, %release, %error,
-            "failed to prune old Conn Server release; continuing");
+    let Ok(legacy) = FilePath::new(project, name, LEGACY_ROOT) else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let Ok(Some(info)) = client.stat_file(legacy, deadline) else {
+        return;
+    };
+    if info.kind != FileKind::Directory {
+        return;
+    }
+    match client.delete_tree(legacy, deadline) {
+        Ok(_) => {
+            tracing::info!(
+                %project,
+                container = %name,
+                "removed legacy guest /opt/conn-server after cutover to host runtime"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                %project,
+                container = %name,
+                error = %incus_error(error),
+                "failed to remove legacy guest /opt/conn-server; continuing"
+            );
+        }
+    }
+}
+
+/// Decision for active-turn-safe Station reconciliation on a running container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReconcileDecision {
+    /// Service is not active or has no live MainPID.
+    NotRunning,
+    /// Already running the host's active Station binary.
+    UpToDate,
+    /// Running an older binary and confirmed idle (`active_turns == 0`); safe to restart.
+    RestartNow,
+    /// Running an older binary, but active turns are running; defer restart.
+    DeferBusy(usize),
+    /// Running an older binary, and active-turn probe failed (fail-closed); defer restart.
+    DeferProbeFailed,
+}
+
+/// Pure decision logic for active-turn-safe restart of a running container's Conn Server.
+pub(crate) fn decide_station_reconcile(
+    active_exe: Option<&str>,
+    expected_exe: &str,
+    probe: impl FnOnce() -> Result<TurnActivity, String>,
+) -> (ReconcileDecision, Option<String>) {
+    let Some(exe) = active_exe else {
+        return (ReconcileDecision::NotRunning, None);
+    };
+    if exe == expected_exe {
+        return (ReconcileDecision::UpToDate, None);
+    }
+    match probe() {
+        Ok(TurnActivity::Idle) => (ReconcileDecision::RestartNow, None),
+        Ok(TurnActivity::Active(count)) => (ReconcileDecision::DeferBusy(count), None),
+        Err(error) => (ReconcileDecision::DeferProbeFailed, Some(error)),
+    }
+}
+
+/// Issues a short-lived `orchestration:read` session and probes the running Conn Server for active
+/// turns, immediately logging out the temporary session. Fails closed on any error.
+/// Uses `running_exe` (the live daemon's binary) when available so a newly published Station CLI
+/// never migrates or diverges from an older live daemon's `--base-dir`.
+fn probe_active_turns(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    running_exe: Option<&str>,
+) -> Result<TurnActivity, String> {
+    let at = published(project, name)?;
+    let probe_subject = format!("orbit-turn-probe-{}", uuid::Uuid::new_v4().simple());
+    let args = [
+        "--label",
+        "Orbit active-turn probe",
+        "--subject",
+        probe_subject.as_str(),
+        "--ttl",
+        "5m",
+        "--scope",
+        "orchestration:read",
+    ];
+    let session = issue(
+        &|a| cli_with_exe(s, project, name, id, running_exe, a),
+        &args,
+    )?;
+    let outcome = conn_guest::active_turns(at, &session.token);
+    if http(at, "POST", "/api/auth/logout", Some(&session.token), None).map(|(st, _)| st) != Ok(200)
+    {
+        tracing::warn!(
+            instance = id,
+            "conn: the active-turn probe session did not log out; it ends in 5 minutes"
+        );
+    }
+    outcome
+}
+
+/// Reconciles a running container's `conn-server.service` against the host's active Station:
+/// 1. Rewrites legacy `/opt/conn-server/current/conn-server` `ExecStart=` in place and runs
+///    non-disruptive `systemctl daemon-reload`.
+/// 2. Compares `/proc/$MainPID/exe` against the host's resolved active Station binary.
+/// 3. If older, probes for active turns (fail-closed): defers restart if busy or probe fails;
+///    restarts only when confirmed idle (`active_turns == 0`), verifies health, and removes legacy
+///    `/opt/conn-server` if present.
+///
+/// Answers `Ok(true)` if `conn-server.service` was restarted.
+pub(super) fn reconcile_running_station(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    needs_daemon_reload: bool,
+) -> Result<bool, String> {
+    let runtime_root = roles::runtime::root(s);
+    let Some((active_id, expected_path)) = roles::runtime::active_station(Path::new(&runtime_root))
+    else {
+        return Ok(false);
+    };
+    let expected_exe = expected_path.to_string_lossy();
+    let client = Local::default();
+    if migrate_unit_if_needed(&client, s, project, name)? || needs_daemon_reload {
+        exec(project, name, 30, &["systemctl", "daemon-reload"])?;
+    }
+    let active_exe = running_service_exe(project, name)?;
+    let (decision, probe_error) =
+        decide_station_reconcile(active_exe.as_deref(), &expected_exe, || {
+            probe_active_turns(s, project, name, id, active_exe.as_deref())
+        });
+    match decision {
+        ReconcileDecision::NotRunning => Ok(false),
+        ReconcileDecision::UpToDate => {
+            cleanup_legacy_guest_install(&client, project, name, &runtime_root);
+            Ok(false)
+        }
+        ReconcileDecision::RestartNow => {
+            exec(project, name, 65, &["systemctl", "restart", "--", UNIT])?;
+            if let Ok(at) = published(project, name) {
+                conn_guest::environment(at)?;
+            }
+            cleanup_legacy_guest_install(&client, project, name, &runtime_root);
+            tracing::info!(
+                instance = id,
+                station = %active_id,
+                "restarted idle Conn Server onto host runtime Station"
+            );
+            Ok(true)
+        }
+        ReconcileDecision::DeferBusy(count) => {
+            tracing::info!(
+                instance = id,
+                active_turns = count,
+                target = %active_id,
+                "deferring Conn Server restart: active turns in progress"
+            );
+            Ok(false)
+        }
+        ReconcileDecision::DeferProbeFailed => {
+            tracing::warn!(
+                instance = id,
+                error = probe_error.as_deref().unwrap_or("unknown"),
+                target = %active_id,
+                "deferring Conn Server restart: active-turn probe failed (fail-closed)"
+            );
+            Ok(false)
+        }
     }
 }
 
@@ -647,13 +720,100 @@ fn agent_command(
     Ok(Zeroizing::new(answer.to_owned()))
 }
 
-/// Runs the server's CLI on the Instance's own state folder.
-fn cli(project: &str, name: &str, id: u64, args: &[&str]) -> Result<Zeroizing<String>, String> {
+/// Selects the Conn Server CLI binary to invoke inside a container:
+/// 1. If `conn-server.service` is live and `running_exe` is a non-`(deleted)` `conn-server` path
+///    under `<runtime_root>/conn-server/` or `/opt/conn-server/`, use that exact running binary so
+///    we never run a newer CLI against an older live daemon's `--base-dir`.
+/// 2. Otherwise prefer `<runtime_root>/conn-server/current/conn-server` when present in the
+///    container, falling back to legacy `/opt/conn-server/current/conn-server` on pre-migration
+///    containers.
+pub(crate) fn select_cli_binary(
+    running_exe: Option<&str>,
+    runtime_root: &str,
+    runtime_bin: &str,
+    runtime_bin_exists: impl FnOnce() -> bool,
+) -> String {
+    if let Some(exe) = running_exe
+        && !exe.is_empty()
+        && !exe.ends_with(" (deleted)")
+    {
+        let path = Path::new(exe);
+        let safe_path = path
+            .components()
+            .all(|c| !matches!(c, std::path::Component::ParentDir));
+        let trusted_prefix = exe.starts_with(&format!(
+            "{runtime_root}/{}/",
+            roles::runtime::station::DIR_NAME
+        )) || exe.starts_with(&format!("{LEGACY_ROOT}/"));
+        let is_conn_binary =
+            path.file_name().and_then(|n| n.to_str()) == Some(roles::runtime::station::BINARY_NAME);
+        if safe_path && trusted_prefix && is_conn_binary {
+            return exe.to_owned();
+        }
+    }
+    if runtime_bin_exists() {
+        runtime_bin.to_owned()
+    } else {
+        LEGACY_BINARY.to_owned()
+    }
+}
+
+fn container_has_runtime_binary(
+    client: &Local,
+    project: &str,
+    name: &str,
+    preferred: &str,
+) -> bool {
+    if let Ok(path) = FilePath::new(project, name, preferred)
+        && let Ok(stat) = client.stat_file(path, Instant::now() + Duration::from_secs(10))
+    {
+        return stat.is_some();
+    }
+    Path::new(preferred).exists()
+}
+
+fn resolve_cli_binary_with_exe(
+    client: &Local,
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    running_exe: Option<&str>,
+) -> String {
+    let runtime_root = roles::runtime::root(s);
+    let preferred = runtime_binary(s);
+    select_cli_binary(running_exe, &runtime_root, &preferred, || {
+        container_has_runtime_binary(client, project, name, &preferred)
+    })
+}
+
+/// Runs the server's CLI on the Instance's own state folder, matching the live daemon's binary
+/// version whenever `conn-server.service` is running.
+fn cli(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    args: &[&str],
+) -> Result<Zeroizing<String>, String> {
+    let running_exe = running_service_exe(project, name).ok().flatten();
+    cli_with_exe(s, project, name, id, running_exe.as_deref(), args)
+}
+
+fn cli_with_exe(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    running_exe: Option<&str>,
+    args: &[&str],
+) -> Result<Zeroizing<String>, String> {
+    let client = Local::default();
+    let binary = resolve_cli_binary_with_exe(&client, s, project, name, running_exe);
     let state = state_dir(id);
-    let mut argv = vec![BINARY];
+    let mut argv = vec![binary.as_str()];
     argv.extend_from_slice(args);
     argv.extend(["--base-dir", state.as_str()]);
-    agent_command(&Local::default(), project, name, 30, &argv)
+    agent_command(&client, project, name, 30, &argv)
 }
 
 /// The container, refused unless it runs: a frozen or stopped Instance serves no session.
@@ -682,7 +842,10 @@ pub fn session_issue(ctx: &Context, params: &Value) -> Result<Value, String> {
             p.instance_id
         )
     })?;
-    conn_guest::session_issue(&|args| cli(&project, &name, p.instance_id, args), &p)
+    conn_guest::session_issue(
+        &|args| cli(&ctx.roles, &project, &name, p.instance_id, args),
+        &p,
+    )
 }
 
 /// `conn.session_revoke` ([`conn_guest::session_revoke`]) on the Instance's container. A container that is gone holds
@@ -695,7 +858,7 @@ pub fn session_revoke(ctx: &Context, params: &Value) -> Result<Value, String> {
         return Ok(p.none_held());
     };
     conn_guest::session_revoke(
-        &|args| cli(&project, &name, p.instance_id, args),
+        &|args| cli(&ctx.roles, &project, &name, p.instance_id, args),
         &|| published(&project, &name),
         &p,
     )
@@ -705,6 +868,7 @@ pub fn session_revoke(ctx: &Context, params: &Value) -> Result<Value, String> {
 /// host-installed agent CLI still reports `installed != true` (or `force` after runtime CLI publication), triggers a
 /// non-disruptive `server.refreshProviders` RPC only when needed, and immediately logs out the temporary session.
 pub(super) fn refresh_providers_if_needed(
+    s: &roles::Settings,
     project: &str,
     name: &str,
     id: u64,
@@ -731,7 +895,7 @@ pub(super) fn refresh_providers_if_needed(
         "--scope",
         "orchestration:read",
     ];
-    let session = issue(&|a| cli(project, name, id, a), &args)?;
+    let session = issue(&|a| cli(s, project, name, id, a), &args)?;
     let outcome =
         conn_guest::refresh_providers_if_needed(at, &session.token, available_drivers, force);
     if http(at, "POST", "/api/auth/logout", Some(&session.token), None).map(|(s, _)| s) != Ok(200) {
@@ -745,6 +909,7 @@ pub(super) fn refresh_providers_if_needed(
 
 /// Issues a short-lived session directly on a restricted guest, with scopes for this one purpose.
 pub(crate) fn relay_session(
+    s: &roles::Settings,
     project: &str,
     name: &str,
     id: u64,
@@ -756,17 +921,24 @@ pub(crate) fn relay_session(
     let address = published_address(&read)
         .ok_or("conn.environment_missing: the Instance publishes no Conn Server")?;
     conn_guest::relay_session(
-        &|args| cli(project, name, id, args),
+        &|args| cli(s, project, name, id, args),
         format!("http://{address}"),
         access,
     )
 }
 
-/// Waits until the Conn Server of a container that just woke answers: starts `conn-server.service` when it is not
-/// running (a container that sleep stopped boots it, and its start waits until the server answers, see [`unit`]'s
-/// `ExecStartPost`), then reads the server's environment where the node publishes it. `conn.unready` when it does not
+/// Waits until the Conn Server of a container that just woke answers: migrates a legacy unit when
+/// inactive, starts `conn-server.service` when it is not running (a container that sleep stopped
+/// boots it, and its start waits until the server answers, see [`unit`]'s `ExecStartPost`), then
+/// reads the server's environment where the node publishes it. `conn.unready` when it does not
 /// answer.
-pub(super) fn ensure_ready(project: &str, name: &str) -> Result<(), String> {
+pub(super) fn ensure_ready(s: &roles::Settings, project: &str, name: &str) -> Result<(), String> {
+    if roles::runtime::active_station(Path::new(&roles::runtime::root(s))).is_some()
+        && running_service_exe(project, name).ok().flatten().is_none()
+        && migrate_unit_if_needed(&Local::default(), s, project, name).unwrap_or(false)
+    {
+        let _ = exec(project, name, 30, &["systemctl", "daemon-reload"]);
+    }
     exec(project, name, 75, &["systemctl", "start", "--", UNIT])
         .map_err(|error| format!("conn.unready: conn-server.service did not start: {error}"))?;
     conn_guest::environment(published(project, name)?).map(|_| ())
@@ -804,20 +976,30 @@ mod tests {
     }
 
     #[test]
-    fn the_unit_runs_the_server_on_loopback_with_the_instances_own_state() {
-        let u = unit(12, &conn());
+    fn the_unit_runs_the_server_from_the_host_runtime_with_the_instances_own_state() {
+        let s = roles::tests::settings("orbit");
+        let u = unit(&s, 12, &conn());
         assert!(u.contains(
-            "ExecStart=/opt/conn-server/current/conn-server serve --host 127.0.0.1 --port 3773 \
+            "ExecStart=/opt/orbit-runtime/conn-server/current/conn-server serve --host 127.0.0.1 --port 3773 \
              --base-dir /home/agent/.conn/instance-12 --label feature.shop --no-browser"
         ));
         assert!(u.contains("User=agent\n"));
         assert!(u.contains("WantedBy=multi-user.target"));
-        assert_ne!(unit(13, &conn()), u, "a copy has its own state folder");
+        assert_ne!(unit(&s, 13, &conn()), u, "a copy has its own state folder");
+
+        let alt = roles::tests::settings("orbit-alt");
+        let u_alt = unit(&alt, 12, &conn());
+        assert!(
+            u_alt.contains(
+                "ExecStart=/opt/orbit-alt-runtime/conn-server/current/conn-server serve "
+            )
+        );
     }
 
     #[test]
     fn the_unit_orders_after_network_target_without_network_online() {
-        let u = unit(12, &conn());
+        let s = roles::tests::settings("orbit");
+        let u = unit(&s, 12, &conn());
         assert!(
             u.contains("After=network.target user@2750.service\n"),
             "{u}"
@@ -827,13 +1009,15 @@ mod tests {
 
     #[test]
     fn the_unit_sets_up_agent_scopes_and_bounds_build_concurrency() {
-        let u = unit(12, &conn());
+        let s = roles::tests::settings("orbit");
+        let u = unit(&s, 12, &conn());
         for line in [
             "Requires=user@2750.service",
             "OOMPolicy=continue",
             "Environment=XDG_RUNTIME_DIR=/run/user/2750",
             "Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true",
             "Environment=CARGO_BUILD_JOBS=2",
+            "Environment=CONN_QUIC=0",
         ] {
             assert!(
                 u.lines().any(|entry| entry == line),
@@ -1056,372 +1240,213 @@ mod tests {
     }
 
     #[test]
-    fn only_a_version_names_a_release_folder() {
-        for name in ["0.7.3", "10.0.12", "1.0.0-rc.1", "0.8.0-beta2"] {
-            assert!(is_release_name(name), "{name}");
-        }
-        for name in [
-            "current",
-            "current.new",
-            ".stage",
-            ".0.7.2",
-            "",
-            "0.7",
-            "0.7.3.1",
-            "v0.7.3",
-            "0.7.3-",
-            "0.7.3-...",
-            "0.7.3-rc..1",
-            "0.7.3-.rc",
-            "0.7.3-rc.",
-            "0.7.3-rc/1",
-            "0..3",
-            "0.7.x",
-            "0.7.3 ",
-            "../0.7.3",
-        ] {
-            assert!(!is_release_name(name), "{name:?}");
-        }
-    }
-
-    /// A guest's `/opt/conn-server` for [`prune_releases_with`], read as Incus reads it: a link in the middle of a path is
-    /// followed, a link at its end is reported as a link.
-    #[derive(Default)]
-    struct Tree {
-        /// Each entry by absolute path: `Ok(None)` a folder, `Ok(Some(body))` a regular file, `Err(target)` a link.
-        entries: BTreeMap<String, Result<Option<String>, String>>,
-        /// Paths whose read fails, and paths whose removal fails.
-        unreadable: Vec<String>,
-        busy: Vec<String>,
-        removed: Vec<String>,
-    }
-
-    impl Tree {
-        /// The usual tree: `/opt/conn-server` with each release in `releases` a folder with its own binary, and
-        /// `current` naming `current`.
-        fn with(releases: &[&str], current: &str) -> Self {
-            let mut tree = Tree::default();
-            tree.dir(ROOT);
-            for release in releases {
-                tree.dir(&format!("{ROOT}/{release}"));
-                tree.file(&format!("{ROOT}/{release}/conn-server"));
-            }
-            tree.link(CURRENT, current);
-            tree
-        }
-
-        fn dir(&mut self, path: &str) {
-            self.entries.insert(path.into(), Ok(None));
-        }
-
-        fn file(&mut self, path: &str) {
-            self.entries.insert(path.into(), Ok(Some("binary".into())));
-        }
-
-        fn link(&mut self, path: &str, target: &str) {
-            self.entries.insert(path.into(), Err(target.into()));
-        }
-
-        /// `path` with every link but a final one followed.
-        fn resolve(&self, path: &str) -> String {
-            let mut resolved = String::new();
-            let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-            for (index, part) in parts.iter().enumerate() {
-                resolved = format!("{resolved}/{part}");
-                if index + 1 < parts.len()
-                    && let Some(Err(target)) = self.entries.get(&resolved)
-                {
-                    let parent = resolved.rsplit_once('/').map_or("", |(parent, _)| parent);
-                    resolved = normalize(&format!("{parent}/{target}"));
-                }
-            }
-            resolved
-        }
-    }
-
-    fn normalize(path: &str) -> String {
-        let mut parts: Vec<&str> = Vec::new();
-        for part in path.split('/') {
-            match part {
-                "" | "." => {}
-                ".." => drop(parts.pop()),
-                part => parts.push(part),
-            }
-        }
-        format!("/{}", parts.join("/"))
-    }
-
-    impl Releases for Tree {
-        fn kind(&mut self, path: &str) -> Result<Option<orbit_incus::FileKind>, String> {
-            if self.unreadable.iter().any(|p| p == path) {
-                return Err(format!("incus.api_failed: stat {path}"));
-            }
-            Ok(self
-                .entries
-                .get(&self.resolve(path))
-                .map(|entry| match entry {
-                    Ok(None) => orbit_incus::FileKind::Directory,
-                    Ok(Some(_)) => orbit_incus::FileKind::File,
-                    Err(_) => orbit_incus::FileKind::Symlink,
-                }))
-        }
-
-        fn current(&mut self) -> Result<Option<String>, String> {
-            match self.entries.get(CURRENT) {
-                Some(Err(target)) => Ok(Some(target.clone())),
-                Some(_) => Err("expected an instance symlink".into()),
-                None => Ok(None),
-            }
-        }
-
-        fn list(&mut self) -> Result<Vec<String>, String> {
-            let prefix = format!("{ROOT}/");
-            Ok(self
-                .entries
-                .keys()
-                .filter_map(|key| key.strip_prefix(&prefix))
-                .filter(|rest| !rest.contains('/'))
-                .map(str::to_owned)
-                .collect())
-        }
-
-        fn remove(&mut self, path: &str) -> Result<(), String> {
-            if self.busy.iter().any(|p| p == path) {
-                return Err(format!("incus.api_failed: busy {path}"));
-            }
-            self.removed.push(path.to_owned());
-            let inside = format!("{path}/");
-            self.entries
-                .retain(|key, _| key != path && !key.starts_with(&inside));
-            Ok(())
-        }
-    }
-
-    fn release(name: &str) -> String {
-        format!("{ROOT}/{name}")
-    }
-
-    #[test]
-    fn pruning_removes_only_older_release_folders_and_survives_a_failed_removal() {
-        // Incus reports the link's target resolved against its folder; `install` writes it relative. Both name 0.7.3.
-        for current in ["0.7.3", "/opt/conn-server/0.7.3"] {
-            let mut tree = Tree::with(&["0.7.2", "0.7.3"], current);
-            let pruned = prune_releases_with("0.7.3", &mut tree).unwrap();
-            assert_eq!(pruned.removed, ["0.7.2"], "{current}");
-            assert!(tree.entries.contains_key(&release("0.7.3/conn-server")));
-        }
-
-        let mut tree = Tree::with(
-            &["0.4.0", "0.5.0", "0.7.0", "0.7.1", "0.7.3", "1.0.0-rc.1"],
-            "0.7.3",
-        );
-        tree.dir(&release(".stage"));
-        tree.dir(&release(".0.6.0"));
-        tree.dir(&release("notes"));
-        tree.link(&release("current.new"), "0.7.1");
-        tree.link(&release("0.6.9"), "0.7.1");
-        tree.file(&release("0.6.8"));
-        tree.unreadable.push(release("0.5.0"));
-        tree.busy.push(release("0.7.0"));
-        let pruned = prune_releases_with("0.7.3", &mut tree).unwrap();
+    fn rewrite_unit_exec_start_migrates_legacy_path_and_preserves_flags() {
+        let legacy = "# Managed by Orbit.\n[Unit]\nDescription=Conn Server\n\n\
+            [Service]\nUser=agent\nEnvironment=CARGO_BUILD_JOBS=2\n\
+            ExecStart=/opt/conn-server/current/conn-server serve --host 127.0.0.1 --port 3773 \
+            --base-dir /home/agent/.conn/instance-42 --label dev.app --no-browser\n\
+            Restart=always\n";
+        let target = "/opt/orbit-alt-runtime/conn-server/current/conn-server";
+        let updated = rewrite_unit_exec_start(legacy, target).expect("unit rewritten");
+        assert!(updated.contains(&format!(
+            "ExecStart={target} serve --host 127.0.0.1 --port 3773 \
+             --base-dir /home/agent/.conn/instance-42 --label dev.app --no-browser\n"
+        )));
+        assert!(updated.contains("Environment=CARGO_BUILD_JOBS=2\n"));
+        assert!(updated.contains("Restart=always\n"));
+        // Idempotent once migrated.
+        assert_eq!(rewrite_unit_exec_start(&updated, target), None);
+        // Unrelated unit files stay untouched.
         assert_eq!(
-            pruned,
-            Pruned {
-                removed: vec!["0.4.0".into(), "0.7.1".into(), "1.0.0-rc.1".into()],
-                failed: vec![
-                    (
-                        "0.5.0".into(),
-                        format!("incus.api_failed: stat {}", release("0.5.0"))
-                    ),
-                    (
-                        "0.7.0".into(),
-                        format!("incus.api_failed: busy {}", release("0.7.0"))
-                    ),
-                ],
-            }
+            rewrite_unit_exec_start("[Service]\nExecStart=/usr/bin/other serve\n", target),
+            None
         );
-        // The active release, `current`, `.stage`, hidden entries, unknown names, links and files stay.
-        for kept in [
-            "0.7.3/conn-server",
-            "current",
-            "current.new",
-            ".stage",
-            ".0.6.0",
-            "notes",
-            "0.6.9",
-            "0.6.8",
-            "0.5.0",
-            "0.7.0",
-        ] {
-            assert!(tree.entries.contains_key(&release(kept)), "{kept}");
-        }
     }
 
     #[test]
-    fn pruning_keeps_every_release_until_current_names_the_new_one() {
-        for current in [
-            "0.7.2",
-            "/opt/conn-server/0.7.2",
-            "/opt/other/0.7.3",
-            "/opt/conn-server/0.7.3/",
-        ] {
-            let mut tree = Tree::with(&["0.7.2", "0.7.3"], current);
-            assert!(
-                prune_releases_with("0.7.3", &mut tree).is_err(),
-                "{current}"
-            );
-            assert!(tree.removed.is_empty(), "{current}");
-        }
-        let mut tree = Tree::with(&["0.7.2", "0.7.3"], "0.7.3");
-        tree.entries.remove(CURRENT);
-        assert!(prune_releases_with("0.7.3", &mut tree).is_err());
-        assert!(tree.removed.is_empty());
+    fn active_turn_safe_reconcile_defers_when_busy_or_probe_fails_and_restarts_only_when_idle() {
+        let expected =
+            "/opt/orbit-runtime/conn-server/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/conn-server";
+        let old = "/opt/conn-server/0.7.3/conn-server";
+
+        // Not running -> do not probe or restart.
+        let (decision, err) = decide_station_reconcile(None, expected, || {
+            panic!("must not probe when service is not running")
+        });
+        assert_eq!(decision, ReconcileDecision::NotRunning);
+        assert!(err.is_none());
+
+        // Already running expected binary -> do not probe or restart.
+        let (decision, err) = decide_station_reconcile(Some(expected), expected, || {
+            panic!("must not probe when already up to date")
+        });
+        assert_eq!(decision, ReconcileDecision::UpToDate);
+        assert!(err.is_none());
+
+        // Older binary + idle -> restart now.
+        let (decision, err) =
+            decide_station_reconcile(Some(old), expected, || Ok(TurnActivity::Idle));
+        assert_eq!(decision, ReconcileDecision::RestartNow);
+        assert!(err.is_none());
+
+        // Older binary + busy -> defer restart.
+        let (decision, err) =
+            decide_station_reconcile(Some(old), expected, || Ok(TurnActivity::Active(2)));
+        assert_eq!(decision, ReconcileDecision::DeferBusy(2));
+        assert!(err.is_none());
+
+        // Older binary + probe failure -> fail-closed, defer restart.
+        let (decision, err) =
+            decide_station_reconcile(Some(old), expected, || Err("connection refused".into()));
+        assert_eq!(decision, ReconcileDecision::DeferProbeFailed);
+        assert_eq!(err.as_deref(), Some("connection refused"));
     }
 
     #[test]
-    fn pruning_keeps_the_release_a_linked_binary_or_folder_still_runs() {
-        // An imported seed's `0.7.3/conn-server` links to `0.7.2`'s binary: Incus reads the path as a link and
-        // `install` accepts it, but `0.7.2` still backs the running server.
-        let mut linked_binary = Tree::with(&["0.7.2"], "0.7.3");
-        linked_binary.dir(&release("0.7.3"));
-        linked_binary.link(&release("0.7.3/conn-server"), "../0.7.2/conn-server");
-        // `0.7.3` itself links to `0.7.2`: through it, `0.7.3/conn-server` reads as a regular file.
-        let mut linked_folder = Tree::with(&["0.7.2"], "0.7.3");
-        linked_folder.link(&release("0.7.3"), "0.7.2");
-        assert_eq!(
-            linked_folder.kind(&release("0.7.3/conn-server")),
-            Ok(Some(orbit_incus::FileKind::File))
-        );
-        // `0.7.3` holds a folder named `conn-server`, or nothing.
-        let mut binary_folder = Tree::with(&["0.7.2"], "0.7.3");
-        binary_folder.dir(&release("0.7.3"));
-        binary_folder.dir(&release("0.7.3/conn-server"));
-        let mut empty = Tree::with(&["0.7.2"], "0.7.3");
-        empty.dir(&release("0.7.3"));
-        // An unreadable binary, or `/opt/conn-server` a link elsewhere.
-        let mut unreadable = Tree::with(&["0.7.2", "0.7.3"], "0.7.3");
-        unreadable.unreadable.push(release("0.7.3/conn-server"));
-        let mut linked_root = Tree::with(&[], "0.7.3");
-        linked_root.link(ROOT, "/srv/elsewhere");
-        for (case, mut tree) in [
-            ("linked binary", linked_binary),
-            ("linked folder", linked_folder),
-            ("binary folder", binary_folder),
-            ("empty", empty),
-            ("unreadable", unreadable),
-            ("linked root", linked_root),
-        ] {
-            assert!(prune_releases_with("0.7.3", &mut tree).is_err(), "{case}");
-            assert!(tree.removed.is_empty(), "{case}");
-            if case != "linked root" {
-                assert!(
-                    tree.entries.contains_key(&release("0.7.2/conn-server")),
-                    "{case}"
-                );
-            }
-        }
+    fn running_from_runtime_guards_legacy_cleanup() {
+        assert!(running_from_runtime(
+            "/opt/orbit-runtime/conn-server/0.7.3/conn-server",
+            "/opt/orbit-runtime"
+        ));
+        assert!(running_from_runtime(
+            "/opt/orbit-alt-runtime/conn-server/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/conn-server",
+            "/opt/orbit-alt-runtime"
+        ));
+        assert!(!running_from_runtime(
+            "/opt/conn-server/0.7.3/conn-server",
+            "/opt/orbit-runtime"
+        ));
+        assert!(!running_from_runtime(
+            "/opt/conn-server/0.7.3/conn-server (deleted)",
+            "/opt/orbit-runtime"
+        ));
     }
 
-    fn file_reply(method: &str, path: &str, reply: &str, fake: &orbit_incus::fake::Fake) {
-        let headers: &[&str] = if method == "DELETE" {
-            &["X-Incus-force: true"]
-        } else {
-            &[]
-        };
+    #[test]
+    fn migrate_unit_if_needed_rewrites_stopped_container_unit_via_incus_file_api() {
+        let fake = orbit_incus::fake::Fake::new();
+        let client = Local::at(&fake.socket());
+        let s = roles::tests::settings("orbit");
+        let legacy = "[Service]\nExecStart=/opt/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
+        let expected = "[Service]\nExecStart=/opt/orbit-runtime/conn-server/current/conn-server serve --base-dir /home/agent/.conn/instance-7 --label a.b --no-browser\n";
+        let url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service HTTP/1.0";
+        let get_reply = format!(
+            "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0644\r\nContent-Length: {}\r\n\r\n{legacy}",
+            legacy.len()
+        );
+        fake.file_exchange(&format!("GET {url}"), &[], b"", get_reply.as_bytes());
         fake.file_exchange(
-            &format!(
-                "{method} /1.0/instances/instance-12/files?project=orbit-instances&path={} HTTP/1.0",
-                path.replace('/', "%2F")
-            ),
-            headers,
-            b"",
-            reply.as_bytes(),
+            &format!("POST {url}"),
+            &["X-Incus-uid: 0", "X-Incus-gid: 0", "X-Incus-mode: 0644"],
+            expected.as_bytes(),
+            b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
         );
-    }
-
-    fn kind_reply(kind: &str) -> String {
-        format!(
-            "HTTP/1.0 200 OK\r\nX-Incus-type: {kind}\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\nContent-Length: 0\r\n\r\n"
-        )
-    }
-
-    /// The exchanges that prove 0.7.3 serves: the folders, the binary and `current`.
-    fn expect_active(fake: &orbit_incus::fake::Fake) {
-        file_reply("HEAD", ROOT, &kind_reply("directory"), fake);
-        file_reply("HEAD", &release("0.7.3"), &kind_reply("directory"), fake);
-        file_reply(
-            "HEAD",
-            &release("0.7.3/conn-server"),
-            &kind_reply("file"),
-            fake,
+        assert_eq!(
+            migrate_unit_if_needed(&client, &s, "orbit-instances", "instance-7"),
+            Ok(true)
         );
-        let target = "/opt/conn-server/0.7.3";
-        file_reply(
-            "GET",
-            CURRENT,
-            &format!(
-                "HTTP/1.0 200 OK\r\nX-Incus-type: symlink\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0777\r\nContent-Length: {}\r\n\r\n{target}",
-                target.len()
-            ),
-            fake,
-        );
+        fake.assert_file_exchanges_finished();
     }
 
     #[test]
-    fn a_guest_prunes_through_incus_and_a_failure_never_fails_the_caller() {
+    fn resolve_cli_binary_prefers_live_daemon_exe_then_runtime_then_legacy() {
         let fake = orbit_incus::fake::Fake::new();
         let client = Local::at(&fake.socket());
-        expect_active(&fake);
-        let listing = r#"{"type":"sync","metadata":["0.7.2","0.7.3","current",".stage"]}"#;
-        file_reply(
-            "GET",
-            ROOT,
-            &format!(
-                "HTTP/1.0 200 OK\r\nX-Incus-type: directory\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\nContent-Length: {}\r\n\r\n{listing}",
-                listing.len()
+        let s = roles::tests::settings("orbit");
+        let runtime_root = "/opt/orbit-runtime";
+        let runtime_bin = "/opt/orbit-runtime/conn-server/current/conn-server";
+        let old_runtime_exe =
+            "/opt/orbit-runtime/conn-server/1111111111111111111111111111111111111111/conn-server";
+        let old_legacy_exe = "/opt/conn-server/0.7.3/conn-server";
+
+        // 1. Live older runtime daemon exe wins over newer `current` without even statting `current`.
+        assert_eq!(
+            select_cli_binary(Some(old_runtime_exe), runtime_root, runtime_bin, || {
+                panic!("should not stat runtime_bin when live exe is usable")
+            }),
+            old_runtime_exe
+        );
+
+        // 2. Live legacy `/opt/conn-server/<ver>/conn-server` daemon exe wins over runtime `current`.
+        assert_eq!(
+            select_cli_binary(Some(old_legacy_exe), runtime_root, runtime_bin, || {
+                panic!("should not stat runtime_bin when live legacy exe is usable")
+            }),
+            old_legacy_exe
+        );
+
+        // 3. Deleted live exe falls back to runtime_bin when present, else legacy.
+        let deleted = format!("{old_runtime_exe} (deleted)");
+        assert_eq!(
+            select_cli_binary(Some(&deleted), runtime_root, runtime_bin, || true),
+            runtime_bin
+        );
+        assert_eq!(
+            select_cli_binary(Some(&deleted), runtime_root, runtime_bin, || false),
+            LEGACY_BINARY
+        );
+
+        // 4. Untrusted or traversal exe path is rejected and falls back safely.
+        assert_eq!(
+            select_cli_binary(
+                Some("/tmp/evil/conn-server"),
+                runtime_root,
+                runtime_bin,
+                || true
             ),
-            &fake,
+            runtime_bin
         );
-        file_reply("HEAD", &release("0.7.2"), &kind_reply("directory"), &fake);
-        file_reply(
-            "DELETE",
-            &release("0.7.2"),
-            "HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
-            &fake,
+        assert_eq!(
+            select_cli_binary(
+                Some("/opt/orbit-runtime/conn-server/../../bin/conn-server"),
+                runtime_root,
+                runtime_bin,
+                || true,
+            ),
+            runtime_bin
         );
-        prune_releases(&client, "orbit-instances", "instance-12", "0.7.3");
-        fake.assert_file_exchanges_finished();
 
-        // Incus fails the listing with a server error (a 404 would read as an empty folder): pruning only warns.
-        let fake = orbit_incus::fake::Fake::new();
-        let client = Local::at(&fake.socket());
-        expect_active(&fake);
-        file_reply(
-            "GET",
-            ROOT,
-            "HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
-            &fake,
+        // 5. No live daemon (`None`): probes container via Incus and prefers runtime over legacy.
+        let url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fopt%2Forbit-runtime%2Fconn-server%2Fcurrent%2Fconn-server HTTP/1.0";
+        fake.file_exchange(
+            &format!("HEAD {url}"),
+            &[],
+            b"",
+            b"HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\nContent-Length: 0\r\n\r\n",
         );
-        let mut guest = GuestReleases {
-            client: &client,
-            project: "orbit-instances",
-            name: "instance-12",
-            deadline: Instant::now() + Duration::from_secs(30),
-        };
-        assert!(prune_releases_with("0.7.3", &mut guest).is_err());
-        fake.assert_file_exchanges_finished();
+        assert_eq!(
+            resolve_cli_binary_with_exe(&client, &s, "orbit-instances", "instance-7", None),
+            runtime_bin
+        );
 
-        // The same failure through the caller: it returns, and nothing is removed.
-        let fake = orbit_incus::fake::Fake::new();
-        let client = Local::at(&fake.socket());
-        expect_active(&fake);
-        file_reply(
-            "GET",
-            ROOT,
-            "HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n",
-            &fake,
+        // Missing in pre-migration container -> falls back to legacy `/opt/conn-server/current/conn-server`.
+        fake.file_exchange(
+            &format!("HEAD {url}"),
+            &[],
+            b"",
+            b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n",
         );
-        prune_releases(&client, "orbit-instances", "instance-12", "0.7.3");
+        assert_eq!(
+            resolve_cli_binary_with_exe(&client, &s, "orbit-instances", "instance-7", None),
+            LEGACY_BINARY
+        );
         fake.assert_file_exchanges_finished();
+    }
+
+    #[test]
+    fn the_check_environment_is_the_units_own_and_holds_no_secret() {
+        let u = unit(&roles::tests::settings("orbit"), 12, &conn());
+        for (key, value) in check_environment() {
+            assert!(!key.contains("KEY") && !key.contains("TOKEN"), "{key}");
+            assert!(
+                u.lines()
+                    .any(|line| line == format!("Environment={key}={value}")),
+                "{key} in {u}"
+            );
+        }
+        assert!(
+            !u.contains("EnvironmentFile"),
+            "the model key stays in the drop-in"
+        );
     }
 }

@@ -74,6 +74,22 @@ pub(crate) fn parse_runtimes(
     }
 }
 
+/// Parses optional `params.station`: the dynamic Station pin delivered by the Gateway.
+pub(crate) fn parse_station(
+    params: &Value,
+) -> Result<Option<orbit_proto::station::StationPin>, String> {
+    match params.get("station") {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => {
+            let pin = orbit_proto::station::StationPin::deserialize(val)
+                .map_err(|e| format!("invalid station: {e}"))?;
+            pin.validate()
+                .map_err(|e| format!("invalid station: {e}"))?;
+            Ok(Some(pin))
+        }
+    }
+}
+
 /// Parses `KEY=VALUE` lines from a systemd `EnvironmentFile` (such as `/etc/<prefix>/agent.env`).
 /// Blank lines and `#` comments are skipped; matching surrounding single or double quotes around
 /// `VALUE` are stripped.
@@ -214,16 +230,27 @@ pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let ports = super::firewall::parse_ports(params)?;
     let pki = parse_pki(params)?;
     let runtimes = parse_runtimes(params)?;
+    let station = parse_station(params)?;
     let _lock = lock(&ctx.roles)?;
     let s = resolve_settings(&ctx.roles, requested)?
         .with_runtimes(runtimes)?
-        .with_pki(pki)?;
+        .with_pki(pki)?
+        .effective();
+    let plan_settings = match &station {
+        Some(pin) => s.with_station_pin(pin),
+        None => s.clone(),
+    };
     let steps = apply(
-        &s,
+        &plan_settings,
         role,
-        &roles::install(role, &s),
+        &roles::install(role, &plan_settings),
         &mut roles::Run::default(),
     )?;
+    if role == "app-dev"
+        && let Some(pin) = &station
+    {
+        s.save_station(&pin.identity)?;
+    }
     super::firewall::sync(&s, ports)?;
     Ok(report(role, "installed", steps))
 }

@@ -106,6 +106,7 @@ impl MacContext {
             apt_repositories: BTreeMap::new(),
             role_settings: None,
             runtimes: None,
+            station: None,
             pki: None,
             bridge_address: None,
             firewall: None,
@@ -1866,13 +1867,23 @@ mod tests {
                     .unwrap();
             }
             None => return axum::http::StatusCode::ACCEPTED.into_response(),
+            Some("orchestrator_capabilities") => json!({
+                "providers": [{
+                    "providerInstanceId": "codex", "driverKind": "codex",
+                    "models": [{"id": "gpt"}]
+                }]
+            }),
             Some("conn_project_list") => json!({
                 "projects": [{"id": "project-1", "workspaceRoot": "/Users/Shared/srv/workspace"}],
                 "nextCursor": null
             }),
             Some("conn_thread_launch") => {
                 assert_eq!(request["params"]["arguments"]["projectId"], "project-1");
-                json!({"threadId": "thread-1"})
+                // A current Conn Server: it checked the selection and saved it without `exact`.
+                json!({
+                    "threadId": "thread-1",
+                    "modelSelection": {"instanceId": "codex", "model": "gpt", "options": []}
+                })
             }
             Some(_) => {
                 json!({"threadId": "thread-1", "runId": "run:thread-1:1", "status": "queued"})
@@ -1926,7 +1937,7 @@ mod tests {
                 model: rpc::TaskTurnModel {
                     instance_id: "codex".into(),
                     model: "gpt".into(),
-                    options: BTreeMap::new(),
+                    effort: None,
                 },
             },
             prompt: "Do it".into(),

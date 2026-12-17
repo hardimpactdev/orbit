@@ -13,7 +13,7 @@ use super::store;
 use crate::{
     check,
     deliverable::Deliverable,
-    receipt::{Finding, Verdict},
+    receipt::Finding,
     runner::{self, Runner},
     store::{self as tasks_store, Row},
 };
@@ -105,10 +105,10 @@ pub(super) async fn gather(
     };
     let rejected = match (candidate, pins.rejected) {
         (Some(candidate), Some(rejected)) if !pins.round && rejected != candidate => {
-            let findings = match store::review(group.id, work.id, rejected).await?.verdict {
-                Verdict::ChangesRequested { blocking_findings } => blocking_findings,
-                Verdict::Approved { .. } => Vec::new(),
-            };
+            let findings = store::review(group.id, work.id, rejected)
+                .await?
+                .findings()
+                .to_vec();
             Some((rejected.clone(), findings))
         }
         _ => None,

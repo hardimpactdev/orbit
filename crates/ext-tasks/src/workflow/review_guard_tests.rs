@@ -9,11 +9,11 @@ use super::tests::{
 };
 use super::*;
 
-fn sha(n: u8) -> Commit {
+pub(super) fn sha(n: u8) -> Commit {
     Commit::parse(&format!("{n:040x}")).unwrap()
 }
 
-fn delivery_of(commit: &Commit) -> Value {
+pub(super) fn delivery_of(commit: &Commit) -> Value {
     json!({
         "candidate_commit": commit.as_str(),
         "check_results": [{"command": "cargo test", "status": "passed"}],
@@ -21,7 +21,7 @@ fn delivery_of(commit: &Commit) -> Value {
     })
 }
 
-fn changes_on(commit: &Commit, finding: &str) -> Value {
+pub(super) fn changes_on(commit: &Commit, finding: &str) -> Value {
     json!({
         "verdict": "changes_requested",
         "commit": commit.as_str(),
@@ -29,7 +29,7 @@ fn changes_on(commit: &Commit, finding: &str) -> Value {
     })
 }
 
-fn approval_of(commit: &Commit) -> Value {
+pub(super) fn approval_of(commit: &Commit) -> Value {
     json!({
         "verdict": "approved",
         "commit": commit.as_str(),
@@ -40,7 +40,7 @@ fn approval_of(commit: &Commit) -> Value {
 }
 
 /// The task's attention reason and message.
-async fn flagged(task: i64) -> Option<(String, String)> {
+pub(super) async fn flagged(task: i64) -> Option<(String, String)> {
     tasks::find(task).await.unwrap().attention.map(|attention| {
         (
             attention.reason.as_str().to_owned(),
@@ -50,14 +50,14 @@ async fn flagged(task: i64) -> Option<(String, String)> {
 }
 
 /// The implementer delivers `commit` in run `run`.
-async fn deliver(task: i64, run: &str, commit: &Commit) {
+pub(super) async fn deliver(task: i64, run: &str, commit: &Commit) {
     let turn = accept(task, run, Role::Implementer, "").await;
     observe_receipt(task, &turn, run, &delivery_of(commit)).await;
 }
 
 /// The check Operation as `check::start` runs it, minus the node: a refused delivery fails with the refusal, any
 /// other passes. Returns the check's failure.
-async fn run_check(task: i64) -> Option<Refusal> {
+pub(super) async fn run_check(task: i64) -> Option<Refusal> {
     let pending = pending_check(task).await.unwrap().expect("a pending check");
     let refused = check::refusal(task, &pending).await.unwrap();
     let result = Ok(Checked {
@@ -78,13 +78,13 @@ async fn run_check(task: i64) -> Option<Refusal> {
 }
 
 /// The reviewer answers in run `run` with `verdict`.
-async fn review(task: i64, run: &str, verdict: &Value) {
+pub(super) async fn review(task: i64, run: &str, verdict: &Value) {
     let turn = accept(task, run, Role::Reviewer, "").await;
     observe_receipt(task, &turn, run, verdict).await;
 }
 
 /// One full round: deliver `commit`, pass the check, and get `verdict` on it.
-async fn round(task: i64, n: &str, commit: &Commit, verdict: &Value) {
+pub(super) async fn round(task: i64, n: &str, commit: &Commit, verdict: &Value) {
     deliver(task, &format!("deliver-{n}"), commit).await;
     assert!(
         run_check(task).await.is_none(),
@@ -111,13 +111,13 @@ async fn implementer_prompt(task: i64) -> String {
     prompt
 }
 
-async fn start(task: i64) -> bool {
-    tasks::transaction(async { prepare_start(task).await })
+pub(super) async fn start(task: i64) -> bool {
+    tasks::transaction(async { prepare_start(task, None).await })
         .await
         .unwrap()
 }
 
-async fn group_task() -> Row {
+pub(super) async fn group_task() -> Row {
     project().await;
     let group = insert_task(None).await;
     let initial = queue(
@@ -538,7 +538,7 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
     )
     .await
     .unwrap();
-    assert!(prepare_start(id).await.unwrap());
+    assert!(prepare_start(id, None).await.unwrap());
 
     // Four edit turns, each delivering a commit, as task:turn sends them.
     for n in 1..=4u8 {

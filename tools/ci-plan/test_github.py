@@ -58,6 +58,8 @@ class GitHubTests(unittest.TestCase):
                 trees.setdefault(folder, {})
                 parent = folder
             trees[parent][parts[-1]] = oid
+            if path in github.TRUSTED_EXCLUDED:
+                trees.setdefault(oid, {"check.py": f"{oid}:check.py", "README.md": f"{oid}:README.md"})
         return trees
 
     def fake_github(self, *, event="pull_request", head="example/orbit", path=github.WORKFLOW,
@@ -145,6 +147,36 @@ class GitHubTests(unittest.TestCase):
               patch.object(github, "api", side_effect=api),
               patch.object(github, "pages", side_effect=pages)):
             return github.proved(tree, base_tree, self.DIGEST)
+
+    def test_monorepo_readme_prose_change_preserves_proof_reuse(self):
+        tree, base_tree = "1" * 40, "2" * 40
+        main_objects = {name: f"main:{name}" for name in github.TRUSTED}
+        trees = self.trees_for(base_tree, main_objects)
+        # Head/merge tree has a new `monorepo` tree sha where ONLY README.md changed.
+        head_objects = {**main_objects, "monorepo": "head:monorepo"}
+        trees.update(self.trees_for(tree, head_objects))
+        trees["head:monorepo"] = {
+            "check.py": "main:monorepo:check.py",
+            "README.md": "head:monorepo:README.md",
+        }
+        # Changing check.py inside monorepo must still fail closed.
+        bad_tree = "3" * 40
+        trees.update(self.trees_for(bad_tree, {**main_objects, "monorepo": "bad:monorepo"}))
+        trees["bad:monorepo"] = {
+            "check.py": "bad:monorepo:check.py",
+            "README.md": "main:monorepo:README.md",
+        }
+
+        def fake_api(route):
+            if route.startswith("git/trees/"):
+                entries = trees[route.removeprefix("git/trees/")]
+                return {"tree": [{"path": name, "sha": sha} for name, sha in entries.items()]}
+            raise AssertionError(route)
+
+        with patch.object(github, "api", side_effect=fake_api):
+            trusted = {path: github.trusted_value(base_tree, path) for path in github.TRUSTED}
+            self.assertTrue(github.carries(tree, trusted))
+            self.assertFalse(github.carries(bad_tree, trusted))
 
     def test_a_merged_pull_requests_run_proves_the_tree_from_its_recorded_merge(self):
         # #132: GitHub no longer lists the pull request on the run, the merge is recorded on the attempt.
@@ -1171,12 +1203,16 @@ class FakeQueue:
     def __init__(self, test):
         self.test = test
         self.commits = {MAIN_SHA: {"tree": {"sha": RELEASED_TREE}, "committer": {"date": "2026-12-16T20:00:00Z"}}}
+        self.trees = {}
         self.groups = []  # (run, recorded attempt, jobs)
         self.mains = []
         self.listed = []
 
-    def commit(self, sha, tree):
-        self.commits[sha] = {"tree": {"sha": tree}, "committer": {"date": "2026-12-16T19:00:00Z"}}
+    def commit(self, sha, tree, *, parents=()):
+        entry = {"tree": {"sha": tree}, "committer": {"date": "2026-12-16T19:00:00Z"}}
+        if parents:
+            entry["parents"] = [{"sha": p} for p in parents]
+        self.commits[sha] = entry
 
     def group(self, run_id, head, *, tree=RELEASED_TREE, jobs=None, calls=None, attempt=1, recorded=None, **change):
         if head not in self.commits:
@@ -1204,6 +1240,8 @@ class FakeQueue:
     def api(self, route, *args):
         if route.startswith("git/commits/"):
             return self.commits[route.removeprefix("git/commits/")]
+        if route.startswith("git/trees/"):
+            return {"tree": self.trees[route.removeprefix("git/trees/")]}
         for run, record, _ in self.groups:
             if route == f"actions/runs/{run['id']}":
                 return run
@@ -1216,8 +1254,9 @@ class FakeQueue:
 
     def pages(self, route):
         self.listed.append(route)
-        if route == f"actions/workflows/ci.yml/runs?head_sha={MAIN_SHA}&event=merge_group&per_page=100":
-            return [{"workflow_runs": [run for run, _, _ in self.groups if run["head_sha"] == MAIN_SHA]}]
+        if route.startswith("actions/workflows/ci.yml/runs?head_sha=") and route.endswith("&event=merge_group&per_page=100"):
+            wanted = route.removeprefix("actions/workflows/ci.yml/runs?head_sha=").removesuffix("&event=merge_group&per_page=100")
+            return [{"workflow_runs": [run for run, _, _ in self.groups if run["head_sha"] == wanted]}]
         if route == "actions/workflows/ci.yml/runs?event=merge_group&created=%3E%3D2026-12-09&per_page=100":
             return [{"workflow_runs": [run for run, _, _ in self.groups]}]
         if route == f"actions/workflows/ci.yml/runs?head_sha={MAIN_SHA}&event=push&per_page=100":
@@ -1377,6 +1416,92 @@ class StationProtectedChecksTests(unittest.TestCase):
         queue.group(800, MAIN_SHA, recorded={"head_sha": "9" * 40})
         self.refuses(queue, "is not the merge group")
 
+    def test_mixed_batch_merge_group_walks_identical_station_inputs_and_fails_closed(self):
+        station_sha = "5" * 40
+        mid_sha = "4" * 40
+        station_tree = "c1" * 20
+        mid_tree = "c2" * 20
+
+        def bind_inputs(queue, tree_sha, *, server="s1", gw_ops="g1", notices="n1", wf="w1"):
+            conn_t = f"conn-{server}"
+            apps_t = f"apps-{server}"
+            contracts_t = f"contracts-{gw_ops}-{notices}"
+            gh_t = f"gh-{wf}"
+            wfs_t = f"wfs-{wf}"
+            queue.trees[tree_sha] = [
+                {"path": "conn", "sha": conn_t},
+                {"path": "contracts", "sha": contracts_t},
+                {"path": ".github", "sha": gh_t},
+            ]
+            queue.trees[conn_t] = [{"path": "apps", "sha": apps_t}]
+            queue.trees[apps_t] = [{"path": "server", "sha": server}]
+            queue.trees[contracts_t] = [
+                {"path": "gateway-operations", "sha": gw_ops},
+                {"path": "target-notices", "sha": notices},
+            ]
+            queue.trees[gh_t] = [{"path": "workflows", "sha": wfs_t}]
+            queue.trees[wfs_t] = [{"path": "station-linux-build.yml", "sha": wf}]
+
+        non_station_jobs = self.passing(station=None, reproduce=None, compare=None, graphs=None)
+
+        # 1. Mixed 2-PR batch (station_sha -> MAIN_SHA): MAIN_SHA passed canonical merge_group without
+        #    Station, station_sha passed all 4 STATION_CHECKS, and all STATION_INPUT_PATHS match.
+        queue = self.queue()
+        queue.commit(station_sha, station_tree)
+        queue.commit(MAIN_SHA, RELEASED_TREE, parents=(station_sha,))
+        bind_inputs(queue, RELEASED_TREE)
+        bind_inputs(queue, station_tree)
+        queue.group(510, station_sha, tree=station_tree)
+        queue.group(511, MAIN_SHA, tree=RELEASED_TREE, calls=[], jobs=non_station_jobs)
+        result, _ = self.check(queue)
+        self.assertEqual(result["merge_group"], {"run_id": 510, "run_attempt": 1, "head_sha": station_sha})
+
+        # 2. Mixed 3-PR batch (station_sha -> mid_sha -> MAIN_SHA): succeeds when mid_sha also passed merge_group.
+        queue = self.queue()
+        queue.commit(station_sha, station_tree)
+        queue.commit(mid_sha, mid_tree, parents=(station_sha,))
+        queue.commit(MAIN_SHA, RELEASED_TREE, parents=(mid_sha,))
+        for t in (RELEASED_TREE, mid_tree, station_tree):
+            bind_inputs(queue, t)
+        queue.group(520, station_sha, tree=station_tree)
+        queue.group(521, mid_sha, tree=mid_tree, calls=[], jobs=non_station_jobs)
+        queue.group(522, MAIN_SHA, tree=RELEASED_TREE, calls=[], jobs=non_station_jobs)
+        result, _ = self.check(queue)
+        self.assertEqual(result["merge_group"], {"run_id": 520, "run_attempt": 1, "head_sha": station_sha})
+
+        # 3. Any drifted Station input between station_sha and MAIN_SHA fails closed.
+        for drift in ({"server": "s2"}, {"gw_ops": "g2"}, {"notices": "n2"}, {"wf": "w2"}):
+            with self.subTest(drift=drift):
+                queue = self.queue()
+                queue.commit(station_sha, station_tree)
+                queue.commit(MAIN_SHA, RELEASED_TREE, parents=(station_sha,))
+                bind_inputs(queue, RELEASED_TREE, **drift)
+                bind_inputs(queue, station_tree)
+                queue.group(530, station_sha, tree=station_tree)
+                queue.group(531, MAIN_SHA, tree=RELEASED_TREE, calls=[], jobs=non_station_jobs)
+                self.refuses(queue, "Station inputs changed")
+
+        # 4. Missing merge_group on an intermediate commit (bypass) fails closed.
+        queue = self.queue()
+        queue.commit(station_sha, station_tree)
+        queue.commit(mid_sha, mid_tree, parents=(station_sha,))
+        queue.commit(MAIN_SHA, RELEASED_TREE, parents=(mid_sha,))
+        for t in (RELEASED_TREE, mid_tree, station_tree):
+            bind_inputs(queue, t)
+        queue.group(540, station_sha, tree=station_tree)
+        queue.group(542, MAIN_SHA, tree=RELEASED_TREE, calls=[], jobs=non_station_jobs)
+        self.refuses(queue, "bypassed the merge queue")
+
+        # 5. A failed Station check on MAIN_SHA never falls back to an older passing ancestor.
+        queue = self.queue()
+        queue.commit(station_sha, station_tree)
+        queue.commit(MAIN_SHA, RELEASED_TREE, parents=(station_sha,))
+        bind_inputs(queue, RELEASED_TREE)
+        bind_inputs(queue, station_tree)
+        queue.group(550, station_sha, tree=station_tree)
+        queue.group(551, MAIN_SHA, tree=RELEASED_TREE, jobs=self.passing(station="failure"))
+        self.refuses(queue, "not one success")
+
     # ---- the exact main SHA -----------------------------------------------------------------------
 
     def test_a_pending_main_push_run_is_waited_for_not_lost(self):
@@ -1429,7 +1554,7 @@ class StationProtectedChecksTests(unittest.TestCase):
         # proved() still requires base-tree trust (TRUSTED at the base) for every proof it reuses.
         import inspect
         source = inspect.getsource(github.proof_runs)
-        self.assertIn("trusted = {path: object_at(base_tree, path, entries) for path in TRUSTED}", source)
+        self.assertIn("trusted = {path: trusted_value(base_tree, path, entries) for path in TRUSTED}", source)
         self.assertIn("tested_for_main(run, tree, base_tree, repo, trusted)", source)
         self.assertNotIn("station", inspect.getsource(github.proved).lower())
 
@@ -1486,7 +1611,8 @@ class BatchProofChainingTests(unittest.TestCase):
             def fake_outputs(orbit, _sel):
                 changed = orbit
                 digest = hashlib.sha256(",".join(changed).encode()).hexdigest()[:16]
-                return {"clean": False, "plan_digest": digest}
+                selected = sorted(f"job-{name}" for name in changed)
+                return {"clean": False, "plan_digest": digest, "selected": json.dumps(selected)}
 
             seen_calls = []
 
@@ -1494,18 +1620,19 @@ class BatchProofChainingTests(unittest.TestCase):
                 seen_calls.append((tree, base_tree, plan_digest, merge_group_only))
                 return merge_group_only
 
-            final_digest = hashlib.sha256(b"f3.txt").hexdigest()[:16]
-            other_digest = hashlib.sha256(b"f1.txt,f2.txt,f3.txt").hexdigest()[:16]
+            combined_digest = hashlib.sha256(b"f1.txt,f2.txt,f3.txt").hexdigest()[:16]
+            wrong_digest = hashlib.sha256(b"f3.txt").hexdigest()[:16]
 
             with (
-                patch.object(github, "object_at", side_effect=fake_object_at),
+                patch.object(github, "trusted_value", side_effect=fake_object_at),
                 patch.object(ci_plan, "plan_paths", side_effect=fake_plan_paths),
                 patch.object(ci_plan, "outputs", side_effect=fake_outputs),
                 patch.object(github, "proved", side_effect=fake_proved),
             ):
-                # 3-commit batch succeeds when the final step's proven digest equals push_digest
-                # and every step has a canonical merge_group_only=True proof.
-                self.assertTrue(github.proved_batch(root, shas[3], shas[0], final_digest))
+                # 3-commit mixed batch (e.g. code + docs) succeeds even when the final commit's
+                # digest differs from combined_digest, provided every step has a canonical
+                # merge_group_only=True proof and their union covers all combined push checks.
+                self.assertTrue(github.proved_batch(root, shas[3], shas[0], combined_digest))
                 self.assertEqual(len(seen_calls), 3)
                 self.assertTrue(all(call[3] is True for call in seen_calls))
                 self.assertEqual(
@@ -1513,42 +1640,57 @@ class BatchProofChainingTests(unittest.TestCase):
                     [(trees[shas[0]], trees[shas[1]]), (trees[shas[1]], trees[shas[2]]), (trees[shas[2]], trees[shas[3]])],
                 )
 
-                # Combined push selecting checks not run by the final commit fails closed
-                # (prevents cross-surface regressions like Gateway tests + docs edit in one batch).
-                self.assertFalse(github.proved_batch(root, shas[3], shas[0], other_digest))
+                # Mismatched combined push_digest fails closed.
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], wrong_digest))
 
                 # Single-commit push is NOT handled by proved_batch (must have >= 2 steps).
-                self.assertFalse(github.proved_batch(root, shas[1], shas[0], final_digest))
+                self.assertFalse(github.proved_batch(root, shas[1], shas[0], combined_digest))
 
                 # Exceeding max_steps fails closed.
-                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest, max_steps=2))
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], combined_digest, max_steps=2))
+
+            # Combined push selecting a check NOT covered by the union of batch steps fails closed.
+            def extra_combined_check(orbit, _sel):
+                out = fake_outputs(orbit, _sel)
+                if len(orbit) == 3:
+                    selected = json.loads(out["selected"]) + ["job-cross-surface"]
+                    out["selected"] = json.dumps(selected)
+                return out
+
+            with (
+                patch.object(github, "trusted_value", side_effect=fake_object_at),
+                patch.object(ci_plan, "plan_paths", side_effect=fake_plan_paths),
+                patch.object(ci_plan, "outputs", side_effect=extra_combined_check),
+                patch.object(github, "proved", return_value=True),
+            ):
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], combined_digest))
 
             # Missing proof on step 2 fails closed.
             def fail_step2(tree, base_tree, plan_digest, *, merge_group_only=False):
                 return tree != trees[shas[2]]
 
             with (
-                patch.object(github, "object_at", side_effect=fake_object_at),
+                patch.object(github, "trusted_value", side_effect=fake_object_at),
                 patch.object(ci_plan, "plan_paths", side_effect=fake_plan_paths),
                 patch.object(ci_plan, "outputs", side_effect=fake_outputs),
                 patch.object(github, "proved", side_effect=fail_step2),
             ):
-                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest))
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], combined_digest))
 
             # Intermediate step requiring clean=True fails closed.
             def clean_on_step2(orbit, _sel):
                 out = fake_outputs(orbit, _sel)
-                if "f2.txt" in orbit:
+                if orbit == ["f2.txt"]:
                     out["clean"] = True
                 return out
 
             with (
-                patch.object(github, "object_at", side_effect=fake_object_at),
+                patch.object(github, "trusted_value", side_effect=fake_object_at),
                 patch.object(ci_plan, "plan_paths", side_effect=fake_plan_paths),
                 patch.object(ci_plan, "outputs", side_effect=clean_on_step2),
                 patch.object(github, "proved", return_value=True),
             ):
-                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest))
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], combined_digest))
 
             # Intermediate step drifting a TRUSTED input fails closed.
             def drifted_trusted(tree, path, entries=None):
@@ -1557,12 +1699,12 @@ class BatchProofChainingTests(unittest.TestCase):
                 return fake_trusted.get(path)
 
             with (
-                patch.object(github, "object_at", side_effect=drifted_trusted),
+                patch.object(github, "trusted_value", side_effect=drifted_trusted),
                 patch.object(ci_plan, "plan_paths", side_effect=fake_plan_paths),
                 patch.object(ci_plan, "outputs", side_effect=fake_outputs),
                 patch.object(github, "proved", return_value=True),
             ):
-                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest))
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], combined_digest))
 
 
 if __name__ == "__main__":

@@ -1,0 +1,112 @@
+---
+title: "task:model-set"
+sidebarTitle: "task:model-set"
+openapi: "/openapi.json PUT /api/v1/tasks/{task}/models/{role}"
+description: "Set the provider instance, model and effort a task's implementer or reviewer uses for its next turn."
+---
+
+Choose the model for one role of a task. The choice applies to the next turn that role takes, and you can change it at any time until the task ends, including after its first turn. Turns that already ran keep the selection they were sent with.
+
+```bash
+curl -s -X PUT "$GATEWAY/api/v1/tasks/1/models/reviewer" \
+  -H "Content-Type: application/json" \
+  -d '{ "expected_revision": 0, "provider_instance_id": "claudeAgent", "model": "claude-opus-5-5", "effort": "high" }'
+```
+
+```json
+{
+  "data": {
+    "task_id": 1,
+    "role": "reviewer",
+    "provider_instance_id": "claudeAgent",
+    "model": "claude-opus-5-5",
+    "effort": "high",
+    "source": "task",
+    "revision": 1,
+    "updated_at": "2026-12-17T09:30:00Z"
+  }
+}
+```
+
+## Request
+
+`role` in the path is `implementer` or `reviewer`. The body is a JSON object, and a field it does not list is refused.
+
+| Field | Required | Rules |
+| --- | --- | --- |
+| `expected_revision` | Yes | A whole number of `0` or more. Send the `revision` of the task's selection you last read, or `0` when the task has no selection of its own for this role yet. |
+| `provider_instance_id` | Yes | The provider instance in the Conn Server, such as `claudeAgent` or a custom instance like `codex-work`. 1 to 64 characters from `A-Z a-z 0-9 _ . -`, starting with a letter or digit. |
+| `model` | Yes | The model ID the Conn Server offers. 1 to 255 characters with no whitespace or control character. Orbit stores it exactly as sent, so a tiered ID such as `gemini-3-pro-high` or `claude-opus-5-5[1m]` stays as it is. |
+| `effort` | No | The effort level, such as `medium` or `high`. 1 to 64 characters from `A-Z a-z 0-9 _ . -`. Omit it or send `null` to use the model's own default; Orbit then sends no effort option. |
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
+- **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Which task**: A top-level task that has not ended. A subtask is refused (`409 tasks.subtask_lifecycle`) because its task owns the agents, and an ended task is refused (`409 tasks.ended`). A task in any other status takes the change.
+- **One selection per role**: The task keeps one selection for each role, with a `revision` that starts at `1` and grows by `1` with every change. Setting a role again replaces its provider instance, model and effort together, so the old effort never stays behind a new model.
+- **Duplicate submission**: Sending the values the task already has returns `200 OK` with the current record, and nothing changes: `revision` and `updated_at` stay as they were, whatever `expected_revision` says. A retry after a lost reply is safe.
+- **Stale edits**: When the values differ and `expected_revision` is not the task's current `revision` (`0` when it has no selection), the call is refused with `409 tasks.model_revision_conflict` and `details.current_revision`, and nothing changes. A stale edit never overwrites a newer selection. Decide whether your choice should still win, then send it again with `details.current_revision`.
+- **Simultaneous calls**: A task takes one change at a time. When a start, turn, finish, cancel, complete or another model change holds the task, the call is refused with `409 extension.busy`.
+- **Model guard**: This operation never writes the task Instance's model guard (see [Model guard](#model-guard)). When the Instance runs under a [`task:start`](/api/task/start) with its own `allowed_models`, or under a guard whose origin is unknown (a task that started before the Gateway recorded its policy), the model must be in the guard's current list, or the call is refused with `422 tasks.model_not_allowed`. The list is never widened. Before the task starts, or under the default guard, every well-formed model passes, and `task:start` checks the effective models against its own list.
+- **Live event**: A change emits `task.updated`.
+- **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-model-set` with `{ "task", "role", "expected_revision", "provider_instance_id", "model", "effort"? }` when `tasks` is enabled.
+
+## How a selection takes effect
+
+Each role uses the first of these, read when the Gateway builds the next request to the agent:
+
+1. The task's own selection from `task:model-set`.
+2. The Project default for that role in the `task_models` setting (see [`project:update`](/api/project/update#task-models-setting)).
+3. The built-in default: `claudeAgent` with `claude-opus-5-5` for both roles, at effort `medium` for the implementer and `high` for the reviewer.
+
+The turn freezes its selection at that moment. A change that arrives later applies from the turn after it. The Gateway records the selection of every turn, and [`task:agent:list`](/api/task/agent-list) returns those records as `turns`, so you can see which model each turn used.
+
+When the selection differs from the one the agent's thread last ran with, the Gateway configures that thread with the new selection before it sends the prompt. The agent keeps its conversation. The thread counts as running a selection only after the Conn Server accepted a turn with it. When the Conn Server refuses a change, the thread keeps its earlier selection, and the next turn configures it again, so a refused change is never skipped.
+
+### Turn records and retries
+
+Each request has one turn record with a `state`: `pending` when the Gateway sent it and does not know the outcome yet (for example, the acknowledgement was lost), `accepted` when the Conn Server took it, and `refused` when the Conn Server refused it with `model_refused` or `effort_refused`. A record is frozen once written. Sending the same `request_id` again replays a `pending` or `accepted` request with exactly the selection it was frozen with, whatever you set in between.
+
+Only a `refused` request is resolved again. After a refusal, set a new selection and send the turn again with the same `request_id` and the original prompt. The Gateway resolves the selection that is effective now, records it on the same turn, and sends it. The retry never starts a second turn for the request.
+
+### Model guard
+
+When a task Instance runs under a model guard, the Gateway reconciles it at dispatch, with the selection the turn is frozen with. A frozen model that is not in the guard's list is handled by the guard's origin:
+
+- **Default guard** (the start named no `allowed_models`): the Gateway adds the frozen model to the guard's list. The list it already has, its `max_requests` and its request count stay as they were, so earlier turns keep their model.
+- **Requested or unknown origin**: the turn fails visibly with `turn_failed` and a message that begins `model_not_allowed`. Nothing falls back, and the list is never widened.
+
+The effort you choose is neutral. The Gateway and `orbit-agent` pass it on unchanged, and the Conn Server maps it to the option its driver uses, by the driver of the provider instance and not by its ID. A custom instance such as `codex-work` works the same way as the instance its driver is built on.
+
+## Unavailable models and efforts
+
+The Gateway cannot see which models a Conn Server offers, so it accepts any well-formed selection. The Conn Server in the task's Instance decides. It checks the provider instance and the model for every task selection, with or without an effort: an unknown or disabled provider instance, or a model that the instance does not list under that exact ID, is refused. When an effort is set, it must match the option that the instance advertises for that model as its reasoning or effort select, with one of that option's exact choices. The option can be `effort`, `reasoningEffort`, `thought_level` or another ID, and the Conn Server reads it from the model instead of assuming one. A model that advertises no such option refuses an effort.
+
+When the Conn Server does not offer the model, the effort, or the combination, it refuses the turn, and the task shows `needs_attention` with reason `turn_failed` and a message that starts with `model_refused` or `effort_refused` followed by the Conn Server's text (see [When the Conn Server refuses the model](/api/task/start#when-the-conn-server-refuses-the-model)).
+
+Orbit never falls back to another model or effort. The refused turn's record keeps the selection it was sent with and the state `refused`. Set a new selection with `task:model-set`, then send the same turn again with its `request_id` and prompt; the retry uses the new selection.
+
+## Compatibility
+
+The Gateway and `orbit-agent` read the same turn format, so update them together. When one side is older than the other, `orbit-agent` or the Gateway refuses the turn, and the task shows the refusal (`validation.failed`, "the task:turn call is unreadable"). Orbit never substitutes a model to get past the mismatch.
+
+A Conn Server that is older than the Gateway's selection format does not apply the neutral effort. `orbit-agent` sees that the saved selection lacks the effort and refuses the thread before it sends anything: the task shows `effort_refused` with the text "The Conn Server did not apply the task's reasoning effort. Update the Conn Server." Update the Conn Server in the task Instance, or choose a selection without an effort.
+
+## Flow
+
+<div className="flow-at" data-chart="task/model-set"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing Gateway access. |
+| `404` | `not_found` | Task not found. |
+| `409` | `extension.disabled` | The `tasks` extension switch is off. |
+| `409` | `extension.busy` | Another Operation or model change holds the task. Resend. |
+| `409` | `tasks.model_revision_conflict` | `expected_revision` is not the task's current revision for the role. `details.current_revision` holds the current one. |
+| `409` | `tasks.subtask_lifecycle` | The record is a subtask. Set the models on its task. |
+| `409` | `tasks.ended` | The task is `completed`, `failed` or `cancelled`. |
+| `422` | `validation_failed` | Unknown role, unknown body field, a missing or invalid `expected_revision`, or an invalid `provider_instance_id`, `model` or `effort`. |
+| `422` | `tasks.model_not_allowed` | The task's Instance runs under a guard that does not list the model: the start's `allowed_models`, or a guard whose origin is unknown. The guard is never widened. |

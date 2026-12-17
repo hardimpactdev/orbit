@@ -144,14 +144,32 @@ pub(crate) async fn call(inner: Arc<Inner>, method: String, input: Value) -> Cal
             let thread_id = input["threadId"].as_str().unwrap_or_default().to_owned();
             let item_id = input["itemId"].as_str().unwrap_or_default().to_owned();
             let tid = thread_id.clone();
-            inner
-                .read(move |s| s.turn_item(&tid, &item_id))
+            let iid = item_id.clone();
+            let mut item = inner
+                .read(move |s| s.turn_item(&tid, &iid))
                 .await
-                .map(|item| json!({"item": item}))
                 .map_err(|_| {
                     EngineError::Rejected(json!({"_tag": "OrchestrationV2GetThreadProjectionError",
                         "threadId": thread_id, "message": "Failed to load turn item"}))
+                })?;
+            if let (Some(val), Some(hub)) = (item.as_mut(), inner.turn_hub.get()) {
+                let store = Arc::clone(hub.store());
+                let h_tid = thread_id.clone();
+                let h_iid = item_id.clone();
+                let mut cloned = val.clone();
+                if let Ok(Ok(_status)) = tokio::task::spawn_blocking(move || {
+                    let res = store.hydrate_turn_item(&h_tid, &h_iid, &mut cloned);
+                    res.map(|s| (s, cloned))
                 })
+                .await
+                .map(|r| {
+                    r.map(|(s, hydrated)| {
+                        *val = hydrated;
+                        s
+                    })
+                }) {}
+            }
+            Ok(json!({"item": item}))
         }
         "orchestration.getTurnDiff" => {
             inner

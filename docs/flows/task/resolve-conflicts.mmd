@@ -157,6 +157,12 @@ sequenceDiagram
         G->>D: Back to the implementer<br/>same round · third time stops with review_limit
         %%> What it does:
         %%> - the third `changes_requested` in this round flags `review_limit` instead of a fourth turn (see `task/lifecycle`); `task:start` sends the held turn
+      else blocked
+        I-->>G: Review receipt<br/>blocked · capability · reason · required evidence
+        G->>D: Keep the candidate and flag needs_attention<br/>review_blocked · round kept · nothing pushed
+        %%> What it does:
+        %%> - no implementer turn is sent and no round is counted; the pull request keeps its head
+        %%> - `task:start` sends the round's reviewer its held turn on the same candidate, with the pinned head and base and what blocked the last review (see `task/lifecycle`)
       else approved
         I-->>G: Approved review receipt<br/>new commit
         G->>GH: Push the new commit to the same pull request<br/>only over the pinned head · tasks.sync · tasks.publish · tasks.pr_ready

@@ -83,6 +83,21 @@ pub fn http(
     bearer: Option<&str>,
     body: Option<&str>,
 ) -> Result<(u16, String), String> {
+    http_with_headers(at, method, path, bearer, &[], body)
+}
+
+/// One HTTP/1.0 request to the server at `at` with optional extra headers.
+///
+/// # Errors
+/// The server could not be reached or its answer could not be read.
+pub fn http_with_headers(
+    at: SocketAddrV4,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> Result<(u16, String), String> {
     let mut stream = TcpStream::connect_timeout(&at.into(), Duration::from_secs(5))
         .map_err(|e| format!("connect {at}: {e}"))?;
     stream
@@ -94,6 +109,9 @@ pub fn http(
     ));
     if let Some(token) = bearer {
         request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    for (name, value) in extra_headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
     }
     let body = body.unwrap_or("");
     if !body.is_empty() || method == "POST" {
@@ -255,6 +273,130 @@ pub fn relay_args(access: Access) -> Vec<&'static str> {
 pub fn relay_session(cli: Cli<'_>, origin: String, access: Access) -> Result<Session, String> {
     let Issued { token, .. } = issue(cli, &relay_args(access))?;
     Ok(Session::new(origin, token))
+}
+
+/// OrchestrationV2 shell snapshot endpoint used to check whether any thread has an active turn.
+pub const ORCHESTRATION_SHELL_PATH: &str =
+    "/api/orchestration/shell?omitIdleSubagents=1&omitOlderSettled=1";
+
+/// Whether a running Conn Server currently has any active/in-flight turns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnActivity {
+    /// Confirmed zero active turns; safe to restart.
+    Idle,
+    /// One or more threads have an active or pending turn; restart must be deferred.
+    Active(usize),
+}
+
+/// Probes a running Conn Server at `at` over `GET /api/orchestration/shell` (with
+/// `X-T3-Orchestration-Protocol: 2` and a short-lived `orchestration:read` bearer token) to
+/// determine whether any turn is active. Callers MUST treat any `Err` as fail-closed (defer
+/// restart).
+///
+/// # Errors
+/// Returns an error if the server cannot be reached, returns non-200, or returns an unexpected
+/// payload shape; the bearer token is never included.
+pub fn active_turns(at: SocketAddrV4, bearer: &str) -> Result<TurnActivity, String> {
+    let (status, body) = http_with_headers(
+        at,
+        "GET",
+        ORCHESTRATION_SHELL_PATH,
+        Some(bearer),
+        &[("X-T3-Orchestration-Protocol", "2")],
+        None,
+    )
+    .map_err(|e| format!("conn.turn_probe: {e}"))?;
+    parse_shell_turn_activity(status, &body)
+}
+
+/// Parses a `GET /api/orchestration/shell` response and counts threads with an active turn.
+/// Fails closed (returns `Err`) on non-200 status, malformed JSON, missing `threads` array, or
+/// missing/non-string thread status. Any thread status outside the known idle/terminal set or any
+/// non-null active-run indicator counts as active.
+///
+/// # Errors
+/// Returns an error when the response cannot be safely confirmed idle.
+pub fn parse_shell_turn_activity(status: u16, body: &str) -> Result<TurnActivity, String> {
+    if status != 200 {
+        return Err(format!("conn.turn_probe: the server answered {status}"));
+    }
+    let doc: Value =
+        serde_json::from_str(body).map_err(|e| format!("conn.turn_probe: invalid JSON: {e}"))?;
+    let obj = doc
+        .as_object()
+        .ok_or_else(|| "conn.turn_probe: response is not a JSON object".to_owned())?;
+    let threads = obj
+        .get("threads")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "conn.turn_probe: response missing threads array".to_owned())?;
+    let archived = match obj.get("archivedThreads") {
+        None | Some(Value::Null) => &[][..],
+        Some(Value::Array(items)) => items.as_slice(),
+        Some(_) => {
+            return Err("conn.turn_probe: archivedThreads is not an array".to_owned());
+        }
+    };
+    let mut active = 0usize;
+    for thread in threads.iter().chain(archived.iter()) {
+        if thread_is_active(thread)? {
+            active += 1;
+        }
+    }
+    Ok(if active == 0 {
+        TurnActivity::Idle
+    } else {
+        TurnActivity::Active(active)
+    })
+}
+
+fn thread_is_active(thread: &Value) -> Result<bool, String> {
+    let obj = thread
+        .as_object()
+        .ok_or_else(|| "conn.turn_probe: thread entry is not an object".to_owned())?;
+    let status = obj
+        .get("status")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "conn.turn_probe: thread missing string status".to_owned())?;
+    let terminal_status = matches!(
+        status,
+        "idle" | "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back"
+    );
+    if !terminal_status {
+        return Ok(true);
+    }
+    for key in ["activeRunId", "activeTurnId"] {
+        match obj.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(s)) if s.is_empty() => {}
+            Some(_) => return Ok(true),
+        }
+    }
+    for key in ["activityRunStatus", "pendingRuntimeRequest"] {
+        if !matches!(obj.get(key), None | Some(Value::Null)) {
+            return Ok(true);
+        }
+    }
+    match obj.get("openRequests") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) if items.is_empty() => {}
+        Some(_) => return Ok(true),
+    }
+    match obj.get("pendingBackgroundTasks") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) if items.is_empty() => {}
+        Some(Value::Array(_)) => return Ok(true),
+        Some(_) => {
+            return Err("conn.turn_probe: pendingBackgroundTasks is not an array".to_owned());
+        }
+    }
+    match obj.get("blockedOnThreadWait") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => return Ok(true),
+        Some(_) => {
+            return Err("conn.turn_probe: blockedOnThreadWait is not a boolean".to_owned());
+        }
+    }
+    Ok(false)
 }
 
 /// Whether a Conn Server's reported `providers` list needs a targeted `server.refreshProviders` pass:
@@ -1165,5 +1307,101 @@ mod tests {
         );
         assert!(subject("orbit-held-1"));
         assert!(!subject("-x") && !subject("A") && !subject(""));
+    }
+
+    #[test]
+    fn shell_turn_activity_distinguishes_idle_active_and_fail_closed_errors() {
+        // Empty threads or all terminal statuses -> Idle.
+        assert_eq!(
+            parse_shell_turn_activity(200, r#"{"threads":[]}"#),
+            Ok(TurnActivity::Idle)
+        );
+        assert_eq!(
+            parse_shell_turn_activity(
+                200,
+                r#"{"threads":[
+                    {"id":"t1","status":"idle","activeRunId":null,"activityRunStatus":null,"pendingRuntimeRequest":null,"openRequests":[],"pendingBackgroundTasks":[],"blockedOnThreadWait":false},
+                    {"id":"t2","status":"completed","activeRunId":null,"pendingBackgroundTasks":null,"blockedOnThreadWait":null},
+                    {"id":"t3","status":"interrupted"},
+                    {"id":"t4","status":"failed"},
+                    {"id":"t5","status":"cancelled"},
+                    {"id":"t6","status":"rolled_back"}
+                ],"archivedThreads":[{"id":"a1","status":"completed"}]}"#
+            ),
+            Ok(TurnActivity::Idle)
+        );
+
+        // Running / waiting / queued / activeRunId / pendingRuntimeRequest / openRequests /
+        // pendingBackgroundTasks / blockedOnThreadWait -> Active.
+        assert_eq!(
+            parse_shell_turn_activity(
+                200,
+                r#"{"threads":[
+                    {"id":"t1","status":"running","activeRunId":"run-1"},
+                    {"id":"t2","status":"idle","activeRunId":"run-2"},
+                    {"id":"t3","status":"idle","pendingRuntimeRequest":{"id":"req-1"}},
+                    {"id":"t4","status":"completed","openRequests":[{"id":"req-2"}]},
+                    {"id":"t5","status":"waiting"},
+                    {"id":"t6","status":"completed","activeRunId":null,"pendingBackgroundTasks":[{"id":"bg-1","status":"running"}]},
+                    {"id":"t7","status":"idle","activeRunId":null,"blockedOnThreadWait":true},
+                    {"id":"t8","status":"completed"}
+                ]}"#
+            ),
+            Ok(TurnActivity::Active(7))
+        );
+
+        // Malformed pendingBackgroundTasks or blockedOnThreadWait fails closed (Err).
+        assert!(
+            parse_shell_turn_activity(
+                200,
+                r#"{"threads":[{"id":"t1","status":"idle","pendingBackgroundTasks":"not-array"}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_shell_turn_activity(
+                200,
+                r#"{"threads":[{"id":"t1","status":"idle","blockedOnThreadWait":"yes"}]}"#
+            )
+            .is_err()
+        );
+
+        // Unknown future status fails closed by counting as active.
+        assert_eq!(
+            parse_shell_turn_activity(200, r#"{"threads":[{"id":"t1","status":"streaming"}]}"#),
+            Ok(TurnActivity::Active(1))
+        );
+
+        // Non-200, malformed JSON, missing threads, or missing status -> Err (fail-closed).
+        assert!(parse_shell_turn_activity(500, r#"{"threads":[]}"#).is_err());
+        assert!(parse_shell_turn_activity(200, "not json").is_err());
+        assert!(parse_shell_turn_activity(200, r#"{}"#).is_err());
+        assert!(parse_shell_turn_activity(200, r#"{"threads":[{"id":"t1"}]}"#).is_err());
+        assert!(
+            parse_shell_turn_activity(200, r#"{"threads":[],"archivedThreads":"bad"}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn active_turns_sends_orchestration_protocol_header_and_bearer_without_leaking_token() {
+        let (at, seen) = serve_once(
+            "HTTP/1.1 200 OK\r\ncontent-length: 58\r\n\r\n{\"threads\":[{\"id\":\"t1\",\"status\":\"running\",\"activeRunId\":\"r1\"}]}",
+        );
+        assert_eq!(
+            active_turns(at, "secret-probe-tok"),
+            Ok(TurnActivity::Active(1))
+        );
+        let request = seen.join().unwrap();
+        assert!(
+            request.starts_with(&format!("GET {ORCHESTRATION_SHELL_PATH} HTTP/1.0\r\n")),
+            "{request}"
+        );
+        assert!(request.contains("Authorization: Bearer secret-probe-tok\r\n"));
+        assert!(request.contains("X-T3-Orchestration-Protocol: 2\r\n"));
+
+        let (at, _) = serve_once("HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\n\r\n");
+        let err = active_turns(at, "secret-probe-tok").unwrap_err();
+        assert!(err.starts_with("conn.turn_probe:"), "{err}");
+        assert!(!err.contains("secret-probe-tok"), "{err}");
     }
 }

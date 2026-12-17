@@ -697,12 +697,14 @@ async fn factory_conflict_round_requires_new_check_receipt_and_green_ci() {
         assert_eq!(advance(&app, &tasks).await.error_code.as_deref(), Some("tasks.pr_merge.review_required"));
         assert!(github.lock().unwrap().queued.is_empty());
 
+        node.hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(&s, instance, "reviewer", json!({
             "commit": MOVED, "verdict": "approved", "blocking_findings": [],
             "title": "Ready after conflict resolution", "body": "Reviewed"
         })).await;
         // The push did not reach the bundle store in this fixture, but the head landed: record it without pushing.
         webhook::flagged_publication(&app, &s, task).await;
+        webhook::park_refused(&app, task, instance).await;
         let (status, body) = call(&s, Method::POST, &path, None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let id = body["data"]["id"].as_str().unwrap().parse().unwrap();

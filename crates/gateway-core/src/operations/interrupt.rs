@@ -250,6 +250,17 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 fdb::set_status(id, fdb::status::FAILED, Some(CODE), now).await?;
             }
         }
+        kinds::MACOS_APP_INSTALL => {
+            if let Some(app_id) = text("app") {
+                db::macos_app_deliveries::release_interrupted(
+                    &op.node,
+                    app_id,
+                    &op.id.to_string(),
+                    now,
+                )
+                .await?;
+            }
+        }
         kinds::CI_SCALESET_PROOF => {
             if let Some(record) = db::scaleset::get(op.id).await?
                 && record.phase != db::scaleset::Phase::Cleaned

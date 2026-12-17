@@ -43,9 +43,11 @@ unsupported conn-managed-ack        # GAP: conn-server managed/gateway.rs posts 
 unsupported conn-managed-authority  # GAP: conn-server managed/gateway.rs posts /conn/managed/authority
 unsupported conn-managed-introspect # GAP: conn-server managed/gateway.rs posts /conn/managed/introspect
 unsupported conn-managed-realtime   # GAP: conn-server managed/gateway.rs posts /conn/managed/realtime
-unsupported conn-pairing-create     # GAP: conn-server orbit_link.rs posts /conn/environments/{id}/pairings
-unsupported conn-pairing-show       # GAP: conn-server orbit_link.rs gets /conn/environments/{id}/pairings/{pairing} after a 202
 unsupported conn-thread-record      # GAP: conn-server thread_push.rs posts /conn/environments/{id}/threads
+
+# Not served by docs/openapi.json. Conn code called these until slice 2B-7 and no longer does:
+unsupported conn-pairing-create     # RETIRED: conn-server no longer calls it; environment link-orbit was removed in 2B-7
+unsupported conn-pairing-show       # RETIRED: conn-server no longer calls it; environment link-orbit was removed in 2B-7
 
 # Not served by docs/openapi.json. No Conn code calls these (the conn-orbit allowlist refuses them):
 unsupported conn-environment-cleanup      # no caller; Gateway-side session cleanup

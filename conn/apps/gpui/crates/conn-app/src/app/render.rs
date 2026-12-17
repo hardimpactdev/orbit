@@ -14,7 +14,6 @@ use crate::header::details_card::{
 use crate::header::{ChatHeaderProps, render_chat_header};
 use crate::shell::{CardJoin, inset_card, two_tone_divider};
 use crate::sidebar::drafts::{DraftRowView, DraftSidebar, UndoNotice};
-use crate::sidebar::rail::render_workspace_rail;
 use crate::sidebar::thread_list::{SidebarMarks, ThreadHoverView, render_thread_sidebar};
 use crate::sidebar::thread_menu::render_thread_action_menu;
 use crate::theme::hsla;
@@ -469,6 +468,15 @@ impl ConnApp {
                 on_open_sidebar: Rc::new(move |_, cx| {
                     app.update(cx, |this, cx| this.toggle_sidebar(cx));
                 }),
+                on_open_settings: {
+                    let app = cx.entity();
+                    Rc::new(move |window, cx| {
+                        app.update(cx, |this, cx| {
+                            this.dismiss_thread_hover(cx);
+                            this.open_settings(window, cx);
+                        });
+                    })
+                },
             },
         );
 
@@ -606,15 +614,6 @@ impl ConnApp {
             .flex()
             .flex_row()
             .size_full()
-            .child(render_workspace_rail(
-                &self.orbit.workspaces,
-                &self.workspace_images,
-                self.active_workspace.as_deref(),
-                &self.tokens,
-                &self.geometry,
-                &self.rail_gesture,
-                cx,
-            ))
             .child(render_thread_sidebar(
                 &self.shell,
                 &crate::sidebar::thread_list::SidebarAgents::from_subagents(
@@ -699,7 +698,6 @@ impl Render for ConnApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.sync_details_task_history();
         self.sync_details_schedules(cx);
-        self.refresh_workspace_images();
         RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(any(test, feature = "badge-bench"))]
         crate::render_stats::rendered(|c| &mut c.root);
@@ -708,6 +706,11 @@ impl Render for ConnApp {
             viewer.read(cx).thread_id() != self.layout.selected_thread_id.as_deref()
         }) {
             self.close_image_viewer(false, window, cx);
+        }
+        if self.diagram_viewer.as_ref().is_some_and(|viewer| {
+            viewer.read(cx).thread_id() != self.layout.selected_thread_id.as_deref()
+        }) {
+            self.close_diagram_viewer(false, window, cx);
         }
         self.sync_thread_menu_focus(window, cx);
         self.sync_undo_notice_focus(window, cx);
@@ -730,6 +733,10 @@ impl Render for ConnApp {
                         return;
                     }
                     if app.handle_image_viewer_key(event, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if app.handle_diagram_viewer_key(event, window, cx) {
                         cx.stop_propagation();
                         return;
                     }
@@ -860,7 +867,7 @@ impl Render for ConnApp {
         }
         self.sync_sidebar_inputs(window, cx);
         if self.layout.sidebar_open {
-            let width = crate::shell::WORKSPACE_RAIL_WIDTH_PX + self.layout.sidebar_width;
+            let width = self.layout.sidebar_width;
             root = root
                 .child(regions::sidebar_region(&self.regions.sidebar, width))
                 .child(self.render_seam(false, viewport_w, cx));
@@ -994,21 +1001,14 @@ impl Render for ConnApp {
                 .into_any_element(),
             );
         }
-        if let Some(anchor) = &self.rail_menu {
-            let anchor = anchor.clone();
-            overlays.push(
-                crate::sidebar::rail::render_rail_menu(&anchor, &self.tokens, cx)
-                    .into_any_element(),
-            );
-        }
         if let Some(viewer) = &self.image_viewer {
             overlays.push(crate::chat::image_viewer::render_overlay(viewer).into_any_element());
         }
+        if let Some(viewer) = &self.diagram_viewer {
+            overlays.push(crate::chat::diagram_viewer::render_overlay(viewer).into_any_element());
+        }
         if let Some(modal) = &self.settings_modal {
             overlays.push(crate::settings::render_overlay(modal).into_any_element());
-        }
-        if let Some(editor) = &self.workspace_editor {
-            overlays.push(editor.clone().into_any_element());
         }
         if let Some(palette) = &self.command_palette {
             overlays.push(crate::palette::render_overlay(palette).into_any_element());

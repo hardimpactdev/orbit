@@ -1,0 +1,209 @@
+"""`candidate_station`: run a candidate Conn Server (Station) built from the clone's own checkout in task copies.
+
+A task copy gets its Station from the catalog pin: `instance.create`'s `conn` phase unpacks the pinned release into
+`/opt/conn-server/<version>/` and `conn-server.service` runs `/opt/conn-server/current/conn-server`. The pin
+(`crates/core-yaml/core.yaml`, `conn-server`) is the last published release, so it lacks what the checkout's Station
+adds. This step proves the checkout's Station without touching the pin, the catalog, the node's release cache or the
+agent's install code:
+
+1. It reads the candidate release tarball that the pre-step `tools/release-tarball.mjs` built from
+   `conn/apps/server` in the clone (`conn-server` plus its `sdk-host`), checks its sha256 against the sidecar file,
+   and refuses the pinned archive itself, because that would prove nothing.
+2. It copies the tarball to the proof node (`app-dev`) once, and unpacks it into `/opt/orbit-proof-station/<id>/`.
+   There the candidate binary is `conn-server.candidate`, and `conn-server` is a small wrapper that writes the
+   Station's `settings.json` into its `--base-dir` when none exists yet (the custom provider instances of the
+   case, such as `codex-work` on the codex driver), then runs the candidate.
+3. It adds one read-only disk device to the node's `default` Incus profile that mounts that folder over
+   `/opt/conn-server/<pinned version>`. Every Instance container on the proof node, the seed and each task copy
+   included, then runs the candidate from its first start: the copy does not exist yet when the case sets up, and its
+   first turn starts inside `task:start`, so a later install into the copy would race the first turn. The agent's
+   `install` still sees the pinned version's binary in place and keeps it.
+4. Its cleanup removes the device again. The fleet reset between batches restores the node as well.
+
+Only the clone's proof node changes. The synthetic provider is `swamp/proof/task/scripted_model.py`.
+"""
+from pathlib import Path
+import hashlib
+import json
+import os
+import re
+import shlex
+
+import fleet
+import registry
+import steps
+
+CATALOG = fleet.CHECKOUT / 'crates' / 'core-yaml' / 'core.yaml'
+TARBALL_DIR = fleet.CHECKOUT / 'conn' / 'apps' / 'server' / 'target' / 'release-tarball'
+TARBALL_ENV = 'ORBIT_PROOF_STATION_TARBALL'
+ROOT = '/opt/orbit-proof-station'
+DEVICE = 'orbit-proof-station'
+INCUS_PROJECT = 'orbit-instances'
+INSTANCE_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,63}')
+DRIVERS = ('claudeAgent', 'codex')
+
+CONN_SERVER_PIN = re.compile(
+    r'^  conn-server:\n(?:(?:    .*|\s*#.*|)\n)*?    version: "(?P<version>[0-9A-Za-z.+-]+)"\n'
+    r'(?:(?:    .*|\s*#.*|)\n)*?        sha256: (?P<sha256>[0-9a-f]{64})\n',
+    re.M)
+
+# What `conn-server` is in the proof folder: seed the Station's settings once, then run the candidate beside it.
+WRAPPER = """#!/bin/sh
+# Orbit proof fixture (swamp candidate_station): seeds the Station's settings, then runs the candidate build.
+here=$(dirname "$0")
+prev=
+base=
+for arg in "$@"; do
+  if [ "$prev" = --base-dir ]; then base=$arg; fi
+  prev=$arg
+done
+if [ -n "$base" ] && [ -f "$here/settings.seed.json" ] && [ ! -e "$base/settings.json" ]; then
+  umask 077
+  mkdir -p "$base" && cp "$here/settings.seed.json" "$base/settings.json"
+fi
+exec "$here/conn-server.candidate" "$@"
+"""
+
+# $1 root, $2 tarball sha256, $3 folder, $4 settings seed text (may be empty); the wrapper arrives on stdin.
+INSTALL = r'''
+set -eu
+root=$1
+sha=$2
+folder=$3
+cd "$root"
+echo "$sha  $sha.tar.gz" | sha256sum -c --status
+rm -rf "$folder.new"
+mkdir -p "$folder.new"
+tar -xzf "$sha.tar.gz" -C "$folder.new" --strip-components=1 --no-same-owner
+test -x "$folder.new/conn-server"
+test -f "$folder.new/sdk-host/index.mjs"
+mv "$folder.new/conn-server" "$folder.new/conn-server.candidate"
+cat > "$folder.new/conn-server"
+chmod 755 "$folder.new/conn-server"
+if [ -n "$4" ]; then printf '%s\n' "$4" > "$folder.new/settings.seed.json"; fi
+chmod -R go-w,a+rX "$folder.new"
+rm -rf "$folder"
+mv -T "$folder.new" "$folder"
+'''.strip()
+
+# $1 Incus project, $2 folder, $3 pinned version.
+ACTIVATE = r'''
+set -eu
+incus --project "$1" profile device remove default orbit-proof-station >/dev/null 2>&1 || true
+incus --project "$1" profile device add default orbit-proof-station disk \
+  source="$2" path="/opt/conn-server/$3" readonly=true
+'''.strip()
+
+
+def pinned(text):
+    """The catalog's pinned Conn Server as `{'version', 'sha256'}`, read from `core.yaml`'s text."""
+    found = CONN_SERVER_PIN.search(text)
+    if not found:
+        raise steps.Infra('candidate_station: no conn-server version and sha256 in the catalog')
+    return found.groupdict()
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as file:
+        for chunk in iter(lambda: file.read(1 << 20), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def find_tarball(args, environ=os.environ, folder=None):
+    """The candidate tarball: the `tarball` argument, `ORBIT_PROOF_STATION_TARBALL`, or the only one built by default."""
+    named = args.get('tarball') or environ.get(TARBALL_ENV)
+    if named:
+        path = Path(named)
+    else:
+        found = sorted((folder or TARBALL_DIR).glob('conn-server-*-linux-x64.tar.gz'))
+        if len(found) != 1:
+            raise steps.Infra(f'candidate_station: expected one conn-server-*-linux-x64.tar.gz in {folder or TARBALL_DIR}, '
+                              f'found {len(found)}: build it first, as the header of swamp/proof/task/model-set.cases.yaml says')
+        path = found[0]
+    if not path.is_file():
+        raise steps.Infra(f'candidate_station: no candidate tarball at {path}')
+    return path
+
+
+def checked_digest(path, pin):
+    """The tarball's sha256 once it equals its sidecar and is not the pinned archive."""
+    sidecar = Path(str(path) + '.sha256')
+    if not sidecar.is_file():
+        raise steps.Infra(f'candidate_station: {sidecar} is missing; rebuild with tools/release-tarball.mjs')
+    named = sidecar.read_text().split()[:1]
+    actual = file_sha256(path)
+    if named != [actual]:
+        raise steps.Infra(f'candidate_station: {path.name} does not match its .sha256 sidecar; rebuild it')
+    if actual == pin['sha256']:
+        raise steps.Infra('candidate_station: the tarball is the pinned release, so it proves nothing about the checkout')
+    return actual
+
+
+def settings_seed(instances):
+    """The `settings.json` text for the custom provider instances, or '' when there are none."""
+    if not instances:
+        return ''
+    if not isinstance(instances, dict):
+        raise steps.Infra('candidate_station: provider_instances must map an instance ID to {driver}')
+    entries = {}
+    for name, entry in instances.items():
+        if not isinstance(name, str) or not INSTANCE_ID.fullmatch(name):
+            raise steps.Infra(f'candidate_station: {name!r} is not a provider instance ID')
+        if not isinstance(entry, dict) or set(entry) != {'driver'} or entry['driver'] not in DRIVERS:
+            raise steps.Infra(f'candidate_station: instance {name} must be {{driver: one of {", ".join(DRIVERS)}}}')
+        entries[name] = {'driver': entry['driver']}
+    return json.dumps({'providerInstances': entries}, sort_keys=True, separators=(',', ':'))
+
+
+def remove_device(project):
+    return shlex.join(['bash', '-c',
+                       'incus --project "$1" profile device remove default orbit-proof-station >/dev/null 2>&1 || true',
+                       'remove', project])
+
+
+@registry.step(
+    'candidate_station',
+    ('setup',),
+    {'as'},
+    {'on', 'tarball', 'provider_instances', 'incus_project'},
+    lock='global',
+    names_node=True,
+    binds=lambda args: (f"{args['as']}.sha256",),
+)
+def candidate_station(run, args):
+    """Mount the candidate Station over the pinned one on the proof node; `${as}.sha256` is the tarball's digest."""
+    node = args.get('on', 'app-dev')
+    project = args.get('incus_project', INCUS_PROJECT)
+    if not isinstance(project, str) or not re.fullmatch(r'[a-z][a-z0-9-]{0,62}', project):
+        raise steps.Infra('candidate_station: incus_project is not a project name')
+    pin = pinned(CATALOG.read_text())
+    tarball = find_tarball(args)
+    sha = checked_digest(tarball, pin)
+    seed = settings_seed(args.get('provider_instances'))
+    variant = hashlib.sha256(seed.encode()).hexdigest()[:12] if seed else 'plain'
+    folder = f'{ROOT}/{sha[:16]}-{variant}'
+    remote = f'{ROOT}/{sha}.tar.gz'
+    # Registered first: a step that fails half way still takes its device away.
+    run.background.append(fleet.Background(run.fleet, node, remove_device(project)))
+    have = run.fleet.sh(node, f'mkdir -p -m 755 {shlex.quote(ROOT)} && test -f {shlex.quote(remote)}', timeout=30)
+    if have.returncode:
+        try:
+            run.fleet.put_file(node, tarball, remote)
+        except fleet.FleetError as error:
+            raise steps.Infra(f'candidate_station {node}: {error}') from error
+    done = run.fleet.sh(node, shlex.join(['bash', '-c', INSTALL, 'install', ROOT, sha, folder, seed]),
+                        timeout=300, stdin_text=WRAPPER)
+    if done.returncode:
+        raise steps.Infra(f'candidate_station {node}: install: {done.stderr.strip()[-240:]}')
+    done = run.fleet.sh(node, shlex.join(['bash', '-c', ACTIVATE, 'activate', project, folder, pin['version']]),
+                        timeout=60)
+    if done.returncode:
+        raise steps.Infra(f'candidate_station {node}: mount: {done.stderr.strip()[-240:]}')
+    run.names[f"{args['as']}.sha256"] = sha
+    run.evidence_text('candidate-station.json', json.dumps({
+        'node': node, 'tarball': tarball.name, 'sha256': sha, 'pinned_version': pin['version'],
+        'pinned_sha256': pin['sha256'], 'folder': folder, 'provider_instances': json.loads(seed or '{}'),
+    }, indent=2, sort_keys=True))
+    return []

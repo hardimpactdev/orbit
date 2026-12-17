@@ -466,6 +466,9 @@ pub struct Project {
     ///Unique slug (1 to 63 letters, digits, `-`, or `_`).
     pub slug: ::std::string::String,
     pub source_access: SourceAccess,
+    ///Present on project:show and project:update while the Tasks extension is enabled.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub task_models: ::std::option::Option<TaskModels>,
     #[serde(skip_serializing_if = "::std::option::Option::is_none")]
     pub task_orchestration: ::std::option::Option<TaskOrchestration>,
     ///Present on project:show and project:update while the Tasks extension is enabled: the Project's macOS runner, or null.
@@ -489,7 +492,7 @@ pub struct ProjectTaskInsights {
     ///Failed tasks by recorded attention reason. Missing reasons count as unknown.
     pub failure_causes: ::std::collections::HashMap<::std::string::String, i64>,
     pub project_id: i64,
-    ///Review receipts recorded before the end of the period for included tasks and their subtasks.
+    ///Review receipts recorded before the end of the period for included tasks and their subtasks, except blocked reviews, which are no verdict.
     pub review_rounds: i64,
     pub throughput: ProjectTaskInsightsThroughput,
 }
@@ -830,7 +833,7 @@ pub struct TaskInsightsDailyItem {
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_merge_wait_ms: ::std::option::Option<i64>,
-    ///Review verdicts per reviewed subtask.
+    ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,
     ///Rows in the window.
@@ -869,7 +872,7 @@ pub struct TaskInsightsHourlyItem {
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_merge_wait_ms: ::std::option::Option<i64>,
-    ///Review verdicts per reviewed subtask.
+    ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,
     ///Rows in the window.
@@ -970,7 +973,7 @@ pub struct TaskInsightsSummary {
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_merge_wait_ms: ::std::option::Option<i64>,
-    ///Review verdicts per reviewed subtask.
+    ///Review verdicts per reviewed subtask. A blocked review is no verdict and does not count.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub review_rounds: ::std::option::Option<f64>,
     ///Rows in the window.
@@ -993,6 +996,148 @@ pub struct TaskInsightsWeeklyItem {
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
     pub week_start: ::std::string::String,
+}
+///The Project's role defaults. A task's own selection (`task:model-set`) comes first.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskModels {
+    pub implementer: TaskModelsImplementer,
+    pub reviewer: TaskModelsReviewer,
+}
+///`TaskModelsImplementer`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskModelsImplementer {
+    ///The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub effort: ::std::option::Option<::std::string::String>,
+    ///The model ID, stored exactly as sent. Tiered IDs are not normalized.
+    pub model: ::std::string::String,
+    ///The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID.
+    pub provider_instance_id: ::std::string::String,
+    ///`project` for the Project's default, `default` for the built-in default.
+    pub source: TaskModelsImplementerSource,
+}
+///`project` for the Project's default, `default` for the built-in default.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum TaskModelsImplementerSource {
+    #[serde(rename = "project")]
+    Project,
+    #[serde(rename = "default")]
+    Default,
+}
+impl ::std::fmt::Display for TaskModelsImplementerSource {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Project => f.write_str("project"),
+            Self::Default => f.write_str("default"),
+        }
+    }
+}
+impl ::std::str::FromStr for TaskModelsImplementerSource {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "project" => Ok(Self::Project),
+            "default" => Ok(Self::Default),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for TaskModelsImplementerSource {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for TaskModelsImplementerSource {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+///`TaskModelsReviewer`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskModelsReviewer {
+    ///The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub effort: ::std::option::Option<::std::string::String>,
+    ///The model ID, stored exactly as sent. Tiered IDs are not normalized.
+    pub model: ::std::string::String,
+    ///The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID.
+    pub provider_instance_id: ::std::string::String,
+    ///`project` for the Project's default, `default` for the built-in default.
+    pub source: TaskModelsReviewerSource,
+}
+///`project` for the Project's default, `default` for the built-in default.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum TaskModelsReviewerSource {
+    #[serde(rename = "project")]
+    Project,
+    #[serde(rename = "default")]
+    Default,
+}
+impl ::std::fmt::Display for TaskModelsReviewerSource {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Project => f.write_str("project"),
+            Self::Default => f.write_str("default"),
+        }
+    }
+}
+impl ::std::str::FromStr for TaskModelsReviewerSource {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "project" => Ok(Self::Project),
+            "default" => Ok(Self::Default),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for TaskModelsReviewerSource {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for TaskModelsReviewerSource {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
 }
 ///Present on project:show and project:update while the Tasks extension is enabled.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
@@ -1120,6 +1265,17 @@ impl ::std::default::Default for TaskOrchestrationReviewerAgent {
     fn default() -> Self {
         TaskOrchestrationReviewerAgent::PerTaskGroup
     }
+}
+///A role's provider instance, model and effort. The Station translates the effort for its driver and refuses a model or effort it does not offer.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskRoleSelection {
+    ///The reasoning effort, passed to the Station unchanged. Null or omitted uses the model's own default.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub effort: ::std::option::Option<::std::string::String>,
+    ///The model ID, stored exactly as sent. Tiered IDs are not normalized.
+    pub model: ::std::string::String,
+    ///The Conn provider instance, such as `claudeAgent`, `codex` or a custom instance ID.
+    pub provider_instance_id: ::std::string::String,
 }
 ///A macOS runner target: the macOS node and VMPal template a task's Instance runs on, instead of a clone of the Project's Linux `default` on an app-dev node.
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]

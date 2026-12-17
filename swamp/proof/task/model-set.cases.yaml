@@ -1,0 +1,1603 @@
+# Set a task's models in Hub (`task:model-set`, PUT /api/v1/tasks/{task}/models/{role}): a role's provider instance,
+# model and effort are saved for one task and reach that role's NEXT relay request; earlier turns keep the selection
+# they were sent with. Resolution is the task's own selection, then the Project's `task_models` default (a top-level
+# Project field on project:show and project:update, like `task_orchestration`), then the built-in default
+# (claudeAgent claude-opus-5-5, effort medium for the implementer and high for the reviewer).
+#
+# Evidence. Hub's own record of each relay request is the `task_agent_turns` table (and the `turns` of
+# GET /tasks/{task}/agents): the exact instance, model and effort the request was frozen with, and its `state`:
+# `pending` (sent, outcome unknown), `accepted` (the Station took it) or `refused` (the Station refused it). A request
+# keeps one row. A replay of a pending or accepted request reuses its frozen selection; only a refused row is resolved
+# again, to the selection that is effective when the SAME request_id and prompt are sent again. The provider's own view
+# is the scripted provider's `GET /__stub/models` (swamp/proof/task/scripted_model.py): the model and effort each
+# scripted call reached it with, after the Station translated the neutral effort for the driver. Both are read by exact
+# value. No real provider or credential is used.
+#
+# The unavailable-choice cases rely on the Station (Conn Server) refusing, not on Hub: Hub does not see advertised
+# models, so the refusal reaches the task as `turn_failed` with `model_refused <text>` or `effort_refused <text>`
+# (docs/api/task/start.mdx), never a fallback. The scripted provider must then see no new call.
+#
+# The candidate Station. The Station that a task copy installs is the catalog pin (conn-server-v0.7.3). It does not
+# apply the neutral `effort`, so a live turn with an effort cannot pass on it: the Technician refuses the thread with
+# `effort_refused ... Update the Conn Server.` (the case `an-old-station-is-refused-visibly...` proves that refusal on
+# the pin). Every other live case runs on a candidate Station built from the clone's own checkout and mounted over the
+# pinned release on the proof node by the `candidate_station` step (swamp/proof/runner/step_ops/candidate_station.py).
+# The catalog pin, the node's release cache and the agent's install code stay as they are. Synthetic providers only.
+#
+# Build the candidate once per clone, before the proof, as separate pre-steps (the parent holds the host's cargo slots):
+#   dev/fanout/fanout-build.sh <host> --clone <clone> --cwd conn/apps/server -- build-musl-release
+#   dev/fanout/fanout-x.sh --host <host> --cwd /srv/workspace/conn/apps/server <clone> -- \
+#     node tools/release-tarball.mjs --binary target/x86_64-unknown-linux-musl/release/conn-server --out target/release-tarball
+# The step reads the tarball at conn/apps/server/target/release-tarball (or ORBIT_PROOF_STATION_TARBALL), checks its
+# .sha256 sidecar and refuses the pinned archive.
+#
+# Not run on a fan-out clone, and `pending` below, each with its reason: a Station descriptor that is not `effort` or
+# `reasoningEffort` (an ACP provider), and a task whose Instance guard predates the policy record.
+command: task:model-set
+chart: task/model-set
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+batches:
+  web-task-model-set:
+    summary: >-
+      Clean clone with app-dev (app-dev role) and app-prod (app-prod role) enrolled, for one interactive web task whose
+      agent edits and reviews through the scripted provider.
+    budget_seconds: 5400
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-dev: [app-dev]
+            app-prod: [app-prod]
+
+fixtures:
+  # The candidate Station on the proof node, before any Instance exists. `codex-work` is a custom provider instance
+  # whose driver is codex, written into each Station's settings the first time it starts.
+  candidate-station:
+    steps:
+      - candidate_station: {as: station}
+  candidate-station-codex:
+    steps:
+      - candidate_station: {as: station, provider_instances: {codex-work: {driver: codex}}}
+
+  # An interactive web task (restricted Linux copy on app-dev) whose agent and reviewer answer through the scripted
+  # provider. One rule edits the copy for the marker its prompt names (PROOF-EDIT-A to D) and writes the receipt;
+  # the review rule comes first because the reviewer's prompt carries the brief too.
+  scripted-web-task:
+    steps:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - model_stub:
+          as: model
+          rules:
+            - id: review
+              when: "Independently review checked commit (?P<commit>[0-9a-f]{40})"
+              run: |
+                set -eu
+                cd /srv/workspace
+                page=$(git show '{{commit}}:public/orbit-proof.html')
+                grep -q orbit-proof-marker-A <<<"$page"
+                grep -q orbit-proof-marker-B <<<"$page"
+                printf '{"verdict":"approved","commit":"%s","blocking_findings":[],"title":"Add the proof markers","body":"Synthetic proof edit."}' '{{commit}}' | ~/.orbit/orbit-receipt '{{RUN_ID}}'
+            - id: edit
+              when: "PROOF-EDIT-(?P<mark>[A-D])"
+              run: |
+                set -eu
+                cd /srv/workspace
+                mkdir -p public
+                echo '<p>orbit-proof-marker-{{mark}}</p>' >> public/orbit-proof.html
+                git add public/orbit-proof.html
+                git -c user.name='Orbit Proof' -c user.email=proof@orbit.test commit -qm 'Add proof marker {{mark}}'
+                printf '{"candidate_commit":"%s","check_results":[{"command":"grep marker {{mark}}","status":"passed"}],"verification_summary":"Marker {{mark}} is on the proof page."}' "$(git rev-parse HEAD)" | ~/.orbit/orbit-receipt '{{RUN_ID}}'
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${model.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            json:
+              - {path: data.enabled, equals: true}
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: true, task_slots: 2}
+          expect: {status: 200}
+      - task_fixture:
+          as: web
+          project_id: "${proj.id}"
+          title: Proof model selection
+          mode: interactive
+          brief: |
+            **Problem:**
+            - The proof page lacks PROOF-EDIT-A.
+
+            **Expected outcome:**
+            - The private preview serves the proof page with marker A.
+
+            **Guardrails:**
+            - Must hold: only public/orbit-proof.html changes; nothing is pushed or published.
+
+cases:
+  - id: model-set-saves-changes-and-guards-each-role
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 900
+    covers:
+      - "PUT /api/v1/tasks/{task}/models/{role} saves a custom provider instance ID, a tiered model ID and an effort for the implementer, and an omitted effort for the reviewer, with revision 1, source task and the values exactly as sent"
+      - "task_role_models holds one row per task and role; a duplicate submission (same values, any expected_revision) answers 200 with the same record, the same updated_at and the same revision"
+      - "a changed submission with the current expected_revision updates every field and raises the revision; explicit supported efforts (low, medium, high) and an omitted or null effort are each saved"
+      - "a stale expected_revision (an old revision, or 0 once an override exists) with changed values is refused 409 tasks.model_revision_conflict with details.current_revision, and the newer selection stays"
+      - "a missing, negative or non-integer expected_revision, an unknown role, an unknown field, an invalid provider_instance_id, model or effort are refused 422 validation_failed and save nothing"
+      - "an unknown task is refused 404 not_found, a subtask 409 tasks.subtask_lifecycle and an ended (cancelled) task 409 tasks.ended, each saving nothing"
+      - "task:start with an allowed_models list that lacks the task's effective role model is refused 422 validation_failed naming that model: the built-in profile no longer decides the check"
+    summary: >-
+      Save, duplicate, change and stale-edit a task's implementer and reviewer selections, refuse invalid input, an
+      unknown task, a subtask and an ended task, and see task:start judge allowed_models by the effective model.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-model-set-proj}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof model selection}
+      - task_fixture: {as: ending, project_id: "${proj.id}", title: Proof model selection after the end}
+    stages:
+      # Insert: the values are stored exactly as sent.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: codex-work, model: gemini-3-pro-high, effort: high, expected_revision: 0}
+              save: {data.updated_at: first_at}
+              expect:
+                status: 200
+                json:
+                  - {path: data.task_id, equals: "${task.id}"}
+                  - {path: data.role, equals: implementer}
+                  - {path: data.provider_instance_id, equals: codex-work}
+                  - {path: data.model, equals: gemini-3-pro-high}
+                  - {path: data.effort, equals: high}
+                  - {path: data.source, equals: task}
+                  - {path: data.revision, equals: 1}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/reviewer"
+              body: {provider_instance_id: claudeAgent, model: "claude-opus-5-5[1m]", expected_revision: 0}
+              expect:
+                status: 200
+                json:
+                  - {path: data.role, equals: reviewer}
+                  - {path: data.provider_instance_id, equals: claudeAgent}
+                  - {path: data.model, equals: "claude-opus-5-5[1m]"}
+                  - {path: data.effort, is_null: true}
+                  - {path: data.source, equals: task}
+                  - {path: data.revision, equals: 1}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT role, provider, model, effort, revision FROM task_role_models
+                WHERE task_id = ${task.id} ORDER BY role
+              expect:
+                - {path: count, equals: 2}
+                - {path: rows.0.role, equals: implementer}
+                - {path: rows.0.provider, equals: codex-work}
+                - {path: rows.0.model, equals: gemini-3-pro-high}
+                - {path: rows.0.effort, equals: high}
+                - {path: rows.0.revision, equals: 1}
+                - {path: rows.1.role, equals: reviewer}
+                - {path: rows.1.model, equals: "claude-opus-5-5[1m]"}
+                - {path: rows.1.effort, is_null: true}
+                - {path: rows.1.revision, equals: 1}
+      # Duplicate submission: the same record comes back, with the same updated_at and revision.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: codex-work, model: gemini-3-pro-high, effort: high, expected_revision: 0}
+              expect:
+                status: 200
+                json:
+                  - {path: data.model, equals: gemini-3-pro-high}
+                  - {path: data.revision, equals: 1}
+                  - {path: data.updated_at, equals: "${first_at}"}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: codex-work, model: gemini-3-pro-high, effort: high, expected_revision: 1}
+              expect:
+                status: 200
+                json:
+                  - {path: data.revision, equals: 1}
+                  - {path: data.updated_at, equals: "${first_at}"}
+        expect:
+          - sqlite_facts:
+              query: "SELECT revision FROM task_role_models WHERE task_id = ${task.id} AND role = 'implementer'"
+              expect:
+                - {path: count, equals: 1}
+                - {path: rows.0.revision, equals: 1}
+      # Change: every field updates together, and each effort value is saved as sent.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: low, expected_revision: 1}
+              expect:
+                status: 200
+                json:
+                  - {path: data.provider_instance_id, equals: claudeAgent}
+                  - {path: data.model, equals: claude-sonnet-5-5}
+                  - {path: data.effort, equals: low}
+                  - {path: data.revision, equals: 2}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: medium, expected_revision: 2}
+              expect: {status: 200, json: [{path: data.effort, equals: medium}, {path: data.revision, equals: 3}]}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: high, expected_revision: 3}
+              expect: {status: 200, json: [{path: data.effort, equals: high}, {path: data.revision, equals: 4}]}
+          # An omitted effort clears it: the Station uses the model's own default and no effort option is sent.
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, expected_revision: 4}
+              expect: {status: 200, json: [{path: data.effort, is_null: true}, {path: data.revision, equals: 5}]}
+          # An explicit null is the same selection: a duplicate, not a change.
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: null, expected_revision: 5}
+              expect: {status: 200, json: [{path: data.effort, is_null: true}, {path: data.revision, equals: 5}]}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT provider, model, effort, revision FROM task_role_models
+                WHERE task_id = ${task.id} AND role = 'implementer'
+              expect:
+                - {path: rows.0.provider, equals: claudeAgent}
+                - {path: rows.0.model, equals: claude-sonnet-5-5}
+                - {path: rows.0.effort, is_null: true}
+                - {path: rows.0.revision, equals: 5}
+      # Stale edits: a completed newer selection is never overwritten.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: high, expected_revision: 4}
+              expect:
+                status: 409
+                code: tasks.model_revision_conflict
+                request: none
+                json:
+                  - {path: error.details.current_revision, equals: 5}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: high, expected_revision: 0}
+              expect:
+                status: 409
+                code: tasks.model_revision_conflict
+                request: none
+                json:
+                  - {path: error.details.current_revision, equals: 5}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT model, effort, revision FROM task_role_models
+                WHERE task_id = ${task.id} AND role = 'implementer'
+              expect:
+                - {path: rows.0.model, equals: claude-sonnet-5-5}
+                - {path: rows.0.effort, is_null: true}
+                - {path: rows.0.revision, equals: 5}
+      # Invalid input and unknown tasks save nothing.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, expected_revision: -1}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, expected_revision: "5"}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/planner"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, expected_revision: 0}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, expected_revision: 5, temperature: 1}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: "-bad", model: claude-opus-5-5, expected_revision: 5}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body:
+                provider_instance_id: "a0123456789012345678901234567890123456789012345678901234567890123"
+                model: claude-opus-5-5
+                expected_revision: 5
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: "claude opus", expected_revision: 5}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: "", expected_revision: 5}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: "very high", expected_revision: 5}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: "", expected_revision: 5}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PUT
+              path: tasks/999999999/models/implementer
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, expected_revision: 0}
+              expect: {status: 404, code: not_found, request: none}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT role, model, revision FROM task_role_models WHERE task_id = ${task.id} ORDER BY role
+              expect:
+                - {path: count, equals: 2}
+                - {path: rows.0.model, equals: claude-sonnet-5-5}
+                - {path: rows.0.revision, equals: 5}
+                - {path: rows.1.model, equals: "claude-opus-5-5[1m]"}
+                - {path: rows.1.revision, equals: 1}
+      # The start policy is judged by the task's effective role models, not by the built-in profile: the allowed list
+      # holds the built-in model (claude-opus-5-5), which the implementer's own claude-sonnet-5-5 is not in.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${task.id}/start"
+              body: {allowed_models: [claude-opus-5-5]}
+              expect:
+                status: 422
+                code: validation_failed
+                request: none
+                json:
+                  - {path: error.message, matches: "allowed_models must include the task role model (claude-sonnet-5-5|claude-opus-5-5\\[1m\\])"}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      # A subtask has no agents of its own.
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body: {project_id: "${proj.id}", title: Proof model parent, brief: Parent of a disposable subtask.}
+              save: {data.id: parent_id}
+              expect: {status: 201, request: none}
+          - api:
+              method: POST
+              path: tasks
+              body: {parent_id: "${parent_id}", title: Proof model subtask, brief: A subtask takes no model of its own.}
+              save: {data.id: subtask_id}
+              expect: {status: 201, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${subtask_id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, expected_revision: 0}
+              expect: {status: 409, code: tasks.subtask_lifecycle, request: none}
+        expect:
+          - sqlite_facts:
+              query: "SELECT COUNT(*) AS n FROM task_role_models WHERE task_id = ${subtask_id}"
+              expect: [{path: rows.0.n, equals: 0}]
+          - api:
+              method: DELETE
+              path: "tasks/${subtask_id}"
+              expect: {status: 200, request: none}
+      # An ended task takes no change.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${ending.id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+          - api:
+              method: PUT
+              path: "tasks/${ending.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, expected_revision: 0}
+              expect: {status: 409, code: tasks.ended, request: none}
+        expect:
+          - sqlite_facts:
+              query: "SELECT COUNT(*) AS n FROM task_role_models WHERE task_id = ${ending.id}"
+              expect: [{path: rows.0.n, equals: 0}]
+
+  - id: model-set-refuses-callers-without-gateway-access
+    batch: no-grant
+    exclusive: true
+    covers:
+      - "PUT /api/v1/tasks/{task}/models/{role} from app-prod without Gateway access refuses 403 node_access.required"
+      - "MCP task-model-set from app-prod without Gateway access refuses 403 node_access.required"
+      - "the refusals start no Operation and save no selection for the task"
+    summary: Verify task:model-set refuses a caller without Gateway access over HTTP and MCP, with no Operation and nothing saved.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-model-set-auth}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof model selection access}
+    act:
+      - api:
+          method: PUT
+          path: "tasks/${task.id}/models/implementer"
+          as: app-prod
+          body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: high, expected_revision: 0}
+          expect:
+            status: 403
+            code: node_access.required
+            request: none
+            json:
+              - {path: data, absent: true}
+      - api:
+          method: POST
+          path: /mcp
+          as: app-prod
+          body:
+            jsonrpc: "2.0"
+            id: 1
+            method: tools/call
+            params:
+              name: task-model-set
+              arguments:
+                task: "${task.id}"
+                role: implementer
+                provider_instance_id: claudeAgent
+                model: claude-opus-5-5
+                effort: high
+                expected_revision: 0
+          expect:
+            status: 403
+            code: node_access.required
+            request: none
+            json:
+              - {path: result, absent: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - sqlite_facts:
+          query: "SELECT COUNT(*) AS n FROM task_role_models WHERE task_id = ${task.id}"
+          expect: [{path: rows.0.n, equals: 0}]
+
+  - id: project-default-and-task-override-precedence-in-records
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 900
+    covers:
+      - "project:show returns each role's effective selection (the top-level task_models field) with source default (the built-in profile: claudeAgent claude-opus-5-5, effort medium for the implementer and high for the reviewer) until the Project sets task_models"
+      - "project:update with the top-level task_models field saves a role's provider instance, model and effort in task_project_role_models; a partial object changes only the roles it names and updates the existing row; null clears a role back to the built-in default"
+      - "an invalid task_models role, model or effort is refused 422 validation_failed and changes nothing"
+      - "a task's own selection answers source task and leaves the Project's default untouched"
+    summary: >-
+      Read the built-in role defaults, set, partly change and clear the Project's task_models, refuse invalid input, and
+      see a task's own selection leave the Project default alone.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-model-set-defaults}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof Project default}
+    stages:
+      - act:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_models.implementer.source, equals: default}
+                  - {path: data.task_models.implementer.provider_instance_id, equals: claudeAgent}
+                  - {path: data.task_models.implementer.model, equals: claude-opus-5-5}
+                  - {path: data.task_models.implementer.effort, equals: medium}
+                  - {path: data.task_models.reviewer.source, equals: default}
+                  - {path: data.task_models.reviewer.model, equals: claude-opus-5-5}
+                  - {path: data.task_models.reviewer.effort, equals: high}
+        expect: []
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body:
+                task_models:
+                  implementer: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: low}
+                  reviewer: {provider_instance_id: codex-work, model: "claude-opus-5-5[1m]"}
+              expect: {status: 200, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_models.implementer.source, equals: project}
+                  - {path: data.task_models.implementer.provider_instance_id, equals: claudeAgent}
+                  - {path: data.task_models.implementer.model, equals: claude-sonnet-5-5}
+                  - {path: data.task_models.implementer.effort, equals: low}
+                  - {path: data.task_models.reviewer.source, equals: project}
+                  - {path: data.task_models.reviewer.provider_instance_id, equals: codex-work}
+                  - {path: data.task_models.reviewer.model, equals: "claude-opus-5-5[1m]"}
+                  - {path: data.task_models.reviewer.effort, is_null: true}
+          - sqlite_facts:
+              query: "SELECT role FROM task_project_role_models ORDER BY role"
+              expect: [{path: count, equals: 2}]
+      # A partial object changes only the named role, and updates its row in place.
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body:
+                task_models:
+                  implementer: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: high}
+              expect: {status: 200, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_models.implementer.model, equals: claude-opus-5-5}
+                  - {path: data.task_models.implementer.effort, equals: high}
+                  - {path: data.task_models.implementer.source, equals: project}
+                  - {path: data.task_models.reviewer.provider_instance_id, equals: codex-work}
+                  - {path: data.task_models.reviewer.model, equals: "claude-opus-5-5[1m]"}
+          - sqlite_facts:
+              query: "SELECT role FROM task_project_role_models ORDER BY role"
+              expect: [{path: count, equals: 2}]
+      # Invalid input changes nothing.
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_models: {planner: {provider_instance_id: claudeAgent, model: claude-opus-5-5}}}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_models: {implementer: {provider_instance_id: claudeAgent, model: "claude opus"}}}
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_models: {reviewer: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: ""}}}
+              expect: {status: 422, code: validation_failed, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_models.implementer.model, equals: claude-opus-5-5}
+                  - {path: data.task_models.reviewer.model, equals: "claude-opus-5-5[1m]"}
+      # A task's own selection beats the Project default and leaves it alone.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${task.id}/models/reviewer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: medium, expected_revision: 0}
+              expect:
+                status: 200
+                json:
+                  - {path: data.source, equals: task}
+                  - {path: data.model, equals: claude-sonnet-5-5}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_models.reviewer.source, equals: project}
+                  - {path: data.task_models.reviewer.provider_instance_id, equals: codex-work}
+                  - {path: data.task_models.reviewer.model, equals: "claude-opus-5-5[1m]"}
+      # null clears a role back to the built-in default; the other role stays.
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body: {task_models: {reviewer: null}}
+              expect: {status: 200, request: none}
+        expect:
+          - api:
+              method: GET
+              path: "projects/${proj.slug}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.task_models.reviewer.source, equals: default}
+                  - {path: data.task_models.reviewer.provider_instance_id, equals: claudeAgent}
+                  - {path: data.task_models.reviewer.model, equals: claude-opus-5-5}
+                  - {path: data.task_models.reviewer.effort, equals: high}
+                  - {path: data.task_models.implementer.source, equals: project}
+                  - {path: data.task_models.implementer.model, equals: claude-opus-5-5}
+          - sqlite_facts:
+              query: "SELECT role FROM task_project_role_models"
+              expect: [{path: count, equals: 1}, {path: rows.0.role, equals: implementer}]
+
+  - id: changed-role-models-reach-the-next-relay-request-and-earlier-turns-stay
+    batch: web-task-model-set
+    exclusive: true
+    timeout: 5400
+    covers:
+      - "the first turn of a task whose Project sets an implementer default (claude-sonnet-5-5, low) is frozen with that default: Hub's task_agent_turns row (state accepted) and the scripted provider's request both show claudeAgent, claude-sonnet-5-5 and effort low, and the agent's launch selection is the same"
+      - "PUT /tasks/{task}/models/implementer after turn one changes only the NEXT turn: the second turn reaches the provider as claude-opus-5-5 with effort high (the Station's translation of the neutral effort), while the first turn's record, its created_at and the agent's launch selection are unchanged"
+      - "the task's own selection beats a Project default changed afterwards: the third turn still reaches the provider as claude-opus-5-5 with effort high"
+      - "an omitted effort sends no effort option: the fourth turn reaches the provider as claude-sonnet-5-5 with no effort, and the choice made before a Gateway restart still decides it after the restart"
+      - "a repeated submission after the restart answers 200 with the same record and revision"
+      - "the reviewer's own selection (claude-sonnet-5-5, medium) set after the implementer's turns reaches the reviewer's request at Finish, while the implementer's recorded turns stay as they were"
+      - "against the built-in profile this fails: the first turn would reach the provider as claude-opus-5-5 with effort medium"
+    summary: >-
+      Run an interactive web task through four implementer turns and a review while the implementer selection changes,
+      the Project default changes and the Gateway restarts, and compare Hub's per-turn records with what the scripted
+      provider received each time.
+    setup:
+      - use: candidate-station
+      - use: scripted-web-task
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body:
+            task_models:
+              implementer: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: low}
+          expect: {status: 200}
+    stages:
+      # Turn 1: the Project default applies (no task selection yet).
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              save: {operation.result.instance_id: copy_id}
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              save: {data.interactive.agent.thread_id: thread}
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 1}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT a.role, t.provider, t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 1}
+                - {path: rows.0.role, equals: implementer}
+                - {path: rows.0.provider, equals: claudeAgent}
+                - {path: rows.0.model, equals: claude-sonnet-5-5}
+                - {path: rows.0.effort, equals: low}
+                - {path: rows.0.state, equals: accepted}
+          - sqlite_facts:
+              query: "SELECT role, provider, model, effort FROM task_agents WHERE task_id = ${web.id} ORDER BY role"
+              expect:
+                - {path: count, equals: 1}
+                - {path: rows.0.provider, equals: claudeAgent}
+                - {path: rows.0.model, equals: claude-sonnet-5-5}
+                - {path: rows.0.effort, equals: low}
+          - api:
+              method: GET
+              path: "tasks/${web.id}/agents"
+              save: {data.0.turns.0.created_at: first_turn_at}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.turns, len: 1}
+                  - {path: data.0.turns.0.provider_instance_id, equals: claudeAgent}
+                  - {path: data.0.turns.0.model, equals: claude-sonnet-5-5}
+                  - {path: data.0.turns.0.effort, equals: low}
+                  - {path: data.0.turns.0.state, equals: accepted}
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "low", "model": "claude-sonnet-5-5", "rule": "edit"}]}'
+      # Turn 2: a task selection made after turn one applies to the next turn only.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: high, expected_revision: 0}
+              expect:
+                status: 200
+                json:
+                  - {path: data.source, equals: task}
+                  - {path: data.revision, equals: 1}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."
+                request_id: 1b0c6f0e-6f6c-4d27-9d57-5a2f3c9a7b01
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.thread_id, equals: "${thread}"}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 2}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT t.provider, t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 2}
+                - {path: rows.0.model, equals: claude-sonnet-5-5}
+                - {path: rows.0.effort, equals: low}
+                - {path: rows.1.provider, equals: claudeAgent}
+                - {path: rows.1.model, equals: claude-opus-5-5}
+                - {path: rows.1.effort, equals: high}
+                - {path: rows.1.state, equals: accepted}
+          # The agent's launch selection and turn one's record stay as they were.
+          - sqlite_facts:
+              query: "SELECT provider, model, effort FROM task_agents WHERE task_id = ${web.id}"
+              expect:
+                - {path: rows.0.model, equals: claude-sonnet-5-5}
+                - {path: rows.0.effort, equals: low}
+          - api:
+              method: GET
+              path: "tasks/${web.id}/agents"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.turns, len: 2}
+                  - {path: data.0.turns.0.model, equals: claude-sonnet-5-5}
+                  - {path: data.0.turns.0.effort, equals: low}
+                  - {path: data.0.turns.0.created_at, equals: "${first_turn_at}"}
+                  - {path: data.0.turns.1.model, equals: claude-opus-5-5}
+                  - {path: data.0.turns.1.effort, equals: high}
+                  - {path: data.0.turns.1.state, equals: accepted}
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "low", "model": "claude-sonnet-5-5", "rule": "edit"}, {"effort": "high", "model": "claude-opus-5-5", "rule": "edit"}]}'
+      # Turn 3: the task's selection beats a Project default changed afterwards.
+      - act:
+          - api:
+              method: PATCH
+              path: "projects/${proj.slug}"
+              body:
+                task_models:
+                  implementer: {provider_instance_id: claudeAgent, model: claude-haiku-5-5, effort: low}
+              expect: {status: 200}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-C: add marker C beside marker B on the proof page."
+                request_id: 1b0c6f0e-6f6c-4d27-9d57-5a2f3c9a7b02
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 3}
+        expect:
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "low", "model": "claude-sonnet-5-5", "rule": "edit"}, {"effort": "high", "model": "claude-opus-5-5", "rule": "edit"}, {"effort": "high", "model": "claude-opus-5-5", "rule": "edit"}]}'
+      # Turn 4: an omitted effort, chosen before a Gateway restart, decides the turn after it.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, expected_revision: 1}
+              expect:
+                status: 200
+                json:
+                  - {path: data.model, equals: claude-sonnet-5-5}
+                  - {path: data.effort, is_null: true}
+                  - {path: data.revision, equals: 2}
+          - node_sh:
+              on: gateway
+              timeout: 150
+              cmd: |
+                systemctl restart orbit-gateway.service
+                for attempt in $(seq 1 120); do
+                  for address in 127.0.0.1 $(hostname -I); do
+                    curl -s -o /dev/null --max-time 2 --noproxy '*' "http://$address:8080/" && exit 0
+                  done
+                  sleep 1
+                done
+                exit 1
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 120
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 3}
+          # A repeated submission after the restart: the same record, the same revision.
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, expected_revision: 1}
+              expect:
+                status: 200
+                json:
+                  - {path: data.revision, equals: 2}
+                  - {path: data.effort, is_null: true}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-D: add marker D beside marker C on the proof page."
+                request_id: 1b0c6f0e-6f6c-4d27-9d57-5a2f3c9a7b03
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              save: {data.interactive.candidate_commit: commit_d}
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 4}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT t.provider, t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 4}
+                - {path: rows.0.model, equals: claude-sonnet-5-5}
+                - {path: rows.0.effort, equals: low}
+                - {path: rows.1.model, equals: claude-opus-5-5}
+                - {path: rows.1.effort, equals: high}
+                - {path: rows.2.model, equals: claude-opus-5-5}
+                - {path: rows.2.effort, equals: high}
+                - {path: rows.3.model, equals: claude-sonnet-5-5}
+                - {path: rows.3.effort, is_null: true}
+                - {path: rows.3.state, equals: accepted}
+          - sqlite_facts:
+              query: "SELECT model, effort FROM task_agents WHERE task_id = ${web.id}"
+              expect:
+                - {path: rows.0.model, equals: claude-sonnet-5-5}
+                - {path: rows.0.effort, equals: low}
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "low", "model": "claude-sonnet-5-5", "rule": "edit"}, {"effort": "high", "model": "claude-opus-5-5", "rule": "edit"}, {"effort": "high", "model": "claude-opus-5-5", "rule": "edit"}, {"effort": null, "model": "claude-sonnet-5-5", "rule": "edit"}]}'
+      # The reviewer's own selection reaches its request at Finish; the implementer's turns stay as they were.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/reviewer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: medium, expected_revision: 0}
+              expect:
+                status: 200
+                json:
+                  - {path: data.role, equals: reviewer}
+                  - {path: data.revision, equals: 1}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/finish"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.candidate_commit, equals: "${commit_d}"}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 1500
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: waiting_for_review}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT a.role, t.provider, t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 5}
+                - {path: rows.0.model, equals: claude-sonnet-5-5}
+                - {path: rows.0.effort, equals: low}
+                - {path: rows.1.model, equals: claude-opus-5-5}
+                - {path: rows.2.model, equals: claude-opus-5-5}
+                - {path: rows.3.model, equals: claude-sonnet-5-5}
+                - {path: rows.3.effort, is_null: true}
+                - {path: rows.4.role, equals: reviewer}
+                - {path: rows.4.provider, equals: claudeAgent}
+                - {path: rows.4.model, equals: claude-sonnet-5-5}
+                - {path: rows.4.effort, equals: medium}
+                - {path: rows.4.state, equals: accepted}
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "low", "model": "claude-sonnet-5-5", "rule": "edit"}, {"effort": "high", "model": "claude-opus-5-5", "rule": "edit"}, {"effort": "high", "model": "claude-opus-5-5", "rule": "edit"}, {"effort": null, "model": "claude-sonnet-5-5", "rule": "edit"}, {"effort": "medium", "model": "claude-sonnet-5-5", "rule": "review"}]}'
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/requests'
+              contains: ['"hits": {"edit": 4, "review": 1}']
+
+  - id: unavailable-model-and-effort-are-refused-visibly-and-the-corrected-choice-is-resent
+    batch: web-task-model-set
+    exclusive: true
+    timeout: 5400
+    covers:
+      - "a task selection the Station does not offer (an unknown provider instance and model, with no effort) is refused visibly: the task keeps running and needs attention turn_failed with a message that begins model_refused, and the scripted provider receives no new call (no fallback, no substitute): a model is validated even when no effort is sent"
+      - "a model the Station offers with an effort it does not advertise is refused visibly the same way with effort_refused, again with no new provider call"
+      - "the refused request keeps one turn row (state refused) that holds the selection it was sent with; the accepted turn's row and the agent's launch selection are unchanged"
+      - "the interactive retry after a refusal sends the SAME request_id and the original prompt: the refused row is resolved again to the corrected selection, goes back through pending to accepted, and no second row appears for it"
+      - "a replay of the accepted request_id after yet another change answers deduplicated, sends no provider call and keeps the accepted row's frozen selection"
+    summary: >-
+      Start a task on the built-in profile, set an unavailable model, then an unavailable effort, see each refused with
+      no provider call, then set a supported choice, resend the same request and see it reach the provider with it.
+    setup:
+      - use: candidate-station
+      - use: scripted-web-task
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 1}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT t.provider, t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 1}
+                - {path: rows.0.provider, equals: claudeAgent}
+                - {path: rows.0.model, equals: claude-opus-5-5}
+                - {path: rows.0.effort, equals: medium}
+                - {path: rows.0.state, equals: accepted}
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}]}'
+      # An unavailable model, sent without an effort: Hub saves it (it cannot see what the Station offers), the Station
+      # refuses it. The request is refused, so its row says so.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: proof-absent-instance, model: proof-unavailable-model, expected_revision: 0}
+              expect:
+                status: 200
+                json:
+                  - {path: data.provider_instance_id, equals: proof-absent-instance}
+                  - {path: data.model, equals: proof-unavailable-model}
+                  - {path: data.effort, is_null: true}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."
+                request_id: 4c1d8e55-3a39-4e60-8a0e-6f6b1c2d9e01
+              expect: {status: 202}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 600
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: turn_failed}
+                  - {path: data.attention.message, matches: "^model_refused [^\\s][^\\x00-\\x1f\\x7f]*$"}
+        expect:
+          # No fallback: the provider saw only turn one.
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}]}'
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/requests'
+              contains: ['"hits": {"edit": 1, "review": 0}']
+          - sqlite_facts:
+              query: >-
+                SELECT t.provider, t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 2}
+                - {path: rows.0.model, equals: claude-opus-5-5}
+                - {path: rows.0.state, equals: accepted}
+                - {path: rows.1.provider, equals: proof-absent-instance}
+                - {path: rows.1.model, equals: proof-unavailable-model}
+                - {path: rows.1.effort, is_null: true}
+                - {path: rows.1.state, equals: refused}
+          - api:
+              method: GET
+              path: "tasks/${web.id}/agents"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.turns, len: 2}
+                  - {path: data.0.turns.0.state, equals: accepted}
+                  - {path: data.0.turns.1.model, equals: proof-unavailable-model}
+                  - {path: data.0.turns.1.state, equals: refused}
+          # The agent's launch selection is not rewritten by a refused change.
+          - sqlite_facts:
+              query: "SELECT provider, model, effort FROM task_agents WHERE task_id = ${web.id}"
+              expect:
+                - {path: rows.0.provider, equals: claudeAgent}
+                - {path: rows.0.model, equals: claude-opus-5-5}
+                - {path: rows.0.effort, equals: medium}
+      # An unavailable effort for a model the Station offers. The retry keeps the request_id and the prompt, so the
+      # refused row is resolved again to this selection and is refused again: still one row for the request.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: proof-absent-effort, expected_revision: 1}
+              expect:
+                status: 200
+                json:
+                  - {path: data.effort, equals: proof-absent-effort}
+                  - {path: data.revision, equals: 2}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."
+                request_id: 4c1d8e55-3a39-4e60-8a0e-6f6b1c2d9e01
+              expect: {status: 202}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 600
+              expect:
+                status: 200
+                json:
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: turn_failed}
+                  - {path: data.attention.message, matches: "^effort_refused [^\\s][^\\x00-\\x1f\\x7f]*$"}
+        expect:
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}]}'
+          - sqlite_facts:
+              query: >-
+                SELECT t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 2}
+                - {path: rows.0.state, equals: accepted}
+                - {path: rows.1.model, equals: claude-sonnet-5-5}
+                - {path: rows.1.effort, equals: proof-absent-effort}
+                - {path: rows.1.state, equals: refused}
+      # The corrected choice and the same request: the refused row is resolved again and the Station accepts it. The
+      # thread is still on its last accepted selection (opus), so the change is sent again with the prompt.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: low, expected_revision: 2}
+              expect:
+                status: 200
+                json:
+                  - {path: data.model, equals: claude-sonnet-5-5}
+                  - {path: data.effort, equals: low}
+                  - {path: data.revision, equals: 3}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."
+                request_id: 4c1d8e55-3a39-4e60-8a0e-6f6b1c2d9e01
+              expect: {status: 202}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 2}
+                  - {path: data.needs_attention, equals: false}
+                  - {path: data.attention, is_null: true}
+        expect:
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}, {"effort": "low", "model": "claude-sonnet-5-5", "rule": "edit"}]}'
+          - sqlite_facts:
+              query: >-
+                SELECT t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 2}
+                - {path: rows.0.model, equals: claude-opus-5-5}
+                - {path: rows.0.state, equals: accepted}
+                - {path: rows.1.model, equals: claude-sonnet-5-5}
+                - {path: rows.1.effort, equals: low}
+                - {path: rows.1.state, equals: accepted}
+      # A replay of the accepted request after another change: deduplicated, no provider call, the row stays frozen.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: high, expected_revision: 3}
+              expect: {status: 200, json: [{path: data.revision, equals: 4}]}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."
+                request_id: 4c1d8e55-3a39-4e60-8a0e-6f6b1c2d9e01
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.deduplicated, equals: true}
+        expect:
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}, {"effort": "low", "model": "claude-sonnet-5-5", "rule": "edit"}]}'
+          - sqlite_facts:
+              query: >-
+                SELECT t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 2}
+                - {path: rows.1.model, equals: claude-sonnet-5-5}
+                - {path: rows.1.effort, equals: low}
+                - {path: rows.1.state, equals: accepted}
+
+  - id: custom-codex-driver-instance-effort-reaches-the-provider
+    batch: web-task-model-set
+    exclusive: true
+    timeout: 5400
+    covers:
+      - "a task selection naming a custom instance ID whose driver is codex (codex-work, defined in the candidate Station's settings) is frozen as that exact instance ID, model and effort in Hub's turn record, and the Station accepts it (state accepted)"
+      - "the scripted provider's Responses request shows the model and reasoning.effort the Station translated from the neutral effort, keyed on the instance's driver rather than its ID"
+    summary: >-
+      Set a custom codex-driver instance ID with effort high for the implementer, run a turn, and compare Hub's record
+      with the model and reasoning effort the scripted provider received. The scripted provider records the Responses
+      request and gives no answer, so the case does not wait for the turn to finish.
+    setup:
+      - use: candidate-station-codex
+      - use: scripted-web-task
+      - api:
+          method: PUT
+          path: "tasks/${web.id}/models/implementer"
+          body: {provider_instance_id: codex-work, model: gpt-5.5, effort: high, expected_revision: 0}
+          expect: {status: 200}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}/agents"
+              until_seconds: 900
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.turns.0.provider_instance_id, equals: codex-work}
+                  - {path: data.0.turns.0.state, equals: accepted}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT t.provider, t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: rows.0.provider, equals: codex-work}
+                - {path: rows.0.model, equals: gpt-5.5}
+                - {path: rows.0.effort, equals: high}
+                - {path: rows.0.state, equals: accepted}
+          # The Responses request leaves the codex app-server a moment after the Station accepts the turn.
+          - node_sh:
+              on: gateway
+              timeout: 150
+              cmd: |
+                for attempt in $(seq 1 120); do
+                  calls=$(curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models') || calls=
+                  case "$calls" in *'"rule": "responses"'*) printf '%s\n' "$calls"; exit 0 ;; esac
+                  sleep 1
+                done
+                printf '%s\n' "$calls"
+                exit 1
+              contains:
+                - '"effort": "high", "model": "gpt-5.5", "rule": "responses"'
+
+  - id: an-old-station-is-refused-visibly-and-nothing-is-substituted
+    batch: web-task-model-set
+    exclusive: true
+    timeout: 3600
+    covers:
+      - "on the pinned Station (conn-server-v0.7.3, which a task copy installs and which does not apply the neutral effort) the built-in implementer selection (claudeAgent, claude-opus-5-5, effort medium) is refused visibly: the task keeps running and needs attention turn_failed with a message that begins effort_refused and ends Update the Conn Server."
+      - "nothing is substituted: the scripted provider receives no call, and Hub's turn row is refused, not accepted"
+    summary: >-
+      Start a task on the pinned Station, with no candidate build, and see the effort refusal that names the update, with
+      no model call and no substitute.
+    setup:
+      - use: scripted-web-task
+    act:
+      - api:
+          method: POST
+          path: "tasks/${web.id}/start"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+      - api:
+          method: GET
+          path: "tasks/${web.id}"
+          until_seconds: 900
+          expect:
+            status: 200
+            json:
+              - {path: data.status, equals: running}
+              - {path: data.needs_attention, equals: true}
+              - {path: data.attention.reason, equals: turn_failed}
+              - {path: data.attention.message, matches: "^effort_refused .*Update the Conn Server\\.$"}
+    expect:
+      - node_sh:
+          on: gateway
+          cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+          contains: ['{"calls": []}']
+      - node_sh:
+          on: gateway
+          cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/requests'
+          contains: ['"hits": {"edit": 0, "review": 0}']
+      - sqlite_facts:
+          query: >-
+            SELECT t.provider, t.model, t.effort, t.state FROM task_agent_turns t
+            JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+          expect:
+            - {path: count, equals: 1}
+            - {path: rows.0.model, equals: claude-opus-5-5}
+            - {path: rows.0.effort, equals: medium}
+            - {path: rows.0.state, equals: refused}
+
+  - id: default-policy-guard-is-reconciled-at-dispatch-with-the-frozen-model
+    batch: web-task-model-set
+    exclusive: true
+    timeout: 5400
+    covers:
+      - "a task started with no allowed_models runs under the default model guard (the effective role models at start, claude-opus-5-5)"
+      - "PUT /tasks/{task}/models/implementer with claude-sonnet-5-5, outside that guard, answers 200: task:model-set does not write the guard and does not refuse a default-policy task"
+      - "the next turn's dispatch reconciles the guard with the frozen model: the turn reaches the provider as claude-sonnet-5-5 with effort low, and Hub records it accepted"
+    summary: >-
+      Start a task on the default model guard, set a model outside it, and see the next turn pass the guard and reach the
+      provider with that model.
+    setup:
+      - use: candidate-station
+      - use: scripted-web-task
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 1}
+        expect:
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}]}'
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: low, expected_revision: 0}
+              expect:
+                status: 200
+                json:
+                  - {path: data.model, equals: claude-sonnet-5-5}
+                  - {path: data.source, equals: task}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."
+                request_id: 5d2e9f66-4b4a-4f71-9b1f-7a7c2d3eaf01
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 2}
+                  - {path: data.needs_attention, equals: false}
+        expect:
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}, {"effort": "low", "model": "claude-sonnet-5-5", "rule": "edit"}]}'
+          - sqlite_facts:
+              query: >-
+                SELECT t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 2}
+                - {path: rows.0.model, equals: claude-opus-5-5}
+                - {path: rows.0.state, equals: accepted}
+                - {path: rows.1.model, equals: claude-sonnet-5-5}
+                - {path: rows.1.effort, equals: low}
+                - {path: rows.1.state, equals: accepted}
+
+  - id: requested-allowed-models-are-never-widened-by-a-model-change
+    batch: web-task-model-set
+    exclusive: true
+    timeout: 5400
+    covers:
+      - "a task started with allowed_models [claude-opus-5-5] runs under that requested allowlist"
+      - "PUT /tasks/{task}/models/{role} with a model outside the allowlist (claude-sonnet-5-5) is refused 422 tasks.model_not_allowed for the implementer and for the reviewer, saves nothing and does not change the guard"
+      - "a model inside the allowlist is saved, and the next turn reaches the provider with it: the allowlist was neither widened nor narrowed"
+    summary: >-
+      Start a task under a requested allowed_models list, see a model outside it refused and a model inside it taken, and
+      see the next turn reach the provider with the inside model.
+    setup:
+      - use: candidate-station
+      - use: scripted-web-task
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              body: {allowed_models: [claude-opus-5-5]}
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 1}
+        expect:
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}]}'
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: low, expected_revision: 0}
+              expect: {status: 422, code: tasks.model_not_allowed, request: none}
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/reviewer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: low, expected_revision: 0}
+              expect: {status: 422, code: tasks.model_not_allowed, request: none}
+        expect:
+          - sqlite_facts:
+              query: "SELECT COUNT(*) AS n FROM task_role_models WHERE task_id = ${web.id}"
+              expect: [{path: rows.0.n, equals: 0}]
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: high, expected_revision: 0}
+              expect:
+                status: 200
+                json:
+                  - {path: data.model, equals: claude-opus-5-5}
+                  - {path: data.effort, equals: high}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/turns"
+              body:
+                prompt: "PROOF-EDIT-B: add marker B beside marker A on the proof page."
+                request_id: 5d2e9f66-4b4a-4f71-9b1f-7a7c2d3eaf02
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 2}
+        expect:
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}, {"effort": "high", "model": "claude-opus-5-5", "rule": "edit"}]}'
+          - sqlite_facts:
+              query: >-
+                SELECT t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 2}
+                - {path: rows.1.model, equals: claude-opus-5-5}
+                - {path: rows.1.effort, equals: high}
+                - {path: rows.1.state, equals: accepted}
+
+  - id: advertised-effort-descriptor-of-an-acp-provider-reaches-the-provider
+    batch: web-task-model-set
+    exclusive: true
+    timeout: 5400
+    pending: "not run: needs a provider instance whose advertised reasoning select is `thought_level` (Antigravity or Grok, the ACP drivers) and an ACP agent on the task copy that answers its session. The Station offers those drivers only with the vendor's CLI (`agy`, `grok`) installed and enabled, and no synthetic ACP agent exists in the proof: scripted_model.py speaks Anthropic Messages and records Codex Responses requests only. The Station's translation by the exact advertised descriptor (`effort`, `reasoningEffort`, `thought_level`) and its refusal of an effort that has no descriptor are held by conn-mcp's task_selection tests."
+    covers:
+      - "a task selection on an instance whose advertised effort descriptor is thought_level is translated to that exact descriptor and a tiered model ID is kept verbatim; the provider sees the effort under thought_level"
+      - "a model that advertises no effort descriptor refuses an effort (effort_refused) and takes none when no effort is sent"
+    summary: Set a thought_level provider instance for the implementer and compare Hub's record with the option the ACP agent received.
+    setup:
+      - use: candidate-station
+      - use: scripted-web-task
+      - api:
+          method: PUT
+          path: "tasks/${web.id}/models/implementer"
+          body: {provider_instance_id: antigravity, model: gemini-3-pro-high, effort: low, expected_revision: 0}
+          expect: {status: 200}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}/agents"
+              until_seconds: 900
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.turns.0.model, equals: gemini-3-pro-high}
+                  - {path: data.0.turns.0.state, equals: accepted}
+        expect:
+          - sqlite_facts:
+              query: >-
+                SELECT t.provider, t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: rows.0.provider, equals: antigravity}
+                - {path: rows.0.model, equals: gemini-3-pro-high}
+                - {path: rows.0.effort, equals: low}
+                - {path: rows.0.state, equals: accepted}
+
+  - id: a-guard-of-unknown-origin-fails-closed-and-is-never-widened
+    batch: web-task-model-set
+    exclusive: true
+    timeout: 3600
+    pending: "not run: a guard of unknown origin (task_instances.applied_policy NULL) exists only on a task started before the policy was recorded. A fan-out clone has none, and no proof step writes Gateway rows (sqlite_facts only reads), so the proof cannot age a task into that state. Until one can, the fail-closed rules (422 tasks.model_not_allowed from task:model-set, and a turn_failed `model_not_allowed` at dispatch, never a widened allowlist) are held by ext-tasks' unit tests."
+    covers:
+      - "task:model-set on a task whose Instance guard has an unknown origin refuses a model outside the live allowlist with 422 tasks.model_not_allowed and widens nothing"
+      - "a turn whose frozen model is outside that guard fails visibly (turn_failed, model_not_allowed) with no provider call and no fallback"
+    summary: Refuse a model change and a dispatch outside the live guard of a task whose guard origin is unknown.
+    setup:
+      - use: candidate-station
+      - use: scripted-web-task
+    act:
+      - api:
+          method: POST
+          path: "tasks/${web.id}/start"
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+    expect:
+      - sqlite_facts:
+          query: "SELECT applied_policy FROM task_instances WHERE task_id = ${web.id}"
+          expect: [{path: rows.0.applied_policy, is_null: true}]

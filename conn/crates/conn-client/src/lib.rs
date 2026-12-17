@@ -286,6 +286,7 @@ pub struct Connection {
     no_redirect_http: Arc<std::sync::OnceLock<Result<reqwest::Client, String>>>,
     rt: tokio::runtime::Handle,
     auth_rejected: Arc<AtomicBool>,
+    trust_rejected: Arc<AtomicBool>,
     identity_mismatch: Arc<std::sync::Mutex<Option<String>>>,
     expected_environment: Arc<std::sync::Mutex<Option<String>>>,
     active_transport: Arc<AtomicU8>,
@@ -345,6 +346,7 @@ impl Connection {
         let bearer = Arc::new(RwLock::new(initial_bearer));
         let http = reqwest::Client::new();
         let auth_rejected = Arc::new(AtomicBool::new(false));
+        let trust_rejected = Arc::new(AtomicBool::new(false));
         let identity_mismatch = Arc::new(std::sync::Mutex::new(None));
         let expected_environment = Arc::new(std::sync::Mutex::new(options.expected_environment));
         let active_transport = Arc::new(AtomicU8::new(transport_to_u8(
@@ -359,6 +361,7 @@ impl Connection {
             driver::Guards {
                 stop_on_auth_rejection: options.stop_on_auth_rejection,
                 auth_seen: Arc::clone(&auth_rejected),
+                trust_rejected: Arc::clone(&trust_rejected),
                 expected_environment: Arc::clone(&expected_environment),
                 mismatch: Arc::clone(&identity_mismatch),
                 protocol: options.protocol,
@@ -374,6 +377,7 @@ impl Connection {
             no_redirect_http: Default::default(),
             rt: rt.clone(),
             auth_rejected,
+            trust_rejected,
             identity_mismatch,
             expected_environment,
             active_transport,
@@ -393,6 +397,13 @@ impl Connection {
     #[must_use]
     pub fn auth_rejected(&self) -> bool {
         self.auth_rejected.load(Ordering::Acquire)
+    }
+
+    /// True once a QUIC handshake failed certificate-pin verification (never silently downgraded
+    /// to unpinned WebSocket).
+    #[must_use]
+    pub fn trust_rejected(&self) -> bool {
+        self.trust_rejected.load(Ordering::Acquire)
     }
 
     /// From the next handshake on, send the bearer only to a server whose descriptor names
@@ -1248,6 +1259,17 @@ impl Connection {
         let _ = self.cmd_tx.send(Command::CancelStream(stream_id));
     }
 
+    /// Probes liveness of the active transport (wake, iOS foreground, or network path change)
+    /// without unconditionally tearing down healthy sockets.
+    ///
+    /// When connected: sends one coalesced `Ping` (optionally rebinding QUIC onto a fresh
+    /// ephemeral UDP socket when `rebind_quic` is true) and triggers a 0-backoff reconnect only
+    /// if no server frame arrives within the bounded probe deadline (~1.5 s).
+    /// When disconnected/backing off: clears any negative UDP cache and reconnects immediately.
+    pub fn probe(&self, rebind_quic: bool) {
+        let _ = self.cmd_tx.send(Command::Probe { rebind_quic });
+    }
+
     /// Drops any current WebSocket session or reconnect backoff sleep and reconnects immediately,
     /// preserving subscriptions and stream sequence cursors.
     pub fn reconnect(&self) {
@@ -1351,7 +1373,14 @@ mod tests {
             http_base_url: url::Url::parse(&format!("http://{addr}"))?,
             credential: Credential::Bearer("test-bearer".to_owned()),
         };
-        let (conn, mut events) = Connection::start(config, &tokio::runtime::Handle::current());
+        let (conn, mut events) = Connection::start_with_options(
+            config,
+            &tokio::runtime::Handle::current(),
+            StartOptions {
+                protocol: ProtocolPreference::JsonWsV2,
+                ..StartOptions::default()
+            },
+        );
 
         // Wait for Connected.
         let mut connected = false;
@@ -1525,7 +1554,14 @@ mod tests {
             http_base_url: url::Url::parse(&format!("http://{addr}"))?,
             credential: Credential::Bearer("test-bearer".to_owned()),
         };
-        let (conn, mut events) = Connection::start(config, &tokio::runtime::Handle::current());
+        let (conn, mut events) = Connection::start_with_options(
+            config,
+            &tokio::runtime::Handle::current(),
+            StartOptions {
+                protocol: ProtocolPreference::JsonWsV2,
+                ..StartOptions::default()
+            },
+        );
 
         // Subscribe first time -> acceptBoundedSnapshot=true, no acceptDeferredWork, no afterSequence.
         conn.subscribe_thread("thread-1");
@@ -1813,7 +1849,14 @@ mod tests {
             http_base_url: url::Url::parse(&format!("http://{addr}"))?,
             credential: Credential::Bearer("test-bearer".to_owned()),
         };
-        let (conn, mut events) = Connection::start(config, &tokio::runtime::Handle::current());
+        let (conn, mut events) = Connection::start_with_options(
+            config,
+            &tokio::runtime::Handle::current(),
+            StartOptions {
+                protocol: ProtocolPreference::JsonWsV2,
+                ..StartOptions::default()
+            },
+        );
         conn.subscribe_shell();
 
         assert_eq!(
@@ -2071,5 +2114,360 @@ mod redirect_tests {
         // One call per attempt, all at the start server's redirecting paths.
         let start_calls = start_seen.lock().expect("log").len();
         assert_eq!(start_calls, 1 + 5 * 4 * 2);
+    }
+
+    /// Minimal HTTP + WebSocket test fixture serving `/.well-known/t3/environment` and upgrading
+    /// `/ws` (either binary v3 or JSON v2).
+    async fn spawn_discovery_and_ws_fixture(
+        discovery_body: String,
+        binary_v3: bool,
+        answer_pings: Arc<AtomicBool>,
+        close_first_after_connect: bool,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+    ) {
+        use std::time::Duration;
+
+        use conn_ws::{Exit, FromClient, FromServer, encode_server_frame};
+        use futures::{SinkExt as _, StreamExt as _};
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let ws_accepts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ping_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ws_times = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        let ws_accepts_bg = Arc::clone(&ws_accepts);
+        let ping_count_bg = Arc::clone(&ping_count);
+        let ws_times_bg = Arc::clone(&ws_times);
+
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let discovery_body = discovery_body.clone();
+                let ws_accepts = Arc::clone(&ws_accepts_bg);
+                let ping_count = Arc::clone(&ping_count_bg);
+                let ws_times = Arc::clone(&ws_times_bg);
+                let answer_pings = Arc::clone(&answer_pings);
+                tokio::spawn(async move {
+                    let mut peek_buf = [0u8; 256];
+                    let Ok(n) = tcp.peek(&mut peek_buf).await else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&peek_buf[..n]);
+                    if head.contains("/.well-known/t3/environment") {
+                        let mut drain = Vec::new();
+                        let mut chunk = [0u8; 1024];
+                        while !drain.windows(4).any(|w| w == b"\r\n\r\n") {
+                            match tcp.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => drain.extend_from_slice(&chunk[..read]),
+                            }
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            discovery_body.len(),
+                            discovery_body
+                        );
+                        let _ = tcp.write_all(resp.as_bytes()).await;
+                        let _ = tcp.shutdown().await;
+                        return;
+                    }
+
+                    let accept_idx = ws_accepts.fetch_add(1, Ordering::SeqCst) + 1;
+                    ws_times
+                        .lock()
+                        .expect("times")
+                        .push(std::time::Instant::now());
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tcp).await else {
+                        return;
+                    };
+                    if close_first_after_connect && accept_idx == 1 {
+                        tokio::time::sleep(Duration::from_millis(60)).await;
+                        let _ = ws.close(None).await;
+                        return;
+                    }
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if binary_v3 {
+                            if let Message::Binary(bytes) = msg
+                                && let Ok(frame) = conn_proto::decode_frame_with_limit::<
+                                    conn_proto::ClientFrame,
+                                >(
+                                    &bytes, conn_proto::MAX_WIRE_FRAME_BYTES
+                                )
+                            {
+                                match frame {
+                                    conn_proto::ClientFrame::Ping { nonce } => {
+                                        ping_count.fetch_add(1, Ordering::SeqCst);
+                                        if answer_pings.load(Ordering::Acquire)
+                                            && let Ok(pong) = conn_proto::encode_frame(
+                                                &conn_proto::ServerFrame::Pong { nonce },
+                                            )
+                                        {
+                                            let _ = ws.send(Message::Binary(pong.into())).await;
+                                        }
+                                    }
+                                    conn_proto::ClientFrame::Request(req)
+                                        if req.tag == "test.echo" =>
+                                    {
+                                        let exit = conn_proto::ServerFrame::Exit {
+                                            request_id: req.id,
+                                            exit: conn_proto::RpcExit::Success {
+                                                value_json: br#"{"ok":true}"#.to_vec(),
+                                            },
+                                        };
+                                        if let Ok(raw) = conn_proto::encode_frame(&exit) {
+                                            let _ = ws.send(Message::Binary(raw.into())).await;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        } else if let Message::Text(text) = msg
+                            && let Ok(frames) = conn_ws::decode_client_message(&text)
+                        {
+                            for frame in frames {
+                                match frame {
+                                    FromClient::Ping => {
+                                        ping_count.fetch_add(1, Ordering::SeqCst);
+                                        if answer_pings.load(Ordering::Acquire) {
+                                            let _ = ws
+                                                .send(Message::Text(
+                                                    encode_server_frame(&FromServer::Pong).into(),
+                                                ))
+                                                .await;
+                                        }
+                                    }
+                                    FromClient::Request(req) if req.tag == "test.echo" => {
+                                        let reply = FromServer::Exit {
+                                            request_id: req.id,
+                                            exit: Exit::success(json!({ "ok": true })),
+                                        };
+                                        let _ = ws
+                                            .send(Message::Text(encode_server_frame(&reply).into()))
+                                            .await;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        (addr, ws_accepts, ping_count, ws_times)
+    }
+
+    #[tokio::test]
+    async fn quic_trust_rejection_never_downgrades_to_websocket() {
+        use serde_json::json;
+        use std::time::Duration;
+
+        let discovery = json!({
+            "environmentId": "env-pin-test",
+            "binaryProtocolVersion": 3,
+            "quic": {
+                "port": 3773,
+                "certSha256": "invalid-pin-must-reject",
+                "alpn": "conn-v3"
+            }
+        })
+        .to_string();
+        let (addr, ws_accepts, _, _) =
+            spawn_discovery_and_ws_fixture(discovery, true, Arc::new(AtomicBool::new(true)), false)
+                .await;
+
+        let config = ServerConfig {
+            http_base_url: url::Url::parse(&format!("http://{addr}")).expect("url"),
+            credential: Credential::Bearer("synthetic-bearer".to_owned()),
+        };
+        let (conn, mut events) = Connection::start_with_options(
+            config,
+            &tokio::runtime::Handle::current(),
+            StartOptions {
+                protocol: ProtocolPreference::Auto,
+                ..StartOptions::default()
+            },
+        );
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !conn.trust_rejected() {
+            if let Ok(Some(ClientEvent::Status(ConnectionStatus::Connected))) =
+                tokio::time::timeout(Duration::from_millis(50), events.recv()).await
+            {
+                panic!("trust rejection must NEVER downgrade to WebSocket and connect");
+            }
+        }
+        assert!(
+            conn.trust_rejected(),
+            "client must record trust_rejected on invalid/mismatched QUIC pin"
+        );
+        assert_eq!(
+            ws_accepts.load(Ordering::SeqCst),
+            0,
+            "zero WebSocket connections may be attempted after QUIC TrustRejected"
+        );
+        conn.close();
+    }
+
+    #[tokio::test]
+    async fn silent_udp_drop_races_ws_v3_fast_and_caches_negative_hint() {
+        use serde_json::json;
+        use std::time::Duration;
+
+        // Bind a UDP socket that never reads or replies (silent UDP blackhole).
+        let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("udp bind");
+        let blackhole_port = blackhole.local_addr().expect("udp addr").port();
+        let discovery = json!({
+            "environmentId": "env-udp-drop",
+            "binaryProtocolVersion": 3,
+            "quic": {
+                "port": blackhole_port,
+                "certSha256": "a".repeat(64),
+                "alpn": "conn-v3"
+            }
+        })
+        .to_string();
+        let (addr, ws_accepts, _, _) =
+            spawn_discovery_and_ws_fixture(discovery, true, Arc::new(AtomicBool::new(true)), true)
+                .await;
+
+        let started = std::time::Instant::now();
+        let config = ServerConfig {
+            http_base_url: url::Url::parse(&format!("http://{addr}")).expect("url"),
+            credential: Credential::Bearer("synthetic-bearer".to_owned()),
+        };
+        let (conn, mut events) = Connection::start_with_options(
+            config,
+            &tokio::runtime::Handle::current(),
+            StartOptions {
+                protocol: ProtocolPreference::Auto,
+                ..StartOptions::default()
+            },
+        );
+
+        let mut connected_count = 0usize;
+        let mut first_connect_elapsed = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline && connected_count < 2 {
+            if let Ok(Some(ClientEvent::Status(ConnectionStatus::Connected))) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            {
+                connected_count += 1;
+                if connected_count == 1 {
+                    first_connect_elapsed = Some(started.elapsed());
+                }
+            }
+        }
+        let first_elapsed = first_connect_elapsed.expect("first connect succeeded");
+        assert_eq!(conn.active_transport(), TransportKind::WebSocketBinaryV3);
+        assert!(
+            first_elapsed < Duration::from_millis(1200),
+            "WS v3 race must recover from silent UDP blackhole near 250ms head start, took {first_elapsed:?}"
+        );
+        assert_eq!(
+            connected_count, 2,
+            "second connect after server close must succeed cleanly using cached negative UDP hint"
+        );
+        assert_eq!(ws_accepts.load(Ordering::SeqCst), 2);
+        drop(blackhole);
+        conn.close();
+    }
+
+    #[tokio::test]
+    async fn probe_preserves_healthy_socket_and_fast_reconnects_dead_socket() {
+        use serde_json::json;
+        use std::time::Duration;
+
+        let answer_pings = Arc::new(AtomicBool::new(true));
+        let discovery = json!({
+            "environmentId": "env-probe",
+            "binaryProtocolVersion": 3
+        })
+        .to_string();
+        let (addr, ws_accepts, ping_count, _) =
+            spawn_discovery_and_ws_fixture(discovery, true, Arc::clone(&answer_pings), false).await;
+
+        let config = ServerConfig {
+            http_base_url: url::Url::parse(&format!("http://{addr}")).expect("url"),
+            credential: Credential::Bearer("synthetic-bearer".to_owned()),
+        };
+        let (conn, mut events) = Connection::start_with_options(
+            config,
+            &tokio::runtime::Handle::current(),
+            StartOptions {
+                protocol: ProtocolPreference::BinaryWsV3,
+                ..StartOptions::default()
+            },
+        );
+
+        // Wait for initial Connected.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut connected = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ClientEvent::Status(ConnectionStatus::Connected))) =
+                tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+            {
+                connected = true;
+                break;
+            }
+        }
+        assert!(connected, "must connect initially");
+        assert_eq!(ws_accepts.load(Ordering::SeqCst), 1);
+
+        // Healthy probe burst: should coalesce into 1 Ping and cause 0 reconnects.
+        conn.probe(false);
+        conn.probe(false);
+        conn.probe(false);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(
+            ws_accepts.load(Ordering::SeqCst),
+            1,
+            "healthy probe must NOT tear down an alive socket"
+        );
+        assert_eq!(
+            ping_count.load(Ordering::SeqCst),
+            1,
+            "concurrent probes must coalesce into one Ping"
+        );
+        let echo = conn.call_json("test.echo", json!({})).await.expect("rpc");
+        assert_eq!(echo, json!({ "ok": true }));
+
+        // Simulate blackholed socket (server stops replying to Pings).
+        answer_pings.store(false, Ordering::Release);
+        let probe_started = std::time::Instant::now();
+        conn.probe(false);
+
+        let mut reconnected = false;
+        let reconnect_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        while tokio::time::Instant::now() < reconnect_deadline {
+            if let Ok(Some(ClientEvent::Status(ConnectionStatus::Connected))) =
+                tokio::time::timeout(Duration::from_millis(100), events.recv()).await
+            {
+                reconnected = true;
+                break;
+            }
+        }
+        let probe_elapsed = probe_started.elapsed();
+        assert!(
+            reconnected,
+            "dead socket must reconnect after bounded probe"
+        );
+        assert_eq!(ws_accepts.load(Ordering::SeqCst), 2);
+        assert!(
+            probe_elapsed >= Duration::from_millis(1300)
+                && probe_elapsed < Duration::from_millis(3200),
+            "dead-socket probe should reconnect near 1.5s deadline, took {probe_elapsed:?}"
+        );
+        conn.close();
     }
 }

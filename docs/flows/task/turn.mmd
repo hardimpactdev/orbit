@@ -36,16 +36,31 @@ sequenceDiagram
       %%> What it does:
       %%> - persists only `request_id` and `prompt_sha256` (never the follow-up prompt text) before contacting Conn so a replay uses the exact same `clientRequestId` without overwriting an unresolved dispatch
       %%> - clears the previous turn's candidate commit until this turn writes a new delivery receipt
-      G->>I: Send prompt to the existing Conn thread<br/>same Instance · same agent · clientRequestId
+      G->>D: Freeze the effective selection and record the turn<br/>one record per request_id · state pending
       %%> What it does:
-      %%> - the turn edits the same copy, thread and branch; an interactive web task's preview keeps its URL and serves the copy's working tree as the agent edits it, with no new Route, deploy or publication
+      %%> - the effective selection for the implementer is the task's own choice from `task:model-set`, else the Project's `task_models` default, else the built-in default (see `task/model-set`); the Gateway reads it now, so a choice set before this point applies to this turn and a choice set after it applies to the next one
+      %%> - the Gateway records the provider instance, the model and the effort with the turn's `request_id` before it contacts Conn, in the state `pending` (sent, outcome unknown); a replay of a `pending` or `accepted` `request_id` reuses that record and keeps its selection exactly, whatever was set in between, and no later change rewrites it
+      %%> - only a `refused` record (the Conn Server refused its model or effort) is resolved again: a retry with the same `request_id` and the original prompt takes the selection that is effective then, and the same record goes back to `pending`
+      %%> - `task:agent:list` shows the records as the agent's `turns`, oldest first, so an earlier turn always shows the selection it was sent with
+      %%> - the Gateway compares the selection with the one of the agent's latest `accepted` turn, or the one its thread launched with when no turn was accepted yet; a `refused` or `pending` turn never counts as the thread's selection
+      %%> - when the task Instance runs under a model guard and the frozen model is not in its live list, the Gateway reconciles it before it sends: a default guard takes the model (its list, `max_requests` and request count otherwise stay), and a requested or unknown-origin guard is never widened, so the turn fails with `turn_failed` and a message that begins `model_not_allowed`, with no fallback
+      G->>I: Send prompt to the existing Conn thread<br/>same Instance · same agent · clientRequestId · typed model and effort
+      %%> What it does:
+      %%> - when the selection differs from the one the thread last ran with, the Gateway tells `orbit-agent` to configure the thread with the new instance, model and effort (`conn_thread_configure`) before the prompt is sent (`conn_thread_send`); otherwise it sends the prompt to the thread as it is
+      %%> - the Gateway and `orbit-agent` pass the provider instance, the model and a neutral effort, and no driver option; the Conn Server maps the effort to the option its driver uses (`effort` for `claudeAgent`, `reasoningEffort` for `codex`), by the driver of the instance and not by its ID, so a custom instance such as `codex-work` works; it sends no effort option when none was chosen
+      %%> - the Conn Server alone decides which models and efforts it offers: it checks the choice against what it advertises and refuses a model or effort it does not offer, and it never normalizes or replaces one (see `task/start`)
       alt Conn refuses or times out
-        I--xG: Turn delivery failed
+        I--xG: Turn delivery failed<br/>model_refused · effort_refused · other refusal
+        %%> What it does:
+        %%> - a refused model or effort ends as in `task/start`: the agent is marked failed and the task flags `turn_failed` with `model_refused` or `effort_refused` and the refusal text; nothing falls back to another model or effort, and the turn's record keeps the selection it was sent with
+        %%> - the record becomes `refused` only when the Conn Server positively refused the model or effort; a lost acknowledgement or a transport error leaves it `pending`, and its replay sends the frozen selection again. A refused turn is never `accepted`, so the thread still counts as running its earlier selection and the next send configures it again, never skipping the switch
+        %%> - set another selection with `task:model-set` and send the same turn again with its `request_id` and the original prompt: the retry resolves the new selection on the same record
+        %%> - when `orbit-agent` is an older version than the Gateway, it cannot read the new request and refuses it (`validation.failed`, "the task:turn call is unreadable"); the task shows that refusal and nothing is substituted, so update `orbit-agent` and the Gateway together
         G->>D: Mark agent failed and flag turn_failed<br/>Instance and thread kept
         G--xC: Operation failed<br/>refusal code and message
       else Conn accepts the turn
         I-->>G: Accepted<br/>thread_id · run_id
-        G->>D: Record accepted turn and replay buffered observations<br/>agent working or settled · last_run_id · task.updated
+        G->>D: Record accepted turn and replay buffered observations<br/>turn state accepted · agent working or settled · last_run_id · task.updated
         G-->>C: Operation succeeded<br/>task_id · agent_id · thread_id · run_id
         Note over G,I: Turn finishes later via Conn observation<br/>returns to interactive idle · no automatic check, review, publish or cleanup
         %%> Result:

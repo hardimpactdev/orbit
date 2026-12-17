@@ -198,6 +198,26 @@ class Fleet:
             stdin=None if stdin_text is not None else subprocess.DEVNULL,
         )
 
+    def put_file(self, node, local_path, remote_path, timeout=900):
+        """Copy a file of the runner's own machine into a guest, as bytes, through `incus exec`.
+
+        `remote_path` is written whole, through a temporary name that is renamed when the copy is complete, so a cut
+        copy never leaves a file under the final name. The file is read from the runner's disk, so this runs in the
+        clone that holds it, never through an outer clone.
+        """
+        if node not in self.nodes:
+            raise FleetError(f'unknown inner node: {node}')
+        if self.outer_clone:
+            raise FleetError('put_file reads the runner\'s own disk: run the job inside the clone, not through an outer clone')
+        self.refuse_write(f'a file copy to {node}')
+        guest = self.nodes[node]['instance']
+        script = 'set -eu; umask 077; cat > "$1.part" && mv -f "$1.part" "$1"'
+        argv = self._incus_cmd('exec', guest, '--', 'bash', '-c', script, 'put-file', str(remote_path))
+        with open(local_path, 'rb') as source:
+            done = subprocess.run(argv, stdin=source, capture_output=True, timeout=timeout)
+        if done.returncode != 0:
+            raise FleetError(f'copy to {node}:{remote_path}: {done.stderr.decode("utf-8", "replace").strip()[-300:]}')
+
     def _raw_http(self, source_node, method, url, headers, body=None, raw_body=None, timeout=60):
         payload = {
             'method': method,

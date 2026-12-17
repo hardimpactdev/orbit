@@ -76,9 +76,47 @@ pub struct ReadInput {
     /// `git.worktree.excludes_file`).
     #[serde(default, deserialize_with = "crate::given")]
     excludes_file: Option<String>,
+    /// Which submodule changes count: only [`ReadInput::verification`] counts every one, whatever the repository's own
+    /// `ignore` settings say; orders cannot.
+    #[serde(skip)]
+    submodules: Submodules,
+}
+
+/// Which submodule changes a read counts.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum Submodules {
+    /// As the repository's own settings say.
+    #[default]
+    Configured,
+    /// Every one (`--ignore-submodules=none`).
+    Every,
 }
 
 impl ReadInput {
+    /// Reads HEAD, branch, and the modified and untracked paths, for verifying a checkout: `core.excludesFile` is
+    /// `/dev/null`, so only the repository's own ignore rules hide a path, every submodule change counts, names decode
+    /// lossily rather than refusing the read, and no branch or stash entry is listed.
+    ///
+    /// # Errors
+    ///
+    /// Returns `git.input_invalid` for an invalid work tree path.
+    pub fn verification(worktree: &str, guest: Option<crate::At>) -> Result<Self, Failure> {
+        path(worktree, "worktree")?;
+        Ok(Self {
+            worktree: worktree.into(),
+            at: guest,
+            excludes_file: Some("/dev/null".into()),
+            submodules: Submodules::Every,
+            lossy_names: Decoding::Lossy,
+            heads_bound: Some(HeadsBound {
+                first: 0,
+                heads: Vec::new(),
+                stashes: Vec::new(),
+            }),
+            ..Self::default()
+        })
+    }
+
     /// Reads HEAD, branch, and the counts of modified and untracked paths.
     ///
     /// # Errors
@@ -544,7 +582,7 @@ fn status_args(input: &ReadInput) -> Vec<&'static str> {
     if !input.renames {
         args.push("--no-renames");
     }
-    if input.index_flags {
+    if input.index_flags || input.submodules == Submodules::Every {
         args.push("--ignore-submodules=none");
     }
     args

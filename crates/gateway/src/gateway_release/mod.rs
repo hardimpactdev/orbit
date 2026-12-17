@@ -2,6 +2,7 @@
 //! transient unit owns the switch until it publishes a durable result.
 
 pub(crate) mod agent_assets;
+pub(crate) mod app_delivery;
 pub(crate) mod automation;
 mod backup;
 mod install;
@@ -9,6 +10,7 @@ pub(crate) mod macos_signing;
 pub(crate) mod polar;
 pub(crate) mod records;
 pub(crate) mod release_storage;
+pub(crate) mod station;
 mod swap;
 
 use std::fs;

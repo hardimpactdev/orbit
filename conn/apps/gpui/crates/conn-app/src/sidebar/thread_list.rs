@@ -43,7 +43,7 @@ use crate::a11y::ConnA11yExt as _;
 use crate::app::{ConnApp, PressMode};
 use crate::icons;
 use crate::panels::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
-use crate::shell::{CardJoin, MACOS_TRAFFIC_LIGHTS_INSET_PX, WORKSPACE_RAIL_WIDTH_PX, inset_card};
+use crate::shell::{CardJoin, MACOS_TRAFFIC_LIGHTS_INSET_PX, inset_card};
 use crate::sidebar::drafts::{DraftSidebar, render_draft_block, render_draft_undo_notice};
 use crate::sidebar::hover_card::render_thread_hover_card;
 use crate::sidebar::hover_card_state::RowRectCell;
@@ -95,9 +95,11 @@ const TITLE_LINE_HEIGHT_PX: f32 = 20.0;
 /// `text-xs` (`12px` / `16px`) for search details and the Settled section header.
 const META_FONT_SIZE_PX: f32 = 12.0;
 const META_LINE_HEIGHT_PX: f32 = 16.0;
-/// Left offset inside the sidebar header so the toggle sits at `x = 90px`
+/// Left offset inside the railless sidebar header so the toggle sits at `x = 90px`
 /// (`--desktop-window-controls-inset`) directly right of the traffic lights.
-const SIDEBAR_TOGGLE_LEFT_OFFSET_PX: f32 = MACOS_TRAFFIC_LIGHTS_INSET_PX - WORKSPACE_RAIL_WIDTH_PX;
+const SIDEBAR_TOGGLE_LEFT_OFFSET_PX: f32 = MACOS_TRAFFIC_LIGHTS_INSET_PX;
+/// Right inset for the Settings button inside the expanded sidebar header (`padding-right: 10px`).
+const SIDEBAR_HEADER_RIGHT_INSET_PX: f32 = 10.0;
 
 /// Ties the lifetime of the thread a row is built for to the row, which a closure cannot say.
 fn row_builder<'a, F>(build: F) -> F
@@ -226,18 +228,18 @@ pub(crate) fn render_thread_sidebar(
     let has_query = !search_query.trim().is_empty();
     let search_focused = search_input.focus_handle(cx).is_focused(window);
 
-    // 44px transparent header above the inset thread card.
-    // Places the sidebar toggle directly right of the macOS traffic lights
-    // (`x = 90px` from window left edge, matching `AppSidebarLayout.tsx`).
+    // 44px transparent header above the inset thread card: Hide sidebar aligned left at `x = 90px`
+    // right after traffic-light clearance, Settings aligned right with `10px` right padding.
     let sidebar_header = div()
         .flex()
         .flex_row()
         .items_center()
-        .justify_start()
+        .justify_between()
         .w_full()
         .h(px(geometry.header_height_px))
         .flex_shrink_0()
         .pl(px(SIDEBAR_TOGGLE_LEFT_OFFSET_PX))
+        .pr(px(SIDEBAR_HEADER_RIGHT_INSET_PX))
         .window_control_area(WindowControlArea::Drag)
         .on_mouse_down(MouseButton::Left, |event, window, _| {
             if event.click_count == 2 {
@@ -249,6 +251,7 @@ pub(crate) fn render_thread_sidebar(
         .child(
             div()
                 .id("sidebar-collapse-btn")
+                .test_support()
                 .a11y_button("sidebar.collapse", "Hide sidebar")
                 .aria_keyshortcuts("Meta+B")
                 .flex()
@@ -264,6 +267,27 @@ pub(crate) fn render_thread_sidebar(
                 }))
                 .conn_tooltip("Hide sidebar (⌘B)", tokens)
                 .child(icons::chrome(IconName::PanelLeftClose, muted)),
+        )
+        .child(
+            div()
+                .id("sidebar-settings-btn")
+                .test_support()
+                .a11y_button("sidebar.settings", "Open settings")
+                .aria_keyshortcuts("Meta+,")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(HEADER_ICON_BTN_PX))
+                .rounded(px(ROW_RADIUS_PX))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|app, _event, window, cx| {
+                    app.dismiss_thread_hover(cx);
+                    app.open_settings(window, cx);
+                }))
+                .conn_tooltip("Settings (⌘,)", tokens)
+                .child(icons::chrome(IconName::Settings, muted)),
         );
 
     // Top row, boxed like the browser toolbar: the search is its own rounded field and the
@@ -426,7 +450,8 @@ pub(crate) fn render_thread_sidebar(
     let ancestor = open_id.and_then(|id| shell.listed_ancestor(id)).or(open_id);
     let selected_id = open_id
         .filter(|id| {
-            ancestor.is_some_and(|parent| agents.children(parent).iter().any(|(t, _)| &t.id == id))
+            ancestor
+                .is_some_and(|parent| agents.children(parent).iter().any(|(a, _)| a.id() == *id))
         })
         .or(ancestor);
     let row_flags = |thread: &ThreadShell| {
@@ -533,11 +558,32 @@ pub(crate) fn render_thread_sidebar(
             .mb(px(THREAD_GROUP_MARGIN_PX))
             .child(card);
         for (index, (agent, status)) in agents.children(&thread.id).iter().enumerate() {
-            let focus = tree.row(TreeRow::child(agent.id.clone(), &thread.id), cx);
-            let mut row = row_of(agent, next_agent_key, focus);
+            let focus = tree.row(TreeRow::child(agent.id().to_owned(), &thread.id), cx);
+            let row_key = next_agent_key;
             next_agent_key += 1;
-            row.status = Some(agent_activity(row.status, *status));
-            group = group.child(render_subagent(&row, index == 0, cx));
+            let child_el = match agent {
+                SidebarAgent::Shell(agent_thread) => {
+                    let mut row = row_of(agent_thread, row_key, focus);
+                    row.status = Some(agent_activity(row.status, *status));
+                    render_subagent(&row, index == 0, cx)
+                }
+                SidebarAgent::Record(record) => render_subagent_record(
+                    &SubagentRecordRow {
+                        record,
+                        status: *status,
+                        row_key,
+                        selected: selected_id == Some(record.row_id()),
+                        first: index == 0,
+                        scale_factor,
+                        catalog: hover.catalog,
+                        turning,
+                        focus,
+                        tokens,
+                    },
+                    cx,
+                ),
+            };
+            group = group.child(child_el);
         }
         group
     };
@@ -1532,9 +1578,46 @@ fn agent_activity(own: Option<RowStatus>, activity: RowStatus) -> RowStatus {
         .unwrap_or(activity)
 }
 
-/// Active direct agents in shell order. A server wait alone never makes a waiting agent row.
+/// A live subagent backed by a parent `SubagentRecord` whose child `ThreadShell` is not
+/// currently merged into `ShellState` (for example, a remote task on an unlinked or still-
+/// connecting Orbit instance, or a native subagent before its shell row arrives).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SidebarAgentRecord {
+    pub(crate) id: String,
+    pub(crate) title: String,
+    pub(crate) provider_instance_id: String,
+    pub(crate) child_thread_id: Option<String>,
+    pub(crate) remote_child: Option<(String, String)>,
+}
+
+impl SidebarAgentRecord {
+    pub(crate) fn row_id(&self) -> &str {
+        self.remote_child
+            .as_ref()
+            .map(|(_, thread_id)| thread_id.as_str())
+            .or(self.child_thread_id.as_deref())
+            .unwrap_or(self.id.as_str())
+    }
+}
+
+pub(crate) enum SidebarAgent<'a> {
+    Shell(&'a ThreadShell),
+    Record(SidebarAgentRecord),
+}
+
+impl SidebarAgent<'_> {
+    pub(crate) fn id(&self) -> &str {
+        match self {
+            Self::Shell(thread) => &thread.id,
+            Self::Record(record) => record.row_id(),
+        }
+    }
+}
+
+/// Active direct agents in shell order, followed by live parent `SubagentRecord`s whose child
+/// shell is not yet in `ShellState`. A server wait alone never makes a waiting agent row.
 pub(crate) struct SidebarAgents<'a> {
-    agents: HashMap<&'a str, Vec<(&'a ThreadShell, RowStatus)>>,
+    agents: HashMap<&'a str, Vec<(SidebarAgent<'a>, RowStatus)>>,
     /// The environments that are switched on but lost.
     offline: Offline<'a>,
 }
@@ -1551,11 +1634,15 @@ impl<'a> SidebarAgents<'a> {
         use conn_contract::OrchestrationV2PendingRuntimeRequestSummaryKind as RequestKind;
         use conn_state::thread_details::ThreadAgentState;
 
+        let mut evaluated_shell_children: HashSet<(&str, &str)> = HashSet::new();
         let children: Vec<_> = shell
             .every_thread()
-            .filter(|t| t.deleted_at.is_none() && t.archived_at.is_none())
             .filter_map(|child| {
                 let parent = shell.agent_parent_id(child)?;
+                evaluated_shell_children.insert((parent, child.id.as_str()));
+                if child.deleted_at.is_some() || child.archived_at.is_some() {
+                    return None;
+                }
                 let state = if ThreadAgentState::needs_parent_record(child) {
                     ThreadAgentState::for_child_records(child, subagents(parent))
                 } else {
@@ -1577,7 +1664,7 @@ impl<'a> SidebarAgents<'a> {
             .filter(|(_, child, _, working)| *working && !offline.holds(&child.id))
             .map(|(parent, _, _, _)| *parent)
             .collect();
-        let mut agents: HashMap<&str, Vec<(&ThreadShell, RowStatus)>> = HashMap::new();
+        let mut agents: HashMap<&str, Vec<(SidebarAgent<'a>, RowStatus)>> = HashMap::new();
         for (parent, child, state, working) in children {
             let can_wait = match state {
                 ThreadAgentState::Stopped | ThreadAgentState::Failed => false,
@@ -1605,12 +1692,115 @@ impl<'a> SidebarAgents<'a> {
             } else {
                 status
             };
-            agents.entry(parent).or_default().push((child, status));
+            agents
+                .entry(parent)
+                .or_default()
+                .push((SidebarAgent::Shell(child), status));
+        }
+        // Pass 2: include live direct `SubagentRecord`s of listed top-level parents whose child
+        // `ThreadShell` is absent from `shell` (e.g., remote tasks on unlinked or still-connecting
+        // Orbit instances) or wasn't matched via `agent_parent_id`.
+        let mut seen_record_children: HashSet<(&str, String)> = HashSet::new();
+        for parent in shell
+            .every_thread()
+            .filter(|t| t.deleted_at.is_none() && t.archived_at.is_none() && shell.is_listed(t))
+        {
+            let mut live_records: Vec<&conn_state::SubagentRecord> = subagents(&parent.id)
+                .into_iter()
+                .filter(|record| record.live())
+                .collect();
+            if live_records.is_empty() {
+                continue;
+            }
+            live_records.sort_by(|a, b| (&a.started_at, &a.id).cmp(&(&b.started_at, &b.id)));
+            for record in live_records {
+                let remote_env = record.remote_child.as_ref().map(|(env, _)| env.as_str());
+                let child_id = record
+                    .remote_child
+                    .as_ref()
+                    .map(|(_, tid)| tid.as_str())
+                    .or(record.child_thread_id.as_deref());
+                let dedupe_key = child_id.unwrap_or(record.id.as_str());
+                if evaluated_shell_children.contains(&(parent.id.as_str(), dedupe_key)) {
+                    continue;
+                }
+                if let Some(cid) = child_id
+                    && let Some((found, found_env)) = shell.find_thread_with_environment(cid)
+                    && match remote_env {
+                        Some(env) => found_env == Some(env),
+                        None => {
+                            found_env
+                                == shell
+                                    .find_thread_with_environment(&parent.id)
+                                    .and_then(|(_, env)| env)
+                        }
+                    }
+                {
+                    if found.deleted_at.is_some()
+                        || found.archived_at.is_some()
+                        || shell.is_listed(found)
+                    {
+                        continue;
+                    }
+                    let state = if ThreadAgentState::needs_parent_record(found) {
+                        ThreadAgentState::for_child_records(found, subagents(&parent.id))
+                    } else {
+                        ThreadAgentState::from_shell(found.status)
+                    };
+                    let working = (state == ThreadAgentState::Running
+                        || (state == ThreadAgentState::Idle
+                            && matches!(found.activity_run_status, Some(Some(_)))))
+                        && found
+                            .pending_runtime_request
+                            .as_ref()
+                            .is_none_or(|r| r.kind == RequestKind::AuthRefresh);
+                    if working && seen_record_children.insert((parent.id.as_str(), cid.to_owned()))
+                    {
+                        let status = if offline.holds(&found.id) {
+                            RowStatus::Disconnected
+                        } else {
+                            RowStatus::Working
+                        };
+                        agents
+                            .entry(parent.id.as_str())
+                            .or_default()
+                            .push((SidebarAgent::Shell(found), status));
+                    }
+                    continue;
+                }
+                if !seen_record_children.insert((parent.id.as_str(), dedupe_key.to_owned())) {
+                    continue;
+                }
+                let disconnected = match remote_env {
+                    Some(env) => {
+                        let primary = offline.origins.is_some_and(|o| o.primary_id() == env);
+                        (primary && offline.primary) || offline.linked.contains(env)
+                    }
+                    None => offline.holds(&parent.id),
+                };
+                let status = if disconnected {
+                    RowStatus::Disconnected
+                } else if record.status == conn_state::TurnItemStatus::Waiting {
+                    RowStatus::Waiting
+                } else {
+                    RowStatus::Working
+                };
+                agents.entry(parent.id.as_str()).or_default().push((
+                    SidebarAgent::Record(SidebarAgentRecord {
+                        id: record.id.clone(),
+                        title: record.title.clone(),
+                        provider_instance_id: record.provider_instance_id.clone(),
+                        child_thread_id: record.child_thread_id.clone(),
+                        remote_child: record.remote_child.clone(),
+                    }),
+                    status,
+                ));
+            }
         }
         Self { agents, offline }
     }
 
-    pub(crate) fn children(&self, id: &str) -> &[(&'a ThreadShell, RowStatus)] {
+    pub(crate) fn children(&self, id: &str) -> &[(SidebarAgent<'a>, RowStatus)] {
         self.agents.get(id).map_or(&[], Vec::as_slice)
     }
 
@@ -1643,7 +1833,11 @@ impl<'a> SidebarAgents<'a> {
             return fallback;
         };
         let status = self.thread_status(shell, thread);
-        if let Some((_, activity)) = self.children(parent).iter().find(|(t, _)| t.id == child) {
+        if let Some((_, activity)) = self
+            .children(parent)
+            .iter()
+            .find(|(agent, _)| agent.id() == child)
+        {
             return Some(agent_activity(status, *activity));
         }
         status.or(fallback)
@@ -1937,6 +2131,157 @@ fn render_subagent(
         attach_row_interactions(row_surface(el, row), row, cx),
         row,
         cx,
+    )
+    .test_support()
+    .into_any_element()
+}
+
+struct SubagentRecordRow<'a> {
+    record: &'a SidebarAgentRecord,
+    status: RowStatus,
+    row_key: usize,
+    selected: bool,
+    first: bool,
+    scale_factor: f32,
+    catalog: &'a conn_state::providers::ModelCatalog,
+    turning: &'a TurningSlots,
+    focus: RowFocus,
+    tokens: &'a Tokens,
+}
+
+fn render_subagent_record(
+    row: &SubagentRecordRow<'_>,
+    cx: &mut Context<'_, ConnApp>,
+) -> gpui_kit::AnyElement {
+    let record = row.record;
+    let tokens = row.tokens;
+    let muted = hsla(tokens.sidebar_muted_foreground);
+    let (driver, _) = crate::chat::subagent_provider(
+        &record.provider_instance_id,
+        row.catalog
+            .driver_for_instance(&record.provider_instance_id),
+        None,
+        row.catalog,
+    );
+    let row_id = record.row_id().to_owned();
+    let slot = div().id(("sidebar-mark", row.row_key));
+    #[cfg(test)]
+    let slot = slot.test_support().a11y_group(
+        format!("test.sidebar.mark.{row_id}"),
+        format!("Thread mark: {row_id}"),
+    );
+    let mark = badged_mark(
+        slot,
+        || {
+            div()
+                .opacity(0.85)
+                .child(icons::provider_mark(&driver, 14.0, muted))
+        },
+        BadgeOwner::Agent {
+            ax_id: format!("sidebar.thread.{row_id}.status"),
+            title: &record.title,
+        },
+        Some(row.status),
+        Some(row.turning),
+        row.scale_factor,
+        tokens,
+    );
+    let guide = hsla(conn_theme::color_mix_srgb(
+        tokens.sidebar_muted_foreground,
+        0.35,
+        tokens.sidebar,
+    ));
+    let (rest, hover) = if row.selected {
+        let active = hsla(tokens.sidebar_row_active);
+        (active, active)
+    } else {
+        (
+            gpui_kit::transparent_black(),
+            hsla(tokens.sidebar_row_hover),
+        )
+    };
+    let ring = focus_ring(tokens);
+    let openable = record.remote_child.is_some() || record.child_thread_id.is_some();
+    let mut el = div()
+        .id(("subagent-row", row.row_key))
+        .a11y(
+            gpui_kit::Role::ListItem,
+            format!("sidebar.subagent.{row_id}"),
+            record.title.clone(),
+        )
+        .aria_selected(row.selected)
+        .relative()
+        .flex()
+        .items_center()
+        .w_full()
+        .h(px(36.0))
+        .pl(px(34.0))
+        .pr(px(10.0))
+        .gap(px(8.0))
+        .rounded_full()
+        .bg(rest)
+        .hover(move |s| s.bg(hover))
+        .when(openable, |s| s.cursor_pointer())
+        .text_size(px(TITLE_FONT_SIZE_PX))
+        .line_height(px(TITLE_LINE_HEIGHT_PX))
+        .text_color(muted)
+        .when(row.selected, |s| {
+            s.text_color(hsla(tokens.foreground))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+        })
+        .track_focus(&row.focus.handle)
+        .focus_visible(move |s| s.shadow(vec![ring]))
+        .child(
+            div()
+                .absolute()
+                .left(px(18.0))
+                .top(px(if row.first { -5.0 } else { -26.0 }))
+                .w(px(10.0))
+                .h(px(if row.first { 23.0 } else { 44.0 }))
+                .border_l_1()
+                .border_b_1()
+                .rounded_bl(px(6.0))
+                .border_color(guide),
+        )
+        .child(mark)
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .child(record.title.clone()),
+        )
+        .child(measure_row(&row.focus));
+    let click_remote = record.remote_child.clone();
+    let click_child = record.child_thread_id.clone();
+    if openable {
+        el = el.on_click(cx.listener(move |app, _, _, cx| {
+            if let Some((environment, thread_id)) = &click_remote {
+                app.open_remote_child(environment, thread_id, cx);
+            } else if let Some(thread_id) = &click_child {
+                app.select_thread(thread_id.clone(), cx);
+            }
+        }));
+    }
+    let key_id = row_id;
+    let key_remote = record.remote_child.clone();
+    let key_child = record.child_thread_id.clone();
+    el.on_key_down(
+        cx.listener(move |app, event: &gpui_kit::KeyDownEvent, window, cx| {
+            if conn_state::is_activation_key(&event.keystroke.key) {
+                if let Some((environment, thread_id)) = &key_remote {
+                    cx.stop_propagation();
+                    app.open_remote_child(environment, thread_id, cx);
+                    return;
+                }
+                if let Some(thread_id) = &key_child {
+                    cx.stop_propagation();
+                    app.select_thread(thread_id.clone(), cx);
+                    return;
+                }
+            }
+            app.sidebar_row_key(&key_id, event, window, cx);
+        }),
     )
     .test_support()
     .into_any_element()

@@ -41,7 +41,6 @@ usage:
   conn-server auth session list [--json]
   conn-server auth session revoke <session-id>
   conn-server project add <path> [--title <title>]
-  conn-server environment link-orbit <gateway-environment-id> [--access <access>] [--gateway-url <url>]
   conn-server thread list [--project <id or path>] [--json]
   conn-server thread start <project> <message or -> [--title <t>] [--provider <id> --model <slug>]
               [--worktree <base-ref> [--branch <name>]] [--wait] [--json]
@@ -125,13 +124,6 @@ pub enum Command {
     SessionList {
         state_dir: PathBuf,
         json: bool,
-    },
-    /// `environment link-orbit`: links a server Orbit lists, pairing through the Gateway.
-    EnvironmentLinkOrbit {
-        state_dir: PathBuf,
-        environment_id: String,
-        access: String,
-        gateway_url: String,
     },
     SessionRevoke {
         state_dir: PathBuf,
@@ -381,27 +373,9 @@ pub fn parse(raw: Vec<String>) -> Result<Command, String> {
                 title: args.value("--title"),
             })
         }
-        ["environment", "link-orbit", environment_id] => {
-            args.only(&["--access", "--gateway-url"])?;
-            let access = args
-                .value("--access")
-                .unwrap_or_else(|| "approval-required".into());
-            if !auth::is_mcp_access(&access) {
-                return Err(format!(
-                    "--access must be one of read-only, approval-required, auto-accept-edits, auto, full-access, not `{access}`"
-                ));
-            }
-            Ok(Command::EnvironmentLinkOrbit {
-                state_dir,
-                environment_id: (*environment_id).to_owned(),
-                access,
-                gateway_url: args
-                    .value("--gateway-url")
-                    .unwrap_or_else(|| crate::orbit_link::DEFAULT_GATEWAY_URL.into()),
-            })
-        }
         ["thread", ..] => thread_args(&args, &words, state_dir),
         [] | ["serve" | "start"] | ["serve" | "start", _] => serve_args(&args, state_dir),
+        // `environment` stays here: it is a retired command word, not a folder to serve.
         [cwd]
             if !matches!(*cwd, "pair" | "auth" | "project" | "thread" | "environment")
                 && Path::new(cwd).is_dir() =>
@@ -795,10 +769,6 @@ pub fn run(command: Command) -> i32 {
     if matches!(command, Command::AcpMcpBridge) {
         return crate::acp_mcp_bridge::main();
     }
-    if matches!(command, Command::EnvironmentLinkOrbit { .. }) {
-        eprintln!("environment link-orbit runs via the Laravel console");
-        return 1;
-    }
     match run_inner(command) {
         Ok(()) => 0,
         Err(message) => {
@@ -868,8 +838,8 @@ fn run_inner(command: Command) -> Result<(), String> {
                 .unwrap_or_default()
         )),
         Command::Serve(_) => return Err("serve runs from main".into()),
-        Command::Thread { .. } | Command::AcpMcpBridge | Command::EnvironmentLinkOrbit { .. } => {
-            return Err("thread, environment and acp-mcp-bridge run from run".into());
+        Command::Thread { .. } | Command::AcpMcpBridge => {
+            return Err("thread and acp-mcp-bridge run from run".into());
         }
         Command::Pair {
             state_dir,
@@ -1321,6 +1291,30 @@ mod tests {
         assert!(parse(args("auth session issue --bogus 1")).is_err());
         assert!(parse(args("auth session issue --scopes root")).is_err());
         assert!(parse(args("frobnicate")).is_err());
+    }
+
+    #[test]
+    fn retired_link_orbit_is_an_unknown_command() {
+        for line in [
+            "environment link-orbit env-1",
+            "environment link-orbit env-1 --state-dir /s",
+            "environment link-orbit env-1 --access full-access --gateway-url https://gateway.example",
+            "environment",
+        ] {
+            let error = parse(args(line)).expect_err(line);
+            assert!(
+                error.contains("unknown command"),
+                "`{line}` must be an unknown command, got `{error}`"
+            );
+        }
+        assert!(
+            !USAGE.contains("link-orbit"),
+            "USAGE must not list the retired command"
+        );
+        assert!(
+            !USAGE.contains("environment"),
+            "USAGE must not list an environment command"
+        );
     }
 
     /// Conn desktop on Linux hands over a socket, which `/proc/self/fd/N` cannot reopen
