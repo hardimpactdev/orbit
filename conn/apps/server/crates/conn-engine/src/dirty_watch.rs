@@ -22,6 +22,56 @@ use crate::lock;
 
 /// Hard cap on simultaneously watched workspaces to keep inotify/FSEvents handles bounded.
 const MAX_WATCHED_WORKSPACES: usize = 16;
+/// On Linux (`inotify`), each subdirectory consumes a kernel watch descriptor and path table
+/// entry. Cap watched directories per repository and skip heavy generated trees so giant
+/// monorepos or home directories can never exhaust inotify or bloat server RAM.
+#[cfg(target_os = "linux")]
+const MAX_LINUX_WATCH_DIRS: usize = 2048;
+
+#[cfg(any(target_os = "linux", test))]
+fn is_skipped_watch_dir(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            ".git"
+                | "node_modules"
+                | "target"
+                | "vendor"
+                | ".t3"
+                | ".cache"
+                | ".venv"
+                | ".next"
+                | "dist"
+                | "build"
+        )
+    )
+}
+
+/// Collects directories under `root` up to `limit`, skipping heavy generated/ignored subtrees.
+/// Returns `None` if the repository exceeds `limit` directories (caller falls back to git).
+#[cfg(any(target_os = "linux", test))]
+fn collect_bounded_watch_dirs(root: &Path, limit: usize) -> Option<Vec<PathBuf>> {
+    let mut dirs = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if dirs.len() >= limit {
+            return None;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        dirs.push(dir);
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() && !ft.is_symlink() && !is_skipped_watch_dir(&entry.file_name()) {
+                stack.push(entry.path());
+            }
+        }
+    }
+    Some(dirs)
+}
 
 fn enabled() -> bool {
     std::env::var_os("CONN_DIRTY_WATCH").is_none_or(|v| v != "0")
@@ -145,13 +195,31 @@ impl WorkspaceDirtyTracker {
         std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf())
     }
 
-    /// Ensures a watcher is attached to `cwd` and returns its current event generation token.
-    /// Returns `None` if disabled or the OS watcher could not be initialized.
-    pub(crate) fn begin_capture(&self, cwd: &Path) -> Option<u64> {
+    /// Ensures a watcher is attached to `cwd` (off the async worker thread on cold attach) and
+    /// returns its current event generation token.
+    ///
+    /// Returns `None` if disabled, if `cwd` is not a git repository root/worktree, if a Linux
+    /// repository exceeds `MAX_LINUX_WATCH_DIRS`, or if the OS watcher could not be initialized.
+    pub(crate) async fn begin_capture(&self, cwd: &Path) -> Option<u64> {
         if !enabled() {
             return None;
         }
         let root = Self::canonical(cwd);
+        // Fast path: already watched.
+        {
+            let mut state = lock(&self.state);
+            state.tick = state.tick.wrapping_add(1);
+            let tick = state.tick;
+            if let Some(entry) = state.workspaces.get_mut(&root) {
+                entry.last_used = tick;
+                return Some(entry.generation.load(Ordering::Acquire));
+            }
+        }
+        // Cold attach: never watch non-git directories (e.g. `$HOME`) and never block Tokio.
+        let root_for_build = root.clone();
+        let built = tokio::task::spawn_blocking(move || Self::build_watcher(&root_for_build))
+            .await
+            .ok()??;
         let mut state = lock(&self.state);
         state.tick = state.tick.wrapping_add(1);
         let tick = state.tick;
@@ -168,6 +236,23 @@ impl WorkspaceDirtyTracker {
         {
             state.workspaces.remove(&oldest);
         }
+        let (watcher, dirty, generation) = built;
+        let token = generation.load(Ordering::Acquire);
+        state.workspaces.insert(
+            root,
+            WatchedWorkspace {
+                _watcher: watcher,
+                dirty,
+                generation,
+                clean: None,
+                last_used: tick,
+            },
+        );
+        Some(token)
+    }
+
+    fn build_watcher(root: &Path) -> Option<(RecommendedWatcher, Arc<AtomicBool>, Arc<AtomicU64>)> {
+        let git_dir = resolve_git_dir(root)?;
         let dirty = Arc::new(AtomicBool::new(true));
         let generation = Arc::new(AtomicU64::new(1));
         let dirty_cb = Arc::clone(&dirty);
@@ -195,28 +280,28 @@ impl WorkspaceDirtyTracker {
             Config::default(),
         )
         .ok()?;
-        if watcher.watch(&root, RecursiveMode::Recursive).is_err() {
-            return None;
-        }
-        // For linked git worktrees whose `.git` points outside `root`, watch that gitdir too
-        // so external commits/checkouts mark dirty promptly.
-        if let Some(git_dir) = resolve_git_dir(&root)
-            && !git_dir.starts_with(&root)
+        #[cfg(target_os = "linux")]
         {
+            let dirs = collect_bounded_watch_dirs(root, MAX_LINUX_WATCH_DIRS)?;
+            for dir in dirs {
+                if watcher.watch(&dir, RecursiveMode::NonRecursive).is_err() {
+                    return None;
+                }
+            }
             let _ = watcher.watch(&git_dir, RecursiveMode::NonRecursive);
         }
-        let token = generation.load(Ordering::Acquire);
-        state.workspaces.insert(
-            root,
-            WatchedWorkspace {
-                _watcher: watcher,
-                dirty,
-                generation,
-                clean: None,
-                last_used: tick,
-            },
-        );
-        Some(token)
+        #[cfg(not(target_os = "linux"))]
+        {
+            if watcher.watch(root, RecursiveMode::Recursive).is_err() {
+                return None;
+            }
+            // For linked git worktrees whose `.git` points outside `root`, watch that gitdir too
+            // so external commits/checkouts mark dirty promptly.
+            if !git_dir.starts_with(root) {
+                let _ = watcher.watch(&git_dir, RecursiveMode::NonRecursive);
+            }
+        }
+        Some((watcher, dirty, generation))
     }
 
     /// Marks `cwd` clean at `ref_name` iff no filesystem event occurred since `gen_before`.
@@ -315,8 +400,8 @@ mod tests {
         run(&["-c", "commit.gpgsign=false", "commit", "-qm", "init"]);
     }
 
-    #[test]
-    fn clean_repo_skips_until_file_edit_or_git_commit() {
+    #[tokio::test]
+    async fn clean_repo_skips_until_file_edit_or_git_commit() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -332,7 +417,7 @@ mod tests {
         assert!(!tracker.baseline_is_clean(&root, "refs/t3/ordinal/1"));
 
         // Attach watcher and record clean after capture.
-        let token = tracker.begin_capture(&root);
+        let token = tracker.begin_capture(&root).await;
         assert!(token.is_some());
         tracker.record_clean(&root, "refs/t3/ordinal/1", token);
         assert!(tracker.baseline_is_clean(&root, "refs/t3/ordinal/1"));
@@ -346,12 +431,12 @@ mod tests {
                 saw_dirty = true;
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         assert!(saw_dirty, "file edit must invalidate clean state");
 
         // Re-record clean, then perform an external git commit -> immediate HEAD mismatch.
-        let token2 = tracker.begin_capture(&root);
+        let token2 = tracker.begin_capture(&root).await;
         tracker.record_clean(&root, "refs/t3/ordinal/2", token2);
         assert!(tracker.baseline_is_clean(&root, "refs/t3/ordinal/2"));
 
@@ -370,6 +455,33 @@ mod tests {
             "external git commit must invalidate clean state immediately via HEAD fingerprint"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn non_git_directory_is_never_watched_and_bounded_walk_enforces_cap() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "conn-dirty-watch-nongit-{}-{stamp}",
+            std::process::id(),
+        ));
+        std::fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("src/sub")).unwrap();
+        let tracker = WorkspaceDirtyTracker::default();
+        assert!(
+            tracker.begin_capture(&root).await.is_none(),
+            "non-git directories such as $HOME must never attach recursive watchers"
+        );
+        // Bounded walk skips node_modules and honors the cap.
+        let dirs = collect_bounded_watch_dirs(&root, 10).unwrap();
+        assert!(
+            dirs.iter()
+                .all(|d| !d.to_string_lossy().contains("node_modules"))
+        );
+        assert!(collect_bounded_watch_dirs(&root, 1).is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -402,7 +514,7 @@ mod tests {
         let tracker = WorkspaceDirtyTracker::default();
         let reference = conn_vcs::checkpoint::checkpoint_ref("scope:bench", 1);
 
-        let token = tracker.begin_capture(&root);
+        let token = tracker.begin_capture(&root).await;
         assert!(token.is_some());
         let captured = conn_vcs::checkpoint::capture(&root, &reference)
             .await
