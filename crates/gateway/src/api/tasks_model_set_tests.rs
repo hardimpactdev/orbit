@@ -168,10 +168,12 @@ impl FakeConn {
                 run_id: run.clone(),
             },
         };
-        crate::api::tests::finish_run(
+        // The agent writes the receipt under the turn's handoff ID, its request ID.
+        crate::api::tests::finish_handoff(
             NODE,
             &observation,
             &run,
+            turn["request_id"].as_str().unwrap(),
             ReceiptFile::Present(receipt.to_string()),
         )
         .await;
@@ -191,6 +193,7 @@ fn app_on(conn: Arc<FakeConn>, nats: Option<async_nats::Client>) -> Application 
         let conn = Arc::clone(&conn);
         let agent = Agent::new(move |kind, params| match kind {
             rpc::kind::TASK_TURN => conn.turn(params),
+            rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
             rpc::kind::TASK_METRICS => {
                 let thread = params["thread_id"].as_str().unwrap();
                 Ok(json!({

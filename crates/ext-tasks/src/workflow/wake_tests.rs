@@ -2893,12 +2893,12 @@ async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app:
     // The handoff ID is the dispatch's Conn request ID, which the fake names the thread after.
     assert_eq!(thread_of(group.id).await, format!("thread-{first}"));
 
-    end_turn(
+    Box::pin(end_turn(
         &fake,
         &thread_of(group.id).await,
         "run-1",
         &[(first.as_str(), ReceiptFile::Present("{broken".into()))],
-    )
+    ))
     .await;
     let prompts = fake.prompts.lock().unwrap().clone();
     assert_eq!(prompts.len(), 2, "the nudge went out");
@@ -2918,7 +2918,7 @@ async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app:
     });
     incomplete["verification_summary"] = json!(" ");
     fake.receipt_reads.lock().unwrap().clear();
-    end_turn(
+    Box::pin(end_turn(
         &fake,
         &thread_of(group.id).await,
         "run-2",
@@ -2926,7 +2926,7 @@ async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app:
             second.as_str(),
             ReceiptFile::Present(incomplete.to_string()),
         )],
-    )
+    ))
     .await;
     let task = tasks::find(group.id).await.unwrap();
     let flagged = task.attention.unwrap();
