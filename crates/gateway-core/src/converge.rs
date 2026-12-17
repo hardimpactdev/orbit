@@ -50,6 +50,8 @@ impl Deref for Observation {
 #[derive(Clone, Default)]
 pub struct NodeStates {
     reports: Arc<RwLock<HashMap<String, Received>>>,
+    /// The last report from the node state bucket alone: a converge receipt never replaces it.
+    reported: Arc<RwLock<HashMap<String, Received>>>,
     transport_ports: Option<TransportPorts>,
 }
 
@@ -65,6 +67,10 @@ impl NodeStates {
     /// Stores every report, returning whether the reboot marker or kernel/time/DNS facts changed.
     pub fn record(&self, state: NodeState, received_at: DateTime<Utc>) -> bool {
         let state = Arc::new(state);
+        self.reported
+            .write()
+            .expect("node state write lock is not poisoned")
+            .insert(state.node.clone(), (Arc::clone(&state), received_at));
         let previous = self
             .reports
             .write()
@@ -111,6 +117,21 @@ impl NodeStates {
             .write()
             .expect("node state write lock is not poisoned")
             .remove(node);
+        self.reported
+            .write()
+            .expect("node state write lock is not poisoned")
+            .remove(node);
+    }
+
+    /// The node's last report from the node state bucket when it arrived less than [`STATE_FRESH_SECS`] before `now`,
+    /// whatever converge receipts arrived since.
+    pub fn reported(&self, node: &str, now: DateTime<Utc>) -> Option<NodeState> {
+        self.reported
+            .read()
+            .expect("node state read lock is not poisoned")
+            .get(node)
+            .filter(|(_, at)| is_fresh(*at, now))
+            .map(|(state, _)| state.as_ref().clone())
     }
 
     /// The node's state when it arrived less than [`STATE_FRESH_SECS`] before `now`.
@@ -139,6 +160,16 @@ impl NodeStates {
             at,
         ))
     }
+}
+
+/// Whether `report` shows `node`'s current role settings applied: its settings digest is the node's and its `app-dev`
+/// role applied its plan.
+pub fn settings_applied(report: &NodeState, node: &db::Node) -> bool {
+    report.role_settings.as_deref() == Some(node.settings.digest().as_str())
+        && report
+            .roles
+            .get("app-dev")
+            .is_some_and(|r| r.applied.as_deref() == Some(r.planned.as_str()))
 }
 
 /// Whether a state that arrived at `at` still counts at `now`.

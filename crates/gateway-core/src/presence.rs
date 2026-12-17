@@ -293,6 +293,7 @@ pub async fn test_come_online(state: &AppState, node: &str, at: DateTime<Utc>) -
             wake().await;
         }
         linux_app_dev_came_online(node).await;
+        retry_replicas(state, node);
     }
     Ok(came_online)
 }
@@ -457,12 +458,56 @@ async fn apply_presence(
             wake().await;
         }
         linux_app_dev_came_online(&node).await;
+        retry_replicas(state, &node);
+    }
+}
+
+/// Records `observed`, the state report of `node` stored at `at`. A report that shows the node's settings applied when
+/// its last report did not retries the replica refreshes that waited on it, unless it comes from a seed. It compares
+/// reports only: a converge receipt that showed them applied first does not hide the change.
+async fn record_state(
+    state: &AppState,
+    node: &db::Node,
+    observed: NodeState,
+    at: DateTime<Utc>,
+    queue_events: bool,
+) {
+    let applied = crate::converge::settings_applied(&observed, node)
+        && !state
+            .node_states
+            .reported(&node.name, at)
+            .is_some_and(|before| crate::converge::settings_applied(&before, node));
+    if state.node_states.record(observed, at) {
+        node_updated(&node.name).await;
+    }
+    if applied && queue_events {
+        retry_replicas(state, &node.name);
+    }
+}
+
+/// Drives the live node state path for `observed` in tests (matching a node state KV put).
+#[cfg(any(test, feature = "test-fixtures"))]
+pub async fn test_report(
+    state: &AppState,
+    observed: NodeState,
+    at: DateTime<Utc>,
+) -> db::Result<()> {
+    if let Some(node) = db::get_node(&observed.node).await? {
+        record_state(state, &node, observed, at, true).await;
+    }
+    Ok(())
+}
+
+/// A replica refresh that failed because `node` was not ready runs again now that it is.
+fn retry_replicas(state: &AppState, node: &str) {
+    if let Some(retry) = state.hooks.retry_replicas {
+        retry(state.clone(), node.to_owned());
     }
 }
 
 impl Follower {
-    /// Takes one node state entry from a node the Gateway knows.
-    async fn node_state(&self, entry: Entry) {
+    /// Takes one node state entry from a node the Gateway knows. A seed (`queue_events` false) wakes nothing.
+    async fn node_state(&self, entry: Entry, queue_events: bool) {
         if entry.operation != Operation::Put {
             self.state.node_states.forget(&entry.key);
             return;
@@ -520,9 +565,7 @@ impl Follower {
                 }
             });
         }
-        if self.state.node_states.record(observed, at) {
-            node_updated(&entry.key).await;
-        }
+        record_state(&self.state, &node_record, observed, at, queue_events).await;
     }
 
     /// Seeds the view from both buckets: a node whose presence is in the bucket is online at once.
@@ -533,7 +576,7 @@ impl Follower {
         }
         let (entries, state_seq) = snapshot(&self.node_states).await?;
         for entry in entries {
-            self.node_state(entry).await;
+            self.node_state(entry, false).await;
         }
         Ok((presence_seq, state_seq))
     }
@@ -557,7 +600,7 @@ impl Follower {
                 }
                 entry = states.next() => {
                     let entry = entry.ok_or_else(|| anyhow::anyhow!("node state watch ended"))??;
-                    self.node_state(entry).await;
+                    self.node_state(entry, true).await;
                 }
                 () = tokio::time::sleep_until(next.unwrap_or_else(Instant::now)), if next.is_some() => {
                     for node in self.deadlines.expired(Instant::now()) {
