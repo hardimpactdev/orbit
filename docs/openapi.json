@@ -17289,14 +17289,6 @@
         "responses": {
           "200": {
             "description": "Redacted release artifact storage configuration and retention settings.",
-            "headers": {
-              "Cache-Control": {
-                "schema": {
-                  "type": "string",
-                  "const": "no-store"
-                }
-              }
-            },
             "content": {
               "application/json": {
                 "schema": {
@@ -17453,15 +17445,7 @@
         },
         "responses": {
           "200": {
-            "description": "Settings saved after a non-mutating S3 bucket probe succeeded. Credential values are omitted.",
-            "headers": {
-              "Cache-Control": {
-                "schema": {
-                  "type": "string",
-                  "const": "no-store"
-                }
-              }
-            }
+            "description": "Settings saved after a non-mutating S3 bucket probe succeeded. Credential values are omitted."
           },
           "403": {
             "$ref": "#/components/responses/Forbidden"
@@ -17493,14 +17477,6 @@
         "responses": {
           "200": {
             "description": "Retention prune summary across S3 and Hub local retained storage.",
-            "headers": {
-              "Cache-Control": {
-                "schema": {
-                  "type": "string",
-                  "const": "no-store"
-                }
-              }
-            },
             "content": {
               "application/json": {
                 "schema": {
