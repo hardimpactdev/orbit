@@ -1,0 +1,26 @@
+---
+title: "Live Streaming & vNext Fast Lane"
+description: "Interactive sequence diagram of Conn's two-lane streaming pipeline: 0 ms local optimistic sends, bounded in-memory LivePreviewHub deltas, Track 1 IPC speedups, and Track 2 binary/QUIC transport."
+---
+
+Conn separates **ephemeral live rendering** from **durable SQLite settlement** so tokens reach GPUI Desktop and iOS in single-digit milliseconds while SQLite remains the authoritative store for crash recovery and multi-device sync. Click any step below to inspect the invariants and benchmarked components.
+
+<div className="flow-at" data-chart="live-streaming-and-vnext"></div>
+
+## Key invariants to preserve
+
+- **Local durability before UI echo:** Outbound messages commit to isolated `outbox.sqlite3` (`FULL` sync) before the composer clears, so 0 ms optimistic rendering never risks losing user text.
+- **Bounded ephemeral memory:** `LivePreviewHub` enforces strict caps (`16` threads, `8` items/thread, `256 KiB`/item, `1 MiB` total) and retires every slot when the durable turn settles.
+- **Strict vendor CLI/SDK boundary:** WarmPool adoption, compact `sdk-host` deltas, Linux `cgroup.procs` tracking, and multiplexed UDS `acp-mcp-bridge` optimize transport around official vendor CLIs/SDKs without altering provider semantics.
+- **Dual-protocol fleet safety:** Legacy clients without `acceptLivePreviews` or binary WS v3 / QUIC continue receiving byte-identical durable turns over JSON WS v2.
+
+## Related documentation
+
+<CardGroup cols={2}>
+  <Card title="Live Streaming & vNext Architecture" icon="layers" href="/concepts/streaming-and-vnext-architecture">
+    Full architectural rationale, independent review findings, rejected alternatives, and benchmark proofs.
+  </Card>
+  <Card title="Thread Creation & Turn Lifecycle" icon="message-square" href="/flows/thread-lifecycle">
+    Baseline durable command dispatch, SQLite event log, and async Orbit outbox flow.
+  </Card>
+</CardGroup>

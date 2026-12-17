@@ -30,7 +30,7 @@ use tokio::sync::{mpsc, watch};
 use crate::DRIVER;
 use crate::attachments;
 use crate::catalog;
-use crate::helper::{Helper, QueryEnd, QueryEvent, QueryHandle};
+use crate::helper::{DeltaKind, Helper, QueryEnd, QueryEvent, QueryHandle};
 use crate::ids::{self, Env, SystemEnv};
 use crate::launch::{
     self, BypassAvailability, ClaudeConfig, PolicyInput, QueryInput, QueryPolicy, T3_MCP_SERVER,
@@ -38,7 +38,7 @@ use crate::launch::{
 use crate::mapper::{AutoDisabledBy, AutoFallback, Mapper, Out};
 use crate::protocol::{
     CONVERSATION_NOT_FOUND, CONVERSATION_NOT_FOUND_DETAIL, CanUseTool, ControlRequest, Delivery,
-    Elicitation, Inbound, UserDialog, user_message_value,
+    Delta, Elicitation, Inbound, StreamEvent, StreamEventMsg, UserDialog, user_message_value,
 };
 
 /// T3's `appliedSessionTitles`, which its adapter keeps for all sessions: the title last applied
@@ -186,7 +186,7 @@ const STOP_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKFLOW_STOP_TIMEOUT: Duration = Duration::from_secs(15);
 /// The helper's session-file calls (T3's worker timeout).
 const FUNCTION_TIMEOUT: Duration = Duration::from_secs(30);
-const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 pub const EVENT_CAPACITY: usize = 256;
 const LOGGED_SKIPS_CAP: usize = 64;
 
@@ -1294,6 +1294,32 @@ async fn drive(
                     }
                 }
                 message
+            }
+            Some(QueryEvent::Delta { index, kind, text }) => {
+                // Fast-path root-level content_block_delta from `sdk-host` (`t: "d"`): skips
+                // non-delta Value inspections and serde `Value` deserialization.
+                if !answered {
+                    answered = true;
+                    if let Some(live) = inner
+                        .lock()
+                        .live
+                        .as_mut()
+                        .filter(|l| l.generation == generation)
+                    {
+                        live.answered = true;
+                    }
+                }
+                request_at = None;
+                let delta = match kind {
+                    DeltaKind::Text => Delta::TextDelta { text },
+                    DeltaKind::Thinking => Delta::ThinkingDelta { thinking: text },
+                };
+                Inbound::StreamEvent(StreamEventMsg {
+                    event: StreamEvent::ContentBlockDelta { index, delta },
+                    parent_tool_use_id: None,
+                    user_message_uuids: None,
+                    user_message_uuid: None,
+                })
             }
             Some(QueryEvent::Request { id, kind, args }) if kind == "stopHook" => {
                 let check = {

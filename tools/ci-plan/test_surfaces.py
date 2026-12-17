@@ -536,7 +536,7 @@ class SelectorTests(unittest.TestCase):
         self.assertEqual(mixed.jobs(), {"macos-ipc", "tooling"})
         everything = surfaces.everything(self.root, "all")
         self.assertTrue(everything.macos_ipc and everything.static_php)
-        self.assertEqual(everything.jobs(), set(surfaces.CHECK_JOBS) - {"rust", "nats", "macos-agent", "docs", "swamp"})
+        self.assertEqual(everything.jobs(), set(surfaces.CHECK_JOBS) - {"rust", "nats", "macos-agent", "docs", "swamp", "station-linux"})
         self.assertFalse(self.select("apps/other/x.txt").macos_ipc)
 
     def test_every_workflow_file_runs_the_release_tool_suite(self):
@@ -716,7 +716,7 @@ class SelectorTests(unittest.TestCase):
 
     def test_everything_selects_every_conn_job(self):
         jobs = everything(self.root, "").jobs()
-        self.assertEqual(jobs, set(surfaces.CHECK_JOBS) - {"rust", "nats", "macos-agent", "docs", "swamp"})
+        self.assertEqual(jobs, set(surfaces.CHECK_JOBS) - {"rust", "nats", "macos-agent", "docs", "swamp", "station-linux"})
 
     def test_orbit_embedded_conn_scripts_reach_orbit_paths_and_gpui_scripts_stay_known(self):
         agent_dir = self.root / "crates/agent/src/macos"

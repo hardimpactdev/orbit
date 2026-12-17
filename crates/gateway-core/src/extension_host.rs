@@ -201,7 +201,7 @@ pub trait Resources: Send + Sync + 'static {
         &self,
         id: i64,
         review: orbit_extension::ReviewedPullRequest,
-    ) -> BoxFuture<'_, HostResult<orbit_extension::TaskPullRequest>>;
+    ) -> BoxFuture<'_, HostResult<orbit_extension::PublishedPullRequest>>;
 
     fn instance_clone(
         &self,
@@ -741,7 +741,7 @@ impl<S: Resources> Host for GatewayHost<S> {
         &self,
         id: i64,
         review: orbit_extension::ReviewedPullRequest,
-    ) -> BoxFuture<'_, HostResult<orbit_extension::TaskPullRequest>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::PublishedPullRequest>> {
         self.resources.ready_task_pull_request(id, review)
     }
 

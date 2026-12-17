@@ -204,6 +204,16 @@ impl LiveThread {
         !lock(&self.state).background_turns.is_empty() || self.session.has_pending_background_work()
     }
 
+    /// True if the session has an active turn or pending background work (must not be evicted
+    /// as an idle pre-warmed standby).
+    pub(crate) fn is_busy(&self) -> bool {
+        let state = lock(&self.state);
+        state.active.is_some()
+            || !state.background_turns.is_empty()
+            || !state.mcp_sign_ins.is_empty()
+            || self.session.has_pending_background_work()
+    }
+
     fn active(&self) -> Option<ActiveRun> {
         lock(&self.state).active.clone()
     }
@@ -697,6 +707,228 @@ impl Inner {
         }
     }
 
+    /// Default grace period before tearing down idle pre-warmed sessions after all clients leave.
+    const DEFAULT_WARM_IDLE_GRACE: Duration = Duration::from_secs(180);
+
+    fn warm_pool_enabled() -> bool {
+        std::env::var_os("CONN_WARM_POOL").is_none_or(|v| v != "0")
+    }
+
+    fn warm_idle_grace() -> Duration {
+        std::env::var("CONN_WARM_POOL_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(Self::DEFAULT_WARM_IDLE_GRACE)
+    }
+
+    /// Handles transitions between 0 and >0 connected Conn clients (`WarmPool` lifecycle).
+    pub(crate) fn on_client_presence_changed(self: &Arc<Self>, present: bool) {
+        let generation = self.warm_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.shutting_down() {
+            return;
+        }
+        self.providers.set_client_presence(present);
+        if !present {
+            let inner = Arc::clone(self);
+            let grace = Self::warm_idle_grace();
+            tokio::spawn(async move {
+                if !grace.is_zero() {
+                    tokio::time::sleep(grace).await;
+                }
+                if inner.warm_generation.load(Ordering::Acquire) != generation
+                    || inner.connected_clients.load(Ordering::Acquire) > 0
+                {
+                    return;
+                }
+                let idle_thread = lock(&inner.warm_thread).take();
+                if let Some(tid) = idle_thread
+                    && inner.live_thread(&tid).is_some_and(|live| !live.is_busy())
+                {
+                    inner.close_session(&tid).await;
+                }
+            });
+        }
+    }
+
+    /// Waits for any in-flight pre-warm open for `thread_id` so a turn adopts it directly.
+    pub(crate) async fn wait_for_prewarm(&self, thread_id: &str) {
+        let notify = lock(&self.warm_inflight).get(thread_id).cloned();
+        if let Some(notify) = notify {
+            notify.notified().await;
+        }
+    }
+
+    /// Lazily pre-warms at most one standby lazy-open ACP (`antigravity`) session when a client
+    /// opens a foreground thread (`acceptLivePreviews: true`), so hitting Enter skips process
+    /// spawn + `initialize` + `authenticate`.
+    pub(crate) fn maybe_prewarm_thread(self: &Arc<Self>, thread_id: String) {
+        if !Self::warm_pool_enabled()
+            || self.shutting_down()
+            || self.connected_clients.load(Ordering::Acquire) == 0
+            || self.live_thread(&thread_id).is_some()
+        {
+            return;
+        }
+        {
+            let mut inflight = lock(&self.warm_inflight);
+            if inflight.contains_key(&thread_id) {
+                return;
+            }
+            inflight.insert(thread_id.clone(), Arc::new(tokio::sync::Notify::new()));
+        }
+        let expected_gen = self.warm_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        struct InflightGuard {
+            inner: Arc<Inner>,
+            thread_id: String,
+        }
+        impl Drop for InflightGuard {
+            fn drop(&mut self) {
+                if let Some(notify) = lock(&self.inner.warm_inflight).remove(&self.thread_id) {
+                    notify.notify_waiters();
+                }
+            }
+        }
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let _guard = InflightGuard {
+                inner: Arc::clone(&inner),
+                thread_id: thread_id.clone(),
+            };
+            if inner.shutting_down()
+                || inner.connected_clients.load(Ordering::Acquire) == 0
+                || inner.warm_generation.load(Ordering::Acquire) != expected_gen
+                || inner.live_thread(&thread_id).is_some()
+            {
+                return;
+            }
+            let tid = thread_id.clone();
+            let loaded = inner
+                .read(
+                    move |store| -> Result<Option<(Value, Option<Value>)>, String> {
+                        let Some(thread) = store.thread_record(&tid)? else {
+                            return Ok(None);
+                        };
+                        let project = thread["projectId"]
+                            .as_str()
+                            .map(|pid| store.project(pid))
+                            .transpose()?
+                            .flatten();
+                        Ok(Some((thread, project)))
+                    },
+                )
+                .await;
+            let Ok(Some((thread, project))) = loaded else {
+                return;
+            };
+            if !thread["archivedAt"].is_null() || !thread["deletedAt"].is_null() {
+                return;
+            }
+            let instance = thread["modelSelection"]["instanceId"]
+                .as_str()
+                .or_else(|| thread["providerInstanceId"].as_str())
+                .unwrap_or_default()
+                .to_owned();
+            if instance.is_empty() {
+                return;
+            }
+            let Some(provider) = inner.providers.resolve(&instance) else {
+                return;
+            };
+            // Only pre-warm providers whose `open_session` is lazy (no wasted `session/new`).
+            if provider.driver() != "antigravity" {
+                return;
+            }
+            let project_id = thread["projectId"].as_str();
+            if let Some(host) = &inner.host
+                && !host.provider_instance_enabled(project_id, &instance)
+            {
+                return;
+            }
+            let Ok(model_selection) =
+                from_json::<conn_contract::ModelSelection>(thread["modelSelection"].clone())
+            else {
+                return;
+            };
+            let project_root = project
+                .as_ref()
+                .and_then(|p| p["workspaceRoot"].as_str())
+                .map(str::to_owned);
+            let Ok(dir) = crate::directory::resolve(&thread, project_root) else {
+                return;
+            };
+            if let crate::directory::ThreadDirectory::Folder(path) = &dir
+                && crate::directory::verify_folder_async(path.clone())
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            let cwd = dir.cwd().map(str::to_owned);
+            let mut runtime_policy: RuntimePolicy = match from_json(json!({
+                "runtimeMode": thread["runtimeMode"],
+                "interactionMode": thread["interactionMode"],
+                "cwd": cwd,
+            })) {
+                Ok(p) => p,
+                Err(_) => return,
+            };
+            if let Some(policy) = &inner.policy_override {
+                policy.apply(&mut runtime_policy);
+            }
+            // Enforce hard cap = 1 standby warm session: evict any previous idle warm thread.
+            let previous_warm = {
+                let mut warm = lock(&inner.warm_thread);
+                warm.take().filter(|prev| prev != &thread_id)
+            };
+            if let Some(prev) = previous_warm
+                && inner.live_thread(&prev).is_some_and(|live| !live.is_busy())
+            {
+                inner.close_session(&prev).await;
+            }
+            if inner.shutting_down()
+                || inner.connected_clients.load(Ordering::Acquire) == 0
+                || inner.warm_generation.load(Ordering::Acquire) != expected_gen
+                || inner.live_thread(&thread_id).is_some()
+            {
+                return;
+            }
+            let session_id = format!("provider-session:{thread_id}:warm");
+            if let Ok(Some(live)) = inner
+                .open_live(
+                    &thread_id,
+                    &instance,
+                    &session_id,
+                    &model_selection,
+                    &runtime_policy,
+                )
+                .await
+            {
+                let (keep, superseded) = {
+                    let mut warm = lock(&inner.warm_thread);
+                    let still_valid = !inner.shutting_down()
+                        && inner.connected_clients.load(Ordering::Acquire) > 0
+                        && inner.warm_generation.load(Ordering::Acquire) == expected_gen;
+                    if still_valid {
+                        let prev = warm.replace(thread_id.clone()).filter(|p| p != &thread_id);
+                        (true, prev)
+                    } else {
+                        (false, None)
+                    }
+                };
+                if !keep {
+                    if !live.is_busy() {
+                        inner.close_session(&thread_id).await;
+                    }
+                } else if let Some(prev) = superseded
+                    && inner.live_thread(&prev).is_some_and(|l| !l.is_busy())
+                {
+                    inner.close_session(&prev).await;
+                }
+            }
+        });
+    }
+
     /// Opens a provider session for the thread on `instance` and makes it the thread's live
     /// one. `None`: shutdown began, or another session for the thread won the race.
     pub(crate) async fn open_live(
@@ -1107,6 +1339,31 @@ impl Inner {
         if let Some(folder) = &context.folder {
             crate::directory::verify_folder_async(folder.clone()).await?;
         }
+        // For a brand-new thread (no historical native conversation to auto-resume), capture
+        // the missing baseline in parallel with read-only session open while holding `lease`,
+        // joining strictly before `start_turn` so no tool write can contaminate the baseline.
+        // Declared after `lease` and wrapped in `EarlyBaselineGuard` so any early `?` return
+        // aborts the task before `lease` drops.
+        let mut early_baseline = if self.checkpoints.is_some()
+            && context.provider_thread.is_none()
+            && context.thread["lineage"]["sideChat"] != true
+            && let Some(cwd) = context.cwd.clone()
+        {
+            let scope_id = crate::checkpoint::scope_id(thread_id);
+            let run_ordinal = context.run["ordinal"].as_u64().unwrap_or(1);
+            let inner = Arc::clone(self);
+            let expected_scope = scope_id.clone();
+            let expected_cwd = cwd.clone();
+            Some(EarlyBaselineGuard {
+                scope_id: expected_scope,
+                cwd: expected_cwd,
+                handle: Some(tokio::spawn(async move {
+                    inner.capture_baseline(&scope_id, &cwd, run_ordinal).await;
+                })),
+            })
+        } else {
+            None
+        };
 
         let model_selection: conn_contract::ModelSelection =
             from_json(context.run["modelSelection"].clone()).map_err(|e| e.to_string())?;
@@ -1203,6 +1460,9 @@ impl Inner {
             );
             context.provider_thread = None;
         }
+        // If a foreground-thread warm open is already in flight for this thread, wait for it so
+        // we adopt the warm session instead of spawning a second CLI process.
+        self.wait_for_prewarm(thread_id).await;
         // A live session of another instance closes; the run opens one on its own instance.
         // A fresh run releases the session too: each holds one native conversation
         // (`sessionsReleasedByFreshContext`). One still running background work stays open
@@ -1754,12 +2014,21 @@ impl Inner {
         };
         // The baseline holds no change of this turn: the provider has not had the message.
         if let Some((scope_id, cwd)) = scope {
-            self.capture_baseline(
-                &scope_id,
-                &cwd,
-                context.run["ordinal"].as_u64().unwrap_or(1),
-            )
-            .await;
+            let run_ordinal = context.run["ordinal"].as_u64().unwrap_or(1);
+            match early_baseline.take() {
+                Some(guard) if guard.scope_id == scope_id && guard.cwd == cwd => {
+                    let _ = guard.into_handle().await;
+                }
+                Some(guard) => {
+                    drop(guard);
+                    self.capture_baseline(&scope_id, &cwd, run_ordinal).await;
+                }
+                None => {
+                    self.capture_baseline(&scope_id, &cwd, run_ordinal).await;
+                }
+            }
+        } else {
+            drop(early_baseline.take());
         }
         drop(lease);
         if let Some(observer) = &self.observer {
@@ -2377,8 +2646,8 @@ impl Inner {
         mut events: mpsc::Receiver<ProviderEvent>,
     ) {
         let mut streaming = AssistantStreaming::new(lock(&live.state).streaming_mode);
-        // Held turn items whose position is taken (T3's `reservedHeldTurnItemIds`).
-        let mut reserved: Vec<(String, String)> = Vec::new();
+        // Held turn items whose position is taken (T3's `reservedHeldTurnItemIds`), with ordinal.
+        let mut reserved: Vec<(String, String, Option<i64>)> = Vec::new();
         // Events read ahead of the one being stored, to find continuation requests among them.
         let mut ahead: std::collections::VecDeque<ProviderEvent> =
             std::collections::VecDeque::new();
@@ -2634,6 +2903,7 @@ impl Inner {
             };
             if matches!(translated, Translated::Terminal { .. }) {
                 self.command_output.finish_thread(&thread_id);
+                self.live_preview.retire_thread(&thread_id);
             }
             match translated {
                 Translated::Ignore => {}
@@ -2681,6 +2951,32 @@ impl Inner {
                     }
                 }
                 Translated::Event(draft) => {
+                    let live_item_meta = (draft.event_type == "turn-item.updated")
+                        .then(|| {
+                            let item_type = draft.payload["type"].as_str()?;
+                            if !matches!(item_type, "assistant_message" | "reasoning") {
+                                return None;
+                            }
+                            let item_id = draft.payload["id"].as_str()?.to_owned();
+                            if item_id.is_empty() {
+                                return None;
+                            }
+                            let streaming_flag = draft.payload["streaming"] == true;
+                            let run = draft.payload["runId"].as_str().map(str::to_owned);
+                            let text = draft.payload["text"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            Some((
+                                draft.thread_id.clone(),
+                                item_id,
+                                run,
+                                item_type.to_owned(),
+                                streaming_flag,
+                                text,
+                            ))
+                        })
+                        .flatten();
                     let held_item = (draft.event_type == "turn-item.updated"
                         && draft.payload["streaming"] == true)
                         .then(|| {
@@ -2689,23 +2985,74 @@ impl Inner {
                                 draft.payload["id"].as_str().unwrap_or_default().to_owned(),
                             )
                         });
+                    // Tap streaming assistant/reasoning items into the ephemeral in-memory
+                    // live preview hub BEFORE `AssistantStreaming` paragraph filtering.
+                    // Never changes durable commits or `Turn`-mode suppression.
+                    if let Some((tid, iid, run, item_type, true, text)) = &live_item_meta
+                        && streaming.mode() != crate::streaming::ResponseStreamingMode::Turn
+                        && !text.is_empty()
+                    {
+                        let ordinal = if let Some((_, _, ord)) =
+                            reserved.iter().find(|(t, i, _)| t == tid && i == iid)
+                        {
+                            *ord
+                        } else {
+                            if !pending_drafts.is_empty() {
+                                self.commit(std::mem::take(&mut pending_drafts)).await;
+                            }
+                            let ord = self.reserve_position(tid, iid).await;
+                            if reserved.len() >= crate::streaming::MAX_TRACKS {
+                                reserved.remove(0);
+                            }
+                            reserved.push((tid.clone(), iid.clone(), ord));
+                            ord
+                        };
+                        let mut shell = draft.payload.clone();
+                        if let Some(obj) = shell.as_object_mut() {
+                            obj.insert("text".to_owned(), Value::String(String::new()));
+                            if let Some(ord) = ordinal
+                                && obj.get("ordinal").is_none_or(Value::is_null)
+                            {
+                                obj.insert("ordinal".to_owned(), json!(ord));
+                            }
+                        }
+                        self.live_preview.update(
+                            tid,
+                            iid,
+                            run.clone(),
+                            item_type,
+                            ordinal,
+                            shell,
+                            text,
+                        );
+                    }
+                    let retire_settled = live_item_meta
+                        .as_ref()
+                        .filter(|(_, _, _, _, is_streaming, _)| !*is_streaming)
+                        .map(|(tid, iid, _, _, _, _)| (tid.clone(), iid.clone()));
                     match streaming.filter(draft, self.clock.now_millis()) {
-                        Some(draft) => pending_drafts.push(draft),
+                        Some(draft) => {
+                            pending_drafts.push(draft);
+                            if let Some((tid, iid)) = retire_settled {
+                                self.commit(std::mem::take(&mut pending_drafts)).await;
+                                self.live_preview.retire_item(&tid, &iid);
+                            }
+                        }
                         // Held text writes nothing, so its item would take a position only
                         // when written, behind every item that began after it.
                         None => {
                             if let Some(key) = held_item
                                 && !key.1.is_empty()
-                                && !reserved.contains(&key)
+                                && !reserved.iter().any(|(t, i, _)| t == &key.0 && i == &key.1)
                             {
                                 if !pending_drafts.is_empty() {
                                     self.commit(std::mem::take(&mut pending_drafts)).await;
                                 }
-                                self.reserve_position(&key.0, &key.1).await;
+                                let ord = self.reserve_position(&key.0, &key.1).await;
                                 if reserved.len() >= crate::streaming::MAX_TRACKS {
                                     reserved.remove(0);
                                 }
-                                reserved.push(key);
+                                reserved.push((key.0, key.1, ord));
                             }
                         }
                     }
@@ -2760,7 +3107,7 @@ impl Inner {
                     }
                     // The root run's messages are closed; none of its text is flushed later.
                     streaming.forget_thread(&thread_id);
-                    reserved.retain(|(tid, _)| *tid != thread_id);
+                    reserved.retain(|(tid, _, _)| *tid != thread_id);
                     if let Some(run_id) = run_id {
                         live.take_active();
                         let failure = oom_failure(&thread_id, status, failure).await;
@@ -3075,13 +3422,17 @@ impl Inner {
     }
 
     /// Takes the next position for a held turn item (T3's `TurnItemPositionStore.allocate`).
-    async fn reserve_position(&self, thread_id: &str, item_id: &str) {
+    async fn reserve_position(&self, thread_id: &str, item_id: &str) -> Option<i64> {
         let (tid, iid) = (thread_id.to_owned(), item_id.to_owned());
-        if let Err(e) = self
+        match self
             .write(move |tx| tx.reserve_turn_item_position(&tid, &iid))
             .await
         {
-            eprintln!("conn-engine: could not reserve a turn item position: {e}");
+            Ok(ord) => ord,
+            Err(e) => {
+                eprintln!("conn-engine: could not reserve a turn item position: {e}");
+                None
+            }
         }
     }
 
@@ -3970,6 +4321,7 @@ impl Inner {
             };
             if let Some(live) = live {
                 self.command_output.finish_thread(&thread_id);
+                self.live_preview.retire_thread(&thread_id);
                 self.release(&thread_id, live, self.now_ms()).await;
             }
         }
@@ -4074,6 +4426,7 @@ impl Inner {
         self.drop_kept_tools(|_, _| true);
         for (thread_id, live) in closing {
             self.command_output.finish_thread(&thread_id);
+            self.live_preview.retire_thread(&thread_id);
             self.revoke_tools(live.tools.as_ref().map(|t| t.key.as_str()));
             closes.push(tokio::spawn(async move {
                 live.session.close().await;
@@ -4099,6 +4452,7 @@ impl Inner {
         if let Some(live) = live {
             let released_at = self.now_ms();
             self.command_output.finish_thread(thread_id);
+            self.live_preview.retire_thread(thread_id);
             self.release(thread_id, live, released_at).await;
         }
     }
@@ -4910,5 +5264,50 @@ impl crate::guard::CommitGate for SteerFallbackCommitGate {
             && !self.shutdown_entered.load(Ordering::Acquire)
             && !self.engine_dropped.load(Ordering::Acquire);
         Box::pin(async move { open })
+    }
+}
+
+/// RAII abort guard for the overlapped Turn-1 baseline capture task so any early `?` return
+/// cancels the spawned task before the workspace `lease` drops.
+struct EarlyBaselineGuard {
+    scope_id: String,
+    cwd: String,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl EarlyBaselineGuard {
+    fn into_handle(mut self) -> tokio::task::JoinHandle<()> {
+        self.handle.take().expect("early baseline handle present")
+    }
+}
+
+impl Drop for EarlyBaselineGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod early_baseline_guard_tests {
+    use super::EarlyBaselineGuard;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborts_spawned_task_when_dropped_without_await() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let guard = EarlyBaselineGuard {
+            scope_id: "scope:1".to_owned(),
+            cwd: "/tmp".to_owned(),
+            handle: Some(tokio::spawn(async move {
+                let _keep = tx;
+                std::future::pending::<()>().await;
+            })),
+        };
+        drop(guard);
+        assert!(
+            rx.await.is_err(),
+            "dropping EarlyBaselineGuard must abort the task and release its resources"
+        );
     }
 }

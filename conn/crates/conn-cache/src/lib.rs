@@ -12,5 +12,5 @@ pub use engine::{
 };
 pub use outbox::{
     Delivery, NewMessage, Outbox, OutboxEntry, OutboxError, OutboxFile, OutboxScope, OutboxState,
-    SendIntent, Transport, TurnState, UploadFailure, deliver, seen_message_ids,
+    SendIntent, Transport, TurnState, UploadFailure, deliver, outbox_path, seen_message_ids,
 };

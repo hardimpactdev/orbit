@@ -1,5 +1,6 @@
 # GitHub App manifest registration, browser callback, adoption, status show, installation sync,
-# teardown, webhook management, catch-up, and HMAC-authenticated webhook receiver.
+# teardown, webhook management, catch-up, and HMAC-authenticated webhook receiver, including signed push delivery to a
+# task Project against a synthetic App (github_app_fixture serves recorded GitHub answers on the disposable clone).
 command: github:app:show
 commands:
   - github:app:install
@@ -198,3 +199,122 @@ cases:
             code: validation.failed
             request: none
     expect: []
+
+  - id: signed-push-to-a-task-project-default-branch-starts-no-conflict-round
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/github/webhook refuses an unsigned push and a push signed over another body with 401 github.signature_invalid, before it reads the delivery"
+      - "a signed push to a github_app Project's default branch, whose task has no published pull request, is read for conflicts and answers 202 handled ignored: no Operation, no conflict round and no GitHub read"
+      - "a repeated delivery GUID answers 200 handled duplicate and is not read again"
+      - "a signed push to another branch, a deleted default branch or an unregistered repository, and a signed pull_request event for an unknown pull request, answer 202 handled ignored"
+      - "none of the deliveries changes the task, its Instance or its pull request"
+    summary: >-
+      Verify signed push delivery to a task Project against a synthetic GitHub App: refused when untrusted, ignored with
+      no Operation when no published task pull request is eligible, and recorded once per delivery GUID.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - github_app_fixture: {}
+      - project_fixture: {as: proj, type: generic, slug: proof-github-signed-push}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body:
+            type: monorepo
+            repository_url: "https://github.com/orbit-proof/signed-push.git"
+            source_access: github_app
+            default_branch: main
+            root: Mac
+          expect:
+            status: 200
+            json:
+              - {path: data.source_access, equals: github_app}
+              - {path: data.default_branch, equals: main}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof signed push task}
+    act:
+      - github_signed_delivery:
+          event: push
+          signature: none
+          body: {repository: {full_name: orbit-proof/signed-push}, ref: refs/heads/main, after: "1111111111111111111111111111111111111111"}
+          expect: {status: 401, code: github.signature_invalid, request: none}
+      - github_signed_delivery:
+          event: push
+          signature: other_body
+          body: {repository: {full_name: orbit-proof/signed-push}, ref: refs/heads/main, after: "1111111111111111111111111111111111111111"}
+          expect: {status: 401, code: github.signature_invalid, request: none}
+      - github_signed_delivery:
+          event: push
+          delivery: proof-signed-push-default-branch
+          body: {repository: {full_name: orbit-proof/signed-push}, ref: refs/heads/main, after: "1111111111111111111111111111111111111111"}
+          expect:
+            status: 202
+            request: none
+            json:
+              - {path: data, equals: {event: push, handled: ignored}}
+      - github_signed_delivery:
+          event: push
+          delivery: proof-signed-push-default-branch
+          body: {repository: {full_name: orbit-proof/signed-push}, ref: refs/heads/main, after: "1111111111111111111111111111111111111111"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, equals: {event: push, handled: duplicate}}
+      - github_signed_delivery:
+          event: push
+          delivery: proof-signed-push-other-branch
+          body: {repository: {full_name: orbit-proof/signed-push}, ref: refs/heads/feature, after: "2222222222222222222222222222222222222222"}
+          expect:
+            status: 202
+            request: none
+            json:
+              - {path: data, equals: {event: push, handled: ignored}}
+      - github_signed_delivery:
+          event: push
+          delivery: proof-signed-push-deleted
+          body: {repository: {full_name: orbit-proof/signed-push}, ref: refs/heads/main, after: "0000000000000000000000000000000000000000", deleted: true}
+          expect:
+            status: 202
+            request: none
+            json:
+              - {path: data, equals: {event: push, handled: ignored}}
+      - github_signed_delivery:
+          event: push
+          delivery: proof-signed-push-unregistered
+          body: {repository: {full_name: orbit-proof/unregistered}, ref: refs/heads/main, after: "3333333333333333333333333333333333333333"}
+          expect:
+            status: 202
+            request: none
+            json:
+              - {path: data, equals: {event: push, handled: ignored}}
+      - github_signed_delivery:
+          event: pull_request
+          delivery: proof-signed-pull-request-unknown
+          body:
+            action: synchronize
+            repository: {full_name: orbit-proof/signed-push}
+            pull_request:
+              number: 424242
+              state: open
+              draft: false
+              head: {sha: "4444444444444444444444444444444444444444", ref: unrelated}
+              base: {ref: main}
+          expect:
+            status: 202
+            request: none
+            json:
+              - {path: data, equals: {event: pull_request, handled: ignored}}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: "tasks/${task.id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: todo}
+              - {path: data.needs_attention, equals: false}
+              - {path: data.instance_id, equals: null}
+              - {path: data.pull_request, equals: null}

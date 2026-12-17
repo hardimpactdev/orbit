@@ -1,0 +1,397 @@
+# Resolve a confirmed merge conflict on a published task pull request (`task:resolve-conflicts`,
+# POST /api/v1/tasks/{task}/resolve-conflicts and MCP `task-resolve-conflicts`): refuses every task that is not a
+# top-level automated task waiting for review with its approved commit published, before it reads GitHub (including a
+# running task on its own task Instance and branch), every subtask and every caller without Gateway access. Refusals
+# start no Operation, read nothing from GitHub and change nothing on the task, its Instance, its branch or its agents.
+# Signed push delivery to a task Project (untrusted, duplicate, unrelated and ineligible) runs in
+# swamp/proof/github/app.cases.yaml against a synthetic App.
+#
+# Not proven here, and an explicit gap until an isolated agent provider and a GitHub App fixture can drive a task to a
+# published, approved pull request: the admitted path. A signed default-branch push and a racing request start exactly
+# one round with auto_merge off; one implementer turn in the original conversation; the pinned base fetched once; a
+# fresh reviewer; replay of the saved round; resume of an undelivered turn with its own client request ID and
+# 409 tasks.dispatch_unacknowledged; the publication-only retry, already_published, and 409 tasks.publication_moved on
+# an unrelated head or a closed pull request; 409 tasks.mergeability_unknown, tasks.no_conflict, tasks.not_published,
+# tasks.repair_held, tasks.capacity_unavailable (offline node) and tasks.instance_unavailable; a sleeping task
+# instance woken before the pinned base is fetched and the one turn is sent; no queue entry and no extra task
+# instance. These are proven by the Gateway's isolated tests in crates/gateway/src/api/extensions_tests/factory_merge/
+# (webhook.rs and conflict.rs) with GitHub, node and Conn fixtures.
+command: task:resolve-conflicts
+chart: task/resolve-conflicts
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: resolve-conflicts-refuses-ineligible-tasks-without-side-effects
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a task that is not waiting for review with its approved commit published with 409 tasks.merge_round_unavailable, before it reads GitHub"
+      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a task ID that is not a whole number with 422 validation_failed"
+      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses an unknown task with 404 not_found"
+      - "MCP task-resolve-conflicts returns isError with the same tasks.merge_round_unavailable and not_found refusals"
+      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a cancelled task with 409 tasks.merge_round_unavailable"
+      - "a refusal starts no Operation and leaves the task without a pull request or an Instance"
+    summary: Verify task:resolve-conflicts eligibility refusals over HTTP and MCP, with no Operation and no change to the task.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-resolve-conflicts-proj}
+      - task_fixture: {as: backlog, project_id: "${proj.id}", title: Proof conflict task}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${backlog.id}/resolve-conflicts"
+              expect: {status: 409, code: tasks.merge_round_unavailable, request: none}
+          - api:
+              method: POST
+              path: "tasks/not-a-task/resolve-conflicts"
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: "tasks/999999999/resolve-conflicts"
+              expect: {status: 404, code: not_found, request: none}
+          - mcp:
+              tool: task-resolve-conflicts
+              arguments: {task: "${backlog.id}"}
+              is_error: true
+              expect: {status: 200, code: tasks.merge_round_unavailable, request: none}
+          - mcp:
+              tool: task-resolve-conflicts
+              arguments: {task: 999999999}
+              is_error: true
+              expect: {status: 200, code: not_found, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+          - api:
+              method: GET
+              path: "tasks/${backlog.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.needs_attention, equals: false}
+                  - {path: data.instance_id, equals: null}
+                  - {path: data.pull_request, equals: null}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${backlog.id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: POST
+              path: "tasks/${backlog.id}/resolve-conflicts"
+              expect: {status: 409, code: tasks.merge_round_unavailable, request: none}
+          - api:
+              method: GET
+              path: "tasks/${backlog.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.pull_request, equals: null}
+
+  - id: resolve-conflicts-refuses-a-subtask-and-leaves-the-group-unchanged
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a subtask with 409 tasks.subtask_lifecycle; a group resolves conflicts only at its top-level task"
+      - "MCP task-resolve-conflicts refuses a subtask with isError and tasks.subtask_lifecycle"
+      - "the refusal starts no Operation and leaves the group and its subtask unchanged"
+    summary: Verify task:resolve-conflicts refuses a subtask over HTTP and MCP.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-resolve-conflicts-group}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body:
+                project_id: "${proj.id}"
+                title: Proof conflict group
+                brief: Verify that a conflict round applies to a group only at its top-level task.
+              save:
+                data.id: group_id
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.status, equals: backlog}
+          - api:
+              method: POST
+              path: tasks
+              body: {parent_id: "${group_id}", title: Proof conflict slice, brief: Verify that a slice resolves no conflict.}
+              save:
+                data.id: slice_id
+              expect:
+                status: 201
+                request: none
+                json:
+                  - {path: data.parent_id, equals: "${group_id}"}
+          - api:
+              method: POST
+              path: "tasks/${slice_id}/resolve-conflicts"
+              expect: {status: 409, code: tasks.subtask_lifecycle, request: none}
+          - mcp:
+              tool: task-resolve-conflicts
+              arguments: {task: "${slice_id}"}
+              is_error: true
+              expect: {status: 200, code: tasks.subtask_lifecycle, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+          - api:
+              method: GET
+              path: "tasks/${group_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: backlog}
+                  - {path: data.pull_request, equals: null}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${group_id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${group_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.pull_request, equals: null}
+
+  - id: resolve-conflicts-refuses-a-running-task-and-leaves-its-instance-and-agents-unchanged
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 1800
+    covers:
+      - "POST /api/v1/tasks/{task}/resolve-conflicts refuses a running task that holds its own task Instance and branch with 409 tasks.merge_round_unavailable, before it reads GitHub"
+      - "MCP task-resolve-conflicts refuses the same running task with isError and tasks.merge_round_unavailable"
+      - "the refusals start no Operation, send no turn to the task's agents and leave the task's status, attention, Instance, branch and starting commit unchanged, with no pull request"
+    summary: >-
+      Verify task:resolve-conflicts refuses a running task on its own Instance over HTTP and MCP, with no Operation and
+      no change to the task, its Instance, its branch or its agents.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture: {as: running, project_id: "${proj.id}", title: Proof conflict running task}
+    stages:
+      - act:
+          - api:
+              method: PATCH
+              path: nodes/app-dev/settings
+              body: {task_instances: true, task_slots: 1}
+              expect: {status: 200}
+          - api:
+              method: POST
+              path: "tasks/${running.id}/start"
+              operation_seconds: 900
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+          - api:
+              method: GET
+              path: "tasks/${running.id}"
+              until_seconds: 900
+              save: {data.instance_id: task_instance}
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.instance_id, not_null: true}
+        expect:
+          - api:
+              method: GET
+              path: "instances/${task_instance}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, contains: "task-${running.id}-"}
+                  - {path: data.status, equals: active}
+                  - {path: data.branch, not_null: true}
+      - act:
+          - api:
+              method: GET
+              path: "tasks/${running.id}"
+              save:
+                data.status: status_before
+                data.needs_attention: attention_before
+                data.updated_at: updated_before
+              expect: {status: 200, request: none}
+          - api:
+              method: GET
+              path: "instances/${task_instance}"
+              save:
+                data.branch: branch_before
+                data.starting_commit: commit_before
+                data.updated_at: instance_updated_before
+              expect: {status: 200, request: none}
+          - api:
+              method: POST
+              path: "tasks/${running.id}/resolve-conflicts"
+              expect: {status: 409, code: tasks.merge_round_unavailable, request: none}
+          - mcp:
+              tool: task-resolve-conflicts
+              arguments: {task: "${running.id}"}
+              is_error: true
+              expect: {status: 200, code: tasks.merge_round_unavailable, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+          - api:
+              method: GET
+              path: "tasks/${running.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: "${status_before}"}
+                  - {path: data.needs_attention, equals: "${attention_before}"}
+                  - {path: data.updated_at, equals: "${updated_before}"}
+                  - {path: data.instance_id, equals: "${task_instance}"}
+                  - {path: data.pull_request, equals: null}
+          - api:
+              method: GET
+              path: "instances/${task_instance}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: active}
+                  - {path: data.branch, equals: "${branch_before}"}
+                  - {path: data.starting_commit, equals: "${commit_before}"}
+                  - {path: data.updated_at, equals: "${instance_updated_before}"}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${running.id}/cancel"
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: PATCH
+              path: nodes/app-dev/settings
+              body: {task_instances: null, task_slots: null}
+              expect: {status: 200}
+        expect:
+          - api: {method: GET, path: "instances/${task_instance}", expect: {status: 404}}
+
+  - id: resolve-conflicts-refuses-callers-without-gateway-access
+    batch: no-grant
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks/{task}/resolve-conflicts from app-prod without Gateway access refuses 403 node_access.required"
+      - "MCP task-resolve-conflicts from app-prod without Gateway access refuses 403 node_access.required"
+      - "the refusals start no Operation and leave the task unchanged"
+    summary: Verify task:resolve-conflicts refuses a caller without Gateway access over HTTP and MCP, with no Operation and no change to the task.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-resolve-conflicts-auth}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof conflict access}
+    act:
+      - api:
+          method: POST
+          path: "tasks/${task.id}/resolve-conflicts"
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
+      - api:
+          method: POST
+          path: /mcp
+          as: app-prod
+          body:
+            jsonrpc: "2.0"
+            id: 1
+            method: tools/call
+            params:
+              name: task-resolve-conflicts
+              arguments: {task: "${task.id}"}
+          expect:
+            status: 403
+            code: node_access.required
+            request: none
+            json:
+              - {path: result, absent: true}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: "tasks/${task.id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.status, equals: todo}
+              - {path: data.instance_id, equals: null}
+              - {path: data.pull_request, equals: null}
+
+  - id: resolve-conflicts-signed-push-and-request-race-for-one-round
+    batch: enrolled-nodes
+    exclusive: true
+    pending: >-
+      not run: needs published_task_fixture (an isolated implementer and reviewer provider and a synthetic GitHub
+      repository that hold a task in waiting_for_review with its approved commit published on an open, ready pull
+      request, auto_merge off) and github_conflict_fixture (the synthetic GitHub API answering mergeable false, null or
+      true for that pull request at a pinned head and base, and moving either), neither of which the 3-guest fan-out
+      clone provides. The signed push itself runs in swamp/proof/github/app.cases.yaml. The admitted path, replay, resume, publication-only retry and the GitHub-dependent refusals are proven by the
+      Gateway's isolated tests in crates/gateway/src/api/extensions_tests/factory_merge/ (webhook.rs and conflict.rs).
+    covers:
+      - "a signed default-branch push and a racing POST /api/v1/tasks/{task}/resolve-conflicts for the same confirmed conflict start exactly one tasks.resolve_conflicts round with auto_merge off; the loser replays the round's Operation"
+      - "the round sends one follow-up to the original implementer, a fresh reviewer approves the merge and the approved commit is published on the same pull request; no extra task Instance and no queue entry"
+      - "a repeat for the same task, pull request, head and base returns the saved round with replayed true"
+      - "the request refuses 409 tasks.mergeability_unknown while GitHub has not computed mergeability and 409 tasks.no_conflict when it merges cleanly; neither starts work"
+      - "the request refuses 409 tasks.publication_moved when the head or the base moved, and the push starts nothing"
+    summary: Verify one conflict round for a racing signed push and request, and the GitHub-dependent refusals, against synthetic fixtures.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-resolve-conflicts-race}
+      - published_task_fixture: {as: published, project_id: "${proj.id}"}
+      - github_conflict_fixture: {as: pr, task: "${published.id}", mergeable: false}
+    act:
+      - github_signed_delivery:
+          event: push
+          delivery: proof-resolve-conflicts-race
+          body: {repository: {full_name: "${pr.repository}"}, ref: "refs/heads/${pr.base_branch}", after: "${pr.base}"}
+          expect: {status: 202, json: [{path: data.handled, equals: scheduled}]}
+      - api:
+          method: POST
+          path: "tasks/${published.id}/resolve-conflicts"
+          expect:
+            status: 202
+            json:
+              - {path: data.kind, equals: tasks.resolve_conflicts}
+    expect:
+      - api:
+          method: GET
+          path: "tasks/${published.id}"
+          until_seconds: 900
+          expect:
+            status: 200
+            json:
+              - {path: data.status, equals: waiting_for_review}
+              - {path: data.instance_id, equals: "${published.instance_id}"}

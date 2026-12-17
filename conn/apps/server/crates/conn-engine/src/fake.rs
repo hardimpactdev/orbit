@@ -145,6 +145,8 @@ pub struct FakeProvider {
     #[cfg(test)]
     pub(crate) steer_receipt: TestGate,
     #[cfg(test)]
+    pub(crate) open_session_gate: TestGate,
+    #[cfg(test)]
     pub(crate) start_turn_gate: TestGate,
     #[cfg(test)]
     pub(crate) decline_injection_gate: TestGate,
@@ -234,6 +236,8 @@ impl FakeProvider {
             answer_gate: None,
             #[cfg(test)]
             steer_receipt: Arc::default(),
+            #[cfg(test)]
+            open_session_gate: Arc::default(),
             #[cfg(test)]
             start_turn_gate: Arc::default(),
             #[cfg(test)]
@@ -533,6 +537,14 @@ impl Provider for FakeProvider {
         input: OpenSessionInput,
     ) -> BoxFuture<'_, ProviderResult<OpenedSession>> {
         Box::pin(async move {
+            #[cfg(test)]
+            {
+                let gate = crate::lock(&self.open_session_gate).take();
+                if let Some((entered, release)) = gate {
+                    let _ = entered.send(());
+                    let _ = release.await;
+                }
+            }
             self.sessions.fetch_add(1, Ordering::SeqCst);
             crate::lock(&self.opened_policies).push(conn_contract::to_json(&input.runtime_policy));
             *crate::lock(&self.mcp_servers) = input.mcp_servers.clone();

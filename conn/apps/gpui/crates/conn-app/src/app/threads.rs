@@ -105,6 +105,9 @@ pub(super) struct Threads {
         conn_contract::OrchestrationV2ThreadProjection,
         Option<i64>,
     )>,
+    /// Pre-reduced state for `launched` so `ConnApp::thread()` never flashes an empty
+    /// loading screen while `finish_open` reads the local SQLite cache asynchronously.
+    launched_state: Option<ThreadState>,
 }
 
 impl Threads {
@@ -212,9 +215,28 @@ impl ConnApp {
 
     /// The thread as the chat draws it, when it is in memory.
     pub(crate) fn thread(&self, id: &str) -> Option<&ThreadState> {
-        self.thread_env(id)
+        let engine_state = self
+            .thread_env(id)
             .and_then(|env| self.threads.engines.get(env))
-            .and_then(|slot| slot.engine.thread(id))
+            .and_then(|slot| slot.engine.thread(id));
+        if let Some(state) = engine_state {
+            if !state.entries.is_empty() || state.sequence.is_some() {
+                return Some(state);
+            }
+            if let Some(launched) = self
+                .threads
+                .launched_state
+                .as_ref()
+                .filter(|s| s.thread_id == id)
+            {
+                return Some(launched);
+            }
+            return Some(state);
+        }
+        self.threads
+            .launched_state
+            .as_ref()
+            .filter(|s| s.thread_id == id)
             .or_else(|| self.threads.local.get(id))
     }
 
@@ -1089,6 +1111,14 @@ impl ConnApp {
                 {
                     state.apply_projection(projection, sequence);
                 }
+                if app
+                    .threads
+                    .launched_state
+                    .as_ref()
+                    .is_some_and(|s| s.thread_id == id)
+                {
+                    app.threads.launched_state = None;
+                }
                 let has_live_subagents = slot.engine.has_live_subagents(&id);
                 if let Some((_, opened_at)) = app.perf_open.as_ref().filter(|(open, _)| *open == id)
                 {
@@ -1122,6 +1152,9 @@ impl ConnApp {
     ) {
         let env = self.thread_env(&id).map(str::to_owned);
         if env.is_some_and(|env| self.threads.engines.contains_key(&env)) {
+            let mut state = ThreadState::new(id.clone());
+            state.apply_projection(projection.clone(), sequence);
+            self.threads.launched_state = Some(state);
             self.threads.launched = Some((id, projection, sequence));
         } else {
             let mut state = ThreadState::new(id.clone());

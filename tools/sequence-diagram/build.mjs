@@ -17,22 +17,26 @@ const flowchartModules = [
   'flowchart-renderer',
 ];
 
+// Each docs site ships its own byte-identical copy of the sequence target, so either deploys alone.
+const docsTarget = (dir) => ({
+  dir,
+  jsFile: 'sequence-diagram.js',
+  cssFile: 'flow.css',
+  modules: sequenceModules,
+  stylesheets: ['flow.css'],
+  apiEntries: [
+    '  ARROWS: Object.freeze(ARROWS),',
+    '  ICONS: Object.freeze(ICON_NAMES),',
+    '  LIMITS: DEFAULT_LIMITS,',
+    '  parse: parseSequenceDiagram,',
+    '  renderSvg: renderSequenceDiagramSvg,',
+    '  createChart: createSequenceDiagramElement,',
+  ],
+});
+
 const targets = [
-  {
-    dir: 'docs',
-    jsFile: 'sequence-diagram.js',
-    cssFile: 'flow.css',
-    modules: sequenceModules,
-    stylesheets: ['flow.css'],
-    apiEntries: [
-      '  ARROWS: Object.freeze(ARROWS),',
-      '  ICONS: Object.freeze(ICON_NAMES),',
-      '  LIMITS: DEFAULT_LIMITS,',
-      '  parse: parseSequenceDiagram,',
-      '  renderSvg: renderSequenceDiagramSvg,',
-      '  createChart: createSequenceDiagramElement,',
-    ],
-  },
+  docsTarget('docs'),
+  docsTarget('conn/docs'),
   {
     dir: 'tools/sequence-diagram/dist',
     jsFile: 'diagram.js',

@@ -208,6 +208,7 @@ pub(crate) async fn replay(flavor: &'static Flavor, golden: &Value) -> Run {
         default_model: None,
         observer: None,
         tool_results: None,
+        lazy_session_new: false,
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -2620,6 +2621,7 @@ impl MockAgyHarness {
             default_model: None,
             observer: None,
             tool_results: None,
+            lazy_session_new: false,
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -5125,6 +5127,7 @@ async fn grok_interjections_do_not_serialize_behind_slow_in_flight_interjection(
         default_model: None,
         observer: None,
         tool_results: None,
+        lazy_session_new: false,
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -5450,6 +5453,7 @@ async fn antigravity_grace_expiry_delivers_terminal_even_when_event_channel_is_f
         default_model: None,
         observer: None,
         tool_results: None,
+        lazy_session_new: false,
     };
     // Tiny 1-slot bounded event channel that we control manually so `events.send().await` blocks!
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
@@ -6323,6 +6327,7 @@ async fn grok_concurrent_interjections_dedup_against_in_flight_interjection() {
         default_model: None,
         observer: None,
         tool_results: None,
+        lazy_session_new: false,
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));
@@ -6853,6 +6858,7 @@ async fn antigravity_interrupt_during_grace_claims_hold_and_reports_closed_write
             default_model: None,
             observer: None,
             tool_results: None,
+            lazy_session_new: false,
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -7750,6 +7756,7 @@ async fn antigravity_grace_interrupt_with_full_event_channel_sends_wire_cancels_
             default_model: None,
             observer: None,
             tool_results: None,
+            lazy_session_new: false,
         };
         // 1-slot bounded ProviderEvent channel drained manually so we can stall `events.send().await`.
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
@@ -8190,6 +8197,7 @@ async fn grok_kill_process_group_interrupt_with_full_event_channel_sends_reply_a
         default_model: None,
         observer: None,
         tool_results: None,
+        lazy_session_new: false,
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(1);
     let tx_probe = tx.clone();
@@ -8486,6 +8494,7 @@ async fn antigravity_stalled_wire_cancel_defers_cancellation_events_until_cancel
             default_model: None,
             observer: None,
             tool_results: None,
+            lazy_session_new: false,
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -8925,6 +8934,7 @@ async fn antigravity_dropping_interrupt_future_still_completes_cancel_and_settle
             default_model: None,
             observer: None,
             tool_results: None,
+            lazy_session_new: false,
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9291,6 +9301,7 @@ async fn antigravity_cancel_events_wait_for_stdin_flush_ack_not_just_channel_enq
             default_model: None,
             observer: None,
             tool_results: None,
+            lazy_session_new: false,
         };
         let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
         let events = Arc::new(Mutex::new(Vec::new()));
@@ -9637,6 +9648,7 @@ async fn grok_kill_process_group_bounds_wedged_permission_reply_flush_before_ter
         default_model: None,
         observer: None,
         tool_results: None,
+        lazy_session_new: false,
     };
     let (tx, mut rx) = mpsc::channel::<ProviderEvent>(session::EVENT_CAPACITY);
     let events = Arc::new(Mutex::new(Vec::new()));

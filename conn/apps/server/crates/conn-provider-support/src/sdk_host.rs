@@ -110,11 +110,25 @@ pub fn development_script() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../helpers/sdk-host/index.mjs")
 }
 
+/// Kind of compact streaming delta forwarded on `sdk-host`'s `t: "d"` fast pipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeltaKind {
+    Text,
+    Thinking,
+}
+
 /// What a query's driver receives.
 #[derive(Debug)]
 pub enum QueryEvent {
     /// An SDK message, as the SDK yields it.
     Message(Value),
+    /// Compact root-level streaming text/thinking delta (`ch: "sdk", t: "d"`), decoded directly
+    /// without intermediate `serde_json::Value` trees.
+    Delta {
+        index: u32,
+        kind: DeltaKind,
+        text: String,
+    },
     /// The SDK called one of our callbacks; answer with [`Query::answer`].
     Request {
         id: String,
@@ -209,6 +223,36 @@ struct Inner {
     state: Mutex<State>,
 }
 
+/// Default idle grace before shutting down a presence-warmed SDK host after all clients disconnect.
+const DEFAULT_WARM_IDLE_GRACE: Duration = Duration::from_secs(180);
+
+fn warm_pool_enabled() -> bool {
+    std::env::var_os("CONN_WARM_POOL").is_none_or(|v| v != "0")
+}
+
+fn warm_idle_grace() -> Duration {
+    std::env::var("CONN_WARM_POOL_IDLE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_WARM_IDLE_GRACE)
+}
+
+fn helper_is_runnable(command: &HelperCommand) -> bool {
+    if let Some(script) = command.args.first().map(Path::new)
+        && script
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e, "mjs" | "js" | "cjs"))
+    {
+        return script.is_file()
+            && script
+                .parent()
+                .is_some_and(|dir| dir.join("node_modules").is_dir());
+    }
+    command.program.is_file()
+}
+
 #[derive(Default)]
 struct State {
     running: Option<Running>,
@@ -220,6 +264,10 @@ struct State {
     replies: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
     /// Session-file calls in flight; they keep the helper up.
     holds: usize,
+    /// True while at least one Conn client is connected (`WarmPool` standby keepalive).
+    warm_client_present: bool,
+    /// Monotonic generation cancelling pending warm-idle shutdown timers when clients reconnect.
+    warm_generation: u64,
     /// Why the current host was stopped, for the sessions it ends.
     failure: Option<String>,
 }
@@ -380,11 +428,54 @@ impl Helper {
         })
     }
 
-    /// Stops the helper when no query is open and no call runs. Waits for it to exit.
+    /// Presence-driven standby pre-warm: when a Conn client connects, lazily starts the single
+    /// shared SDK host (if installed on disk) so the first Claude turn skips Node/SDK boot; when
+    /// all clients disconnect, tears it down after [`warm_idle_grace`] so idle containers stay at
+    /// 0 standby processes.
+    pub fn set_client_presence(&self, present: bool) {
+        self.set_client_presence_with_grace(present, warm_idle_grace());
+    }
+
+    fn set_client_presence_with_grace(&self, present: bool, grace: Duration) {
+        if present {
+            if !warm_pool_enabled() || !helper_is_runnable(&self.inner.command) {
+                return;
+            }
+            let mut state = self.inner.lock();
+            state.warm_client_present = true;
+            state.warm_generation = state.warm_generation.wrapping_add(1);
+            let _ = self.inner.ensure_running(&mut state);
+        } else {
+            let target_gen = {
+                let mut state = self.inner.lock();
+                if !state.warm_client_present {
+                    return;
+                }
+                state.warm_client_present = false;
+                state.warm_generation = state.warm_generation.wrapping_add(1);
+                state.warm_generation
+            };
+            let helper = self.clone();
+            tokio::spawn(async move {
+                if !grace.is_zero() {
+                    tokio::time::sleep(grace).await;
+                }
+                let still_idle = {
+                    let state = helper.inner.lock();
+                    state.warm_generation == target_gen && !state.warm_client_present
+                };
+                if still_idle {
+                    helper.stop_if_idle().await;
+                }
+            });
+        }
+    }
+
+    /// Stops the helper when no query is open, no call runs, and no client warm hold is active.
     pub async fn stop_if_idle(&self) {
         let running = {
             let mut state = self.inner.lock();
-            if !state.queries.is_empty() || state.holds > 0 {
+            if !state.queries.is_empty() || state.holds > 0 || state.warm_client_present {
                 return;
             }
             state.running.take()
@@ -396,7 +487,12 @@ impl Helper {
 
     /// Stops the helper now, open queries or not (server stop). Their drivers get an `End`.
     pub async fn stop(&self) {
-        let running = self.inner.lock().running.take();
+        let running = {
+            let mut state = self.inner.lock();
+            state.warm_client_present = false;
+            state.warm_generation = state.warm_generation.wrapping_add(1);
+            state.running.take()
+        };
         if let Some(running) = running {
             running.process.shutdown().await;
         }
@@ -510,11 +606,52 @@ impl Drop for ReplySlot<'_> {
     }
 }
 
+/// Fast-path zero-`Value` decode for `sdk-host` compact delta lines emitted by `index.mjs`:
+/// `{"ch":"sdk","t":"d","s":"<sessionId>","i":<u32>,"k":"<t|r>","d":"<json-string>"}`.
+/// Any non-canonical key order or whitespace returns `None` and falls back to `dispatch_sdk`.
+fn try_parse_compact_delta(text: &str) -> Option<(String, QueryEvent)> {
+    let rest = text.strip_prefix(r#"{"ch":"sdk","t":"d","s":""#)?;
+    let (session_id, rest) = rest.split_once(r#"","i":"#)?;
+    if session_id.contains(['\\', '"']) {
+        return None;
+    }
+    let (idx_str, rest) = rest.split_once(r#","k":""#)?;
+    let index = idx_str.parse::<u32>().ok()?;
+    let (kind, rest) = if let Some(after) = rest.strip_prefix(r#"t","d":"#) {
+        (DeltaKind::Text, after)
+    } else {
+        let after = rest.strip_prefix(r#"r","d":"#)?;
+        (DeltaKind::Thinking, after)
+    };
+    let d_json = rest.strip_suffix('}')?;
+    let bytes = d_json.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'"' || bytes[bytes.len() - 1] != b'"' {
+        return None;
+    }
+    let inner_bytes = &bytes[1..bytes.len() - 1];
+    let text = if !inner_bytes.contains(&b'\\')
+        && !inner_bytes.contains(&b'"')
+        && !inner_bytes.iter().any(|&b| b < 0x20)
+    {
+        d_json[1..d_json.len() - 1].to_owned()
+    } else {
+        serde_json::from_str::<String>(d_json).ok()?
+    };
+    Some((
+        session_id.to_owned(),
+        QueryEvent::Delta { index, kind, text },
+    ))
+}
+
 /// Reads one helper process's output until it exits.
 async fn route(inner: Arc<Inner>, generation: u64, mut rx: mpsc::Receiver<ProcEvent>) {
     while let Some(event) = rx.recv().await {
         match event {
             ProcEvent::Line(Line::Text(text)) => {
+                if let Some((query, event)) = try_parse_compact_delta(&text) {
+                    deliver_query_event(&inner, query, event).await;
+                    continue;
+                }
                 let Ok(line) = serde_json::from_str::<Value>(&text) else {
                     eprintln!("conn-provider-claude: the SDK host wrote a line that is not JSON");
                     continue;
@@ -642,13 +779,31 @@ async fn dispatch(inner: &Inner, mut line: Value) {
     }
 }
 
-/// A session's SDK message, request, cancel or end.
+/// A session's SDK message, compact delta, request, cancel or end.
 async fn dispatch_sdk(inner: &Inner, mut line: Value) {
-    let Some(query) = line["sessionId"].as_str().map(str::to_string) else {
+    let query_id = line["sessionId"]
+        .as_str()
+        .or_else(|| line["s"].as_str())
+        .map(str::to_string);
+    let Some(query) = query_id else {
         return;
     };
     let event = match line["t"].as_str().unwrap_or("") {
         "msg" => QueryEvent::Message(line.get_mut("m").map(Value::take).unwrap_or(Value::Null)),
+        "d" => {
+            let Some(index) = line["i"].as_u64().and_then(|v| u32::try_from(v).ok()) else {
+                return;
+            };
+            let kind = match line["k"].as_str() {
+                Some("t") => DeltaKind::Text,
+                Some("r") => DeltaKind::Thinking,
+                _ => return,
+            };
+            let Some(text) = line["d"].as_str().map(str::to_string) else {
+                return;
+            };
+            QueryEvent::Delta { index, kind, text }
+        }
         "request" => QueryEvent::Request {
             id: line["id"].as_str().unwrap_or_default().to_string(),
             kind: line["kind"].as_str().unwrap_or_default().to_string(),
@@ -660,6 +815,10 @@ async fn dispatch_sdk(inner: &Inner, mut line: Value) {
         "end" => QueryEvent::End(QueryEnd::from_line(&line)),
         _ => return,
     };
+    deliver_query_event(inner, query, event).await;
+}
+
+async fn deliver_query_event(inner: &Inner, query: String, event: QueryEvent) {
     let end = matches!(event, QueryEvent::End(_));
     let tx = {
         let mut state = inner.lock();
@@ -1302,5 +1461,116 @@ process.stdin.on("end", () => process.exit(0));
             "{error:?}"
         );
         assert_eq!(helper.pid(), None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn presence_warm_starts_helper_and_cools_when_clients_leave() {
+        let dir = std::env::temp_dir().join(format!("conn-host-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("host");
+        conn_support::test_util::executable(&fake, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        let helper = Helper::new(
+            HelperCommand::from_path(&fake),
+            "claudeAgent",
+            plain_driver("claude"),
+        );
+        assert_eq!(helper.pid(), None, "idle server starts with 0 helpers");
+        helper.set_client_presence_with_grace(true, Duration::from_millis(20));
+        let pid = helper.pid().expect("client presence warms standby helper");
+        // stop_if_idle must keep the helper alive while a client is connected.
+        helper.stop_if_idle().await;
+        assert_eq!(helper.pid(), Some(pid));
+        // When all clients disconnect, the helper shuts down cleanly after the grace period.
+        helper.set_client_presence_with_grace(false, Duration::from_millis(30));
+        for _ in 0..40 {
+            if helper.pid().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(helper.pid(), None, "helper cools to 0 standby when idle");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compact_delta_pipe_routes_and_beats_full_value_wrapping() {
+        let count = 2000usize;
+        let compact_line = r#"{"ch":"sdk","t":"d","s":"q1","i":0,"k":"t","d":"fn demo() {}"}"#;
+        let legacy_line = r#"{"ch":"sdk","t":"msg","driver":"claude","instanceId":"claudeAgent","sessionId":"q1","m":{"type":"stream_event","uuid":"00000000-0000-4000-8000-000000000001","session_id":"sess-1","parent_tool_use_id":null,"event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"fn demo() {}"}}}}"#;
+
+        // Verify live routing of both text and thinking compact deltas through Helper.
+        let script = r#"read open
+echo '{"ch":"sdk","t":"d","s":"q1","i":0,"k":"t","d":"hello "}'
+echo '{"ch":"sdk","t":"d","s":"q1","i":1,"k":"r","d":"plan"}'
+echo '{"ch":"sdk","t":"end","sessionId":"q1"}'
+"#;
+        let helper = Helper::new(
+            HelperCommand {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+            },
+            "claudeAgent",
+            plain_driver("claude"),
+        );
+        let mut query = helper.open(json!({}), json!({})).unwrap();
+        let mut rx = query.take_events().unwrap();
+        match rx.recv().await {
+            Some(QueryEvent::Delta { index, kind, text }) => {
+                assert_eq!(index, 0);
+                assert_eq!(kind, DeltaKind::Text);
+                assert_eq!(text, "hello ");
+            }
+            other => panic!("expected text Delta, got {other:?}"),
+        }
+        match rx.recv().await {
+            Some(QueryEvent::Delta { index, kind, text }) => {
+                assert_eq!(index, 1);
+                assert_eq!(kind, DeltaKind::Thinking);
+                assert_eq!(text, "plan");
+            }
+            other => panic!("expected thinking Delta, got {other:?}"),
+        }
+        assert!(matches!(rx.recv().await, Some(QueryEvent::End(_))));
+        helper.stop().await;
+
+        // Same-clock parse + wire-byte benchmark over 2,000 tokens.
+        let t0 = std::time::Instant::now();
+        let mut compact_bytes = 0usize;
+        for _ in 0..count {
+            let (sid, ev) = try_parse_compact_delta(compact_line).expect("compact parse");
+            assert_eq!(sid, "q1");
+            assert!(matches!(ev, QueryEvent::Delta { .. }));
+            compact_bytes += compact_line.len();
+        }
+        let compact_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let mut legacy_bytes = 0usize;
+        for _ in 0..count {
+            let v: Value = serde_json::from_str(legacy_line).expect("legacy parse");
+            assert_eq!(
+                v["m"]["event"]["delta"]["text"].as_str(),
+                Some("fn demo() {}")
+            );
+            legacy_bytes += legacy_line.len();
+        }
+        let legacy_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "M1.3_DELTA_PIPE_BENCH tokens={count} compact_ms={compact_ms:.2} legacy_ms={legacy_ms:.2} speedup={:.2}x compact_bytes={} legacy_bytes={} byte_reduction={:.2}x",
+            legacy_ms / compact_ms.max(0.001),
+            compact_bytes,
+            legacy_bytes,
+            legacy_bytes as f64 / compact_bytes as f64
+        );
+        assert!(
+            compact_bytes * 4 < legacy_bytes,
+            "expected >4x wire byte reduction ({compact_bytes} vs {legacy_bytes})"
+        );
+        assert!(
+            compact_ms < legacy_ms,
+            "expected compact decode ({compact_ms:.2} ms) to beat legacy Value decode ({legacy_ms:.2} ms)"
+        );
     }
 }

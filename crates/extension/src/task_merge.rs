@@ -2,9 +2,49 @@
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use orbit_proto::instance_check::{Commit, MergeRound};
+use std::sync::Arc;
+
+use orbit_proto::instance_check::Commit;
 
 use crate::{Host, HostResult, OperationFacts, TaskPullRequest};
+
+/// GitHub's live view of a task pull request, read for a conflict round. The reader has already checked that the pull
+/// request is in the Project's repository and that the Orbit GitHub App opened it.
+#[derive(Debug, Clone)]
+pub struct LivePullRequest {
+    /// Number in the Project's repository.
+    pub number: u64,
+    /// Current head commit.
+    pub head: Commit,
+    /// Branch the pull request merges from.
+    pub head_branch: String,
+    /// The base commit GitHub computed mergeability against.
+    pub base: Commit,
+    /// Branch the pull request targets.
+    pub base_branch: String,
+    /// The live tip of the target branch, read separately from the pull request.
+    pub base_tip: Commit,
+    /// Open and not merged.
+    pub open: bool,
+    /// A draft pull request.
+    pub draft: bool,
+    /// GitHub's answer: `None` while it still computes mergeability.
+    pub mergeable: Option<bool>,
+    /// Whether the head is in GitHub's merge queue.
+    pub queued: bool,
+}
+
+/// What a signed GitHub event did to a task's conflict round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ConflictCheck {
+    /// Nothing: no confirmed conflict, or the task is not eligible. Queue admission may go on.
+    None,
+    /// A conflict round started for this event.
+    Started,
+    /// A round already runs or waits for recovery: the pull request is not admitted to the queue.
+    Repairing,
+}
 
 /// Gateway environment variable for the repository-scoped GitHub account allowlist.
 pub const TRUSTED_REVIEWERS_ENV: &str = "ORBIT_TASKS_GITHUB_REVIEWERS";
@@ -35,6 +75,8 @@ pub enum TaskPublicationMatch {
     Number(u64),
     /// The commit recorded when Tasks published the pull request.
     Commit(Commit),
+    /// Every task publication in the Project, as a push to its default branch concerns.
+    Any,
 }
 
 /// A GitHub record that can request a fix-up on an Orbit task pull request.
@@ -103,6 +145,15 @@ pub enum MergeEvent {
         pulls: Vec<u64>,
         /// Branches GitHub associated with the check, if supplied.
         branches: Vec<String>,
+        /// Whether the check passed. A red check only makes the Gateway read the pull request for a conflict.
+        green: bool,
+    },
+    /// A branch moved. A push to a Project's default branch makes its task pull requests worth reading for a conflict.
+    Push {
+        /// The branch that moved.
+        branch: String,
+        /// Its new tip.
+        head: Commit,
     },
     /// A pull request became ready or changed its head.
     PullRequest {
@@ -164,13 +215,14 @@ pub trait TaskReviews: Send + Sync + 'static {
         merged_at: DateTime<Utc>,
     ) -> BoxFuture<'_, HostResult<()>>;
 
-    /// Prepares the task Instance and starts a fresh implementer turn while the caller owns the task lock.
-    fn start_merge_round<'a>(
-        &'a self,
-        host: &'a dyn Host,
+    /// Considers a signed GitHub event that may show a conflict on the task's published pull request. Takes the task
+    /// lock itself, so call it without holding it. Every refusal is silent: the task stays as it is.
+    fn conflict_event(
+        &self,
+        host: Arc<dyn Host>,
         task: i64,
-        round: MergeRound,
-    ) -> BoxFuture<'a, HostResult<()>>;
+        number: u64,
+    ) -> BoxFuture<'_, HostResult<ConflictCheck>>;
 
     /// Appends a fix-up and holds merge eligibility. The caller owns the task lock.
     fn record_feedback(
@@ -194,6 +246,17 @@ pub trait TaskMergeQueue: Send + Sync + 'static {
 
     /// Considers a newly published task PR, whose CI may have finished before publication was recorded.
     fn task_published(&self, task: i64) -> BoxFuture<'_, HostResult<()>>;
+
+    /// Reads a task pull request for a conflict round, with or without `auto_merge`. Refuses a pull request outside the
+    /// Project's repository or not opened by the Orbit GitHub App.
+    fn conflict_pull(
+        &self,
+        project: i64,
+        number: u64,
+    ) -> BoxFuture<'_, HostResult<LivePullRequest>>;
+
+    /// Takes a pull request out of GitHub's merge queue, if it is queued.
+    fn withdraw(&self, project: i64, number: u64) -> BoxFuture<'_, HostResult<()>>;
 
     /// Starts a `tasks.pr_merge` Operation. Its success means GitHub accepted the enqueue.
     fn start(&self, task: i64, pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>>;

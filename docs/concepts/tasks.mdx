@@ -74,7 +74,7 @@ After the final approval, the Gateway publishes the approved commit through its 
 The tasks extension reacts to every GitHub event on its own open pull requests, driven by webhooks with no polling. Three things wake the task's Instance for a fixup round:
 
 - **Trusted review feedback**: a `changes_requested` review or a `/fix` comment from an account on the repository's trusted list.
-- **A merge conflict with the default branch**: GitHub sends no pull request event when the default branch moves, so each `push` to the default branch makes the Gateway read the Project's open task pull requests. One that reads `mergeable: false` starts a merge round, whether or not `auto_merge` is on.
+- **A confirmed merge conflict with the default branch**: only GitHub's explicit `mergeable: false` on the published, approved head starts a conflict round, whether or not `auto_merge` is on. See [Resolve merge conflicts](#resolve-merge-conflicts).
 - **Red CI on the published head.** After three red CI rounds in a row, the task needs attention with reason `ci_failed` instead of starting a fourth.
 
 In a round the task shows `running` while the implementer fixes the work and the Project check runs, then `reviewing` while the reviewer reviews the new commit. When the Gateway has pushed the approved commit to the same pull request, the task returns to `waiting_for_review`. The pull request stays open throughout.
@@ -82,6 +82,16 @@ In a round the task shows `running` while the implementer fixes the work and the
 Two per-Project settings on [`project:update`](/api/project/update) add autonomy: with `auto_merge` on, a pull request whose approved head has green CI joins GitHub's merge queue, and `maintenance` runs dependency maintenance rounds (see [Factory](/concepts/factory)).
 
 <div className="flow-at" data-chart="task/publish-and-merge"></div>
+
+### Resolve merge conflicts
+
+GitHub sends no pull request event when the default branch moves, so a signed `push` to a Project's default branch makes the Gateway read that Project's eligible task pull requests. A `pull_request` or check event on a task pull request, and the task's own publication, read that pull request too. GitHub computes mergeability in the background: the first read often answers `null`, and GitHub may send no event once the answer is ready. The Gateway never polls or waits on a timer, so a task whose answer is still unknown stays as it is until a later relevant event or until an operator calls [`task:resolve-conflicts`](/api/task/resolve-conflicts), which runs the same checks on request.
+
+A conflict round starts only when every check passes: the repository, Project, pull request, branch and target branch match the task's publication, the live head is the approved commit, the pull request is open and not a draft, no operator hold applies, and the task's own Instance has room to run. A red check alone never starts one. The round pins the head and base commits and runs in the task's original Instance with its existing implementer, then the Project check, a fresh reviewer and a push to the same pull request. One task, pull request, head and base get at most one round, so a racing event and request, or a repeated request, find the same round.
+
+The round invalidates the old head's approval for merging at once, and the new head needs green CI and the usual merge queue admission. Resolving a conflict never merges, never queues the pull request and never changes `auto_merge`. When the implementer turn was not delivered or the approved fix could not be published, `task:resolve-conflicts` resumes that saved round or retries only its publication, without running the implementer or reviewer again. A conflict round acts only on a published pull request; an approved task held before publication is corrected with [`task:request-changes`](#request-changes-before-publication).
+
+<div className="flow-at" data-chart="task/resolve-conflicts"></div>
 
 ### A waiting task gives its room back
 
@@ -94,7 +104,7 @@ Parking only freezes the task instance, so its agents' Conn threads survive for 
 <div className="flow-at" data-chart="task/park-and-wake"></div>
 
 <Note>
-Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, fixup rounds for red CI, conflict checks on a push to the default branch, completing the task when its pull request merges, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds also need the Factory extension on, and merge-conflict rounds need its `auto_merge` setting.
+Parts of this lifecycle are being built: one tasks extension that owns every pull request reaction (today these run through the separate [Factory](/concepts/factory) extension), publishing every approved task at once, fixup rounds for red CI, completing the task when its pull request merges, cancelling it when the pull request closes without merging, closing the pull request on `task:cancel`, retrying a publication with `task:start`, and removing the unused `failed` status. Until then, an approved task can wait in `waiting_for_review` without a pull request, and `task:complete` opens the pull request and removes the Instance in one step. Trusted feedback rounds and conflict rounds also need the Factory extension on; conflict rounds do not need its `auto_merge` setting.
 </Note>
 
 ## Trust boundary and zero-credential containers
@@ -151,6 +161,7 @@ Usage and line-diff metrics are **pull-only**: the Gateway pulls usage from Conn
 | [`task:cancel`](/api/task/cancel) | `task-cancel` | Cancel a task (`tasks.cancel`). |
 | [`task:complete`](/api/task/complete) | `task-complete` | Finish the cleanup of a task whose pull request merged (`tasks.complete`). |
 | [`task:request-changes`](/api/task/request-changes) | `task-request-changes` | Send an approved task held before publication back for a correction round (`tasks.request_changes`). |
+| [`task:resolve-conflicts`](/api/task/resolve-conflicts) | `task-resolve-conflicts` | Ask the task's implementer to resolve a conflict GitHub confirmed on its published pull request, or retry that fix's publication (`tasks.resolve_conflicts`). |
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |
 | [`model-price:list`](/api/model-price/list) | `model-price-list` | List configured model prices. |
 | [`model-price:create`](/api/model-price/create) | `model-price-create` | Create a model price record. |

@@ -429,3 +429,106 @@ test("signed intake stages the app only when both Linux files match the build", 
     for (const name of [app, app + ".sha256"]) NodeAssert.equal(NodeFS.existsSync(NodePath.join(dir, "signed", name)), !mismatch);
   }
 });
+
+// ---- the Linux Agent Station on builds-main ---------------------------------------------------
+// station-linux.yml (main) and station-linux-build.yml (shared with ci.yml's pull request check):
+// the release Linux job's pins, hosted runners, pinned actions, no persisted credentials, write
+// access only where the pair is published or pruned, and the consumer's job name.
+
+const ROOT_WORKFLOWS = NodePath.resolve(here, "../../../../../.github/workflows");
+const stationFile = (name) => NodeFS.readFileSync(NodePath.join(ROOT_WORKFLOWS, name), "utf8");
+
+/** `{ job: its block }` of a workflow's `jobs:`, by two-space indentation. */
+function jobBlocks(text) {
+  const blocks = {};
+  let current = null;
+  let inJobs = false;
+  for (const line of text.split("\n")) {
+    if (line.startsWith("jobs:")) { inJobs = true; continue; }
+    if (inJobs && /^\S/.test(line) && !line.startsWith("#")) inJobs = false;
+    const job = inJobs && /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line);
+    if (job) { current = job[1]; blocks[current] = []; continue; }
+    if (inJobs && current) blocks[current].push(line);
+  }
+  return Object.fromEntries(Object.entries(blocks).map(([name, lines]) => [name, lines.join("\n")]));
+}
+
+const envValue = (text, key) => new RegExp(`^ {2}${key}: "([^"]+)"`, "m").exec(text)?.[1];
+
+test("station: the shared build reuses the release Linux job's pins and locked steps", { skip: !NodeFS.existsSync(ROOT_WORKFLOWS) && "not in the Orbit monorepo" }, () => {
+  const build = stationFile("station-linux-build.yml");
+  const release = stationFile("conn-server-release.yml");
+  NodeAssert.equal(envValue(build, "RUST_TOOLCHAIN"), "1.99.1");
+  NodeAssert.equal(envValue(build, "RUST_TOOLCHAIN"), envValue(release, "RUST_TOOLCHAIN"));
+  NodeAssert.match(NodeFS.readFileSync(NodePath.join(here, "../../rust-toolchain.toml"), "utf8"), /channel = "1\.99\.1"/);
+  NodeAssert.equal(envValue(build, "NODE_VERSION"), "26.12.1");
+  NodeAssert.equal(envValue(build, "NODE_VERSION"), envValue(release, "NODE_VERSION"));
+  const archive = jobBlocks(build).archive;
+  const linux = jobBlocks(release).linux;
+  for (const line of ["targets: x86_64-unknown-linux-musl", "sudo apt-get update -q && sudo apt-get install -y -q musl-tools",
+    "/contracts/gateway-operations/", "/contracts/target-notices/", "/conn/apps/server/"]) {
+    NodeAssert.ok(archive.includes(line), line);
+    NodeAssert.ok(linux.includes(line), line);
+  }
+  for (const action of ["actions/checkout@", "dtolnay/rust-toolchain@", "actions/setup-node@"]) {
+    const pin = (text) => new RegExp(`uses: (${action.replace(/[/@]/g, "\\$&")}[0-9a-f]{40})`).exec(text)?.[1];
+    NodeAssert.equal(pin(archive), pin(linux), action);
+  }
+  NodeAssert.match(archive, /cargo metadata --locked --no-deps/);
+  // Both builds at one absolute target path (OUT_DIR is in the binary), deleted between them.
+  NodeAssert.equal(archive.match(/CARGO_TARGET_DIR="\$RUNNER_TEMP\/target" node tools\/release-tarball\.mjs --platform linux-x64/g)?.length, 2);
+  NodeAssert.match(archive, /rm -rf "\$RUNNER_TEMP\/target"\n/);
+  NodeAssert.doesNotMatch(archive, /target-[ab]/);
+  NodeAssert.doesNotMatch(archive, /--binary/);
+  NodeAssert.match(archive, /git log -1 --format=%ct HEAD/);
+  NodeAssert.match(build, /CARGO_INCREMENTAL: 0/);
+  NodeAssert.match(archive, /printf '%s {2}%s\\n' "\$digest" "\$archive"/);
+  NodeAssert.match(archive, /archive="orbit-station-\$GITHUB_SHA-linux-x86_64\.tar\.gz"/);
+  // The packager's sdk-host install is npm ci from the lockfile with a fresh cache per build.
+  const tarball = NodeFS.readFileSync(NodePath.join(here, "../release-tarball.mjs"), "utf8");
+  NodeAssert.match(tarball, /run\("npm", \["ci", "--omit=dev", "--omit=optional", "--ignore-scripts"/);
+  NodeAssert.match(tarball, /npm_config_cache: NodePath\.join\(work, "npm-cache"\)/);
+  NodeAssert.match(tarball, /SOURCE_DATE_EPOCH/);
+});
+
+test("station: hosted runners, pinned actions, no persisted credentials, writes only to publish and prune", { skip: !NodeFS.existsSync(ROOT_WORKFLOWS) && "not in the Orbit monorepo" }, () => {
+  for (const name of ["station-linux.yml", "station-linux-build.yml"]) {
+    const text = stationFile(name);
+    NodeAssert.doesNotMatch(text, /self-hosted|orbit-nick|orbit-mini|secrets\./, name);
+    for (const runsOn of text.matchAll(/runs-on: (.+)/g)) NodeAssert.equal(runsOn[1].trim(), "ubuntu-24.04", name);
+    for (const uses of text.matchAll(/uses: (\S+)/g)) {
+      if (uses[1].startsWith("./")) NodeAssert.equal(uses[1], "./.github/workflows/station-linux-build.yml");
+      else NodeAssert.match(uses[1], /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, `${name}: ${uses[1]}`);
+    }
+    const checkouts = [...text.matchAll(/uses: actions\/checkout@/g)].length;
+    NodeAssert.ok(checkouts > 0);
+    NodeAssert.equal([...text.matchAll(/persist-credentials: false/g)].length, checkouts, name);
+  }
+  const station = stationFile("station-linux.yml");
+  const jobs = jobBlocks(station);
+  NodeAssert.deepEqual(Object.keys(jobs), ["plan", "checks", "build", "publish", "verify", "prune"]);
+  NodeAssert.match(jobs.checks, /github\.py station-checks "\$GITHUB_SHA"/);
+  NodeAssert.doesNotMatch(jobs.checks, /contents: write/);
+  NodeAssert.match(station, /^permissions: \{\}$/m);
+  for (const [job, block] of Object.entries(jobs)) {
+    NodeAssert.equal(/contents: write/.test(block), job === "publish" || job === "prune", job);
+  }
+  NodeAssert.doesNotMatch(stationFile("station-linux-build.yml"), /contents: write/);
+  NodeAssert.match(jobs.verify, /^ {4}name: Verify Linux Station archive$/m);
+  NodeAssert.doesNotMatch(jobs.verify, /GH_TOKEN|github\.token/);
+  NodeAssert.match(jobs.verify, /releases\/download\/builds-main\/\$name/);
+  NodeAssert.match(jobs.verify, /tools\/release\/station-verify\.sh "\$RUNNER_TEMP\/download" "\$GITHUB_SHA" "\$VERSION" "\$SHA256"/);
+  NodeAssert.match(station, /^on:\n {2}push:\n {4}branches: \[main\]\n/m);
+  NodeAssert.doesNotMatch(station, /^concurrency:/m);
+});
+
+test("station: the verifier and the commands the workflows run exist", () => {
+  const verify = NodePath.join(here, "station-verify.sh");
+  NodeAssert.ok(NodeFS.statSync(verify).mode & 0o100, "station-verify.sh is executable");
+  const text = NodeFS.readFileSync(verify, "utf8");
+  for (const piece of ["release.mjs\" check-station", "sha256sum --check --strict", "--version", '"t":"ready"', "@anthropic-ai/claude-agent-sdk", "env -i \"HOME="]) {
+    NodeAssert.ok(text.includes(piece), piece);
+  }
+  const cli = NodeFS.readFileSync(NodePath.join(here, "release.mjs"), "utf8");
+  for (const command of ["check-archive", "check-station", "names"]) NodeAssert.match(cli, new RegExp(`case "${command}":`));
+});

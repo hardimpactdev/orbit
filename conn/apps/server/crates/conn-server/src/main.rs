@@ -452,7 +452,17 @@ fn run_server() {
         status_notifier: options.status_notifier.clone(),
         tool_results: Some(options.mcp_tool_results.clone()),
     };
+    let mut grok_env = Vec::new();
+    #[cfg(unix)]
+    if conn_server::acp_mcp_bridge::uds_enabled() {
+        let uds = conn_server::acp_mcp_bridge::mcp_uds_socket_path(&options.state_dir);
+        grok_env.push((
+            conn_server::acp_mcp_bridge::MCP_UDS_ENV.to_owned(),
+            uds.to_string_lossy().into_owned(),
+        ));
+    }
     let grok = conn_provider_acp::AcpConfig {
+        environment: grok_env,
         workspace_cwd: Some(options.cwd.clone()),
         attachments_dir: Some(options.state_dir.join("attachments")),
         tool_results: Some(options.mcp_tool_results.clone()),

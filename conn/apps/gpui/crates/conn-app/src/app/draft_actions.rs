@@ -179,6 +179,7 @@ impl ConnApp {
                     worktree_path: None,
                     start_from_origin: false,
                     launching: false,
+                    launching_timeline: None,
                 };
                 self.drafts.map(&project_key, &session.draft_id);
                 session
@@ -706,15 +707,53 @@ impl ConnApp {
             strategy,
         );
         payload["workspaceStrategy"] = draft_workspace_strategy(&draft);
-        if let Some(message_id) = payload["initialMessage"]["messageId"].as_str() {
-            let message_id = message_id.to_owned();
+        let message_id = payload["initialMessage"]["messageId"]
+            .as_str()
+            .map(str::to_owned);
+        if let Some(message_id) = &message_id {
             self.chat.update(cx, |chat, cx| {
-                chat.note_sent_message(&message_id, &attachments, cx);
+                chat.note_sent_message(message_id, &attachments, cx);
             });
+        }
+
+        // Build an optimistic in-memory timeline so pressing Send in a new thread transitions out
+        // of the empty draft hero and paints the user's first message + working state at 0 ms
+        // while `orchestration.launchThread` completes in the background.
+        let mut optimistic = conn_state::ThreadState::new(thread_id.clone());
+        optimistic.synchronized = true;
+        optimistic.working = true;
+        if !text.trim().is_empty() {
+            let item_id = match &message_id {
+                Some(id) => format!("turn-item:{id}"),
+                None => format!("optimistic-launch:{draft_id}"),
+            };
+            optimistic.entries.push(conn_state::TimelineEntry::User {
+                id: item_id,
+                text: text.clone(),
+                created_by_agent: false,
+                sender: None,
+                created_at: None,
+                attachments: Vec::new(),
+                is_steer: false,
+                review_comments: Vec::new(),
+                run_id: None,
+            });
+        }
+        let optimistic_sidebar = conn_state::freeze_active_draft_row(&conn_state::SidebarDraft {
+            draft_id: &draft_id,
+            project_id: &project_id,
+            created_at_ms: draft.created_at_ms,
+            launching: true,
+            prompt: &text,
+            attachment_count: attachments.len(),
+        });
+        if optimistic_sidebar.is_some() {
+            self.drafts.set_frozen_active(optimistic_sidebar);
         }
 
         if let Some(active_draft) = &mut self.draft {
             active_draft.launching = true;
+            active_draft.launching_timeline = Some(optimistic);
         }
         self.chat.update(cx, |chat, cx| chat.set_error(None, cx));
         self.sync_chat(cx);
@@ -744,6 +783,10 @@ impl ConnApp {
                                 .unwrap_or(&thread_id)
                                 .to_owned(),
                         };
+                        let was_open = app.draft.as_ref().is_some_and(|d| d.draft_id == draft_id);
+                        if was_open {
+                            app.record_launched_thread(&final_thread_id, &project_id);
+                        }
                         if let Ok(res) = parsed {
                             app.remember_launch(
                                 final_thread_id.clone(),
@@ -753,7 +796,6 @@ impl ConnApp {
                         }
                         // The thread replaces the draft (`finalizePromotedDraftThread`). Someone who
                         // moved on to another thread meanwhile stays there.
-                        let was_open = app.draft.as_ref().is_some_and(|d| d.draft_id == draft_id);
                         app.chat.update(cx, |chat, cx| {
                             chat.discard_draft(&draft_id, cx);
                         });
@@ -769,7 +811,6 @@ impl ConnApp {
                         if was_open {
                             app.layout.selected_project_id = Some(project_id.clone());
                             app.layout.selected_thread_id = Some(final_thread_id.clone());
-                            app.record_launched_thread(&final_thread_id, &project_id);
                         }
                         app.ended_threads.remove(&final_thread_id);
                         app.chat.update(cx, |chat, cx| chat.set_error(None, cx));
@@ -783,8 +824,11 @@ impl ConnApp {
                         let was_open = app.draft.as_ref().is_some_and(|d| d.draft_id == draft_id);
                         if let Some(active_draft) = app.draft.as_mut().filter(|_| was_open) {
                             active_draft.launching = false;
+                            active_draft.launching_timeline = None;
+                            app.drafts.set_frozen_active(None);
                         } else if let Some(parked) = app.drafts.get_mut(&draft_id) {
                             parked.launching = false;
+                            parked.launching_timeline = None;
                         }
                         app.chat.update(cx, |chat, cx| {
                             chat.set_error(Some(format!("Could not create thread: {msg}")), cx);

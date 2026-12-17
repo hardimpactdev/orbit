@@ -561,6 +561,15 @@ pub struct TaskPullRequest {
     pub commit: orbit_proto::instance_check::Commit,
 }
 
+/// A pull request the Gateway opened or updated for a task, with the repository GitHub reported it in.
+#[derive(Debug, Clone)]
+pub struct PublishedPullRequest {
+    /// The ready pull request Tasks records.
+    pub pull_request: TaskPullRequest,
+    /// GitHub's ID for the pull request's base repository, when GitHub named it.
+    pub repository_id: Option<i64>,
+}
+
 /// Opens the Gateway's SQLite transactions. The Gateway database has one connection, so the Host marks each open
 /// transaction: a [`Host`] call that waits for a lock, NATS or an Operation refuses inside it instead of holding the
 /// connection. Extensions call [`crate::transaction`], which resolves this from the container.
@@ -716,7 +725,7 @@ pub trait Host: Transactions {
         &self,
         instance: i64,
         review: ReviewedPullRequest,
-    ) -> BoxFuture<'_, HostResult<TaskPullRequest>>;
+    ) -> BoxFuture<'_, HostResult<PublishedPullRequest>>;
     /// Looks up a restricted clone by its Project and reserved name.
     fn restricted_instance<'a>(
         &'a self,

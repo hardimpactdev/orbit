@@ -16,7 +16,9 @@ name: CI
 # `github-merge-queue[bot]` (user ID 118344674) pushes to main (including reruns by owner `nckrtl`); hosted `xcode-27` otherwise. Only a
 # main push that changed an Orbit binary publishes, and only Orbit binaries, and only while the
 # reviewed switch tools/ci-plan/publishing.json turns `builds-main` on (on: Orbit's existing main
-# builds).
+# builds). The Linux Agent Station is checked here for pull requests and merge groups
+# (`station-linux`) and built and published on main by its own station-linux.yml, which no job
+# here needs.
 
 on:
   pull_request:
@@ -119,7 +121,11 @@ jobs:
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
           if [[ -z "$base" || "$base" =~ ^0+$ ]]; then
             echo "proved=false" >> "$GITHUB_OUTPUT"
-            python3 tools/ci-plan/plan.py --explain all | tee -a "$GITHUB_OUTPUT"
+            if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+              python3 tools/ci-plan/plan.py --explain all | tee -a "$GITHUB_OUTPUT"
+            else
+              python3 tools/ci-plan/station.py plan --explain all | tee -a "$GITHUB_OUTPUT"
+            fi
             exit
           fi
           if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
@@ -130,7 +136,13 @@ jobs:
           fi
           base_tree=$(git rev-parse "$base^{tree}")
           echo "base_tree=$base_tree" >> "$GITHUB_OUTPUT"
-          python3 tools/ci-plan/plan.py --explain "$base" > "$RUNNER_TEMP/plan"
+          # A main push plans with plan.py alone: station-linux.yml builds the Linux Station there.
+          # Pull requests, merge groups and manual runs also select the Station check (station.py).
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            python3 tools/ci-plan/plan.py --explain "$base" > "$RUNNER_TEMP/plan"
+          else
+            python3 tools/ci-plan/station.py plan --explain "$base" > "$RUNNER_TEMP/plan"
+          fi
           tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/plan"
           clean=$(sed -n 's/^clean=//p' "$RUNNER_TEMP/plan")
           digest=$(sed -n 's/^plan_digest=//p' "$RUNNER_TEMP/plan")
@@ -536,7 +548,7 @@ jobs:
           node-version: 24
       - run: python3 flows/check.py
       - run: python3 -m unittest discover -s flows
-      - run: node --test flows/render_test.mjs
+      - run: node --test flows/render_test.mjs ../tools/sequence-diagram/test/conn-site.test.mjs
       - run: npm install --global mint@4.3.153
       - run: python3 flows/build.py --check
       - run: mint validate
@@ -695,13 +707,25 @@ jobs:
     with:
       cold: ${{ needs.plan.outputs.clean == 'true' }}
 
+  # The Linux Agent Station archive: the same build and verification as station-linux.yml's main
+  # publication, plus a two-build reproducibility check, broken-archive rejection and the real
+  # selection graphs. Selected (station.py) only for pull requests, merge groups and manual runs, so
+  # a broken Station change cannot merge, and ci.yml on main never runs or waits for it.
+  station-linux:
+    name: Linux Station archive
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'station-linux') && needs.plan.outputs.proved != 'true'
+    uses: ./.github/workflows/station-linux-build.yml
+    with:
+      reproduce: true
+
   # The complete check verdict, before anything is built for release: every selected check job
   # succeeded and every other one was skipped (a cancelled, missing or unselected-but-run job
   # fails it). It needs no release job, so the release jobs can need it without a cycle.
   verdict:
     name: Checks verdict
     if: always()
-    needs: [plan, rust, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios]
+    needs: [plan, rust, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -1069,7 +1093,7 @@ jobs:
   required:
     name: Required checks
     if: always()
-    needs: [plan, rust, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
+    needs: [plan, rust, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

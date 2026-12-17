@@ -95,6 +95,8 @@ function openSession(command) {
     impl: undefined,
     /** An SDK message. */
     emit: (message) => write({ ch: "sdk", t: "msg", ...tags, m: message }),
+    /** Compact streaming text/thinking delta fast-path (`ch: "sdk", t: "d"`). */
+    emitDelta: (index, kind, delta) => write({ ch: "sdk", t: "d", s: sessionId, i: index, k: kind, d: delta }),
     /** Asks Rust; resolves with its `response`. */
     request: (kind, requestId, args, signal) =>
       new Promise((resolve, reject) => {

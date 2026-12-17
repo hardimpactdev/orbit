@@ -113,7 +113,7 @@ async fn opens_a_large_thread_with_completion_marker() -> Result<(), Box<dyn std
                     snapshot_ms = Some(at);
                 }
                 Item::Synchronized(_) => synchronized_ms = Some(at),
-                Item::Event(_) | Item::Event2(_) => {}
+                Item::Event(_) | Item::Event2(_) | Item::LivePreview(_) => {}
             }
         }
     }

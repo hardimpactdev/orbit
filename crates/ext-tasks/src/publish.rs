@@ -4,8 +4,10 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use orbit_extension::{
-    Host, HostResult, OperationStatus, Refusal, ReviewedPullRequest, TaskPullRequest,
+    Host, HostResult, OperationStatus, PublishedPullRequest, Refusal, ReviewedPullRequest,
+    TaskPullRequest,
     task_merge::TaskMergeQueue,
+    task_publication::{TaskPublicationHook, TaskPublished},
 };
 use orbit_proto::instance_check::Commit;
 use serde::{Deserialize, Serialize};
@@ -155,19 +157,24 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     }
     // Recorded before the first step, so a release that fails or ends without a known outcome still counts as started.
     tasks::transaction(async { mark_release_started(task, Utc::now()).await }).await?;
+    let conflict_round = workflow::conflict_view(task)
+        .await?
+        .is_some_and(|view| view.round.is_some());
     let result = publish(host, task, review).await;
     tasks::transaction(async {
         workflow::record_publish(task, None).await?;
         match &result {
-            Ok(pull) => {
-                record(task, pull, Utc::now()).await?;
-                store::clear(task, Utc::now()).await?;
-            }
+            Ok(pull) => published(task, &pull.pull_request).await?,
             Err(error) => {
+                let message = if conflict_round {
+                    format!("{} {}", error.message, workflow::PUBLISH_CONFLICT_RETRY)
+                } else {
+                    error.message.clone()
+                };
                 store::flag(
                     task,
                     AttentionReason::PublishFailed,
-                    Some(&error.message),
+                    Some(&message),
                     Utc::now(),
                 )
                 .await?;
@@ -176,7 +183,34 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
         workflow::changed(task).await
     })
     .await?;
-    result.map(|_| ())
+    // Only now has the publication committed; a rolled-back one returned above and announces nothing.
+    let published = result?;
+    announce(task, &published).await;
+    Ok(())
+}
+
+/// Tells the bound [`TaskPublicationHook`], if any, about a committed publication. It returns at once and cannot fail
+/// the publication; a pull request whose repository GitHub did not name is not announced.
+async fn announce(task: i64, published: &PublishedPullRequest) {
+    let Some(repository_id) = published.repository_id else {
+        return;
+    };
+    if let Ok(hook) = laravel::resolve::<dyn TaskPublicationHook>().await {
+        hook.published(TaskPublished {
+            task,
+            repository_id,
+            pull_request: published.pull_request.number,
+            head: published.pull_request.commit.clone(),
+        });
+    }
+}
+
+/// Records a pull request that now has the approved commit, in the caller's transaction: the publication, a cleared
+/// flag and, for a conflict round, the round's end.
+pub(crate) async fn published(task: i64, pull: &TaskPullRequest) -> HostResult<()> {
+    record(task, pull, Utc::now()).await?;
+    store::clear(task, Utc::now()).await?;
+    workflow::finish_merge_round(task, &pull.commit).await
 }
 
 async fn mark_release_started(task: i64, now: DateTime<Utc>) -> HostResult<()> {
@@ -232,7 +266,7 @@ async fn publish(
     host: &Arc<dyn Host>,
     task: i64,
     review: ReviewedPullRequest,
-) -> HostResult<TaskPullRequest> {
+) -> HostResult<PublishedPullRequest> {
     let instance = store::task_instance(task)
         .await?
         .and_then(|binding| binding.instance_id)

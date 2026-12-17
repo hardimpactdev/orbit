@@ -367,20 +367,90 @@ async fn a_wake_for_a_fixup_round_does_not_park_while_the_round_runs(_app: Appli
 #[laravel::test(app = app)]
 async fn a_merge_round_on_a_base_already_tried_parks_the_task_again(_app: Application) {
     let group = task_with_instance().await;
-    published(&group).await;
-    let round = MergeRound {
+    approved(&group).await;
+    let implementer = store::agent_for(
+        group.id,
+        group.id,
+        Role::Implementer,
+        Role::Implementer.scope(TaskOrchestration::default()),
+    )
+    .await
+    .unwrap();
+    store::accept(
+        implementer,
+        &AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: "thread-impl".into(),
+            run_id: "run-impl".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let delivery: Delivery = serde_json::from_value(json!({
+        "candidate_commit": HEAD,
+        "check_results": [],
+        "verification_summary": "Ready.",
+    }))
+    .unwrap();
+    store::handoff(
+        group.id,
+        group.id,
+        implementer,
+        "run-impl",
+        Receipt::Delivery(&delivery),
+    )
+    .await
+    .unwrap();
+    tasks_store::sql(
+        "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)",
+    )
+    .unwrap()
+    .bind(group.id)
+    .bind(
+        json!({"number": 7, "url": "https://github.com/acme/shop/pull/7", "commit": HEAD})
+            .to_string(),
+    )
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    tasks_store::sql(
+        "INSERT INTO task_conflict_rounds (task_id, pull_request, head, base, base_branch, operation_id, source,
+             request_id, created_at)
+         VALUES (?1, 7, ?2, ?3, 'main', ?4, 'request', ?4, ?5)",
+    )
+    .unwrap()
+    .bind(group.id)
+    .bind(HEAD)
+    .bind(BASE)
+    .bind(Uuid::new_v4().to_string())
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    let queue = laravel::container::resolve::<MergeQueue>().await.unwrap();
+    *queue.live.lock().unwrap() = Some(orbit_extension::task_merge::LivePullRequest {
+        number: 7,
         head: commit(HEAD),
+        head_branch: NAME.into(),
         base: commit(BASE),
         base_branch: "main".into(),
-    };
-    let tried = round.clone();
-    edit(group.id, |workflow| workflow.merge_round = Some(tried)).await;
+        base_tip: commit(BASE),
+        open: true,
+        draft: false,
+        mergeable: Some(false),
+        queued: false,
+    });
     let fake = fake("awake").await;
 
-    let refused = start_merge_round(&*fake.host(), group.id, round)
+    let refused = crate::conflict::request(fake.host(), group.id)
         .await
         .unwrap_err();
-    assert_eq!(refused.code, "tasks.merge_round_unavailable");
+    assert_eq!(refused.code, "tasks.merge_round_unavailable", "{refused:?}");
+    assert!(
+        refused.message.contains("already had a conflict round"),
+        "{refused:?}"
+    );
     parked(&fake).await;
     assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
 }

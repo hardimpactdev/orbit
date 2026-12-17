@@ -960,7 +960,115 @@ pub fn tighten_sqlite_sidecar_permissions(db_path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-laravel::db::migrations!(fn app_migrations = "database/migrations");
+// Register migrations explicitly with a deterministic content fingerprint from `build.rs` instead
+// of `laravel::db::migrations!`, whose proc-macro embeds `SystemTime::now() ^ process::id()` into
+// the compiled binary and breaks byte-reproducible release builds.
+const fn parse_hex_u64(hex: &str) -> u64 {
+    let bytes = hex.as_bytes();
+    assert!(
+        bytes.len() == 16,
+        "CONN_APP_DB_MIGRATIONS_FINGERPRINT must be 16 hex chars"
+    );
+    let mut value: u64 = 0;
+    let mut index = 0;
+    while index < bytes.len() {
+        let nibble = match bytes[index] {
+            b'0'..=b'9' => bytes[index] - b'0',
+            b'a'..=b'f' => bytes[index] - b'a' + 10,
+            b'A'..=b'F' => bytes[index] - b'A' + 10,
+            _ => panic!("CONN_APP_DB_MIGRATIONS_FINGERPRINT contains non-hex byte"),
+        };
+        value = (value << 4) | (nibble as u64);
+        index += 1;
+    }
+    value
+}
+
+const APP_MIGRATIONS_BUILD: u64 = parse_hex_u64(env!("CONN_APP_DB_MIGRATIONS_FINGERPRINT"));
+
+macro_rules! define_app_migrations {
+    ( $( $module:ident => ($name:literal, $file:literal $(,)?) ),* $(,)? ) => {
+        #[cfg(test)]
+        const APP_MIGRATION_NAMES: &[&str] = &[ $( $name ),* ];
+
+        #[path = "../database/migrations"]
+        mod __app_migrations_migrations {
+            $(
+                #[path = $file]
+                mod $module;
+            )*
+
+            pub(super) fn load() -> ::laravel::db::Migrations {
+                $(
+                    fn $module<'a>(
+                        tx: &'a mut ::laravel::db::Transaction<'_>,
+                    ) -> ::laravel::db::__StepFuture<'a> {
+                        ::std::boxed::Box::pin(self::$module::migrate(tx))
+                    }
+                )*
+                ::laravel::db::Migrations::__new(
+                    super::APP_MIGRATIONS_BUILD,
+                    ::core::cfg!(test),
+                    ::std::vec![
+                        $(
+                            ::laravel::db::__Migration::__new(
+                                $name,
+                                ::laravel::db::__Step::Transaction($module),
+                            ),
+                        )*
+                    ],
+                )
+            }
+        }
+
+        fn app_migrations() -> ::laravel::db::Migrations {
+            __app_migrations_migrations::load()
+        }
+    };
+}
+
+define_app_migrations!(
+    __0 => (
+        "2026_12_01_000001_create_pull_request_review_guides_table",
+        "2026_12_01_000001_create_pull_request_review_guides_table.rs",
+    ),
+    __1 => (
+        "2026_12_01_000002_create_test_logins_table",
+        "2026_12_01_000002_create_test_logins_table.rs",
+    ),
+    __2 => (
+        "2026_12_01_000003_create_annotations_table",
+        "2026_12_01_000003_create_annotations_table.rs",
+    ),
+    __3 => (
+        "2026_12_01_000004_create_secret_requests_table",
+        "2026_12_01_000004_create_secret_requests_table.rs",
+    ),
+    __4 => (
+        "2026_12_01_000005_create_scheduled_tasks_tables",
+        "2026_12_01_000005_create_scheduled_tasks_tables.rs",
+    ),
+    __5 => (
+        "2026_12_01_000006_create_auth_tables",
+        "2026_12_01_000006_create_auth_tables.rs",
+    ),
+    __6 => (
+        "2026_12_02_000007_harden_annotations_and_webhook_replay_keys",
+        "2026_12_02_000007_harden_annotations_and_webhook_replay_keys.rs",
+    ),
+    __7 => (
+        "2026_12_02_000008_add_webhook_delivery_dispatch_state",
+        "2026_12_02_000008_add_webhook_delivery_dispatch_state.rs",
+    ),
+    __8 => (
+        "2026_12_06_000009_add_queued_thread_id_to_annotations",
+        "2026_12_06_000009_add_queued_thread_id_to_annotations.rs",
+    ),
+    __9 => (
+        "2026_12_11_000010_add_claimed_by_thread_id_to_annotations",
+        "2026_12_11_000010_add_claimed_by_thread_id_to_annotations.rs",
+    ),
+);
 
 /// Builds the synchronous `laravel::Application` for non-`serve` CLI commands.
 ///
@@ -1605,6 +1713,35 @@ mod tests {
                 && msg.contains("CONN_LARAVEL_APP_KEY")
                 && msg.contains("CONN_LARAVEL_APP_PREVIOUS_KEYS"),
             "error must include explicit PR #597 env-var rename hint, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn app_migrations_match_directory_files() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("database/migrations");
+        let mut on_disk: Vec<String> = fs::read_dir(&dir)
+            .expect("read database/migrations directory")
+            .map(|entry| entry.expect("read migration entry").path())
+            .filter(|path| path.is_file() && path.extension().is_some_and(|ext| ext == "rs"))
+            .filter_map(|path| {
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .expect("migration stem must be valid UTF-8")
+                    .to_owned();
+                (!stem.starts_with('.')).then_some(stem)
+            })
+            .collect();
+        on_disk.sort();
+
+        assert_eq!(
+            APP_MIGRATION_NAMES,
+            on_disk.as_slice(),
+            "define_app_migrations! must register every file in database/migrations in sorted order"
+        );
+        assert_ne!(
+            APP_MIGRATIONS_BUILD, 0,
+            "deterministic migrations build fingerprint must be populated"
         );
     }
 }
