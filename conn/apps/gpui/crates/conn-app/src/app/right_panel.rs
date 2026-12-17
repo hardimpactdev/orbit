@@ -199,14 +199,17 @@ impl ConnApp {
     /// Toggles the left workspace rail + thread sidebar (`Cmd+B`).
     pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<'_, Self>) {
         self.layout.sidebar_open = !self.layout.sidebar_open;
+        self.schedule_session_state_save(cx);
         cx.notify();
     }
 
     /// Toggles the right panel slot (`Cmd+Alt+B`).
     pub(crate) fn toggle_right_panel(&mut self, cx: &mut Context<'_, Self>) {
+        self.pending_restore_right_panel = None;
         self.layout.right_panel_open = !self.layout.right_panel_open;
         self.sync_browser_visibility(cx);
         self.save_thread_panels(cx);
+        self.schedule_session_state_save(cx);
         cx.notify();
     }
 
@@ -280,8 +283,27 @@ impl ConnApp {
             terminal_open: self.terminal_drawer_open,
             width: Some(self.layout.right_panel_width),
         };
+        let has_owner = owner.is_some();
         let switched = self.thread_panels.switch(owner, &mut panel);
         if switched {
+            // Apply the right-panel state saved in `session_state.json` when `thread-panels.json`
+            // has no per-thread entry for this owner. Only consume it once the live shell is
+            // synchronized so a temporary demo fixture before Orbit auto-connect cannot steal it.
+            if has_owner {
+                let consume = self.shell.synchronized
+                    && (self.connection.is_some() || self.pending_restore_thread_id.is_none());
+                let saved = if consume {
+                    self.pending_restore_right_panel.take()
+                } else {
+                    self.pending_restore_right_panel.clone()
+                };
+                if let Some(saved) = saved
+                    && !panel.open
+                    && panel.tabs.tabs().is_empty()
+                {
+                    crate::session_state::apply_restored_right_panel(&mut panel, &saved);
+                }
+            }
             self.right_panel_add_menu_open = false;
             self.panel_route_menu_open = false;
             self.seam_drag = None;
@@ -790,12 +812,14 @@ impl ConnApp {
 
     /// Opens the right panel on the active tab.
     pub(super) fn show_right_panel_surface(&mut self, cx: &mut Context<'_, Self>) {
+        self.pending_restore_right_panel = None;
         self.right_panel_add_menu_open = false;
         self.layout.right_panel_tab = self.right_panel_surface().kind();
         self.layout.right_panel_open = true;
         self.sync_chat(cx);
         self.sync_browser_visibility(cx);
         self.save_thread_panels(cx);
+        self.schedule_session_state_save(cx);
         cx.notify();
     }
 

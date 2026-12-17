@@ -107,6 +107,7 @@ impl ConnApp {
         if self.sync_panel_owner() {
             self.save_thread_panels(cx);
         }
+        self.schedule_session_state_save(cx);
         self.sync_preview_host(cx);
         self.sync_chat_environment(cx);
         self.sync_thread_directory(cx);
@@ -569,18 +570,20 @@ impl ConnApp {
     }
 
     pub(super) fn select_initial_thread(&mut self) {
-        if self.layout.selected_thread_id.is_none()
-            && self.draft.is_none()
-            // A saved list's order is the last launch's: open the newest thread only once the
-            // server's list says which one that is now.
-            && self.shell.synchronized
-        {
-            let initial = self
-                .shell
-                .top_level_active_threads()
-                .next()
+        if !self.shell.synchronized {
+            return;
+        }
+        // Once the server's shell is synchronized, any pending launch-time restore is resolved
+        // once (never overriding an explicit thread or draft the user already opened before sync).
+        let saved_thread_id = self.pending_restore_thread_id.take();
+        if self.layout.selected_thread_id.is_none() && self.draft.is_none() {
+            let restored = saved_thread_id
+                .as_deref()
+                .and_then(|id| self.shell.find_thread(id));
+            let initial = restored
+                .or_else(|| self.shell.top_level_active_threads().next())
                 .or_else(|| self.shell.threads.iter().find(|t| self.shell.is_listed(t)))
-                .map(|first| (first.project_id.clone(), first.id.clone()));
+                .map(|thread| (thread.project_id.clone(), thread.id.clone()));
             if let Some((project_id, thread_id)) = initial {
                 self.layout.selected_project_id = Some(project_id);
                 self.open_thread(thread_id);

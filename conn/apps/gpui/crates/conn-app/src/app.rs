@@ -59,6 +59,9 @@ pub(crate) use right_panel::resolve_menu_shortcut_tab;
 mod send_pending;
 #[cfg(test)]
 mod send_pending_tests;
+mod session;
+#[cfg(test)]
+mod session_tests;
 #[cfg(test)]
 mod shell_event_tests;
 mod sidebar_keys;
@@ -347,7 +350,24 @@ pub(crate) struct ConnApp {
     _keystroke_interceptor: gpui_kit::Subscription,
     /// Probes connection liveness when returning to the window after an extended idle gap.
     _window_activation_sub: gpui_kit::Subscription,
+    /// Tracks window move/resize/fullscreen bounds for debounced `session_state.json` persistence.
+    _window_bounds_sub: gpui_kit::Subscription,
     last_deactivated_at: Option<std::time::Instant>,
+    /// Debounced persistence of `session_state.json`.
+    session_saves: session::SessionSaves,
+    /// Saved `selected_thread_id` waiting to be restored once the live shell synchronizes.
+    pending_restore_thread_id: Option<String>,
+    /// Saved right-panel open/tab state waiting to be applied if `thread-panels.json` has no entry
+    /// for the restored thread.
+    pending_restore_right_panel: Option<crate::session_state::SavedRightPanelState>,
+    /// Set once the user explicitly selects a thread (or launches a thread) in this session.
+    user_selected_thread: bool,
+    /// Running macOS `.app` bundle identity captured once at launch (for update checks).
+    running_bundle: Option<crate::update_check::RunningBundle>,
+    /// Verified on-disk bundle update waiting for the user to restart.
+    available_update: Option<crate::update_check::AvailableUpdate>,
+    /// Background 30 s polling task checking `<install_path>/Contents/Info.plist`.
+    _update_check_task: Option<gpui_kit::Task<()>>,
     /// The interceptor used the keystroke being dispatched; the root's key handler skips it.
     keystroke_consumed: bool,
     /// Where drafts are kept across restarts; `None` keeps them in memory only.
@@ -509,7 +529,7 @@ impl ConnApp {
         Self::new_with_boot_theme(theme_id, tokens, boot_theme, server, window, cx)
     }
 
-    /// [`Self::new_with_boot_theme`] using an explicit temporary device database path (or `None`
+    /// [`Self::new_with_boot_state`] using an explicit temporary device database path (or `None`
     /// for no disk cache) so isolated tests exercise the real startup and late-connect paths
     /// without mutating environment variables or touching the live database.
     #[cfg(test)]
@@ -523,16 +543,53 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let boot_theme = crate::theme_boot::BootTheme::load();
-        Self::new_with_boot_theme_and_db(
-            theme_id, tokens, boot_theme, server, device_db, window, cx,
+        Self::new_with_boot_state_and_db(
+            theme_id,
+            tokens,
+            boot_theme,
+            crate::session_state::SessionState::default(),
+            None,
+            None,
+            server,
+            device_db,
+            window,
+            cx,
         )
     }
 
-    /// Creates the root shell. With a server config it connects and streams the live shell;
-    /// without one it shows the built-in demo fixture (or awaits Orbit auto-connect).
-    ///
-    /// `boot_theme` is the saved theme record `main` read before it opened the window; `tokens`
-    /// already carry its reduce-transparency choice.
+    /// Test constructor injecting an explicit restored [`crate::session_state::SessionState`] and
+    /// persistence path without touching environment variables or the user's Application Support.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_with_session_state_for_test(
+        theme_id: String,
+        tokens: Tokens,
+        session_state: crate::session_state::SessionState,
+        session_path: Option<std::path::PathBuf>,
+        server: Option<crate::live::StartupServer>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let boot_theme = crate::theme_boot::BootTheme::load();
+        Self::new_with_boot_state_and_db(
+            theme_id,
+            tokens,
+            boot_theme,
+            session_state,
+            session_path,
+            None,
+            server,
+            None,
+            window,
+            cx,
+        )
+    }
+
+    /// Creates the root shell with default loaded session state.
+    #[cfg_attr(
+        not(any(test, feature = "badge-bench")),
+        expect(dead_code, reason = "used by UI tests and badge-bench")
+    )]
     #[must_use]
     pub(crate) fn new_with_boot_theme(
         theme_id: String,
@@ -542,10 +599,45 @@ impl ConnApp {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        Self::new_with_boot_theme_and_db(
+        Self::new_with_boot_state(
             theme_id,
             tokens,
             boot_theme,
+            crate::session_state::SessionState::load(),
+            None,
+            server,
+            window,
+            cx,
+        )
+    }
+
+    /// Creates the root shell. With a server config it connects and streams the live shell;
+    /// without one it shows the built-in demo fixture (or awaits Orbit auto-connect).
+    ///
+    /// `boot_theme`, `session_state`, and `running_bundle` are read in `main` before the window
+    /// opens so the first frame already matches the saved theme and window bounds.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "startup boot inputs read once in main before opening the main window"
+    )]
+    #[must_use]
+    pub(crate) fn new_with_boot_state(
+        theme_id: String,
+        tokens: Tokens,
+        boot_theme: crate::theme_boot::BootTheme,
+        session_state: crate::session_state::SessionState,
+        running_bundle: Option<crate::update_check::RunningBundle>,
+        server: Option<crate::live::StartupServer>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        Self::new_with_boot_state_and_db(
+            theme_id,
+            tokens,
+            boot_theme,
+            session_state,
+            crate::session_state::SessionState::default_path(),
+            running_bundle,
             server,
             threads::Threads::device_db(),
             window,
@@ -553,17 +645,45 @@ impl ConnApp {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor receiving boot state and explicit test overrides"
+    )]
     #[must_use]
-    fn new_with_boot_theme_and_db(
+    fn new_with_boot_state_and_db(
         theme_id: String,
         tokens: Tokens,
         boot_theme: crate::theme_boot::BootTheme,
+        session_state: crate::session_state::SessionState,
+        session_path: Option<std::path::PathBuf>,
+        running_bundle: Option<crate::update_check::RunningBundle>,
         server: Option<crate::live::StartupServer>,
         device_db: Option<std::path::PathBuf>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let mut layout = LayoutState::default();
+        if let Some(sidebar_open) = session_state.sidebar_open {
+            layout.sidebar_open = sidebar_open;
+        }
+        let pending_restore_thread_id = session_state
+            .selected_thread_id
+            .clone()
+            .filter(|id| !id.trim().is_empty());
+        let pending_restore_right_panel = session_state.right_panel_state();
+        let mut initial_right_panel_tabs = RightPanelTabs::default();
+        if let Some(saved_panel) = &pending_restore_right_panel {
+            let mut restored_panel = conn_state::ThreadPanel::default();
+            crate::session_state::apply_restored_right_panel(&mut restored_panel, saved_panel);
+            layout.right_panel_open = restored_panel.open;
+            if let Some(active) = restored_panel.tabs.active() {
+                layout.right_panel_tab = active.kind();
+            } else if let Some(tab) = &saved_panel.tab {
+                layout.right_panel_tab = tab.clone();
+            }
+            initial_right_panel_tabs = restored_panel.tabs;
+        }
+        let session_saves = session::SessionSaves::new(session_path, &session_state);
         // The widths the user dragged the panels to last time (`useResizableWidth`).
         let sidebar_state = sidebar_more::SidebarState::load();
         let (saved_sidebar_width, saved_panel_width) = sidebar_state.saved_widths();
@@ -587,9 +707,13 @@ impl ConnApp {
             }
             None => {
                 let shell = demo_shell_state();
-                if let Some(first_thread) = shell.threads.first() {
-                    layout.selected_project_id = Some(first_thread.project_id.clone());
-                    layout.selected_thread_id = Some(first_thread.id.clone());
+                let restored_demo = pending_restore_thread_id
+                    .as_deref()
+                    .and_then(|id| shell.find_thread(id))
+                    .or_else(|| shell.threads.first());
+                if let Some(thread) = restored_demo {
+                    layout.selected_project_id = Some(thread.project_id.clone());
+                    layout.selected_thread_id = Some(thread.id.clone());
                 }
                 (shell, None)
             }
@@ -900,6 +1024,9 @@ impl ConnApp {
                 app.last_deactivated_at = Some(std::time::Instant::now());
             }
         });
+        let window_bounds_sub = cx.observe_window_bounds(window, |app, window, cx| {
+            app.record_window_bounds(window, cx);
+        });
         let sidebar_search_input = cx.new(|cx| {
             gpui_kit::component::input::InputState::new(window, cx).placeholder("Search")
         });
@@ -985,14 +1112,22 @@ impl ConnApp {
             thread_menu_returning: false,
             _keystroke_interceptor: keystroke_interceptor,
             _window_activation_sub: window_activation_sub,
+            _window_bounds_sub: window_bounds_sub,
             last_deactivated_at: None,
+            session_saves,
+            pending_restore_thread_id,
+            pending_restore_right_panel,
+            user_selected_thread: false,
+            running_bundle,
+            available_update: None,
+            _update_check_task: None,
             keystroke_consumed: false,
             drafts_path: crate::drafts::drafts_file_path(),
             saved_drafts_json: None,
             responding_approvals: HashSet::new(),
             question_recovery: question_recovery::QuestionRecovery::default(),
-            // No tab until one is picked: opening the panel shows the surface launcher.
-            right_panel_tabs: RightPanelTabs::default(),
+            // Restored from `session_state.json` when saved; empty opens the surface launcher.
+            right_panel_tabs: initial_right_panel_tabs,
             panel_addons,
             panel_route_overrides: HashMap::new(),
             orbit_project_instances: HashMap::new(),
@@ -1085,6 +1220,7 @@ impl ConnApp {
         .detach();
         app.sync_chat(cx);
         app.start_sidebar_clock(cx);
+        app.start_update_check_poll(cx);
         // The catalogue depends on the cached profile, or its absence.
         app.reload_panel_addons(cx);
         if crate::orbit_sync::orbit_sync_enabled_by_env() {

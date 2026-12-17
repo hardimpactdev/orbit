@@ -66,6 +66,8 @@ pub(crate) struct ChatHeaderProps<'a> {
     pub(crate) terminal_open: bool,
     /// The header title is being renamed inline with this input.
     pub(crate) header_rename: Option<&'a Entity<InputState>>,
+    /// Verified on-disk bundle update waiting for the user to restart.
+    pub(crate) available_update: Option<&'a crate::update_check::AvailableUpdate>,
     pub(crate) tokens: &'a Tokens,
     pub(crate) geometry: &'a ShellGeometry,
 }
@@ -383,28 +385,35 @@ pub(crate) fn render_chat_header(
     // Right-side controls (`ThreadPanelHeaderControl` / `PanelLayoutControls`):
     // When the right panel is open, only the thread details/linked items button sits on
     // the chat header; when closed, the terminal and right-panel toggles join it.
+    // A subtle "Update ready" pill joins on the left of these controls only when an
+    // on-disk bundle swap has been verified.
     let details_active = props.details_open;
     let mut right_group = div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .flex_shrink_0()
-        .child(
-            header_ghost_toggle(
-                "header-thread-details",
-                icons::PANEL_MENU,
-                details_active,
-                tokens,
-                cx.listener(|app, _event, window, cx| {
-                    app.toggle_thread_details(window, cx);
-                }),
-            )
-            .test_support()
-            .a11y_button("header.thread-details", "Toggle thread details panel")
-            .aria_selected(details_active)
-            .conn_tooltip("Toggle thread details", tokens),
-        );
+        .flex_shrink_0();
+
+    if let Some(update) = props.available_update {
+        right_group = right_group.child(header_update_ready_pill(update, tokens, cx));
+    }
+
+    right_group = right_group.child(
+        header_ghost_toggle(
+            "header-thread-details",
+            icons::PANEL_MENU,
+            details_active,
+            tokens,
+            cx.listener(|app, _event, window, cx| {
+                app.toggle_thread_details(window, cx);
+            }),
+        )
+        .test_support()
+        .a11y_button("header.thread-details", "Toggle thread details panel")
+        .aria_selected(details_active)
+        .conn_tooltip("Toggle thread details", tokens),
+    );
 
     if !layout.right_panel_open {
         right_group = right_group
@@ -512,4 +521,49 @@ fn header_ghost_toggle(
     }
 
     btn
+}
+
+/// Renders the subtle "Update ready" pill inside the `44px` chat header using the unified
+/// `8px` shell-header corner radius (`SIDEBAR_TOGGLE_RADIUS_PX`) and semantic `info` tokens.
+fn header_update_ready_pill(
+    update: &crate::update_check::AvailableUpdate,
+    tokens: &Tokens,
+    cx: &mut Context<'_, ConnApp>,
+) -> impl gpui_kit::IntoElement {
+    let pill_bg = hsla_alpha(tokens.info, 0.12);
+    let pill_hover_bg = hsla_alpha(tokens.info, 0.18);
+    let pill_border = hsla_alpha(tokens.info, 0.24);
+    let pill_hover_border = hsla_alpha(tokens.info, 0.36);
+    let icon_color = hsla(tokens.info);
+    let text_color = hsla(tokens.foreground);
+
+    div()
+        .id("header-update-ready")
+        .test_support()
+        .a11y_button("header.update-ready", "Update ready, restart to apply")
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .h(px(HEADER_CONTROL_BTN_PX))
+        .px(px(9.0))
+        .mr(px(2.0))
+        .flex_shrink_0()
+        .rounded(px(SIDEBAR_TOGGLE_RADIUS_PX))
+        .bg(pill_bg)
+        .border_1()
+        .border_color(pill_border)
+        .text_size(px(12.0))
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(text_color)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .hover(move |s| s.bg(pill_hover_bg).border_color(pill_hover_border))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(|app, _event, window, cx| {
+            app.restart_for_update(window, cx);
+        }))
+        .conn_tooltip(update.tooltip_label(), tokens)
+        .child(icons::concept("superhero/refresh.svg", 13.0, icon_color))
+        .child("Update ready")
 }

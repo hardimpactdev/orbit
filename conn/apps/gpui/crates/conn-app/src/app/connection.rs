@@ -75,6 +75,12 @@ impl ConnApp {
         self.orbit.active_server_id = orbit_server_id.clone();
         self.orbit.connecting_server_id = orbit_server_id.clone();
         self.orbit.notice = None;
+        // Switching away from an already-connected server forgets any launch-time restore target
+        // from the previous server; initial auto-connect from the demo fixture keeps it intact.
+        if self.connection.is_some() {
+            self.pending_restore_thread_id = None;
+            self.pending_restore_right_panel = None;
+        }
         self.reset_environment_state();
 
         let (connection, events) = Self::start_connection(config, self.device_name());
