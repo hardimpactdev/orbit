@@ -876,10 +876,12 @@ fn tool_write(ctx: &MacContext, p: &ToolOrderParams, update: bool) -> Result<Val
 
 /// Builds the host environment for `macos.app_install` from `ctx`.
 fn macos_app_install_env(ctx: &MacContext) -> app_install::InstallEnv {
-    let user_home = ctx
+    let resolved_user = ctx
         .primary_user
         .as_deref()
-        .and_then(|name| host::resolve_unprivileged_user(name).ok())
+        .and_then(|name| host::resolve_unprivileged_user(name).ok());
+    let primary_user_ids = resolved_user.as_ref().map(|user| (user.uid, user.gid));
+    let user_home = resolved_user
         .map(|user| PathBuf::from(user.home()))
         .or_else(|| {
             (!host::is_root())
@@ -888,7 +890,7 @@ fn macos_app_install_env(ctx: &MacContext) -> app_install::InstallEnv {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
         });
-    app_install::InstallEnv::for_host(PathBuf::from(&ctx.state_dir), user_home)
+    app_install::InstallEnv::for_host(PathBuf::from(&ctx.state_dir), user_home, primary_user_ids)
 }
 
 /// Executes `macos.app_install` asynchronously under `MacOrderHandler`.

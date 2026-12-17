@@ -28,13 +28,17 @@
 //!    RAII staging cleanup, and sanitized [`AppInstallReceipt`] return.
 
 use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::fs::{self, File};
 use std::future::Future;
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink};
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::{
+    DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _, symlink,
+};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -61,8 +65,8 @@ use crate::macos::app_sign;
 
 use app_sign::{
     CODESIGN_PATH, PLUTIL_PATH, RunControls, SystemToolRunner, ToolOutput, ToolRunError,
-    ToolRunner, bounded_label, check_not_fenced, hex_digest, parse_top_level_plist_values,
-    verify_signature_details,
+    ToolRunner, bounded_label, check_not_fenced, current_effective_uid, hex_digest,
+    parse_top_level_plist_values, verify_signature_details,
 };
 
 /// Fixed system tool path for non-destructive running-process detection on macOS.
@@ -102,15 +106,43 @@ pub(crate) struct InstallEnv {
     pub(crate) system_applications_dir: PathBuf,
     /// Resolved `primary_user` home directory for [`MacAppInstallScope::UserApplications`].
     pub(crate) user_home_dir: Option<PathBuf>,
+    /// Resolved `(uid, gid)` of `primary_user` for ownership transfer when installing under
+    /// [`MacAppInstallScope::UserApplications`] as the root LaunchDaemon.
+    pub(crate) primary_user_ids: Option<(u32, u32)>,
 }
 
 impl InstallEnv {
-    /// Builds production macOS host environment using `/Applications` and the resolved user home.
-    pub(crate) fn for_host(state_dir: PathBuf, user_home_dir: Option<PathBuf>) -> Self {
+    /// Builds production macOS host environment using `/Applications` and the resolved user home
+    /// and numeric `(uid, gid)`.
+    pub(crate) fn for_host(
+        state_dir: PathBuf,
+        user_home_dir: Option<PathBuf>,
+        primary_user_ids: Option<(u32, u32)>,
+    ) -> Self {
         Self {
             state_dir,
             system_applications_dir: PathBuf::from("/Applications"),
             user_home_dir,
+            primary_user_ids,
+        }
+    }
+
+    /// Returns `(uid, gid)` ownership to apply when running as root (`geteuid() == 0`) for
+    /// [`MacAppInstallScope::UserApplications`], or `None` when no ownership transfer is needed.
+    fn user_applications_owner(
+        &self,
+        scope: MacAppInstallScope,
+    ) -> Result<Option<(u32, u32)>, ActionError> {
+        if scope == MacAppInstallScope::UserApplications && current_effective_uid() == 0 {
+            let ids = self.primary_user_ids.ok_or_else(|| {
+                ActionError::coded(
+                    error_code::HOST_REFUSED,
+                    "user_applications install_scope under root requires resolved primary_user uid/gid",
+                )
+            })?;
+            Ok(Some(ids))
+        } else {
+            Ok(None)
         }
     }
 
@@ -521,10 +553,11 @@ impl BundleVerifier for SystemBundleVerifier {
     }
 }
 
-/// RAII staging directory guard: unconditionally removes `<state_dir>/app-install-staging/<uuid>`
-/// on drop so no partially downloaded or unverified artifacts remain on disk.
+/// RAII staging directory guard: removes `<state_dir>/app-install-staging/<uuid>` cleanly via
+/// `spawn_blocking` on normal completion ([`Self::cleanup`]) and falls back to synchronous
+/// removal in [`Drop`] on cancellation or panic so unverified artifacts never leak.
 struct StagingGuard {
-    dir: PathBuf,
+    dir: Option<PathBuf>,
 }
 
 impl StagingGuard {
@@ -540,25 +573,53 @@ impl StagingGuard {
                     "failed to create private app-install staging directory",
                 )
             })?;
-        Ok(Self { dir })
+        Ok(Self { dir: Some(dir) })
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.as_deref().unwrap_or_else(|| Path::new(""))
     }
 
     fn archive_path(&self) -> PathBuf {
-        self.dir.join("archive.zip")
+        self.path().join("archive.zip")
     }
 
     fn extract_root(&self) -> PathBuf {
-        self.dir.join("extracted")
+        self.path().join("extracted")
     }
 
-    fn failed_swap_path(&self, app_name: &str) -> PathBuf {
-        self.dir.join("failed-swap").join(app_name)
+    /// Removes the staging directory on a blocking worker thread so Tokio workers stay responsive.
+    async fn cleanup(mut self) {
+        if let Some(dir) = self.dir.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = fs::remove_dir_all(&dir);
+            })
+            .await;
+        }
     }
 }
 
 impl Drop for StagingGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if let Some(dir) = self.dir.take() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+/// Removes any orphaned `<state_dir>/app-install-staging/*` directories left by a prior crash.
+/// Safe to invoke only while [`APP_INSTALL_LOCK`] is held.
+fn sweep_orphaned_staging(staging_root: &Path) {
+    let Ok(entries) = fs::read_dir(staging_root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_dir()) {
+            let _ = fs::remove_dir_all(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
     }
 }
 
@@ -570,8 +631,8 @@ pub(crate) async fn run_with_controls(
     controls: &RunControls,
 ) -> Result<Value, ActionError> {
     let fetcher = HttpArchiveFetcher;
-    let verifier = SystemBundleVerifier;
-    run_with_deps(env, &fetcher, &verifier, params, controls).await
+    let verifier: Arc<dyn BundleVerifier> = Arc::new(SystemBundleVerifier);
+    run_with_deps(env, &fetcher, verifier, params, controls).await
 }
 
 /// Executes one sealed `macos.app_install` order with injectable archive fetcher and bundle
@@ -579,7 +640,7 @@ pub(crate) async fn run_with_controls(
 pub(crate) async fn run_with_deps(
     env: &InstallEnv,
     fetcher: &dyn ArchiveFetcher,
-    verifier: &dyn BundleVerifier,
+    verifier: Arc<dyn BundleVerifier>,
     params: &Value,
     controls: &RunControls,
 ) -> Result<Value, ActionError> {
@@ -595,18 +656,28 @@ pub(crate) async fn run_with_deps(
     }
 }
 
+enum PreDownloadDecision {
+    Unchanged(AppInstallReceipt),
+    Proceed {
+        staging: StagingGuard,
+        previous_commit: Option<String>,
+    },
+}
+
 async fn execute_install(
     env: &InstallEnv,
     fetcher: &dyn ArchiveFetcher,
-    verifier: &dyn BundleVerifier,
+    verifier: Arc<dyn BundleVerifier>,
     params: &Value,
     controls: &RunControls,
 ) -> Result<AppInstallReceipt, ActionError> {
     // Step 1: Parse and statically validate AppInstallOrder before touching lock, disk, or network.
-    let order: AppInstallOrder = serde_json::from_value(params.clone()).map_err(|err| {
+    // Never echo raw serde error text, which could embed presigned URL query parameters from
+    // malformed field values.
+    let order: AppInstallOrder = serde_json::from_value(params.clone()).map_err(|_| {
         ActionError::coded(
             error_code::VALIDATION_FAILED,
-            format!("invalid macos.app_install order parameters: {err}"),
+            "invalid macos.app_install order parameters",
         )
     })?;
     order
@@ -615,6 +686,7 @@ async fn execute_install(
     check_not_fenced(controls)?;
 
     let dest_dir = env.target_applications_dir(order.install_scope)?;
+    let _ = env.user_applications_owner(order.install_scope)?;
     let live_app_path = dest_dir.join(order.app.app_name());
     let live_app_path_str = path_str(&live_app_path, error_code::POLICY_VIOLATION)?.to_owned();
 
@@ -622,50 +694,89 @@ async fn execute_install(
     let _guard = app_install_lock().lock().await;
     check_not_fenced(controls)?;
 
-    let receipt_path = env.receipt_path(order.app);
-    let existing_record = read_installed_record(&receipt_path);
-    let previous_commit = existing_record
-        .as_ref()
-        .map(|rec| rec.source_commit.clone())
-        .filter(|sha| is_valid_source_commit(sha));
+    // Step 2 (offloaded to spawn_blocking so codesign/plutil/pgrep/fs never starve progress acks):
+    // Sweep orphaned staging dirs, check persisted receipt + live signed bundle for idempotent
+    // short-circuit, reject symlinked destination, and allocate fresh private 0700 staging dir.
+    let pre_env = env.clone();
+    let pre_order = order.clone();
+    let pre_live_path = live_app_path.clone();
+    let pre_live_str = live_app_path_str.clone();
+    let pre_verifier = Arc::clone(&verifier);
+    let pre_controls = controls.clone();
+    let pre_decision = tokio::task::spawn_blocking(move || {
+        sweep_orphaned_staging(&pre_env.staging_root());
 
-    // Step 2: Idempotent short-circuit (zero download when persisted record AND live signed bundle match).
-    if let Some(rec) = &existing_record
-        && rec.app == order.app
-        && rec.source_commit == order.source_commit
-        && rec.release_version == order.release_version
-        && rec.archive_sha256 == order.expected_archive_sha256
-        && rec.install_path == live_app_path_str
-        && is_real_directory(&live_app_path)
-        && verify_bundle_against_order(&live_app_path, &order, verifier, controls).is_ok()
-    {
-        let running_relaunch_needed = verifier.is_app_running(order.app);
-        return Ok(AppInstallReceipt {
-            app: order.app,
-            outcome: AppInstallOutcome::Unchanged,
-            source_commit: order.source_commit,
-            release_version: order.release_version,
-            archive_sha256: order.expected_archive_sha256,
-            install_path: live_app_path_str,
+        let receipt_path = pre_env.receipt_path(pre_order.app);
+        let existing_record = read_installed_record(&receipt_path);
+        let previous_commit = existing_record
+            .as_ref()
+            .map(|rec| rec.source_commit.clone())
+            .filter(|sha| is_valid_source_commit(sha));
+
+        if let Some(rec) = &existing_record
+            && rec.app == pre_order.app
+            && rec.source_commit == pre_order.source_commit
+            && rec.release_version == pre_order.release_version
+            && rec.archive_sha256 == pre_order.expected_archive_sha256
+            && rec.install_path == pre_live_str
+            && is_real_directory(&pre_live_path)
+            && verify_bundle_against_order(
+                &pre_live_path,
+                &pre_order,
+                pre_verifier.as_ref(),
+                &pre_controls,
+            )
+            .is_ok()
+        {
+            let running_relaunch_needed = pre_verifier.is_app_running(pre_order.app);
+            return Ok(PreDownloadDecision::Unchanged(AppInstallReceipt {
+                app: pre_order.app,
+                outcome: AppInstallOutcome::Unchanged,
+                source_commit: pre_order.source_commit,
+                release_version: pre_order.release_version,
+                archive_sha256: pre_order.expected_archive_sha256,
+                install_path: pre_live_str,
+                previous_commit,
+                running_relaunch_needed,
+            }));
+        }
+
+        // Refuse symlinked or non-directory destination path before downloading anything.
+        if let Ok(meta) = fs::symlink_metadata(&pre_live_path)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            return Err(ActionError::coded(
+                error_code::POLICY_VIOLATION,
+                "existing destination app path is not a regular directory",
+            ));
+        }
+
+        let staging = StagingGuard::create(&pre_env.staging_root())?;
+        Ok(PreDownloadDecision::Proceed {
+            staging,
             previous_commit,
-            running_relaunch_needed,
-        });
-    }
+        })
+    })
+    .await
+    .map_err(|_| {
+        ActionError::coded(
+            error_code::STATE_FAILED,
+            "macos.app_install pre-check task panicked",
+        )
+    })??;
 
-    // Refuse symlinked destination path before downloading anything.
-    if let Ok(meta) = fs::symlink_metadata(&live_app_path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
-    {
-        return Err(ActionError::coded(
-            error_code::POLICY_VIOLATION,
-            "existing destination app path is not a regular directory",
-        ));
-    }
+    let (staging, previous_commit) = match pre_decision {
+        PreDownloadDecision::Unchanged(receipt) => return Ok(receipt),
+        PreDownloadDecision::Proceed {
+            staging,
+            previous_commit,
+        } => (staging, previous_commit),
+    };
 
-    // Step 3: Direct streaming download into private 0700 staging dir with exact size + SHA-256 verification.
-    let staging = StagingGuard::create(&env.staging_root())?;
+    // Step 3 (async): Direct streaming HTTPS download into private 0700 staging file with exact
+    // byte length + SHA-256 verification.
     let archive_path = staging.archive_path();
-    let (_downloaded_bytes, downloaded_sha256) = fetcher
+    let download_result = fetcher
         .fetch(
             &order.download_url,
             &archive_path,
@@ -673,70 +784,118 @@ async fn execute_install(
             &order.expected_archive_sha256,
             controls,
         )
-        .await?;
+        .await;
+    let (_downloaded_bytes, downloaded_sha256) = match download_result {
+        Ok(res) => res,
+        Err(err) => {
+            staging.cleanup().await;
+            return Err(err);
+        }
+    };
     if downloaded_sha256 != order.expected_archive_sha256 {
+        staging.cleanup().await;
         return Err(ActionError::coded(
             error_code::DOWNLOAD_MISMATCH,
             "verified archive SHA-256 does not match order expected_archive_sha256",
         ));
     }
-    check_not_fenced(controls)?;
+    if let Err(err) = check_not_fenced(controls) {
+        staging.cleanup().await;
+        return Err(err);
+    }
 
-    // Step 4: Hardened ZIP extraction (pure Rust, two-pass, strict containment, preserves internal symlinks).
+    // Steps 4, 5, 6, 7 (offloaded to spawn_blocking): Hardened ZIP extraction, deep codesign +
+    // helper + Info.plist verification, same-mount/EXDEV-safe atomic swap + post-swap verify +
+    // automatic rollback, atomic 0600 receipt persistence, and non-destructive pgrep check.
     let extract_root = staging.extract_root();
-    let staged_app_path = extract_hardened_app_zip(&archive_path, &extract_root, order.app)?;
-    check_not_fenced(controls)?;
+    let post_env = env.clone();
+    let post_order = order.clone();
+    let post_controls = controls.clone();
+    let install_result = tokio::task::spawn_blocking(move || {
+        // Step 4: Hardened two-pass ZIP extraction.
+        let staged_app_path =
+            extract_hardened_app_zip(&archive_path, &extract_root, post_order.app)?;
+        check_not_fenced(&post_controls)?;
 
-    // Step 5: Deep macOS code-signature, Team ID, Info.plist (+ CEF binding), and helper verification.
-    verify_bundle_against_order(&staged_app_path, &order, verifier, controls)?;
-    check_not_fenced(controls)?;
+        // Step 5: Deep macOS code-signature, Team ID, Info.plist (+ CEF binding), and helper verification.
+        verify_bundle_against_order(
+            &staged_app_path,
+            &post_order,
+            verifier.as_ref(),
+            &post_controls,
+        )?;
+        check_not_fenced(&post_controls)?;
 
-    // Step 6: Atomic swap into destination Applications dir + 1-version local rollback + post-swap re-verify.
-    ensure_target_applications_dir(&dest_dir, order.install_scope)?;
-    swap_with_rollback(
-        env,
-        &staging,
-        &staged_app_path,
-        &live_app_path,
-        &order,
-        verifier,
-        controls,
-    )?;
+        // Step 6: Ensure destination dir, apply primary_user ownership for UserApplications under
+        // root, and perform instantaneous same-mount swap + 1-version local rollback + post-swap re-verify.
+        let user_owner = post_env.user_applications_owner(post_order.install_scope)?;
+        ensure_target_applications_dir(&dest_dir, post_order.install_scope, user_owner)?;
+        if let Some((uid, gid)) = user_owner {
+            lchown_tree(&staged_app_path, uid, gid).map_err(|_| {
+                ActionError::coded(
+                    error_code::SWAP_FAILED,
+                    "failed to assign primary_user ownership to staged app bundle",
+                )
+            })?;
+        }
+        swap_with_rollback(
+            &post_env,
+            &dest_dir,
+            &staged_app_path,
+            &live_app_path,
+            &post_order,
+            user_owner,
+            verifier.as_ref(),
+            &post_controls,
+        )?;
 
-    // Step 7: Atomically persist local install record (0600) and return sanitized receipt.
-    let record = InstalledAppRecord {
-        app: order.app,
-        source_commit: order.source_commit.clone(),
-        release_version: order.release_version.clone(),
-        archive_sha256: order.expected_archive_sha256.clone(),
-        install_path: live_app_path_str.clone(),
-        install_scope: order.install_scope,
-        installed_at: Utc::now(),
-    };
-    let record_bytes = serde_json::to_vec_pretty(&record).map_err(|_| {
-        ActionError::coded(
-            error_code::STATE_FAILED,
-            "failed to serialize app install state record",
-        )
-    })?;
-    orbit_atomic_file::publish_file(&receipt_path, &record_bytes, 0o600).map_err(|_| {
-        ActionError::coded(
-            error_code::STATE_FAILED,
-            "failed to atomically persist app install state record",
-        )
-    })?;
+        // Step 7: Atomically persist local install record (0600) and return sanitized receipt.
+        let receipt_path = post_env.receipt_path(post_order.app);
+        let record = InstalledAppRecord {
+            app: post_order.app,
+            source_commit: post_order.source_commit.clone(),
+            release_version: post_order.release_version.clone(),
+            archive_sha256: post_order.expected_archive_sha256.clone(),
+            install_path: live_app_path_str.clone(),
+            install_scope: post_order.install_scope,
+            installed_at: Utc::now(),
+        };
+        let record_bytes = serde_json::to_vec_pretty(&record).map_err(|_| {
+            ActionError::coded(
+                error_code::STATE_FAILED,
+                "failed to serialize app install state record",
+            )
+        })?;
+        orbit_atomic_file::publish_file(&receipt_path, &record_bytes, 0o600).map_err(|_| {
+            ActionError::coded(
+                error_code::STATE_FAILED,
+                "failed to atomically persist app install state record",
+            )
+        })?;
 
-    let running_relaunch_needed = verifier.is_app_running(order.app);
-    Ok(AppInstallReceipt {
-        app: order.app,
-        outcome: AppInstallOutcome::Installed,
-        source_commit: order.source_commit,
-        release_version: order.release_version,
-        archive_sha256: order.expected_archive_sha256,
-        install_path: live_app_path_str,
-        previous_commit,
-        running_relaunch_needed,
+        let running_relaunch_needed = verifier.is_app_running(post_order.app);
+        Ok(AppInstallReceipt {
+            app: post_order.app,
+            outcome: AppInstallOutcome::Installed,
+            source_commit: post_order.source_commit,
+            release_version: post_order.release_version,
+            archive_sha256: post_order.expected_archive_sha256,
+            install_path: live_app_path_str,
+            previous_commit,
+            running_relaunch_needed,
+        })
     })
+    .await
+    .map_err(|_| {
+        ActionError::coded(
+            error_code::STATE_FAILED,
+            "macos.app_install execution task panicked",
+        )
+    });
+
+    // Always clean up staging directory on a blocking thread before returning.
+    staging.cleanup().await;
+    install_result?
 }
 
 /// Verifies a staged or live `.app` bundle against every policy requirement in `order`:
@@ -941,6 +1100,14 @@ pub(crate) fn extract_hardened_app_zip(
                 "failed to initialize extracted app root directory",
             )
         })?;
+    // Explicitly apply 0755 so a restrictive root LaunchDaemon umask (e.g. 0o077) cannot produce
+    // an unreadable 0700 root:wheel bundle directory.
+    fs::set_permissions(&app_root, fs::Permissions::from_mode(0o755)).map_err(|_| {
+        ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            "failed to set extracted app root permissions",
+        )
+    })?;
 
     let mut seen_paths = BTreeSet::new();
     let mut total_extracted_bytes: u64 = 0;
@@ -1345,11 +1512,17 @@ fn verify_symlink_chain_contained(
             pending = next_pending;
         }
     }
+    if resolved.is_empty() {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            "archive symlink chain must resolve strictly inside the app bundle, not to its root",
+        ));
+    }
     Ok(())
 }
 
 /// Ensures every directory component beneath `app_root` exists as a real directory (never following
-/// a symlink).
+/// a symlink) with explicit `0o755` permissions independent of process `umask`.
 fn create_real_dir_chain(app_root: &Path, segments: &[String]) -> Result<PathBuf, ActionError> {
     let mut current = app_root.to_path_buf();
     for seg in segments {
@@ -1372,6 +1545,12 @@ fn create_real_dir_chain(app_root: &Path, segments: &[String]) -> Result<PathBuf
                             "failed to create extracted bundle directory",
                         )
                     })?;
+                fs::set_permissions(&current, fs::Permissions::from_mode(0o755)).map_err(|_| {
+                    ActionError::coded(
+                        error_code::ARCHIVE_INVALID,
+                        "failed to set extracted bundle directory permissions",
+                    )
+                })?;
             }
             Err(_) => {
                 return Err(ActionError::coded(
@@ -1384,23 +1563,105 @@ fn create_real_dir_chain(app_root: &Path, segments: &[String]) -> Result<PathBuf
     Ok(current)
 }
 
+/// RAII cleanup guard for a temporary sibling directory created inside `dest_dir` during
+/// cross-mount pre-staging or swap rollback.
+struct SiblingDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl SiblingDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for SiblingDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Atomically swaps `staged_app_path` into `live_app_path`, retaining at most 1 prior rollback
 /// copy under `<state_dir>/app-install-rollback/<app>/<prev_id>/`, and re-verifying the live
 /// bundle with automatic rollback if post-swap verification fails.
+///
+/// Always ensures the replacement of `live_app_path` uses instantaneous same-mount `rename(2)`:
+/// when `staged_app_path` or `rollback_app_root` is on a different filesystem (`dev()`) than
+/// `dest_dir`, copies are completed **before** moving `live_app_path` so an `ENOSPC` or crash
+/// never leaves `/Applications/Conn GPUI.app` missing.
+#[allow(clippy::too_many_arguments)]
 fn swap_with_rollback(
     env: &InstallEnv,
-    staging: &StagingGuard,
+    dest_dir: &Path,
     staged_app_path: &Path,
     live_app_path: &Path,
     order: &AppInstallOrder,
+    user_owner: Option<(u32, u32)>,
     verifier: &dyn BundleVerifier,
     controls: &RunControls,
 ) -> Result<(), ActionError> {
     let rollback_app_root = env.rollback_app_root(order.app);
-    let mut active_rollback_slot: Option<(PathBuf, PathBuf)> = None;
+    let dest_dev = fs::symlink_metadata(dest_dir)
+        .map_err(|_| {
+            ActionError::coded(
+                error_code::SWAP_FAILED,
+                "failed to inspect target Applications directory",
+            )
+        })?
+        .dev();
+    let staged_dev = fs::symlink_metadata(staged_app_path)
+        .map_err(|_| {
+            ActionError::coded(
+                error_code::SWAP_FAILED,
+                "failed to inspect staged app bundle",
+            )
+        })?
+        .dev();
 
-    // 1. Move any existing live bundle into a fresh rollback slot.
-    if fs::symlink_metadata(live_app_path).is_ok() {
+    // 1. If staged bundle lives on a different mount than `dest_dir`, pre-stage into a same-mount
+    //    sibling directory inside `dest_dir` BEFORE touching `live_app_path`.
+    let mut sibling_stage: Option<SiblingDirGuard> = None;
+    let swap_source: PathBuf = if staged_dev == dest_dev {
+        staged_app_path.to_path_buf()
+    } else {
+        let stage_path = dest_dir.join(format!(".orbit-app-stage-{}", Uuid::new_v4().simple()));
+        let guard = SiblingDirGuard::new(stage_path.clone());
+        copy_dir_preserving_symlinks(staged_app_path, &stage_path).map_err(|err| {
+            ActionError::coded(
+                error_code::SWAP_FAILED,
+                format!("failed to pre-stage verified bundle on target mount: {err}"),
+            )
+        })?;
+        if let Some((uid, gid)) = user_owner {
+            lchown_tree(&stage_path, uid, gid).map_err(|_| {
+                ActionError::coded(
+                    error_code::SWAP_FAILED,
+                    "failed to assign primary_user ownership to pre-staged app bundle",
+                )
+            })?;
+        }
+        sibling_stage = Some(guard);
+        stage_path
+    };
+
+    // 2. Prepare rollback for any existing live bundle without ever leaving `live_app_path` empty
+    //    during a slow cross-mount copy.
+    let mut rollback_slot_dir: Option<PathBuf> = None;
+    let mut same_mount_backup: Option<PathBuf> = None;
+    let mut sibling_old: Option<SiblingDirGuard> = None;
+
+    if let Ok(live_meta) = fs::symlink_metadata(live_app_path) {
+        let live_dev = live_meta.dev();
         ensure_private_dir(&rollback_app_root, error_code::SWAP_FAILED)?;
         let prev_id = format!(
             "{:016}-{:.8}",
@@ -1417,20 +1678,60 @@ fn swap_with_rollback(
                     "failed to create local rollback directory",
                 )
             })?;
+        let rollback_dev = fs::symlink_metadata(&slot_dir)
+            .map_err(|_| {
+                let _ = fs::remove_dir_all(&slot_dir);
+                ActionError::coded(
+                    error_code::SWAP_FAILED,
+                    "failed to inspect local rollback directory",
+                )
+            })?
+            .dev();
         let rollback_app = slot_dir.join(order.app.app_name());
-        if let Err(err) = move_dir_atomic_or_copy(live_app_path, &rollback_app) {
-            let _ = fs::remove_dir_all(&slot_dir);
-            return Err(ActionError::coded(
-                error_code::SWAP_FAILED,
-                format!("failed to move existing app into rollback slot: {err}"),
-            ));
+
+        if live_dev == rollback_dev {
+            // Instantaneous same-mount move directly into the rollback slot.
+            if let Err(err) = fs::rename(live_app_path, &rollback_app) {
+                let _ = fs::remove_dir_all(&slot_dir);
+                return Err(ActionError::coded(
+                    error_code::SWAP_FAILED,
+                    format!("failed to move existing app into rollback slot: {err}"),
+                ));
+            }
+            rollback_slot_dir = Some(slot_dir);
+            same_mount_backup = Some(rollback_app);
+        } else {
+            // Cross-mount rollback: copy live app into rollback slot FIRST while live app stays
+            // intact, then instantaneously rename live app to a same-mount sibling.
+            if let Err(err) = copy_dir_preserving_symlinks(live_app_path, &rollback_app) {
+                let _ = fs::remove_dir_all(&slot_dir);
+                return Err(ActionError::coded(
+                    error_code::SWAP_FAILED,
+                    format!("failed to copy existing app into rollback slot: {err}"),
+                ));
+            }
+            let old_sibling_path =
+                dest_dir.join(format!(".orbit-app-old-{}", Uuid::new_v4().simple()));
+            if let Err(err) = fs::rename(live_app_path, &old_sibling_path) {
+                let _ = fs::remove_dir_all(&slot_dir);
+                return Err(ActionError::coded(
+                    error_code::SWAP_FAILED,
+                    format!("failed to move existing app aside for swap: {err}"),
+                ));
+            }
+            rollback_slot_dir = Some(slot_dir);
+            sibling_old = Some(SiblingDirGuard::new(old_sibling_path));
         }
-        active_rollback_slot = Some((slot_dir, rollback_app));
     }
 
-    // 2. Atomically rename staged bundle into live destination.
-    if let Err(err) = move_dir_atomic_or_copy(staged_app_path, live_app_path) {
-        let restored = restore_rollback(active_rollback_slot.as_ref(), live_app_path);
+    // 3. Instantaneous same-mount rename of verified bundle into `live_app_path`.
+    if let Err(err) = fs::rename(&swap_source, live_app_path) {
+        let restored = restore_same_mount_backup(
+            sibling_old.as_mut(),
+            same_mount_backup.as_deref(),
+            rollback_slot_dir.as_deref(),
+            live_app_path,
+        );
         return Err(ActionError::coded(
             error_code::SWAP_FAILED,
             format!(
@@ -1443,8 +1744,11 @@ fn swap_with_rollback(
             ),
         ));
     }
+    if let Some(guard) = sibling_stage.as_mut() {
+        guard.disarm();
+    }
 
-    // 3. Post-swap deep signature re-verification; restore rollback copy automatically on failure.
+    // 4. Post-swap deep signature re-verification; restore previous app instantaneously on failure.
     let post_verify = verifier
         .codesign_verify(live_app_path, true, controls)
         .and_then(|()| {
@@ -1454,15 +1758,18 @@ fn swap_with_rollback(
         });
 
     if let Err(verify_err) = post_verify {
-        // Park failed live app inside staging dir (cleaned on drop), or remove directly.
-        let failed_dest = staging.failed_swap_path(order.app.app_name());
-        if let Some(parent) = failed_dest.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        if move_dir_atomic_or_copy(live_app_path, &failed_dest).is_err() {
+        let failed_sibling =
+            dest_dir.join(format!(".orbit-app-failed-{}", Uuid::new_v4().simple()));
+        let _failed_guard = SiblingDirGuard::new(failed_sibling.clone());
+        if fs::rename(live_app_path, &failed_sibling).is_err() {
             let _ = fs::remove_dir_all(live_app_path);
         }
-        let restored = restore_rollback(active_rollback_slot.as_ref(), live_app_path);
+        let restored = restore_same_mount_backup(
+            sibling_old.as_mut(),
+            same_mount_backup.as_deref(),
+            rollback_slot_dir.as_deref(),
+            live_app_path,
+        );
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
             format!(
@@ -1477,21 +1784,38 @@ fn swap_with_rollback(
         ));
     }
 
-    // 4. Prune older rollback directories, keeping at most MAX_ROLLBACK_COPIES (1).
+    // 5. Prune older rollback directories, keeping at most MAX_ROLLBACK_COPIES (1).
+    //    `sibling_old` (if cross-mount) drops cleanly here while `rollback_app` remains retained.
     prune_rollback_dirs(&rollback_app_root, MAX_ROLLBACK_COPIES);
     Ok(())
 }
 
-fn restore_rollback(slot: Option<&(PathBuf, PathBuf)>, live_app_path: &Path) -> bool {
-    let Some((slot_dir, rollback_app)) = slot else {
-        return true;
-    };
-    if move_dir_atomic_or_copy(rollback_app, live_app_path).is_ok() {
-        let _ = fs::remove_dir_all(slot_dir);
-        true
-    } else {
-        false
+fn restore_same_mount_backup(
+    sibling_old: Option<&mut SiblingDirGuard>,
+    same_mount_backup: Option<&Path>,
+    rollback_slot_dir: Option<&Path>,
+    live_app_path: &Path,
+) -> bool {
+    if let Some(guard) = sibling_old {
+        if fs::rename(guard.path(), live_app_path).is_ok() {
+            guard.disarm();
+            if let Some(slot) = rollback_slot_dir {
+                let _ = fs::remove_dir_all(slot);
+            }
+            return true;
+        }
+        return false;
     }
+    if let Some(backup) = same_mount_backup {
+        if fs::rename(backup, live_app_path).is_ok() {
+            if let Some(slot) = rollback_slot_dir {
+                let _ = fs::remove_dir_all(slot);
+            }
+            return true;
+        }
+        return false;
+    }
+    true
 }
 
 /// Retains at most `keep` newest rollback subdirectories (sorted lexicographically by timestamped
@@ -1518,37 +1842,15 @@ fn prune_rollback_dirs(rollback_app_root: &Path, keep: usize) {
     }
 }
 
-/// Moves directory `src` to `dst` using atomic `rename(2)`. Only if `src` and `dst` reside on
-/// different filesystems (`EXDEV`), copies `src` into a sibling temporary directory beside `dst`,
-/// atomically `rename(2)`s that sibling into `dst`, and removes `src`.
-fn move_dir_atomic_or_copy(src: &Path, dst: &Path) -> io::Result<()> {
-    match fs::rename(src, dst) {
-        Ok(()) => Ok(()),
-        Err(err) if err.raw_os_error() == Some(libc::EXDEV) => {
-            let parent = dst.parent().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "destination has no parent")
-            })?;
-            let tmp_name = format!(".orbit-app-swap-{}", Uuid::new_v4().simple());
-            let tmp_dst = parent.join(tmp_name);
-            if let Err(copy_err) = copy_dir_preserving_symlinks(src, &tmp_dst) {
-                let _ = fs::remove_dir_all(&tmp_dst);
-                return Err(copy_err);
-            }
-            if let Err(rename_err) = fs::rename(&tmp_dst, dst) {
-                let _ = fs::remove_dir_all(&tmp_dst);
-                return Err(rename_err);
-            }
-            let _ = fs::remove_dir_all(src);
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
-}
-
+/// Recursively copies `src` to `dst` preserving symlinks (without following them) and exact Unix
+/// permissions. Directories are created writable (`0o700`) first and restored to their preserved
+/// mode after copying children so read-only (`0o555`) source directories copy cleanly without
+/// `EACCES`.
 fn copy_dir_preserving_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(src)?;
-    let mode = meta.permissions().mode() & 0o777;
-    fs::DirBuilder::new().mode(mode).create(dst)?;
+    let preserved_mode = meta.permissions().mode() & 0o777;
+    fs::DirBuilder::new().mode(0o700).create(dst)?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o700))?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let child_src = entry.path();
@@ -1566,12 +1868,41 @@ fn copy_dir_preserving_symlinks(src: &Path, dst: &Path) -> io::Result<()> {
             fs::set_permissions(&child_dst, fs::Permissions::from_mode(child_mode))?;
         }
     }
+    fs::set_permissions(dst, fs::Permissions::from_mode(preserved_mode))?;
     Ok(())
+}
+
+/// Sets `(uid, gid)` ownership on `path` without following symlinks (`libc::lchown`).
+fn lchown_path(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))?;
+    // SAFETY: `c_path` is a valid NUL-terminated C string; `libc::lchown` changes ownership of
+    // the directory entry itself without following symlinks.
+    let rc = unsafe { libc::lchown(c_path.as_ptr(), uid, gid) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Recursively assigns `(uid, gid)` ownership across `root` using `libc::lchown` (never following
+/// symlinks).
+fn lchown_tree(root: &Path, uid: u32, gid: u32) -> io::Result<()> {
+    let meta = fs::symlink_metadata(root)?;
+    if meta.file_type().is_dir() {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            lchown_tree(&entry.path(), uid, gid)?;
+        }
+    }
+    lchown_path(root, uid, gid)
 }
 
 fn ensure_target_applications_dir(
     dest_dir: &Path,
     scope: MacAppInstallScope,
+    user_owner: Option<(u32, u32)>,
 ) -> Result<(), ActionError> {
     match fs::symlink_metadata(dest_dir) {
         Ok(meta) if meta.file_type().is_dir() => Ok(()),
@@ -1580,16 +1911,33 @@ fn ensure_target_applications_dir(
             "target Applications path is not a directory",
         )),
         Err(err) if err.kind() == io::ErrorKind::NotFound => match scope {
-            MacAppInstallScope::UserApplications => fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o755)
-                .create(dest_dir)
-                .map_err(|_| {
+            MacAppInstallScope::UserApplications => {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(dest_dir)
+                    .map_err(|_| {
+                        ActionError::coded(
+                            error_code::SWAP_FAILED,
+                            "failed to create user ~/Applications directory",
+                        )
+                    })?;
+                fs::set_permissions(dest_dir, fs::Permissions::from_mode(0o755)).map_err(|_| {
                     ActionError::coded(
                         error_code::SWAP_FAILED,
-                        "failed to create user ~/Applications directory",
+                        "failed to set user ~/Applications directory permissions",
                     )
-                }),
+                })?;
+                if let Some((uid, gid)) = user_owner {
+                    lchown_path(dest_dir, uid, gid).map_err(|_| {
+                        ActionError::coded(
+                            error_code::SWAP_FAILED,
+                            "failed to set user ~/Applications directory ownership",
+                        )
+                    })?;
+                }
+                Ok(())
+            }
             MacAppInstallScope::Applications => Err(ActionError::coded(
                 error_code::HOST_REFUSED,
                 "system Applications directory does not exist",
@@ -1639,9 +1987,40 @@ fn remap_verify_error(err: ActionError) -> ActionError {
     ActionError::coded(error_code::VERIFY_FAILED, err.message().to_owned())
 }
 
+/// Replaces any `http://...` or `https://...` URL token in `text` with [`redact_download_url`] so
+/// presigned query parameters (`X-Amz-Signature`, `X-Amz-Security-Token`, etc.) and embedded
+/// credentials can never survive into error messages or logs.
+fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next_https = rest.find("https://");
+        let next_http = rest.find("http://");
+        let start = match (next_https, next_http) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        out.push_str(&rest[..start]);
+        let after = &rest[start..];
+        let end = after
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | ';' | '`')
+            })
+            .unwrap_or(after.len());
+        out.push_str(&redact_download_url(&after[..end]));
+        rest = &after[end..];
+    }
+    out
+}
+
 fn sanitize_install_error(err: ActionError) -> ActionError {
     let code = err.code().to_owned();
-    let redacted = orbit_redact::redact_credentials(err.message());
+    let urls_redacted = redact_urls_in_text(err.message());
+    let redacted = orbit_redact::redact_credentials(&urls_redacted);
     let bounded = bounded_label(&redacted, MAX_ERROR_BYTES);
     ActionError::coded(code, bounded)
 }
@@ -1990,10 +2369,13 @@ mod tests {
         fs::create_dir_all(&state_dir).unwrap();
         let user_home = tmp.path().join("home");
         fs::create_dir_all(&user_home).unwrap();
+        // SAFETY: `geteuid` and `getegid` are always safe to call.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         InstallEnv {
             state_dir,
             system_applications_dir: apps_dir,
             user_home_dir: Some(user_home),
+            primary_user_ids: Some((uid, gid)),
         }
     }
 
@@ -2024,16 +2406,27 @@ mod tests {
         };
 
         let live_app = env.system_applications_dir.join("Conn GPUI.app");
-        let verifier = FakeVerifier::new(live_app.clone());
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
         verifier.running.store(true, Ordering::SeqCst);
+
+        // Seed an orphaned staging directory from a simulated prior crash; must be swept under lock.
+        let orphan_dir = env.staging_root().join("stale-orphan-run");
+        fs::create_dir_all(&orphan_dir).unwrap();
+        fs::write(orphan_dir.join("partial.zip"), b"stale").unwrap();
 
         let order = make_order("0.5.0", COMMIT_V1, zip_len, &sha, Some(cef), "release.zip");
         let params = serde_json::to_value(&order).unwrap();
 
         // 1. Fresh install succeeds.
-        let out = run_with_deps(&env, &fetcher, &verifier, &params, &RunControls::default())
-            .await
-            .expect("first install should succeed");
+        let out = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &params,
+            &RunControls::default(),
+        )
+        .await
+        .expect("first install should succeed");
         let receipt: AppInstallReceipt = serde_json::from_value(out).unwrap();
         assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
         assert_eq!(receipt.source_commit, COMMIT_V1);
@@ -2041,6 +2434,20 @@ mod tests {
         assert_eq!(receipt.previous_commit, None);
         assert!(receipt.running_relaunch_needed);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // Verify bundle directories explicitly hold 0755 permissions (not weakened by umask).
+        assert_eq!(
+            fs::metadata(&live_app).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(live_app.join("Contents"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
 
         // Verify executable bit and legitimate internal relative .framework symlinks survived!
         let main_exec = live_app.join("Contents/MacOS/conn-app");
@@ -2062,7 +2469,8 @@ mod tests {
             b"sample-framework-binary"
         );
 
-        // Staging dir must be empty after drop guard runs.
+        // Staging dir must be empty (both current staging and prior orphan swept!).
+        assert!(!orphan_dir.exists());
         assert_eq!(fs::read_dir(env.staging_root()).unwrap().count(), 0);
 
         // Receipt file persisted with 0600 permissions.
@@ -2073,7 +2481,7 @@ mod tests {
         );
 
         // 2. Identical replay short-circuits with outcome = "unchanged" and ZERO HTTP requests!
-        let out2 = run_with_deps(&env, &fetcher, &verifier, &params, &RunControls::default())
+        let out2 = run_with_deps(&env, &fetcher, verifier, &params, &RunControls::default())
             .await
             .expect("idempotent replay should succeed");
         let receipt2: AppInstallReceipt = serde_json::from_value(out2).unwrap();
@@ -2134,14 +2542,14 @@ mod tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let fetcher = LocalHttpTestFetcher { base_url, requests };
         let live_app = env.system_applications_dir.join("Conn GPUI.app");
-        let verifier = FakeVerifier::new(live_app);
+        let verifier = Arc::new(FakeVerifier::new(live_app));
 
         // 1. Redirect refused & secret query param never leaked in error.
         let redirect_order = make_order("0.5.0", COMMIT_V1, zip_len, &sha, None, "redirect.zip");
         let err = run_with_deps(
             &env,
             &fetcher,
-            &verifier,
+            verifier.clone(),
             &serde_json::to_value(&redirect_order).unwrap(),
             &RunControls::default(),
         )
@@ -2159,7 +2567,7 @@ mod tests {
         let err = run_with_deps(
             &env,
             &fetcher,
-            &verifier,
+            verifier.clone(),
             &serde_json::to_value(&over_order).unwrap(),
             &RunControls::default(),
         )
@@ -2173,7 +2581,7 @@ mod tests {
         let err = run_with_deps(
             &env,
             &fetcher,
-            &verifier,
+            verifier,
             &serde_json::to_value(&corrupt_order).unwrap(),
             &RunControls::default(),
         )
@@ -2225,6 +2633,34 @@ mod tests {
                 zip.add_symlink(
                     "Conn GPUI.app/Contents/sub/link_b",
                     "../../../outside",
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+            }),
+            ("chained_symlink_to_app_root", |zip| {
+                // Each individual symlink stays lexically inside the bundle, but resolving
+                // `link_a -> sub/link_b/..` follows `sub/link_b -> ..` (Contents) then `..` (app_root).
+                zip.start_file(
+                    "Conn GPUI.app/Contents/Info.plist",
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+                zip.write_all(b"<plist/>").unwrap();
+                zip.start_file(
+                    "Conn GPUI.app/Contents/MacOS/conn-app",
+                    SimpleFileOptions::default().unix_permissions(0o755),
+                )
+                .unwrap();
+                zip.write_all(b"bin").unwrap();
+                zip.add_symlink(
+                    "Conn GPUI.app/Contents/sub/link_b",
+                    "..",
+                    SimpleFileOptions::default(),
+                )
+                .unwrap();
+                zip.add_symlink(
+                    "Conn GPUI.app/Contents/link_a",
+                    "sub/link_b/..",
                     SimpleFileOptions::default(),
                 )
                 .unwrap();
@@ -2303,14 +2739,14 @@ mod tests {
         };
 
         let live_app = env.system_applications_dir.join("Conn GPUI.app");
-        let verifier = FakeVerifier::new(live_app.clone());
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
 
         // Install v1 cleanly.
         let order_v1 = make_order("0.5.0", COMMIT_V1, p1.len() as u64, &sha_v1, None, "v1.zip");
         run_with_deps(
             &env,
             &fetcher,
-            &verifier,
+            verifier.clone(),
             &serde_json::to_value(&order_v1).unwrap(),
             &RunControls::default(),
         )
@@ -2323,7 +2759,7 @@ mod tests {
         let err = run_with_deps(
             &env,
             &fetcher,
-            &verifier,
+            verifier,
             &serde_json::to_value(&order_v2).unwrap(),
             &RunControls::default(),
         )
@@ -2387,14 +2823,14 @@ mod tests {
         };
 
         let live_app = env.system_applications_dir.join("Conn GPUI.app");
-        let verifier = FakeVerifier::new(live_app.clone());
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
 
         // 1. Install v1 cleanly.
         let order_v1 = make_order("0.5.0", COMMIT_V1, p1.len() as u64, &sha_v1, None, "v1.zip");
         run_with_deps(
             &env,
             &fetcher,
-            &verifier,
+            verifier.clone(),
             &serde_json::to_value(&order_v1).unwrap(),
             &RunControls::default(),
         )
@@ -2409,7 +2845,7 @@ mod tests {
         let err = run_with_deps(
             &env,
             &fetcher,
-            &verifier,
+            verifier.clone(),
             &serde_json::to_value(&order_v2).unwrap(),
             &RunControls::default(),
         )
@@ -2434,7 +2870,7 @@ mod tests {
             run_with_deps(
                 &env,
                 &fetcher,
-                &verifier,
+                verifier.clone(),
                 &serde_json::to_value(&order_v2).unwrap(),
                 &RunControls::default(),
             )
@@ -2452,7 +2888,7 @@ mod tests {
             run_with_deps(
                 &env,
                 &fetcher,
-                &verifier,
+                verifier,
                 &serde_json::to_value(&order_v3).unwrap(),
                 &RunControls::default(),
             )
@@ -2492,12 +2928,14 @@ mod tests {
             base_url: "http://127.0.0.1:1".into(),
             requests: Arc::clone(&requests),
         };
-        let verifier = FakeVerifier::new(env.system_applications_dir.join("Conn GPUI.app"));
+        let verifier = Arc::new(FakeVerifier::new(
+            env.system_applications_dir.join("Conn GPUI.app"),
+        ));
 
         let err = run_with_deps(
             &env,
             &fetcher,
-            &verifier,
+            verifier.clone(),
             &json!({"app": "commander", "unknown_field": true}),
             &RunControls::default(),
         )
@@ -2505,6 +2943,101 @@ mod tests {
         .expect_err("invalid order must fail");
         assert_eq!(err.code(), error_code::VALIDATION_FAILED);
         assert_eq!(requests.load(Ordering::SeqCst), 0);
+
+        // Malformed JSON carrying a presigned URL in a wrong-typed field must never leak the query string!
+        let leaked_input = json!({
+            "app": "commander",
+            "expected_archive_bytes": format!(
+                "https://orbit-releases.eu-central.upcloudobjects.com/app.zip?X-Amz-Signature={PRESIGNED_SECRET}"
+            )
+        });
+        let err = run_with_deps(
+            &env,
+            &fetcher,
+            verifier,
+            &leaked_input,
+            &RunControls::default(),
+        )
+        .await
+        .expect_err("malformed json must fail");
+        assert_eq!(err.code(), error_code::VALIDATION_FAILED);
+        assert!(
+            !err.message().contains(PRESIGNED_SECRET),
+            "serde error leaked presigned secret: {}",
+            err.message()
+        );
+        assert!(!err.message().contains("X-Amz-Signature"));
+    }
+
+    #[test]
+    fn sanitize_install_error_strips_query_params_from_embedded_urls() {
+        let msg = format!(
+            "failed fetching https://bucket.example.com/a.zip?X-Amz-Signature={PRESIGNED_SECRET}&X-Amz-Credential=foo and http://user:pw@mirror.example.com/b.zip?token=bar"
+        );
+        let urls_only = redact_urls_in_text(&msg);
+        assert!(urls_only.contains("https://bucket.example.com/a.zip?<redacted>"));
+        assert!(urls_only.contains("http://<redacted>@mirror.example.com/b.zip?<redacted>"));
+
+        let raw = ActionError::coded(error_code::DOWNLOAD_FAILED, msg);
+        let sanitized = sanitize_install_error(raw);
+        assert!(!sanitized.message().contains(PRESIGNED_SECRET));
+        assert!(!sanitized.message().contains("X-Amz-Signature"));
+        assert!(!sanitized.message().contains("X-Amz-Credential"));
+        assert!(!sanitized.message().contains("token=bar"));
+        assert!(!sanitized.message().contains("user:pw"));
+        assert!(
+            sanitized
+                .message()
+                .contains("https://bucket.example.com/a.zip?<redacted>"),
+            "unexpected sanitized message: {}",
+            sanitized.message()
+        );
+        assert!(
+            sanitized
+                .message()
+                .contains("mirror.example.com/b.zip?<redacted>"),
+            "unexpected sanitized message: {}",
+            sanitized.message()
+        );
+    }
+
+    #[test]
+    fn copy_dir_preserving_symlinks_handles_read_only_dirs_and_lchown_tree_does_not_follow_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let ro_dir = src.join("readonly_dir");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::write(ro_dir.join("data.txt"), b"hello").unwrap();
+        symlink("data.txt", ro_dir.join("link.txt")).unwrap();
+        // Make source subdir read-only (0o555) to verify copy creates writable first, then restores 0o555.
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let dst = tmp.path().join("dst");
+        let copy_res = copy_dir_preserving_symlinks(&src, &dst);
+
+        // Always restore write permissions before assertions/drop so tempdir cleanup succeeds.
+        let dst_ro = dst.join("readonly_dir");
+        let dst_ro_mode = fs::metadata(&dst_ro)
+            .ok()
+            .map(|m| m.permissions().mode() & 0o777);
+        let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&dst_ro, fs::Permissions::from_mode(0o755));
+
+        copy_res.expect("copying a read-only 0555 directory must not fail with EACCES");
+        assert_eq!(dst_ro_mode, Some(0o555));
+        assert_eq!(fs::read(dst_ro.join("data.txt")).unwrap(), b"hello");
+        assert!(
+            fs::symlink_metadata(dst_ro.join("link.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Verify lchown_tree succeeds on directories, regular files, and dangling symlinks (never follows links).
+        symlink("nonexistent-target", dst.join("dangling_link")).unwrap();
+        // SAFETY: `geteuid` and `getegid` are always safe to call.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        lchown_tree(&dst, uid, gid).expect("lchown_tree must succeed without following symlinks");
     }
 
     #[tokio::test]
@@ -2550,7 +3083,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .join("Applications/Conn GPUI.app");
-        let verifier = FakeVerifier::new(user_apps_app.clone());
+        let verifier = Arc::new(FakeVerifier::new(user_apps_app.clone()));
 
         // Order expects CEF binding, archive lacks CEF plist keys -> VERIFY_FAILED.
         let mut bad_order = make_order(
@@ -2565,7 +3098,7 @@ mod tests {
         let err = run_with_deps(
             &env,
             &fetcher,
-            &verifier,
+            verifier.clone(),
             &serde_json::to_value(&bad_order).unwrap(),
             &RunControls::default(),
         )
@@ -2574,7 +3107,7 @@ mod tests {
         assert_eq!(err.code(), error_code::VERIFY_FAILED);
         assert!(!user_apps_app.exists());
 
-        // Matching CEF binding succeeds and creates ~/Applications automatically.
+        // Matching CEF binding succeeds and creates ~/Applications automatically with 0755 permissions.
         let mut ok_order = make_order(
             "0.5.0",
             COMMIT_V1,
@@ -2588,7 +3121,7 @@ mod tests {
             run_with_deps(
                 &env,
                 &fetcher,
-                &verifier,
+                verifier,
                 &serde_json::to_value(&ok_order).unwrap(),
                 &RunControls::default(),
             )
@@ -2599,6 +3132,14 @@ mod tests {
         assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
         assert_eq!(receipt.install_path, user_apps_app.display().to_string());
         assert!(user_apps_app.is_dir());
+        assert_eq!(
+            fs::metadata(user_apps_app.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
 
         server.abort();
     }
