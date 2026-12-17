@@ -153,6 +153,7 @@ enum Out {
 struct Call {
     task: AbortHandle,
     acks: Option<mpsc::Sender<()>>,
+    lane: StreamLane,
     silent: bool,
 }
 
@@ -308,7 +309,7 @@ pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options
                             call.task.abort();
                             (!call.silent).then(|| {
                                 (
-                                    StreamLane::Urgent,
+                                    call.lane,
                                     ServerFrame::Exit {
                                         request_id,
                                         exit: RpcExit::interrupt(),
@@ -346,6 +347,7 @@ pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options
                             thread_id,
                             before_turn_idx,
                             limit,
+                            &context,
                             engine.clone(),
                             turn_hub.clone(),
                             &outbox,
@@ -382,8 +384,17 @@ pub async fn run<T: V3Transport>(mut socket: T, table: Arc<MethodTable>, options
                             revoke(&mut socket).await;
                             return;
                         }
-                        start_rpc(request, &table, &context, &outbox, &mut calls, gate.as_ref())
-                            .map(|f| (StreamLane::for_server_frame(&f), f))
+                        let rpc_lane = StreamLane::for_rpc_tag(&request.tag);
+                        start_rpc(
+                            request,
+                            rpc_lane,
+                            &table,
+                            &context,
+                            &outbox,
+                            &mut calls,
+                            gate.as_ref(),
+                        )
+                        .map(|f| (StreamLane::for_server_frame_in_rpc(&f, rpc_lane), f))
                     }
                 };
                 if let Some((lane, reply)) = reply
@@ -410,17 +421,25 @@ fn start_fetch_turns(
     thread_id: String,
     before_turn_idx: Option<u64>,
     limit: u32,
+    context: &CallContext,
     engine: Option<Arc<dyn conn_engine::Engine>>,
     turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
     outbox: &mpsc::Sender<Out>,
     calls: &mut Calls,
     gate: Option<&SessionGate>,
 ) {
+    let scope_result = crate::scopes::check_scope(crate::scopes::ORCHESTRATION_READ, context);
     let gate = gate.cloned();
     let outbox = outbox.clone();
     let task_id = request_id.clone();
     let task = tokio::spawn(async move {
         let _gate = gate;
+        if let Err(failure) = scope_result {
+            let _ = outbox
+                .send(finish(task_id, false, StreamLane::Bulk, Err(failure)))
+                .await;
+            return;
+        }
         // Fast path (M2.3): serve contiguous turn blobs directly from TurnStore without JSON.
         if let Some(hub) = turn_hub.as_ref() {
             match hub.fetch_turns(&thread_id, before_turn_idx, limit).await {
@@ -459,7 +478,7 @@ fn start_fetch_turns(
                         let _ = outbox
                             .send(Out::Exit {
                                 id: task_id,
-                                lane: StreamLane::Urgent,
+                                lane: StreamLane::Bulk,
                                 bytes,
                             })
                             .await;
@@ -484,7 +503,7 @@ fn start_fetch_turns(
                 let _ = outbox
                     .send(Out::Exit {
                         id: task_id,
-                        lane: StreamLane::Urgent,
+                        lane: StreamLane::Bulk,
                         bytes,
                     })
                     .await;
@@ -528,7 +547,7 @@ fn start_fetch_turns(
                     let _ = outbox
                         .send(Out::Exit {
                             id: task_id,
-                            lane: StreamLane::Urgent,
+                            lane: StreamLane::Bulk,
                             bytes,
                         })
                         .await;
@@ -541,6 +560,7 @@ fn start_fetch_turns(
         Call {
             task: task.abort_handle(),
             acks: None,
+            lane: StreamLane::Bulk,
             silent: false,
         },
     );
@@ -680,6 +700,7 @@ fn start_sync_thread(
 
 fn start_rpc(
     request: RpcRequest,
+    rpc_lane: StreamLane,
     table: &MethodTable,
     context: &CallContext,
     outbox: &mpsc::Sender<Out>,
@@ -735,7 +756,7 @@ fn start_rpc(
             let task = tokio::spawn(async move {
                 let _gate = gate;
                 let result = handler(ctx, payload).await;
-                let _ = outbox.send(finish(task_id, silent, result)).await;
+                let _ = outbox.send(finish(task_id, silent, rpc_lane, result)).await;
             });
             (task, None)
         }
@@ -751,6 +772,7 @@ fn start_rpc(
                         match stream(
                             &task_id,
                             thread_id_hint.as_deref(),
+                            rpc_lane,
                             items,
                             &outbox,
                             acks,
@@ -764,7 +786,7 @@ fn start_rpc(
                     }
                     Err(failure) => Err(failure),
                 };
-                let _ = outbox.send(finish(task_id, silent, result)).await;
+                let _ = outbox.send(finish(task_id, silent, rpc_lane, result)).await;
             });
             (task, (!silent).then_some(ack_tx))
         }
@@ -774,6 +796,7 @@ fn start_rpc(
         Call {
             task: task.abort_handle(),
             acks,
+            lane: rpc_lane,
             silent,
         },
     );
@@ -783,7 +806,12 @@ fn start_rpc(
     })
 }
 
-fn finish(id: WireRequestId, silent: bool, result: Result<Value, Failure>) -> Out {
+fn finish(
+    id: WireRequestId,
+    silent: bool,
+    rpc_lane: StreamLane,
+    result: Result<Value, Failure>,
+) -> Out {
     if silent {
         return Out::Done { id };
     }
@@ -792,7 +820,7 @@ fn finish(id: WireRequestId, silent: bool, result: Result<Value, Failure>) -> Ou
         request_id: id.clone(),
         exit,
     };
-    let lane = StreamLane::for_server_frame(&frame);
+    let lane = StreamLane::for_server_frame_in_rpc(&frame, rpc_lane);
     let bytes = encode_frame(&frame).unwrap_or_default();
     Out::Exit { id, lane, bytes }
 }
@@ -800,6 +828,7 @@ fn finish(id: WireRequestId, silent: bool, result: Result<Value, Failure>) -> Ou
 async fn stream(
     id: &WireRequestId,
     thread_id_hint: Option<&str>,
+    rpc_lane: StreamLane,
     mut items: ItemStream,
     outbox: &mpsc::Sender<Out>,
     mut acks: Option<mpsc::Receiver<()>>,
@@ -851,7 +880,7 @@ async fn stream(
         if acks.is_some() {
             let charged_size = (window == Window::Bytes).then(|| ack_window::chunk_size(&values));
             let server_frame = build_stream_server_frame(id, thread_id_hint, values);
-            let lane = StreamLane::for_server_frame(&server_frame);
+            let lane = StreamLane::for_server_frame_in_rpc(&server_frame, rpc_lane);
             let encoded = match encode_frame(&server_frame) {
                 Ok(bytes) => bytes,
                 Err(_) => return Some(Failure::die("failed to encode conn-proto stream frame")),

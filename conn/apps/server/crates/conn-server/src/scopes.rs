@@ -19,7 +19,7 @@ use crate::{
     table::{CallContext, Failure},
 };
 
-const ORCHESTRATION_READ: &str = "orchestration:read";
+pub const ORCHESTRATION_READ: &str = "orchestration:read";
 const ORCHESTRATION_OPERATE: &str = "orchestration:operate";
 const FILESYSTEM_READ: &str = "filesystem:read";
 const SETTINGS_WRITE: &str = "settings:write";
@@ -61,6 +61,24 @@ const STRICTER: &[(&str, &[&str])] = &[
 /// Whether `tag` has an entry.
 pub fn is_declared(tag: &str) -> bool {
     SCOPES.binary_search_by_key(&tag, |(t, _)| t).is_ok()
+}
+
+/// Fails with `EnvironmentAuthorizationError` unless the call's session holds `scope`.
+/// A call without a session (tests, fixtures) passes.
+pub fn check_scope(scope: &'static str, ctx: &CallContext) -> Result<(), Failure> {
+    let Some(principal) = &ctx.principal else {
+        return Ok(());
+    };
+    if principal.has_scope(scope) {
+        Ok(())
+    } else {
+        Err(Failure::Fail(json!({
+            "_tag": "EnvironmentAuthorizationError",
+            "message": format!("The authenticated token is missing required scope: {scope}."),
+            "requiredScope": auth::legacy_parent(scope),
+            "requiredPermission": scope,
+        })))
+    }
 }
 
 /// Fails with `EnvironmentAuthorizationError` unless the call's session holds every scope the

@@ -125,8 +125,21 @@ impl StreamLane {
     }
 
     /// Classifies an outbound [`ServerFrame`] onto its QUIC [`StreamLane`].
+    ///
+    /// Never branches on payload byte size so ordered frames (`Chunk`, `Exit`) of the same RPC
+    /// cannot split across lanes and overtake each other. For RPC-scoped responses, prefer
+    /// [`Self::for_server_frame_in_rpc`] with [`Self::for_rpc_tag`].
     #[must_use]
     pub fn for_server_frame(frame: &ServerFrame) -> Self {
+        Self::for_server_frame_in_rpc(frame, Self::Urgent)
+    }
+
+    /// Classifies an outbound [`ServerFrame`] belonging to an RPC pinned to `rpc_lane`.
+    ///
+    /// Every ordered [`ServerFrame::Chunk`] (non-pure-`Live`) and [`ServerFrame::Exit`] of the
+    /// RPC stays strictly on `rpc_lane` regardless of payload size, preserving FIFO ordering.
+    #[must_use]
+    pub fn for_server_frame_in_rpc(frame: &ServerFrame, rpc_lane: Self) -> Self {
         match frame {
             ServerFrame::Live { .. } | ServerFrame::SyncCatchup { .. } => Self::Realtime,
             ServerFrame::Snapshot { .. }
@@ -140,34 +153,10 @@ impl StreamLane {
                 {
                     Self::Realtime
                 } else {
-                    let approx_bytes: usize = items
-                        .iter()
-                        .map(|item| match item {
-                            StreamChunkItem::JsonBytes(b) => b.len(),
-                            StreamChunkItem::Snapshot(_) | StreamChunkItem::Turns(_) => {
-                                crate::COMPRESSION_THRESHOLD_BYTES + 1
-                            }
-                            StreamChunkItem::Live(_) => 64,
-                        })
-                        .sum();
-                    if approx_bytes > crate::COMPRESSION_THRESHOLD_BYTES {
-                        Self::Bulk
-                    } else {
-                        Self::Urgent
-                    }
+                    rpc_lane
                 }
             }
-            ServerFrame::Exit { exit, .. } => {
-                let bytes = match exit {
-                    RpcExit::Success { value_json } => value_json.len(),
-                    RpcExit::Failure { .. } => 0,
-                };
-                if bytes > crate::COMPRESSION_THRESHOLD_BYTES {
-                    Self::Bulk
-                } else {
-                    Self::Urgent
-                }
-            }
+            ServerFrame::Exit { .. } => rpc_lane,
             ServerFrame::AuthOk { .. }
             | ServerFrame::AuthErr { .. }
             | ServerFrame::Defect { .. }

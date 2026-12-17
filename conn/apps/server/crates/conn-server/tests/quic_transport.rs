@@ -177,7 +177,9 @@ struct QuicTestServer {
     http_addr: SocketAddr,
     quic_info: QuicEndpointInfo,
     quic_listener: Option<QuicListener>,
+    auth: Arc<AuthStore>,
     bearer: String,
+    session_id: String,
     state_dir: std::path::PathBuf,
     shutdown: Option<oneshot::Sender<()>>,
 }
@@ -236,7 +238,7 @@ async fn start_quic_and_http_server(tag: &str, table: MethodTable) -> QuicTestSe
     };
     let state = AppState {
         table,
-        auth,
+        auth: auth.clone(),
         descriptor: env.subscribe_descriptor(),
         engine: None,
         deps,
@@ -258,7 +260,9 @@ async fn start_quic_and_http_server(tag: &str, table: MethodTable) -> QuicTestSe
         http_addr,
         quic_info,
         quic_listener: Some(quic_listener),
+        auth,
         bearer: exchanged.token,
+        session_id: exchanged.principal.session_id,
         state_dir,
         shutdown: Some(tx),
     }
@@ -991,4 +995,232 @@ async fn bench_m22_1mib_bulk_hol_blocking_quic_vs_single_stream_ws() {
     );
 
     qc.conn.close(0u32.into(), b"done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_stream_mixing_large_and_small_chunks_preserves_fifo_before_exit() {
+    let mut table = MethodTable::new();
+    // Register a Bulk-pinned stream (`terminal.observe`) and an Urgent-pinned stream
+    // (`orchestration.subscribeThread`), each emitting alternating >8 KiB and small chunks
+    // followed immediately by Exit.
+    for tag in ["terminal.observe", "orchestration.subscribeThread"] {
+        table.stream(tag, |_ctx, _payload: Value| async move {
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let big_a = "A".repeat(12 * 1024);
+                let big_c = "C".repeat(12 * 1024);
+                for (seq, text) in [
+                    (0u64, big_a),
+                    (1, "small-b".to_owned()),
+                    (2, big_c),
+                    (3, "small-d".to_owned()),
+                ] {
+                    let _ = tx.send(Ok(json!({ "seq": seq, "body": text }))).await;
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            Ok(rx)
+        });
+    }
+
+    let server = start_quic_and_http_server("fifo-single-lane", table).await;
+    let quic_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.quic_info.port);
+    let tls = build_client_tls(&server.quic_info.cert_sha256);
+    let mut qc = connect_three_streams(quic_addr, tls, &server.bearer).await;
+
+    // 1. Bulk-pinned stream (`terminal.observe`): every Chunk (large & small) + Exit must arrive
+    //    on Stream 2 (`bulk_recv`) in strict FIFO order [0, 1, 2, 3] before Exit.
+    let bulk_req_id = WireRequestId::Number(101);
+    write_framed(
+        &mut qc.bulk_send,
+        &ClientFrame::Request(RpcRequest {
+            id: bulk_req_id.clone(),
+            tag: "terminal.observe".to_owned(),
+            payload_json: b"{}".to_vec(),
+            headers: Vec::new(),
+            is_notification: false,
+            discard: false,
+        }),
+    )
+    .await;
+    let mut bulk_seqs = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), read_framed(&mut qc.bulk_recv))
+            .await
+            .expect("bulk stream frame timeout")
+        {
+            ServerFrame::Chunk { request_id, items } if request_id == bulk_req_id => {
+                write_framed(
+                    &mut qc.urgent_send,
+                    &ClientFrame::Ack {
+                        request_id: bulk_req_id.clone(),
+                    },
+                )
+                .await;
+                for item in items {
+                    if let StreamChunkItem::JsonBytes(bytes) = item {
+                        let v: Value = serde_json::from_slice(&bytes).expect("json item");
+                        bulk_seqs.push(v["seq"].as_u64().expect("seq"));
+                    }
+                }
+            }
+            ServerFrame::Exit { request_id, .. } if request_id == bulk_req_id => break,
+            other => panic!("unexpected frame on bulk lane: {other:?}"),
+        }
+    }
+    assert_eq!(
+        bulk_seqs,
+        vec![0, 1, 2, 3],
+        "all large & small bulk chunks must arrive in strict FIFO order before Exit"
+    );
+
+    // 2. Urgent-pinned stream (`orchestration.subscribeThread`): every Chunk (large & small) +
+    //    Exit must arrive on Stream 0 (`urgent_recv`) in strict FIFO order [0, 1, 2, 3] before Exit.
+    let urgent_req_id = WireRequestId::Number(102);
+    write_framed(
+        &mut qc.urgent_send,
+        &ClientFrame::Request(RpcRequest {
+            id: urgent_req_id.clone(),
+            tag: "orchestration.subscribeThread".to_owned(),
+            payload_json: b"{}".to_vec(),
+            headers: Vec::new(),
+            is_notification: false,
+            discard: false,
+        }),
+    )
+    .await;
+    let mut urgent_seqs = Vec::new();
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), read_framed(&mut qc.urgent_recv))
+            .await
+            .expect("urgent stream frame timeout")
+        {
+            ServerFrame::Chunk { request_id, items } if request_id == urgent_req_id => {
+                write_framed(
+                    &mut qc.urgent_send,
+                    &ClientFrame::Ack {
+                        request_id: urgent_req_id.clone(),
+                    },
+                )
+                .await;
+                for item in items {
+                    if let StreamChunkItem::JsonBytes(bytes) = item {
+                        let v: Value = serde_json::from_slice(&bytes).expect("json item");
+                        urgent_seqs.push(v["seq"].as_u64().expect("seq"));
+                    }
+                }
+            }
+            ServerFrame::Exit { request_id, .. } if request_id == urgent_req_id => break,
+            other => panic!("unexpected frame on urgent lane: {other:?}"),
+        }
+    }
+    assert_eq!(
+        urgent_seqs,
+        vec![0, 1, 2, 3],
+        "all large & small urgent chunks must arrive in strict FIFO order before Exit"
+    );
+
+    qc.conn.close(0u32.into(), b"done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_fetch_turns_enforces_orchestration_read_scope() {
+    let server = start_quic_and_http_server("fetch-turns-scope", MethodTable::new()).await;
+    let restricted = server
+        .auth
+        .issue_session(conn_server::auth::SessionRequest {
+            scopes: vec!["filesystem:read".to_owned()],
+            label: Some("no-orchestration-read".to_owned()),
+            subject: Some("test-restricted".to_owned()),
+            ttl_ms: 60_000,
+        })
+        .expect("issue restricted session");
+
+    let quic_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.quic_info.port);
+    let tls = build_client_tls(&server.quic_info.cert_sha256);
+    let mut qc = connect_three_streams(quic_addr, tls, &restricted.token).await;
+
+    let req_id = WireRequestId::Number(77);
+    write_framed(
+        &mut qc.bulk_send,
+        &ClientFrame::FetchTurns {
+            request_id: req_id.clone(),
+            thread_id: "t-secret".to_owned(),
+            before_turn_idx: None,
+            limit: 20,
+        },
+    )
+    .await;
+
+    let reply = tokio::time::timeout(Duration::from_secs(5), read_framed(&mut qc.bulk_recv))
+        .await
+        .expect("FetchTurns reply timeout");
+    match reply {
+        ServerFrame::Exit {
+            request_id,
+            exit: RpcExit::Failure { cause },
+        } => {
+            assert_eq!(request_id, req_id);
+            let err_json: Value = match cause.first() {
+                Some(conn_proto::RpcCause::Fail { error_json }) => {
+                    serde_json::from_slice(error_json).expect("valid error json")
+                }
+                other => panic!("expected RpcCause::Fail, got {other:?}"),
+            };
+            assert_eq!(err_json["_tag"], "EnvironmentAuthorizationError");
+            assert_eq!(err_json["requiredPermission"], "orchestration:read");
+        }
+        other => panic!("expected authorization Exit::Failure, got {other:?}"),
+    }
+
+    qc.conn.close(0u32.into(), b"done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_rejects_oversized_bulk_frame_and_closes_revoked_sessions() {
+    let server = start_quic_and_http_server("dos-and-revoke", MethodTable::new()).await;
+    let quic_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.quic_info.port);
+    let tls = build_client_tls(&server.quic_info.cert_sha256);
+
+    // Part A: Claiming a 20 MiB (> 16 MiB MAX_MESSAGE_BYTES) frame on Stream 2 (Bulk) must be
+    // rejected immediately at the 4-byte length prefix without allocating 20 MiB.
+    {
+        let mut qc = connect_three_streams(quic_addr, tls.clone(), &server.bearer).await;
+        let oversized_len: u32 = 20 * 1024 * 1024;
+        qc.bulk_send
+            .write_all(&oversized_len.to_be_bytes())
+            .await
+            .expect("write oversized bulk length prefix");
+        let close_err = tokio::time::timeout(Duration::from_secs(5), qc.conn.closed())
+            .await
+            .expect("server must close QUIC connection on >16 MiB bulk prefix");
+        assert!(
+            matches!(
+                close_err,
+                quinn::ConnectionError::ApplicationClosed(ref app) if app.error_code == 1009u32.into()
+            ),
+            "expected CLOSE_TOO_LARGE (1009), got {close_err:?}"
+        );
+    }
+
+    // Part B: Revoking an active session must promptly close the QUIC connection with CLOSE_POLICY (1008).
+    {
+        let qc = connect_three_streams(quic_addr, tls, &server.bearer).await;
+        let revoked = server
+            .auth
+            .revoke_session(None, &server.session_id)
+            .expect("revoke io")
+            .expect("revoke ok");
+        assert!(revoked, "session must be revoked");
+        let close_err = tokio::time::timeout(Duration::from_secs(5), qc.conn.closed())
+            .await
+            .expect("server must close QUIC connection promptly on revocation");
+        assert!(
+            matches!(
+                close_err,
+                quinn::ConnectionError::ApplicationClosed(ref app) if app.error_code == 1008u32.into()
+            ),
+            "expected CLOSE_POLICY (1008), got {close_err:?}"
+        );
+    }
 }

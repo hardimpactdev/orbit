@@ -131,7 +131,7 @@ struct Session {
 enum UdsPostError {
     /// Request was never handed to the UDS writer (connect failed, serialize failed, or writer
     /// closed before enqueue): safe to fall back to HTTP/1.1 without risking double execution.
-    NotSent(String),
+    NotSent,
     /// Request was already enqueued on the UDS writer and the socket failed mid-flight: do not
     /// replay over HTTP/1.1 because the server may have already executed a non-idempotent tool.
     InFlightLost(String),
@@ -229,20 +229,17 @@ impl UdsConn {
             ver,
             body: body.to_owned(),
         };
-        let payload = serde_json::to_vec(&req).map_err(|e| UdsPostError::NotSent(e.to_string()))?;
+        let payload = serde_json::to_vec(&req).map_err(|_| UdsPostError::NotSent)?;
         let (tx, rx) = oneshot::channel();
         {
-            let mut map = self
-                .pending
-                .lock()
-                .map_err(|_| UdsPostError::NotSent("poisoned".to_owned()))?;
+            let mut map = self.pending.lock().map_err(|_| UdsPostError::NotSent)?;
             map.insert(seq, tx);
         }
         if self.write_tx.send(payload).await.is_err() {
             if let Ok(mut map) = self.pending.lock() {
                 map.remove(&seq);
             }
-            return Err(UdsPostError::NotSent("UDS writer closed".to_owned()));
+            return Err(UdsPostError::NotSent);
         }
         rx.await
             .map_err(|_| UdsPostError::InFlightLost("UDS response channel dropped".to_owned()))?
@@ -345,7 +342,7 @@ impl Bridge {
             } else {
                 let fresh = UdsConn::connect(uds_path.to_owned())
                     .await
-                    .map_err(UdsPostError::NotSent)?;
+                    .map_err(|_| UdsPostError::NotSent)?;
                 *guard = Some(Arc::clone(&fresh));
                 fresh
             }
@@ -386,7 +383,7 @@ impl Bridge {
                 .await
             {
                 Ok(reply) => return Ok(reply),
-                Err(UdsPostError::NotSent(_)) => {
+                Err(UdsPostError::NotSent) => {
                     // Request was never queued on the UDS writer: safe to fall back to HTTP.
                     if let Ok(mut session) = self.session.lock()
                         && session.uds_path.as_deref() == Some(path)
