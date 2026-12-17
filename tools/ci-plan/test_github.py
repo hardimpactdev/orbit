@@ -1119,6 +1119,7 @@ class StationPublisherTests(unittest.TestCase):
         self.assertIn(f"orbit-agent-{history[-1]}-linux-x86_64.tar.gz", release.names())
         self.assertNotIn(github.STATION_LOCK, release.names())
         self.assertEqual(release.writes[0], ("lock", "900-1-prune"))
+        self.assertEqual(release.lock_bodies, [b"900-1-prune\n"])
 
 
 MAIN_SHA = "7" * 40  # the final main commit
@@ -1279,7 +1280,7 @@ class StationLockCommandTests(unittest.TestCase):
         switches = self.tmp / "publishing.json"
         switches.write_text('{"builds-main": true, "static-php": false, "core-yaml-nightly": false}')
         for patcher in (patch.object(github.publishing, "FILE", switches),
-                        patch.dict(os.environ, {**STATION_ENV, **self.fake.environ()})):
+                        patch.dict(os.environ, {**STATION_ENV, **self.fake.environ(), "HOME": str(self.tmp)}, clear=True)):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.sleeps = []
