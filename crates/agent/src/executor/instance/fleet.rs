@@ -70,9 +70,10 @@ true
 
 const UNHEALTHY: &str = "instance.nested_fleet_unhealthy";
 
-/// How often, and how many times, node health is read again while the nodes report after a converge.
+/// Maximum interval between probes and cumulative sleep budgets, excluding the reads themselves.
 const HEALTH_PAUSE: Duration = Duration::from_secs(5);
-const HEALTH_READS: u32 = 36;
+const GATEWAY_WAIT: Duration = Duration::from_secs(60);
+const HEALTH_WAIT: Duration = Duration::from_secs(175);
 /// How often, and how many times, a node is read again after its agent switched (it reports every 5 s).
 const SWITCH_PAUSE: Duration = Duration::from_secs(1);
 const SWITCH_READS: u32 = 90;
@@ -402,6 +403,34 @@ fn node_problem(node: &Value, agent_matches: bool) -> Option<String> {
     (!agent_matches).then(|| "runs another agent than the Gateway's".into())
 }
 
+struct ProbeBackoff {
+    pause: Duration,
+    remaining: Duration,
+}
+
+impl ProbeBackoff {
+    fn new(remaining: Duration) -> Self {
+        Self {
+            pause: Duration::from_millis(250),
+            remaining,
+        }
+    }
+}
+
+impl Iterator for ProbeBackoff {
+    type Item = Duration;
+
+    fn next(&mut self) -> Option<Duration> {
+        if self.remaining.is_zero() {
+            return None;
+        }
+        let wait = self.pause.min(self.remaining);
+        self.remaining -= wait;
+        self.pause = (self.pause * 2).min(HEALTH_PAUSE);
+        Some(wait)
+    }
+}
+
 /// The phase's deadline: each step gets at most its own budget and never more than what is left.
 struct Budget(Instant);
 
@@ -651,12 +680,12 @@ pub fn converge(
 
     // 3. The inner Gateway answers with its database and NATS up.
     let mut ready = gateway_ready(sh, fleet);
-    for _ in 0..6 {
+    for wait in ProbeBackoff::new(GATEWAY_WAIT) {
         if ready.is_ok() {
             break;
         }
         budget.secs(sh, 0, "gateway")?;
-        sh.pause(HEALTH_PAUSE * 2);
+        sh.pause(wait);
         ready = gateway_ready(sh, fleet);
     }
     ready.map_err(|e| unhealthy("gateway", e))?;
@@ -708,8 +737,9 @@ pub fn converge(
     }
 
     // 6. Proof, read until every node reported after the converge, within a bound.
+    let mut waits = ProbeBackoff::new(HEALTH_WAIT);
     let mut problems = Vec::new();
-    for read in 0..HEALTH_READS {
+    loop {
         problems.clear();
         for node in &fleet.nodes {
             let agent_matches = running_agent(sh, node).as_deref() == Some(wanted.as_str());
@@ -722,14 +752,14 @@ pub fn converge(
                 Err(e) => problems.push(format!("{node}: {e}")),
             }
         }
-        if problems.is_empty() || read + 1 == HEALTH_READS {
+        if problems.is_empty() {
             break;
         }
+        let Some(wait) = waits.next() else {
+            return Err(unhealthy("nodes", problems.join("; ")));
+        };
         budget.secs(sh, 0, "nodes")?;
-        sh.pause(HEALTH_PAUSE);
-    }
-    if !problems.is_empty() {
-        return Err(unhealthy("nodes", problems.join("; ")));
+        sh.pause(wait);
     }
     // The record names what was proved: the identity read now, which must still be the one the step settled on.
     let proved = identity(sh, fleet);
@@ -1395,6 +1425,65 @@ mod tests {
 
     fn proved(sh: &Fleet) -> runtime::Record {
         serde_json::from_str(sh.provenance.trim()).unwrap()
+    }
+
+    #[test]
+    fn probe_backoff_caps_and_clamps_to_each_sleep_budget() {
+        assert_eq!(ProbeBackoff::new(Duration::ZERO).next(), None);
+        for seconds in [60, 175] {
+            let budget = Duration::from_secs(seconds);
+            let waits: Vec<_> = ProbeBackoff::new(budget).collect();
+            assert_eq!(waits.iter().sum::<Duration>(), budget);
+            assert_eq!(
+                waits[..5],
+                [250, 500, 1000, 2000, 4000].map(Duration::from_millis)
+            );
+            let (last, capped) = waits[5..].split_last().unwrap();
+            assert!(capped.iter().all(|&wait| wait == Duration::from_secs(5)));
+            assert_eq!(*last, Duration::from_millis(2250));
+        }
+    }
+
+    #[test]
+    fn gateway_retries_exhaust_60_seconds_before_failing() {
+        let mut sh = recorded();
+        sh.nats_down = true;
+        let err = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        assert_eq!(
+            err.message(),
+            "instance.nested_fleet_unhealthy: gateway: database_ok true, nats_connected false"
+        );
+        assert_eq!(sh.clock, Duration::from_secs(60));
+        assert_eq!(sh.pauses, 16);
+        assert_eq!(
+            sh.ran
+                .iter()
+                .filter(|r| r.ends_with("/gateway/status"))
+                .count(),
+            17
+        );
+    }
+
+    #[test]
+    fn node_retries_exhaust_175_seconds_before_failing() {
+        let mut sh = recorded();
+        sh.health.insert("app-dev".into(), vec!["drifted"]);
+        let err = converge(&mut sh, &fleet(), C1, &records(), Origin::local()).unwrap_err();
+        assert_eq!(err.code(), UNHEALTHY);
+        assert_eq!(
+            err.message(),
+            r#"instance.nested_fleet_unhealthy: nodes: app-dev: health "drifted""#
+        );
+        assert_eq!(sh.clock, Duration::from_secs(175));
+        assert_eq!(sh.pauses, 39);
+        assert_eq!(
+            sh.ran
+                .iter()
+                .filter(|r| r.ends_with("/nodes/app-dev"))
+                .count(),
+            40
+        );
     }
 
     #[test]

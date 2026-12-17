@@ -62,6 +62,7 @@ impl ChatView {
             self.scroll_pinned_away = false;
             self.last_scroll_up = false;
             self.mouse_down_scroll_top = None;
+            self.clear_turn_tail();
             self.reset_card_state();
             self.list_state.reset(0);
             self.list_state.set_follow_mode(FollowMode::Tail);
@@ -95,6 +96,7 @@ impl ChatView {
             self.mouse_down_scroll_top = None;
             self.queue.forget_pointer();
             self.working_started_at_ms = None;
+            self.clear_turn_tail();
             self.reset_card_state();
         } else if self.has_thread
             && self.synced_revision == Some(thread.revision)
@@ -229,9 +231,16 @@ impl ChatView {
         self.guard_pending_requests(cx);
         self.sync_question_panel(thread);
         self.sync_working_timer(cx);
+        let prev_last_user_id = if switched_thread {
+            None
+        } else {
+            self.last_user_entry_id()
+        };
         let sync_start = std::time::Instant::now();
         let displayed = thread.displayed_entries();
         let stats = self.sync_cache_entries(&displayed);
+        let tail_pad_changed =
+            self.sync_turn_tail_after_cache(prev_last_user_id.as_deref(), switched_thread, None);
         self.reconcile_queue_state(cx);
         if let Some((perf_thread, opened_at)) = &self.perf_open
             && perf_thread == &thread.thread_id
@@ -246,6 +255,9 @@ impl ChatView {
             );
         }
         self.apply_list_sync(switched_thread, false, position, prev_scroll, &stats);
+        if tail_pad_changed && let Some(last_ix) = self.last_visible_item_index() {
+            self.list_state.remeasure_items(last_ix..last_ix + 1);
+        }
         cx.notify();
         let working = self.working;
         let can_resume = !working && self.interrupted_run_id.is_some();
@@ -280,9 +292,13 @@ impl ChatView {
             return;
         }
         let mut newly_added = false;
+        let mut newly_added_user_id: Option<String> = None;
         for entry in &entries {
             if self.seen_optimistic_ids.insert(entry.id().to_owned()) {
                 newly_added = true;
+                if matches!(entry, TimelineEntry::User { .. }) {
+                    newly_added_user_id = Some(entry.id().to_owned());
+                }
             }
         }
         if newly_added {
@@ -294,11 +310,20 @@ impl ChatView {
             && self.has_thread
             && self.thread_id.as_deref() == Some(thread.thread_id.as_str())
         {
+            let prev_last_user_id = self.last_user_entry_id();
             let position = self.reading_position();
             let prev_scroll = self.list_state.logical_scroll_top();
             let displayed = thread.displayed_entries();
             let stats = self.sync_cache_entries(&displayed);
+            let tail_pad_changed = self.sync_turn_tail_after_cache(
+                prev_last_user_id.as_deref(),
+                false,
+                newly_added_user_id.as_deref(),
+            );
             self.apply_list_sync(false, newly_added, position, prev_scroll, &stats);
+            if tail_pad_changed && let Some(last_ix) = self.last_visible_item_index() {
+                self.list_state.remeasure_items(last_ix..last_ix + 1);
+            }
             cx.notify();
         }
     }

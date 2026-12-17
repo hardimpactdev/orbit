@@ -2129,6 +2129,7 @@ fn applied_report(
         role_settings: Some(settings.digest()),
         pki: None,
         runtimes: None,
+        station: None,
         bridge_address: None,
         apt_repositories: Default::default(),
         firewall: None,

@@ -153,8 +153,11 @@ fn set_thread(
     ctx: &mut HeadlessAppContext,
     window: AnyWindowHandle,
     app: &Entity<ConnApp>,
-    thread: ThreadState,
+    mut thread: ThreadState,
 ) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT_REV: AtomicU64 = AtomicU64::new(100);
+    thread.revision = NEXT_REV.fetch_add(1, Ordering::Relaxed);
     ctx.update(|cx| {
         app.update(cx, |app, cx| {
             app.set_thread_for_test("thread-selected".to_owned(), thread, cx);
@@ -252,26 +255,322 @@ fn idle_message_gap_matches_the_running_gap() {
     }
 }
 
-/// The turn ends while the window shows it: the gap before and after is the same, and the last
-/// paragraph stays at the end of the scroll.
+/// The turn ends while the window shows it: `Working` stays hidden while prose streams at the
+/// tail, `show_meta`'s `28px` slot is reserved during `working = true` (0px shift on `TurnComplete`),
+/// and starting a new turn initializes the per-turn `180px` tail runway.
 #[test]
 fn gap_holds_when_a_running_turn_ends() {
     let mut ctx = headless();
     let mut live = idle_thread();
     live.working = true;
     let (window, app) = open(&mut ctx, "dark-ocean", live);
-    let running = gap_below(&mut ctx, window, "timeline-thinking");
-    assert_gap(running, 28.0, "live gap");
+    assert!(
+        !has_element(&mut ctx, window, "timeline-thinking"),
+        "Working must not appear below a streaming/trailing Assistant row"
+    );
+    let reserved_meta = bounds_by_id(&mut ctx, window, "assistant-meta-reserve-answer-1");
+    assert_gap(
+        f32::from(reserved_meta.size.height),
+        28.0,
+        "reserved assistant meta height",
+    );
+    let live_answer_top =
+        f32::from(bounds_by_id(&mut ctx, window, "assistant-text-answer-1").top());
+    let live_gap = gap_below(&mut ctx, window, "assistant-meta-reserve-answer-1");
+    assert_gap(live_gap, 28.0, "live reserved-meta gap");
+
     set_thread(&mut ctx, window, &app, idle_thread());
+    let done_answer_top =
+        f32::from(bounds_by_id(&mut ctx, window, "assistant-text-answer-1").top());
+    assert!(
+        (done_answer_top - live_answer_top).abs() <= 0.5,
+        "TurnComplete must produce 0px shift (live={live_answer_top}, done={done_answer_top})"
+    );
     let idle = gap_below(&mut ctx, window, "assistant-actions-answer-1");
-    assert_gap(idle, running, "gap after the turn ends");
-    // And back: a new turn starts under the same thread.
+    assert_gap(idle, 28.0, "gap after the turn ends");
+
+    // Starting a fresh turn on the open thread initializes the 180px per-turn reserved tail runway.
     let mut next = idle_thread();
     next.working = true;
     next.entries.push(user("u-2", "Go again.", "run-2"));
     set_thread(&mut ctx, window, &app, next);
-    let again = gap_below(&mut ctx, window, "timeline-thinking");
-    assert_gap(again, running, "gap when the next turn starts");
+    assert!(
+        has_element(&mut ctx, window, "timeline-thinking"),
+        "Working shows before prose starts streaming"
+    );
+    let tail_runway = gap_below(&mut ctx, window, "user-actions-u-2");
+    assert_gap(tail_runway, 180.0, "new turn 180px reserved tail runway");
+}
+
+fn has_element(ctx: &mut HeadlessAppContext, window: AnyWindowHandle, id: &str) -> bool {
+    ctx.update_window(window, |_, w, _| {
+        w.elements()
+            .iter()
+            .any(|e| e.path().last().is_some_and(|last| last.to_string() == id))
+    })
+    .unwrap_or(false)
+}
+
+fn thinking(id: &str, text: &str, streaming: bool) -> TimelineEntry {
+    TimelineEntry::Thinking {
+        id: id.to_owned(),
+        text: text.to_owned(),
+        streaming,
+    }
+}
+
+/// Per-turn `180px` reserved runway holds `0px` shift through `working -> 1L/2L reasoning ->
+/// 1L/2L reply -> done`, keeps high-water mark for longer work collapsing into a reply, and
+/// clears on the next user message or a thread switch.
+#[test]
+fn per_turn_tail_reserve_holds_zero_shift_across_lifecycle_and_clears() {
+    let mut ctx = headless();
+    let (window, app) = open(&mut ctx, "dark-ocean", idle_thread());
+
+    // 1. Send new turn (`u-2`): reserves 180px tail runway below `user-actions-u-2`.
+    let mut t = idle_thread();
+    t.working = true;
+    t.entries.push(user("u-2", "Short question.", "run-2"));
+    set_thread(&mut ctx, window, &app, t.clone());
+    let u2_bottom_working = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
+    assert_gap(
+        gap_below(&mut ctx, window, "user-actions-u-2"),
+        180.0,
+        "working tail runway",
+    );
+
+    // 2. 1-line reasoning.
+    t.entries
+        .push(thinking("th-2", "Checking the spacing math.", true));
+    timing(&mut t, "th-2", 0, false);
+    set_thread(&mut ctx, window, &app, t.clone());
+    let u2_bottom_1l_think = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
+    assert!(
+        (u2_bottom_1l_think - u2_bottom_working).abs() <= 0.5,
+        "1-line reasoning must not shift user bubble ({u2_bottom_working} -> {u2_bottom_1l_think})"
+    );
+
+    // 3. 2-line reasoning.
+    *t.entries.last_mut().unwrap() = thinking(
+        "th-2",
+        "Checking the spacing math across the virtualized timeline so the two-line reasoning excerpt fits cleanly inside the reserved tail runway without shifting.",
+        true,
+    );
+    set_thread(&mut ctx, window, &app, t.clone());
+    let u2_bottom_2l_think = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
+    assert!(
+        (u2_bottom_2l_think - u2_bottom_working).abs() <= 0.5,
+        "2-line reasoning must not shift user bubble ({u2_bottom_working} -> {u2_bottom_2l_think})"
+    );
+
+    // 4. Short 1-line streaming reply replaces Working + live reasoning.
+    *t.entries.last_mut().unwrap() = thinking("th-2", "Done thinking.", false);
+    timing(&mut t, "th-2", 0, true);
+    t.entries.push(TimelineEntry::Assistant {
+        id: "a-2".into(),
+        markdown: "All green.".into(),
+        streaming: true,
+        created_at: None,
+        run_id: Some("run-2".into()),
+        status: ItemStatus::Running,
+    });
+    set_thread(&mut ctx, window, &app, t.clone());
+    let u2_bottom_1l_reply = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
+    let a2_top_streaming = f32::from(bounds_by_id(&mut ctx, window, "assistant-text-a-2").top());
+    assert!(
+        (u2_bottom_1l_reply - u2_bottom_working).abs() <= 0.5,
+        "1-line reply must not shift user bubble ({u2_bottom_working} -> {u2_bottom_1l_reply})"
+    );
+
+    // 5. TurnComplete: 0px vertical shift on both user bubble and reply.
+    t.working = false;
+    *t.entries.last_mut().unwrap() = assistant("a-2", "All green.", "run-2");
+    set_thread(&mut ctx, window, &app, t.clone());
+    let u2_bottom_done = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
+    let a2_top_done = f32::from(bounds_by_id(&mut ctx, window, "assistant-text-a-2").top());
+    assert!(
+        (u2_bottom_done - u2_bottom_1l_reply).abs() <= 0.5,
+        "TurnComplete must not shift user bubble ({u2_bottom_1l_reply} -> {u2_bottom_done})"
+    );
+    assert!(
+        (a2_top_done - a2_top_streaming).abs() <= 0.5,
+        "TurnComplete must not shift assistant reply ({a2_top_streaming} -> {a2_top_done})"
+    );
+    assert_gap(
+        gap_below(&mut ctx, window, "user-actions-u-2"),
+        180.0,
+        "settled turn keeps 180px runway until next send",
+    );
+
+    // 6. Medium/long turn exceeding 180px: high-water mark grows while active and holds on done.
+    let mut t3 = t.clone();
+    t3.working = true;
+    t3.entries.push(user("u-3", "Run several checks.", "run-3"));
+    t3.entries.push(assistant("a-3-interim", LONG, "run-3"));
+    t3.entries
+        .push(tool("t3-1", "scripts/check.sh", ItemStatus::Running));
+    timing(&mut t3, "t3-1", 0, false);
+    set_thread(&mut ctx, window, &app, t3.clone());
+    // Previous turn (`a-2` -> `u-3`) reverted to normal history spacing (`41.5px` layout gap).
+    let a2_actions_bottom =
+        f32::from(bounds_by_id(&mut ctx, window, "assistant-actions-a-2").bottom());
+    let u3_top = f32::from(bounds_by_id(&mut ctx, window, "chat-user-u-3").top());
+    assert_gap(
+        u3_top - a2_actions_bottom,
+        41.5,
+        "finished turn reverts to normal 41.5px history spacing on next send",
+    );
+    let hwm_tail = gap_below(&mut ctx, window, "user-actions-u-3");
+    assert!(
+        hwm_tail > 220.0,
+        "multi-step live turn should grow high-water mark past 180px (got {hwm_tail}px)"
+    );
+    let u3_bottom_live = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-3").bottom());
+
+    // Live workgroup collapses to `Worked for` (`Working` + live row gone -> shorter than live):
+    // high-water mark holds so `TurnComplete` produces 0px downward drop.
+    t3.working = false;
+    *t3.entries.last_mut().unwrap() = tool("t3-1", "scripts/check.sh", ItemStatus::Completed);
+    timing(&mut t3, "t3-1", 0, true);
+    set_thread(&mut ctx, window, &app, t3.clone());
+    let u3_bottom_done = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-3").bottom());
+    assert!(
+        (u3_bottom_done - u3_bottom_live).abs() <= 1.0,
+        "collapsing live workgroup on TurnComplete must hold high-water mark ({u3_bottom_live} -> {u3_bottom_done})"
+    );
+
+    // Long reply exceeding 180px (`streaming -> done`): 0px vertical shift on TurnComplete.
+    let mut t4 = t3.clone();
+    t4.working = true;
+    t4.entries
+        .push(user("u-4", "Give a detailed summary.", "run-4"));
+    t4.entries.push(TimelineEntry::Assistant {
+        id: "a-4".into(),
+        markdown: format!("{LONG}\n\n{LONG}"),
+        streaming: true,
+        created_at: None,
+        run_id: Some("run-4".into()),
+        status: ItemStatus::Running,
+    });
+    set_thread(&mut ctx, window, &app, t4.clone());
+    let a4_top_streaming = f32::from(bounds_by_id(&mut ctx, window, "assistant-text-a-4").top());
+    assert!(
+        gap_below(&mut ctx, window, "user-actions-u-4") > 240.0,
+        "long reply should exceed 180px runway naturally"
+    );
+    t4.working = false;
+    *t4.entries.last_mut().unwrap() = assistant("a-4", &format!("{LONG}\n\n{LONG}"), "run-4");
+    set_thread(&mut ctx, window, &app, t4);
+    let a4_top_done = f32::from(bounds_by_id(&mut ctx, window, "assistant-text-a-4").top());
+    assert!(
+        (a4_top_done - a4_top_streaming).abs() <= 0.5,
+        "long reply TurnComplete must have 0px shift ({a4_top_streaming} -> {a4_top_done})"
+    );
+
+    // 7. Switching to another idle thread clears the reserve (never leaks).
+    let mut other = idle_thread();
+    other.thread_id = "thread-other".to_owned();
+    ctx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_thread_for_test("thread-other".to_owned(), other, cx);
+            app.select_thread("thread-other".to_owned(), cx);
+        });
+    });
+    settle(&mut ctx, window);
+    assert_gap(
+        gap_below(&mut ctx, window, "assistant-actions-answer-1"),
+        28.0,
+        "reserve must not leak onto another thread",
+    );
+}
+
+/// Negative cases: scrolled-up user is never yanked to bottom; manually expanding/collapsing a
+/// work group never pins an inflated tail; short non-overflowing threads stay top-aligned.
+#[test]
+fn per_turn_tail_reserve_negative_cases() {
+    let mut ctx = headless();
+
+    // 1. Scrolled-up user is not yanked back to the bottom while a turn streams or finishes.
+    let (window, app) = open(&mut ctx, "dark-ocean", idle_thread());
+    let mut t = idle_thread();
+    t.working = true;
+    t.entries.push(user("u-2", "Start work.", "run-2"));
+    set_thread(&mut ctx, window, &app, t.clone());
+    scroll_timeline(&mut ctx, window, 450.0);
+    let scrolled_top_before =
+        ctx.update(|cx| app.read(cx).chat_for_test().read(cx).scroll_top_for_test());
+    assert!(
+        scrolled_top_before.item_ix < 10,
+        "expected timeline to be scrolled up away from tail"
+    );
+    t.working = false;
+    t.entries.push(assistant("a-2", "Done.", "run-2"));
+    set_thread(&mut ctx, window, &app, t);
+    let scrolled_top_after =
+        ctx.update(|cx| app.read(cx).chat_for_test().read(cx).scroll_top_for_test());
+    assert_eq!(
+        scrolled_top_after.item_ix, scrolled_top_before.item_ix,
+        "TurnComplete must not yank a scrolled-up user back to the bottom"
+    );
+
+    // 2. Manually expanding & collapsing a WorkGroup does not pin an inflated empty tail.
+    let (window, app) = open(&mut ctx, "dark-ocean", idle_thread());
+    let mut t = idle_thread();
+    t.working = true;
+    t.entries.push(user("u-2", "Inspect.", "run-2"));
+    t.entries.extend([
+        tool("t2-1", "rg foo", ItemStatus::Completed),
+        tool("t2-2", "rg bar", ItemStatus::Completed),
+        tool("t2-3", "rg baz", ItemStatus::Completed),
+    ]);
+    for id in ["t2-1", "t2-2", "t2-3"] {
+        timing(&mut t, id, 0, true);
+    }
+    t.working = false;
+    t.entries.push(assistant("a-2", "Checked.", "run-2"));
+    // Start active then settle so turn_tail is active at 180px.
+    let mut live_start = idle_thread();
+    live_start.working = true;
+    live_start.entries.push(user("u-2", "Inspect.", "run-2"));
+    set_thread(&mut ctx, window, &app, live_start);
+    set_thread(&mut ctx, window, &app, t);
+    assert_gap(
+        gap_below(&mut ctx, window, "user-actions-u-2"),
+        180.0,
+        "settled short turn tail before manual expand",
+    );
+    ctx.update(|cx| {
+        let chat = app.read(cx).chat_for_test();
+        chat.update(cx, |chat, cx| chat.toggle_expanded("work-group-t2-1", cx));
+    });
+    settle(&mut ctx, window);
+    ctx.update(|cx| {
+        let chat = app.read(cx).chat_for_test();
+        chat.update(cx, |chat, cx| chat.toggle_expanded("work-group-t2-1", cx));
+    });
+    settle(&mut ctx, window);
+    assert_gap(
+        gap_below(&mut ctx, window, "user-actions-u-2"),
+        180.0,
+        "expanding and collapsing a WorkGroup must not stick an inflated tail",
+    );
+
+    // 3. Short non-overflowing thread stays top-aligned.
+    let mut short = ThreadState::new("thread-selected");
+    short.synchronized = true;
+    short.entries = vec![user("u-short-1", "Hi!", "run-s1")];
+    let (window, app) = open(&mut ctx, "dark-ocean", short.clone());
+    let top_before = f32::from(bounds_by_id(&mut ctx, window, "chat-user-u-short-1").top());
+    short.working = true;
+    short
+        .entries
+        .push(user("u-short-2", "Still short.", "run-s2"));
+    set_thread(&mut ctx, window, &app, short);
+    let top_after = f32::from(bounds_by_id(&mut ctx, window, "chat-user-u-short-1").top());
+    assert!(
+        (top_after - top_before).abs() <= 0.5,
+        "short non-overflowing thread must stay top-aligned ({top_before} -> {top_after})"
+    );
 }
 
 /// Whatever the last row is, the gap is the same.
@@ -340,6 +639,86 @@ fn render_bottom_gap_screenshots() {
         image
             .save(dir.join(format!("{prefix}-{state}-dark.png")))
             .unwrap_or_else(|error| panic!("no PNG saved: {error}"));
+    }
+}
+
+/// Captures dark & light verification PNGs for chat turn zero-shift (`streaming` vs `done`) and
+/// all 4 inner-shell layout combinations (`default`, `panel`, `collapsed`, `maximized`).
+///
+/// `CONN_UI_POLISH_SHOTS_DIR=<dir> cargo test --locked -p conn-app --bin conn-app render_ui_polish_screenshots -- --ignored`
+#[test]
+#[ignore = "writes PNGs; set CONN_UI_POLISH_SHOTS_DIR"]
+fn render_ui_polish_screenshots() {
+    let Some(dir) = std::env::var_os("CONN_UI_POLISH_SHOTS_DIR") else {
+        return;
+    };
+    let dir = std::path::Path::new(&dir);
+    std::fs::create_dir_all(dir).unwrap_or_else(|error| panic!("no output folder: {error}"));
+    let mut ctx = headless();
+    for (theme_id, theme_label) in [("dark-ocean", "dark"), ("t3-code-light", "light")] {
+        let (window, app) = open(&mut ctx, theme_id, idle_thread());
+        // 1. Streaming short reply on newly sent turn (reserved 180px tail + hidden Working).
+        let mut t = idle_thread();
+        t.working = true;
+        t.entries
+            .push(user("u-2", "Verify zero layout shift.", "run-2"));
+        set_thread(&mut ctx, window, &app, t.clone());
+        t.entries
+            .push(thinking("th-2", "Checking timeline tail.", false));
+        timing(&mut t, "th-2", 0, true);
+        t.entries.push(TimelineEntry::Assistant {
+            id: "a-2".into(),
+            markdown: "Zero layout shift confirmed.".into(),
+            streaming: true,
+            created_at: None,
+            run_id: Some("run-2".into()),
+            status: ItemStatus::Running,
+        });
+        set_thread(&mut ctx, window, &app, t.clone());
+        let stream_u2 = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
+        let stream_a2 = f32::from(bounds_by_id(&mut ctx, window, "assistant-text-a-2").top());
+        ctx.capture_screenshot(window)
+            .unwrap_or_else(|e| panic!("screenshot: {e}"))
+            .save(dir.join(format!("turn-streaming-{theme_label}.png")))
+            .unwrap_or_else(|e| panic!("save png: {e}"));
+
+        // 2. TurnComplete (exact 0px shift).
+        t.working = false;
+        *t.entries.last_mut().unwrap() = assistant("a-2", "Zero layout shift confirmed.", "run-2");
+        set_thread(&mut ctx, window, &app, t);
+        let done_u2 = f32::from(bounds_by_id(&mut ctx, window, "user-actions-u-2").bottom());
+        let done_a2 = f32::from(bounds_by_id(&mut ctx, window, "assistant-text-a-2").top());
+        eprintln!(
+            "ui-polish {theme_label}: u2_bottom {stream_u2:.2} -> {done_u2:.2} (delta {:.2}px), a2_top {stream_a2:.2} -> {done_a2:.2} (delta {:.2}px)",
+            done_u2 - stream_u2,
+            done_a2 - stream_a2
+        );
+        ctx.capture_screenshot(window)
+            .unwrap_or_else(|e| panic!("screenshot: {e}"))
+            .save(dir.join(format!("turn-done-{theme_label}.png")))
+            .unwrap_or_else(|e| panic!("save png: {e}"));
+
+        // 3. Inner shell layouts: right panel open, collapsed sidebar, maximized panel.
+        ctx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel(cx)));
+        settle(&mut ctx, window);
+        ctx.capture_screenshot(window)
+            .unwrap_or_else(|e| panic!("screenshot: {e}"))
+            .save(dir.join(format!("shell-panel-{theme_label}.png")))
+            .unwrap_or_else(|e| panic!("save png: {e}"));
+
+        ctx.update(|cx| app.update(cx, |app, cx| app.toggle_sidebar(cx)));
+        settle(&mut ctx, window);
+        ctx.capture_screenshot(window)
+            .unwrap_or_else(|e| panic!("screenshot: {e}"))
+            .save(dir.join(format!("shell-collapsed-panel-{theme_label}.png")))
+            .unwrap_or_else(|e| panic!("save png: {e}"));
+
+        ctx.update(|cx| app.update(cx, |app, cx| app.toggle_right_panel_maximized(cx)));
+        settle(&mut ctx, window);
+        ctx.capture_screenshot(window)
+            .unwrap_or_else(|e| panic!("screenshot: {e}"))
+            .save(dir.join(format!("shell-maximized-{theme_label}.png")))
+            .unwrap_or_else(|e| panic!("save png: {e}"));
     }
 }
 

@@ -704,6 +704,18 @@ pub trait Engine: Send + Sync {
         Box::pin(std::future::ready(Ok(false)))
     }
 
+    /// [`Engine::dispatch`] of a `thread.create` whose thread starts bound to `folder`, as a
+    /// batch child of a bound thread (Phase 2G-3). The engine checks the folder as a launch
+    /// does, refuses it when its folder-launch switch is off, and creates nothing else. An
+    /// engine without folder launches refuses it.
+    fn create_thread_in_folder(
+        &self,
+        _command: Command,
+        _folder: String,
+    ) -> BoxFuture<'_, Result<DispatchCommandResult, EngineError<DispatchCommandError>>> {
+        unsupported("creating a thread in a folder")
+    }
+
     /// The thread's worktree, from its stored row; `None` for a thread without one.
     fn thread_worktree(
         &self,

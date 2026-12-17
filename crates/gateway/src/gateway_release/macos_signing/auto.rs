@@ -3103,6 +3103,7 @@ where
     };
 
     let release_version = bound.artifact.release_version().map(str::to_owned);
+    let signed_cef_runtime = bound.artifact.signed_cef_runtime().cloned();
     let input_sha256 = bound.input_sha256.clone();
     let input_bytes = bound.input_bytes;
 
@@ -3210,6 +3211,41 @@ where
                 &retained,
             )
             .await?;
+            let (artifact_key, archive_filename) =
+                crate::gateway_release::release_storage::product_artifact(
+                    candidate.product,
+                    &candidate.source_commit,
+                );
+            let mut metadata = json!({
+                "product": candidate.product.id(),
+                "source_commit": candidate.source_commit,
+                "release_version": release_version,
+                "run_id": candidate.run_id,
+                "run_attempt": candidate.run_attempt,
+            });
+            if let Some(cef) = signed_cef_runtime.as_ref()
+                && let Some(map) = metadata.as_object_mut()
+            {
+                map.insert("signed_cef_runtime".into(), json!(cef));
+            }
+            if let Some(binary) = retained.signed.binary_receipt()
+                && let Some(map) = metadata.as_object_mut()
+            {
+                map.insert("binary_sha256".into(), json!(binary.binary_sha256.as_str()));
+                map.insert("binary_bytes".into(), json!(binary.binary_bytes));
+            }
+            crate::gateway_release::release_storage::publish_and_prune_after_signing(
+                &storage_root,
+                artifact_key,
+                &candidate.source_commit,
+                &archive_filename,
+                &retained.retained.artifact,
+                retained.signed.sha256().as_str(),
+                retained.signed.bytes(),
+                retained.signed.operation.id,
+                metadata,
+            )
+            .await;
             if candidate.product == SigningProduct::DarwinTechnician {
                 Ok(CandidateOutcome::DarwinTechnicianReady)
             } else {

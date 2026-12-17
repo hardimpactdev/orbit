@@ -27,6 +27,8 @@ pub const CI_SCALESET_PROOF_CLEANUP: &str = "ci.scaleset_proof_cleanup";
 pub const CI_SCALESET_MACOS_NATIVE: &str = "ci.scaleset_macos_native";
 /// Hub-authorized macOS `.app` release signing on `mini`.
 pub const MACOS_APP_SIGN: &str = orbit_proto::action::MACOS_APP_SIGN;
+/// Hub-authorized macOS `.app` bundle delivery on managed macOS nodes.
+pub const MACOS_APP_INSTALL: &str = orbit_proto::action::MACOS_APP_INSTALL;
 /// Hub-authorized Conn iOS Polar release (`prepare` / `deliver`) on physical macOS node `nick`.
 pub const MACOS_POLAR_RELEASE: &str = orbit_proto::action::MACOS_POLAR_RELEASE;
 /// `websocket:app:rotate`: holds the Instances it rolls the new credentials out to ([`websocket_rotate_keys`]).

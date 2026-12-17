@@ -670,7 +670,7 @@ async fn quic_sleep_wake_reconnect_with_session_resumption_and_ip_port_migration
 /// Runs a concurrent 1 MiB incompressible bulk transfer on Stream 2 alongside a live token stream
 /// on Stream 1 and urgent `Stop` (`orchestration.forceStopThread`) RPCs on Stream 0, comparing
 /// 3-stream QUIC against single-stream WS v3 on the same isolated `conn-server`.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bench_m22_1mib_bulk_hol_blocking_quic_vs_single_stream_ws() {
     const BULK_CHUNKS: usize = 8;
     const BULK_CHUNK_BYTES: usize = 256 * 1024; // 8 * 256 KiB = 2 MiB total bulk flood (> 1 MiB)

@@ -387,6 +387,16 @@ pub(super) async fn delegate(cx: &Cx<'_>, args: &Args) -> ToolResult {
         str_arg(args, "interactionMode"),
     )?;
 
+    // A thread bound to its own folder keeps its children there: an isolated child would get
+    // a checkout of the project instead. Refused before any git work, on a retry too.
+    if str_arg(args, "isolation") == Some("worktree")
+        && conn_engine::directory::is_bound(parent_thread)
+    {
+        return Err(fail(
+            "invalid_request",
+            "A thread bound to its own folder cannot delegate into a new worktree. Use isolation \"shared\" to work in its folder.",
+        ));
+    }
     let parent_run = active.cloned().unwrap_or_default();
     let task_id = format!("{TASK_PREFIX}{command_id}");
     let child = format!("thread:delegated-task:{command_id}");

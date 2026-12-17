@@ -154,6 +154,7 @@ pub mod lit {
     literal!(EnvironmentThemesUpdated = "environmentThemesUpdated");
     literal!(Error = "error");
     literal!(Event = "event");
+    literal!(ExistingFolder = "existing_folder");
     literal!(ExistingWorktree = "existing_worktree");
     literal!(Exists = "exists");
     literal!(Exited = "exited");
@@ -5117,6 +5118,13 @@ pub struct OrchestrationV2RunWorkspacePreparationRoot {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OrchestrationV2RunWorkspacePreparationExistingFolder {
+    pub r#type: lit::ExistingFolder,
+    pub folder_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct OrchestrationV2RunWorkspacePreparationExistingWorktree {
     pub r#type: lit::ExistingWorktree,
     pub worktree_path: String,
@@ -9092,6 +9100,21 @@ tagged_union! {
     fallback []
 }
 
+// `orchestration.launchThread` only (Conn Phase 2G-3): the shared strategy above plus
+// `existing_folder`. Commands, runs and scheduled tasks keep the shared strategy, so they never
+// decode a folder launch.
+tagged_union! {
+    OrchestrationV2ThreadLaunchInputWorkspaceStrategy, "type",
+    variants { Root(OrchestrationV2RunWorkspacePreparationRoot), ExistingFolder(OrchestrationV2RunWorkspacePreparationExistingFolder), ExistingWorktree(OrchestrationV2RunWorkspacePreparationExistingWorktree), Worktree(OrchestrationV2RunWorkspacePreparationWorktree) },
+    dispatch {
+        "root" => [Root(OrchestrationV2RunWorkspacePreparationRoot)],
+        "existing_folder" => [ExistingFolder(OrchestrationV2RunWorkspacePreparationExistingFolder)],
+        "existing_worktree" => [ExistingWorktree(OrchestrationV2RunWorkspacePreparationExistingWorktree)],
+        "worktree" => [Worktree(OrchestrationV2RunWorkspacePreparationWorktree)],
+    },
+    fallback []
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OrchestrationV2ThreadLaunchInputInitialMessage {
@@ -9120,7 +9143,7 @@ pub struct OrchestrationV2ThreadLaunchInput {
     pub model_selection: ModelSelection,
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: ProviderInteractionMode,
-    pub workspace_strategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
+    pub workspace_strategy: OrchestrationV2ThreadLaunchInputWorkspaceStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_message: Option<OrchestrationV2ThreadLaunchInputInitialMessage>,
 }
