@@ -19809,6 +19809,144 @@
         }
       }
     },
+    "/api/v1/ci/runner-lease": {
+      "post": {
+        "operationId": "ci-runner-lease",
+        "summary": "Lease self-hosted CI runner slots with GitHub-hosted overflow",
+        "tags": [
+          "GitHub"
+        ],
+        "description": "OIDC-authenticated endpoint called from `hardimpactdev/orbit`'s CI `plan` job to atomically allocate available warm self-hosted `orbit-linux` slots in descending job priority order and overflow remaining jobs to GitHub-hosted `ubuntu-24.04`. Caller authenticates with a GitHub Actions RS256 OIDC JWT in `Authorization: Bearer <jwt>`.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "pool",
+                  "jobs"
+                ],
+                "properties": {
+                  "pool": {
+                    "type": "string",
+                    "enum": [
+                      "orbit-linux"
+                    ]
+                  },
+                  "jobs": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "id"
+                      ],
+                      "properties": {
+                        "id": {
+                          "type": "string"
+                        },
+                        "priority": {
+                          "type": "integer",
+                          "minimum": 0,
+                          "maximum": 65535
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Atomic per-job runner assignments.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "pool",
+                        "capacity",
+                        "leased",
+                        "active_after",
+                        "ttl_seconds",
+                        "replayed",
+                        "assignments"
+                      ],
+                      "properties": {
+                        "pool": {
+                          "type": "string"
+                        },
+                        "capacity": {
+                          "type": "integer"
+                        },
+                        "leased": {
+                          "type": "integer"
+                        },
+                        "active_after": {
+                          "type": "integer"
+                        },
+                        "ttl_seconds": {
+                          "type": "integer"
+                        },
+                        "replayed": {
+                          "type": "boolean"
+                        },
+                        "assignments": {
+                          "type": "object",
+                          "additionalProperties": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid GitHub Actions OIDC JWT (`ci.oidc_missing`, `ci.oidc_invalid`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid pool name or job list (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "GitHub Actions OIDC JWKS temporarily unavailable (`ci.oidc_unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/ci/runners": {
       "get": {
         "operationId": "ci-runners",

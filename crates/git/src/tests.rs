@@ -5024,3 +5024,57 @@ fn worktree_read_tracked_answers_only_whether_the_index_holds_each_path() {
         read::Worktree::Absent
     );
 }
+
+#[test]
+fn a_full_ref_bounds_a_branch_below_its_namespace_and_every_component() {
+    let b = |n: usize| "b".repeat(n);
+    let two = |left: usize, right: usize| format!("{}/{}", "a".repeat(left), "c".repeat(right));
+    for ok in [
+        "refs/heads/main".to_owned(),
+        format!("refs/remotes/origin/{}", b(241)),
+        format!("refs/remotes/origin/{}", two(120, 120)),
+        format!("refs/heads/{}", b(250)),
+        format!("refs/heads/{}", b(255)),
+        format!("refs/heads/{}", two(127, 127)),
+        format!("refs/remotes/origin/{}", b(255)),
+        format!("refs/tags/{}", b(255)),
+        // Any other ref is bounded as a whole below `refs/`.
+        format!("refs/notes/{}", b(249)),
+    ] {
+        assert!(full_ref(&ok).is_ok(), "{} bytes refused", ok.len());
+    }
+    for bad in [
+        format!("refs/heads/{}", b(256)),
+        format!("refs/heads/{}", two(128, 127)),
+        format!("refs/remotes/origin/{}", b(256)),
+        format!("refs/tags/{}", b(256)),
+        format!("refs/notes/{}", b(250)),
+        format!("refs/remotes/{}/main", b(256)),
+        "refs/heads/".to_owned(),
+        "refs/heads/a..b".to_owned(),
+        "refs/heads/.x".to_owned(),
+        "refs/heads/x.lock".to_owned(),
+        "refs/heads/x y".to_owned(),
+        "refs/heads/x@{1}".to_owned(),
+        "refs/remotes/origin/a:b".to_owned(),
+        "heads/main".to_owned(),
+        "refs/-x".to_owned(),
+    ] {
+        assert!(full_ref(&bad).is_err(), "{bad} accepted");
+    }
+    // Branch names keep their own bound.
+    assert!(branch_name(&b(255)) && !branch_name(&b(256)));
+    // Real Git holds long names as loose refs; its lock file, `<component>.lock`, keeps a written component to 250 bytes.
+    let s = scratch();
+    let (tree, _, _) = work(&s);
+    for name in [
+        format!("refs/remotes/origin/{}", b(250)),
+        format!("refs/heads/{}", two(127, 127)),
+    ] {
+        git(&tree, &["update-ref", &name, "HEAD"]);
+        assert_eq!(
+            git(&tree, &["for-each-ref", "--format=%(refname)", &name]),
+            name
+        );
+    }
+}

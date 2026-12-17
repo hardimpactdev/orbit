@@ -259,7 +259,7 @@ fn managed_webhook_targets_the_agentless_gateway_serving_node() {
         assert_eq!(site["upstream"], format!("https://{SERVING_IP}:443"));
         assert_eq!(
             site["restricted_proxy"],
-            json!({"paths": ["/api/v1/github/webhook"], "tls_server_name": "gateway.orbit"})
+            json!({"paths": ["/api/v1/github/webhook", "/api/v1/ci/runner-lease"], "tls_server_name": "gateway.orbit"})
         );
     }));
 }
@@ -462,7 +462,7 @@ fn managed_webhook_publishes_reuses_replaces_and_withdraws_its_route() {
         assert_eq!(
             site["restricted_proxy"],
             json!({
-                "paths": ["/api/v1/github/webhook"],
+                "paths": ["/api/v1/github/webhook", "/api/v1/ci/runner-lease"],
                 "tls_server_name": "gateway.orbit"
             })
         );

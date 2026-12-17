@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::{
     Router,
@@ -1145,13 +1145,26 @@ async fn publish_order_idempotency_and_immutable_conflict_refusal() {
     .await;
 }
 
+fn set_deterministic_mtime(path: &Path, order_index: u8) {
+    let ts =
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + u64::from(order_index) * 60);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .expect("open for mtime")
+        .set_modified(ts)
+        .expect("set deterministic mtime");
+}
+
 /// Helper to create a valid owner-only `0700`/`0600` retained signing directory matching
-/// `macos_signing::retention` on disk.
+/// `macos_signing::retention` on disk with an explicit monotonic `mtime` (avoids coarse-tick
+/// `mtime` ties on Linux `tmpfs`/`ext4`).
 fn write_retained_dir(
     root: &Path,
     op_id: Uuid,
     source_commit: &str,
     archive_bytes: &[u8],
+    order_index: u8,
 ) -> String {
     let dir = root.join(op_id.to_string());
     let mut b = std::fs::DirBuilder::new();
@@ -1210,6 +1223,7 @@ fn write_retained_dir(
     .expect("write binding");
     std::fs::set_permissions(&binding_path, std::fs::Permissions::from_mode(0o600))
         .expect("chmod 0600");
+    set_deterministic_mtime(&binding_path, order_index);
 
     sha
 }
@@ -1418,10 +1432,10 @@ async fn local_prune_retained_preserves_adr0229_nofollow_and_runs_when_s3_unconf
         let mut op_ids = Vec::new();
         let mut commits = Vec::new();
         for idx in 1u8..=7 {
-            let op_id = Uuid::new_v4();
+            let op_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0100 + u128::from(idx));
             let commit = commit_sha(0x50 + idx);
             let archive = gzip_fixture(&format!("local-retained-{idx}"));
-            write_retained_dir(&root, op_id, &commit, &archive);
+            write_retained_dir(&root, op_id, &commit, &archive, idx);
 
             // Also record matching SQLite `operations` and `operation_idempotency_keys` rows
             // so we prove ADR 0229: pruning disk NEVER deletes SQLite rows!
@@ -1480,9 +1494,10 @@ async fn local_prune_retained_preserves_adr0229_nofollow_and_runs_when_s3_unconf
         };
         let local_report = prune_retained(&root, &policy).expect("prune_retained");
 
-        // 7 dirs total: op_ids[0] pinned + 5 top-N kept => exactly 1 pruned!
+        // 7 dirs total: op_ids[0] (oldest, explicitly pinned) + 5 newest top-N (op_ids[2..7])
+        // kept => strictly op_ids[1] pruned!
         // Plus symlink error recorded without touching outside_file.
-        assert_eq!(local_report.pruned_operation_ids.len(), 1);
+        assert_eq!(local_report.pruned_operation_ids, vec![op_ids[1].to_string()]);
         assert!(root.join(op_ids[0].to_string()).exists(), "pinned op must remain");
         assert!(staging.exists(), ".staging dir must never be touched");
         assert!(outside_file.exists(), "symlink target must never be followed or deleted");
@@ -1523,7 +1538,7 @@ async fn local_prune_retained_preserves_adr0229_nofollow_and_runs_when_s3_unconf
         )
         .await;
         assert!(!full_report.s3_configured);
-        assert_eq!(full_report.pruned_local_dirs.len(), 1);
+        assert_eq!(full_report.pruned_local_dirs, vec![op_ids[0].to_string()]);
         assert_eq!(full_report.kept_local_dirs, 6); // 5 retained + 1 skipped symlink entry
 
         // Second `run_prune` with S3 unconfigured is now an idempotent no-op.
@@ -1644,6 +1659,7 @@ fn write_app_retained_dir(
     bundle_id: &str,
     source_commit: &str,
     archive_bytes: &[u8],
+    order_index: u8,
 ) {
     let dir = root.join(op_id.to_string());
     let mut b = std::fs::DirBuilder::new();
@@ -1702,6 +1718,7 @@ fn write_app_retained_dir(
     .expect("write binding");
     std::fs::set_permissions(&binding_path, std::fs::Permissions::from_mode(0o600))
         .expect("chmod 0600");
+    set_deterministic_mtime(&binding_path, order_index);
 }
 
 #[tokio::test]
@@ -1827,9 +1844,9 @@ async fn pruner_fails_closed_on_db_pin_publication_and_config_read_errors() {
     // Seed 7 old local retained directories.
     let mut local_ops = Vec::new();
     for idx in 1u8..=7 {
-        let op_id = Uuid::new_v4();
+        let op_id = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0200 + u128::from(idx));
         let sha = commit_sha(0x30 + idx);
-        write_retained_dir(&root, op_id, &sha, &gzip_fixture(&format!("fc-{idx}")));
+        write_retained_dir(&root, op_id, &sha, &gzip_fixture(&format!("fc-{idx}")), idx);
         local_ops.push(op_id);
     }
     // Seed 7 old S3 revisions.
@@ -2019,7 +2036,8 @@ async fn scoped_local_prune_for_commander_never_touches_station_directories() {
         let mut commander_ops = Vec::new();
         let mut station_ops = Vec::new();
         for idx in 1u8..=7 {
-            let cmd_op = Uuid::new_v4();
+            let cmd_op =
+                Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0300 + u128::from(idx));
             write_app_retained_dir(
                 &root,
                 cmd_op,
@@ -2027,10 +2045,12 @@ async fn scoped_local_prune_for_commander_never_touches_station_directories() {
                 "com.nckrtl.conn",
                 &commit_sha(0x10 + idx),
                 format!("PK\x03\x04commander-{idx}").as_bytes(),
+                idx,
             );
             commander_ops.push(cmd_op);
 
-            let sta_op = Uuid::new_v4();
+            let sta_op =
+                Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_0400 + u128::from(idx));
             write_app_retained_dir(
                 &root,
                 sta_op,
@@ -2038,6 +2058,7 @@ async fn scoped_local_prune_for_commander_never_touches_station_directories() {
                 "com.nckrtl.conn-server",
                 &commit_sha(0x20 + idx),
                 format!("PK\x03\x04station-{idx}").as_bytes(),
+                idx,
             );
             station_ops.push(sta_op);
         }
