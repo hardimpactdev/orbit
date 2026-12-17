@@ -35,6 +35,8 @@ pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
 }
 
 #[cfg(test)]
+mod folder_cwd;
+#[cfg(test)]
 mod interrupt_tests;
 #[cfg(test)]
 mod live_tests;

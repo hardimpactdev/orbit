@@ -124,6 +124,7 @@ fn header(tokens: &Tokens) -> gpui_kit::AnyElement {
         on_toggle_maximize: noop(),
         on_toggle_panel: noop(),
         on_open_sidebar: noop(),
+        on_open_settings: noop(),
     };
     render_panel_header(
         PanelHeaderProps {

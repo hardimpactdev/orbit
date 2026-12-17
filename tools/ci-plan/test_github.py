@@ -773,6 +773,7 @@ class FakeRelease:
         self.next_id = 1000
         self.writes = []
         self.fail_upload = set()  # names whose upload GitHub leaves as `starter`
+        self.lock_input_paths = []
 
     def add(self, name, data, state="uploaded", label="", created_at="2026-12-16T00:00:00Z"):
         self.next_id += 1
@@ -802,10 +803,20 @@ class FakeRelease:
         if args[:3] == ["api", "--method", "POST"]:
             query = dict(part.split("=", 1) for part in args[5].split("?", 1)[1].split("&"))
             name, label = query["name"], query["label"]
+            if len(args) < 8 or args[6] != "--input":
+                raise AssertionError(f"expected --input flag in {args}")
+            input_arg = args[7]
+            if input_arg == "-":
+                raise subprocess.CalledProcessError(1, "gh", stderr="gh: Bad Content-Length (HTTP 400)")
+            if input_text is not None:
+                raise AssertionError("uploads.github.com must read from a real file, not stdin")
+            payload_path = Path(input_arg)
+            self.lock_input_paths.append(payload_path)
+            body = payload_path.read_bytes()
             if any(row["name"] == name for row in self.rows):
                 raise subprocess.CalledProcessError(1, "gh", stderr="already_exists (HTTP 422)")
             self.writes.append(("lock", label))
-            self.add(name, input_text.encode(), label=label, created_at=self.now_text)
+            self.add(name, body, label=label, created_at=self.now_text)
             return "{}"
         raise AssertionError(f"unexpected gh call {args}")
 
@@ -1035,6 +1046,46 @@ class StationPublisherTests(unittest.TestCase):
                                             sleep=lambda s: None, now=lambda: start + 5)
             self.assertEqual(release.writes, [])
 
+    def test_acquire_station_lock_uploads_real_temp_file_and_cleans_up(self):
+        seen = []
+
+        def fake_gh(*args, input_text=None):
+            self.assertIsNone(input_text)
+            self.assertEqual(args[:4], ("api", "--method", "POST", "-H"))
+            input_index = args.index("--input")
+            input_arg = args[input_index + 1]
+            self.assertNotEqual(input_arg, "-")
+            payload = Path(input_arg)
+            self.assertTrue(payload.is_file())
+            seen.append((payload, payload.read_bytes()))
+            return "{}"
+
+        with patch.object(github, "gh", fake_gh), patch.object(github, "assets", lambda release_id: []):
+            github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish")
+
+        self.assertEqual(len(seen), 1)
+        payload, body = seen[0]
+        self.assertEqual(body, b"900-1-publish\n")
+        self.assertFalse(payload.exists())
+        self.assertFalse(payload.parent.exists())
+
+        # Temp file and directory are also cleaned up when `gh api` fails.
+        failed_paths = []
+
+        def failing_gh(*args, input_text=None):
+            payload = Path(args[args.index("--input") + 1])
+            self.assertTrue(payload.is_file())
+            failed_paths.append(payload)
+            raise subprocess.CalledProcessError(1, "gh", stderr="internal error (HTTP 500)")
+
+        with patch.object(github, "gh", failing_gh), patch.object(github, "assets", lambda release_id: []):
+            with self.assertRaises(subprocess.CalledProcessError):
+                github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish")
+
+        self.assertEqual(len(failed_paths), 1)
+        self.assertFalse(failed_paths[0].exists())
+        self.assertFalse(failed_paths[0].parent.exists())
+
     def test_concurrent_publications_serialize_and_neither_is_dropped(self):
         # Two runs race: the second finds the lock, waits, then publishes its own pair.
         release = FakeRelease()
@@ -1192,11 +1243,11 @@ class StationProtectedChecksTests(unittest.TestCase):
            "GITHUB_SHA": MAIN_SHA, "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/station-linux.yml@refs/heads/main"}
 
     @staticmethod
-    def passing(*, station="success", required="success", verdict="success", graphs="success"):
+    def passing(*, station="success", reproduce="success", compare="success", required="success", verdict="success", graphs="success"):
         rows = [{"name": "Plan and format", "conclusion": "success"},
                 {"name": github.VERDICT, "conclusion": verdict},
                 {"name": github.CHECK, "conclusion": required}]
-        for name, state in zip(github.STATION_CHECKS, (station, graphs)):
+        for name, state in zip(github.STATION_CHECKS, (station, reproduce, compare, graphs)):
             if state is not None:
                 rows.append({"name": name, "conclusion": state})
         return rows
@@ -1381,6 +1432,137 @@ class StationProtectedChecksTests(unittest.TestCase):
         self.assertIn("trusted = {path: object_at(base_tree, path, entries) for path in TRUSTED}", source)
         self.assertIn("tested_for_main(run, tree, base_tree, repo, trusted)", source)
         self.assertNotIn("station", inspect.getsource(github.proved).lower())
+
+
+class BatchProofChainingTests(unittest.TestCase):
+    """Batched main pushes (2..=MAX_BATCH_STEPS merge-group commits) chain strictly across
+    canonical merge_group proofs with identical TRUSTED CI definitions and clean=False."""
+
+    def _make_repo(self, temp: Path, count: int) -> list[str]:
+        def git(*args):
+            return subprocess.run(
+                ["git", *args],
+                cwd=temp,
+                check=True,
+                capture_output=True,
+                text=True,
+                env={
+                    **os.environ,
+                    "GIT_AUTHOR_NAME": "test",
+                    "GIT_AUTHOR_EMAIL": "t@example.com",
+                    "GIT_COMMITTER_NAME": "test",
+                    "GIT_COMMITTER_EMAIL": "t@example.com",
+                },
+            ).stdout.strip()
+
+        git("init", "-q")
+        shas = []
+        for idx in range(count):
+            (temp / f"f{idx}.txt").write_text(f"step-{idx}\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-q", "-m", f"step {idx}")
+            shas.append(git("rev-parse", "HEAD"))
+        return shas
+
+    def test_chains_passing_merge_group_proofs_and_fails_closed_on_gaps_or_drift(self):
+        import hashlib
+        import plan as ci_plan
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shas = self._make_repo(root, 4)  # base=shas[0], c1=shas[1], c2=shas[2], c3=shas[3]
+            trees = {
+                s: subprocess.run(["git", "rev-parse", f"{s}^{{tree}}"], cwd=root, check=True, capture_output=True, text=True).stdout.strip()
+                for s in shas
+            }
+            fake_trusted = {p: f"obj-{i}" for i, p in enumerate(github.TRUSTED)}
+
+            def fake_object_at(tree, path, entries=None):
+                return fake_trusted.get(path)
+
+            def fake_plan_paths(_root, changed, base=None):
+                return (sorted(changed), base)
+
+            def fake_outputs(orbit, _sel):
+                changed = orbit
+                digest = hashlib.sha256(",".join(changed).encode()).hexdigest()[:16]
+                return {"clean": False, "plan_digest": digest}
+
+            seen_calls = []
+
+            def fake_proved(tree, base_tree, plan_digest, *, merge_group_only=False):
+                seen_calls.append((tree, base_tree, plan_digest, merge_group_only))
+                return merge_group_only
+
+            final_digest = hashlib.sha256(b"f3.txt").hexdigest()[:16]
+            other_digest = hashlib.sha256(b"f1.txt,f2.txt,f3.txt").hexdigest()[:16]
+
+            with (
+                patch.object(github, "object_at", side_effect=fake_object_at),
+                patch.object(ci_plan, "plan_paths", side_effect=fake_plan_paths),
+                patch.object(ci_plan, "outputs", side_effect=fake_outputs),
+                patch.object(github, "proved", side_effect=fake_proved),
+            ):
+                # 3-commit batch succeeds when the final step's proven digest equals push_digest
+                # and every step has a canonical merge_group_only=True proof.
+                self.assertTrue(github.proved_batch(root, shas[3], shas[0], final_digest))
+                self.assertEqual(len(seen_calls), 3)
+                self.assertTrue(all(call[3] is True for call in seen_calls))
+                self.assertEqual(
+                    [(c[1], c[0]) for c in seen_calls],
+                    [(trees[shas[0]], trees[shas[1]]), (trees[shas[1]], trees[shas[2]]), (trees[shas[2]], trees[shas[3]])],
+                )
+
+                # Combined push selecting checks not run by the final commit fails closed
+                # (prevents cross-surface regressions like Gateway tests + docs edit in one batch).
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], other_digest))
+
+                # Single-commit push is NOT handled by proved_batch (must have >= 2 steps).
+                self.assertFalse(github.proved_batch(root, shas[1], shas[0], final_digest))
+
+                # Exceeding max_steps fails closed.
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest, max_steps=2))
+
+            # Missing proof on step 2 fails closed.
+            def fail_step2(tree, base_tree, plan_digest, *, merge_group_only=False):
+                return tree != trees[shas[2]]
+
+            with (
+                patch.object(github, "object_at", side_effect=fake_object_at),
+                patch.object(ci_plan, "plan_paths", side_effect=fake_plan_paths),
+                patch.object(ci_plan, "outputs", side_effect=fake_outputs),
+                patch.object(github, "proved", side_effect=fail_step2),
+            ):
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest))
+
+            # Intermediate step requiring clean=True fails closed.
+            def clean_on_step2(orbit, _sel):
+                out = fake_outputs(orbit, _sel)
+                if "f2.txt" in orbit:
+                    out["clean"] = True
+                return out
+
+            with (
+                patch.object(github, "object_at", side_effect=fake_object_at),
+                patch.object(ci_plan, "plan_paths", side_effect=fake_plan_paths),
+                patch.object(ci_plan, "outputs", side_effect=clean_on_step2),
+                patch.object(github, "proved", return_value=True),
+            ):
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest))
+
+            # Intermediate step drifting a TRUSTED input fails closed.
+            def drifted_trusted(tree, path, entries=None):
+                if tree == trees[shas[2]] and path == github.WORKFLOW:
+                    return "drifted-sha"
+                return fake_trusted.get(path)
+
+            with (
+                patch.object(github, "object_at", side_effect=drifted_trusted),
+                patch.object(ci_plan, "plan_paths", side_effect=fake_plan_paths),
+                patch.object(ci_plan, "outputs", side_effect=fake_outputs),
+                patch.object(github, "proved", return_value=True),
+            ):
+                self.assertFalse(github.proved_batch(root, shas[3], shas[0], final_digest))
 
 
 if __name__ == "__main__":

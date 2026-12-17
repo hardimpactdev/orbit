@@ -1,5 +1,6 @@
-/// Minimum sidebar width in CSS pixels.
-pub const SIDEBAR_MIN_WIDTH: f32 = 153.0;
+/// Minimum sidebar width in CSS pixels (clears traffic lights `90` + Hide `28` + gap `4` +
+/// Settings `28` + right inset `10` = `160px`, with comfortable room for header controls).
+pub const SIDEBAR_MIN_WIDTH: f32 = 180.0;
 /// Maximum sidebar width in CSS pixels.
 pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
 /// Default sidebar width in CSS pixels.
@@ -442,6 +443,7 @@ mod width_tests {
 
     #[test]
     fn the_sidebar_may_grow_until_the_rest_has_640() {
+        assert_eq!(SIDEBAR_MIN_WIDTH, 180.0);
         assert_eq!(sidebar_max_width(1440.0, RAIL), SIDEBAR_MAX_WIDTH);
         // 1000 - 54 - 640 = 306.
         assert_eq!(sidebar_max_width(1000.0, RAIL), 306.0);

@@ -22,7 +22,7 @@ impl Instances for Guests {
         let name = instance::container_name(id);
         tokio::task::spawn_blocking(move || {
             let project = instance::project_of(&s, id)?;
-            instance::conn::relay_session(&project, &name, id, access)
+            instance::conn::relay_session(&s, &project, &name, id, access)
         })
         .await
         .map_err(|_| "conn.session_failed: the session worker stopped")?

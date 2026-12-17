@@ -726,30 +726,6 @@ fn rgba_to_hex(rgba: Rgba) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// Parses an Orbit workspace's `color` field (hex, rgb/oklch, or named Tailwind color) into an
-/// [`Rgba`] swatch color with a sensible neutral fallback.
-#[must_use]
-pub(crate) fn workspace_tile_color(color: &str, fallback: Rgba) -> Rgba {
-    let trimmed = color.trim();
-    if let Ok(parsed) = conn_theme::parse_color(trimmed) {
-        return parsed;
-    }
-    let hex = match trimmed.to_ascii_lowercase().as_str() {
-        "red" | "rose" => Some(0xe11d48),
-        "orange" | "amber" => Some(0xd97706),
-        "yellow" => Some(0xca8a04),
-        "lime" | "green" | "emerald" => Some(0x16a34a),
-        "teal" | "cyan" => Some(0x0891b2),
-        "sky" | "blue" => Some(0x2563eb),
-        "indigo" => Some(0x4f46e5),
-        "violet" | "purple" => Some(0x7c3aed),
-        "fuchsia" | "pink" => Some(0xc026d3),
-        "gray" | "slate" | "zinc" | "neutral" | "stone" => Some(0x52525b),
-        _ => None,
-    };
-    hex.map(Rgba::hex).unwrap_or(fallback)
-}
-
 /// Fetches `/me`, `/profiles`, `/profiles/{id}/settings`, and the Orbit Nodes & Instances fleet.
 pub(crate) async fn fetch_orbit_profile() -> Result<OrbitFetchResult, ProfileError> {
     let client =
@@ -1131,19 +1107,5 @@ pub(crate) mod tests {
                 .apply_fetch(unbound, Appearance::Dark, false)
                 .panels_changed
         );
-    }
-
-    #[test]
-    fn workspace_tile_color_parses_hex_and_named_palettes() {
-        let fallback = Rgba::hex(0x000000);
-        assert_eq!(
-            workspace_tile_color("#3b82f6", fallback),
-            Rgba::hex(0x3b82f6)
-        );
-        assert_eq!(
-            workspace_tile_color("emerald", fallback),
-            Rgba::hex(0x16a34a)
-        );
-        assert_eq!(workspace_tile_color("unknown", fallback), fallback);
     }
 }

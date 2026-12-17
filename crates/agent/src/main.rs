@@ -44,6 +44,10 @@ mod site_metrics;
 #[path = "macos/ai_forwarder.rs"]
 mod mac_ai_forwarder;
 #[cfg(all(test, not(target_os = "macos")))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[path = "macos/app_install.rs"]
+mod mac_app_install;
+#[cfg(all(test, not(target_os = "macos")))]
 #[path = "macos/app_sign.rs"]
 mod mac_app_sign;
 #[cfg(all(test, not(target_os = "macos")))]
@@ -133,6 +137,8 @@ impl Config {
                 release_pool_size: None,
                 role_settings: None,
                 runtimes: None,
+                station: None,
+                station_url: executor::roles::EphemeralUrl::none(),
                 pki: None,
                 agent: executor::roles::AgentBinary::current()
                     .context("read the running agent binary")?,
@@ -639,6 +645,8 @@ mod tests {
                 release_pool_size: None,
                 role_settings: None,
                 runtimes: None,
+                station: None,
+                station_url: executor::roles::EphemeralUrl::none(),
                 pki: None,
                 agent: executor::roles::AgentBinary::current().unwrap(),
                 wireguard_interface: None,

@@ -10,13 +10,14 @@ description: "Show one Project by slug."
 - **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
 - **Execution**: Reads the Project record from the Gateway database by `slug`. Makes no node contact and starts no Operation.
 - **Instructions**: `instructions` holds the Project's Markdown guidance for its agents, or `null` when it has none.
+- **Tasks settings**: With the Tasks extension enabled, `data` also carries the Project settings `task_orchestration`, `task_pr_mode`, `task_check`, and `task_runner`. `task_check` is the Project's check command, or `null` when it has none.
 
 ## Flow
 
 <div className="flow-at" data-chart="project/show"></div>
 
 <Accordion title="Changes from Orbit">
-- Removed the PHP/Rust proxy contrast and derived `task_check`/`merge_check` fields; looks up the Project by `slug` in `orbit-gateway`.
+- Removed the PHP/Rust proxy contrast and the derived `merge_check` field; looks up the Project by `slug` in `orbit-gateway`. `task_check` is a stored Tasks Project setting rather than a derived field.
 - Replaced `agent_instructions` (derived from Project Documents) with the Project's stored `instructions` field (Markdown text or `null`).
 </Accordion>
 

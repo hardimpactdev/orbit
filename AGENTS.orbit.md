@@ -51,7 +51,7 @@ Every hand-back notes what contract it satisfies and confirms compliance with th
 
 In Beast and Shark feature Instances, run every compiling `cargo` command through `dev/cargo.sh` (same arguments), never `cargo` directly. It queues on the host's shared build slots and uses warm `sccache`. (`cargo fmt` and `cargo metadata` bypass build slots.)
 
-`dev/cargo.sh` needs Linux, `flock` and bash 4 or later for its build slots. On macOS, or when `flock` or bash 4 is missing, it prints a note and runs plain `cargo` with the same arguments.
+`dev/cargo.sh` needs Linux, `flock` and Bash 4.1 or later for its build slots. On macOS, or when `flock` or Bash 4.1 is missing, it prints a note and runs plain `cargo` with the same arguments. It still refuses a target dir in a tmpfs `/tmp` on Linux first.
 
 **Worker fast loop (default for implementation & fix tasks):**
 - Run Gateway and proto tests in the feature Instance. For macOS-specific work use the [Apple build environment](monorepo/README.md#builds-and-releases).

@@ -39,6 +39,9 @@ SELF_HOSTED_TRUST_CONDITION = (
     " && !endsWith(github.triggering_actor, '[bot]')"
     " && github.event.sender.type == 'User'"
     " && ((github.event_name == 'push' && github.ref == 'refs/heads/main')"
+    " || (github.event_name == 'merge_group'"
+    " && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')"
+    " && github.actor_id == '18613261')"
     " || (github.event_name == 'pull_request'"
     " && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'"
     " && github.event.pull_request.user.type == 'User'"
@@ -68,7 +71,15 @@ SELF_HOSTED_TRUST_CONDITION = (
     " && (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl')"
     " && github.event.sender.type == 'Bot'"
     " && github.event.sender.login == 'github-merge-queue[bot]'"
-    " && github.event.sender.id == 118344674))"
+    " && github.event.sender.id == 118344674)"
+    " || (github.event_name == 'merge_group'"
+    " && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')"
+    " && github.actor == 'orbit-nckrtl[bot]'"
+    " && github.actor_id == '331678173'"
+    " && (github.triggering_actor == 'orbit-nckrtl[bot]' || github.triggering_actor == 'nckrtl')"
+    " && github.event.sender.type == 'Bot'"
+    " && github.event.sender.login == 'orbit-nckrtl[bot]'"
+    " && github.event.sender.id == 331678173))"
 )
 
 
@@ -99,8 +110,8 @@ def _self_hosted_mac_runs_on(flag_var, runner_label):
     return f"${{{{ vars.{flag_var} == 'true' && {SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'xcode-27' }}}}"
 
 
-def _self_hosted_linux_runs_on(flag_var, runner_label):
-    return f"${{{{ vars.{flag_var} == 'true' && {SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'ubuntu-24.04' }}}}"
+def _self_hosted_linux_runs_on(flag_var, runner_label, lease_condition):
+    return f"${{{{ vars.{flag_var} == 'true' && {lease_condition} && {SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'ubuntu-24.04' }}}}"
 
 
 def _self_hosted_release_mac_runs_on(flag_var, runner_label):
@@ -108,7 +119,6 @@ def _self_hosted_release_mac_runs_on(flag_var, runner_label):
 
 
 ORBIT_NICK_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
-ORBIT_LINUX_RUNS_ON = _self_hosted_linux_runs_on("ORBIT_LINUX_CI_ENABLED", "orbit-linux")
 ORBIT_NICK_RELEASE_RUNS_ON = _self_hosted_release_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("ci.yml", "release-agent-darwin"): ORBIT_NICK_RUNS_ON,
@@ -116,15 +126,37 @@ REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("conn-ios-checks.yml", "apple"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-station"): ORBIT_NICK_RUNS_ON,
     ("apple-signing-inputs.yml", "build-commander"): ORBIT_NICK_RUNS_ON,
-    ("ci.yml", "rust"): ORBIT_LINUX_RUNS_ON,
-    ("ci.yml", "rust-clippy"): ORBIT_LINUX_RUNS_ON,
-    ("ci.yml", "nats"): ORBIT_LINUX_RUNS_ON,
-    ("conn-server-checks.yml", "check"): ORBIT_LINUX_RUNS_ON,
-    ("conn-server-ci.yml", "musl"): ORBIT_LINUX_RUNS_ON,
-    ("conn-checks.yml", "api"): ORBIT_LINUX_RUNS_ON,
-    ("conn-checks.yml", "contracts"): ORBIT_LINUX_RUNS_ON,
-    ("conn-gpui-checks.yml", "core"): ORBIT_LINUX_RUNS_ON,
-    ("conn-ios-checks.yml", "bindings"): ORBIT_LINUX_RUNS_ON,
+    ("ci.yml", "rust"): _self_hosted_linux_runs_on(
+        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_rust == 'orbit-linux'"
+    ),
+    ("ci.yml", "rust-clippy"): _self_hosted_linux_runs_on(
+        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_rust_clippy == 'orbit-linux'"
+    ),
+    ("ci.yml", "nats"): _self_hosted_linux_runs_on(
+        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "needs.plan.outputs.runner_nats == 'orbit-linux'"
+    ),
+    ("conn-server-checks.yml", "check"): _self_hosted_linux_runs_on(
+        "ORBIT_LINUX_CI_ENABLED",
+        "orbit-linux",
+        "((matrix.group == 'lint' && inputs.runner_lint == 'orbit-linux') "
+        "|| (matrix.group == 'test' && inputs.runner_test == 'orbit-linux') "
+        "|| (matrix.group == 'flows' && inputs.runner_flows == 'orbit-linux'))",
+    ),
+    ("conn-server-ci.yml", "musl"): _self_hosted_linux_runs_on(
+        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.runner == 'orbit-linux'"
+    ),
+    ("conn-checks.yml", "api"): _self_hosted_linux_runs_on(
+        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.api_runner == 'orbit-linux'"
+    ),
+    ("conn-checks.yml", "contracts"): _self_hosted_linux_runs_on(
+        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.contracts_runner == 'orbit-linux'"
+    ),
+    ("conn-gpui-checks.yml", "core"): _self_hosted_linux_runs_on(
+        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.core_runner == 'orbit-linux'"
+    ),
+    ("conn-ios-checks.yml", "bindings"): _self_hosted_linux_runs_on(
+        "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.bindings_runner == 'orbit-linux'"
+    ),
 }
 REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON = {
     ("conn-server-release.yml", "macos"): ORBIT_NICK_RELEASE_RUNS_ON,
@@ -200,7 +232,7 @@ class _GHValue:
 
 _GH_EXPR_PART = re.compile(
     r"'[^']*'"
-    r"|\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|steps\.[\w-]+\.outputs\.[\w-]+|github\.[\w.]+|vars\.\w+|runner\.\w+|env\.\w+|inputs\.\w+)\b"
+    r"|\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|steps\.[\w-]+\.outputs\.[\w-]+|github\.[\w.]+|vars\.\w+|runner\.\w+|env\.\w+|inputs\.\w+|matrix\.\w+)\b"
     r"|&&|\|\||!(?!=)"
 )
 
@@ -299,7 +331,7 @@ class WorkflowTests(unittest.TestCase):
         # The proof lookup reads pull requests and their events (github.py proof); read access only.
         self.assertEqual(self.ci["permissions"], {"contents": "read"})
         self.assertEqual(self.jobs["plan"]["permissions"],
-                         {"contents": "read", "actions": "read", "pull-requests": "read"})
+                         {"contents": "read", "actions": "read", "pull-requests": "read", "id-token": "write"})
         others = [name for name, job in self.jobs.items() if "pull-requests" in (job.get("permissions") or {})]
         self.assertEqual(others, ["plan"])
 
@@ -532,9 +564,14 @@ class WorkflowTests(unittest.TestCase):
             runner_label = "orbit-linux" if is_linux else "orbit-nick"
             other_runner_label = "orbit-nick" if is_linux else "orbit-mini-vm"
             self.assertIsNone(runner_policy_problem(wf_name, job_name, expected_expr))
-            # Never derive runner labels from caller inputs or upstream job outputs.
-            self.assertNotIn("inputs.", expected_expr)
-            self.assertNotIn("needs.", expected_expr)
+            # Never derive runner labels directly from caller inputs or upstream job outputs:
+            # orbit-nick stays strictly static; orbit-linux only narrows the literal label via
+            # an explicit `== 'orbit-linux'` lease predicate alongside the full trust condition.
+            if not is_linux:
+                self.assertNotIn("inputs.", expected_expr)
+                self.assertNotIn("needs.", expected_expr)
+            else:
+                self.assertTrue(expected_expr.endswith("&& 'orbit-linux' || 'ubuntu-24.04' }}"))
             # Copying the exact expression to any unapproved job or swapping runner expressions fails.
             for other_wf, other_job in other_targets:
                 with self.subTest(source=(wf_name, job_name), target=(other_wf, other_job)):
@@ -596,7 +633,7 @@ class WorkflowTests(unittest.TestCase):
                 expected_expr.replace("331678173", "5011494"),
                 expected_expr.replace("331678173", "164772419"),
                 expected_expr.replace("orbit-nckrtl[bot]", "dependabot[bot]"),
-                # Merge-queue bot push mutants
+                # Merge-queue bot push & merge_group mutants
                 expected_expr.replace(
                     "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
                     "|| ((github.event_name == 'push' || github.event_name == 'merge_group') && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
@@ -604,6 +641,18 @@ class WorkflowTests(unittest.TestCase):
                 expected_expr.replace(
                     "|| (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.actor == 'github-merge-queue[bot]'",
                     "|| (github.event_name == 'push' && github.actor == 'github-merge-queue[bot]'",
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor_id == '18613261')",
+                    "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-'))",
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor_id == '18613261')",
+                    "|| (github.event_name == 'merge_group' && github.actor_id == '18613261')",
+                ),
+                expected_expr.replace(
+                    "|| (github.event_name == 'merge_group' && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-') && github.actor == 'orbit-nckrtl[bot]'",
+                    "|| (github.event_name == 'merge_group' && github.actor == 'orbit-nckrtl[bot]'",
                 ),
                 expected_expr.replace("&& github.actor == 'github-merge-queue[bot]' ", ""),
                 expected_expr.replace("&& github.actor_id == '118344674' ", ""),
@@ -700,30 +749,31 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(js_reviewed, REVIEWED_SELF_HOSTED_RUNS_ON)
 
         job_specs = (
-            ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False),
-            ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True),
-            ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True),
-            ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False),
-            ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False),
-            ("ci.yml", "rust", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False),
-            ("ci.yml", "rust-clippy", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False),
-            ("ci.yml", "nats", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False),
-            ("conn-server-checks.yml", "check", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False),
-            ("conn-server-ci.yml", "musl", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False),
-            ("conn-checks.yml", "api", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False),
-            ("conn-checks.yml", "contracts", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False),
-            ("conn-gpui-checks.yml", "core", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False),
-            ("conn-ios-checks.yml", "bindings", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False),
+            ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
+            ("conn-gpui-checks.yml", "macos", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True, {}),
+            ("conn-ios-checks.yml", "apple", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", True, {}),
+            ("apple-signing-inputs.yml", "build-station", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
+            ("apple-signing-inputs.yml", "build-commander", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
+            ("ci.yml", "rust", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust": "orbit-linux"}),
+            ("ci.yml", "rust-clippy", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_rust_clippy": "orbit-linux"}),
+            ("ci.yml", "nats", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"needs.plan.outputs.runner_nats": "orbit-linux"}),
+            ("conn-server-checks.yml", "check", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"matrix.group": "lint", "inputs.runner_lint": "orbit-linux"}),
+            ("conn-server-ci.yml", "musl", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.runner": "orbit-linux"}),
+            ("conn-checks.yml", "api", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.api_runner": "orbit-linux"}),
+            ("conn-checks.yml", "contracts", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.contracts_runner": "orbit-linux"}),
+            ("conn-gpui-checks.yml", "core", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.core_runner": "orbit-linux"}),
+            ("conn-ios-checks.yml", "bindings", "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "ubuntu-24.04", False, {"inputs.bindings_runner": "orbit-linux"}),
         )
 
-        # Compare the source before YAML folds whitespace (one canonical block per target pool).
+        # Compare the source before YAML folds whitespace (one canonical block for orbit-nick).
         blocks_by_runner = {}
-        for wf_name, job_name, flag_var, target_runner, fallback_runner, has_full_diag in job_specs:
+        for wf_name, job_name, flag_var, target_runner, fallback_runner, has_full_diag, lease_ctx in job_specs:
             source = (WORKFLOWS / wf_name).read_bytes().split(f"\n  {job_name}:\n".encode(), 1)[1]
             block = re.search(rb"^    runs-on: >-\n(?:      .+\n)+", source, re.MULTILINE)
             self.assertIsNotNone(block, (wf_name, job_name))
-            blocks_by_runner.setdefault(target_runner, set()).add(block[0])
-            self.assertEqual(len(blocks_by_runner[target_runner]), 1, (wf_name, job_name))
+            if target_runner == "orbit-nick":
+                blocks_by_runner.setdefault(target_runner, set()).add(block[0])
+                self.assertEqual(len(blocks_by_runner[target_runner]), 1, (wf_name, job_name))
 
             job = load(wf_name)["jobs"][job_name]
             expr = job["runs-on"]
@@ -731,6 +781,7 @@ class WorkflowTests(unittest.TestCase):
             flag_key = f"vars.{flag_var}"
 
             pr_base = {
+                **lease_ctx,
                 flag_key: "true",
                 "github.repository": "hardimpactdev/orbit",
                 "github.event_name": "pull_request",
@@ -753,6 +804,7 @@ class WorkflowTests(unittest.TestCase):
                 "github.event.pull_request.author_association": "CONTRIBUTOR",
             }
             official_app_bot_pr = {
+                **lease_ctx,
                 flag_key: "true",
                 "github.repository": "hardimpactdev/orbit",
                 "github.event_name": "pull_request",
@@ -770,6 +822,7 @@ class WorkflowTests(unittest.TestCase):
             }
             owner_bot_pr_rerun = official_app_bot_pr | {"github.triggering_actor": "nckrtl"}
             push_base = {
+                **lease_ctx,
                 flag_key: "true",
                 "github.repository": "hardimpactdev/orbit",
                 "github.event_name": "push",
@@ -780,6 +833,7 @@ class WorkflowTests(unittest.TestCase):
                 "github.event.sender.type": "User",
             }
             merge_queue_bot_push = {
+                **lease_ctx,
                 flag_key: "true",
                 "github.repository": "hardimpactdev/orbit",
                 "github.event_name": "push",
@@ -793,6 +847,10 @@ class WorkflowTests(unittest.TestCase):
             }
 
             with self.subTest(workflow=wf_name, job=job_name):
+                if lease_ctx:
+                    overflow_ctx = {k: ("ubuntu-24.04" if k != "matrix.group" else v) for k, v in lease_ctx.items()}
+                    self.assertEqual(eval_github_expression(expr, pr_base | overflow_ctx), fallback_runner)
+                    self.assertEqual(eval_github_expression(expr, {k: v for k, v in pr_base.items() if k not in lease_ctx}), fallback_runner)
                 # Positive cases -> target_runner
                 for association in ("OWNER", "MEMBER", "COLLABORATOR"):
                     ctx = pr_base | {"github.event.pull_request.author_association": association}
@@ -840,6 +898,24 @@ class WorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(str(eval_github_expression(expr, push_base)), target_runner)
                 self.assertEqual(str(eval_github_expression(expr, merge_queue_bot_push)), target_runner)
+                # Verified owner / merge-queue-bot / orbit-nckrtl[bot] merge_group on main queue ref -> target_runner
+                self.assertEqual(
+                    str(eval_github_expression(expr, push_base | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                        "github.actor": "nckrtl",
+                        "github.actor_id": "18613261",
+                        "github.triggering_actor": "nckrtl",
+                    })),
+                    target_runner,
+                )
+                self.assertEqual(
+                    str(eval_github_expression(expr, official_app_bot_pr | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                    })),
+                    target_runner,
+                )
                 self.assertEqual(
                     str(eval_github_expression(expr, merge_queue_bot_push | {"github.triggering_actor": "nckrtl"})),
                     target_runner,
@@ -961,13 +1037,22 @@ class WorkflowTests(unittest.TestCase):
                     ("bot actor push to main", push_base | {"github.actor": "github-actions[bot]"}),
                     ("bot triggering_actor push to main", push_base | {"github.triggering_actor": "github-actions[bot]"}),
                     ("bot sender.type push to main", push_base | {"github.event.sender.type": "Bot"}),
-                    ("merge_group human", push_base | {
+                    ("merge_group non-owner human", push_base | {
                         "github.event_name": "merge_group",
                         "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
                     }),
                     ("merge_group github-merge-queue[bot] queue ref", merge_queue_bot_push | {
                         "github.event_name": "merge_group",
                         "github.ref": "refs/heads/gh-readonly-queue/main/pr-1",
+                    }),
+                    ("merge_group github-merge-queue[bot] non-main queue ref", merge_queue_bot_push | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/gh-readonly-queue/other/pr-1",
+                    }),
+                    ("merge_group owner sub-branch main/x queue ref", push_base | {
+                        "github.event_name": "merge_group",
+                        "github.actor_id": "18613261",
+                        "github.ref": "refs/heads/gh-readonly-queue/main/branch/pr-1",
                     }),
                     ("merge_group github-merge-queue[bot] main ref", merge_queue_bot_push | {
                         "github.event_name": "merge_group",
@@ -1062,9 +1147,13 @@ class WorkflowTests(unittest.TestCase):
                         "github.event.sender.login": "orbit-nckrtl[bot]",
                         "github.event.sender.id": 331678173,
                     }),
-                    ("official app bot merge_group", official_app_bot_pr | {
+                    ("official app bot merge_group non-main queue ref", official_app_bot_pr | {
                         "github.event_name": "merge_group",
-                        "github.ref": "refs/heads/gh-readonly-queue/main/pr-153",
+                        "github.ref": "refs/heads/gh-readonly-queue/other/pr-153",
+                    }),
+                    ("official app bot merge_group main ref", official_app_bot_pr | {
+                        "github.event_name": "merge_group",
+                        "github.ref": "refs/heads/main",
                     }),
                     ("official app bot workflow_dispatch", official_app_bot_pr | {"github.event_name": "workflow_dispatch"}),
                     ("official app bot pull_request_target", official_app_bot_pr | {"github.event_name": "pull_request_target"}),
@@ -2207,7 +2296,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(apple, ["apple-signing-inputs.yml build-station", "apple-signing-inputs.yml build-commander",
                                  "ci.yml macos-agent", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
                                  "conn-ios-checks.yml apple", "conn-server-release.yml macos",
-                                 "conn-server-release.yml verify-signed", "macos-ipc.yml swift"])
+                                 "conn-server-release.yml verify-signed",
+                                 "macos-cache-warmup.yml gpui-cache", "macos-cache-warmup.yml ios-cache",
+                                 "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
                          ["ubuntu-26.04", "xcode-27", "orbit-nick"])
         ios = ROOT / "conn/apps/ios"
@@ -4028,68 +4119,42 @@ class StationWorkflowTests(unittest.TestCase):
     def test_pull_requests_build_twice_and_reject_broken_archives_main_builds_once(self):
         from test_publishing import evaluate
         build = self.build()
-        reproduce = self.steps(build["jobs"]["archive"])["Reproduce and reject broken archives"]
-        run = reproduce["run"]
-        # Same absolute target path (OUT_DIR is in the binary), the first build's folder deleted
-        # completely before the second compiles; only the kept output folders differ.
+        archive_job = build["jobs"]["archive"]
+        reproduce_job = build["jobs"]["reproduce"]
+        compare_job = build["jobs"]["compare"]
+        reject_step = self.steps(archive_job)["Reject broken archives and record member manifest"]
+        reproduce_step = self.steps(reproduce_job)["Build and verify independent archive"]
+        compare_step = self.steps(compare_job)["Require both independent clean builds to succeed with identical bytes"]
+        fail_step = self.steps(compare_job)["Report differing archive members and fail"]
+        # Both parallel clean VMs compile in the exact same empty absolute target path ($RUNNER_TEMP/target);
+        # no Rust cache in either job.
         second = 'CARGO_TARGET_DIR="$RUNNER_TEMP/target" node tools/release-tarball.mjs --platform linux-x64 --out "$RUNNER_TEMP/build-b"'
-        self.assertIn(second, run)
-        self.assertLess(run.index('rm -rf "$RUNNER_TEMP/target"\n'), run.index('[[ ! -e "$RUNNER_TEMP/target" ]]'))
-        self.assertLess(run.index('[[ ! -e "$RUNNER_TEMP/target" ]]'), run.index(second))
+        self.assertIn(second, reproduce_step["run"])
+        self.assertLess(reproduce_step["run"].index('[[ ! -e "$RUNNER_TEMP/target" ]]'), reproduce_step["run"].index(second))
+        self.assertFalse([s for s in reproduce_job["steps"] if "cache" in s.get("uses", "")])
         self.assertNotIn("target-a", build_text := (ROOT / ".github/workflows/station-linux-build.yml").read_text())
         self.assertNotIn("target-b", build_text)
-        self.assertNotIn("--binary", run)
-        # Complete archive bytes, compared after both are verified; a mismatch fails the step.
-        self.assertIn('again="$(sha256sum "$RUNNER_TEMP/build-b/$n_linuxTarball" | cut -d \' \' -f 1)"', run)
-        self.assertIn('if [[ "$again" != "$DIGEST" ]]; then', run)
-        self.assertLess(run.index("check-archive"), run.index('if [[ "$again" != "$DIGEST" ]]'))
-        mismatch = run[run.index('if [[ "$again" != "$DIGEST" ]]; then'):run.index("\nfi\n")]
-        self.assertTrue(mismatch.rstrip().endswith('echo "::error::two clean builds differ: $DIGEST and $again"; exit 1'), mismatch)
-        self.assertNotIn("gzip", mismatch)
-        self.assertNotIn("tar -c", mismatch)
-        # Run the comparison on two archives: equal bytes pass; one differing member fails the step
-        # and is named by its content hash, while the identical member is not.
-        import hashlib
-        compare = run[run.index('again="$(sha256sum'):run.index("\nfi\n") + 4]
-        with tempfile.TemporaryDirectory() as folder:
-            temp = Path(folder)
-
-            def pack(side, conn_server):
-                top = temp / f"src-{side}/top"
-                top.mkdir(parents=True)
-                (top / "conn-server").write_bytes(conn_server)
-                (top / "chrome.json").write_text("{}\n")
-                (temp / f"build-{side}").mkdir()
-                subprocess.run(["tar", "--sort=name", "--mtime=@0", "--owner=0", "--group=0", "--numeric-owner",
-                                "-C", str(temp / f"src-{side}"), "-czf", str(temp / f"build-{side}/t.tar.gz"), "top"],
-                               check=True, env={**os.environ, "GZIP": "-n"})
-
-            def compare_with(b_bytes):
-                for p in temp.iterdir():
-                    shutil.rmtree(p)
-                pack("a", b"same")
-                pack("b", b_bytes)
-                digest = hashlib.sha256((temp / "build-a/t.tar.gz").read_bytes()).hexdigest()
-                return subprocess.run(["bash", "-c", "set -euo pipefail\n" + compare],
-                                      env={**os.environ, "RUNNER_TEMP": str(temp), "n_linuxTarball": "t.tar.gz",
-                                           "DIGEST": digest},
-                                      capture_output=True, text=True)
-
-            same = compare_with(b"same")
-            self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
-            differ = compare_with(b"other")
-            self.assertEqual(differ.returncode, 1, differ.stdout + differ.stderr)
-            self.assertIn("::error::two clean builds differ:", differ.stdout)
-            changed = [line for line in differ.stdout.splitlines() if line.startswith(("< ", "> "))]
-            self.assertTrue(any(line.endswith("./top/conn-server") for line in changed), differ.stdout)
-            self.assertFalse(any("chrome.json" in line for line in changed), differ.stdout)
+        self.assertNotIn("--binary", reproduce_step["run"])
+        # Compare job requires both clean builds from the same run attempt, epoch, version and target_dir,
+        # and fails explicitly on any digest mismatch without repacking.
+        self.assertEqual(compare_job["needs"], ["archive", "reproduce"])
+        self.assertIn('[[ "$ARCHIVE_RESULT" == "success" ]]', compare_step["run"])
+        self.assertIn('[[ "$REPRODUCE_RESULT" == "success" ]]', compare_step["run"])
+        self.assertIn('[[ "$ATTEMPT_A" == "$GITHUB_RUN_ATTEMPT" && "$ATTEMPT_B" == "$GITHUB_RUN_ATTEMPT" ]]', compare_step["run"])
+        self.assertIn('if [[ "$DIGEST_A" != "$DIGEST_B" ]]; then', compare_step["run"])
+        self.assertIn('echo "::error::two clean builds differ: $DIGEST_A and $DIGEST_B"', fail_step["run"])
+        self.assertNotIn("gzip", fail_step["run"])
+        self.assertNotIn("tar -c", fail_step["run"])
+        # Corrupt and incomplete archives are rejected in `archive` when inputs.reproduce is true.
+        run = reject_step["run"]
         self.assertIn('refuses corrupted "$RUNNER_TEMP/corrupt" "not exactly"', run)
         self.assertIn('refuses incomplete "$RUNNER_TEMP/incomplete" "claude-agent-sdk/package.json: missing"', run)
         self.assertIn('(cd "$RUNNER_TEMP/incomplete" && sha256sum "$archive" > "$archive.sha256")', run)
         for value in (True, False):  # boolean workflow_call inputs
-            self.assertEqual(evaluate(reproduce["if"], {"inputs.reproduce": value}), value)
+            self.assertEqual(evaluate(reject_step["if"], {"inputs.reproduce": value}), value)
+            self.assertEqual(evaluate(reproduce_job["if"], {"inputs.reproduce": value}), value)
             self.assertEqual(evaluate(build["jobs"]["graph"]["if"], {"inputs.reproduce": value}), value)
-        keep = self.steps(build["jobs"]["archive"])["Keep the verified pair for publication"]
+        keep = self.steps(archive_job)["Keep the verified pair for publication"]
         self.assertEqual(keep["with"]["name"], "station-linux-x86_64-attempt-${{ github.run_attempt }}")
         for value in (True, False):
             self.assertEqual(evaluate(keep["if"], {"inputs.upload": value}), value)
@@ -4332,7 +4397,10 @@ class StationWorkflowTests(unittest.TestCase):
         build = self.build()["jobs"]
         station = ci["jobs"]["station-linux"]
         self.assertEqual(set(github.STATION_CHECKS),
-                         {f"{station['name']} / {build['archive']['name']}", f"{station['name']} / {build['graph']['name']}"})
+                         {f"{station['name']} / {build['archive']['name']}",
+                          f"{station['name']} / {build['reproduce']['name']}",
+                          f"{station['name']} / {build['compare']['name']}",
+                          f"{station['name']} / {build['graph']['name']}"})
         self.assertEqual(station["uses"], "./.github/workflows/station-linux-build.yml")
         self.assertEqual(ci["jobs"]["verdict"]["name"], github.VERDICT)
         self.assertEqual(ci["jobs"]["required"]["name"], github.CHECK)
@@ -4369,8 +4437,34 @@ class StationWorkflowTests(unittest.TestCase):
         download = next(s for s in jobs["publish"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
         self.assertEqual(download["with"]["name"], "station-linux-x86_64-attempt-${{ github.run_attempt }}")
         upload = self.steps(jobs["publish"])["Upload the Linux Station pair to builds-main"]
+        self.assertIn("set -euo pipefail", upload["run"])
         self.assertIn('github.py station-publish "$RUNNER_TEMP/station" "$GITHUB_SHA" --sha256 "$SHA256"', upload["run"])
         self.assertEqual(upload["env"]["SHA256"], "${{ needs.build.outputs.sha256 }}")
+
+    def test_station_piped_tee_steps_enable_pipefail(self):
+        jobs = self.station()["jobs"]
+        piped_steps = []
+        for job_name, job in jobs.items():
+            for step in job.get("steps", []):
+                script = str(step.get("run", ""))
+                if "| tee" in script:
+                    piped_steps.append((job_name, step.get("name", ""), script))
+                    self.assertIn("set -euo pipefail", script, f"{job_name}: {step.get('name')}")
+        self.assertTrue(any(job == "publish" and "station-publish" in script for job, _, script in piped_steps))
+        # Verify the upload step fails cleanly when station-publish exits non-zero (never masked by tee).
+        upload_run = self.steps(jobs["publish"])["Upload the Linux Station pair to builds-main"]["run"]
+        with tempfile.TemporaryDirectory() as bin_dir:
+            fake_python = Path(bin_dir) / "python3"
+            fake_python.write_text("#!/bin/sh\necho 'gh: Bad Content-Length (HTTP 400)' >&2\nexit 1\n")
+            fake_python.chmod(0o755)
+            status, out, _, logs = run_step(
+                upload_run,
+                {"PATH": f"{bin_dir}:{os.environ['PATH']}", "RUNNER_TEMP": bin_dir,
+                 "GITHUB_SHA": "a" * 40, "SHA256": "b" * 64},
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(out, "")
+            self.assertIn("Bad Content-Length", logs)
 
     def test_verification_downloads_anonymously_and_checks_the_published_digest(self):
         verify = self.station()["jobs"]["verify"]

@@ -8,7 +8,7 @@
 //! answer: a page set that runs out early, changes while it is read or passes the page bound is
 //! [`ReadError::Incomplete`], never a shorter full answer.
 
-mod classify;
+pub(super) mod classify;
 pub mod model;
 pub mod observe;
 pub mod preflight;

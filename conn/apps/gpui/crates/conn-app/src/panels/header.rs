@@ -371,6 +371,8 @@ pub(crate) struct PanelHeaderCallbacks {
     pub(crate) on_toggle_panel: Rc<dyn Fn(&mut Window, &mut App)>,
     /// Reopens the sidebar (shown only when [`PanelHeaderProps::owns_window_leading_edge`]).
     pub(crate) on_open_sidebar: Rc<dyn Fn(&mut Window, &mut App)>,
+    /// Opens Settings (shown beside Show sidebar when [`PanelHeaderProps::owns_window_leading_edge`]).
+    pub(crate) on_open_settings: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
 /// Renders Conn's 44px right-panel glass header: open tabs, `+` add-panel launcher with
@@ -522,7 +524,7 @@ pub(crate) fn render_panel_header(
             .a11y_button("panel.add-tab", "Add panel tab")
             .aria_expanded(props.add_menu_open)
             .size(px(ADD_BUTTON_SIZE_PX))
-            .rounded(px(CONTROL_RADIUS_PX))
+            .rounded(px(TAB_RADIUS_PX))
             .flex()
             .items_center()
             .justify_center()
@@ -557,32 +559,60 @@ pub(crate) fn render_panel_header(
         .items_center()
         .gap(px(4.0));
     if props.owns_window_leading_edge {
-        // `AppSidebarLayout.tsx`: the `28x28` `PanelLeft` reopen button at `x = 90px`.
+        // `AppSidebarLayout.tsx`: the `28x28` `PanelLeft` reopen button at `x = 90px`,
+        // followed by `Settings` (`28x28`, `4px` gap -> `x = 122px`).
         let on_open_sidebar = callbacks.on_open_sidebar.clone();
+        let on_open_settings = callbacks.on_open_settings.clone();
         let sidebar_hover = to_hsla(props.tokens.sidebar_row_hover);
-        left_strip = left_strip.child(
-            div()
-                .id("right-panel-open-sidebar")
-                .a11y_button("panel.open-sidebar", "Show sidebar")
-                .aria_keyshortcuts("Meta+B")
-                .size(px(LAYOUT_BUTTON_SIZE_PX))
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .rounded(px(TAB_RADIUS_PX))
-                .cursor_pointer()
-                .hover(move |s| s.bg(sidebar_hover))
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_open_sidebar(window, cx);
-                })
-                .conn_tooltip("Show sidebar (⌘B)", props.tokens)
-                .child(crate::icons::chrome(
-                    gpui_kit::assets::IconName::PanelLeft,
-                    muted,
-                )),
-        );
+        left_strip = left_strip
+            .child(
+                div()
+                    .id("right-panel-open-sidebar")
+                    .test_support()
+                    .a11y_button("panel.open-sidebar", "Show sidebar")
+                    .aria_keyshortcuts("Meta+B")
+                    .size(px(LAYOUT_BUTTON_SIZE_PX))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(TAB_RADIUS_PX))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(sidebar_hover))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_open_sidebar(window, cx);
+                    })
+                    .conn_tooltip("Show sidebar (⌘B)", props.tokens)
+                    .child(crate::icons::chrome(
+                        gpui_kit::assets::IconName::PanelLeft,
+                        muted,
+                    )),
+            )
+            .child(
+                div()
+                    .id("right-panel-open-settings")
+                    .test_support()
+                    .a11y_button("panel.settings", "Open settings")
+                    .aria_keyshortcuts("Meta+,")
+                    .size(px(LAYOUT_BUTTON_SIZE_PX))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(TAB_RADIUS_PX))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(sidebar_hover))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_open_settings(window, cx);
+                    })
+                    .conn_tooltip("Settings (⌘,)", props.tokens)
+                    .child(crate::icons::chrome(
+                        gpui_kit::assets::IconName::Settings,
+                        muted,
+                    )),
+            );
     }
     let left_strip = left_strip.child(tab_strip).child(add_anchor);
 
@@ -729,7 +759,7 @@ fn render_route_switcher(switcher: PanelRouteSwitcher<'_>, tokens: &Tokens) -> i
         .px(px(7.0))
         .gap(px(5.0))
         .items_center()
-        .rounded(px(CONTROL_RADIUS_PX))
+        .rounded(px(TAB_RADIUS_PX))
         .cursor_pointer()
         .text_size(px(12.0))
         .font_weight(gpui_kit::FontWeight::MEDIUM)
@@ -1045,7 +1075,7 @@ fn header_icon_toggle(
         .a11y_button(ax_id, ax_label)
         .aria_selected(pressed)
         .size(px(LAYOUT_BUTTON_SIZE_PX))
-        .rounded(px(CONTROL_RADIUS_PX))
+        .rounded(px(TAB_RADIUS_PX))
         .flex()
         .flex_shrink_0()
         .items_center()

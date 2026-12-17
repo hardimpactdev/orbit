@@ -62,44 +62,79 @@ export function LabInspector({ appearance, panel }: { appearance: string; panel:
           {panel ? "This panel has no states to switch yet." : "Open a panel to switch its states."}
         </p>
       )}
-      {[...sections].map(([section, items]) => (
-        <section key={section}>
-          <h3>{section}</h3>
-          {items.map((control) =>
-            control.kind === "action" ? (
-              <button
-                type="button"
-                key={control.key}
-                className="lab-inspector-action"
-                title={control.title}
-                onClick={control.run}
-              >
-                {control.label}
-              </button>
-            ) : (
-              <div key={control.key} className="lab-inspector-row" role="radiogroup" aria-label={control.label}>
-                <span>{control.label}</span>
-                <div>
-                  {control.options.map((option) => {
-                    const value = readChoice(control.section, control.key, control.fallback);
-                    return (
-                      <button
-                        type="button"
-                        key={option}
-                        role="radio"
-                        aria-checked={value === option}
-                        onClick={() => writeChoice(control, option)}
-                      >
-                        {option}
-                      </button>
-                    );
-                  })}
+      {[...sections].map(([section, items]) => {
+        const groups: (
+          | Exclude<LabControl, { kind: "action" }>
+          | { kind: "actions"; items: Extract<LabControl, { kind: "action" }>[] }
+        )[] = [];
+        for (const control of items) {
+          const prev = groups.at(-1);
+          if (control.kind === "action") {
+            if (prev?.kind === "actions") prev.items.push(control);
+            else groups.push({ kind: "actions", items: [control] });
+          } else {
+            groups.push(control);
+          }
+        }
+        return (
+          <section key={section}>
+            <h3>{section}</h3>
+            {groups.map((control) =>
+              control.kind === "actions" ? (
+                <div
+                  key={control.items.map((a) => a.key).join("+")}
+                  className={control.items.length > 1 ? "lab-inspector-actions" : undefined}
+                >
+                  {control.items.map((action) => (
+                    <button
+                      type="button"
+                      key={action.key}
+                      className="lab-inspector-action"
+                      title={action.title}
+                      onClick={action.run}
+                    >
+                      {action.label}
+                    </button>
+                  ))}
                 </div>
-              </div>
-            ),
-          )}
-        </section>
-      ))}
+              ) : control.kind === "readout" ? (
+                <div key={control.key} className="lab-inspector-readout" aria-label={control.label}>
+                  <span className="lab-inspector-readout-label">{control.label}</span>
+                  <dl>
+                    {control.rows.map((row) => (
+                      <div key={row.label}>
+                        <dt>{row.label}</dt>
+                        <dd data-tone={row.tone ?? "neutral"}>{row.value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                  {control.note && <p className="lab-inspector-readout-note">{control.note}</p>}
+                </div>
+              ) : (
+                <div key={control.key} className="lab-inspector-row" role="radiogroup" aria-label={control.label}>
+                  <span>{control.label}</span>
+                  <div>
+                    {control.options.map((option) => {
+                      const value = readChoice(control.section, control.key, control.fallback);
+                      return (
+                        <button
+                          type="button"
+                          key={option}
+                          role="radio"
+                          aria-checked={value === option}
+                          onClick={() => writeChoice(control, option)}
+                        >
+                          {option}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              ),
+            )}
+          </section>
+        );
+      })}
       <footer>States live in the URL, so a copied link opens the same state.</footer>
     </aside>
   );

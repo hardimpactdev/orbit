@@ -43,12 +43,15 @@ use super::{Owned, Settings, Step, fetch, pins};
 mod agent_cli;
 mod release;
 pub(super) mod stage;
+pub(crate) mod station;
 mod tools;
 
 pub use agent_cli::AgentCli;
 pub(super) use agent_cli::install as install_agent_cli;
 pub use release::Language;
 pub(super) use release::install as install_release;
+pub(super) use station::install as install_station;
+pub(crate) use station::{active_station, ensure_host_station, station_installed};
 pub use tools::Tool;
 pub(super) use tools::install as install_tool;
 
@@ -121,6 +124,16 @@ pub(crate) fn agent_cli_step_changed(s: &Settings, changed_steps: &[&str]) -> bo
     })
 }
 
+/// Whether any changed step description from an `app-dev` converge fetched, unpacked, or relinked the host Station.
+pub(crate) fn station_step_changed(s: &Settings, changed_steps: &[&str]) -> bool {
+    let root = root(s);
+    changed_steps.iter().any(|step| {
+        step.starts_with("fetch station ")
+            || step.starts_with("runtime conn-server ")
+            || step.starts_with(&format!("link {root}/conn-server/current -> "))
+    })
+}
+
 fn short_digest(parts: &[&str]) -> String {
     let mut hash = Sha256::new();
     for part in parts {
@@ -189,6 +202,8 @@ pub struct Layout {
     pub agy: String,
     /// The Grok Unified CLI that each development Instance's Conn Server runs.
     pub grok: String,
+    /// The Station (`conn-server`) release ID installed on `app-dev` nodes (`None` on `app-prod`).
+    pub conn_server: Option<String>,
     pub vp_home_id: String,
     pub view: String,
     /// The SHA-256 of every download the layout builds from, kept in the parts cache.
@@ -232,10 +247,33 @@ impl Layout {
             codex: pins::CODEX_VERSION.to_owned(),
             agy: pins::AGY_VERSION.to_owned(),
             grok: pins::GROK_VERSION.to_owned(),
+            conn_server: None,
             vp_home_id: vite_plus_home_id(),
             view: view(php.iter().map(|m| m.minor), pins::NODE_VERSION),
             cache_files,
         }
+    }
+
+    /// The `app-dev` layout serving `runtimes` plus the active Station (`station` when pinned,
+    /// else the embedded `pins::CONN_SERVER` fallback).
+    pub fn of_dev(
+        runtimes: &NodeRuntimes,
+        station: Option<&orbit_proto::station::StationIdentity>,
+    ) -> Self {
+        let mut layout = Self::of(runtimes);
+        match station {
+            Some(identity) => {
+                layout.conn_server = Some(identity.commit.clone());
+                layout.cache_files.insert(identity.sha256.clone());
+            }
+            None => {
+                layout.conn_server = Some(pins::CONN_SERVER_VERSION.to_owned());
+                layout
+                    .cache_files
+                    .insert(pins::CONN_SERVER.sha256.to_owned());
+            }
+        }
+        layout
     }
 }
 
@@ -247,9 +285,22 @@ fn link(path: String, target: impl Into<String>) -> Step {
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {
+    install_for(s, Flavor::Production)
+}
+
+/// Plans the shared runtime folder for `app-dev`, including the host-shared `conn-server` Station
+/// under `<runtime_root>/conn-server/<id>` with `<runtime_root>/conn-server/current -> <id>`.
+pub fn install_dev(s: &Settings) -> Vec<Step> {
+    install_for(s, Flavor::Development)
+}
+
+fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
     let root = root(s);
     let runtimes = s.runtimes();
-    let layout = Layout::of(&runtimes);
+    let layout = match flavor {
+        Flavor::Development => Layout::of_dev(&runtimes, s.station.as_ref()),
+        Flavor::Production => Layout::of(&runtimes),
+    };
     let cache_dir = cache(s);
     let composer = cached(s, pins::COMPOSER.sha256);
     let node = cached(s, pins::NODE.sha256);
@@ -417,12 +468,49 @@ pub fn install(s: &Settings) -> Vec<Step> {
         link(format!("{view_dir}/phpactor"), "../phpactor/current"),
         link(format!("{view_dir}/vite-plus-home"), "../vite-plus-home"),
         link(format!("{root}/current"), layout.view.clone()),
-        Step::RuntimePrune {
-            root,
-            cache_dir,
-            keep: Box::new(layout),
-        },
     ]);
+    if flavor == Flavor::Development {
+        match &s.station {
+            Some(identity) => {
+                let archive = cached(s, &identity.sha256);
+                steps.push(Step::FetchStation {
+                    root: root.clone(),
+                    id: identity.commit.clone(),
+                    sha256: identity.sha256.clone(),
+                    bytes: identity.bytes,
+                    url: s.station_url.clone(),
+                    dest: archive.clone(),
+                });
+                steps.push(Step::RuntimeStation {
+                    root: root.clone(),
+                    id: identity.commit.clone(),
+                    archive,
+                });
+                steps.push(link(
+                    format!("{root}/{}/current", station::DIR_NAME),
+                    identity.commit.clone(),
+                ));
+            }
+            None => {
+                let archive = cached(s, pins::CONN_SERVER.sha256);
+                steps.push(fetch(&pins::CONN_SERVER, archive.clone()));
+                steps.push(Step::RuntimeStation {
+                    root: root.clone(),
+                    id: pins::CONN_SERVER_VERSION.into(),
+                    archive,
+                });
+                steps.push(link(
+                    format!("{root}/{}/current", station::DIR_NAME),
+                    pins::CONN_SERVER_VERSION,
+                ));
+            }
+        }
+    }
+    steps.push(Step::RuntimePrune {
+        root,
+        cache_dir,
+        keep: Box::new(layout),
+    });
     steps
 }
 
@@ -535,8 +623,18 @@ pub fn uninstall_cache(s: &Settings) -> Vec<Step> {
 }
 
 /// The tool folders whose entries are named by version.
-const TOOL_DIRS: [&str; 10] = [
-    "php", "bun", "node", "composer", "phpactor", "vp", "claude", "codex", "agy", "grok",
+const TOOL_DIRS: [&str; 11] = [
+    "php",
+    "bun",
+    "node",
+    "composer",
+    "phpactor",
+    "vp",
+    "claude",
+    "codex",
+    "agy",
+    "grok",
+    "conn-server",
 ];
 
 /// What running processes and containers still use in the runtime folder.
@@ -722,18 +820,28 @@ fn is_release(name: &str) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Whether `name` is a version folder under `tool`: `conn-server` recognizes both 40-char lowercase
+/// hex commit SHAs and semver releases (`0.7.3`, `1.0.0-rc.1`); other tools use [`is_release`].
+fn is_release_for(tool: &str, name: &str) -> bool {
+    if tool == station::DIR_NAME {
+        station::is_station_id(name)
+    } else {
+        is_release(name)
+    }
+}
+
 /// The entries of a tool folder, by kind. Never follows a link.
 #[derive(Default)]
 struct Entries {
     /// Minor links (`8.5`) and the sibling each points at.
     minor_links: BTreeMap<String, Option<String>>,
-    /// Version folders (`8.5.13`).
+    /// Version folders (`8.5.13`, or commit SHA / semver for `conn-server`).
     releases: BTreeSet<String>,
     /// `current`'s sibling target, when `current` is a link.
     current: Option<String>,
 }
 
-fn read_entries(dir: &Path) -> Option<Entries> {
+fn read_entries(dir: &Path, tool: &str) -> Option<Entries> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
@@ -762,7 +870,7 @@ fn read_entries(dir: &Path) -> Option<Entries> {
             } else if orbit_proto::runtimes::is_minor(&name) {
                 out.minor_links.insert(name, sibling_target(&path));
             }
-        } else if meta.is_dir() && is_release(&name) {
+        } else if meta.is_dir() && is_release_for(tool, &name) {
             out.releases.insert(name);
         }
     }
@@ -802,11 +910,12 @@ fn remove_tree(path: &Path) -> bool {
 /// folder that is no version are never touched.
 fn prune_tool(
     dir: &Path,
+    tool: &str,
     desired: &BTreeMap<String, String>,
     refs: &BTreeSet<String>,
     extra: &BTreeSet<String>,
 ) -> bool {
-    let Some(entries) = read_entries(dir) else {
+    let Some(entries) = read_entries(dir, tool) else {
         return false;
     };
     let mut keep_links: BTreeSet<&String> = desired.keys().collect();
@@ -921,6 +1030,9 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
 
     let none = BTreeSet::new();
     let single = |version: &str| BTreeMap::from([(String::new(), version.to_owned())]);
+    // On a co-located app-prod host where `keep.conn_server` is `None`, `prune_tool` still
+    // preserves `conn-server/current` (and its target) plus every running process ref in `/proc`.
+    let conn_server_desired = keep.conn_server.as_deref().map(single).unwrap_or_default();
     for (tool, desired, extra) in [
         ("php", keep.php.clone(), &none),
         ("bun", keep.bun.clone(), &none),
@@ -932,8 +1044,9 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         ("codex", single(&keep.codex), &none),
         ("agy", single(&keep.agy), &none),
         ("grok", single(&keep.grok), &none),
+        (station::DIR_NAME, conn_server_desired, &none),
     ] {
-        changed |= prune_tool(&root.join(tool), &desired, &refs.tool(tool), extra);
+        changed |= prune_tool(&root.join(tool), tool, &desired, &refs.tool(tool), extra);
     }
     changed
 }
@@ -1037,6 +1150,28 @@ pub(super) fn vp_home_use(root: &Path, id: &str, inspect: &Inspect) -> Option<St
     refs.vp_home_ids
         .contains(id)
         .then(|| "a running process or container names it".into())
+}
+
+/// Best-effort post-reconciliation runtime prune pass after idle containers restart onto a new
+/// Station release, so unreferenced `<old_id>` directories are reclaimed promptly. Acquires the
+/// node role lock so it never races with a concurrent role operation.
+pub(crate) fn prune_after_reconcile(s: &Settings) {
+    let _lock = match crate::executor::role::lock(s) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::warn!(%error, "skipping post-reconcile runtime prune: role lock unavailable");
+            return;
+        }
+    };
+    let effective = s.effective();
+    let keep = Layout::of_dev(&effective.runtimes(), effective.station.as_ref());
+    if let Err(error) = prune(
+        Path::new(&root(&effective)),
+        Path::new(&cache(&effective)),
+        &keep,
+    ) {
+        tracing::warn!(%error, "post-reconcile runtime prune failed");
+    }
 }
 
 /// Best-effort pruning of what the runtime folder no longer serves: minor links and patches of minors the node no

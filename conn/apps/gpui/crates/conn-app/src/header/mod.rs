@@ -124,23 +124,54 @@ pub(crate) fn render_chat_header(
     if !layout.sidebar_open {
         left_group = left_group.child(
             div()
-                .id("header-open-sidebar")
-                .a11y_button("header.open-sidebar", "Show sidebar")
-                .aria_keyshortcuts("Meta+B")
                 .flex()
+                .flex_row()
                 .items_center()
-                .justify_center()
-                .size(px(HEADER_CONTROL_BTN_PX))
+                .gap(px(4.0))
                 .flex_shrink_0()
-                .rounded(px(SIDEBAR_TOGGLE_RADIUS_PX))
-                .cursor_pointer()
-                .hover(move |s| s.bg(sidebar_hover_bg))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(|app, _event, _window, cx| {
-                    app.toggle_sidebar(cx);
-                }))
-                .conn_tooltip("Show sidebar (⌘B)", tokens)
-                .child(icons::chrome(IconName::PanelLeft, muted)),
+                .child(
+                    div()
+                        .id("header-open-sidebar")
+                        .test_support()
+                        .a11y_button("header.open-sidebar", "Show sidebar")
+                        .aria_keyshortcuts("Meta+B")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(HEADER_CONTROL_BTN_PX))
+                        .flex_shrink_0()
+                        .rounded(px(SIDEBAR_TOGGLE_RADIUS_PX))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(sidebar_hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|app, _event, _window, cx| {
+                            app.toggle_sidebar(cx);
+                        }))
+                        .conn_tooltip("Show sidebar (⌘B)", tokens)
+                        .child(icons::chrome(IconName::PanelLeft, muted)),
+                )
+                .child(
+                    div()
+                        .id("header-open-settings")
+                        .test_support()
+                        .a11y_button("header.settings", "Open settings")
+                        .aria_keyshortcuts("Meta+,")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(HEADER_CONTROL_BTN_PX))
+                        .flex_shrink_0()
+                        .rounded(px(SIDEBAR_TOGGLE_RADIUS_PX))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(sidebar_hover_bg))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|app, _event, window, cx| {
+                            app.dismiss_thread_hover(cx);
+                            app.open_settings(window, cx);
+                        }))
+                        .conn_tooltip("Settings (⌘,)", tokens)
+                        .child(icons::chrome(IconName::Settings, muted)),
+                ),
         );
     }
 
@@ -445,9 +476,9 @@ pub(crate) fn render_chat_header(
         .child(right_group)
 }
 
-/// Renders a `28px` ghost toggle button matching Conn's `Toggle variant="ghost" size="sm"`
-/// inside `[data-chat-header]` (`--control-radius: 9999px`, transparent rest,
-/// `shell_highlight` hover, icon at `foreground @ 80%`).
+/// Renders a `28px` ghost toggle button inside the `44px` chat header using the unified
+/// `8px` shell-header corner radius (`SIDEBAR_TOGGLE_RADIUS_PX`), transparent rest,
+/// `shell_highlight` hover, and icon at `foreground @ 80%`.
 fn header_ghost_toggle(
     id: impl Into<gpui_kit::ElementId>,
     icon_path: &'static str,
@@ -469,7 +500,7 @@ fn header_ghost_toggle(
         .justify_center()
         .size(px(HEADER_CONTROL_BTN_PX))
         .flex_shrink_0()
-        .rounded(px(9999.0))
+        .rounded(px(SIDEBAR_TOGGLE_RADIUS_PX))
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

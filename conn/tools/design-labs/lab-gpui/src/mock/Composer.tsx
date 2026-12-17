@@ -141,24 +141,29 @@ export function Composer({
   abovePrompt,
   belowPrompt,
   onSend,
+  onStop,
   attachments,
   agentSmoke,
   running = false,
   editing,
+  defaultDraft,
 }: {
   abovePrompt?: ReactNode;
   /** Tucked under the composer's bottom edge, like the queue tray above it (the goal). */
   belowPrompt?: ReactNode;
   onSend: (text: string, followUp: string) => void;
+  onStop?: (() => void) | undefined;
   attachments?: ReactNode;
   agentSmoke: boolean;
   /** A turn runs: the send button queues or steers (`resolve_primary_action`). */
   running?: boolean;
   /** A queued message being edited: its text fills the prompt, and sending updates it. */
   editing?: { id: string; text: string } | undefined;
+  /** Initial draft when the composer mounts (and `editing` is absent). */
+  defaultDraft?: string | undefined;
 }) {
   // Editing a queued message moves its text into the prompt; the page re-keys the composer for it.
-  const [draft, setDraft] = useState(editing?.text ?? "");
+  const [draft, setDraft] = useState(editing?.text ?? defaultDraft ?? "");
   const [speed, setSpeed] = useState(agentSmoke ? "Standard" : "Fast");
   // A follow-up queues behind the running turn unless Steer is chosen.
   const [followup, setFollowup] = useState("Queue");
@@ -271,7 +276,13 @@ export function Composer({
             <Icon name="microphone" />
           </span>
           {running && !editing && !draft.trim() && !attachments ? (
-            <Tool label="Stop generation" data-stop="" icon="stop" data-tip="Interrupt" />
+            <Tool
+              label="Stop generation"
+              data-stop=""
+              icon="stop"
+              data-tip="Interrupt"
+              onClick={onStop}
+            />
           ) : (
             <Tool
               label={

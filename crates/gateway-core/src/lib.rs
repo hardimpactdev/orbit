@@ -54,6 +54,7 @@ pub mod realtime;
 pub mod redact;
 pub mod release_alerts;
 pub mod release_assets;
+pub mod release_storage;
 pub mod scaleset_macos;
 pub mod secret;
 pub mod split_services;
