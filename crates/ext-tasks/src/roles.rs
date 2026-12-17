@@ -280,24 +280,23 @@ pub(crate) fn role(segment: &str) -> HostResult<Role> {
 /// the task lock. An identical selection answers its current record unchanged; any other change needs the current
 /// revision, so a stale edit never overwrites a newer one.
 ///
-/// A task whose Instance runs under a requested `allowed_models` refuses a model outside it
-/// (`tasks.model_not_allowed`); otherwise the Instance's model guard is rewritten for the new role models.
+/// A task whose Instance runs under a fixed allowlist (a requested `allowed_models`, or a guard of unknown origin)
+/// refuses a model outside it (`tasks.model_not_allowed`). The guard itself is reconciled with the next relay request.
 pub(crate) async fn set(
     host: &dyn Host,
     task: i64,
     role: Role,
     input: SetInput,
 ) -> HostResult<Value> {
-    let (value, project) = tasks::transaction(async {
-        let (value, project, changed) = save(task, role, input).await?;
+    crate::lifecycle::policy_allows(host, task, &input.selection.model).await?;
+    tasks::transaction(async {
+        let (value, _, changed) = save(task, role, input).await?;
         if changed {
             tasks::publish(tasks::UPDATED, task).await?;
         }
-        Ok((value, project))
+        Ok(value)
     })
-    .await?;
-    crate::lifecycle::reapply_policy(host, task, project).await?;
-    Ok(value)
+    .await
 }
 
 /// Stores the selection in the caller's transaction. Returns its record, the task's Project and whether it changed.
@@ -322,7 +321,6 @@ pub(crate) async fn save(task: i64, role: Role, input: SetInput) -> HostResult<(
         {
             return Ok((view(task, role, current), row.project_id, false));
         }
-        crate::lifecycle::policy_allows(task, &input.selection.model).await?;
         let revision = current.as_ref().map_or(0, |c| c.revision);
         if input.expected_revision != revision {
             return Err(Refusal::conflict(
@@ -468,73 +466,126 @@ pub(crate) async fn set_project(project: i64, value: &Value) -> HostResult<()> {
 
 // ---- The freeze point: one relay request's selection ----
 
+/// What became of a relay request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnState {
+    /// Sent; the Station's answer is not known (no reply yet, a lost acknowledgement or a transport failure).
+    Pending,
+    /// The Station accepted it.
+    Accepted,
+    /// The Station positively refused its model or effort, or the task Instance's guard did; a new choice may
+    /// correct it.
+    Refused,
+}
+
+impl TurnState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Accepted => "accepted",
+            Self::Refused => "refused",
+        }
+    }
+
+    fn parse(word: &str) -> HostResult<Self> {
+        match word {
+            "pending" => Ok(Self::Pending),
+            "accepted" => Ok(Self::Accepted),
+            "refused" => Ok(Self::Refused),
+            _ => Err(crate::workflow::store::invalid_record(
+                "unknown task turn state",
+            )),
+        }
+    }
+}
+
 /// The selection a relay request froze, and the target that carries it.
 ///
-/// - A replay of a request the Station accepted keeps its recorded selection.
-/// - Otherwise the role's effective selection applies. An agent without a conversation launches with it (and its
-///   launch selection follows, since no turn ran on it). An agent with a conversation gets `Configure` when the
-///   selection differs from the one its latest accepted turn ran, else `Existing`. An attempt the Station refused
-///   never counts as a switch.
+/// - The first request records the role's effective selection. From then on the request is frozen: a replay of a
+///   pending request (its answer was lost) or an accepted one sends exactly that selection again, whatever changed
+///   since. Only a request that was positively refused takes the role's current selection, so a new choice corrects
+///   it.
+/// - An agent without a conversation launches with the selection (and its launch selection follows, since no turn
+///   ran on it). An agent with a conversation gets `Configure` when the selection differs from the one its latest
+///   accepted turn ran, else `Existing`. A pending or refused request never counts as a switch.
+/// - Every record belongs to its agent: another task's request with the same ID is a different request.
 pub(crate) async fn freeze(
     task: i64,
     project: i64,
     agent: &crate::workflow::Agent,
     title: String,
     request_id: Uuid,
-) -> HostResult<TaskTurnTarget> {
-    let recorded = turn(request_id).await?;
-    let selection = match recorded {
-        Some((selection, true)) => selection,
-        _ => effective(task, project, agent.role()).await?.0,
+) -> HostResult<(TaskTurnTarget, Selection)> {
+    let selection = match turn(agent.id, request_id).await? {
+        Some((selection, TurnState::Pending | TurnState::Accepted)) => selection,
+        Some((_, TurnState::Refused)) => {
+            let selection = effective(task, project, agent.role()).await?.0;
+            sql("UPDATE task_agent_turns SET provider = ?3, model = ?4, effort = ?5, state = 'pending'
+                 WHERE agent_id = ?1 AND request_id = ?2 AND state = 'refused'")?
+            .bind(agent.id)
+            .bind(request_id.to_string())
+            .bind(&selection.provider)
+            .bind(&selection.model)
+            .bind(selection.effort.as_deref())
+            .statement()
+            .await
+            .map_err(crate::database_error)?;
+            selection
+        }
+        None => {
+            let selection = effective(task, project, agent.role()).await?.0;
+            sql("INSERT INTO task_agent_turns (agent_id, request_id, provider, model, effort, state, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)")?
+            .bind(agent.id)
+            .bind(request_id.to_string())
+            .bind(&selection.provider)
+            .bind(&selection.model)
+            .bind(selection.effort.as_deref())
+            .bind(ts(Utc::now()))
+            .statement()
+            .await
+            .map_err(crate::database_error)?;
+            selection
+        }
     };
-    let now = ts(Utc::now());
-    sql("INSERT INTO task_agent_turns (agent_id, request_id, provider, model, effort, accepted, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
-         ON CONFLICT (request_id) DO UPDATE SET provider = excluded.provider, model = excluded.model,
-            effort = excluded.effort
-         WHERE task_agent_turns.accepted = 0")?
-    .bind(agent.id)
-    .bind(request_id.to_string())
-    .bind(&selection.provider)
-    .bind(&selection.model)
-    .bind(selection.effort.as_deref())
-    .bind(&now)
-    .statement()
-    .await
-    .map_err(crate::database_error)?;
     let Some(thread_id) = agent.conversation_id.clone() else {
         crate::workflow::store::relaunch_selection(agent.id, &selection).await?;
-        return Ok(TaskTurnTarget::New {
+        let target = TaskTurnTarget::New {
             title: format!("{} · {title}", agent.role().label()),
             model: selection.turn_model(),
-        });
+        };
+        return Ok((target, selection));
     };
     let running = match last_accepted(agent.id, request_id).await? {
         Some(s) => s,
         None => agent.launch_selection(),
     };
-    Ok(if running == selection {
+    let target = if running == selection {
         TaskTurnTarget::Existing { thread_id }
     } else {
         TaskTurnTarget::Configure {
             thread_id,
             model: selection.turn_model(),
         }
-    })
+    };
+    Ok((target, selection))
 }
 
-/// Marks a relay request accepted: its selection is now the one the agent's thread runs.
-pub(crate) async fn accepted(request_id: Uuid) -> HostResult<()> {
-    sql("UPDATE task_agent_turns SET accepted = 1 WHERE request_id = ?1")?
+/// Records what became of an agent's relay request. An accepted request stays accepted.
+pub(crate) async fn settle(agent: i64, request_id: Uuid, state: TurnState) -> HostResult<()> {
+    sql("UPDATE task_agent_turns SET state = ?3 WHERE agent_id = ?1 AND request_id = ?2 AND state <> 'accepted'")?
+        .bind(agent)
         .bind(request_id.to_string())
+        .bind(state.as_str())
         .statement()
         .await
         .map_err(crate::database_error)?;
     Ok(())
 }
 
-async fn turn(request_id: Uuid) -> HostResult<Option<(Selection, bool)>> {
-    sql("SELECT provider, model, effort, accepted FROM task_agent_turns WHERE request_id = ?1")?
+async fn turn(agent: i64, request_id: Uuid) -> HostResult<Option<(Selection, TurnState)>> {
+    sql("SELECT provider, model, effort, state FROM task_agent_turns WHERE agent_id = ?1 AND request_id = ?2")?
+        .bind(agent)
         .bind(request_id.to_string())
         .select_one()
         .await
@@ -542,7 +593,7 @@ async fn turn(request_id: Uuid) -> HostResult<Option<(Selection, bool)>> {
         .map(|row| {
             Ok((
                 Selection::from_row(&row, 0)?,
-                row.try_get::<i64>(3).map_err(crate::database_error)? != 0,
+                TurnState::parse(&row.try_get::<String>(3).map_err(crate::database_error)?)?,
             ))
         })
         .transpose()
@@ -550,7 +601,7 @@ async fn turn(request_id: Uuid) -> HostResult<Option<(Selection, bool)>> {
 
 async fn last_accepted(agent: i64, except: Uuid) -> HostResult<Option<Selection>> {
     sql("SELECT provider, model, effort FROM task_agent_turns
-         WHERE agent_id = ?1 AND accepted = 1 AND request_id <> ?2 ORDER BY id DESC LIMIT 1")?
+         WHERE agent_id = ?1 AND state = 'accepted' AND request_id <> ?2 ORDER BY id DESC LIMIT 1")?
     .bind(agent)
     .bind(except.to_string())
     .select_one()
@@ -562,7 +613,7 @@ async fn last_accepted(agent: i64, except: Uuid) -> HostResult<Option<Selection>
 
 /// Each relay request's frozen selection for an agent, oldest first, as `task:agent:list` shows it.
 pub(crate) async fn turns(agent: i64) -> HostResult<Vec<Value>> {
-    sql("SELECT provider, model, effort, accepted, created_at FROM task_agent_turns WHERE agent_id = ?1 ORDER BY id")?
+    sql("SELECT provider, model, effort, state, created_at FROM task_agent_turns WHERE agent_id = ?1 ORDER BY id")?
         .bind(agent)
         .select()
         .await
@@ -572,8 +623,8 @@ pub(crate) async fn turns(agent: i64) -> HostResult<Vec<Value>> {
             let mut value = Selection::from_row(row, 0)?.view();
             let map = value.as_object_mut().expect("selection view is an object");
             map.insert(
-                "accepted".into(),
-                json!(row.try_get::<i64>(3).map_err(crate::database_error)? != 0),
+                "state".into(),
+                json!(row.try_get::<String>(3).map_err(crate::database_error)?),
             );
             map.insert(
                 "created_at".into(),

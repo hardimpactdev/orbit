@@ -1252,6 +1252,24 @@ async fn freeze(task: i64, agent: i64, request: Uuid) -> TaskTurnTarget {
     crate::roles::freeze(task, 1, &agent, "Fix checkout".into(), request)
         .await
         .unwrap()
+        .0
+}
+
+async fn settle(agent: i64, request: Uuid, state: crate::roles::TurnState) {
+    crate::roles::settle(agent, request, state).await.unwrap();
+}
+
+async fn accept_thread(agent: i64, thread: &str) {
+    store::accept(
+        agent,
+        &AcceptedTaskTurn {
+            environment_id: "env".into(),
+            thread_id: thread.into(),
+            run_id: format!("run-{thread}"),
+        },
+    )
+    .await
+    .unwrap();
 }
 
 /// Without a task override or Project default, a role runs the former fixed profile: the base behavior.
@@ -1324,9 +1342,11 @@ async fn a_task_override_beats_the_project_default_on_the_next_request(_app: App
 }
 
 /// A change after turn one reconfigures the existing thread on the next request only. The earlier turn keeps its
-/// recorded selection, a refused reconfigure is sent again, and a replay of an accepted request keeps its selection.
+/// recorded selection, a refused reconfigure is corrected and sent again, and a replay of an accepted request is the
+/// identical request.
 #[laravel::test(app = app)]
 async fn a_change_after_turn_one_reconfigures_only_the_next_request(_app: Application) {
+    use crate::roles::TurnState::{Accepted, Refused};
     project().await;
     let id = running_task("After turn one").await;
     let agent = store::agent_for(id, id, Role::Implementer, AgentScope::PerTaskGroup)
@@ -1337,17 +1357,8 @@ async fn a_change_after_turn_one_reconfigures_only_the_next_request(_app: Applic
         freeze(id, agent, first).await,
         TaskTurnTarget::New { .. }
     ));
-    store::accept(
-        agent,
-        &AcceptedTaskTurn {
-            environment_id: "env".into(),
-            thread_id: "thread-1".into(),
-            run_id: "run-1".into(),
-        },
-    )
-    .await
-    .unwrap();
-    crate::roles::accepted(first).await.unwrap();
+    accept_thread(agent, "thread-1").await;
+    settle(agent, first, Accepted).await;
     // Unchanged: the thread keeps running as it is.
     assert_eq!(
         freeze(id, agent, Uuid::new_v4()).await,
@@ -1362,26 +1373,35 @@ async fn a_change_after_turn_one_reconfigures_only_the_next_request(_app: Applic
         json!({"provider_instance_id": "codex-work", "model": "gpt-6.2-sol", "effort": "xhigh", "expected_revision": 0}),
     )
     .await;
-    let configure = TaskTurnTarget::Configure {
+    let sol = TaskTurnTarget::Configure {
         thread_id: "thread-1".into(),
         model: turn_model("codex-work", "gpt-6.2-sol", Some("xhigh")),
     };
-    // The Station refuses the first attempt: it stays unaccepted, so the next request configures again.
-    let refused = Uuid::new_v4();
-    assert_eq!(freeze(id, agent, refused).await, configure);
-    assert_eq!(freeze(id, agent, Uuid::new_v4()).await, configure);
-    let second = Uuid::new_v4();
-    assert_eq!(freeze(id, agent, second).await, configure);
-    crate::roles::accepted(second).await.unwrap();
+    // The Station refuses the attempt; a new choice corrects the same request, which configures again.
+    let request = Uuid::new_v4();
+    assert_eq!(freeze(id, agent, request).await, sol);
+    settle(agent, request, Refused).await;
+    set_role(
+        id,
+        Role::Implementer,
+        json!({"provider_instance_id": "codex-work", "model": "gpt-6.2-astra", "effort": "high", "expected_revision": 1}),
+    )
+    .await;
+    let astra = TaskTurnTarget::Configure {
+        thread_id: "thread-1".into(),
+        model: turn_model("codex-work", "gpt-6.2-astra", Some("high")),
+    };
+    assert_eq!(freeze(id, agent, request).await, astra);
+    settle(agent, request, Accepted).await;
 
     // A later change does not rewrite the accepted request: its replay is the identical request.
     set_role(
         id,
         Role::Implementer,
-        json!({"provider_instance_id": "claudeAgent", "model": "claude-sonnet-5-5", "expected_revision": 1}),
+        json!({"provider_instance_id": "claudeAgent", "model": "claude-sonnet-5-5", "expected_revision": 2}),
     )
     .await;
-    assert_eq!(freeze(id, agent, second).await, configure);
+    assert_eq!(freeze(id, agent, request).await, astra);
     assert_eq!(
         freeze(id, agent, Uuid::new_v4()).await,
         TaskTurnTarget::Configure {
@@ -1393,16 +1413,97 @@ async fn a_change_after_turn_one_reconfigures_only_the_next_request(_app: Applic
     let turns = crate::roles::turns(agent).await.unwrap();
     assert_eq!(turns[0]["model"], "claude-opus-5-5");
     assert_eq!(turns[0]["effort"], "medium");
-    assert_eq!(turns[0]["accepted"], true);
+    assert_eq!(turns[0]["state"], "accepted");
     assert!(
         turns
             .iter()
-            .any(|t| t["model"] == "gpt-6.2-sol" && t["accepted"] == true)
+            .any(|t| t["model"] == "gpt-6.2-astra" && t["state"] == "accepted")
     );
+    assert!(turns.iter().all(|t| t["model"] != "gpt-6.2-sol"));
     // The thread's launch selection is never rewritten.
     assert_eq!(
         store::agent(agent).await.unwrap().launch_selection(),
         selection("claudeAgent", "claude-opus-5-5", Some("medium"))
+    );
+}
+
+/// A request whose answer was lost stays frozen: after the assignment changes from A to B, its replay sends A again
+/// and its record keeps A. Only a positive refusal lets B correct it.
+#[laravel::test(app = app)]
+async fn a_lost_acknowledgement_replays_its_frozen_selection(_app: Application) {
+    project().await;
+    let id = running_task("Lost ack").await;
+    let agent = store::agent_for(id, id, Role::Reviewer, AgentScope::PerTaskGroup)
+        .await
+        .unwrap();
+    set_role(
+        id,
+        Role::Reviewer,
+        json!({"provider_instance_id": "codex", "model": "gpt-a", "effort": "high", "expected_revision": 0}),
+    )
+    .await;
+    let lost = Uuid::new_v4();
+    let a = TaskTurnTarget::New {
+        title: "Reviewer agent · Fix checkout".into(),
+        model: turn_model("codex", "gpt-a", Some("high")),
+    };
+    assert_eq!(freeze(id, agent, lost).await, a);
+    // No settle: the reply was lost. The assignment changes to B.
+    set_role(
+        id,
+        Role::Reviewer,
+        json!({"provider_instance_id": "codex", "model": "gpt-b", "expected_revision": 1}),
+    )
+    .await;
+    assert_eq!(freeze(id, agent, lost).await, a);
+    let turns = crate::roles::turns(agent).await.unwrap();
+    assert_eq!(turns.len(), 1);
+    assert_eq!(turns[0]["model"], "gpt-a");
+    assert_eq!(turns[0]["state"], "pending");
+    // The launch selection still follows the frozen request while no thread exists.
+    assert_eq!(
+        store::agent(agent).await.unwrap().launch_selection(),
+        selection("codex", "gpt-a", Some("high"))
+    );
+}
+
+/// Two tasks that reuse one request ID keep separate records: neither sees the other's model or acceptance.
+#[laravel::test(app = app)]
+async fn a_request_id_is_scoped_to_its_agent(_app: Application) {
+    project().await;
+    let first = running_task("First").await;
+    let second = running_task("Second").await;
+    let a = store::agent_for(first, first, Role::Implementer, AgentScope::PerTaskGroup)
+        .await
+        .unwrap();
+    let b = store::agent_for(second, second, Role::Implementer, AgentScope::PerTaskGroup)
+        .await
+        .unwrap();
+    set_role(
+        first,
+        Role::Implementer,
+        json!({"provider_instance_id": "codex", "model": "gpt-first", "expected_revision": 0}),
+    )
+    .await;
+    let shared = Uuid::new_v4();
+    assert!(
+        matches!(freeze(first, a, shared).await, TaskTurnTarget::New { model, .. } if model.model == "gpt-first")
+    );
+    settle(a, shared, crate::roles::TurnState::Accepted).await;
+    assert_eq!(
+        freeze(second, b, shared).await,
+        TaskTurnTarget::New {
+            title: "Implementer agent · Fix checkout".into(),
+            model: turn_model("claudeAgent", "claude-opus-5-5", Some("medium")),
+        }
+    );
+    let second_turns = crate::roles::turns(b).await.unwrap();
+    assert_eq!(second_turns.len(), 1);
+    assert_eq!(second_turns[0]["model"], "claude-opus-5-5");
+    assert_eq!(second_turns[0]["state"], "pending");
+    assert_eq!(
+        crate::roles::turns(a).await.unwrap()[0]["state"],
+        "accepted"
     );
 }
 

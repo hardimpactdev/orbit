@@ -21035,14 +21035,14 @@
                           },
                           "turns": {
                             "type": "array",
-                            "description": "The selection each relay request to this agent froze, oldest first. A request the Station refused stays with `accepted` false. Never rewritten by a later change.",
+                            "description": "The selection each relay request to this agent froze, oldest first. A request is frozen once sent: its replay sends the same selection. Only a request the Station or the task Instance's model guard refused (`refused`) takes the role's next choice. Never rewritten by a later change.",
                             "items": {
                               "type": "object",
                               "required": [
                                 "provider_instance_id",
                                 "model",
                                 "effort",
-                                "accepted",
+                                "state",
                                 "created_at"
                               ],
                               "properties": {
@@ -21058,8 +21058,14 @@
                                     "null"
                                   ]
                                 },
-                                "accepted": {
-                                  "type": "boolean"
+                                "state": {
+                                  "type": "string",
+                                  "enum": [
+                                    "pending",
+                                    "accepted",
+                                    "refused"
+                                  ],
+                                  "description": "`pending`: sent, the answer is not known yet or was lost. `accepted`: the Station accepted it. `refused`: the Station refused its model or effort, or the task Instance's model guard did."
                                 },
                                 "created_at": {
                                   "type": "string"
@@ -21701,7 +21707,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Stores the provider instance, model and optional effort a top-level task's role runs. The role's next relay request uses it: a new agent launches with it, and an agent with a conversation is reconfigured before its next prompt. Earlier turns keep the selection they ran. Allowed until the task ends, also after the first turn. An identical selection answers its current record unchanged; any other change needs the current `expected_revision`. Hub does not check what the Station offers: an unavailable model or effort fails that turn with `turn_failed` attention (`model_refused` or `effort_refused`), with no fallback.",
+        "description": "Stores the provider instance, model and optional effort a top-level task's role runs. The role's next relay request uses it: a new agent launches with it, and an agent with a conversation is reconfigured before its next prompt. A request already sent keeps the selection it was sent with, also when it is replayed; earlier turns keep the selection they ran. Allowed until the task ends, also after the first turn. An identical selection answers its current record unchanged; any other change needs the current `expected_revision`. The call does not change the task Instance's model guard: the next relay request lets the guard take the new model. Hub does not check what the Station offers: an unavailable model or effort fails that turn with `turn_failed` attention (`model_refused` or `effort_refused`), with no fallback.",
         "requestBody": {
           "required": true,
           "content": {
@@ -21785,7 +21791,7 @@
             }
           },
           "422": {
-            "description": "Invalid fields (`validation_failed`), or the task started with `allowed_models` that do not include the model (`tasks.model_not_allowed`).",
+            "description": "Invalid fields (`validation_failed`), or the task Instance's model guard has a fixed allowlist without the model (`tasks.model_not_allowed`): the task started with `allowed_models`, or its guard was written before its origin was recorded.",
             "content": {
               "application/json": {
                 "schema": {

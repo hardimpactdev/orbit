@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use axum::{body::Bytes, response::Response};
 use laravel::container::Inject;
 use orbit_ai_forwarder::{GuardStore, TaskGuard, TaskGuardDecision, TaskGuardRequest};
@@ -76,6 +78,52 @@ impl TaskPolicy {
     pub async fn apply(self, host: &dyn Host, id: i64) -> HostResult<()> {
         let _lock = host.lock(super::SLUG, &lock_key(id)).await?;
         write(host, id, self.0).await
+    }
+
+    /// The live guard's allowed models, or `None` when the Instance has no guard.
+    ///
+    /// # Errors
+    ///
+    /// Refuses when the guard store cannot be read.
+    pub async fn allowed(host: &dyn Host, id: i64) -> HostResult<Option<BTreeSet<String>>> {
+        if !marked(host, id).await? {
+            return Ok(None);
+        }
+        let store = GuardStore::open(host.nats()?, host.subject_prefix())
+            .await
+            .map_err(|_| unavailable())?;
+        Ok(store
+            .read_task(id)
+            .await
+            .map_err(|_| unavailable())?
+            .map(|guard| guard.allowed_models))
+    }
+
+    /// Adds `model` to the live guard's allowlist, keeping its request limit and its request count. An Instance without
+    /// a guard, or a guard that already allows the model, is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// Refuses when the guard store cannot be read or written; a marked Instance whose guard is missing is refused, so
+    /// the caller never runs unguarded.
+    pub async fn allow(host: &dyn Host, id: i64, model: &str) -> HostResult<()> {
+        let _lock = host.lock(super::SLUG, &lock_key(id)).await?;
+        if !marked(host, id).await? {
+            return Ok(());
+        }
+        let store = GuardStore::open(host.nats()?, host.subject_prefix())
+            .await
+            .map_err(|_| unavailable())?;
+        let mut guard = store
+            .read_task(id)
+            .await
+            .map_err(|_| unavailable())?
+            .ok_or_else(unavailable)?;
+        if guard.allowed_models.contains(model) {
+            return Ok(());
+        }
+        guard.allowed_models.insert(model.to_owned());
+        write(host, id, guard).await
     }
 
     /// Whether the Instance has a task guard: one was written and not yet removed.

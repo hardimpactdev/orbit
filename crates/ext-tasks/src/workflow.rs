@@ -1311,7 +1311,7 @@ fn dispatch_inner<'a>(
             let agent = store::agent(agent_id).await?;
             let work = tasks::find(workflow.work).await?;
             let project = tasks::find(task).await?.project_id;
-            let target = tasks::transaction(crate::roles::freeze(
+            let (target, frozen) = tasks::transaction(crate::roles::freeze(
                 task,
                 project,
                 &agent,
@@ -1319,7 +1319,10 @@ fn dispatch_inner<'a>(
                 request_id,
             ))
             .await?;
-            let accepted = relay::turn(host, task, request_id, target, text).await;
+            let accepted = match crate::lifecycle::allow_dispatch(host, task, &frozen.model).await {
+                Ok(()) => relay::turn(host, task, request_id, target, text).await,
+                Err(refusal) => Err(refusal),
+            };
             match accepted {
                 Err(error) => {
                     let generic = if conflict_round {
@@ -1329,10 +1332,20 @@ fn dispatch_inner<'a>(
                     } else {
                         "Conn did not acknowledge the interactive follow-up prompt. Replay task:turn with the same request_id and prompt to reconcile it."
                     };
-                    let refused = conn_refusal(&error);
+                    let refused = conn_refusal(&error).or_else(|| guard_refusal(&error));
                     let message = refused.as_deref().unwrap_or(generic);
                     tasks::transaction(async {
                         tracing::warn!(task, code = error.code, "Could not start task agent turn");
+                        // Only a positive refusal of the selection may be corrected by a new choice; any other
+                        // failure leaves the request pending, frozen for its replay.
+                        if refused.is_some() {
+                            crate::roles::settle(
+                                agent_id,
+                                request_id,
+                                crate::roles::TurnState::Refused,
+                            )
+                            .await?;
+                        }
                         store::state(agent_id, AgentState::Failed).await?;
                         tasks_store::flag(
                             task,
@@ -1387,7 +1400,7 @@ fn dispatch_inner<'a>(
                         }
                     }
                     store::accept(agent_id, &accepted).await?;
-                    crate::roles::accepted(request_id).await?;
+                    crate::roles::settle(agent_id, request_id, crate::roles::TurnState::Accepted).await?;
                     tasks_store::clear(task, Utc::now()).await?;
                     store::save(task, &workflow).await?;
 
@@ -1759,6 +1772,13 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
 
 /// The longest Conn Server refusal text shown, in UTF-8 bytes, counted before the code is added.
 const MAX_CONN_REFUSAL: usize = 512;
+
+/// The `turn_failed` attention message for a model the task Instance's guard does not allow: `model_not_allowed`, one
+/// space and the Gateway's text.
+fn guard_refusal(refusal: &Refusal) -> Option<String> {
+    (refusal.code == "tasks.model_not_allowed")
+        .then(|| format!("model_not_allowed {}", refusal.message))
+}
 
 /// The `turn_failed` attention message for the Conn Server's model or effort refusal: its short
 /// code (`model_refused` or `effort_refused`), one space and its text, unchanged. Only the exact

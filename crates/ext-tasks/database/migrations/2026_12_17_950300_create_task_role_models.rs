@@ -28,15 +28,16 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
         "CREATE TABLE task_agent_turns (
             id         INTEGER PRIMARY KEY,
             agent_id   INTEGER NOT NULL REFERENCES task_agents (id) ON DELETE CASCADE,
-            request_id TEXT NOT NULL UNIQUE,
+            request_id TEXT NOT NULL,
             provider   TEXT NOT NULL,
             model      TEXT NOT NULL,
             effort     TEXT,
-            accepted   INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
+            state      TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            UNIQUE (agent_id, request_id)
         )",
-        "CREATE INDEX task_agent_turns_agent ON task_agent_turns (agent_id, id)",
-        // The requested start policy the task Instance's model guard was written from; NULL is the default policy.
+        // Where the task Instance's model guard came from: 'default' (the role models), the requested start policy's
+        // JSON, or NULL when unknown (a task provisioned before this migration).
         "ALTER TABLE task_instances ADD COLUMN applied_policy TEXT",
     ] {
         tx.query(statement).statement().await?;

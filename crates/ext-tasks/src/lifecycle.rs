@@ -87,47 +87,99 @@ impl Start {
     }
 }
 
-/// Checks that the start policy the task's Instance runs under allows `model` for a role. A requested allowlist is
-/// never widened: a model outside it is refused. Without an Instance or a requested allowlist every model passes.
-pub(crate) async fn policy_allows(task: i64, model: &str) -> HostResult<()> {
-    let Some(start) = applied(task).await? else {
-        return Ok(());
-    };
-    match &start.allowed_models {
-        Some(models) if !models.iter().any(|m| m == model) => Err(Refusal::new(
-            422,
-            "tasks.model_not_allowed",
-            format!(
-                "The task started with allowed_models that do not include {model}. Choose one of its allowed models."
-            ),
-        )),
-        _ => Ok(()),
+/// Where the task Instance's model guard came from.
+enum Origin {
+    /// The role models, maybe with a requested request limit: a role's new model may join it.
+    Default,
+    /// A requested `allowed_models`: never widened.
+    Requested(Vec<String>),
+    /// Unknown (a task provisioned before origins were recorded): the live allowlist is kept as it is.
+    Unknown,
+}
+
+/// What `task_instances.applied_policy` holds for a guard written from the role models.
+const DEFAULT_ORIGIN: &str = "default";
+
+impl Start {
+    /// The recorded origin of the guard this start writes.
+    fn origin_text(&self) -> String {
+        match &self.allowed_models {
+            Some(_) => self.stored_text().unwrap_or_else(|| DEFAULT_ORIGIN.into()),
+            None => DEFAULT_ORIGIN.into(),
+        }
     }
 }
 
-/// Rewrites the task Instance's model guard for the task's current role models, keeping its requested policy and its
-/// request count. An Instance without a guard has none to rewrite.
-pub(crate) async fn reapply_policy(host: &dyn Host, task: i64, project: i64) -> HostResult<()> {
-    let Some(instance) = store::task_instance(task)
-        .await?
-        .and_then(|b| b.instance_id)
-    else {
-        return Ok(());
-    };
-    if !TaskPolicy::guarded(host, instance).await? {
-        return Ok(());
-    }
-    let start = applied(task).await?.unwrap_or_default();
-    let required = crate::roles::required_models(task, project).await?;
-    start.policy(&required)?.apply(host, instance).await
+async fn origin(task: i64) -> HostResult<Origin> {
+    Ok(match store::applied_policy(task).await?.as_deref() {
+        None => Origin::Unknown,
+        Some(DEFAULT_ORIGIN) => Origin::Default,
+        Some(text) => match Start::stored(text)?.allowed_models {
+            Some(models) => Origin::Requested(models),
+            None => Origin::Default,
+        },
+    })
 }
 
-async fn applied(task: i64) -> HostResult<Option<Start>> {
-    store::applied_policy(task)
+fn not_allowed(model: &str) -> Refusal {
+    Refusal::new(
+        422,
+        "tasks.model_not_allowed",
+        format!(
+            "The task Instance's model guard does not allow {model}, and its allowed models were set when the task started. Choose one of them."
+        ),
+    )
+}
+
+/// Whether a fixed allowlist (a requested one, or a live guard of unknown origin) rules `model` out. `None` when the
+/// task has no Instance or its guard may take the model.
+async fn fixed_refusal(
+    host: &dyn Host,
+    task: i64,
+    instance: i64,
+    model: &str,
+) -> HostResult<Option<Refusal>> {
+    Ok(match origin(task).await? {
+        Origin::Default => None,
+        Origin::Requested(models) => {
+            (!models.iter().any(|m| m == model)).then(|| not_allowed(model))
+        }
+        Origin::Unknown => TaskPolicy::allowed(host, instance)
+            .await?
+            .filter(|allowed| !allowed.contains(model))
+            .map(|_| not_allowed(model)),
+    })
+}
+
+async fn instance_of(task: i64) -> HostResult<Option<i64>> {
+    Ok(store::task_instance(task)
         .await?
-        .as_deref()
-        .map(Start::stored)
-        .transpose()
+        .and_then(|b| b.instance_id))
+}
+
+/// `task:model-set`'s check: a model outside a fixed allowlist is refused (`tasks.model_not_allowed`). It never writes
+/// the guard; the next relay request reconciles it ([`allow_dispatch`]).
+pub(crate) async fn policy_allows(host: &dyn Host, task: i64, model: &str) -> HostResult<()> {
+    let Some(instance) = instance_of(task).await? else {
+        return Ok(());
+    };
+    match fixed_refusal(host, task, instance, model).await? {
+        Some(refusal) => Err(refusal),
+        None => Ok(()),
+    }
+}
+
+/// Before a relay request: the guard must allow the request's frozen model. A guard from the role models takes it
+/// beside the models it already allows, so a turn still running keeps its own, with the same request limit and count.
+/// A fixed allowlist refuses it (`tasks.model_not_allowed`).
+pub(crate) async fn allow_dispatch(host: &dyn Host, task: i64, model: &str) -> HostResult<()> {
+    let Some(instance) = instance_of(task).await? else {
+        return Ok(());
+    };
+    if let Some(refusal) = fixed_refusal(host, task, instance, model).await? {
+        return Err(refusal);
+    }
+    TaskPolicy::allow(host, instance, model).await
 }
 
 async fn group(id: i64) -> HostResult<Row> {
@@ -687,7 +739,7 @@ async fn provision(
         {
             if let Some(policy) = policy {
                 policy.apply(&**host, instance).await?;
-                store::set_applied_policy(id, start.stored_text().as_deref()).await?;
+                store::set_applied_policy(id, Some(&start.origin_text())).await?;
             }
             return Ok(Provisioned::Instance(instance));
         }
@@ -837,10 +889,10 @@ async fn provision(
         None => start.policy(&required)?,
     };
     policy.apply(&**host, instance).await?;
-    let applied = start.stored_text();
+    let applied = start.origin_text();
     tasks::transaction(async {
         store::provisioned(id, instance, Utc::now()).await?;
-        store::set_applied_policy(id, applied.as_deref()).await?;
+        store::set_applied_policy(id, Some(&applied)).await?;
         clear_start_failed(id).await?;
         workflow::changed(id).await
     })
