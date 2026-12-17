@@ -20,6 +20,7 @@ every changed path to the surfaces it can affect, across both products:
 from __future__ import annotations
 
 from collections import defaultdict, deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import fnmatch
 import json
@@ -616,8 +617,21 @@ def cargo_metadata(root: Path, folder: str) -> dict:
     ).stdout)
 
 
+def load_all_metadata(root: Path) -> dict[str, dict]:
+    # Run the first workspace synchronously so `RUSTUP_AUTO_INSTALL=1` never races installing the
+    # shared Conn toolchain, then resolve the remaining workspaces concurrently.
+    first, rest = CONN_WORKSPACES[0], CONN_WORKSPACES[1:]
+    result = {first.key: cargo_metadata(root, first.dir)}
+    if rest:
+        with ThreadPoolExecutor(max_workers=len(rest)) as pool:
+            futures = {ws.key: pool.submit(cargo_metadata, root, ws.dir) for ws in rest}
+            for key, fut in futures.items():
+                result[key] = fut.result()
+    return result
+
+
 def load_graphs(root: Path) -> Graphs:
-    return Graphs({ws.key: cargo_metadata(root, ws.dir) for ws in CONN_WORKSPACES}, root)
+    return Graphs(load_all_metadata(root), root)
 
 
 # ---------------------------------------------------------------- selection

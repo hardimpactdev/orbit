@@ -125,8 +125,13 @@ pub(crate) fn schedule(host: Arc<dyn Host>, task: i64) {
         let run = async {
             let lock = host.lock(SLUG, &task.to_string()).await?;
             if host.extension_enabled(SLUG).await? && workflow::should_publish(task).await? {
-                release(&host, task).await?;
+                let released = release(&host, task).await;
                 drop(lock);
+                if let Err(error) = released {
+                    // A failed publication flagged `publish_failed`; park the waiting task to free its slot.
+                    let _ = crate::park::consider(&host, task).await;
+                    return Err(error);
+                }
                 // Checks can finish before GitHub returns the PR and Tasks records its publication.
                 if let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await {
                     queue.task_published(task).await?;

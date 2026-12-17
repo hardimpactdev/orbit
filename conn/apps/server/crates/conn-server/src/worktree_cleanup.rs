@@ -12,7 +12,10 @@
 //!   or a nested repository;
 //! - its branch changed, or it has local changes ([`KeepWhen`]), changes git status hides, or
 //!   submodule commits on no remote-tracking ref;
-//! - Git locked it, or its HEAD log holds commits nothing else keeps.
+//! - Git locked it, or its HEAD log holds commits nothing else keeps;
+//! - any stored thread, deleted ones included, binds its own folder (`folderPath`) at or below
+//!   it, or holds a binding that names no path. A bound thread's `worktreePath` is never a
+//!   managed checkout.
 //!
 //! Commits on the thread's branch are never lost: `git worktree remove` keeps the branch, and a
 //! detached or switched checkout is kept. The checks run again under the checkout's lease right
@@ -749,7 +752,8 @@ impl Sweep<'_> {
         let mut groups: Vec<(PathBuf, Vec<&Value>)> = Vec::new();
         let mut group_of: HashMap<&PathBuf, usize> = HashMap::new();
         for (thread, key) in pass.threads.iter().zip(live_keys) {
-            if thread["worktreePath"].as_str().is_none() {
+            if thread["worktreePath"].as_str().is_none() || conn_engine::directory::is_bound(thread)
+            {
                 continue;
             }
             match group_of.get(key) {
@@ -766,7 +770,9 @@ impl Sweep<'_> {
         }
         let mut deleted_by_key: HashMap<&PathBuf, Vec<&Value>> = HashMap::new();
         for (thread, key) in pass.deleted.iter().zip(deleted_keys) {
-            deleted_by_key.entry(key).or_default().push(thread);
+            if !conn_engine::directory::is_bound(thread) {
+                deleted_by_key.entry(key).or_default().push(thread);
+            }
         }
         let settings = self.settings.clone();
         let rules_for = |thread: &Value| rules(&settings, thread["projectId"].as_str());
@@ -796,7 +802,7 @@ impl Sweep<'_> {
             });
         }
         for (thread, key) in pass.deleted.iter().zip(deleted_keys) {
-            if !group_of.contains_key(key) {
+            if !group_of.contains_key(key) && !conn_engine::directory::is_bound(thread) {
                 candidates.push(Candidate {
                     thread,
                     deleted: true,
@@ -968,6 +974,10 @@ impl Sweep<'_> {
         if !eligible && !unchanged_applies && !rules.on_merge {
             return Ok(Err(Keep::because(not_due)));
         }
+        // Checked before Git: a thread's own folder decides, whatever its files hold.
+        if let Some(keep) = self.holds_bound_folder(c).await? {
+            return Ok(Err(keep));
+        }
         if let Some(reason) = self.path_reason(&c.path).await {
             return Ok(Err(Keep::because(reason)));
         }
@@ -1075,6 +1085,10 @@ impl Sweep<'_> {
         let submodules = cleanup::submodule_removal(&c.path, rules.keep_when).await;
         if let Some(reason) = submodules.reason {
             return Ok(Err(Keep::because(reason)));
+        }
+        // The last read before removal: a folder bound since the check under the lease.
+        if let Some(keep) = self.holds_bound_folder(c).await? {
+            return Ok(Err(keep));
         }
         if submodules.force
             && let Some(changes) = cleanup::local_changes(&c.path, rules.keep_when)
@@ -1237,6 +1251,26 @@ impl Sweep<'_> {
         Ok(GitRule::NotDue)
     }
 
+    /// Not in T3: a stored folder binding at or below the worktree, read from the thread
+    /// records themselves (deleted threads too), keeps it. A read that fails stops the removal.
+    async fn holds_bound_folder(&self, c: &Candidate<'_>) -> Result<Option<Keep>, String> {
+        let bindings = self.inner.engine.folder_bindings().await?;
+        let mut folders = Vec::with_capacity(bindings.len());
+        for (_, binding) in bindings {
+            match binding {
+                Value::String(path) => folders.push(PathBuf::from(path)),
+                _ => {
+                    return Ok(Some(Keep::because(
+                        "a thread's folder binding cannot be located",
+                    )));
+                }
+            }
+        }
+        Ok(c.occupied_by(folders)
+            .await
+            .then(|| Keep::because("a thread's own folder lies inside it")))
+    }
+
     /// `blockedSinceCheck`: read this worktree's threads and sessions again, so activity since
     /// the first check cancels the removal.
     async fn blocked_since_check(
@@ -1245,6 +1279,10 @@ impl Sweep<'_> {
         project_root: &Path,
         chain: &[&Value],
     ) -> Result<Option<Keep>, String> {
+        // A thread's own folder inside the checkout keeps it, whatever the shells say.
+        if let Some(keep) = self.holds_bound_folder(c).await? {
+            return Ok(Some(keep));
+        }
         // T3 reads every binding, then only this worktree's shells.
         let (bindings, projects) = self.inner.engine.worktree_bindings().await?;
         if contains_project_root(c, &projects, project_root).await {
@@ -1405,3 +1443,7 @@ async fn contains_project_root(c: &Candidate<'_>, projects: &[Value], own: &Path
 #[cfg(test)]
 #[path = "worktree_cleanup_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "worktree_cleanup_bound_tests.rs"]
+mod bound_tests;

@@ -1154,11 +1154,7 @@ pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> R
                 .map_err(incus::incus_error)?;
         }
     }
-    let pkg_cache = instances::dev_pkg_cache_supported(
-        &client,
-        instances::in_container(),
-        &instances::pool(&s, super::FLAVOR),
-    )?;
+    let pkg_cache = super::dev_pkg_cache(&s, &client, project)?;
     let rt = super::runtime(project, name)?;
     for file in files(&s, &rt, &gateway, s.mailpit_smtp_port, web, pkg_cache)? {
         if let Some(marker) = file.only_over {
