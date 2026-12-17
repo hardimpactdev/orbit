@@ -64,6 +64,11 @@ const BUSY_SWAP_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(120),
 ];
 
+/// Backoff delays before retrying a failed fleet rollout on the same commit target.
+/// Two retries follow the first failed attempt (3 total consecutive attempts before pausing).
+const TRANSIENT_FAILURE_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_secs(60), Duration::from_secs(5 * 60)];
+
 /// The busy agent swap code ([`operations::tools::AGENT_UPDATE_BUSY`]).
 const BUSY_SWAP: &str = operations::tools::AGENT_UPDATE_BUSY;
 
@@ -183,6 +188,12 @@ impl State {
     pub(super) fn gateway_changed(&self, sha: &str) -> bool {
         self.last_rolled_out_gateway_sha.as_deref() != Some(sha)
     }
+
+    pub(super) fn latest_agent_sha(&self) -> Option<&str> {
+        self.latest
+            .as_ref()
+            .and_then(|rollout| rollout.agent_sha.as_deref())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -285,6 +296,23 @@ impl Rollout {
         self.error_code = Some(code.to_owned());
         self.message = Some(orbit_redact::redact_credentials(message));
     }
+
+    fn is_busy_swap_deferred(&self) -> bool {
+        self.status == Status::Deferred && self.attempts.last().is_some_and(is_busy_swap_attempt)
+    }
+}
+
+/// Whether `attempt` failed purely because of a busy replica-transfer swap (and any nodes held by it).
+fn is_busy_swap_attempt(attempt: &Attempt) -> bool {
+    attempt.error_code == BUSY_SWAP
+        && attempt
+            .nodes
+            .values()
+            .any(|node| node.busy_reason.as_deref() == Some(REPLICA_TRANSFER))
+        && attempt.nodes.values().all(|node| {
+            (node.error_code == BUSY_SWAP && node.busy_reason.as_deref() == Some(REPLICA_TRANSFER))
+                || (node.error_code == CONVERGE_HELD && node.held_by.is_some())
+        })
 }
 
 pub(super) async fn state() -> Result<State> {
@@ -356,9 +384,12 @@ pub(super) async fn settle(fleet: &State) -> Result<Option<Work>> {
     Ok(Some(Work::Recheck))
 }
 
-/// Records a failed fleet converge: a busy replica transfer with retries left defers the target
-/// until the next retry; any other failure, or a busy swap with no retry left, pauses. A pause for
-/// another failure carries that failure's code, never the code of a busy node beside it.
+/// Records a failed fleet converge:
+/// - A busy replica transfer with per-node retries left defers the target (`30s` -> `60s` -> `120s`).
+/// - A failed fleet converge Operation (`Status::Failed`) retries up to 3 total consecutive attempts
+///   on the same commit target with backoff (`60s` -> `5m`) before pausing `auto-release`.
+/// - A cancelled Operation or an exhausted retry budget pauses with the genuine failure code,
+///   never the code of a busy node beside it.
 fn settle_failure(rollout: &mut Rollout, operation: &Operation) {
     let finished = operation.finished_at.unwrap_or_else(Utc::now);
     let message = operation
@@ -376,7 +407,14 @@ fn settle_failure(rollout: &mut Rollout, operation: &Operation) {
         Verdict::Retry { busy } => Some(busy),
         Verdict::Fail => None,
     };
-    if busy.is_some() || !rollout.attempts.is_empty() {
+    let prior_failures = rollout
+        .attempts
+        .iter()
+        .filter(|attempt| !is_busy_swap_attempt(attempt))
+        .count();
+    let record_attempt =
+        busy.is_some() || operation.status == db::Status::Failed || !rollout.attempts.is_empty();
+    if record_attempt {
         rollout.attempts.push(Attempt {
             operation_id: operation.id,
             finished_at: finished,
@@ -394,6 +432,25 @@ fn settle_failure(rollout: &mut Rollout, operation: &Operation) {
             // Out of retries: pause with the original busy code and every attempt.
             None => rollout.fail(Status::Failed, BUSY_SWAP, message),
         },
+        None if operation.status == db::Status::Failed => {
+            if let Some(&delay) = TRANSIENT_FAILURE_RETRY_DELAYS.get(prior_failures)
+                && let Ok(delta) = TimeDelta::from_std(delay)
+            {
+                tracing::warn!(
+                    gateway_sha = %rollout.gateway_sha,
+                    agent_sha = ?rollout.agent_sha,
+                    attempt = prior_failures + 1,
+                    max_attempts = TRANSIENT_FAILURE_RETRY_DELAYS.len() + 1,
+                    retry_in_secs = delay.as_secs(),
+                    error_code = code,
+                    "fleet rollout attempt failed; scheduling bounded retry before pausing"
+                );
+                rollout.fail(Status::Deferred, code, message);
+                rollout.next_retry_at = Some(finished + delta);
+            } else {
+                rollout.fail(Status::Failed, code, message);
+            }
+        }
         None => rollout.fail(Status::Failed, code, message),
     }
 }
@@ -541,6 +598,11 @@ async fn retry(
         .and_then(|due| until_due(due, Utc::now()))
     {
         return Ok(Some(Work::RetryFleet(Instant::now() + wait)));
+    }
+    // A deferred non-busy transient failure retries via a fresh batch selection once its backoff is
+    // due, preserving prior attempts via `Rollout::continuing`.
+    if !deferred.is_busy_swap_deferred() {
+        return Ok(None);
     }
     let attempt = deferred.attempts.len();
     let key = format!(

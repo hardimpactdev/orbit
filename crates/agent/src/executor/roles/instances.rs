@@ -2229,7 +2229,7 @@ pub fn converge(
             orbit_incus::profile_ensure(&nested_profile(host, nested, &proxy)).map_err(incus)?;
     }
     let (existing, mut problems) =
-        converge_existing_instances(host, &proxy, dev_pkg_cache, dev_addresses)?;
+        converge_existing_instances(host, &proxy, dev_pkg_cache, dev_addresses, false)?;
     if existing {
         changes += 1;
     }
@@ -2238,7 +2238,7 @@ pub fn converge(
         let mut nested_host = host.clone();
         nested_host.project.clone_from(nested);
         let (existing, more) =
-            converge_existing_instances(&nested_host, &proxy, false, dev_addresses)?;
+            converge_existing_instances(&nested_host, &proxy, false, dev_addresses, true)?;
         if existing {
             changes += 1;
         }
@@ -2269,6 +2269,7 @@ fn converge_existing_instances(
     proxy: &str,
     dev_pkg_cache: bool,
     dev_addresses: Option<&BTreeMap<String, String>>,
+    is_nested: bool,
 ) -> Result<(bool, Vec<String>), String> {
     let incus_err = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
     let local = orbit_incus::Local::default();
@@ -2280,12 +2281,15 @@ fn converge_existing_instances(
     let Some(items) = list.as_array() else {
         return Ok((false, Vec::new()));
     };
-    let no_dns = converge_existing_instances_no_dns(items, &host.project, |name, running| {
-        converge_container_no_dns(&host.egress.prefix, &host.project, name, running)
-    });
-    let vp_homes = converge_existing_containers(items, &host.project, "Vite+ home", |name, _| {
-        converge_vp_home(&host.egress.prefix, &host.project, name)
-    });
+    let mut problems = Vec::new();
+    let no_dns =
+        converge_existing_instances_no_dns(items, &host.project, is_nested, |name, running| {
+            converge_container_no_dns(&host.egress.prefix, &host.project, name, running)
+        });
+    let vp_homes =
+        converge_existing_containers(items, &host.project, "Vite+ home", is_nested, |name, _| {
+            converge_vp_home(&host.egress.prefix, &host.project, name)
+        });
     let runtime_env = if host.isolated {
         let runtimes: BTreeMap<&str, Runtime> = items
             .iter()
@@ -2308,6 +2312,7 @@ fn converge_existing_instances(
             items,
             &host.project,
             "runtime environment",
+            is_nested,
             |name, running| {
                 let rt = runtimes.get(name).cloned().unwrap_or(Runtime::Legacy);
                 let changed =
@@ -2322,7 +2327,7 @@ fn converge_existing_instances(
             },
         )
     } else {
-        Ok(false)
+        Ok((false, Vec::new()))
     };
     if dev_pkg_cache
         && let Some(running) = items.iter().find_map(|item| {
@@ -2344,6 +2349,7 @@ fn converge_existing_instances(
         items,
         &host.project,
         "Schedule run reporter",
+        is_nested,
         |name, running| {
             if !running {
                 return Ok(false);
@@ -2351,9 +2357,18 @@ fn converge_existing_instances(
             crate::executor::schedules::converge_reporter(&host.egress.prefix, &host.project, name)
         },
     );
+    let (no_dns_changed, no_dns_problems) = no_dns?;
+    let (vp_homes_changed, vp_homes_problems) = vp_homes?;
+    let (runtime_env_changed, runtime_env_problems) = runtime_env?;
+    let (reporters_changed, reporters_problems) = reporters?;
+    problems.extend(no_dns_problems);
+    problems.extend(vp_homes_problems);
+    problems.extend(runtime_env_problems);
+    problems.extend(reporters_problems);
+    let changed = no_dns_changed | vp_homes_changed | runtime_env_changed | reporters_changed;
     let Some(recorded) = dev_addresses else {
-        let changed = no_dns? | vp_homes? | runtime_env?;
-        return reporters.map(|reported| (changed || reported, mount_problems));
+        problems.extend(mount_problems);
+        return Ok((changed, problems));
     };
     use crate::executor::instance::incus;
     let pins = pin_running_addresses(
@@ -2364,11 +2379,11 @@ fn converge_existing_instances(
         |name, ip| incus::pin_address(None, &host.project, name, ip),
     );
     record_address_problems(&host.address_problems, &host.project, &pins)?;
-    let changed = no_dns? | vp_homes? | runtime_env? | reporters?;
-    let credentials = converge_existing_containers(
+    let (credentials_changed, credentials_problems) = converge_existing_containers(
         items,
         &host.project,
         "GitHub credentials",
+        is_nested,
         |name, running| {
             let Some(id) = name
                 .strip_prefix("instance-")
@@ -2387,9 +2402,10 @@ fn converge_existing_instances(
             )
         },
     )?;
-    let mut problems: Vec<String> = pins.problems.into_values().collect();
+    problems.extend(credentials_problems);
+    problems.extend(pins.problems.into_values());
     problems.extend(mount_problems);
-    Ok((changed || credentials || pins.pinned, problems))
+    Ok((changed || credentials_changed || pins.pinned, problems))
 }
 
 /// What [`pin_running_addresses`] found.
@@ -2587,9 +2603,10 @@ fn converge_container_runtime_env(
 fn converge_existing_instances_no_dns(
     items: &[serde_json::Value],
     project: &str,
+    is_nested: bool,
     apply: impl FnMut(&str, bool) -> Result<bool, String>,
-) -> Result<bool, String> {
-    converge_existing_containers(items, project, "no-dns/wait-online", apply)
+) -> Result<(bool, Vec<String>), String> {
+    converge_existing_containers(items, project, "no-dns/wait-online", is_nested, apply)
 }
 
 const VP_HOME_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2842,6 +2859,62 @@ fn container_instance(name: &str) -> Option<u64> {
     digits.parse().ok().filter(|id| *id > 0)
 }
 
+/// Backoff delays between retries when an existing-container converge step hits a transient Incus
+/// HTTP 5xx error (for example `HEAD /1.0/instances/<name>/files?...: HTTP 500`).
+const CONTAINER_CONVERGE_5XX_BACKOFF: [Duration; 2] =
+    [Duration::from_millis(500), Duration::from_millis(1500)];
+
+/// Extracts a 3-digit HTTP status code from an Incus client error string (e.g. `"...: HTTP 500"`).
+fn incus_http_status(err: &str) -> Option<u16> {
+    let (_, rest) = err.rsplit_once("HTTP ")?;
+    let digits = rest.get(..3)?;
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if rest.as_bytes().get(3).is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// Whether `err` represents a transient Incus HTTP 5xx server error worth retrying with short backoff.
+fn is_transient_incus_5xx(err: &str) -> bool {
+    incus_http_status(err).is_some_and(|code| (500..=599).contains(&code))
+}
+
+/// Whether `err` indicates a host-level Incus daemon/socket failure rather than a container-scoped
+/// error. Host-level failures abort host converge; container-scoped errors are isolated so one
+/// unhealthy container cannot fail the entire host converge.
+fn is_host_level_incus_error(err: &str) -> bool {
+    if incus_http_status(err).is_some() {
+        return false;
+    }
+    let lower = err.to_ascii_lowercase();
+    [
+        "connection refused",
+        "no such file or directory",
+        "permission denied",
+        "socket_root",
+        "broken pipe",
+        "connection reset by peer",
+        "incus unreachable",
+        "incus unavailable",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Actionable container state for existing-container maintenance.
+fn actionable_running_state(status: Option<&str>, is_nested: bool) -> Option<bool> {
+    match status? {
+        "Running" => Some(true),
+        // Stopped nested containers carry inner storage volumes that Incus `/files` should not
+        // force-mount during host converge; their start/wake path converges them instead.
+        "Stopped" if !is_nested => Some(false),
+        _ => None,
+    }
+}
+
 /// Applies one converge step to each existing container of `project`. Each step holds its Instance's lock
 /// ([`super::super::instance_lock`]) without advancing idle activity, so node convergence serializes with orders
 /// (`instance.destroy`, deploy, sleep) without resetting idle timers: a step never touches a container
@@ -2849,18 +2922,24 @@ fn container_instance(name: &str) -> Option<u64> {
 /// the container still runs can write into its rootfs mount point after the destroy's stop unmounted it).
 ///
 /// Under that lock the step reads the container's status again, since the listing can be stale: a container that is
-/// gone, or `Frozen` (a sleeping Instance, a parked `prepare-instance-*`), is skipped, as Incus refuses exec and file
-/// calls on it. Its wake or next start converges it.
+/// gone, `Frozen` (a sleeping Instance, a parked `prepare-instance-*`), in a transitional/error state, or a stopped
+/// container in a nested project (`is_nested`) is skipped. Transient Incus HTTP 5xx errors are retried with short
+/// backoff; persistent per-container errors are logged and returned as non-fatal problems so one unhealthy container
+/// never aborts the host's converge, while host-level Incus errors still fail hard.
 fn converge_existing_containers(
     items: &[serde_json::Value],
     project: &str,
     setting: &str,
+    is_nested: bool,
     apply: impl FnMut(&str, bool) -> Result<bool, String>,
-) -> Result<bool, String> {
-    converge_existing_containers_with(
+) -> Result<(bool, Vec<String>), String> {
+    converge_existing_containers_with_retry(
         items,
         project,
         setting,
+        is_nested,
+        &CONTAINER_CONVERGE_5XX_BACKOFF,
+        std::thread::sleep,
         |name| live_status(items, project, name),
         apply,
     )
@@ -2891,15 +2970,43 @@ fn live_status(
 }
 
 /// [`converge_existing_containers`] with `status` reading a container's live Incus status (`None`: gone).
+#[cfg(test)]
 fn converge_existing_containers_with(
     items: &[serde_json::Value],
     project: &str,
     setting: &str,
+    status: impl FnMut(&str) -> Result<Option<String>, String>,
+    apply: impl FnMut(&str, bool) -> Result<bool, String>,
+) -> Result<(bool, Vec<String>), String> {
+    converge_existing_containers_with_retry(
+        items,
+        project,
+        setting,
+        false,
+        &CONTAINER_CONVERGE_5XX_BACKOFF,
+        |_| {},
+        status,
+        apply,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injectable live status, retry schedule, and sleeper for deterministic unit tests"
+)]
+fn converge_existing_containers_with_retry(
+    items: &[serde_json::Value],
+    project: &str,
+    setting: &str,
+    is_nested: bool,
+    retry_delays: &[Duration],
+    mut sleep: impl FnMut(Duration),
     mut status: impl FnMut(&str) -> Result<Option<String>, String>,
     mut apply: impl FnMut(&str, bool) -> Result<bool, String>,
-) -> Result<bool, String> {
+) -> Result<(bool, Vec<String>), String> {
     let mut changed = false;
-    let mut failures = Vec::new();
+    let mut fatal = Vec::new();
+    let mut problems = Vec::new();
     for item in items {
         let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
             continue;
@@ -2911,30 +3018,84 @@ fn converge_existing_containers_with(
         }
         let _instance =
             container_instance(name).map(super::super::instance_lock::hold_preserving_activity);
-        let running = match status(name) {
-            Ok(None) => continue,
-            Ok(Some(status)) if status == "Frozen" => continue,
-            Ok(Some(status)) => status == "Running",
+        let mut running = match status(name) {
+            Ok(live) => match actionable_running_state(live.as_deref(), is_nested) {
+                Some(running) => running,
+                None => continue,
+            },
             Err(err) => {
-                failures.push(format!("{project}/{name}: {setting}: {err}"));
+                fatal.push(format!("{project}/{name}: {setting}: {err}"));
                 continue;
             }
         };
-        match apply(name, running) {
-            Ok(true) => changed = true,
-            Ok(false) => {}
-            Err(err) => {
-                failures.push(format!("{project}/{name}: {setting}: {err}"));
+
+        let mut attempt = 0;
+        loop {
+            match apply(name, running) {
+                Ok(true) => {
+                    changed = true;
+                    break;
+                }
+                Ok(false) => break,
+                Err(err) => {
+                    if is_transient_incus_5xx(&err)
+                        && let Some(&delay) = retry_delays.get(attempt)
+                    {
+                        attempt += 1;
+                        tracing::warn!(
+                            %project,
+                            container = %name,
+                            %setting,
+                            running,
+                            attempt,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %err,
+                            "transient Incus 5xx during container maintenance; retrying"
+                        );
+                        sleep(delay);
+                        match status(name) {
+                            Ok(live) => {
+                                match actionable_running_state(live.as_deref(), is_nested) {
+                                    Some(now_running) => {
+                                        running = now_running;
+                                        continue;
+                                    }
+                                    None => break,
+                                }
+                            }
+                            Err(status_err) => {
+                                fatal.push(format!("{project}/{name}: {setting}: {status_err}"));
+                                break;
+                            }
+                        }
+                    }
+                    let summary = format!("{project}/{name}: {setting}: {err}");
+                    if is_host_level_incus_error(&err) {
+                        fatal.push(summary);
+                    } else {
+                        tracing::warn!(
+                            %project,
+                            container = %name,
+                            %setting,
+                            running,
+                            is_nested,
+                            error = %err,
+                            "existing container maintenance failed; isolating container so host converge continues"
+                        );
+                        problems.push(summary);
+                    }
+                    break;
+                }
             }
         }
     }
-    if !failures.is_empty() {
+    if !fatal.is_empty() {
         return Err(format!(
             "converge existing containers failed: {}",
-            failures.join("; ")
+            fatal.join("; ")
         ));
     }
-    Ok(changed)
+    Ok((changed, problems))
 }
 
 /// The `incus.network.ensure` order for the Instance bridge: NAT IPv4, no IPv6, and `raw.dnsmasq: port=0`
@@ -4705,7 +4866,7 @@ mod tests {
             seen.recv_timeout(Duration::from_secs(10)).unwrap(),
             "instance-901378"
         );
-        assert_eq!(step.join().unwrap(), Ok(false));
+        assert_eq!(step.join().unwrap(), Ok((false, Vec::new())));
     }
 
     /// A converge step reads each container's status under its lock: a gone or `Frozen` container (a sleeping Instance,
@@ -4740,7 +4901,7 @@ mod tests {
                 Ok(true)
             },
         );
-        assert_eq!(changed, Ok(true));
+        assert_eq!(changed, Ok((true, Vec::new())));
         assert_eq!(
             touched,
             [
@@ -4794,7 +4955,7 @@ mod tests {
                 |_| Ok(Some("Running".to_owned())),
                 |_, _| Ok(false),
             ),
-            Ok(false)
+            Ok((false, Vec::new()))
         );
         // Frozen skip pass.
         assert_eq!(
@@ -4805,20 +4966,20 @@ mod tests {
                 |_| Ok(Some("Frozen".to_owned())),
                 |_, _| panic!("frozen container must be skipped"),
             ),
-            Ok(false)
+            Ok((false, Vec::new()))
         );
-        // Apply error pass.
-        assert!(
-            converge_existing_containers_with(
-                &items,
-                "orbit-instances",
-                "apply-err",
-                |_| Ok(Some("Running".to_owned())),
-                |_, _| Err("transient apply error".into()),
-            )
-            .is_err()
-        );
-        // Status error pass.
+        // Per-container apply error pass is isolated into non-fatal problems.
+        let (changed, problems) = converge_existing_containers_with(
+            &items,
+            "orbit-instances",
+            "apply-err",
+            |_| Ok(Some("Running".to_owned())),
+            |_, _| Err("transient apply error".into()),
+        )
+        .expect("per-container error is isolated");
+        assert!(!changed);
+        assert_eq!(problems.len(), 3);
+        // Status error pass (host-level Incus error) hard-fails.
         assert!(
             converge_existing_containers_with(
                 &items,
@@ -4869,7 +5030,7 @@ mod tests {
                     Ok(true)
                 },
             ),
-            Ok(true)
+            Ok((true, Vec::new()))
         );
         assert_eq!(instance_lock::finished_at(busy_id), None);
         assert!(instance_lock::try_hold_idle(busy_id, idle).is_some());
@@ -5903,7 +6064,7 @@ mod tests {
     }
 
     #[test]
-    fn converge_existing_instances_converges_no_dns_skips_builds_and_reports_failures() {
+    fn converge_existing_instances_converges_no_dns_skips_builds_and_isolates_container_failures() {
         let items = vec![
             json!({"name": "instance-1", "type": "container", "status": "Running"}),
             json!({"name": "instance-2", "type": "container", "status": "Stopped"}),
@@ -5911,27 +6072,221 @@ mod tests {
             json!({"name": "vm-1", "type": "virtual-machine", "status": "Running"}),
         ];
         let mut seen = Vec::new();
-        let changed =
-            converge_existing_instances_no_dns(&items, "alt-instances", |name, running| {
+        let (changed, problems) =
+            converge_existing_instances_no_dns(&items, "alt-instances", false, |name, running| {
                 seen.push((name.to_owned(), running));
                 Ok(name == "instance-2")
             })
             .unwrap();
         assert!(changed);
+        assert!(problems.is_empty());
         assert_eq!(
             seen,
             vec![("instance-1".into(), true), ("instance-2".into(), false)]
         );
 
-        let err = converge_existing_instances_no_dns(&items, "alt-instances", |name, _| {
-            if name == "instance-1" {
-                Err("incus.exec_failed".into())
-            } else {
+        let (changed, problems) =
+            converge_existing_instances_no_dns(&items, "alt-instances", false, |name, _| {
+                if name == "instance-1" {
+                    Err("incus.exec_failed".into())
+                } else {
+                    Ok(true)
+                }
+            })
+            .expect("single-container failure is isolated so healthy siblings still converge");
+        assert!(changed);
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].contains("alt-instances/instance-1"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn converge_existing_containers_retries_transient_incus_5xx_with_backoff() {
+        let items = vec![
+            json!({"name": "instance-178", "type": "container", "status": "Running"}),
+            json!({"name": "instance-179", "type": "container", "status": "Running"}),
+        ];
+        let mut sleeps = Vec::new();
+        let mut attempts: BTreeMap<String, usize> = BTreeMap::new();
+        let (changed, problems) = converge_existing_containers_with_retry(
+            &items,
+            "orbit-nested",
+            "no-dns/wait-online",
+            true,
+            &CONTAINER_CONVERGE_5XX_BACKOFF,
+            |d| sleeps.push(d),
+            |_| Ok(Some("Running".to_owned())),
+            |name, _| {
+                let n = attempts.entry(name.to_owned()).or_default();
+                *n += 1;
+                if name == "instance-178" && *n <= 2 {
+                    return Err(
+                        "incus.api_failed: HEAD /1.0/instances/instance-178/files?project=orbit-nested&path=%2Fetc: HTTP 500"
+                            .into(),
+                    );
+                }
+                if name == "instance-179" && *n == 1 {
+                    return Err(
+                        "incus.api_failed: HEAD /1.0/instances/instance-179/files?project=orbit-nested&path=%2Fetc: HTTP 503"
+                            .into(),
+                    );
+                }
                 Ok(true)
-            }
-        })
-        .unwrap_err();
-        assert!(err.contains("alt-instances/instance-1"), "{err}");
+            },
+        )
+        .expect("transient 5xx retries should succeed");
+        assert!(changed);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(attempts["instance-178"], 3);
+        assert_eq!(attempts["instance-179"], 2);
+        assert_eq!(
+            sleeps,
+            vec![
+                Duration::from_millis(500),
+                Duration::from_millis(1500),
+                Duration::from_millis(500),
+            ]
+        );
+    }
+
+    #[test]
+    fn converge_existing_containers_skips_stopped_nested_and_transitional_states_and_isolates_persistent_500()
+     {
+        let items = vec![
+            json!({"name": "instance-178", "type": "container", "status": "Running"}),
+            json!({"name": "instance-179", "type": "container", "status": "Stopped"}),
+            json!({"name": "instance-180", "type": "container", "status": "Stopping"}),
+            json!({"name": "instance-181", "type": "container", "status": "Error"}),
+            json!({"name": "instance-182", "type": "container", "status": "Running"}),
+        ];
+        let mut sleeps = Vec::new();
+        let mut seen = Vec::new();
+        let (changed, problems) = converge_existing_containers_with_retry(
+            &items,
+            "orbit-nested",
+            "no-dns/wait-online",
+            true,
+            &CONTAINER_CONVERGE_5XX_BACKOFF,
+            |d| sleeps.push(d),
+            |name| {
+                Ok(match name {
+                    "instance-178" => Some("Running".into()),
+                    "instance-179" => Some("Stopped".into()),
+                    "instance-180" => Some("Stopping".into()),
+                    "instance-181" => Some("Error".into()),
+                    "instance-182" => Some("Running".into()),
+                    _ => None,
+                })
+            },
+            |name, running| {
+                seen.push((name.to_owned(), running));
+                if name == "instance-178" {
+                    Err(
+                        "incus.api_failed: HEAD /1.0/instances/instance-178/files?project=orbit-nested&path=%2Fetc: HTTP 500"
+                            .into(),
+                    )
+                } else {
+                    Ok(true)
+                }
+            },
+        )
+        .expect("persistent single-container HTTP 500 in orbit-nested must be isolated");
+        assert!(changed, "healthy sibling instance-182 still converged");
+        assert_eq!(
+            seen,
+            vec![
+                ("instance-178".into(), true),
+                ("instance-178".into(), true),
+                ("instance-178".into(), true),
+                ("instance-182".into(), true),
+            ]
+        );
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(500), Duration::from_millis(1500)]
+        );
+        assert_eq!(problems.len(), 1);
+        assert!(
+            problems[0].contains("orbit-nested/instance-178: no-dns/wait-online:")
+                && problems[0].contains("HTTP 500"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn converge_existing_containers_skips_container_that_freezes_or_vanishes_during_retry() {
+        let items = vec![
+            json!({"name": "instance-200", "type": "container", "status": "Running"}),
+            json!({"name": "instance-201", "type": "container", "status": "Running"}),
+        ];
+        let mut status_calls: BTreeMap<String, usize> = BTreeMap::new();
+        let (changed, problems) = converge_existing_containers_with_retry(
+            &items,
+            "orbit-instances",
+            "no-dns/wait-online",
+            false,
+            &CONTAINER_CONVERGE_5XX_BACKOFF,
+            |_| {},
+            |name| {
+                let n = status_calls.entry(name.to_owned()).or_default();
+                *n += 1;
+                if *n == 1 {
+                    Ok(Some("Running".into()))
+                } else if name == "instance-200" {
+                    Ok(Some("Frozen".into()))
+                } else {
+                    Ok(None)
+                }
+            },
+            |_, _| Err("incus.api_failed: HEAD /1.0/instances/x/files: HTTP 500".into()),
+        )
+        .expect("containers frozen/destroyed during retry should be cleanly skipped");
+        assert!(!changed);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(status_calls["instance-200"], 2);
+        assert_eq!(status_calls["instance-201"], 2);
+    }
+
+    #[test]
+    fn converge_existing_containers_propagates_host_level_incus_errors() {
+        let items = vec![json!({"name": "instance-1", "type": "container", "status": "Running"})];
+        for err in [
+            "incus.api_failed: HEAD /1.0/instances/instance-1/files?project=orbit-instances&path=%2Fetc: Connection refused (os error 111)",
+            "incus.api_failed: HEAD /1.0/instances/instance-1/files?project=orbit-instances&path=%2Fetc: No such file or directory (os error 2)",
+            "incus.api_failed: socket_root /var/lib/incus: Permission denied (os error 13)",
+        ] {
+            let result = converge_existing_containers_with_retry(
+                &items,
+                "orbit-instances",
+                "no-dns/wait-online",
+                false,
+                &CONTAINER_CONVERGE_5XX_BACKOFF,
+                |_| panic!("host-level socket error should not retry as 5xx"),
+                |_| Ok(Some("Running".into())),
+                |_, _| Err(err.into()),
+            );
+            let msg = result.expect_err("host-level Incus error must fail host converge");
+            assert!(msg.contains("orbit-instances/instance-1"), "{msg}");
+        }
+
+        // Non-5xx HTTP errors and malformed codes must not trigger 5xx retry.
+        assert!(is_transient_incus_5xx(
+            "incus.api_failed: HEAD /x: HTTP 500"
+        ));
+        assert!(is_transient_incus_5xx(
+            "incus.api_failed: HEAD /x: HTTP 503"
+        ));
+        assert!(!is_transient_incus_5xx(
+            "incus.api_failed: HEAD /x: HTTP 404"
+        ));
+        assert!(!is_transient_incus_5xx(
+            "incus.api_failed: HEAD /x: HTTP 5000"
+        ));
+        assert!(!is_host_level_incus_error(
+            "incus.api_failed: HEAD /x: HTTP 500: No such file or directory"
+        ));
     }
 
     #[derive(Default)]
