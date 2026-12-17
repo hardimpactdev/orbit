@@ -985,6 +985,7 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
         .unwrap();
     assert_eq!(&made.params["seed_archive"], archive);
     assert_eq!(made.params["seed"], true);
+    assert_eq!(made.params["base_branch"], "main");
     assert_eq!(made.params["mail"], "mailpit");
     // The archive went to the node's in-bucket before the create, and left both buckets once the create succeeded.
     let name = archive["name"].as_str().unwrap();
@@ -1037,6 +1038,8 @@ async fn a_default_adopts_a_seed_archive_and_keeps_its_own_key(app: Application)
         .rfind(|r| r.kind == orbit_proto::action::INSTANCE_CREATE)
         .unwrap();
     assert_eq!(made.params["mail"], "project");
+    // A copy's branch that the origin lacks starts at the Project's default branch.
+    assert_eq!(made.params["base_branch"], "main");
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -3147,6 +3150,96 @@ async fn a_restricted_retry_after_promotion_matches_only_its_own_record(app: App
     assert_eq!(db::nested_fleets::instance(id).await.unwrap(), Some(false));
     settle(&s, &json!({"id": op.id.to_string()})).await;
     assert_eq!(op_status(op.id).await, db::Status::Succeeded);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn instance_list_and_show_expose_is_task_and_purpose(app: Application) {
+    let s = state(&app).await;
+    let now = Utc::now();
+    db::insert_node("dev", "10.44.0.5", &["app-dev".into()], now)
+        .await
+        .unwrap();
+    project(&s, "shop", "laravel-app").await;
+    let pid = crate::db::projects::get_project("shop")
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+
+    let make = |name: &str, source: Option<i64>| {
+        let name = name.to_owned();
+        async move {
+            let i = idb::insert(
+                &idb::NewInstance {
+                    project_id: pid,
+                    node: "dev".into(),
+                    worker_node: None,
+                    name: name.clone(),
+                    branch: Some(name),
+                    root: None,
+                    domain: None,
+                    source_instance_id: source,
+                    environment: serde_json::Map::new(),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            idb::set_status(i.id, status::ACTIVE, now).await.unwrap();
+            i.id
+        }
+    };
+
+    let default_id = make("default", None).await;
+    let staged_id = make("staged-default", None).await;
+    db::nested_fleets::mark(staged_id, true).await.unwrap();
+    let feature_id = make("feat-ui", Some(default_id)).await;
+    let task_id = make("task-42-fix", Some(default_id)).await;
+    idb::restrict_guest(task_id).await.unwrap();
+    let prod_id = make("production", None).await;
+    idb::set_production(prod_id, default_id, "main", &"a".repeat(40), now)
+        .await
+        .unwrap();
+
+    // Also verify a replaced default (`previous_default`) stays `purpose: "default"`, `is_task: false`.
+    let prev_id = make("default-old", None).await;
+    db::nested_fleets::promote(pid, staged_id, Some(default_id), now)
+        .await
+        .unwrap();
+    // Clean up unused prev_id to keep exact expected set.
+    idb::delete(prev_id).await.unwrap();
+
+    let expected: [(i64, bool, &str); 5] = [
+        (staged_id, false, "default"),
+        (default_id, false, "default"),
+        (feature_id, false, "feature"),
+        (task_id, true, "task"),
+        (prod_id, false, "production"),
+    ];
+
+    for (id, want_task, want_purpose) in expected {
+        let (st, body) = call(&s, Method::GET, &format!("/api/v1/instances/{id}"), None).await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        assert_eq!(body["data"]["is_task"], json!(want_task), "id={id}: {body}");
+        assert_eq!(
+            body["data"]["purpose"],
+            json!(want_purpose),
+            "id={id}: {body}"
+        );
+    }
+
+    let (st, list_body) = call(&s, Method::GET, "/api/v1/instances?project=shop", None).await;
+    assert_eq!(st, StatusCode::OK, "{list_body}");
+    let items = list_body["data"].as_array().unwrap();
+    assert_eq!(items.len(), expected.len());
+    for (id, want_task, want_purpose) in expected {
+        let item = items
+            .iter()
+            .find(|v| v["id"].as_i64() == Some(id))
+            .expect("listed instance");
+        assert_eq!(item["is_task"], json!(want_task), "list id={id}: {item}");
+        assert_eq!(item["purpose"], json!(want_purpose), "list id={id}: {item}");
+    }
 }
 
 mod replication;

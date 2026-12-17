@@ -233,6 +233,44 @@ pub struct AcceptedTaskTurn {
     pub run_id: String,
 }
 
+/// Live state of an active Orbit-managed Conn thread/run, queried during active-turn reconciliation.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum TaskTurnStatus {
+    /// The turn is still active in Conn, carrying any freshly pulled usage and line diff so
+    /// reconciliation can detect live progress without a second RPC.
+    Active {
+        /// Latest thread usage reported by Conn, if available.
+        usage: Option<orbit_proto::conn::Usage>,
+        /// Latest thread line diff reported by Conn, if available.
+        line_diff: Option<orbit_proto::conn::LineDiff>,
+    },
+    /// The thread (HTTP 404), Conn environment, or task Instance failed or no longer exists.
+    Failed {
+        /// Safe diagnostic message explaining why the turn cannot finish.
+        message: String,
+    },
+    /// Live status could not be inspected right now (node offline, instance asleep, or transient
+    /// transport/HTTP error). Reconciliation never fails turns on `Unknown`.
+    Unknown,
+}
+
+/// Live Linux task-slot capacity snapshot for one managed Linux `app-dev` node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxTaskNode {
+    /// The node's name.
+    pub name: String,
+    /// Whether its presence is current.
+    pub online: bool,
+    /// Whether this Linux `app-dev` node is opted into running Orbit task Instances.
+    pub task_instances: Option<bool>,
+    /// Maximum number of awake or waking task Instances on this node (`None` = uncapped).
+    pub task_slots: Option<u16>,
+    /// Awake Linux task Instances plus sleeping Linux task Instances with an open
+    /// (`queued`/`running`) `instance.wake` Operation.
+    pub occupied_slots: usize,
+}
+
 /// A development Instance cloned from its Project's default seed, with guest GitHub credentials disabled.
 #[derive(Debug, Clone)]
 pub struct RestrictedClone {
@@ -707,6 +745,20 @@ pub trait Host: Transactions {
         environment_id: &'a str,
         call: orbit_proto::rpc::TaskMetrics,
     ) -> BoxFuture<'a, HostResult<orbit_proto::rpc::TaskMetricsReply>>;
+    /// Inspects the live state of an accepted Conn agent turn during startup or periodic
+    /// reconciliation.
+    fn task_turn_status<'a>(
+        &'a self,
+        instance_id: i64,
+        environment_id: &'a str,
+        thread_id: &'a str,
+        run_id: &'a str,
+    ) -> BoxFuture<'a, HostResult<TaskTurnStatus>>;
+    /// Number of awake Linux task Instances plus sleeping Linux task Instances with an open
+    /// (`queued`/`running`) `instance.wake` Operation currently occupying `task_slots` on `node`.
+    fn awake_task_copy_count<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<usize>>;
+    /// Live slot capacity snapshot of every managed Linux `app-dev` node.
+    fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>>;
     /// Exports a restricted Instance's reviewed branch without GitHub credentials.
     fn export_task_branch(
         &self,

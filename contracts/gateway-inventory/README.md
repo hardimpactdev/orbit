@@ -49,6 +49,10 @@ inactive native attention sender, the test-only `list_panels` helper, panel brid
 fixtures, transports); `panel_bridge` names the grants that let an `api.send` panel forward
 any `/api/v1` request.
 
+The callers' `commander` decisions take part in the join. A Commander request that Hub does not
+serve and that has no valid decision fails `check` as a problem without an operation
+(`callers.md`, Commander decisions).
+
 Each served operation gets a `use` summary: `in_tree` (`shipped`, `declared` for an allowlist arm
 or a Conn generated or contract consumer without a call site, `test-only`, or `none`), the
 products, scopes and clients that ship a call, and `outside_tree`, how a client this tree does not

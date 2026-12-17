@@ -196,6 +196,21 @@ impl Drop for QuicTestServer {
     }
 }
 
+/// A CLI session (subject `cli-session`) with the standard scopes. It may enter incoming routes,
+/// unlike a session an ordinary pairing code grants (plan 227).
+fn cli_session(auth: &AuthStore) -> conn_server::auth::IssuedSession {
+    auth.issue_session(conn_server::auth::SessionRequest {
+        scopes: conn_server::auth::STANDARD_SCOPES
+            .iter()
+            .map(|scope| (*scope).to_owned())
+            .collect(),
+        label: Some("quic-test".to_owned()),
+        subject: None,
+        ttl_ms: 60 * 60 * 1000,
+    })
+    .expect("issue cli session")
+}
+
 async fn start_quic_and_http_server(tag: &str, table: MethodTable) -> QuicTestServer {
     let state_dir = temp_state_dir(tag);
     let env = Arc::new(
@@ -208,12 +223,9 @@ async fn start_quic_and_http_server(tag: &str, table: MethodTable) -> QuicTestSe
         .expect("load isolated environment"),
     );
     let auth: Arc<AuthStore> = env.auth.clone();
-    let pairing = auth
-        .issue_pairing_code(None, conn_server::auth::PAIRING_CODE_TTL_MS)
-        .expect("issue pairing");
-    let exchanged = auth
-        .exchange(&pairing.code, None, ClientInfo::default())
-        .expect("exchange pairing");
+    // Plan 227: an ordinary pairing session no longer enters, so the fixture uses a CLI session
+    // with the standard scopes a paired device had.
+    let exchanged = cli_session(&auth);
 
     let tcp = TcpListener::bind("127.0.0.1:0")
         .await
@@ -353,18 +365,79 @@ fn percentile_ms(samples: &[f64], pct: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+/// Plan 227: a session an ordinary pairing code granted must not enter over QUIC, though the
+/// code and the exchange still work. The handshake answers `invalid_credential`, as for a
+/// forged bearer.
+#[tokio::test]
+async fn quic_refuses_an_ordinary_pairing_session() {
+    let dir = temp_state_dir("pairing-refused");
+    let auth = AuthStore::in_memory();
+    let pairing = auth
+        .issue_pairing_code(None, conn_server::auth::PAIRING_CODE_TTL_MS)
+        .expect("issue pairing");
+    let paired = auth
+        .exchange(&pairing.code, None, ClientInfo::default())
+        .expect("exchange");
+    // Control: a CLI session on the same listener enters.
+    let allowed = cli_session(&auth);
+
+    let listener = QuicListener::start(
+        &dir,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        Arc::new(MethodTable::new()),
+        auth,
+        None,
+        "env-refuse".to_owned(),
+    )
+    .expect("start listener");
+    let sha = listener.endpoint_info().cert_sha256;
+
+    let endpoint = build_client_endpoint(build_client_tls(&sha));
+    let conn = endpoint
+        .connect(listener.local_addr(), "localhost")
+        .expect("connect")
+        .await
+        .expect("tls verified");
+    let (mut send, mut recv) = conn.open_bi().await.expect("open bi");
+    send.write_all(&[StreamLane::Urgent as u8])
+        .await
+        .expect("preamble");
+    write_framed(
+        &mut send,
+        &ClientFrame::Auth {
+            bearer_token: paired.token.clone(),
+            protocol_version: PROTOCOL_VERSION_V3,
+        },
+    )
+    .await;
+    let reply = read_framed(&mut recv).await;
+    assert!(
+        matches!(
+            reply,
+            ServerFrame::AuthErr { ref code, .. } if code == "invalid_credential"
+        ),
+        "an ordinary pairing session must be refused with invalid_credential, got {reply:?}"
+    );
+    conn.close(0u32.into(), b"done");
+
+    let ok = connect_three_streams(
+        listener.local_addr(),
+        build_client_tls(&sha),
+        &allowed.token,
+    )
+    .await;
+    ok.conn.close(0u32.into(), b"done");
+
+    listener.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn quic_cert_pinning_rejects_mismatched_fingerprint_and_persists_across_restart() {
     let dir = temp_state_dir("cert-pin");
     let table = Arc::new(MethodTable::new());
     let auth = AuthStore::in_memory();
-    let pairing = auth
-        .issue_pairing_code(None, conn_server::auth::PAIRING_CODE_TTL_MS)
-        .expect("issue pairing");
-    let bearer = auth
-        .exchange(&pairing.code, None, ClientInfo::default())
-        .expect("exchange")
-        .token;
+    let bearer = cli_session(&auth).token;
 
     // Start listener #1, record cert fingerprint, stop it.
     let q1 = QuicListener::start(
@@ -1173,6 +1246,59 @@ async fn quic_fetch_turns_enforces_orchestration_read_scope() {
             assert_eq!(err_json["requiredPermission"], "orchestration:read");
         }
         other => panic!("expected authorization Exit::Failure, got {other:?}"),
+    }
+
+    qc.conn.close(0u32.into(), b"done");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quic_sync_thread_enforces_orchestration_read_scope() {
+    let server = start_quic_and_http_server("sync-thread-scope", MethodTable::new()).await;
+    let restricted = server
+        .auth
+        .issue_session(conn_server::auth::SessionRequest {
+            scopes: vec!["filesystem:read".to_owned()],
+            label: Some("no-orchestration-read".to_owned()),
+            subject: Some("test-restricted".to_owned()),
+            ttl_ms: 60_000,
+        })
+        .expect("issue restricted session");
+
+    let quic_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), server.quic_info.port);
+    let tls = build_client_tls(&server.quic_info.cert_sha256);
+    let mut qc = connect_three_streams(quic_addr, tls, &restricted.token).await;
+
+    let req_id = WireRequestId::Number(78);
+    write_framed(
+        &mut qc.urgent_send,
+        &ClientFrame::SyncThread {
+            request_id: req_id.clone(),
+            thread_id: "t-secret".to_owned(),
+            have_turn_idx: None,
+        },
+    )
+    .await;
+
+    // SyncThread exits on StreamLane::Realtime so Exit can never overtake trailing SyncCatchup/Live frames.
+    let reply = tokio::time::timeout(Duration::from_secs(5), read_framed(&mut qc.realtime_recv))
+        .await
+        .expect("SyncThread reply timeout on realtime lane");
+    match reply {
+        ServerFrame::Exit {
+            request_id,
+            exit: RpcExit::Failure { cause },
+        } => {
+            assert_eq!(request_id, req_id);
+            let err_json: Value = match cause.first() {
+                Some(conn_proto::RpcCause::Fail { error_json }) => {
+                    serde_json::from_slice(error_json).expect("valid error json")
+                }
+                other => panic!("expected RpcCause::Fail, got {other:?}"),
+            };
+            assert_eq!(err_json["_tag"], "EnvironmentAuthorizationError");
+            assert_eq!(err_json["requiredPermission"], "orchestration:read");
+        }
+        other => panic!("expected authorization Exit::Failure on realtime lane, got {other:?}"),
     }
 
     qc.conn.close(0u32.into(), b"done");

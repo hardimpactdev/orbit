@@ -711,7 +711,10 @@ async fn the_managed_ingress_admits_only_managed_readers() {
     let lab = Lab::start().await;
     let auth = &lab.app.auth;
     let code = auth
-        .issue_pairing_code(None, crate::auth::PAIRING_CODE_TTL_MS)
+        .issue_orbit_held_pairing(crate::auth::PairingRequest::standard(
+            None,
+            crate::auth::PAIRING_CODE_TTL_MS,
+        ))
         .unwrap()
         .code;
     let native = auth

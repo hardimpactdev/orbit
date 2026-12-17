@@ -23,52 +23,88 @@ use crate::{
     tasks, workflow,
 };
 
-/// How many parks [`schedule`] started that have not ended yet.
-static PENDING: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
-    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+/// Per-application count of pending background park checks started by [`schedule`]. Scoped per
+/// `Application` so parallel tests never wait on each other's park checks.
+pub(crate) struct ParkState {
+    pending: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for ParkState {
+    fn default() -> Self {
+        Self {
+            pending: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
+
+static FALLBACK_STATE: std::sync::LazyLock<Arc<ParkState>> =
+    std::sync::LazyLock::new(|| Arc::new(ParkState::default()));
+
+async fn state() -> Arc<ParkState> {
+    laravel::resolve::<ParkState>()
+        .await
+        .map_or_else(|_| Arc::clone(&FALLBACK_STATE), Into::into)
+}
 
 /// Waits until every park [`schedule`] started so far has ended. Tests use it; the Gateway never waits for a park.
 pub(crate) async fn settled() {
-    let _ = PENDING.subscribe().wait_for(|pending| *pending == 0).await;
+    let state = state().await;
+    let _ = state
+        .pending
+        .subscribe()
+        .wait_for(|pending| *pending == 0)
+        .await;
 }
 
 /// Looks at parking task `task` in the background, after the caller's task lock is released. [`settled`] waits for
 /// the part that can take the task lock: the checks and the record of the sleep, not the sleep on the node.
-pub(crate) fn schedule(task: i64) {
-    PENDING.send_modify(|pending| *pending += 1);
-    laravel::task::spawn(async move {
-        let mut pending = Some(Pending);
-        let result = match laravel::resolve::<dyn Host>().await {
-            Ok(host) => {
-                let host: Arc<dyn Host> = host.into();
-                match begin(&host, task).await {
-                    Ok(Some((instance, operation))) => {
-                        drop(pending.take());
-                        finish(&host, task, instance, operation).await
+pub(crate) fn schedule(task: i64) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let state = state().await;
+        // Construct the RAII guard BEFORE `spawn` so dropping an unpolled future still decrements `pending`.
+        let mut pending = Some(Pending::enter(state));
+        laravel::task::spawn(async move {
+            let result = match laravel::resolve::<dyn Host>().await {
+                Ok(host) => {
+                    let host: Arc<dyn Host> = host.into();
+                    match begin(&host, task).await {
+                        Ok(Some((instance, operation))) => {
+                            drop(pending.take());
+                            finish(&host, task, instance, operation).await
+                        }
+                        Ok(None) => Ok(false),
+                        Err(error) => Err(error),
                     }
-                    Ok(None) => Ok(false),
-                    Err(error) => Err(error),
                 }
+                Err(_) => Ok(false),
+            };
+            drop(pending);
+            if let Err(error) = result {
+                tracing::warn!(
+                    task,
+                    code = error.code,
+                    "Could not look at parking the task"
+                );
             }
-            Err(_) => Ok(false),
-        };
-        drop(pending);
-        if let Err(error) = result {
-            tracing::warn!(
-                task,
-                code = error.code,
-                "Could not look at parking the task"
-            );
-        }
-    });
+        });
+    })
 }
 
 /// One park counted by [`settled`] until it is dropped.
-struct Pending;
+struct Pending {
+    state: Arc<ParkState>,
+}
+
+impl Pending {
+    fn enter(state: Arc<ParkState>) -> Self {
+        state.pending.send_modify(|pending| *pending += 1);
+        Self { state }
+    }
+}
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        PENDING.send_modify(|pending| *pending -= 1);
+        self.state.pending.send_modify(|pending| *pending -= 1);
     }
 }
 
@@ -140,6 +176,8 @@ async fn finish(
         ),
         Err(error) => Some(error.code.to_owned()),
     };
+    // An end of a merged task that this sleep held off runs now (`crate::merged`).
+    crate::merged::after_hold(task).await?;
     if let Some(code) = failed {
         refused(task, instance, &code);
         return Ok(false);
@@ -158,14 +196,29 @@ fn refused(task: i64, instance: i64, code: &str) {
     );
 }
 
-/// Task `task`'s awake Linux task instance when the task only waits on its open pull request, read under the task
-/// lock; `None` when anything is pending or running, or the task must stay awake.
+/// Task `task`'s awake Linux task instance when the task only waits on its open pull request or on
+/// human attention with no active turn/check/publication in flight, read under the task lock;
+/// `None` when anything is pending or running, or the task must stay awake.
 async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
     let Some(row) = store::get(task).await? else {
         return Ok(None);
     };
-    if !only_waiting(&row)? || merged(task).await? || !workflow::waits_on_pull_request(task).await?
+    if row.parent_id.is_some()
+        || row.ended_at.is_some()
+        || row.merged_at.is_some()
+        || row.mode.is_interactive()
     {
+        return Ok(None);
+    }
+    let waiting = if only_waiting(&row)? {
+        workflow::waits_on_pull_request(task).await?
+    } else if let Some(attention) = &row.attention {
+        tasks::status_of(&row)?.active()
+            && workflow::parkable_attention(host, task, attention.reason).await?
+    } else {
+        false
+    };
+    if !waiting {
         return Ok(None);
     }
     let Some(binding) = store::task_instance(task).await? else {
@@ -189,24 +242,11 @@ async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
     Ok(ready.then_some(instance))
 }
 
-/// Whether `task` is an automated top-level task that waits for review and is not flagged: a task flagged for any
-/// reason (an agent's question, a failed turn, check, publication or wake, the review limit) stays awake for the
-/// operator.
+/// Whether `task` is an automated top-level task that waits for review and is not flagged.
 fn only_waiting(task: &Row) -> HostResult<bool> {
     Ok(task.parent_id.is_none()
         && task.ended_at.is_none()
         && task.attention.is_none()
         && !task.mode.is_interactive()
         && tasks::status_of(task)? == TaskStatus::WaitingForReview)
-}
-
-async fn merged(task: i64) -> HostResult<bool> {
-    Ok(
-        store::sql("SELECT merged_at IS NOT NULL FROM tasks WHERE id = ?1")?
-            .bind(task)
-            .scalar::<bool>()
-            .await
-            .map_err(crate::database_error)?
-            .unwrap_or(false),
-    )
 }

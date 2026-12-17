@@ -952,6 +952,19 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         .is_some();
     let deployed =
         op.kind == crate::operations::kinds::instances::DEPLOY && op.status == Status::Succeeded;
+    // A pre-cutover failure/cancellation of a restricted Linux task transfer frees the slot that
+    // `incoming_task_transfer_count` reserved on the destination node; wake queued Linux tasks once
+    // this transaction commits and holds have been released.
+    let released_incoming_task_slot = if op.kind == crate::operations::kinds::INSTANCE_TRANSFER
+        && op.status != Status::Succeeded
+        && let (Some(instance_id), Some(destination)) = (
+            op.input["instance_id"].as_i64(),
+            op.input["destination"].as_str(),
+        ) {
+        instances::holds_incoming_task_slot(instance_id, destination).await?
+    } else {
+        false
+    };
     laravel::db::after_commit(move || async move {
         // The Operation ended: its holds go, and every waiter checks again.
         if let Ok(state) = laravel::container::resolve::<crate::AppState>().await {
@@ -990,6 +1003,9 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         Ok(())
     })
     .await?;
+    if released_incoming_task_slot {
+        crate::extensions::linux_task_capacity_changed().await?;
+    }
     realtime::updated(Record::Operation(op.id)).await?;
     sql("DELETE FROM operation_steps WHERE operation = ?1")?
         .bind(op.id.to_string())

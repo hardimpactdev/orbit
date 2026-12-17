@@ -1294,6 +1294,8 @@ impl<'a> Node<'a> {
             application,
             dev_env: None,
             pkg_cache: mount == StepMount::WithPkgCache,
+            // A release's containers keep no build output.
+            log: None,
         }
         .run(
             &self.project,

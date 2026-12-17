@@ -773,6 +773,23 @@ async fn settle_check(app: &Application, id: uuid::Uuid) -> db::Operation {
     db::get_operation(id).await.unwrap().unwrap()
 }
 
+/// Waits for any background `park::schedule` attempt (and its refused `instance.sleep_frozen`
+/// Operation, if started) to settle so subsequent pull-count assertions and synchronous steps
+/// observe an awake, unlocked Instance.
+async fn settle_refused_park(app: &Application, instance: i64) {
+    crate::extensions::settle_background().await;
+    if let Ok(Some(op)) =
+        db::latest_instance_operation(instance, orbit_proto::action::INSTANCE_SLEEP_FROZEN).await
+        && matches!(op.status, db::Status::Queued | db::Status::Running)
+    {
+        let _ = app
+            .resolve::<dyn orbit_extension::Host>()
+            .await
+            .wait_operation(op.id, std::time::Duration::from_secs(10))
+            .await;
+    }
+}
+
 async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: &str) {
     use orbit_proto::{
         action,
@@ -935,6 +952,7 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
             "missing candidate" => {
                 assert_eq!(turns.len(), 1);
                 assert_eq!(shown["attention"]["reason"], "check_failed");
+                settle_refused_park(app, i64::try_from(instance).unwrap()).await;
             }
             _ => unreachable!(),
         }
@@ -1698,6 +1716,15 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     Some("sleep 600") => return Err(rpc::cancelled()),
                     _ => json!({"exit_code": 0, "output": "ok"}),
                 },
+                action::INSTANCE_SLEEP_FROZEN => {
+                    // This fixture tests synchronous recovery and exact `TASK_METRICS` pull counts
+                    // across `turn_failed` / `missing_receipt` without parking; behave like a node
+                    // whose agent refuses freeze-sleep so the Instance stays awake.
+                    return Err(orbit_proto::ActionError::from(format!(
+                        "unknown action kind: {kind}"
+                    ))
+                    .with_code("action.unknown"));
+                }
                 action::INSTANCE_DESTROY | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => {
                     json!({})
                 }
@@ -1795,6 +1822,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 assert_eq!(PULLS.load(Ordering::SeqCst), before_idle, "idle tasks make no periodic usage calls");
             }
             if ending == "complete" {
+                let instance = show(&s, task).await["instance_id"].as_i64().unwrap();
+                settle_refused_park(&app, instance).await;
                 assert_recovery(&s, task).await;
                 assert_eq!(show(&s, task).await["attention"]["reason"], "turn_failed");
                 let (agents, error) = tool(&s, "task-agent-list", json!({"task": task})).await;
@@ -2069,6 +2098,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                     show(&s, task).await["attention"]["reason"],
                     "missing_receipt"
                 );
+                settle_refused_park(&app, instance).await;
                 assert_eq!(
                     agent
                         .runs()
@@ -2085,6 +2115,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 });
                 crate::conn_relay::observed(NODE, &failed).await.unwrap();
                 assert_eq!(show(&s, task).await["attention"]["reason"], "turn_failed");
+                settle_refused_park(&app, instance).await;
             }
             let valid = ReceiptFile::Present(
                 json!({
@@ -2288,6 +2319,9 @@ mod interactive;
 
 #[path = "tasks_request_changes_tests.rs"]
 mod request_changes;
+
+#[path = "tasks_merged_tests.rs"]
+mod merged;
 
 /// A promotion or a rollback replaces the default whose seed gate holds requested starts: once the swap commits, the
 /// copy-admission signal resumes them through normal admission against the new default. Here the promoted nested

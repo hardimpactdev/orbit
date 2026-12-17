@@ -1,5 +1,8 @@
 use chrono::{DateTime, Utc};
-use orbit_extension::task_merge::{FeedbackSource, GitHubFeedback, MergeEvent, TaskMergeQueue};
+use orbit_extension::{
+    task_merge::{FeedbackSource, GitHubFeedback, MergeEvent, TaskMergeQueue},
+    task_pull_requests::TaskPullRequests,
+};
 use orbit_proto::instance_check::Commit;
 use serde::Deserialize;
 
@@ -298,12 +301,62 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
     if projects.is_empty() {
         return Ok(0);
     }
+    // Tasks ends the task whose pull request merged, with or without Factory (`task/publish-and-merge`). Its failure
+    // does not stop the Factory's handling of the same delivery; the delivery still answers with it afterwards.
+    let mut tasks_failed = None;
+    if let MergeEvent::Merged {
+        number, merged_at, ..
+    } = &event
+        && let Ok(tasks) = laravel::resolve::<dyn TaskPullRequests>().await
+    {
+        let base = serde_json::from_slice::<MergedBase>(body)
+            .ok()
+            .map(|delivery| delivery.pull_request.base.name);
+        for &project in &projects {
+            if let Err(error) = tasks
+                .merged(
+                    project,
+                    *number,
+                    base.clone(),
+                    merged_at.unwrap_or_else(Utc::now),
+                )
+                .await
+            {
+                tracing::warn!(
+                    project,
+                    code = error.code,
+                    "Tasks could not record the merge"
+                );
+                tasks_failed.get_or_insert(error);
+            }
+        }
+    }
     let queue = laravel::resolve::<dyn TaskMergeQueue>().await?;
     let mut started = 0;
     for project in projects {
         started += queue.github_event(project, event.clone()).await?;
     }
-    Ok(started)
+    match tasks_failed {
+        Some(error) => Err(error.into()),
+        None => Ok(started),
+    }
+}
+
+/// The base branch of a merged pull request's delivery.
+#[derive(Deserialize)]
+struct MergedBase {
+    pull_request: MergedBaseRef,
+}
+
+#[derive(Deserialize)]
+struct MergedBaseRef {
+    base: BaseRef,
+}
+
+#[derive(Deserialize)]
+struct BaseRef {
+    #[serde(rename = "ref")]
+    name: String,
 }
 
 #[cfg(test)]

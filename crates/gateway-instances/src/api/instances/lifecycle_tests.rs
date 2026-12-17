@@ -217,6 +217,156 @@ async fn a_nested_fleet_instance_does_not_transfer(app: Application) {
     assert_eq!(code(&res), "instance.nested_fleet_transfer_unsupported");
 }
 
+#[laravel::test(app = transfer_admission_app)]
+async fn task_copy_transfer_enforces_destination_task_instances_and_task_slots(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    db::record_seal_key("a", &agent.seal_key("a"))
+        .await
+        .unwrap();
+    let def_id = instance_on("a", "shop", "laravel-app", "active").await;
+    let def = idb::get(def_id).await.unwrap().unwrap();
+    let now = Utc::now();
+
+    let make_copy = |node: &str, name: &str, restricted: bool| {
+        let project_id = def.project_id;
+        let node = node.to_owned();
+        let name = name.to_owned();
+        async move {
+            let copy = idb::insert(
+                &idb::NewInstance {
+                    project_id,
+                    node: node.clone(),
+                    worker_node: None,
+                    name: name.clone(),
+                    branch: Some(name),
+                    root: None,
+                    domain: None,
+                    source_instance_id: Some(def_id),
+                    environment: serde_json::Map::from_iter([("APP_KEY".into(), json!("k"))]),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+            if restricted {
+                idb::restrict_guest(copy.id).await.unwrap();
+            }
+            idb::set_container(
+                copy.id,
+                &format!("instance-{}", copy.id),
+                "10.253.0.12",
+                "main",
+                &"1".repeat(40),
+                now,
+            )
+            .await
+            .unwrap();
+            idb::set_status(copy.id, "active", now).await.unwrap();
+            copy.id
+        }
+    };
+
+    let task_a = make_copy("a", "task-1-a", true).await;
+    let task_a2 = make_copy("a", "task-2-a", true).await;
+    let feature_a = make_copy("a", "feat-a", false).await;
+
+    // 1. Destination `b` is not opted in (`task_instances = None`): task copy transfer is refused
+    //    with `409 instance.no_eligible_task_node`.
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{task_a}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(
+        code(&res),
+        orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE
+    );
+
+    // Explicitly opted in without `task_slots` is also refused with `409 instance.no_eligible_task_node`.
+    let mut b_settings = db::get_node("b").await.unwrap().unwrap().settings;
+    b_settings.task_instances = Some(true);
+    b_settings.task_slots = None;
+    db::node_settings::set_settings("b", &b_settings)
+        .await
+        .unwrap();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{task_a}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(
+        code(&res),
+        orbit_proto::instance::INSTANCE_NO_ELIGIBLE_TASK_NODE
+    );
+
+    // 2. Destination `b` has `task_instances = true, task_slots = 1` and already holds 1 awake
+    //    task copy: task copy transfer is refused with `429 instance.task_capacity_reached`.
+    b_settings.task_slots = Some(1);
+    db::node_settings::set_settings("b", &b_settings)
+        .await
+        .unwrap();
+    let holder_b = make_copy("b", "task-3-b", true).await;
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{task_a}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{res}");
+    assert_eq!(
+        code(&res),
+        orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED
+    );
+
+    // 3. Ordinary feature Instance transfer is NOT blocked by `task_slots` on `b`.
+    let (status, feat_op) = post(
+        &s,
+        &format!("/api/v1/instances/{feature_a}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{feat_op}");
+    agent.wait_for_held_receipt().await;
+    s.bus.release_held();
+    super::tests::settle(&s, &feat_op["data"]).await;
+
+    // 4. Sleeping the holder on `b` frees its slot: `task_a` now admits, and while `task_a`'s
+    //    transfer is in flight, a second task copy (`task_a2`) targeting `b` sees the in-flight
+    //    slot and is refused with `429 instance.task_capacity_reached`.
+    idb::set_power(holder_b, "asleep", now).await.unwrap();
+    agent.hold_kind(action::INSTANCE_TRANSFER_EXPORT);
+    let (status, task_op) = post(
+        &s,
+        &format!("/api/v1/instances/{task_a}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{task_op}");
+    agent.wait_for_held_receipt().await;
+
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{task_a2}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{res}");
+    assert_eq!(
+        code(&res),
+        orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED
+    );
+
+    s.bus.release_held();
+    super::tests::settle(&s, &task_op["data"]).await;
+}
+
 fn transfer_agent_app() -> Application {
     crate::app::testing_with(|s| {
         let agent = Agent::new(|kind, _params| match kind {
