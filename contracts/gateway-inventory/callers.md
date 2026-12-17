@@ -83,7 +83,7 @@ Adding an entry is a reviewed change. It never covers a prefix. The `check` summ
 
 ## State at this tree
 
-Of the 100 rows, 71 give 75 call records and 29 make no call. Ten of those 30 track the `api.send` capability in bridge code and panel manifests.
+Of the 100 rows, 71 give 75 call records and 29 make no call. Ten of those 29 track the `api.send` capability in bridge code and panel manifests.
 
 - **Allowlist arms (18)** are permissions, not calls. Each one is a call that conn-orbit may send.
 - **Uses (57)** are the calls that code makes: 56 in shipped code, and 1 that only tests run (`GET /api/v1/conn/panels`, which the allowlist also refuses).
@@ -93,9 +93,9 @@ Of the 100 rows, 71 give 75 call records and 29 make no call. Ten of those 30 tr
 - **Test-only (1):** `GET /api/v1/conn/panels`.
 - **Classified non-calls:** the native attention sender is inactive (it returns `None`), and `list_panels` is test-only.
 
-The `unsupported` baseline holds these 11 gap calls, one site each. It was checked against `docs/openapi.json` at this tree: none of them is served by method and path, and `GET /api/v1/instances/resolve` is served. The `/conn/projects` and `/conn/tasks` paths, branch and instance-name checks named in older docs are not sent by any shipped client (only doc comments and a fixture name them). The fixtures in `fixtures.rs` are not calls.
+The `unsupported` baseline holds these 9 gap calls, one site each. It was checked against `docs/openapi.json` at this tree: none of them is served by method and path, and `GET /api/v1/instances/resolve` is served. The `/conn/projects` and `/conn/tasks` paths, branch and instance-name checks named in older docs are not sent by any shipped client (only doc comments and a fixture name them). The fixtures in `fixtures.rs` are not calls.
 
-The release 2214 list of 46 ids is history, not coverage. This file uses it to name the seven GAP calls and, below, to list the requests Conn once made that Hub does not serve.
+The release 2214 list of 46 ids is history, not coverage. This file uses it to name the five GAP calls and, below, to list the requests Conn once made that Hub does not serve.
 
 ## Commander decisions
 
@@ -115,7 +115,7 @@ A request is either a live gap call (a status in `GAP_STATUSES`) from a client i
 
 ### Before and after
 
-With `decisions`, `excluded` and `station` emptied in a disposable copy, `commander` exits 1 with 28 unresolved requests. They are the 25 unsupported release 2214 ids that are not GAP ids, plus three live calls: `GET /api/v1/conn/panels` (`panels.rs:201`) and the iPhone's `PUT` and `DELETE` `me/push-device`. The 7 GAP ids are already Station's. `test_callers.py` asserts that exact list.
+With `decisions`, `excluded` and `station` emptied in a disposable copy, `commander` exits 1 with 28 unresolved requests. They are the 25 unsupported release 2214 ids that are not GAP ids, plus three live calls: `GET /api/v1/conn/panels` (`panels.rs:201`) and the iPhone's `PUT` and `DELETE` `me/push-device`. The 5 GAP ids are already Station's. `test_callers.py` asserts that exact list.
 
 At this tree, `commander` lists 33 requests and exits 0: 0 unresolved, 7 replaced (5 with loss), 11 removals, 2 excluded and 13 Station (5 GAP).
 
