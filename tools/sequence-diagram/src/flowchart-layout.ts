@@ -1,4 +1,6 @@
 import { DEFAULT_FLOWCHART_LIMITS } from './flowchart-parser.ts';
+import { createLayoutBudget, createOrthogonalRouter, segmentIntersectsRect, spend } from './flowchart-routing.ts';
+import type { LayoutBudget, RoutingObstacle } from './flowchart-routing.ts';
 import type { DecisionNodeStyle, FlowchartDirection, FlowchartRenderOptions, FlowEdge, FlowNode, FlowSubgraph, FormattedLine, LaidOutFlowchart, LayoutEdge, LayoutNode, LayoutSubgraph, NodeColorMode, OrbitTone, ParsedFlowchart, Point, RectBox, TextSpan } from './flowchart-types.ts';
 
 const CANVAS_PAD = 28;
@@ -13,23 +15,6 @@ const DUMMY_GAP = 22;
 const NODE_LINE_H = 17.5;
 const LABEL_LINE_H = 14.5;
 const TITLE_LINE_H = 21;
-
-interface LayoutBudget {
-  used: number;
-  readonly limit: number;
-}
-
-function createLayoutBudget(limit: number): LayoutBudget {
-  return { used: 0, limit };
-}
-
-function spend(budget: LayoutBudget | undefined, amount = 1): void {
-  if (!budget) return;
-  budget.used += amount;
-  if (budget.used > budget.limit) {
-    throw new Error(`This flowchart is too complex to draw (layout budget of ${budget.limit} exceeded).`);
-  }
-}
 
 export function measureTextWidth(text: string, fontSize: number, bold = false, budget?: LayoutBudget): number {
   spend(budget, text.length * 4);
@@ -1827,65 +1812,17 @@ function pointAtFraction(pts: Point[], frac: number, budget?: LayoutBudget): { p
   return { point: pts[0]!, tangent: { x: 1, y: 0 } };
 }
 
-function segmentIntersectsRect(a: Point, b: Point, r: RectBox, pad = 2): boolean {
-  const minX = r.x - pad;
-  const maxX = r.x + r.width + pad;
-  const minY = r.y - pad;
-  const maxY = r.y + r.height + pad;
-  const ax = a.x;
-  const ay = a.y;
-  const bx = b.x;
-  const by = b.y;
-  if ((ax > bx ? ax : bx) < minX || (ax < bx ? ax : bx) > maxX || (ay > by ? ay : by) < minY || (ay < by ? ay : by) > maxY) {
-    return false;
-  }
-  const dx = bx - ax;
-  const dy = by - ay;
-  let t0 = 0;
-  let t1 = 1;
-  if (Math.abs(dx) < 1e-9) {
-    if (ax < minX || ax > maxX) return false;
-  } else {
-    const invDx = 1 / dx;
-    let r0 = (minX - ax) * invDx;
-    let r1 = (maxX - ax) * invDx;
-    if (r0 > r1) {
-      const tmp = r0;
-      r0 = r1;
-      r1 = tmp;
-    }
-    if (r0 > t0) t0 = r0;
-    if (r1 < t1) t1 = r1;
-    if (t0 > t1) return false;
-  }
-  if (Math.abs(dy) < 1e-9) {
-    if (ay < minY || ay > maxY) return false;
-  } else {
-    const invDy = 1 / dy;
-    let r0 = (minY - ay) * invDy;
-    let r1 = (maxY - ay) * invDy;
-    if (r0 > r1) {
-      const tmp = r0;
-      r0 = r1;
-      r1 = tmp;
-    }
-    if (r0 > t0) t0 = r0;
-    if (r1 < t1) t1 = r1;
-    if (t0 > t1) return false;
-  }
-  return t0 <= t1;
-}
-
 export function layoutFlowchart(
   parsed: ParsedFlowchart,
-  options?: FlowchartRenderOptions
+  options?: FlowchartRenderOptions,
+  sharedBudget?: LayoutBudget
 ): LaidOutFlowchart {
   const decisionStyle: DecisionNodeStyle = options?.decisionStyle ?? 'card';
   const colorMode: NodeColorMode = options?.colorMode ?? 'role';
   const autoWrap = parsed.config.markdownAutoWrap;
   const maxRanks = options?.maxRanks ?? DEFAULT_FLOWCHART_LIMITS.maxRanks;
   const maxDummyNodes = options?.maxDummyNodes ?? DEFAULT_FLOWCHART_LIMITS.maxDummyNodes;
-  const budget = createLayoutBudget(options?.maxLayoutWork ?? DEFAULT_FLOWCHART_LIMITS.maxLayoutWork);
+  const budget = sharedBudget ?? createLayoutBudget(options?.maxLayoutWork ?? DEFAULT_FLOWCHART_LIMITS.maxLayoutWork);
 
   const subgraphMap = new Map<string, FlowSubgraph>(parsed.subgraphs.map((s) => [s.id, s]));
   const nodeMap = new Map<string, FlowNode>(parsed.nodes.map((n) => [n.id, n]));
@@ -2377,6 +2314,32 @@ export function layoutFlowchart(
   ];
 
   const routedEdges: LayoutEdge[] = [];
+  const reroutedEdgeIndices = new Set<number>();
+  const endpointOpenSgIds = new Set<string>();
+  for (const e of activeEdges) {
+    if (e.fromIsSubgraph) endpointOpenSgIds.add(e.from);
+    if (e.toIsSubgraph) endpointOpenSgIds.add(e.to);
+  }
+  const openSgSeedBoxes: RectBox[] = [];
+  for (const ls of layoutSubgraphs) {
+    if (!ls.collapsed && endpointOpenSgIds.has(ls.subgraph.id)) {
+      openSgSeedBoxes.push({ x: ls.x, y: ls.y, width: ls.width, height: ls.height });
+    }
+  }
+  const routerObstacles: RoutingObstacle[] = allObstacleBoxes;
+  const orthoRouter = createOrthogonalRouter(routerObstacles, openSgSeedBoxes, budget);
+  const usesPolygonBoundary = (s: FlowNode['shape'] | 'subgraph'): boolean =>
+    s === 'circle' ||
+    s === 'double-circle' ||
+    s === 'ellipse' ||
+    s === 'hexagon' ||
+    s === 'tri' ||
+    s === 'flip-tri' ||
+    s === 'parallelogram' ||
+    s === 'parallelogram-alt' ||
+    s === 'trapezoid' ||
+    s === 'trapezoid-alt' ||
+    s === 'asymmetric';
   spend(budget, activeEdges.length + allObstacleBoxes.length);
 
   for (const e of activeEdges) {
@@ -2583,19 +2546,6 @@ export function layoutFlowchart(
       let endPt: Point;
       const sign = isRev ? -1 : 1;
 
-      const usesPolygonBoundary = (s: FlowNode['shape'] | 'subgraph'): boolean =>
-        s === 'circle' ||
-        s === 'double-circle' ||
-        s === 'ellipse' ||
-        s === 'hexagon' ||
-        s === 'tri' ||
-        s === 'flip-tri' ||
-        s === 'parallelogram' ||
-        s === 'parallelogram-alt' ||
-        s === 'trapezoid' ||
-        s === 'trapezoid-alt' ||
-        s === 'asymmetric';
-
       if (src.shape === 'diamond' && decisionStyle === 'diamond') {
         if (!isHoriz) {
           if (firstTarget.x < scx - sb.width * 0.22) startPt = { x: sb.x, y: scy };
@@ -2762,7 +2712,8 @@ export function layoutFlowchart(
             const detourX = Math.abs(avgX - leftDetour) < Math.abs(avgX - rightDetour) ? leftDetour : rightDetour;
             const y1 = sPt.y + sign * 16;
             const y2 = ePt.y - sign * 16;
-            points = simplifyPolyline([sPt, { x: sPt.x, y: y1 }, { x: detourX, y: y1 }, { x: detourX, y: y2 }, { x: ePt.x, y: y2 }, ePt]);
+            const cand = simplifyPolyline([sPt, { x: sPt.x, y: y1 }, { x: detourX, y: y1 }, { x: detourX, y: y2 }, { x: ePt.x, y: y2 }, ePt]);
+            if (!polylineHitsObstacle(cand)) points = cand;
           }
         } else {
           const minX = Math.min(sPt.x, ePt.x);
@@ -2783,9 +2734,58 @@ export function layoutFlowchart(
             const detourY = Math.abs(avgY - topDetour) < Math.abs(avgY - botDetour) ? topDetour : botDetour;
             const x1 = sPt.x + sign * 16;
             const x2 = ePt.x - sign * 16;
-            points = simplifyPolyline([sPt, { x: x1, y: sPt.y }, { x: x1, y: detourY }, { x: x2, y: detourY }, { x: x2, y: ePt.y }, ePt]);
+            const cand = simplifyPolyline([sPt, { x: x1, y: sPt.y }, { x: x1, y: detourY }, { x: x2, y: detourY }, { x: x2, y: ePt.y }, ePt]);
+            if (!polylineHitsObstacle(cand)) points = cand;
           }
         }
+      }
+    }
+
+    if (polylineHitsObstacle(points)) {
+      const boundaryFn = (isSrc: boolean, face: 0 | 1 | 2 | 3, coord: number): Point => {
+        const ep = isSrc ? src : dst;
+        const b = ep.box;
+        const cx = b.x + b.width / 2;
+        const cy = b.y + b.height / 2;
+        const my = Math.min(6, b.height * 0.25);
+        const mx = Math.min(6, b.width * 0.25);
+        const cyClamped = Math.max(b.y + my, Math.min(b.y + b.height - my, coord));
+        const cxClamped = Math.max(b.x + mx, Math.min(b.x + b.width - mx, coord));
+        if (ep.shape === 'diamond' && decisionStyle === 'diamond') {
+          if (face === 0) return { x: b.x + b.width, y: cy };
+          if (face === 1) return { x: b.x, y: cy };
+          if (face === 2) return { x: cx, y: b.y + b.height };
+          return { x: cx, y: b.y };
+        }
+        if (usesPolygonBoundary(ep.shape)) {
+          const aim =
+            face === 0
+              ? { x: b.x + b.width + 120, y: cyClamped }
+              : face === 1
+                ? { x: b.x - 120, y: cyClamped }
+                : face === 2
+                  ? { x: cxClamped, y: b.y + b.height + 120 }
+                  : { x: cxClamped, y: b.y - 120 };
+          return shapeBoundaryPoint(b, ep.shape, decisionStyle, aim);
+        }
+        if (face === 0) return { x: b.x + b.width, y: cyClamped };
+        if (face === 1) return { x: b.x, y: cyClamped };
+        if (face === 2) return { x: cxClamped, y: b.y + b.height };
+        return { x: cxClamped, y: b.y };
+      };
+      const prefSrc = points[0] ?? { x: src.box.x + src.box.width / 2, y: src.box.y + src.box.height / 2 };
+      const prefDst = points.at(-1) ?? { x: dst.box.x + dst.box.width / 2, y: dst.box.y + dst.box.height / 2 };
+      const routed = isSelfLoop
+        ? orthoRouter.routeSelfLoop(
+            src.box, e.from, e.fromIsSubgraph, isHoriz, (selfLoopCount.get(e.from) ?? 1) - 1, boundaryFn
+          )
+        : orthoRouter.routeEdge(
+            src.box, dst.box, e.from, e.fromIsSubgraph, e.to, e.toIsSubgraph,
+            prefSrc, prefDst, isHoriz, isRev, isBack, boundaryFn
+          );
+      if (routed && routed.length >= 2) {
+        points = routed;
+        reroutedEdgeIndices.add(e.index);
       }
     }
 
@@ -2845,10 +2845,25 @@ export function layoutFlowchart(
         candidates.push({ x: p1.x + lw / 2 + 8, y: (p1.y + p2.y) / 2 });
         candidates.push({ x: p1.x, y: (p1.y + p2.y) / 2 });
       }
-    } else if (re.isBackEdge && re.points.length >= 4) {
+    } else if (re.isBackEdge && !reroutedEdgeIndices.has(re.edge.index) && re.points.length >= 4) {
       const p1 = re.points[1]!;
       const p2 = re.points[2]!;
       for (const f of [0.5, 0.35, 0.65, 0.25, 0.75]) {
+        candidates.push({ x: p1.x + (p2.x - p1.x) * f, y: p1.y + (p2.y - p1.y) * f });
+      }
+    } else if (re.isBackEdge && re.points.length >= 2) {
+      let bestIdx = 0;
+      let bestLen = -1;
+      for (let i = 0; i < re.points.length - 1; i++) {
+        const d = Math.hypot(re.points[i + 1]!.x - re.points[i]!.x, re.points[i + 1]!.y - re.points[i]!.y);
+        if (d > bestLen) {
+          bestLen = d;
+          bestIdx = i;
+        }
+      }
+      const p1 = re.points[bestIdx]!;
+      const p2 = re.points[bestIdx + 1]!;
+      for (const f of [0.5, 0.35, 0.65, 0.2, 0.8]) {
         candidates.push({ x: p1.x + (p2.x - p1.x) * f, y: p1.y + (p2.y - p1.y) * f });
       }
     } else {
@@ -2893,10 +2908,39 @@ export function layoutFlowchart(
           const rect: RectBox = { x: base.x + dx - lw / 2, y: base.y + dy - lh / 2, width: lw, height: lh };
           if (!overlapsOccupied(rect, 5)) {
             chosen = { x: base.x + dx, y: base.y + dy };
+            placed = true;
             break outer;
           }
         }
       }
+    }
+
+    if (!placed) {
+      const base = candidates[0]!;
+      const step = Math.max(18, Math.ceil(lh + 6));
+      outerWide: for (let r = 160 + step; r <= 720; r += step) {
+        const offsets: ReadonlyArray<readonly [number, number]> = [
+          [0, -r], [0, r], [r, 0], [-r, 0], [r, -r], [-r, -r], [r, r], [-r, r],
+        ];
+        for (const [dx, dy] of offsets) {
+          const rect: RectBox = { x: base.x + dx - lw / 2, y: base.y + dy - lh / 2, width: lw, height: lh };
+          if (!overlapsOccupied(rect, 4)) {
+            chosen = { x: base.x + dx, y: base.y + dy };
+            placed = true;
+            break outerWide;
+          }
+        }
+      }
+    }
+
+    if (!placed) {
+      let stripY = 0;
+      for (let k = 0; k < occupied.length; k++) {
+        const bottom = occupied[k]!.y + occupied[k]!.height;
+        if (k === 0 || bottom > stripY) stripY = bottom;
+      }
+      spend(budget, occupied.length + 1);
+      chosen = { x: candidates[0]!.x, y: stripY + 8 + lh / 2 };
     }
 
     re.label = { x: chosen.x, y: chosen.y, width: lw, height: lh, lines, formattedLines, step };

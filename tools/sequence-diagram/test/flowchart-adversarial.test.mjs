@@ -170,6 +170,11 @@ export function buildAdversarialCases(L = DEFAULT_FLOWCHART_LIMITS) {
       name: '64 subgraphs sg-to-node labeled 500 edges',
       src: 'flowchart TD\n' + lines(64, (g) => `subgraph s${g}\nn${g}_0\nn${g}_1\nn${g}_2\nend`) + '\n' + lines(E, (i) => `s${i % 64} -- "edge label ${i}" --> n${(i * 13 + 1) % 64}_${i % 3}`),
     },
+    {
+      name: '64 subgraphs sg-to-node 500 edges curved',
+      src: 'flowchart LR\n' + lines(64, (g) => `subgraph s${g}\nn${g}_0\nn${g}_1\nn${g}_2\nend`) + '\n' + lines(E, (i) => `s${i % 64} --> n${(i * 13 + 1) % 64}_${i % 3}`),
+      opts: { edgeStyle: 'curved' },
+    },
 
     // & fan-out lines
     { name: 'amp fanout 22x22', src: `flowchart TD\n${lhs22} --> ${rhs22}` },

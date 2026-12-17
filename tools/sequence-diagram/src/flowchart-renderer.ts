@@ -1,7 +1,9 @@
 import { decode, esc } from './renderer.ts';
-import { parseFlowchart } from './flowchart-parser.ts';
+import { DEFAULT_FLOWCHART_LIMITS, parseFlowchart } from './flowchart-parser.ts';
+import { buildSafeEdgePath, createLayoutBudget } from './flowchart-routing.ts';
 import { layoutFlowchart } from './flowchart-layout.ts';
 import { fmt, renderNodeShape, renderOrbitIconChip, toneVar } from './flowchart-shapes.ts';
+import type { LayoutBudget, RoutingObstacle } from './flowchart-routing.ts';
 import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, FlowchartLimits, FlowchartRenderOptions, FormattedLine, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OutcomeLabelStyle, Point, RenderedFlowchart } from './flowchart-types.ts';
 
 let patternCounter = 0;
@@ -117,68 +119,6 @@ function trimEndpoint(a: Point, b: Point, trim: number): Point {
   return { x: b.x - (dx / len) * trim, y: b.y - (dy / len) * trim };
 }
 
-function buildOrthogonalPath(pts: Point[]): string {
-  if (pts.length < 2) return '';
-  if (pts.length === 2) {
-    return `M${fmt(pts[0]!.x)},${fmt(pts[0]!.y)} L${fmt(pts[1]!.x)},${fmt(pts[1]!.y)}`;
-  }
-
-  const parts: string[] = [`M${fmt(pts[0]!.x)},${fmt(pts[0]!.y)}`];
-  for (let i = 1; i < pts.length - 1; i++) {
-    const prev = pts[i - 1]!;
-    const curr = pts[i]!;
-    const next = pts[i + 1]!;
-    const d1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
-    const d2 = Math.hypot(next.x - curr.x, next.y - curr.y);
-    const r = Math.min(10, d1 / 2, d2 / 2);
-    if (r < 1) {
-      parts.push(`L${fmt(curr.x)},${fmt(curr.y)}`);
-      continue;
-    }
-    const before = {
-      x: curr.x - ((curr.x - prev.x) / d1) * r,
-      y: curr.y - ((curr.y - prev.y) / d1) * r,
-    };
-    const after = {
-      x: curr.x + ((next.x - curr.x) / d2) * r,
-      y: curr.y + ((next.y - curr.y) / d2) * r,
-    };
-    parts.push(`L${fmt(before.x)},${fmt(before.y)} Q${fmt(curr.x)},${fmt(curr.y)} ${fmt(after.x)},${fmt(after.y)}`);
-  }
-  const last = pts.at(-1)!;
-  parts.push(`L${fmt(last.x)},${fmt(last.y)}`);
-  return parts.join(' ');
-}
-
-function buildCurvedPath(pts: Point[]): string {
-  if (pts.length < 2) return '';
-  if (pts.length === 2) {
-    return `M${fmt(pts[0]!.x)},${fmt(pts[0]!.y)} L${fmt(pts[1]!.x)},${fmt(pts[1]!.y)}`;
-  }
-  if (pts.length === 3) {
-    const [p0, p1, p2] = pts;
-    return `M${fmt(p0!.x)},${fmt(p0!.y)} Q${fmt(p1!.x)},${fmt(p1!.y)} ${fmt(p2!.x)},${fmt(p2!.y)}`;
-  }
-  if (pts.length === 4) {
-    const [p0, p1, p2, p3] = pts;
-    return `M${fmt(p0!.x)},${fmt(p0!.y)} C${fmt(p1!.x)},${fmt(p1!.y)} ${fmt(p2!.x)},${fmt(p2!.y)} ${fmt(p3!.x)},${fmt(p3!.y)}`;
-  }
-
-  // Smooth quadratic B-spline through segment midpoints: stays inside the obstacle-free corridor.
-  const parts: string[] = [`M${fmt(pts[0]!.x)},${fmt(pts[0]!.y)}`];
-  const firstMid = { x: (pts[0]!.x + pts[1]!.x) / 2, y: (pts[0]!.y + pts[1]!.y) / 2 };
-  parts.push(`L${fmt(firstMid.x)},${fmt(firstMid.y)}`);
-  for (let i = 1; i < pts.length - 1; i++) {
-    const curr = pts[i]!;
-    const next = pts[i + 1]!;
-    const mid = { x: (curr.x + next.x) / 2, y: (curr.y + next.y) / 2 };
-    parts.push(`Q${fmt(curr.x)},${fmt(curr.y)} ${fmt(mid.x)},${fmt(mid.y)}`);
-  }
-  const last = pts.at(-1)!;
-  parts.push(`L${fmt(last.x)},${fmt(last.y)}`);
-  return parts.join(' ');
-}
-
 function renderEdgeHead(head: EdgeHead, tip: Point, from: Point, color: string): string {
   if (head === 'none') return '';
   const dx = tip.x - from.x;
@@ -214,7 +154,9 @@ function renderEdge(
   re: LayoutEdge,
   edgeStyle: EdgeRoutingStyle,
   canvasMode: CanvasStyle,
-  outcomeLabelStyle: OutcomeLabelStyle
+  outcomeLabelStyle: OutcomeLabelStyle,
+  obstacles: readonly RoutingObstacle[],
+  budget: LayoutBudget
 ): { pathSvg: string; labelSvg: string } {
   const { edge, points, tone } = re;
   if (edge.lineStyle === 'invisible' || points.length < 2) {
@@ -236,7 +178,16 @@ function renderEdge(
   }
 
   const effectiveRouting: EdgeRoutingStyle = re.routing ?? edgeStyle;
-  const d = effectiveRouting === 'curved' ? buildCurvedPath(drawPts) : buildOrthogonalPath(drawPts);
+  const d = buildSafeEdgePath(
+    drawPts,
+    effectiveRouting,
+    obstacles,
+    edge.from,
+    edge.fromIsSubgraph,
+    edge.to,
+    edge.toIsSubgraph,
+    budget
+  );
   const cls =
     'fc-edge' +
     (edge.lineStyle === 'dotted' ? ' fc-dotted' : '') +
@@ -333,7 +284,8 @@ export function renderFlowchartSvg(
   if (options?.maxLabelLength !== undefined) limits.maxLabelLength = options.maxLabelLength;
 
   const parsed = parseFlowchart(source, limits);
-  const laid = layoutFlowchart(parsed, options);
+  const budget = createLayoutBudget(options?.maxLayoutWork ?? DEFAULT_FLOWCHART_LIMITS.maxLayoutWork);
+  const laid = layoutFlowchart(parsed, options, budget);
 
   const patId = `fc-dots-${++patternCounter}`;
   const out: string[] = [];
@@ -360,9 +312,23 @@ export function renderFlowchartSvg(
   }
 
   // Layer 2: Edge paths & arrowheads (below nodes so arrowheads kiss node borders cleanly)
+  const renderObstacles: RoutingObstacle[] = [
+    ...laid.nodes.map((ln) => ({
+      id: ln.node.id,
+      isSg: false,
+      box: { x: ln.x, y: ln.y, width: ln.width, height: ln.height },
+    })),
+    ...laid.subgraphs
+      .filter((ls) => ls.collapsed)
+      .map((ls) => ({
+        id: ls.subgraph.id,
+        isSg: true,
+        box: { x: ls.x, y: ls.y, width: ls.width, height: ls.height },
+      })),
+  ];
   const edgeLabels: string[] = [];
   for (const re of laid.edges) {
-    const { pathSvg, labelSvg } = renderEdge(re, edgeStyle, canvasMode, outcomeLabelStyle);
+    const { pathSvg, labelSvg } = renderEdge(re, edgeStyle, canvasMode, outcomeLabelStyle, renderObstacles, budget);
     if (pathSvg) out.push(pathSvg);
     if (labelSvg) edgeLabels.push(labelSvg);
   }

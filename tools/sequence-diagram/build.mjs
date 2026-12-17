@@ -12,6 +12,7 @@ const sequenceModules = ['icons', 'parser', 'renderer', 'panel'];
 const flowchartModules = [
   'flowchart-shapes',
   'flowchart-parser',
+  'flowchart-routing',
   'flowchart-layout',
   'flowchart-renderer',
 ];

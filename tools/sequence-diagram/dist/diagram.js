@@ -3764,6 +3764,1601 @@ function parseFlowchart(src        , limits                           )         
   };
 }
 
+// flowchart-routing.ts
+function createLayoutBudget(limit        )               {
+  return { used: 0, limit };
+}
+
+function spend(budget                          , amount = 1)       {
+  if (!budget) return;
+  budget.used += amount;
+  if (budget.used > budget.limit) {
+    throw new Error(`This flowchart is too complex to draw (layout budget of ${budget.limit} exceeded).`);
+  }
+}
+
+
+
+
+
+
+
+function segmentIntersectsRect(a       , b       , r         , pad = 2)          {
+  const minX = r.x - pad;
+  const maxX = r.x + r.width + pad;
+  const minY = r.y - pad;
+  const maxY = r.y + r.height + pad;
+  if (minX > maxX || minY > maxY) return false;
+  const ax = a.x;
+  const ay = a.y;
+  const bx = b.x;
+  const by = b.y;
+  if (
+    (ax > bx ? ax : bx) < minX ||
+    (ax < bx ? ax : bx) > maxX ||
+    (ay > by ? ay : by) < minY ||
+    (ay < by ? ay : by) > maxY
+  ) {
+    return false;
+  }
+  const dx = bx - ax;
+  const dy = by - ay;
+  let t0 = 0;
+  let t1 = 1;
+  if (Math.abs(dx) < 1e-9) {
+    if (ax < minX || ax > maxX) return false;
+  } else {
+    const invDx = 1 / dx;
+    let r0 = (minX - ax) * invDx;
+    let r1 = (maxX - ax) * invDx;
+    if (r0 > r1) {
+      const tmp = r0;
+      r0 = r1;
+      r1 = tmp;
+    }
+    if (r0 > t0) t0 = r0;
+    if (r1 < t1) t1 = r1;
+    if (t0 > t1) return false;
+  }
+  if (Math.abs(dy) < 1e-9) {
+    if (ay < minY || ay > maxY) return false;
+  } else {
+    const invDy = 1 / dy;
+    let r0 = (minY - ay) * invDy;
+    let r1 = (maxY - ay) * invDy;
+    if (r0 > r1) {
+      const tmp = r0;
+      r0 = r1;
+      r1 = tmp;
+    }
+    if (r0 > t0) t0 = r0;
+    if (r1 < t1) t1 = r1;
+    if (t0 > t1) return false;
+  }
+  return t0 <= t1;
+}
+
+// Strict-interior segment test against a box expanded by `pad` (or shrunk when negative).
+function segmentEntersRect(a       , b       , r         , pad        )          {
+  const minX = r.x - pad;
+  const maxX = r.x + r.width + pad;
+  const minY = r.y - pad;
+  const maxY = r.y + r.height + pad;
+  if (minX >= maxX || minY >= maxY) return false;
+  const ax = a.x;
+  const ay = a.y;
+  const bx = b.x;
+  const by = b.y;
+  if (
+    (ax > bx ? ax : bx) <= minX ||
+    (ax < bx ? ax : bx) >= maxX ||
+    (ay > by ? ay : by) <= minY ||
+    (ay < by ? ay : by) >= maxY
+  ) {
+    return false;
+  }
+  const dx = bx - ax;
+  const dy = by - ay;
+  let t0 = 0;
+  let t1 = 1;
+  if (Math.abs(dx) < 1e-9) {
+    if (ax <= minX || ax >= maxX) return false;
+  } else {
+    const invDx = 1 / dx;
+    let r0 = (minX - ax) * invDx;
+    let r1 = (maxX - ax) * invDx;
+    if (r0 > r1) {
+      const tmp = r0;
+      r0 = r1;
+      r1 = tmp;
+    }
+    if (r0 > t0) t0 = r0;
+    if (r1 < t1) t1 = r1;
+    if (t0 >= t1) return false;
+  }
+  if (Math.abs(dy) < 1e-9) {
+    if (ay <= minY || ay >= maxY) return false;
+  } else {
+    const invDy = 1 / dy;
+    let r0 = (minY - ay) * invDy;
+    let r1 = (maxY - ay) * invDy;
+    if (r0 > r1) {
+      const tmp = r0;
+      r0 = r1;
+      r1 = tmp;
+    }
+    if (r0 > t0) t0 = r0;
+    if (r1 < t1) t1 = r1;
+    if (t0 >= t1) return false;
+  }
+  return t0 < t1;
+}
+
+function segmentEntersAny(
+  a       ,
+  b       ,
+  obstacles                            ,
+  srcId        ,
+  srcIsSg         ,
+  dstId        ,
+  dstIsSg         ,
+  pad        ,
+  budget
+)          {
+  const sMinX = a.x < b.x ? a.x : b.x;
+  const sMaxX = a.x > b.x ? a.x : b.x;
+  const sMinY = a.y < b.y ? a.y : b.y;
+  const sMaxY = a.y > b.y ? a.y : b.y;
+  for (let i = 0; i < obstacles.length; i++) {
+    const obs = obstacles[i] ;
+    if ((obs.id === srcId && obs.isSg === srcIsSg) || (obs.id === dstId && obs.isSg === dstIsSg)) {
+      continue;
+    }
+    const r = obs.box;
+    if (
+      sMaxX <= r.x - pad ||
+      sMinX >= r.x + r.width + pad ||
+      sMaxY <= r.y - pad ||
+      sMinY >= r.y + r.height + pad
+    ) {
+      continue;
+    }
+    if (segmentEntersRect(a, b, r, pad)) {
+      spend(budget, i + 1);
+      return true;
+    }
+  }
+  spend(budget, obstacles.length + 1);
+  return false;
+}
+
+function polylineEntersAny(
+  pts                  ,
+  obstacles                            ,
+  srcId        ,
+  srcIsSg         ,
+  dstId        ,
+  dstIsSg         ,
+  pad        ,
+  budget
+)          {
+  for (let i = 0; i < pts.length - 1; i++) {
+    if (segmentEntersAny(pts[i] , pts[i + 1] , obstacles, srcId, srcIsSg, dstId, dstIsSg, pad, budget)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Simplify orthogonal/mixed routes with tight tolerance so long segments cannot drift into obstacles.
+function simplifyRoutePoints(pts                  )          {
+  const out          = [];
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i] ;
+    const prev = out.at(-1);
+    if (prev && Math.abs(p.x - prev.x) < 1e-3 && Math.abs(p.y - prev.y) < 1e-3) {
+      continue;
+    }
+    out.push(p);
+    while (out.length >= 3) {
+      const a = out[out.length - 3] ;
+      const b = out[out.length - 2] ;
+      const c = out[out.length - 1] ;
+      const sameX = Math.abs(a.x - b.x) < 1e-3 && Math.abs(b.x - c.x) < 1e-3;
+      const sameY = Math.abs(a.y - b.y) < 1e-3 && Math.abs(b.y - c.y) < 1e-3;
+      if (sameX || sameY) {
+        out.splice(out.length - 2, 1);
+      } else {
+        break;
+      }
+    }
+  }
+  return out;
+}
+
+function lowerBound(arr                   , target        )         {
+  let lo = 0;
+  let hi = arr.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (arr[mid]  < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Build minimal separating channel coordinates using adjacent (right, left) obstacle edge pairs.
+// For any two intervals separated by > 0, at least one (R, L) adjacent pair lies strictly between them.
+function buildChannelCoords(
+  obstacles                            ,
+  seedBoxes                    ,
+  isX         ,
+  pad        ,
+  outerMargin        ,
+  budget
+)           {
+  const raw                                  = [];
+  const pushBox = (b         )       => {
+    const a = (isX ? b.x : b.y) - pad;
+    const c = (isX ? b.x + b.width : b.y + b.height) + pad;
+    raw.push({ v: a, m: 1 }, { v: c, m: 2 });
+  };
+  for (const obs of obstacles) pushBox(obs.box);
+  for (const sb of seedBoxes) pushBox(sb);
+  spend(budget, raw.length * 4 + 1);
+  if (raw.length === 0) return [0];
+
+  raw.sort((u, v) => u.v - v.v);
+  const merged                                  = [];
+  for (let i = 0; i < raw.length; i++) {
+    const cur = raw[i] ;
+    const last = merged.at(-1);
+    if (last && cur.v - last.v < 1e-5) {
+      last.m |= cur.m;
+    } else {
+      merged.push({ v: cur.v, m: cur.m });
+    }
+  }
+
+  const out           = [merged[0] .v - outerMargin];
+  for (let i = 0; i < merged.length - 1; i++) {
+    const a = merged[i] ;
+    const b = merged[i + 1] ;
+    if ((a.m & 2) !== 0 && (b.m & 1) !== 0 && b.v - a.v > 1e-5) {
+      out.push((a.v + b.v) / 2);
+    }
+  }
+  out.push(merged.at(-1) .v + outerMargin);
+  spend(budget, merged.length + out.length);
+  return out;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function buildChannelGrid(
+  obstacles                            ,
+  seedBoxes                    ,
+  pad        ,
+  budget
+)              {
+  const outerMargin = 28;
+  const xs = buildChannelCoords(obstacles, seedBoxes, true, pad, outerMargin, budget);
+  const ys = buildChannelCoords(obstacles, seedBoxes, false, pad, outerMargin, budget);
+  const w = xs.length;
+  const h = ys.length;
+  const cells = w * h;
+  spend(budget, cells * 2 + obstacles.length * 4 + 1);
+
+  const ptFree = new Uint8Array(cells);
+  const hFree = new Uint8Array(cells);
+  const vFree = new Uint8Array(cells);
+  ptFree.fill(1);
+  hFree.fill(1);
+  vFree.fill(1);
+
+  for (let i = 0; i < obstacles.length; i++) {
+    const r = obstacles[i] .box;
+    const x0 = r.x - pad;
+    const x1 = r.x + r.width + pad;
+    const y0 = r.y - pad;
+    const y1 = r.y + r.height + pad;
+
+    // Grid points strictly inside (x0, x1) x (y0, y1)
+    let ixStart = lowerBound(xs, x0);
+    while (ixStart < w && xs[ixStart]  <= x0) ixStart++;
+    let ixEnd = lowerBound(xs, x1) - 1;
+    while (ixEnd >= 0 && xs[ixEnd]  >= x1) ixEnd--;
+
+    let iyStart = lowerBound(ys, y0);
+    while (iyStart < h && ys[iyStart]  <= y0) iyStart++;
+    let iyEnd = lowerBound(ys, y1) - 1;
+    while (iyEnd >= 0 && ys[iyEnd]  >= y1) iyEnd--;
+
+    // Horizontal segments [xs[ix], xs[ix+1]] at y = ys[iy] entering (x0, x1) x (y0, y1)
+    let hIxStart = lowerBound(xs, x0) - 1;
+    if (hIxStart < 0) hIxStart = 0;
+    while (hIxStart < w - 1 && xs[hIxStart + 1]  <= x0) hIxStart++;
+    let hIxEnd = lowerBound(xs, x1) - 1;
+    if (hIxEnd >= w - 1) hIxEnd = w - 2;
+    while (hIxEnd >= 0 && xs[hIxEnd]  >= x1) hIxEnd--;
+
+    // Vertical segments [ys[iy], ys[iy+1]] at x = xs[ix] entering (x0, x1) x (y0, y1)
+    let vIyStart = lowerBound(ys, y0) - 1;
+    if (vIyStart < 0) vIyStart = 0;
+    while (vIyStart < h - 1 && ys[vIyStart + 1]  <= y0) vIyStart++;
+    let vIyEnd = lowerBound(ys, y1) - 1;
+    if (vIyEnd >= h - 1) vIyEnd = h - 2;
+    while (vIyEnd >= 0 && ys[vIyEnd]  >= y1) vIyEnd--;
+
+    let marked = 0;
+    for (let iy = iyStart; iy <= iyEnd; iy++) {
+      const row = iy * w;
+      for (let ix = ixStart; ix <= ixEnd; ix++) ptFree[row + ix] = 0;
+      for (let ix = hIxStart; ix <= hIxEnd; ix++) hFree[row + ix] = 0;
+      marked += Math.max(0, ixEnd - ixStart + 1) + Math.max(0, hIxEnd - hIxStart + 1);
+    }
+    for (let iy = vIyStart; iy <= vIyEnd; iy++) {
+      const row = iy * w;
+      for (let ix = ixStart; ix <= ixEnd; ix++) vFree[row + ix] = 0;
+      marked += Math.max(0, ixEnd - ixStart + 1);
+    }
+    spend(budget, marked + 1);
+  }
+
+  const hBlockedPref = new Int32Array(cells);
+  for (let iy = 0; iy < h; iy++) {
+    const row = iy * w;
+    let acc = 0;
+    hBlockedPref[row] = 0;
+    for (let ix = 0; ix < w - 1; ix++) {
+      acc += hFree[row + ix] === 1 ? 0 : 1;
+      hBlockedPref[row + ix + 1] = acc;
+    }
+  }
+  const vBlockedPref = new Int32Array(cells);
+  for (let ix = 0; ix < w; ix++) {
+    let acc = 0;
+    vBlockedPref[ix] = 0;
+    for (let iy = 0; iy < h - 1; iy++) {
+      acc += vFree[iy * w + ix] === 1 ? 0 : 1;
+      vBlockedPref[(iy + 1) * w + ix] = acc;
+    }
+  }
+
+  const states = cells * 2;
+  return {
+    pad,
+    xs,
+    ys,
+    w,
+    h,
+    ptFree,
+    hFree,
+    vFree,
+    hBlockedPref,
+    vBlockedPref,
+    gScore: new Float64Array(states),
+    parent: new Int32Array(states),
+    seen: new Uint32Array(states),
+    closed: new Uint32Array(states),
+    gen: 0,
+    heapState: new Int32Array(states + 16),
+    heapF: new Float64Array(states + 16),
+    escapeParent: null,
+    escapeDist: null,
+  };
+}
+
+function isHClear(g             , ixA        , ixB        , iy        )          {
+  const row = iy * g.w;
+  const lo = ixA < ixB ? ixA : ixB;
+  const hi = ixA < ixB ? ixB : ixA;
+  return g.hBlockedPref[row + hi] === g.hBlockedPref[row + lo];
+}
+
+function isVClear(g             , iyA        , iyB        , ix        )          {
+  const lo = iyA < iyB ? iyA : iyB;
+  const hi = iyA < iyB ? iyB : iyA;
+  return g.vBlockedPref[hi * g.w + ix] === g.vBlockedPref[lo * g.w + ix];
+}
+
+function ensureEscapeTree(g             , budget              )       {
+  if (g.escapeParent !== null) return;
+  const { w, h, ptFree, hFree, vFree } = g;
+  const cells = w * h;
+  const ep = new Int32Array(cells);
+  const ed = new Int32Array(cells);
+  ep.fill(-1);
+  ed.fill(-1);
+  const queue = new Int32Array(cells);
+  let head = 0;
+  let tail = 0;
+
+  const seed = (ix        , iy        )       => {
+    const idx = iy * w + ix;
+    if (ep[idx] !== -1 || ptFree[idx] !== 1) return;
+    ep[idx] = -2;
+    ed[idx] = 0;
+    queue[tail++] = idx;
+  };
+  for (let ix = 0; ix < w; ix++) {
+    seed(ix, 0);
+    seed(ix, h - 1);
+  }
+  for (let iy = 1; iy < h - 1; iy++) {
+    seed(0, iy);
+    seed(w - 1, iy);
+  }
+
+  while (head < tail) {
+    const cur = queue[head++] ;
+    const d = ed[cur]  + 1;
+    const ix = cur % w;
+    const iy = (cur - ix) / w;
+    if (ix + 1 < w && hFree[cur] === 1 && ep[cur + 1] === -1 && ptFree[cur + 1] === 1) {
+      ep[cur + 1] = cur;
+      ed[cur + 1] = d;
+      queue[tail++] = cur + 1;
+    }
+    if (ix > 0 && hFree[cur - 1] === 1 && ep[cur - 1] === -1 && ptFree[cur - 1] === 1) {
+      ep[cur - 1] = cur;
+      ed[cur - 1] = d;
+      queue[tail++] = cur - 1;
+    }
+    if (iy + 1 < h && vFree[cur] === 1 && ep[cur + w] === -1 && ptFree[cur + w] === 1) {
+      ep[cur + w] = cur;
+      ed[cur + w] = d;
+      queue[tail++] = cur + w;
+    }
+    if (iy > 0 && vFree[cur - w] === 1 && ep[cur - w] === -1 && ptFree[cur - w] === 1) {
+      ep[cur - w] = cur;
+      ed[cur - w] = d;
+      queue[tail++] = cur - w;
+    }
+  }
+  spend(budget, tail * 4 + cells + 1);
+  g.escapeParent = ep;
+  g.escapeDist = ed;
+}
+
+// Face indices: 0 = right (+x), 1 = left (-x), 2 = bottom (+y), 3 = top (-y).
+
+
+
+
+
+
+
+
+
+const BEND_PENALTY = 120;
+const MAX_ASTAR_POPS = 3500;
+const MAX_TOTAL_ASTAR_POPS = 450_000;
+
+function facePenalty(face               , prefFace               , isBack         )         {
+  if (isBack) {
+    const prefHoriz = prefFace <= 1;
+    const faceHoriz = face <= 1;
+    if (faceHoriz !== prefHoriz) return 0;
+    return face === prefFace ? 80 : 120;
+  }
+  if (face === prefFace) return 0;
+  const opp = prefFace ^ 1;
+  if (face === opp) return 240;
+  return 90;
+}
+
+function collectPorts(
+  g             ,
+  box         ,
+  prefPt       ,
+  prefFace               ,
+  isBack         ,
+  isSrc         ,
+  boundaryFn                                                               ,
+  obstacles                            ,
+  srcId        ,
+  srcIsSg         ,
+  dstId        ,
+  dstIsSg         ,
+  allowInward         ,
+  budget
+)             {
+  const { xs, ys, w, h, ptFree, pad } = g;
+  const ports             = [];
+  const seenKeys = new Set        ();
+  const cx = box.x + box.width / 2;
+  const cy = box.y + box.height / 2;
+  const stubPad = Math.max(0.25, pad - 0.1);
+
+  const tryAdd = (ix        , iy        , dir       , face               , stub         , extraPen        )       => {
+    if (ix < 0 || ix >= w || iy < 0 || iy >= h) return;
+    if (ptFree[iy * w + ix] !== 1) return;
+    const key = ((iy * w + ix) << 3) | (dir << 2) | face;
+    if (seenKeys.has(key)) return;
+    if (polylineEntersAny(stub, obstacles, srcId, srcIsSg, dstId, dstIsSg, stubPad, budget)) return;
+    seenKeys.add(key);
+    ports.push({
+      ix,
+      iy,
+      dir,
+      face,
+      stub,
+      penalty: facePenalty(face, prefFace, isBack) + extraPen,
+    });
+  };
+
+  const ixLeft = lowerBound(xs, box.x - 1e-4) - 1;
+  let ixRight = lowerBound(xs, box.x + box.width + 1e-4);
+  if (ixRight >= w) ixRight = w - 1;
+  const iyTop = lowerBound(ys, box.y - 1e-4) - 1;
+  let iyBot = lowerBound(ys, box.y + box.height + 1e-4);
+  if (iyBot >= h) iyBot = h - 1;
+
+  // Candidate Y indices inside box (sorted closest to prefPt.y)
+  const innerYs           = [];
+  const iyInStart = lowerBound(ys, box.y + 1);
+  for (let iy = iyInStart; iy < h && ys[iy]  <= box.y + box.height - 1; iy++) {
+    innerYs.push(iy);
+  }
+  innerYs.sort((a, b) => Math.abs(ys[a]  - prefPt.y) - Math.abs(ys[b]  - prefPt.y));
+
+  // Candidate X indices inside box (sorted closest to prefPt.x)
+  const innerXs           = [];
+  const ixInStart = lowerBound(xs, box.x + 1);
+  for (let ix = ixInStart; ix < w && xs[ix]  <= box.x + box.width - 1; ix++) {
+    innerXs.push(ix);
+  }
+  innerXs.sort((a, b) => Math.abs(xs[a]  - prefPt.x) - Math.abs(xs[b]  - prefPt.x));
+
+  const clampY = (y        )         => {
+    const margin = Math.min(6, box.height * 0.25);
+    return Math.max(box.y + margin, Math.min(box.y + box.height - margin, y));
+  };
+  const clampX = (x        )         => {
+    const margin = Math.min(6, box.width * 0.25);
+    return Math.max(box.x + margin, Math.min(box.x + box.width - margin, x));
+  };
+
+  const prefY = clampY(prefPt.y);
+  const prefX = clampX(prefPt.x);
+
+  // Horizontal faces: 0 = right, 1 = left
+  for (const face of [0, 1]         ) {
+    const ixCandidates           = [];
+    const ixOut = face === 0 ? ixRight : ixLeft;
+    if (ixOut >= 0 && ixOut < w && (face === 0 ? xs[ixOut]  > box.x + box.width - 1e-4 : xs[ixOut]  < box.x + 1e-4)) {
+      ixCandidates.push(ixOut);
+    }
+    if (allowInward && innerXs.length > 0) {
+      ixCandidates.push(face === 0 ? innerXs[innerXs.length - 1]  : innerXs[0] );
+    }
+    for (const ix of ixCandidates) {
+      const gx = xs[ix] ;
+      let addedDirect = 0;
+      for (const iy of innerYs) {
+        if (addedDirect >= 3) break;
+        const gy = ys[iy] ;
+        const bPt = boundaryFn(isSrc, face, gy);
+        const stub =
+          Math.abs(bPt.y - gy) < 0.05
+            ? [bPt, { x: gx, y: gy }]
+            : [bPt, { x: gx, y: bPt.y }, { x: gx, y: gy }];
+        const before = ports.length;
+        tryAdd(ix, iy, stub.length === 2 ? 0 : 1, face, stub, Math.abs(gy - prefPt.y) * 0.2);
+        if (ports.length > before) addedDirect++;
+      }
+      for (const anchorY of Math.abs(prefY - cy) > 2 ? [prefY, cy] : [prefY]) {
+        const bPt = boundaryFn(isSrc, face, anchorY);
+        for (const iy of [iyTop, iyBot]) {
+          if (iy < 0 || iy >= h) continue;
+          const gy = ys[iy] ;
+          const stub = [bPt, { x: gx, y: bPt.y }, { x: gx, y: gy }];
+          const pen = Math.abs(anchorY - prefPt.y) * 0.2 + Math.abs(gy - bPt.y) + BEND_PENALTY * 0.6;
+          tryAdd(ix, iy, 1, face, stub, pen);
+        }
+      }
+    }
+  }
+
+  // Vertical faces: 2 = bottom, 3 = top
+  for (const face of [2, 3]         ) {
+    const iyCandidates           = [];
+    const iyOut = face === 2 ? iyBot : iyTop;
+    if (iyOut >= 0 && iyOut < h && (face === 2 ? ys[iyOut]  > box.y + box.height - 1e-4 : ys[iyOut]  < box.y + 1e-4)) {
+      iyCandidates.push(iyOut);
+    }
+    if (allowInward && innerYs.length > 0) {
+      iyCandidates.push(face === 2 ? innerYs[innerYs.length - 1]  : innerYs[0] );
+    }
+    for (const iy of iyCandidates) {
+      const gy = ys[iy] ;
+      let addedDirect = 0;
+      for (const ix of innerXs) {
+        if (addedDirect >= 3) break;
+        const gx = xs[ix] ;
+        const bPt = boundaryFn(isSrc, face, gx);
+        const stub =
+          Math.abs(bPt.x - gx) < 0.05
+            ? [bPt, { x: gx, y: gy }]
+            : [bPt, { x: bPt.x, y: gy }, { x: gx, y: gy }];
+        const before = ports.length;
+        tryAdd(ix, iy, stub.length === 2 ? 1 : 0, face, stub, Math.abs(gx - prefPt.x) * 0.2);
+        if (ports.length > before) addedDirect++;
+      }
+      for (const anchorX of Math.abs(prefX - cx) > 2 ? [prefX, cx] : [prefX]) {
+        const bPt = boundaryFn(isSrc, face, anchorX);
+        for (const ix of [ixLeft, ixRight]) {
+          if (ix < 0 || ix >= w) continue;
+          const gx = xs[ix] ;
+          const stub = [bPt, { x: bPt.x, y: gy }, { x: gx, y: gy }];
+          const pen = Math.abs(anchorX - prefPt.x) * 0.2 + Math.abs(gx - bPt.x) + BEND_PENALTY * 0.6;
+          tryAdd(ix, iy, 0, face, stub, pen);
+        }
+      }
+    }
+  }
+
+  return ports;
+}
+
+function appendReversed(out         , stub                  )       {
+  for (let i = stub.length - 1; i >= 0; i--) out.push(stub[i] );
+}
+
+// Tier 1: O(1) visibility queries for 0-, 1-, and outer-ring 2-bend connections between ports.
+function tryDirectPortRoute(
+  g             ,
+  srcPorts                     ,
+  dstPorts                     ,
+  budget
+)                 {
+  const { xs, ys, w, h } = g;
+  let bestCost = Infinity;
+  let bestPts                 = null;
+  spend(budget, srcPorts.length * dstPorts.length + 1);
+
+  for (let si = 0; si < srcPorts.length; si++) {
+    const sp = srcPorts[si] ;
+    const sx = xs[sp.ix] ;
+    const sy = ys[sp.iy] ;
+    for (let di = 0; di < dstPorts.length; di++) {
+      const dp = dstPorts[di] ;
+      const dx = xs[dp.ix] ;
+      const dy = ys[dp.iy] ;
+      const base = sp.penalty + dp.penalty + Math.abs(sx - dx) + Math.abs(sy - dy);
+      if (base >= bestCost) continue;
+
+      // Same point
+      if (sp.ix === dp.ix && sp.iy === dp.iy) {
+        const c = base + (sp.dir === dp.dir ? 0 : BEND_PENALTY);
+        if (c < bestCost) {
+          bestCost = c;
+          const pts = [...sp.stub];
+          appendReversed(pts, dp.stub);
+          bestPts = pts;
+        }
+        continue;
+      }
+
+      // 0-bend straight horizontal or vertical
+      if (sp.iy === dp.iy && isHClear(g, sp.ix, dp.ix, sp.iy)) {
+        const c = base + (sp.dir === 0 ? 0 : BEND_PENALTY) + (dp.dir === 0 ? 0 : BEND_PENALTY);
+        if (c < bestCost) {
+          bestCost = c;
+          const pts = [...sp.stub];
+          appendReversed(pts, dp.stub);
+          bestPts = pts;
+        }
+      }
+      if (sp.ix === dp.ix && isVClear(g, sp.iy, dp.iy, sp.ix)) {
+        const c = base + (sp.dir === 1 ? 0 : BEND_PENALTY) + (dp.dir === 1 ? 0 : BEND_PENALTY);
+        if (c < bestCost) {
+          bestCost = c;
+          const pts = [...sp.stub];
+          appendReversed(pts, dp.stub);
+          bestPts = pts;
+        }
+      }
+
+      // 1-bend L: H then V
+      if (
+        sp.ix !== dp.ix &&
+        sp.iy !== dp.iy &&
+        g.ptFree[sp.iy * w + dp.ix] === 1 &&
+        isHClear(g, sp.ix, dp.ix, sp.iy) &&
+        isVClear(g, sp.iy, dp.iy, dp.ix)
+      ) {
+        const c = base + BEND_PENALTY + (sp.dir === 0 ? 0 : BEND_PENALTY) + (dp.dir === 1 ? 0 : BEND_PENALTY);
+        if (c < bestCost) {
+          bestCost = c;
+          const pts = [...sp.stub, { x: dx, y: sy }];
+          appendReversed(pts, dp.stub);
+          bestPts = pts;
+        }
+      }
+
+      // 1-bend L: V then H
+      if (
+        sp.ix !== dp.ix &&
+        sp.iy !== dp.iy &&
+        g.ptFree[dp.iy * w + sp.ix] === 1 &&
+        isVClear(g, sp.iy, dp.iy, sp.ix) &&
+        isHClear(g, sp.ix, dp.ix, dp.iy)
+      ) {
+        const c = base + BEND_PENALTY + (sp.dir === 1 ? 0 : BEND_PENALTY) + (dp.dir === 0 ? 0 : BEND_PENALTY);
+        if (c < bestCost) {
+          bestCost = c;
+          const pts = [...sp.stub, { x: sx, y: dy }];
+          appendReversed(pts, dp.stub);
+          bestPts = pts;
+        }
+      }
+
+      // 2-bend via outer top/bottom rows
+      for (const rIy of [0, h - 1]) {
+        const ry = ys[rIy] ;
+        const c =
+          sp.penalty +
+          dp.penalty +
+          Math.abs(sy - ry) +
+          Math.abs(sx - dx) +
+          Math.abs(dy - ry) +
+          BEND_PENALTY * 2 +
+          (sp.dir === 1 ? 0 : BEND_PENALTY) +
+          (dp.dir === 1 ? 0 : BEND_PENALTY);
+        if (c < bestCost && isVClear(g, sp.iy, rIy, sp.ix) && isVClear(g, dp.iy, rIy, dp.ix) && isHClear(g, sp.ix, dp.ix, rIy)) {
+          bestCost = c;
+          const pts = [...sp.stub, { x: sx, y: ry }, { x: dx, y: ry }];
+          appendReversed(pts, dp.stub);
+          bestPts = pts;
+        }
+      }
+
+      // 2-bend via outer left/right columns
+      for (const rIx of [0, w - 1]) {
+        const rx = xs[rIx] ;
+        const c =
+          sp.penalty +
+          dp.penalty +
+          Math.abs(sx - rx) +
+          Math.abs(sy - dy) +
+          Math.abs(dx - rx) +
+          BEND_PENALTY * 2 +
+          (sp.dir === 0 ? 0 : BEND_PENALTY) +
+          (dp.dir === 0 ? 0 : BEND_PENALTY);
+        if (c < bestCost && isHClear(g, sp.ix, rIx, sp.iy) && isHClear(g, dp.ix, rIx, dp.iy) && isVClear(g, sp.iy, dp.iy, rIx)) {
+          bestCost = c;
+          const pts = [...sp.stub, { x: rx, y: sy }, { x: rx, y: dy }];
+          appendReversed(pts, dp.stub);
+          bestPts = pts;
+        }
+      }
+    }
+  }
+  return bestPts ? simplifyRoutePoints(bestPts) : null;
+}
+
+// Tier 2a: bounded bend-aware A* on the compressed orthogonal channel grid.
+function runGridAStar(
+  g             ,
+  srcPorts                     ,
+  dstPorts                     ,
+  maxPops        ,
+  budget
+)                                                            {
+  const { xs, ys, w, h, ptFree, hFree, vFree, gScore, parent, seen, closed } = g;
+  g.gen = (g.gen + 1) >>> 0;
+  if (g.gen === 0) {
+    seen.fill(0);
+    closed.fill(0);
+    g.gen = 1;
+  }
+  const gen = g.gen;
+
+  const dstByCell = new Map                    ();
+  let minDstX = Infinity;
+  let maxDstX = -Infinity;
+  let minDstY = Infinity;
+  let maxDstY = -Infinity;
+  let minDstPen = Infinity;
+  for (const dp of dstPorts) {
+    const cell = dp.iy * w + dp.ix;
+    const list = dstByCell.get(cell);
+    if (list) list.push(dp);
+    else dstByCell.set(cell, [dp]);
+    const dx = xs[dp.ix] ;
+    const dy = ys[dp.iy] ;
+    if (dx < minDstX) minDstX = dx;
+    if (dx > maxDstX) maxDstX = dx;
+    if (dy < minDstY) minDstY = dy;
+    if (dy > maxDstY) maxDstY = dy;
+    if (dp.penalty < minDstPen) minDstPen = dp.penalty;
+  }
+
+  const heuristic = (ix        , iy        )         => {
+    const x = xs[ix] ;
+    const y = ys[iy] ;
+    const dx = x < minDstX ? minDstX - x : x > maxDstX ? x - maxDstX : 0;
+    const dy = y < minDstY ? minDstY - y : y > maxDstY ? y - maxDstY : 0;
+    return dx + dy + minDstPen;
+  };
+
+  let heapState = g.heapState;
+  let heapF = g.heapF;
+  let heapSize = 0;
+
+  const heapPush = (st        , f        )       => {
+    if (heapSize >= heapState.length) {
+      const nextState = new Int32Array(heapState.length * 2);
+      const nextF = new Float64Array(heapF.length * 2);
+      nextState.set(heapState);
+      nextF.set(heapF);
+      heapState = nextState;
+      heapF = nextF;
+      g.heapState = heapState;
+      g.heapF = heapF;
+    }
+    let i = heapSize++;
+    while (i > 0) {
+      const p = (i - 1) >>> 1;
+      if (heapF[p]  <= f) break;
+      heapState[i] = heapState[p] ;
+      heapF[i] = heapF[p] ;
+      i = p;
+    }
+    heapState[i] = st;
+    heapF[i] = f;
+  };
+
+  const heapPop = ()         => {
+    const top = heapState[0] ;
+    const lastSt = heapState[--heapSize] ;
+    const lastF = heapF[heapSize] ;
+    if (heapSize > 0) {
+      let i = 0;
+      const half = heapSize >>> 1;
+      while (i < half) {
+        let c = (i << 1) + 1;
+        const r = c + 1;
+        if (r < heapSize && heapF[r]  < heapF[c] ) c = r;
+        if (lastF <= heapF[c] ) break;
+        heapState[i] = heapState[c] ;
+        heapF[i] = heapF[c] ;
+        i = c;
+      }
+      heapState[i] = lastSt;
+      heapF[i] = lastF;
+    }
+    return top;
+  };
+
+  const srcPortByState = new Map                  ();
+  for (const sp of srcPorts) {
+    const st = ((sp.iy * w + sp.ix) << 1) | sp.dir;
+    if (seen[st] !== gen || sp.penalty < gScore[st] ) {
+      seen[st] = gen;
+      gScore[st] = sp.penalty;
+      parent[st] = -1;
+      srcPortByState.set(st, sp);
+      heapPush(st, sp.penalty + heuristic(sp.ix, sp.iy));
+    }
+  }
+
+  let bestTotal = Infinity;
+  let bestEndState = -1;
+  let bestDstPort                  = null;
+  let pops = 0;
+  let exhausted = false;
+
+  const relax = (curSt        , curG        , curDir        , nix        , niy        , ndir        , dist        )       => {
+    const nCell = niy * w + nix;
+    if (ptFree[nCell] !== 1) return;
+    const nSt = (nCell << 1) | ndir;
+    if (closed[nSt] === gen) return;
+    const ng = curG + dist + (curDir === ndir ? 0 : BEND_PENALTY);
+    if (ng >= bestTotal) return;
+    if (seen[nSt] !== gen || ng < gScore[nSt] ) {
+      seen[nSt] = gen;
+      gScore[nSt] = ng;
+      parent[nSt] = curSt;
+      heapPush(nSt, ng + heuristic(nix, niy));
+    }
+  };
+
+  while (heapSize > 0) {
+    if (heapF[0]  >= bestTotal) break;
+    if (pops >= maxPops) {
+      exhausted = true;
+      break;
+    }
+    const st = heapPop();
+    if (closed[st] === gen) continue;
+    closed[st] = gen;
+    pops++;
+
+    const curG = gScore[st] ;
+    const cell = st >>> 1;
+    const dir = st & 1;
+
+    const goals = dstByCell.get(cell);
+    if (goals) {
+      for (const dp of goals) {
+        const total = curG + dp.penalty + (dir === dp.dir ? 0 : BEND_PENALTY);
+        if (total < bestTotal) {
+          bestTotal = total;
+          bestEndState = st;
+          bestDstPort = dp;
+        }
+      }
+    }
+
+    const ix = cell % w;
+    const iy = (cell - ix) / w;
+    if (ix + 1 < w && hFree[cell] === 1) {
+      relax(st, curG, dir, ix + 1, iy, 0, xs[ix + 1]  - xs[ix] );
+    }
+    if (ix > 0 && hFree[cell - 1] === 1) {
+      relax(st, curG, dir, ix - 1, iy, 0, xs[ix]  - xs[ix - 1] );
+    }
+    if (iy + 1 < h && vFree[cell] === 1) {
+      relax(st, curG, dir, ix, iy + 1, 1, ys[iy + 1]  - ys[iy] );
+    }
+    if (iy > 0 && vFree[cell - w] === 1) {
+      relax(st, curG, dir, ix, iy - 1, 1, ys[iy]  - ys[iy - 1] );
+    }
+  }
+  spend(budget, pops * 4 + srcPorts.length + dstPorts.length + 1);
+
+  if (bestEndState === -1 || !bestDstPort) {
+    return { pts: null, pops, exhausted };
+  }
+
+  const chain          = [];
+  let cur = bestEndState;
+  let startState = cur;
+  while (cur !== -1) {
+    startState = cur;
+    const cell = cur >>> 1;
+    const ix = cell % w;
+    const iy = (cell - ix) / w;
+    chain.push({ x: xs[ix] , y: ys[iy]  });
+    cur = parent[cur] ;
+  }
+  const sp = srcPortByState.get(startState);
+  const pts          = sp ? [...sp.stub] : [];
+  for (let i = chain.length - 1; i >= 0; i--) pts.push(chain[i] );
+  appendReversed(pts, bestDstPort.stub);
+  return { pts: simplifyRoutePoints(pts), pops, exhausted: false };
+}
+
+// Compute clockwise perimeter position along the outer rectangle [x0, x1] x [y0, y1].
+function ringPerimeter(x        , y        , x0        , x1        , y0        , y1        )                                       {
+  const rw = x1 - x0;
+  const rh = y1 - y0;
+  if (Math.abs(y - y0) < 1e-4) return { side: 0, pos: x - x0 }; // top, left->right
+  if (Math.abs(x - x1) < 1e-4) return { side: 1, pos: rw + (y - y0) }; // right, top->bottom
+  if (Math.abs(y - y1) < 1e-4) return { side: 2, pos: rw + rh + (x1 - x) }; // bottom, right->left
+  return { side: 3, pos: 2 * rw + rh + (y1 - y) }; // left, bottom->top
+}
+
+// Tier 2b: O(W + H) guaranteed obstacle-free route via cached multi-source escape to the outer ring.
+function runOuterRingEscape(
+  g             ,
+  srcPorts                     ,
+  dstPorts                     ,
+  ringShift        ,
+  budget
+)                 {
+  ensureEscapeTree(g, budget);
+  const ep = g.escapeParent ;
+  const ed = g.escapeDist ;
+  const { xs, ys, w, h } = g;
+
+  const pickBest = (ports                     )                  => {
+    let best                  = null;
+    let bestScore = Infinity;
+    for (const p of ports) {
+      const idx = p.iy * w + p.ix;
+      if (ep[idx] === -1) continue;
+      const score = ed[idx]  * 40 + p.penalty;
+      if (score < bestScore) {
+        bestScore = score;
+        best = p;
+      }
+    }
+    return best;
+  };
+
+  const sp = pickBest(srcPorts);
+  const dp = pickBest(dstPorts);
+  if (!sp || !dp) return null;
+
+  const trace = (startCell        )           => {
+    const seq           = [];
+    let c = startCell;
+    while (c >= 0) {
+      seq.push(c);
+      const next = ep[c] ;
+      if (next === -2) break;
+      c = next;
+    }
+    return seq;
+  };
+
+  const sCells = trace(sp.iy * w + sp.ix);
+  const dCells = trace(dp.iy * w + dp.ix);
+  spend(budget, sCells.length + dCells.length + 8);
+
+  // If the two escape paths share a cell before the ring, splice directly there.
+  const dIndex = new Map                ();
+  for (let i = 0; i < dCells.length; i++) dIndex.set(dCells[i] , i);
+  for (let i = 0; i < sCells.length; i++) {
+    const j = dIndex.get(sCells[i] );
+    if (j !== undefined) {
+      const pts          = [...sp.stub];
+      for (let k = 0; k <= i; k++) {
+        const c = sCells[k] ;
+        pts.push({ x: xs[c % w] , y: ys[Math.floor(c / w)]  });
+      }
+      for (let k = j - 1; k >= 0; k--) {
+        const c = dCells[k] ;
+        pts.push({ x: xs[c % w] , y: ys[Math.floor(c / w)]  });
+      }
+      appendReversed(pts, dp.stub);
+      return simplifyRoutePoints(pts);
+    }
+  }
+
+  const x0 = xs[0] ;
+  const x1 = xs[w - 1] ;
+  const y0 = ys[0] ;
+  const y1 = ys[h - 1] ;
+  const sRingCell = sCells.at(-1) ;
+  const dRingCell = dCells.at(-1) ;
+  const sRx = xs[sRingCell % w] ;
+  const sRy = ys[Math.floor(sRingCell / w)] ;
+  const dRx = xs[dRingCell % w] ;
+  const dRy = ys[Math.floor(dRingCell / w)] ;
+
+  const sP = ringPerimeter(sRx, sRy, x0, x1, y0, y1);
+  const dP = ringPerimeter(dRx, dRy, x0, x1, y0, y1);
+  const ox0 = x0 - ringShift;
+  const ox1 = x1 + ringShift;
+  const oy0 = y0 - ringShift;
+  const oy1 = y1 + ringShift;
+  const pushOut = (x        , y        , side               )        =>
+    side === 0 ? { x, y: oy0 } : side === 1 ? { x: ox1, y } : side === 2 ? { x, y: oy1 } : { x: ox0, y };
+
+  const sOut = pushOut(sRx, sRy, sP.side);
+  const dOut = pushOut(dRx, dRy, dP.side);
+  const corners                   = [
+    { x: ox1, y: oy0 }, // corner after side 0 (top-right)
+    { x: ox1, y: oy1 }, // corner after side 1 (bottom-right)
+    { x: ox0, y: oy1 }, // corner after side 2 (bottom-left)
+    { x: ox0, y: oy0 }, // corner after side 3 (top-left)
+  ];
+
+  const perim = 2 * (x1 - x0 + y1 - y0);
+  const cwDist = (dP.pos - sP.pos + perim) % perim;
+  const goCw = cwDist <= perim - cwDist;
+
+  const ringPts          = [sOut];
+  if (sP.side !== dP.side) {
+    let side = sP.side;
+    while (side !== dP.side) {
+      if (goCw) {
+        ringPts.push(corners[side] );
+        side = ((side + 1) & 3)                 ;
+      } else {
+        side = ((side + 3) & 3)                 ;
+        ringPts.push(corners[side] );
+      }
+    }
+  }
+  ringPts.push(dOut);
+
+  const pts          = [...sp.stub];
+  for (const c of sCells) pts.push({ x: xs[c % w] , y: ys[Math.floor(c / w)]  });
+  for (const rp of ringPts) pts.push(rp);
+  for (let i = dCells.length - 1; i >= 0; i--) {
+    const c = dCells[i] ;
+    pts.push({ x: xs[c % w] , y: ys[Math.floor(c / w)]  });
+  }
+  appendReversed(pts, dp.stub);
+  return simplifyRoutePoints(pts);
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function createOrthogonalRouter(
+  allObstacles                            ,
+  seedBoxes                    ,
+  budget
+)                   {
+  const grids = new Map                     ();
+  let totalAStarPops = 0;
+  let outerRingSeq = 0;
+
+  const getGrid = (pad        )              => {
+    let g = grids.get(pad);
+    if (!g) {
+      g = buildChannelGrid(allObstacles, seedBoxes, pad, budget);
+      grids.set(pad, g);
+    }
+    return g;
+  };
+
+  const pads                    = [6, 1.5, 0.25];
+
+  const routeWithPorts = (
+    g             ,
+    srcPorts                     ,
+    dstPorts
+  )                 => {
+    if (srcPorts.length === 0 || dstPorts.length === 0) return null;
+    const direct = tryDirectPortRoute(g, srcPorts, dstPorts, budget);
+    if (direct) return direct;
+    if (totalAStarPops < MAX_TOTAL_ASTAR_POPS) {
+      const res = runGridAStar(g, srcPorts, dstPorts, MAX_ASTAR_POPS, budget);
+      totalAStarPops += res.pops;
+      if (res.pts) return res.pts;
+      if (!res.exhausted) return null;
+    }
+    const ringShift = (outerRingSeq++ % 24) * 8;
+    return runOuterRingEscape(g, srcPorts, dstPorts, ringShift, budget);
+  };
+
+  return {
+    routeEdge(
+      srcBox,
+      dstBox,
+      srcId,
+      srcIsSg,
+      dstId,
+      dstIsSg,
+      prefSrcPt,
+      prefDstPt,
+      isHoriz,
+      isRev,
+      isBack,
+      boundaryFn
+    ) {
+      const prefSrcFace                = isHoriz ? (isRev ? 1 : 0) : isRev ? 3 : 2;
+      const prefDstFace                = (prefSrcFace ^ 1)                 ;
+      const boxesOverlap =
+        srcBox.x < dstBox.x + dstBox.width &&
+        dstBox.x < srcBox.x + srcBox.width &&
+        srcBox.y < dstBox.y + dstBox.height &&
+        dstBox.y < srcBox.y + srcBox.height;
+
+      for (const pad of pads) {
+        const g = getGrid(pad);
+        const srcPorts = collectPorts(
+          g, srcBox, prefSrcPt, prefSrcFace, isBack, true, boundaryFn,
+          allObstacles, srcId, srcIsSg, dstId, dstIsSg, srcIsSg && boxesOverlap, budget
+        );
+        const dstPorts = collectPorts(
+          g, dstBox, prefDstPt, prefDstFace, isBack, false, boundaryFn,
+          allObstacles, srcId, srcIsSg, dstId, dstIsSg, dstIsSg && boxesOverlap, budget
+        );
+        const pts = routeWithPorts(g, srcPorts, dstPorts);
+        if (pts && pts.length >= 2) return pts;
+      }
+      return null;
+    },
+
+    routeSelfLoop(srcBox, srcId, srcIsSg, isHoriz, loopIndex, boundaryFn) {
+      const b = srcBox;
+      const baseReach = 34 + loopIndex * 24;
+      const sides                               = isHoriz ? [2, 3, 0, 1] : [0, 1, 2, 3];
+
+      for (const pad of [4, 1.5, 0.25]) {
+        for (const face of sides) {
+          // Find nearest obstacle clearance directly facing this side.
+          let gap = baseReach + pad + 4;
+          for (let i = 0; i < allObstacles.length; i++) {
+            const obs = allObstacles[i] ;
+            if (obs.id === srcId && obs.isSg === srcIsSg) continue;
+            const r = obs.box;
+            if (face === 0 || face === 1) {
+              if (r.y + r.height + pad <= b.y || r.y - pad >= b.y + b.height) continue;
+              const d = face === 0 ? r.x - (b.x + b.width) : b.x - (r.x + r.width);
+              if (d >= 0 && d < gap) gap = d;
+            } else {
+              if (r.x + r.width + pad <= b.x || r.x - pad >= b.x + b.width) continue;
+              const d = face === 2 ? r.y - (b.y + b.height) : b.y - (r.y + r.height);
+              if (d >= 0 && d < gap) gap = d;
+            }
+          }
+          spend(budget, allObstacles.length + 1);
+
+          const maxSafe = gap - pad - 2;
+          const reaches = [baseReach, 26, 20, 14, 10, maxSafe].filter(
+            (r, idx, arr) => r >= 4 && r <= Math.max(baseReach, maxSafe) && arr.indexOf(r) === idx
+          );
+          for (const reach of reaches) {
+            let cand         ;
+            if (face === 0 || face === 1) {
+              const sx = face === 0 ? b.x + b.width : b.x;
+              const ox = face === 0 ? sx + reach : sx - reach;
+              const y1 = b.y + b.height * 0.32;
+              const y2 = b.y + b.height * 0.68;
+              cand = [{ x: sx, y: y1 }, { x: ox, y: y1 }, { x: ox, y: y2 }, { x: sx, y: y2 }];
+            } else {
+              const sy = face === 2 ? b.y + b.height : b.y;
+              const oy = face === 2 ? sy + reach : sy - reach;
+              const x1 = b.x + b.width * 0.68;
+              const x2 = b.x + b.width * 0.32;
+              cand = [{ x: x1, y: sy }, { x: x1, y: oy }, { x: x2, y: oy }, { x: x2, y: sy }];
+            }
+            if (!polylineEntersAny(cand, allObstacles, srcId, srcIsSg, srcId, srcIsSg, pad, budget)) {
+              return cand;
+            }
+          }
+        }
+      }
+
+      // Final fallback: route between two adjacent faces on the channel grid.
+      for (const pad of pads) {
+        const g = getGrid(pad);
+        const allPorts = collectPorts(
+          g, b, { x: b.x + b.width, y: b.y + b.height * 0.35 }, sides[0] , false, true, boundaryFn,
+          allObstacles, srcId, srcIsSg, srcId, srcIsSg, false, budget
+        );
+        if (allPorts.length >= 2) {
+          const firstFace = allPorts[0] .face;
+          const sp = allPorts.filter((p) => p.face === firstFace);
+          const dp = allPorts.filter((p) => p.face !== firstFace);
+          if (dp.length > 0) {
+            const pts = routeWithPorts(g, sp, dp);
+            if (pts && pts.length >= 3) return pts;
+          }
+        }
+      }
+      return null;
+    },
+  };
+}
+
+function segmentEntersRawRect(
+  ax        , ay        , bx        , by        ,
+  minX        , maxX        , minY        , maxY
+)          {
+  if ((ax > bx ? ax : bx) <= minX || (ax < bx ? ax : bx) >= maxX || (ay > by ? ay : by) <= minY || (ay < by ? ay : by) >= maxY) {
+    return false;
+  }
+  const dx = bx - ax;
+  const dy = by - ay;
+  let t0 = 0;
+  let t1 = 1;
+  if (Math.abs(dx) < 1e-9) {
+    if (ax <= minX || ax >= maxX) return false;
+  } else {
+    const inv = 1 / dx;
+    let r0 = (minX - ax) * inv;
+    let r1 = (maxX - ax) * inv;
+    if (r0 > r1) { const tmp = r0; r0 = r1; r1 = tmp; }
+    if (r0 > t0) t0 = r0;
+    if (r1 < t1) t1 = r1;
+    if (t0 >= t1) return false;
+  }
+  if (Math.abs(dy) < 1e-9) {
+    if (ay <= minY || ay >= maxY) return false;
+  } else {
+    const inv = 1 / dy;
+    let r0 = (minY - ay) * inv;
+    let r1 = (maxY - ay) * inv;
+    if (r0 > r1) { const tmp = r0; r0 = r1; r1 = tmp; }
+    if (r0 > t0) t0 = r0;
+    if (r1 < t1) t1 = r1;
+    if (t0 >= t1) return false;
+  }
+  return t0 < t1;
+}
+
+// Conservative flatness-based de Casteljau intersection check against an already-shrunk rect.
+// `steps[0]` caps subdivisions per (curve, box) pair, returning true conservatively if exhausted.
+function quadEntersRect(
+  x0        , y0        , x1        , y1        , x2        , y2        ,
+  rx0        , rx1        , ry0        , ry1        , depth        , steps
+)          {
+  const minX = Math.min(x0, x1, x2);
+  const maxX = Math.max(x0, x1, x2);
+  const minY = Math.min(y0, y1, y2);
+  const maxY = Math.max(y0, y1, y2);
+  if (maxX <= rx0 || minX >= rx1 || maxY <= ry0 || minY >= ry1) return false;
+  // Max deviation from chord is <= 0.25 * max(|2*x1 - x0 - x2|, |2*y1 - y0 - y2|).
+  if (Math.abs(2 * x1 - x0 - x2) <= 1.0 && Math.abs(2 * y1 - y0 - y2) <= 1.0) {
+    return segmentEntersRawRect(x0, y0, x2, y2, rx0, rx1, ry0, ry1);
+  }
+  if (depth <= 0 || steps[0] <= 0) return true;
+  steps[0]--;
+  const x01 = (x0 + x1) * 0.5;
+  const y01 = (y0 + y1) * 0.5;
+  const x12 = (x1 + x2) * 0.5;
+  const y12 = (y1 + y2) * 0.5;
+  const x012 = (x01 + x12) * 0.5;
+  const y012 = (y01 + y12) * 0.5;
+  if (x012 > rx0 && x012 < rx1 && y012 > ry0 && y012 < ry1) return true;
+  return (
+    quadEntersRect(x0, y0, x01, y01, x012, y012, rx0, rx1, ry0, ry1, depth - 1, steps) ||
+    quadEntersRect(x012, y012, x12, y12, x2, y2, rx0, rx1, ry0, ry1, depth - 1, steps)
+  );
+}
+
+function cubicEntersRect(
+  x0        , y0        , x1        , y1        , x2        , y2        , x3        , y3        ,
+  rx0        , rx1        , ry0        , ry1        , depth        , steps
+)          {
+  const minX = Math.min(x0, x1, x2, x3);
+  const maxX = Math.max(x0, x1, x2, x3);
+  const minY = Math.min(y0, y1, y2, y3);
+  const maxY = Math.max(y0, y1, y2, y3);
+  if (maxX <= rx0 || minX >= rx1 || maxY <= ry0 || minY >= ry1) return false;
+  // Wang's bound: max deviation from chord is <= 0.25 * max(|3*p1 - 2*p0 - p3|, |3*p2 - p0 - 2*p3|).
+  const fx = Math.max(Math.abs(3 * x1 - 2 * x0 - x3), Math.abs(3 * x2 - x0 - 2 * x3));
+  const fy = Math.max(Math.abs(3 * y1 - 2 * y0 - y3), Math.abs(3 * y2 - y0 - 2 * y3));
+  if (fx <= 1.0 && fy <= 1.0) {
+    return segmentEntersRawRect(x0, y0, x3, y3, rx0, rx1, ry0, ry1);
+  }
+  if (depth <= 0 || steps[0] <= 0) return true;
+  steps[0]--;
+  const x01 = (x0 + x1) * 0.5;
+  const y01 = (y0 + y1) * 0.5;
+  const x12 = (x1 + x2) * 0.5;
+  const y12 = (y1 + y2) * 0.5;
+  const x23 = (x2 + x3) * 0.5;
+  const y23 = (y2 + y3) * 0.5;
+  const x012 = (x01 + x12) * 0.5;
+  const y012 = (y01 + y12) * 0.5;
+  const x123 = (x12 + x23) * 0.5;
+  const y123 = (y12 + y23) * 0.5;
+  const midX = (x012 + x123) * 0.5;
+  const midY = (y012 + y123) * 0.5;
+  if (midX > rx0 && midX < rx1 && midY > ry0 && midY < ry1) return true;
+  return (
+    cubicEntersRect(x0, y0, x01, y01, x012, y012, midX, midY, rx0, rx1, ry0, ry1, depth - 1, steps) ||
+    cubicEntersRect(midX, midY, x123, y123, x23, y23, x3, y3, rx0, rx1, ry0, ry1, depth - 1, steps)
+  );
+}
+
+const MAX_CURVE_SUBDIVS = 96;
+
+function quadHitsBoxes(
+  x0        , y0        , x1        , y1        , x2        , y2        ,
+  boxes                    , shrink        , budget
+)          {
+  let work = 0;
+  for (let i = 0; i < boxes.length; i++) {
+    const r = boxes[i] ;
+    const rx0 = r.x + shrink;
+    const rx1 = r.x + r.width - shrink;
+    const ry0 = r.y + shrink;
+    const ry1 = r.y + r.height - shrink;
+    if (rx0 >= rx1 || ry0 >= ry1) continue;
+    const steps           = [MAX_CURVE_SUBDIVS];
+    const hit = quadEntersRect(x0, y0, x1, y1, x2, y2, rx0, rx1, ry0, ry1, 12, steps);
+    work += 1 + (MAX_CURVE_SUBDIVS - steps[0]);
+    if (hit) {
+      spend(budget, work);
+      return true;
+    }
+  }
+  spend(budget, work + 1);
+  return false;
+}
+
+function cubicHitsBoxes(
+  x0        , y0        , x1        , y1        , x2        , y2        , x3        , y3        ,
+  boxes                    , shrink        , budget
+)          {
+  let work = 0;
+  for (let i = 0; i < boxes.length; i++) {
+    const r = boxes[i] ;
+    const rx0 = r.x + shrink;
+    const rx1 = r.x + r.width - shrink;
+    const ry0 = r.y + shrink;
+    const ry1 = r.y + r.height - shrink;
+    if (rx0 >= rx1 || ry0 >= ry1) continue;
+    const steps           = [MAX_CURVE_SUBDIVS];
+    const hit = cubicEntersRect(x0, y0, x1, y1, x2, y2, x3, y3, rx0, rx1, ry0, ry1, 12, steps);
+    work += 1 + (MAX_CURVE_SUBDIVS - steps[0]);
+    if (hit) {
+      spend(budget, work);
+      return true;
+    }
+  }
+  spend(budget, work + 1);
+  return false;
+}
+
+function standardCurvedHitsBoxes(
+  pts                  , boxes                    , shrink        , budget
+)          {
+  if (boxes.length === 0 || pts.length < 3) return false;
+  if (pts.length === 3) {
+    const [p0, p1, p2] = pts;
+    return quadHitsBoxes(p0 .x, p0 .y, p1 .x, p1 .y, p2 .x, p2 .y, boxes, shrink, budget);
+  }
+  if (pts.length === 4) {
+    const [p0, p1, p2, p3] = pts;
+    return cubicHitsBoxes(p0 .x, p0 .y, p1 .x, p1 .y, p2 .x, p2 .y, p3 .x, p3 .y, boxes, shrink, budget);
+  }
+  let prevX = (pts[0] .x + pts[1] .x) * 0.5;
+  let prevY = (pts[0] .y + pts[1] .y) * 0.5;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const curr = pts[i] ;
+    const next = pts[i + 1] ;
+    const midX = (curr.x + next.x) * 0.5;
+    const midY = (curr.y + next.y) * 0.5;
+    if (quadHitsBoxes(prevX, prevY, curr.x, curr.y, midX, midY, boxes, shrink, budget)) return true;
+    prevX = midX;
+    prevY = midY;
+  }
+  return false;
+}
+
+function buildRoundedCornerPath(
+  pts                  , maxRadius        , near                    , shrink        , budget
+)         {
+  const parts           = [`M${fmt(pts[0] .x)},${fmt(pts[0] .y)}`];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const prev = pts[i - 1] ;
+    const curr = pts[i] ;
+    const next = pts[i + 1] ;
+    const d1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
+    const d2 = Math.hypot(next.x - curr.x, next.y - curr.y);
+    let r = Math.min(maxRadius, d1 / 2, d2 / 2);
+    if (r < 1) {
+      parts.push(`L${fmt(curr.x)},${fmt(curr.y)}`);
+      continue;
+    }
+    const ux1 = (curr.x - prev.x) / d1;
+    const uy1 = (curr.y - prev.y) / d1;
+    const ux2 = (next.x - curr.x) / d2;
+    const uy2 = (next.y - curr.y) / d2;
+    let bx = curr.x - ux1 * r;
+    let by = curr.y - uy1 * r;
+    let ax = curr.x + ux2 * r;
+    let ay = curr.y + uy2 * r;
+    while (near.length > 0 && r >= 1 && quadHitsBoxes(bx, by, curr.x, curr.y, ax, ay, near, shrink, budget)) {
+      r *= 0.5;
+      bx = curr.x - ux1 * r;
+      by = curr.y - uy1 * r;
+      ax = curr.x + ux2 * r;
+      ay = curr.y + uy2 * r;
+    }
+    if (r < 1) {
+      parts.push(`L${fmt(curr.x)},${fmt(curr.y)}`);
+    } else {
+      parts.push(`L${fmt(bx)},${fmt(by)} Q${fmt(curr.x)},${fmt(curr.y)} ${fmt(ax)},${fmt(ay)}`);
+    }
+  }
+  const last = pts.at(-1) ;
+  parts.push(`L${fmt(last.x)},${fmt(last.y)}`);
+  return parts.join(' ');
+}
+
+// Build an SVG path matching the existing orthogonal/curved look verbatim when unobstructed,
+// tightening corner rounding only where a curve would otherwise cut inside an unrelated node.
+function buildSafeEdgePath(
+  pts                  ,
+  routing                  ,
+  obstacles                            ,
+  fromId        ,
+  fromIsSg         ,
+  toId        ,
+  toIsSg         ,
+  budget
+)         {
+  if (pts.length < 2) return '';
+  if (pts.length === 2) {
+    return `M${fmt(pts[0] .x)},${fmt(pts[0] .y)} L${fmt(pts[1] .x)},${fmt(pts[1] .y)}`;
+  }
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i] ;
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+
+  const shrink = 0.5;
+  const near            = [];
+  for (let i = 0; i < obstacles.length; i++) {
+    const obs = obstacles[i] ;
+    if ((obs.id === fromId && obs.isSg === fromIsSg) || (obs.id === toId && obs.isSg === toIsSg)) {
+      continue;
+    }
+    const r = obs.box;
+    if (maxX <= r.x + shrink || minX >= r.x + r.width - shrink || maxY <= r.y + shrink || minY >= r.y + r.height - shrink) {
+      continue;
+    }
+    near.push(r);
+  }
+
+  spend(budget, obstacles.length + pts.length + 1);
+  if (routing === 'curved') {
+    if (!standardCurvedHitsBoxes(pts, near, shrink, budget)) {
+      if (pts.length === 3) {
+        const [p0, p1, p2] = pts;
+        return `M${fmt(p0 .x)},${fmt(p0 .y)} Q${fmt(p1 .x)},${fmt(p1 .y)} ${fmt(p2 .x)},${fmt(p2 .y)}`;
+      }
+      if (pts.length === 4) {
+        const [p0, p1, p2, p3] = pts;
+        return `M${fmt(p0 .x)},${fmt(p0 .y)} C${fmt(p1 .x)},${fmt(p1 .y)} ${fmt(p2 .x)},${fmt(p2 .y)} ${fmt(p3 .x)},${fmt(p3 .y)}`;
+      }
+      const parts           = [`M${fmt(pts[0] .x)},${fmt(pts[0] .y)}`];
+      const firstMid = { x: (pts[0] .x + pts[1] .x) / 2, y: (pts[0] .y + pts[1] .y) / 2 };
+      parts.push(`L${fmt(firstMid.x)},${fmt(firstMid.y)}`);
+      for (let i = 1; i < pts.length - 1; i++) {
+        const curr = pts[i] ;
+        const next = pts[i + 1] ;
+        const mid = { x: (curr.x + next.x) / 2, y: (curr.y + next.y) / 2 };
+        parts.push(`Q${fmt(curr.x)},${fmt(curr.y)} ${fmt(mid.x)},${fmt(mid.y)}`);
+      }
+      const last = pts.at(-1) ;
+      parts.push(`L${fmt(last.x)},${fmt(last.y)}`);
+      return parts.join(' ');
+    }
+    return buildRoundedCornerPath(pts, 48, near, shrink, budget);
+  }
+
+  return buildRoundedCornerPath(pts, 10, near, shrink, budget);
+}
+
 // flowchart-layout.ts
 const CANVAS_PAD = 28;
 const SG_PAD_X = 24;
@@ -3777,23 +5372,6 @@ const DUMMY_GAP = 22;
 const NODE_LINE_H = 17.5;
 const LABEL_LINE_H = 14.5;
 const TITLE_LINE_H = 21;
-
-
-
-
-
-
-function createLayoutBudget(limit        )               {
-  return { used: 0, limit };
-}
-
-function spend(budget                          , amount = 1)       {
-  if (!budget) return;
-  budget.used += amount;
-  if (budget.used > budget.limit) {
-    throw new Error(`This flowchart is too complex to draw (layout budget of ${budget.limit} exceeded).`);
-  }
-}
 
 function measureTextWidth(text        , fontSize        , bold = false, budget               )         {
   spend(budget, text.length * 4);
@@ -5591,65 +7169,17 @@ function pointAtFraction(pts         , frac        , budget               )     
   return { point: pts[0] , tangent: { x: 1, y: 0 } };
 }
 
-function segmentIntersectsRect(a       , b       , r         , pad = 2)          {
-  const minX = r.x - pad;
-  const maxX = r.x + r.width + pad;
-  const minY = r.y - pad;
-  const maxY = r.y + r.height + pad;
-  const ax = a.x;
-  const ay = a.y;
-  const bx = b.x;
-  const by = b.y;
-  if ((ax > bx ? ax : bx) < minX || (ax < bx ? ax : bx) > maxX || (ay > by ? ay : by) < minY || (ay < by ? ay : by) > maxY) {
-    return false;
-  }
-  const dx = bx - ax;
-  const dy = by - ay;
-  let t0 = 0;
-  let t1 = 1;
-  if (Math.abs(dx) < 1e-9) {
-    if (ax < minX || ax > maxX) return false;
-  } else {
-    const invDx = 1 / dx;
-    let r0 = (minX - ax) * invDx;
-    let r1 = (maxX - ax) * invDx;
-    if (r0 > r1) {
-      const tmp = r0;
-      r0 = r1;
-      r1 = tmp;
-    }
-    if (r0 > t0) t0 = r0;
-    if (r1 < t1) t1 = r1;
-    if (t0 > t1) return false;
-  }
-  if (Math.abs(dy) < 1e-9) {
-    if (ay < minY || ay > maxY) return false;
-  } else {
-    const invDy = 1 / dy;
-    let r0 = (minY - ay) * invDy;
-    let r1 = (maxY - ay) * invDy;
-    if (r0 > r1) {
-      const tmp = r0;
-      r0 = r1;
-      r1 = tmp;
-    }
-    if (r0 > t0) t0 = r0;
-    if (r1 < t1) t1 = r1;
-    if (t0 > t1) return false;
-  }
-  return t0 <= t1;
-}
-
 function layoutFlowchart(
   parsed                 ,
-  options
+  options                         ,
+  sharedBudget
 )                   {
   const decisionStyle                    = options?.decisionStyle ?? 'card';
   const colorMode                = options?.colorMode ?? 'role';
   const autoWrap = parsed.config.markdownAutoWrap;
   const maxRanks = options?.maxRanks ?? DEFAULT_FLOWCHART_LIMITS.maxRanks;
   const maxDummyNodes = options?.maxDummyNodes ?? DEFAULT_FLOWCHART_LIMITS.maxDummyNodes;
-  const budget = createLayoutBudget(options?.maxLayoutWork ?? DEFAULT_FLOWCHART_LIMITS.maxLayoutWork);
+  const budget = sharedBudget ?? createLayoutBudget(options?.maxLayoutWork ?? DEFAULT_FLOWCHART_LIMITS.maxLayoutWork);
 
   const subgraphMap = new Map                      (parsed.subgraphs.map((s) => [s.id, s]));
   const nodeMap = new Map                  (parsed.nodes.map((n) => [n.id, n]));
@@ -6141,6 +7671,32 @@ function layoutFlowchart(
   ];
 
   const routedEdges               = [];
+  const reroutedEdgeIndices = new Set        ();
+  const endpointOpenSgIds = new Set        ();
+  for (const e of activeEdges) {
+    if (e.fromIsSubgraph) endpointOpenSgIds.add(e.from);
+    if (e.toIsSubgraph) endpointOpenSgIds.add(e.to);
+  }
+  const openSgSeedBoxes            = [];
+  for (const ls of layoutSubgraphs) {
+    if (!ls.collapsed && endpointOpenSgIds.has(ls.subgraph.id)) {
+      openSgSeedBoxes.push({ x: ls.x, y: ls.y, width: ls.width, height: ls.height });
+    }
+  }
+  const routerObstacles                    = allObstacleBoxes;
+  const orthoRouter = createOrthogonalRouter(routerObstacles, openSgSeedBoxes, budget);
+  const usesPolygonBoundary = (s                                )          =>
+    s === 'circle' ||
+    s === 'double-circle' ||
+    s === 'ellipse' ||
+    s === 'hexagon' ||
+    s === 'tri' ||
+    s === 'flip-tri' ||
+    s === 'parallelogram' ||
+    s === 'parallelogram-alt' ||
+    s === 'trapezoid' ||
+    s === 'trapezoid-alt' ||
+    s === 'asymmetric';
   spend(budget, activeEdges.length + allObstacleBoxes.length);
 
   for (const e of activeEdges) {
@@ -6347,19 +7903,6 @@ function layoutFlowchart(
       let endPt       ;
       const sign = isRev ? -1 : 1;
 
-      const usesPolygonBoundary = (s                                )          =>
-        s === 'circle' ||
-        s === 'double-circle' ||
-        s === 'ellipse' ||
-        s === 'hexagon' ||
-        s === 'tri' ||
-        s === 'flip-tri' ||
-        s === 'parallelogram' ||
-        s === 'parallelogram-alt' ||
-        s === 'trapezoid' ||
-        s === 'trapezoid-alt' ||
-        s === 'asymmetric';
-
       if (src.shape === 'diamond' && decisionStyle === 'diamond') {
         if (!isHoriz) {
           if (firstTarget.x < scx - sb.width * 0.22) startPt = { x: sb.x, y: scy };
@@ -6526,7 +8069,8 @@ function layoutFlowchart(
             const detourX = Math.abs(avgX - leftDetour) < Math.abs(avgX - rightDetour) ? leftDetour : rightDetour;
             const y1 = sPt.y + sign * 16;
             const y2 = ePt.y - sign * 16;
-            points = simplifyPolyline([sPt, { x: sPt.x, y: y1 }, { x: detourX, y: y1 }, { x: detourX, y: y2 }, { x: ePt.x, y: y2 }, ePt]);
+            const cand = simplifyPolyline([sPt, { x: sPt.x, y: y1 }, { x: detourX, y: y1 }, { x: detourX, y: y2 }, { x: ePt.x, y: y2 }, ePt]);
+            if (!polylineHitsObstacle(cand)) points = cand;
           }
         } else {
           const minX = Math.min(sPt.x, ePt.x);
@@ -6547,9 +8091,58 @@ function layoutFlowchart(
             const detourY = Math.abs(avgY - topDetour) < Math.abs(avgY - botDetour) ? topDetour : botDetour;
             const x1 = sPt.x + sign * 16;
             const x2 = ePt.x - sign * 16;
-            points = simplifyPolyline([sPt, { x: x1, y: sPt.y }, { x: x1, y: detourY }, { x: x2, y: detourY }, { x: x2, y: ePt.y }, ePt]);
+            const cand = simplifyPolyline([sPt, { x: x1, y: sPt.y }, { x: x1, y: detourY }, { x: x2, y: detourY }, { x: x2, y: ePt.y }, ePt]);
+            if (!polylineHitsObstacle(cand)) points = cand;
           }
         }
+      }
+    }
+
+    if (polylineHitsObstacle(points)) {
+      const boundaryFn = (isSrc         , face               , coord        )        => {
+        const ep = isSrc ? src : dst;
+        const b = ep.box;
+        const cx = b.x + b.width / 2;
+        const cy = b.y + b.height / 2;
+        const my = Math.min(6, b.height * 0.25);
+        const mx = Math.min(6, b.width * 0.25);
+        const cyClamped = Math.max(b.y + my, Math.min(b.y + b.height - my, coord));
+        const cxClamped = Math.max(b.x + mx, Math.min(b.x + b.width - mx, coord));
+        if (ep.shape === 'diamond' && decisionStyle === 'diamond') {
+          if (face === 0) return { x: b.x + b.width, y: cy };
+          if (face === 1) return { x: b.x, y: cy };
+          if (face === 2) return { x: cx, y: b.y + b.height };
+          return { x: cx, y: b.y };
+        }
+        if (usesPolygonBoundary(ep.shape)) {
+          const aim =
+            face === 0
+              ? { x: b.x + b.width + 120, y: cyClamped }
+              : face === 1
+                ? { x: b.x - 120, y: cyClamped }
+                : face === 2
+                  ? { x: cxClamped, y: b.y + b.height + 120 }
+                  : { x: cxClamped, y: b.y - 120 };
+          return shapeBoundaryPoint(b, ep.shape, decisionStyle, aim);
+        }
+        if (face === 0) return { x: b.x + b.width, y: cyClamped };
+        if (face === 1) return { x: b.x, y: cyClamped };
+        if (face === 2) return { x: cxClamped, y: b.y + b.height };
+        return { x: cxClamped, y: b.y };
+      };
+      const prefSrc = points[0] ?? { x: src.box.x + src.box.width / 2, y: src.box.y + src.box.height / 2 };
+      const prefDst = points.at(-1) ?? { x: dst.box.x + dst.box.width / 2, y: dst.box.y + dst.box.height / 2 };
+      const routed = isSelfLoop
+        ? orthoRouter.routeSelfLoop(
+            src.box, e.from, e.fromIsSubgraph, isHoriz, (selfLoopCount.get(e.from) ?? 1) - 1, boundaryFn
+          )
+        : orthoRouter.routeEdge(
+            src.box, dst.box, e.from, e.fromIsSubgraph, e.to, e.toIsSubgraph,
+            prefSrc, prefDst, isHoriz, isRev, isBack, boundaryFn
+          );
+      if (routed && routed.length >= 2) {
+        points = routed;
+        reroutedEdgeIndices.add(e.index);
       }
     }
 
@@ -6609,10 +8202,25 @@ function layoutFlowchart(
         candidates.push({ x: p1.x + lw / 2 + 8, y: (p1.y + p2.y) / 2 });
         candidates.push({ x: p1.x, y: (p1.y + p2.y) / 2 });
       }
-    } else if (re.isBackEdge && re.points.length >= 4) {
+    } else if (re.isBackEdge && !reroutedEdgeIndices.has(re.edge.index) && re.points.length >= 4) {
       const p1 = re.points[1] ;
       const p2 = re.points[2] ;
       for (const f of [0.5, 0.35, 0.65, 0.25, 0.75]) {
+        candidates.push({ x: p1.x + (p2.x - p1.x) * f, y: p1.y + (p2.y - p1.y) * f });
+      }
+    } else if (re.isBackEdge && re.points.length >= 2) {
+      let bestIdx = 0;
+      let bestLen = -1;
+      for (let i = 0; i < re.points.length - 1; i++) {
+        const d = Math.hypot(re.points[i + 1] .x - re.points[i] .x, re.points[i + 1] .y - re.points[i] .y);
+        if (d > bestLen) {
+          bestLen = d;
+          bestIdx = i;
+        }
+      }
+      const p1 = re.points[bestIdx] ;
+      const p2 = re.points[bestIdx + 1] ;
+      for (const f of [0.5, 0.35, 0.65, 0.2, 0.8]) {
         candidates.push({ x: p1.x + (p2.x - p1.x) * f, y: p1.y + (p2.y - p1.y) * f });
       }
     } else {
@@ -6657,10 +8265,39 @@ function layoutFlowchart(
           const rect          = { x: base.x + dx - lw / 2, y: base.y + dy - lh / 2, width: lw, height: lh };
           if (!overlapsOccupied(rect, 5)) {
             chosen = { x: base.x + dx, y: base.y + dy };
+            placed = true;
             break outer;
           }
         }
       }
+    }
+
+    if (!placed) {
+      const base = candidates[0] ;
+      const step = Math.max(18, Math.ceil(lh + 6));
+      outerWide: for (let r = 160 + step; r <= 720; r += step) {
+        const offsets                                           = [
+          [0, -r], [0, r], [r, 0], [-r, 0], [r, -r], [-r, -r], [r, r], [-r, r],
+        ];
+        for (const [dx, dy] of offsets) {
+          const rect          = { x: base.x + dx - lw / 2, y: base.y + dy - lh / 2, width: lw, height: lh };
+          if (!overlapsOccupied(rect, 4)) {
+            chosen = { x: base.x + dx, y: base.y + dy };
+            placed = true;
+            break outerWide;
+          }
+        }
+      }
+    }
+
+    if (!placed) {
+      let stripY = 0;
+      for (let k = 0; k < occupied.length; k++) {
+        const bottom = occupied[k] .y + occupied[k] .height;
+        if (k === 0 || bottom > stripY) stripY = bottom;
+      }
+      spend(budget, occupied.length + 1);
+      chosen = { x: candidates[0] .x, y: stripY + 8 + lh / 2 };
     }
 
     re.label = { x: chosen.x, y: chosen.y, width: lw, height: lh, lines, formattedLines, step };
@@ -6868,68 +8505,6 @@ function trimEndpoint(a       , b       , trim        )        {
   return { x: b.x - (dx / len) * trim, y: b.y - (dy / len) * trim };
 }
 
-function buildOrthogonalPath(pts         )         {
-  if (pts.length < 2) return '';
-  if (pts.length === 2) {
-    return `M${fmt(pts[0] .x)},${fmt(pts[0] .y)} L${fmt(pts[1] .x)},${fmt(pts[1] .y)}`;
-  }
-
-  const parts           = [`M${fmt(pts[0] .x)},${fmt(pts[0] .y)}`];
-  for (let i = 1; i < pts.length - 1; i++) {
-    const prev = pts[i - 1] ;
-    const curr = pts[i] ;
-    const next = pts[i + 1] ;
-    const d1 = Math.hypot(curr.x - prev.x, curr.y - prev.y);
-    const d2 = Math.hypot(next.x - curr.x, next.y - curr.y);
-    const r = Math.min(10, d1 / 2, d2 / 2);
-    if (r < 1) {
-      parts.push(`L${fmt(curr.x)},${fmt(curr.y)}`);
-      continue;
-    }
-    const before = {
-      x: curr.x - ((curr.x - prev.x) / d1) * r,
-      y: curr.y - ((curr.y - prev.y) / d1) * r,
-    };
-    const after = {
-      x: curr.x + ((next.x - curr.x) / d2) * r,
-      y: curr.y + ((next.y - curr.y) / d2) * r,
-    };
-    parts.push(`L${fmt(before.x)},${fmt(before.y)} Q${fmt(curr.x)},${fmt(curr.y)} ${fmt(after.x)},${fmt(after.y)}`);
-  }
-  const last = pts.at(-1) ;
-  parts.push(`L${fmt(last.x)},${fmt(last.y)}`);
-  return parts.join(' ');
-}
-
-function buildCurvedPath(pts         )         {
-  if (pts.length < 2) return '';
-  if (pts.length === 2) {
-    return `M${fmt(pts[0] .x)},${fmt(pts[0] .y)} L${fmt(pts[1] .x)},${fmt(pts[1] .y)}`;
-  }
-  if (pts.length === 3) {
-    const [p0, p1, p2] = pts;
-    return `M${fmt(p0 .x)},${fmt(p0 .y)} Q${fmt(p1 .x)},${fmt(p1 .y)} ${fmt(p2 .x)},${fmt(p2 .y)}`;
-  }
-  if (pts.length === 4) {
-    const [p0, p1, p2, p3] = pts;
-    return `M${fmt(p0 .x)},${fmt(p0 .y)} C${fmt(p1 .x)},${fmt(p1 .y)} ${fmt(p2 .x)},${fmt(p2 .y)} ${fmt(p3 .x)},${fmt(p3 .y)}`;
-  }
-
-  // Smooth quadratic B-spline through segment midpoints: stays inside the obstacle-free corridor.
-  const parts           = [`M${fmt(pts[0] .x)},${fmt(pts[0] .y)}`];
-  const firstMid = { x: (pts[0] .x + pts[1] .x) / 2, y: (pts[0] .y + pts[1] .y) / 2 };
-  parts.push(`L${fmt(firstMid.x)},${fmt(firstMid.y)}`);
-  for (let i = 1; i < pts.length - 1; i++) {
-    const curr = pts[i] ;
-    const next = pts[i + 1] ;
-    const mid = { x: (curr.x + next.x) / 2, y: (curr.y + next.y) / 2 };
-    parts.push(`Q${fmt(curr.x)},${fmt(curr.y)} ${fmt(mid.x)},${fmt(mid.y)}`);
-  }
-  const last = pts.at(-1) ;
-  parts.push(`L${fmt(last.x)},${fmt(last.y)}`);
-  return parts.join(' ');
-}
-
 function renderEdgeHead(head          , tip       , from       , color        )         {
   if (head === 'none') return '';
   const dx = tip.x - from.x;
@@ -6965,7 +8540,9 @@ function renderEdge(
   re            ,
   edgeStyle                  ,
   canvasMode             ,
-  outcomeLabelStyle
+  outcomeLabelStyle                   ,
+  obstacles                            ,
+  budget
 )                                        {
   const { edge, points, tone } = re;
   if (edge.lineStyle === 'invisible' || points.length < 2) {
@@ -6987,7 +8564,16 @@ function renderEdge(
   }
 
   const effectiveRouting                   = re.routing ?? edgeStyle;
-  const d = effectiveRouting === 'curved' ? buildCurvedPath(drawPts) : buildOrthogonalPath(drawPts);
+  const d = buildSafeEdgePath(
+    drawPts,
+    effectiveRouting,
+    obstacles,
+    edge.from,
+    edge.fromIsSubgraph,
+    edge.to,
+    edge.toIsSubgraph,
+    budget
+  );
   const cls =
     'fc-edge' +
     (edge.lineStyle === 'dotted' ? ' fc-dotted' : '') +
@@ -7084,7 +8670,8 @@ function renderFlowchartSvg(
   if (options?.maxLabelLength !== undefined) limits.maxLabelLength = options.maxLabelLength;
 
   const parsed = parseFlowchart(source, limits);
-  const laid = layoutFlowchart(parsed, options);
+  const budget = createLayoutBudget(options?.maxLayoutWork ?? DEFAULT_FLOWCHART_LIMITS.maxLayoutWork);
+  const laid = layoutFlowchart(parsed, options, budget);
 
   const patId = `fc-dots-${++patternCounter}`;
   const out           = [];
@@ -7111,9 +8698,23 @@ function renderFlowchartSvg(
   }
 
   // Layer 2: Edge paths & arrowheads (below nodes so arrowheads kiss node borders cleanly)
+  const renderObstacles                    = [
+    ...laid.nodes.map((ln) => ({
+      id: ln.node.id,
+      isSg: false,
+      box: { x: ln.x, y: ln.y, width: ln.width, height: ln.height },
+    })),
+    ...laid.subgraphs
+      .filter((ls) => ls.collapsed)
+      .map((ls) => ({
+        id: ls.subgraph.id,
+        isSg: true,
+        box: { x: ls.x, y: ls.y, width: ls.width, height: ls.height },
+      })),
+  ];
   const edgeLabels           = [];
   for (const re of laid.edges) {
-    const { pathSvg, labelSvg } = renderEdge(re, edgeStyle, canvasMode, outcomeLabelStyle);
+    const { pathSvg, labelSvg } = renderEdge(re, edgeStyle, canvasMode, outcomeLabelStyle, renderObstacles, budget);
     if (pathSvg) out.push(pathSvg);
     if (labelSvg) edgeLabels.push(labelSvg);
   }
