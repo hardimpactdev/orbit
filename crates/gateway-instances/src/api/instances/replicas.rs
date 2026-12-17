@@ -325,3 +325,96 @@ async fn refresh_enabled(state: &AppState, id: i64) -> db::Result<()> {
     }
     Ok(())
 }
+
+/// Error codes of a refresh that failed because a Node was not ready. Such a refresh runs again when either Node comes
+/// online or newly reports its settings applied.
+const NODE_NOT_READY: &[&str] = &[
+    "node.offline",
+    "operation.timed_out",
+    "operation.interrupted",
+    "instance.nested_fleet_unavailable",
+];
+
+/// At Gateway start: starts a refresh again for every enabled replica whose last refresh ended without verifying the
+/// default's current seed, whatever its failure.
+pub fn retry_all(state: AppState) {
+    laravel::task::spawn(async move {
+        if let Err(e) = retry(&state, None).await {
+            tracing::error!(%e, "retry replica refreshes");
+        }
+    });
+}
+
+/// When `node` came online or newly reported its settings applied: starts a refresh again for each enabled replica
+/// with `node` as source or destination whose last refresh failed because a Node was not ready, or that missed a
+/// deployment.
+pub fn retry_on(state: AppState, node: String) {
+    laravel::task::spawn(async move {
+        if let Err(e) = retry(&state, Some(&node)).await {
+            tracing::error!(%e, node, "retry replica refreshes");
+        }
+    });
+}
+
+pub(crate) async fn retry(state: &AppState, node: Option<&str>) -> db::Result<()> {
+    for (id, destination) in records::enabled(node).await? {
+        let result = db::transaction(async |_| {
+            let Some(i) = db::instances::get(id).await?.filter(Instance::is_default) else {
+                return Ok(None);
+            };
+            let Some(row) = records::list(id, Some(&destination)).await?.pop() else {
+                return Ok(None);
+            };
+            let Some(op) = db::get_operation(row.operation).await? else {
+                return Ok(None);
+            };
+            // One refresh per replica: a running one is left to finish.
+            if !row.enabled || row.source != i.node || op.status.is_open() {
+                return Ok(None);
+            }
+            // A missed deployment always counts. Otherwise the last refresh is for the current seed: retry only one
+            // that did not verify, and on a Node signal only one that failed because a Node was not ready.
+            if row.revision == records::revision(id).await? {
+                let unready = op
+                    .error_code
+                    .as_deref()
+                    .is_some_and(|c| NODE_NOT_READY.contains(&c));
+                if (op.status == db::Status::Succeeded && !row.invalid)
+                    || (node.is_some() && !unready)
+                {
+                    return Ok(None);
+                }
+            }
+            // Wait for the signal instead of recording a refresh that cannot succeed yet.
+            if !state.presence.is_online(&i.node) || !state.presence.is_online(&destination) {
+                return Ok(None);
+            }
+            let cluster = match eligible(state, &i, &destination, Uuid::nil()).await {
+                Ok((cluster, _)) => cluster,
+                Err(e) => {
+                    tracing::info!(
+                        id,
+                        destination,
+                        code = e.code,
+                        "replica refresh not retried"
+                    );
+                    return Ok(None);
+                }
+            };
+            if settled_seed(&i).await.is_err() {
+                return Ok(None); // The deployment in flight refreshes it when it succeeds.
+            }
+            enable(&i, &destination, cluster).await.map(Some)
+        })
+        .await;
+        match result {
+            Ok(Some(op)) => {
+                tracing::info!(id, destination, operation = %op.id, "retrying replica refresh");
+                jobs::start(state, op);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(%e, id, destination, "retry replica refresh"),
+        }
+    }
+    Ok(())
+}

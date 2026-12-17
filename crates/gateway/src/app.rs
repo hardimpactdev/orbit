@@ -328,6 +328,8 @@ pub fn serve(
             laravel::task::spawn(orbit_gateway_instances::operations::replicas::recover(
                 (*state).clone(),
             ));
+            // Only after resume ended the refreshes the restart interrupted.
+            orbit_gateway_instances::api::instances::replicas::retry_all((*state).clone());
             let deploys = (*state).clone();
             let wake = app.resolve::<AutoDeployWake>().await?;
             laravel::task::spawn(async move {
@@ -428,6 +430,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
             })
         }),
         refresh_replicas: Some(orbit_gateway_instances::api::instances::replicas::refresh),
+        retry_replicas: Some(orbit_gateway_instances::api::instances::replicas::retry_on),
         wake_auto_deploy: Some(|id, reason| {
             Box::pin(async move {
                 if let Ok(wake) = laravel::container::resolve::<AutoDeployWake>().await {

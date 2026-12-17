@@ -5,6 +5,7 @@ use orbit_proto::action;
 fn replica_app() -> Application {
     crate::app::testing_with(|s| {
         s.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
+        s.hooks.retry_replicas = Some(crate::api::instances::replicas::retry_on);
         let fail_retire = std::sync::atomic::AtomicBool::new(true);
         let agent = crate::bus::fake::Agent::new(move |kind, p| {
             let mut identity = json!({"container":"c".repeat(64),"inner":null});
@@ -525,6 +526,205 @@ async fn replica_recovery_after_interruption_and_source_removal_is_generation_sc
     assert!(!cleanup(&s).await.unwrap());
     assert!(replicas::pending().await.unwrap().is_empty());
     assert_eq!(list(&s, other).await[0]["readiness"], "ready");
+}
+
+/// The replica row on `node`.
+async fn row(s: &TestState, id: i64, node: &str) -> Value {
+    list(s, id)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["destination"] == node)
+        .cloned()
+        .unwrap()
+}
+
+/// The replica row on `node` once a refresh other than Operation `before` started and finished.
+async fn refreshed(s: &TestState, id: i64, node: &str, before: &Value) -> Value {
+    for _ in 0..500 {
+        let r = row(s, id, node).await;
+        if r["operation_id"] != *before {
+            finished(s, r["operation_id"].as_str().unwrap()).await;
+            return row(s, id, node).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no new refresh of the replica on {node}");
+}
+
+/// Records a refresh of the replica on `node` the way an older Gateway did, ended with `code` as a restart leaves it.
+async fn ended_refresh(id: i64, node: &str, cluster: i64, code: &str) -> Value {
+    let i = idb::get(id).await.unwrap().unwrap();
+    let mut op = crate::operations::record(
+        node,
+        action::INSTANCE_REPLICA,
+        json!({"source_instance_id":id,"source":i.node,"destination":node,"enabled":true,
+            "intended_version":i.seed_commit}),
+    )
+    .await
+    .unwrap();
+    db::replicas::enable(&i, node, cluster, op.id)
+        .await
+        .unwrap();
+    op.status = db::Status::Failed;
+    op.error_code = Some(code.into());
+    op.error = Some("ended".into());
+    op.finished_at = Some(Utc::now());
+    db::finish_operation(&op).await.unwrap();
+    json!(op.id)
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_refresh_interrupted_by_a_restart_runs_again_at_gateway_start(app: Application) {
+    use crate::api::instances::replicas::retry;
+    let s = state(&app).await;
+    let (id, cluster) = fixture(&s).await;
+    assert_eq!(
+        done(&s, &set(&s, id, "remote", true).await).await["status"],
+        "succeeded"
+    );
+    done(&s, &set(&s, id, "broken", true).await).await;
+    let disabled = set(&s, id, "broken", false).await;
+    // The default deployed, its refresh started and the Gateway restarted under it.
+    idb::set_seed(id, "seed-def5678", "def5678", Utc::now())
+        .await
+        .unwrap();
+    let before = ended_refresh(id, "remote", cluster, "operation.interrupted").await;
+    let stale = row(&s, id, "remote").await;
+    assert_eq!(stale["readiness"], "failed");
+    assert_eq!(stale["verified_version"], "abc1234");
+    retry(&s, None).await.unwrap();
+    let ready = refreshed(&s, id, "remote", &before).await;
+    assert_eq!(ready["readiness"], "ready", "{ready}");
+    assert_eq!(ready["verified_version"], "def5678");
+    // A ready replica and a disabled one are left alone.
+    retry(&s, None).await.unwrap();
+    assert_eq!(
+        row(&s, id, "remote").await["operation_id"],
+        ready["operation_id"]
+    );
+    assert_eq!(row(&s, id, "broken").await["operation_id"], disabled["id"]);
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_refresh_failed_on_an_unready_node_runs_again_when_it_is_ready(app: Application) {
+    let s = state(&app).await;
+    let (id, _) = fixture(&s).await;
+    let project = idb::get(id).await.unwrap().unwrap().project_id;
+    let fleet = serde_json::from_value(json!({
+        "api":"http://10.42.1.1:8080","nodes":["app-dev"],"memory":"32GiB"
+    }))
+    .unwrap();
+    db::nested_fleets::set(project, Some(&fleet)).await.unwrap();
+    db::nested_fleets::mark(id, false).await.unwrap();
+    let settings = orbit_proto::RoleSettings {
+        nested_fleet: Some(true),
+        ..Default::default()
+    };
+    db::node_settings::set_settings("remote", &settings)
+        .await
+        .unwrap();
+    s.node_states
+        .record(applied_report("remote", &settings, true), Utc::now());
+    let first = set(&s, id, "remote", true).await;
+    assert_eq!(done(&s, &first).await["status"], "succeeded");
+    // The Gateway asks before the node reported its settings applied again.
+    s.node_states
+        .record(applied_report("remote", &settings, false), Utc::now());
+    idb::set_seed(id, "seed-def5678", "def5678", Utc::now())
+        .await
+        .unwrap();
+    crate::api::instances::replicas::refresh((*s).clone(), id);
+    let failed = refreshed(&s, id, "remote", &first["id"]).await;
+    assert_eq!(failed["readiness"], "failed", "{failed}");
+    assert_eq!(failed["error_code"], "instance.nested_fleet_unavailable");
+    assert_eq!(failed["verified_version"], "abc1234");
+    // Gateway start and a report that still shows nothing applied leave it waiting.
+    crate::api::instances::replicas::retry(&s, None)
+        .await
+        .unwrap();
+    crate::presence::test_report(&s, applied_report("remote", &settings, false), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        row(&s, id, "remote").await["operation_id"],
+        failed["operation_id"]
+    );
+    crate::presence::test_report(&s, applied_report("remote", &settings, true), Utc::now())
+        .await
+        .unwrap();
+    let ready = refreshed(&s, id, "remote", &failed["operation_id"]).await;
+    assert_eq!(ready["readiness"], "ready", "{ready}");
+    assert_eq!(ready["verified_version"], "def5678");
+
+    // An offline destination fails its refresh, and its return runs it again.
+    s.presence.forget("remote");
+    idb::set_seed(id, "seed-0a0a0a0", "0a0a0a0", Utc::now())
+        .await
+        .unwrap();
+    crate::api::instances::replicas::refresh((*s).clone(), id);
+    let offline = refreshed(&s, id, "remote", &ready["operation_id"]).await;
+    assert_eq!(offline["error_code"], "node.offline", "{offline}");
+    assert!(
+        crate::presence::test_come_online(&s, "remote", Utc::now())
+            .await
+            .unwrap()
+    );
+    let ready = refreshed(&s, id, "remote", &offline["operation_id"]).await;
+    assert_eq!(ready["readiness"], "ready", "{ready}");
+    assert_eq!(ready["verified_version"], "0a0a0a0");
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_refresh_retries_only_the_current_seed_and_other_failures_at_start(
+    app: Application,
+) {
+    use crate::api::instances::replicas::retry;
+    let s = state(&app).await;
+    let (id, cluster) = fixture(&s).await;
+    // A row an older Gateway left: its refresh of abc1234 waited on the node, then the default deployed again.
+    let old = ended_refresh(id, "remote", cluster, "instance.nested_fleet_unavailable").await;
+    idb::set_seed(id, "seed-def5678", "def5678", Utc::now())
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(action::INSTANCE_REPLICA);
+    retry(&s, Some("remote")).await.unwrap();
+    let running = row(&s, id, "remote").await;
+    assert_ne!(running["operation_id"], old);
+    assert_eq!(running["intended_version"], "def5678");
+    assert_eq!(running["readiness"], "refreshing");
+    // One refresh per replica: nothing starts while it runs.
+    retry(&s, None).await.unwrap();
+    retry(&s, Some("remote")).await.unwrap();
+    assert_eq!(
+        row(&s, id, "remote").await["operation_id"],
+        running["operation_id"]
+    );
+    agent.wait_for_held_receipt().await;
+    s.bus.release_held();
+    let ready = refreshed(&s, id, "remote", &old).await;
+    assert_eq!(ready["verified_version"], "def5678", "{ready}");
+    let snapshots: Vec<_> = agent
+        .runs()
+        .iter()
+        .filter(|r| r.kind == action::INSTANCE_REPLICA)
+        .map(|r| r.params["plan"]["snapshot"].clone())
+        .collect();
+    assert!(
+        snapshots.iter().all(|s| s == "seed-def5678"),
+        "{snapshots:?}"
+    );
+
+    // A refresh that failed for another reason waits for a deployment or the next Gateway start.
+    let failed = set(&s, id, "broken", true).await;
+    assert_eq!(done(&s, &failed).await["status"], "failed");
+    retry(&s, Some("broken")).await.unwrap();
+    assert_eq!(row(&s, id, "broken").await["operation_id"], failed["id"]);
+    retry(&s, None).await.unwrap();
+    let again = refreshed(&s, id, "broken", &failed["id"]).await;
+    assert_eq!(again["error_code"], "incus.api_failed");
 }
 
 async fn set_task_settings(node: &str, enabled: Option<bool>, slots: Option<u16>) {

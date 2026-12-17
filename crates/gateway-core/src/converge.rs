@@ -141,6 +141,16 @@ impl NodeStates {
     }
 }
 
+/// Whether `report` shows `node`'s current role settings applied: its settings digest is the node's and its `app-dev`
+/// role applied its plan.
+pub fn settings_applied(report: &NodeState, node: &db::Node) -> bool {
+    report.role_settings.as_deref() == Some(node.settings.digest().as_str())
+        && report
+            .roles
+            .get("app-dev")
+            .is_some_and(|r| r.applied.as_deref() == Some(r.planned.as_str()))
+}
+
 /// Whether a state that arrived at `at` still counts at `now`.
 pub fn is_fresh(at: DateTime<Utc>, now: DateTime<Utc>) -> bool {
     now - at < TimeDelta::seconds(STATE_FRESH_SECS)
