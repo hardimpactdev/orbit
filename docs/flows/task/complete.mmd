@@ -1,13 +1,11 @@
 sequenceDiagram
   %% command: task:complete
   %% kind: tasks.complete
-  %% not built yet: completing or cancelling a task whose Instance is parked (see `task/park-and-wake`) without waking it, except for the Project's teardown steps
+  %% not built yet: cancelling a task whose Instance is parked (see `task/park-and-wake`) without waking it, except for the Project's teardown steps; completing one takes no usage reading and does not wake it
   %% not built yet: the refusal of a task whose pull request has not merged (`409 tasks.not_merged`); today `task:complete` accepts any `waiting_for_review` task, first publishes the approved commit when the task has not published it yet (the default `review_before_pr` mode), then destroys the Instance and marks the task `completed` while its pull request is still open
   %% not built yet: as long as today's publication by `task:complete` (line 4) remains, it publishes only the task's current approval under the task lock, and an approval revoked by `task:request-changes` is never published (see `task/request-changes`); the target above, which refuses an unmerged task with `409 tasks.not_merged`, removes this publication together with `review_before_pr` and `task:request-changes`
-  %% not built yet: the Operation kind `tasks.complete`; today `task:complete` starts an Operation recorded as `tasks.cancel`
-  %% not built yet: a task completed by its merged pull request (see `task/publish-and-merge`) needs no `task:complete`; this command only retries a cleanup that did not finish, or confirms a completion
-  %% not built yet: the live read of the pull request from GitHub when `merged_at` is not recorded, so a merged webhook that never arrived (the Gateway was down, or the delivery failed) still completes the task; today `task:complete` never reads the pull request
-  %% not built yet: a task whose pull request merged is only cleaned up and never published, whatever its approval, its recorded publication or its `publish_failed` flag; today `task:complete` always runs the publication first (`crates/ext-tasks/src/lifecycle.rs:1018`), which returns at once only when the approved commit is the recorded publication (`crates/ext-tasks/src/publish.rs:148`) and otherwise pushes the approval and asks GitHub for a pull request on a branch whose pull request already merged, so the task fails `tasks.github_failed` and stays `waiting_for_review`
+  %% not built yet: the Operation kind `tasks.complete` for this command; today `task:complete` starts an Operation recorded as `tasks.cancel`, while the end of a merged pull request already runs as the internal `tasks.complete`
+  %% not built yet: the live read of the pull request from GitHub when `merged_at` is not recorded, so a merged webhook that never arrived (the Gateway was down, or the delivery failed) still completes the task; today `task:complete` never reads the pull request, so a task whose merge was never recorded is published first as before, while one whose merge is recorded is only cleaned up
   %% not built yet: the optional `pull_request` in the body, for a task whose work merged through another pull request, with its guard (the opt below)
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -30,6 +28,7 @@ sequenceDiagram
   %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`); `task:complete` and `task:request-changes` on a held approval take the same task lock, so only the first acts and the other is refused
   %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
   %%> - the task is `waiting_for_review` or already `completed` (`409 tasks.not_completable`); a task in a correction round from `task:request-changes` is `running` or `reviewing` with its approval revoked, so it is refused until the correction holds a new approval
+  %%> - a task whose pull request merged while it was still at work (flagged `pull_request_merged`, see `task/publish-and-merge`) is accepted while `running` or `reviewing` too
   %%> - with `pull_request`, the task may be in any status from `running` on that is not an end (`409 tasks.not_completable`); `pull_request` is a positive integer (`422 validation_failed`)
   %%> - a `waiting_for_review` task's pull request merged: `merged_at` is recorded, or GitHub reports the merge when it is not (`409 tasks.not_merged`)
   opt pull_request named · work merged through another pull request

@@ -30554,7 +30554,9 @@
               "publish_failed",
               "start_failed",
               "wake_failed",
-              "review_limit"
+              "review_limit",
+              "cleanup_failed",
+              "pull_request_merged"
             ]
           },
           "message": {

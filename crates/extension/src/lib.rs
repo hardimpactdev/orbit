@@ -41,6 +41,7 @@ pub mod ci_places;
 pub mod task_groups;
 pub mod task_insights;
 pub mod task_merge;
+pub mod task_pull_requests;
 use serde_json::{Map, Value, json};
 
 pub use host::{

@@ -78,6 +78,8 @@ pub(crate) struct Row {
     pub ended_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// When the task's pull request merged, as the webhook recorded it.
+    pub merged_at: Option<DateTime<Utc>>,
 }
 
 fn row(r: &SqlRow) -> Result<Row> {
@@ -119,6 +121,7 @@ fn row(r: &SqlRow) -> Result<Row> {
         ended_at: opt_time(r, 14)?,
         created_at: parse_time(&r.try_get::<String>(15)?)?,
         updated_at: parse_time(&r.try_get::<String>(16)?)?,
+        merged_at: opt_time(r, 21)?,
     })
 }
 
@@ -127,7 +130,7 @@ macro_rules! select {
     ($tail:literal) => {
         sql(concat!(
             "SELECT id, project_id, parent_id, position, title, brief, status, deliverables, issue, \
-             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode, runner_node, runner_template, mode \
+             attention_reason, attention_message, attention_since, ready_at, started_at, ended_at, created_at, updated_at, pr_mode, runner_node, runner_template, mode, merged_at \
              FROM tasks ",
             $tail
         ))

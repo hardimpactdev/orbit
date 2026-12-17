@@ -142,6 +142,10 @@ pub(crate) fn schedule(host: Arc<dyn Host>, task: i64) {
 
 /// Releases the approved commit while the caller owns the task lock.
 pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
+    // A merged pull request is the task's result: nothing more is published to its branch (`crate::merged`).
+    if tasks::find(task).await?.merged_at.is_some() {
+        return Ok(());
+    }
     let Some(review) = workflow::approved_review(task).await? else {
         return Ok(());
     };

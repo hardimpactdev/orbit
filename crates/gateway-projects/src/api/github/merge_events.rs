@@ -1,5 +1,8 @@
 use chrono::{DateTime, Utc};
-use orbit_extension::task_merge::{FeedbackSource, GitHubFeedback, MergeEvent, TaskMergeQueue};
+use orbit_extension::{
+    task_merge::{FeedbackSource, GitHubFeedback, MergeEvent, TaskMergeQueue},
+    task_pull_requests::TaskPullRequests,
+};
 use orbit_proto::instance_check::Commit;
 use serde::Deserialize;
 
@@ -260,6 +263,18 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
     let projects = projects::github_app_projects(&identity).await?;
     if projects.is_empty() {
         return Ok(0);
+    }
+    // Tasks ends the task whose pull request merged, with or without Factory (`task/publish-and-merge`).
+    if let MergeEvent::Merged {
+        number, merged_at, ..
+    } = &event
+        && let Ok(tasks) = laravel::resolve::<dyn TaskPullRequests>().await
+    {
+        for &project in &projects {
+            tasks
+                .merged(project, *number, merged_at.unwrap_or_else(Utc::now))
+                .await?;
+        }
     }
     let queue = laravel::resolve::<dyn TaskMergeQueue>().await?;
     let mut started = 0;

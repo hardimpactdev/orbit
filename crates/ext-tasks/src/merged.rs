@@ -1,0 +1,198 @@
+//! A merged pull request ends its task (`task/publish-and-merge`): whoever merged it (Orbit's merge step, GitHub's
+//! merge queue, a person), whatever its merged head, and whether or not the Factory extension is on.
+//!
+//! The merged webhook records `merged_at` on the open task that published the pull request, then ends the task in the
+//! background through the same end as `task:complete` ([`lifecycle::close`]), as the internal Operation
+//! `tasks.complete` under the task lock. A task that only waits for review ends at once; nothing is published, and a
+//! `publish_failed` flag does not stop it. A task still at work (`running` or `reviewing`) is not stopped: its merge is
+//! held and flagged `pull_request_merged`, and `task:complete` or `task:cancel` ends it.
+//!
+//! The end is looked at again whenever something that may have stopped it is over: at Gateway start for every open
+//! task with `merged_at`, and when a park or a wake that held the task instance ends. An end whose Instance could not
+//! be removed flags `cleanup_failed` and is retried the same way.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
+use orbit_extension::{Host, HostResult, Refusal, task_pull_requests::TaskPullRequests};
+
+use crate::{
+    SLUG,
+    lifecycle::{self, End},
+    model::{AttentionReason, TaskStatus},
+    store, tasks, workflow,
+};
+
+/// The internal Operation that ends a task whose pull request merged.
+pub(crate) const KIND: &str = "tasks.complete";
+
+const HELD: &str = "The pull request merged while the task was still at work. Its agents were not stopped and nothing more is published. Use task:complete to end the task and remove its Instance, or task:cancel.";
+
+pub(super) struct PullRequests;
+
+impl TaskPullRequests for PullRequests {
+    fn merged(
+        &self,
+        project: i64,
+        number: u64,
+        merged_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, HostResult<usize>> {
+        Box::pin(merged(project, number, merged_at))
+    }
+}
+
+async fn host() -> HostResult<Arc<dyn Host>> {
+    Ok(laravel::resolve::<dyn Host>()
+        .await
+        .map_err(|_| Refusal::new(500, "internal", "The Gateway Host is unavailable."))?
+        .into())
+}
+
+/// Records the merge on each open task that published pull request `number` and starts its end.
+async fn merged(project: i64, number: u64, merged_at: DateTime<Utc>) -> HostResult<usize> {
+    if !host().await?.extension_enabled(SLUG).await? {
+        return Ok(0);
+    }
+    let Ok(number) = i64::try_from(number) else {
+        return Ok(0);
+    };
+    let open = ids(store::sql(
+        "SELECT t.id FROM task_publications p JOIN tasks t ON t.id = p.task_id
+         WHERE t.project_id = ?1 AND t.parent_id IS NULL AND t.ended_at IS NULL
+           AND json_extract(p.pull_request, '$.number') = ?2
+         ORDER BY t.id",
+    )?
+    .bind(project)
+    .bind(number))
+    .await?;
+    for &task in &open {
+        tasks::transaction(async {
+            let recorded = store::sql(
+                "UPDATE tasks SET merged_at = ?2, updated_at = ?3 WHERE id = ?1 AND merged_at IS NULL",
+            )?
+            .bind(task)
+            .bind(store::ts(merged_at))
+            .bind(store::ts(Utc::now()))
+            .update()
+            .await
+            .map_err(crate::database_error)?;
+            if recorded > 0 {
+                workflow::changed(task).await?;
+            }
+            Ok(())
+        })
+        .await?;
+        schedule(task);
+    }
+    Ok(open.len())
+}
+
+/// At Gateway start: every open task with a recorded merge ends, or keeps its hold, as when its webhook arrived. This
+/// also finishes an end that a restart cut off.
+pub(crate) async fn reconcile() -> HostResult<()> {
+    let open = ids(store::sql(
+        "SELECT id FROM tasks
+         WHERE parent_id IS NULL AND ended_at IS NULL AND merged_at IS NOT NULL ORDER BY id",
+    )?)
+    .await?;
+    for task in open {
+        schedule(task);
+    }
+    Ok(())
+}
+
+/// After a park or a wake that held task `task`'s task instance: an end the hold refused runs now.
+pub(crate) async fn after_hold(task: i64) -> HostResult<()> {
+    if store::get(task)
+        .await?
+        .is_some_and(|row| row.ended_at.is_none() && row.merged_at.is_some())
+    {
+        schedule(task);
+    }
+    Ok(())
+}
+
+/// Looks at ending merged task `task` in the background, once the task lock is free.
+pub(crate) fn schedule(task: i64) {
+    laravel::task::spawn(async move {
+        if let Err(error) = run(task).await {
+            tracing::warn!(
+                task,
+                code = error.code,
+                "Could not end the task whose pull request merged"
+            );
+        }
+    });
+}
+
+async fn run(task: i64) -> HostResult<()> {
+    let host = host().await?;
+    // Waits for any start, publication, round step or other end that holds the task; none waits on a node with it.
+    let lock = host.lock(SLUG, &task.to_string()).await?;
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(());
+    }
+    let Some(row) = store::get(task)
+        .await?
+        .filter(|row| row.parent_id.is_none() && row.ended_at.is_none() && row.merged_at.is_some())
+    else {
+        return Ok(());
+    };
+    let status = tasks::status_of(&row)?;
+    let held = held(task).await?;
+    if status == TaskStatus::WaitingForReview && !held {
+        let worker = Arc::clone(&host);
+        host.start_internal_operation(
+            KIND,
+            lock,
+            Box::pin(async move { lifecycle::close(&worker, task, End::Complete).await }),
+        )
+        .await?;
+    } else if status.active() && (!held || row.attention.is_none()) {
+        // Merged early: the running agents are not stopped silently; the operator decides.
+        tasks::transaction(async {
+            store::sql(
+                "UPDATE tasks SET merge_held_at = COALESCE(merge_held_at, ?2) WHERE id = ?1",
+            )?
+            .bind(task)
+            .bind(store::ts(Utc::now()))
+            .statement()
+            .await
+            .map_err(crate::database_error)?;
+            store::flag(
+                task,
+                AttentionReason::PullRequestMerged,
+                Some(HELD),
+                Utc::now(),
+            )
+            .await?;
+            workflow::changed(task).await
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// Whether task `task`'s merge came while it was still at work.
+async fn held(task: i64) -> HostResult<bool> {
+    Ok(
+        store::sql("SELECT merge_held_at IS NOT NULL FROM tasks WHERE id = ?1")?
+            .bind(task)
+            .scalar::<bool>()
+            .await
+            .map_err(crate::database_error)?
+            .unwrap_or(false),
+    )
+}
+
+async fn ids(query: laravel::db::Query<'_>) -> HostResult<Vec<i64>> {
+    query
+        .select()
+        .await
+        .map_err(crate::database_error)?
+        .iter()
+        .map(|row| row.try_get(0))
+        .collect::<laravel::Result<_>>()
+        .map_err(crate::database_error)
+}

@@ -18,6 +18,7 @@ mod feedback;
 mod groups;
 mod lifecycle;
 mod merge;
+mod merged;
 mod metrics;
 mod model;
 mod park;
@@ -120,6 +121,8 @@ impl Extension for Tasks {
                 .into();
             if host.extension_enabled(SLUG).await? {
                 workflow::reconcile(&host).await?;
+                // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
+                merged::reconcile().await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
                 // whether they wait on.
                 lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;
@@ -216,6 +219,9 @@ impl Extension for Tasks {
         services.instance_as::<dyn orbit_extension::task_merge::TaskReviews>(std::sync::Arc::new(
             merge::Reviews,
         ));
+        services.instance_as::<dyn orbit_extension::task_pull_requests::TaskPullRequests>(
+            std::sync::Arc::new(merged::PullRequests),
+        );
     }
 
     fn project_settings(&self) -> &'static [&'static str] {

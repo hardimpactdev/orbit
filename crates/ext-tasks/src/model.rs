@@ -108,6 +108,8 @@ words!(pub AttentionReason {
     StartFailed = "start_failed",
     WakeFailed = "wake_failed",
     ReviewLimit = "review_limit",
+    CleanupFailed = "cleanup_failed",
+    PullRequestMerged = "pull_request_merged",
 });
 
 words!(pub AgentScope {
@@ -171,6 +173,10 @@ pub enum AttentionReason {
     /// The reviewer requested changes three times on the same piece of work; the next implementer turn waits for
     /// `task:start`.
     ReviewLimit,
+    /// The pull request merged, but the task Instance could not be removed; `task:complete` retries.
+    CleanupFailed,
+    /// The pull request merged while the task was not only waiting for it; `task:complete` or `task:cancel` ends it.
+    PullRequestMerged,
 }
 
 /// How a task executes: automated check/review/publish, or interactive user-directed edits with explicit finish.

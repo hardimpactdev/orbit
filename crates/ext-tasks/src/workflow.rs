@@ -1669,6 +1669,10 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
             (AgentState::Failed, "The task instance could not be woken.")
         }
         AttentionReason::ReviewLimit => (AgentState::Idle, REVIEW_LIMIT_MESSAGE),
+        // Flagged by the pull request's merge, never by an agent's event.
+        AttentionReason::CleanupFailed | AttentionReason::PullRequestMerged => {
+            (AgentState::Idle, "The task's pull request merged.")
+        }
     };
     store::state(agent, state).await?;
     tasks_store::flag(task, reason, Some(message), Utc::now()).await?;
