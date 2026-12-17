@@ -482,7 +482,7 @@ async fn start(
         queued,
     } = plan;
     let output = Output::new(task, number, &round, "started");
-    let request_id = Uuid::new_v4();
+    let request_id = Uuid::now_v7();
     let text = instruction(&round);
     let admitted = round.clone();
     let admit: orbit_extension::AdmitOperation = Box::new(move |operation: Uuid| {
@@ -515,7 +515,7 @@ async fn start(
             .await?;
             if duplicate {
                 // The base was already tried: the task only waits again, once the caller lets go of the task lock.
-                crate::park::schedule(task);
+                crate::park::schedule(task).await;
                 return Err(refuse(
                     "tasks.merge_round_unavailable",
                     "This head and base already had a conflict round.",

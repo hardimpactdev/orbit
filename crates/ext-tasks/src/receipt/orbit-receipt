@@ -1,56 +1,257 @@
-#!/usr/bin/env node
+#!/usr/bin/env python3
+"""Validate a task receipt and store it in the checkout's shared Git directory.
 
-// Store a turn receipt inside the current checkout's Git metadata.
-const fs = process.getBuiltinModule("node:fs");
-const path = process.getBuiltinModule("node:path");
-const { execFileSync } = process.getBuiltinModule("node:child_process");
+Usage: orbit-receipt <handoff-id> <<'EOF'
+{ receipt JSON }
+EOF
 
-function receiptDirectory(gitDir) {
-  let directory = gitDir;
-  for (const name of ["orbit", "receipts"]) {
-    directory = path.join(directory, name);
-    try {
-      fs.mkdirSync(directory, { mode: 0o700 });
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-    }
-    if (!fs.lstatSync(directory).isDirectory()) {
-      throw new Error(`The receipt directory is not a directory: ${directory}`);
-    }
-  }
-  return directory;
-}
+Runs on Python 3.9 or later with the standard library only, on Linux and macOS task instances.
+"""
 
-function main() {
-  const [turn] = process.argv.slice(2);
-  if (process.argv.length !== 3 || !/^[a-zA-Z0-9_:-]{1,192}$/.test(turn)) {
-    throw new Error("Usage: orbit-receipt <turn-id> < receipt.json");
-  }
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
 
-  const receipt = JSON.parse(fs.readFileSync(0, "utf8"));
-  if (receipt === null || typeof receipt !== "object" || Array.isArray(receipt)) {
-    throw new Error("The receipt must be a JSON object.");
-  }
+USAGE = "Usage: orbit-receipt <handoff-id> <<'EOF' (the receipt JSON, then a line EOF)"
+# One file name component, as Orbit reads it: Orbit's handoff IDs and Conn's run IDs.
+ID = re.compile(r"[A-Za-z0-9_:-]{1,192}")
+COMMIT = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
+MAX_BYTES = 128 * 1024
+STATUSES = ("passed", "failed", "skipped")
+VERDICTS = ("approved", "changes_requested")
+CATEGORIES = (
+    "regression",
+    "destructive",
+    "failure_state",
+    "race",
+    "contract",
+    "validation",
+    "outcome_missing",
+    "docs",
+    "other",
+)
 
-  const gitDir = execFileSync("git", ["rev-parse", "--absolute-git-dir"], {
-    encoding: "utf8",
-  }).replace(/\n$/, "");
-  const directory = receiptDirectory(gitDir);
-  const target = path.join(directory, `${turn}.json`);
-  const scratch = fs.mkdtempSync(path.join(directory, ".tmp-"));
-  try {
-    const staged = path.join(scratch, "receipt.json");
-    fs.writeFileSync(staged, JSON.stringify(receipt) + "\n", { mode: 0o600 });
-    fs.renameSync(staged, target);
-  } finally {
-    fs.rmSync(scratch, { recursive: true, force: true });
-  }
-  process.stdout.write(target + "\n");
-}
 
-try {
-  main();
-} catch (error) {
-  console.error(error instanceof SyntaxError ? "The receipt must be valid JSON." : error.message);
-  process.exitCode = 1;
-}
+class Invalid(Exception):
+    """The receipt or its handoff ID cannot be used; nothing is written."""
+
+
+def fail(lines):
+    for line in lines:
+        sys.stderr.write("orbit-receipt: " + line + "\n")
+    sys.exit(1)
+
+
+def handoff_id(argv):
+    if len(argv) != 2:
+        raise Invalid(USAGE)
+    value = argv[1]
+    if not ID.fullmatch(value):
+        raise Invalid(
+            "the handoff ID must be the ID from your prompt: 1 to 192 letters, digits, '-', '_' or ':' "
+            "(no spaces, '/', '\\', '..' or control characters)"
+        )
+    return value
+
+
+def no_duplicates(pairs):
+    seen = {}
+    for key, value in pairs:
+        if key in seen:
+            raise Invalid("duplicate field " + json.dumps(key))
+        seen[key] = value
+    return seen
+
+
+def no_constants(name):
+    raise Invalid("invalid JSON: " + name + " is not allowed")
+
+
+def parse(data):
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Invalid("the receipt must be UTF-8 text")
+    if not text.strip():
+        raise Invalid("no receipt on standard input; send one JSON object: " + USAGE)
+    try:
+        return json.loads(text, object_pairs_hook=no_duplicates, parse_constant=no_constants)
+    except json.JSONDecodeError as error:
+        raise Invalid(
+            "invalid JSON: {} at line {} column {}".format(error.msg, error.lineno, error.colno)
+        )
+
+
+def nonblank(errors, receipt, field, where=""):
+    name = where + field
+    if field not in receipt:
+        errors.append(name + ": missing; it must be nonblank text")
+    elif not isinstance(receipt[field], str) or not receipt[field].strip():
+        errors.append(name + ": must be nonblank text")
+
+
+def unknown(errors, receipt, allowed, where=""):
+    for field in receipt:
+        if field not in allowed:
+            errors.append(where + field + ": unknown field; allowed: " + ", ".join(allowed))
+
+
+def list_of_objects(errors, receipt, field):
+    if field not in receipt:
+        errors.append(field + ": missing; it must be a list")
+        return []
+    items = receipt[field]
+    if not isinstance(items, list):
+        errors.append(field + ": must be a list")
+        return []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            errors.append("{}[{}]: must be an object".format(field, index))
+    return [(index, item) for index, item in enumerate(items) if isinstance(item, dict)]
+
+
+def commit_field(errors, receipt, field):
+    """Whether the receipt names its commit; a blank or omitted one is filled from HEAD."""
+    value = receipt.get(field)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return False
+    if not isinstance(value, str) or not COMMIT.fullmatch(value.strip()):
+        errors.append(
+            field + ": must be the full 40-character (or 64-character) commit SHA, "
+            "not an abbreviated one; omit it to use the checkout's HEAD"
+        )
+        return True
+    receipt[field] = value.strip().lower()
+    return True
+
+
+def validate(receipt):
+    """Checks the receipt as Orbit reads it. Returns its commit field and the errors found."""
+    if not isinstance(receipt, dict):
+        raise Invalid("the receipt must be one JSON object")
+    errors = []
+    if "verdict" not in receipt:
+        commit = "candidate_commit"
+        unknown(errors, receipt, ("candidate_commit", "check_results", "verification_summary"))
+        for index, check in list_of_objects(errors, receipt, "check_results"):
+            where = "check_results[{}].".format(index)
+            unknown(errors, check, ("command", "status"), where)
+            nonblank(errors, check, "command", where)
+            if check.get("status") not in STATUSES:
+                errors.append(where + "status: must be one of " + ", ".join(STATUSES))
+        nonblank(errors, receipt, "verification_summary")
+    else:
+        commit = "commit"
+        verdict = receipt["verdict"]
+        if verdict not in VERDICTS:
+            errors.append("verdict: must be one of " + ", ".join(VERDICTS))
+            return commit, errors
+        allowed = ("verdict", "commit", "blocking_findings")
+        if verdict == "approved":
+            allowed += ("title", "body")
+        unknown(errors, receipt, allowed)
+        findings = list_of_objects(errors, receipt, "blocking_findings")
+        for index, finding in findings:
+            where = "blocking_findings[{}].".format(index)
+            unknown(errors, finding, ("category", "description"), where)
+            if finding.get("category") not in CATEGORIES:
+                errors.append(where + "category: must be one of " + ", ".join(CATEGORIES))
+            nonblank(errors, finding, "description", where)
+        items = receipt.get("blocking_findings")
+        if verdict == "approved":
+            if isinstance(items, list) and items:
+                errors.append("blocking_findings: an approved receipt has no blocking findings")
+            nonblank(errors, receipt, "title")
+            nonblank(errors, receipt, "body")
+        elif isinstance(items, list) and not items:
+            errors.append("blocking_findings: changes_requested needs at least one blocking finding")
+    return commit, errors
+
+
+def git(*args):
+    try:
+        result = subprocess.run(
+            ("git",) + args,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+        )
+    except OSError:
+        raise Invalid("git is not available")
+    if result.returncode != 0:
+        detail = result.stderr.strip().splitlines()
+        raise Invalid(
+            "git " + " ".join(args) + " failed"
+            + (": " + detail[-1] if detail else "")
+            + "; run orbit-receipt inside the task checkout or one of its worktrees"
+        )
+    return result.stdout.rstrip("\n")
+
+
+def receipt_directory():
+    # The common Git directory every worktree of the checkout shares, where Orbit reads receipts.
+    common = git("rev-parse", "--git-common-dir")
+    directory = os.path.realpath(os.path.join(os.getcwd(), common))
+    for name in ("orbit", "receipts"):
+        directory = os.path.join(directory, name)
+        try:
+            os.mkdir(directory, 0o700)
+        except FileExistsError:
+            pass
+        if os.path.islink(directory) or not os.path.isdir(directory):
+            raise Invalid("the receipt directory is not a directory: " + directory)
+    return directory
+
+
+def write(directory, name, content):
+    target = os.path.join(directory, name + ".json")
+    descriptor, staged = tempfile.mkstemp(prefix=".tmp-", dir=directory)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+        os.chmod(staged, 0o600)
+        os.replace(staged, target)
+    except BaseException:
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+        raise
+    return target
+
+
+def main():
+    try:
+        name = handoff_id(sys.argv)
+        data = sys.stdin.buffer.read(MAX_BYTES + 1)
+        if len(data) > MAX_BYTES:
+            raise Invalid("the receipt is larger than 128 KiB")
+        receipt = parse(data)
+        field, errors = validate(receipt)
+        named = commit_field(errors, receipt, field)
+        if errors:
+            fail(errors[:20] + ["nothing was written; fix the receipt and run orbit-receipt again"])
+        if not named:
+            head = git("rev-parse", "--verify", "HEAD^{commit}")
+            if not COMMIT.fullmatch(head):
+                raise Invalid("the checkout's HEAD is not a commit")
+            receipt[field] = head.lower()
+        content = json.dumps(receipt, ensure_ascii=False) + "\n"
+        if len(content.encode("utf-8")) > MAX_BYTES:
+            raise Invalid("the receipt is larger than 128 KiB")
+        target = write(receipt_directory(), name, content)
+    except Invalid as error:
+        fail([str(error), "nothing was written"])
+    except OSError as error:
+        fail(["could not write the receipt: " + str(error)])
+    sys.stdout.write(target + "\n")
+    sys.stdout.write(field + " " + receipt[field] + "\n")
+
+
+if __name__ == "__main__":
+    main()

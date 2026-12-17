@@ -10,6 +10,7 @@ pub mod checks;
 pub mod credentials;
 pub mod git_push;
 pub mod inventory;
+pub mod oidc;
 pub mod read_cache;
 pub mod release;
 pub mod repository;

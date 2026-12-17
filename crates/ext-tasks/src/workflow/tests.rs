@@ -71,6 +71,11 @@ fn dispatch(agent: &mut ActiveAgent, run: &str) {
         terminal: false,
         ended: false,
         later: Vec::new(),
+        accepted_at: None,
+        last_progress_at: None,
+        baseline_progress: None,
+        progress: None,
+        ended_at: None,
     };
     remember(&mut agent.runs, run);
 }
@@ -86,12 +91,18 @@ fn active(candidate: Option<Commit>) -> ActiveAgent {
         nudged: false,
         settled: Vec::new(),
         runs: vec!["run-1".into()],
+        handoffs: Vec::new(),
         turn: Turn::Accepted {
             run_id: "run-1".into(),
             requests: Vec::new(),
             terminal: false,
             ended: false,
             later: Vec::new(),
+            accepted_at: None,
+            last_progress_at: None,
+            baseline_progress: None,
+            progress: None,
+            ended_at: None,
         },
     }
 }
@@ -106,21 +117,21 @@ fn task_receipt_parser_checks_types_and_binds_the_review_to_the_candidate() {
         let mut incomplete = delivery();
         incomplete.as_object_mut().unwrap().remove(field);
         assert!(
-            receipt::read::<Delivery>(&present(&incomplete)).is_none(),
+            receipt::read::<Delivery>(&present(&incomplete)).is_err(),
             "{field}"
         );
     }
     let mut bad = delivery();
     bad["candidate_commit"] = json!("01234567");
-    assert!(receipt::read::<Delivery>(&present(&bad)).is_none());
+    assert!(receipt::read::<Delivery>(&present(&bad)).is_err());
     bad = delivery();
     bad["check_results"][0]["status"] = json!(true);
-    assert!(receipt::read::<Delivery>(&present(&bad)).is_none());
+    assert!(receipt::read::<Delivery>(&present(&bad)).is_err());
 
     let mut reviewer = active(Commit::parse(HEAD));
     assert!(matches!(
         end(&mut reviewer, "run-1", present(&approved(OTHER))),
-        Transition::Nudge
+        Transition::Nudge(_)
     ));
     assert!(matches!(
         end(&mut reviewer, "run-1", present(&approved(HEAD))),
@@ -130,20 +141,20 @@ fn task_receipt_parser_checks_types_and_binds_the_review_to_the_candidate() {
         let mut incomplete = approved(HEAD);
         incomplete.as_object_mut().unwrap().remove(field);
         assert!(
-            receipt::read::<Review>(&present(&incomplete)).is_none(),
+            receipt::read::<Review>(&present(&incomplete)).is_err(),
             "{field}"
         );
     }
     let mut wrong = changes_requested();
     wrong["blocking_findings"][0]["category"] = json!("cosmetic");
-    assert!(receipt::read::<Review>(&present(&wrong)).is_none());
+    assert!(receipt::read::<Review>(&present(&wrong)).is_err());
     wrong["blocking_findings"] = json!([]);
-    assert!(receipt::read::<Review>(&present(&wrong)).is_none());
+    assert!(receipt::read::<Review>(&present(&wrong)).is_err());
     wrong = changes_requested();
     wrong["verdict"] = json!("approved");
     wrong["title"] = json!("Title");
     wrong["body"] = json!("Body");
-    assert!(receipt::read::<Review>(&present(&wrong)).is_none());
+    assert!(receipt::read::<Review>(&present(&wrong)).is_err());
 }
 
 #[test]
@@ -193,7 +204,7 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
 
     assert!(matches!(
         end(&mut implementer, "run-1", ReceiptFile::Missing),
-        Transition::Nudge
+        Transition::Nudge(_)
     ));
     implementer.nudge("write the receipt".into());
     assert!(matches!(
@@ -211,7 +222,7 @@ fn task_attention_matches_requests_and_nudges_once_per_receipt() {
             "run-2",
             ReceiptFile::Present("{broken".into())
         ),
-        Transition::Attention(AttentionReason::MissingReceipt)
+        Transition::MissingReceipt(_)
     ));
     assert!(matches!(
         end(&mut implementer, "run-2", ReceiptFile::Missing),
@@ -322,18 +333,18 @@ fn settled_without_a_receipt_nudges_once_then_flags_missing_receipt() {
     let others = settled("run-1", &[("wake-1", present(&delivery()))]);
     assert!(matches!(
         implementer.observe(&others, ObserveMode::Automated),
-        Transition::Nudge
+        Transition::Nudge(_)
     ));
     implementer.nudge("write the receipt".into());
     dispatch(&mut implementer, "run-2");
     assert!(matches!(
         end(&mut implementer, "run-2", ReceiptFile::Invalid),
-        Transition::Attention(AttentionReason::MissingReceipt)
+        Transition::MissingReceipt(_)
     ));
     let mut unreadable = active(None);
     assert!(matches!(
         end(&mut unreadable, "run-1", ReceiptFile::Unreadable),
-        Transition::Nudge
+        Transition::Nudge(_)
     ));
 }
 
@@ -347,7 +358,7 @@ fn a_repeated_settle_for_the_same_result_run_decides_once() {
     implementer.observe(&finished("run-1"), ObserveMode::Automated);
     assert!(matches!(
         implementer.observe(&first, ObserveMode::Automated),
-        Transition::Nudge
+        Transition::Nudge(_)
     ));
     implementer.nudge("write the receipt".into());
     assert!(matches!(
@@ -427,7 +438,7 @@ fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
         let mut agent = active(None);
         assert!(matches!(
             end(&mut agent, "run-1", ReceiptFile::Missing),
-            Transition::Nudge
+            Transition::Nudge(_)
         ));
         agent.nudge("write the receipt".into());
         dispatch(&mut agent, "run-2");
@@ -465,7 +476,7 @@ fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
         assert!(
             matches!(
                 agent.observe(&done, ObserveMode::Automated),
-                Transition::Attention(AttentionReason::MissingReceipt)
+                Transition::MissingReceipt(_)
             ),
             "{foreign}"
         );
@@ -476,7 +487,7 @@ fn a_receipt_of_any_run_dispatched_in_the_step_hands_off() {
     let wrong = settled("wake-1", &[("run-1", present(&approved(OTHER)))]);
     assert!(matches!(
         reviewer.observe(&wrong, ObserveMode::Automated),
-        Transition::Nudge
+        Transition::Nudge(_)
     ));
 }
 
@@ -544,6 +555,11 @@ pub(super) async fn accept(
         terminal: false,
         ended: false,
         later: Vec::new(),
+        accepted_at: None,
+        last_progress_at: None,
+        baseline_progress: None,
+        progress: None,
+        ended_at: None,
     };
     remember(&mut active.runs, run);
     store::save(task, &workflow).await.unwrap();
@@ -1444,6 +1460,8 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
         work: id,
         orchestration: TaskOrchestration::default(),
         check_failures: 0,
+        last_failed_check_commit: None,
+        same_failed_commit_streak: 0,
         checked_mode: None,
         merge_round: None,
         feedback_base: None,
@@ -1468,6 +1486,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
             nudged: false,
             settled: Vec::new(),
             runs: Vec::new(),
+            handoffs: Vec::new(),
             turn: Turn::Pending {
                 request_id: req_id,
                 prompt: None,
@@ -1636,4 +1655,233 @@ fn only_a_safe_coded_conn_refusal_names_its_cause() {
             "{code} {message:?}"
         );
     }
+}
+
+/// An accepted dispatch with handoff ID `handoff` and Conn run `run`, as `dispatch_inner` records it.
+fn dispatch_with_handoff(agent: &mut ActiveAgent, handoff: &str, run: &str) {
+    dispatch(agent, run);
+    remember(&mut agent.handoffs, handoff);
+}
+
+/// An implementer whose accepted dispatch has handoff ID `h-1` and Conn run `run-1`.
+fn handed_off(candidate: Option<Commit>) -> ActiveAgent {
+    let mut agent = active(candidate);
+    agent.handoffs = vec!["h-1".into()];
+    agent
+}
+
+/// `agent`'s accepted run ends and its work settles with `receipts`.
+fn settle(agent: &mut ActiveAgent, receipts: &[(&str, ReceiptFile)]) -> Transition {
+    static SETTLES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Turn::Accepted { run_id, .. } = &agent.turn else {
+        panic!("expected an accepted turn")
+    };
+    let run = run_id.clone();
+    let result = format!(
+        "{run}:settle-{}",
+        SETTLES.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    );
+    agent.observe(&finished(&run), ObserveMode::Automated);
+    agent.observe(&settled(&result, receipts), ObserveMode::Automated)
+}
+
+/// The receipt is matched by the handoff ID Orbit printed in the prompt, before a legacy one named after the run.
+#[test]
+fn a_receipt_under_the_handoff_id_hands_off_before_one_under_the_run() {
+    let mut other = delivery();
+    other["candidate_commit"] = json!(OTHER);
+    let transition = settle(
+        &mut handed_off(None),
+        &[("run-1", present(&other)), ("h-1", present(&delivery()))],
+    );
+    assert!(
+        matches!(&transition, Transition::Deliver(id, receipt) if id == "h-1" && receipt.candidate_commit.as_str() == HEAD),
+        "{transition:?}"
+    );
+}
+
+/// A turn in flight while handoff IDs roll out writes its receipt under the Conn run ID it read: it still hands off.
+#[test]
+fn a_legacy_receipt_under_the_run_id_still_hands_off() {
+    let transition = settle(
+        &mut handed_off(None),
+        &[
+            ("h-1", ReceiptFile::Missing),
+            ("run-1", present(&delivery())),
+        ],
+    );
+    assert!(
+        matches!(&transition, Transition::Deliver(id, _) if id == "run-1"),
+        "{transition:?}"
+    );
+    // A turn a Gateway before handoff IDs dispatched has none recorded.
+    assert!(matches!(
+        settle(&mut active(None), &[("run-1", present(&delivery()))]),
+        Transition::Deliver(id, _) if id == "run-1"
+    ));
+}
+
+/// The nudge is a new dispatch with its own handoff ID. A receipt under it, or under the step's earlier handoff IDs,
+/// hands off, the newest first.
+#[test]
+fn after_a_nudge_the_newest_handoff_receipt_hands_off_first() {
+    let mut implementer = handed_off(None);
+    assert!(matches!(
+        settle(&mut implementer, &[("h-1", ReceiptFile::Missing)]),
+        Transition::Nudge(reason) if reason == "no receipt was written under handoff ID h-1"
+    ));
+    implementer.nudge("write the receipt".into());
+    dispatch_with_handoff(&mut implementer, "h-2", "run-2");
+    let mut older = delivery();
+    older["candidate_commit"] = json!(OTHER);
+    let transition = settle(
+        &mut implementer,
+        &[("h-1", present(&older)), ("h-2", present(&delivery()))],
+    );
+    assert!(
+        matches!(&transition, Transition::Deliver(id, receipt) if id == "h-2" && receipt.candidate_commit.as_str() == HEAD),
+        "{transition:?}"
+    );
+
+    let mut late = handed_off(None);
+    settle(&mut late, &[]);
+    late.nudge("write the receipt".into());
+    dispatch_with_handoff(&mut late, "h-2", "run-2");
+    assert!(matches!(
+        settle(&mut late, &[("h-1", present(&delivery()))]),
+        Transition::Deliver(id, _) if id == "h-1"
+    ));
+}
+
+/// The nudge and the `missing_receipt` attention say why the receipt could not be used, with its ID.
+#[test]
+fn an_unusable_receipt_is_diagnosed_in_the_nudge_and_the_attention() {
+    let nudge = |file: ReceiptFile| match settle(&mut handed_off(None), &[("h-1", file)]) {
+        Transition::Nudge(reason) => reason,
+        other => panic!("expected a nudge, got {other:?}"),
+    };
+    let broken = nudge(ReceiptFile::Present("{broken".into()));
+    assert!(
+        broken.starts_with("receipt h-1: invalid JSON: "),
+        "{broken}"
+    );
+
+    let mut incomplete = delivery();
+    incomplete
+        .as_object_mut()
+        .unwrap()
+        .remove("verification_summary");
+    let missing = nudge(present(&incomplete));
+    assert!(
+        missing.starts_with("receipt h-1: invalid receipt: missing field `verification_summary`"),
+        "{missing}"
+    );
+    let mut blank = delivery();
+    blank["verification_summary"] = json!("  ");
+    assert!(nudge(present(&blank)).contains("expected nonblank text"));
+
+    let oversized = ReceiptFile::Present(format!(
+        "{{\"verification_summary\": \"{}\"}}",
+        "x".repeat(130 * 1024)
+    ));
+    assert_eq!(
+        nudge(oversized),
+        "receipt h-1: the receipt file is larger than 128 KiB"
+    );
+    assert!(nudge(ReceiptFile::Invalid).contains("too large to relay once JSON-encoded"));
+    assert_eq!(
+        nudge(ReceiptFile::Unreadable),
+        "receipt h-1: the receipt file could not be read"
+    );
+
+    // The diagnosis is one bounded line, also for a long serde error.
+    let mut long = changes_requested();
+    long["blocking_findings"][0]["category"] = json!(format!("\n{}", "y".repeat(4096)));
+    let mut reviewer = handed_off(Commit::parse(HEAD));
+    let Transition::Nudge(reason) = settle(&mut reviewer, &[("h-1", present(&long))]) else {
+        panic!("expected a nudge")
+    };
+    assert!(reason.len() <= receipt::MAX_DIAGNOSIS, "{}", reason.len());
+    assert!(!reason.chars().any(char::is_control), "{reason}");
+
+    // After the nudge, the same diagnosis goes to `missing_receipt`.
+    reviewer.nudge("write the receipt".into());
+    dispatch_with_handoff(&mut reviewer, "h-2", "run-2");
+    let transition = settle(&mut reviewer, &[("h-2", present(&json!([])))]);
+    assert!(
+        matches!(&transition, Transition::MissingReceipt(reason) if reason.starts_with("receipt h-2: invalid receipt: ")),
+        "{transition:?}"
+    );
+}
+
+/// A review of another commit says which commit it reviewed and which one it must name.
+#[test]
+fn a_review_of_the_wrong_commit_names_both_commits() {
+    let mut reviewer = handed_off(Commit::parse(HEAD));
+    let transition = settle(&mut reviewer, &[("h-1", present(&approved(OTHER)))]);
+    let Transition::Nudge(reason) = transition else {
+        panic!("expected a nudge, got {transition:?}")
+    };
+    assert_eq!(
+        reason,
+        format!("receipt h-1: it reviews commit {OTHER}, but the review must name commit {HEAD}")
+    );
+    // A present but unusable receipt is diagnosed before a missing one, whatever their order.
+    let mut later = handed_off(Commit::parse(HEAD));
+    later.nudge("n".into());
+    dispatch_with_handoff(&mut later, "h-2", "run-2");
+    later.nudged = false;
+    let Transition::Nudge(reason) = settle(
+        &mut later,
+        &[
+            ("h-2", ReceiptFile::Missing),
+            ("h-1", present(&approved(OTHER))),
+        ],
+    ) else {
+        panic!("expected a nudge")
+    };
+    assert!(
+        reason.starts_with("receipt h-1: it reviews commit"),
+        "{reason}"
+    );
+}
+
+/// An interactive turn may end without a receipt; an unusable one counts as none and a valid one hands off.
+#[test]
+fn an_interactive_turn_ends_with_an_absent_or_unusable_receipt() {
+    let end_interactive = |receipts: &[(&str, ReceiptFile)]| {
+        let mut agent = handed_off(None);
+        agent.observe(&finished("run-1"), ObserveMode::InteractiveEditing);
+        agent.observe(&settled("run-1", receipts), ObserveMode::InteractiveEditing)
+    };
+    assert!(matches!(
+        end_interactive(&[]),
+        Transition::InteractiveEnded(None)
+    ));
+    assert!(matches!(
+        end_interactive(&[("h-1", ReceiptFile::Present("{broken".into()))]),
+        Transition::InteractiveEnded(None)
+    ));
+    assert!(matches!(
+        end_interactive(&[("h-1", present(&delivery()))]),
+        Transition::InteractiveEnded(Some((id, _))) if id == "h-1"
+    ));
+}
+
+/// Every prompt names its handoff ID and the exact command; the ID is the dispatch's Conn request ID.
+#[test]
+fn the_handoff_instruction_names_the_id_and_the_command() {
+    let id = Uuid::now_v7();
+    let text = receipt::handoff(id);
+    assert!(
+        text.contains(&format!("Receipt handoff ID: {id}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("\n~/.orbit/orbit-receipt {id} <<'EOF'\n")),
+        "{text}"
+    );
+    assert!(!text.contains("conn_thread_read"), "{text}");
+    // Time-ordered: a later dispatch's ID sorts after an earlier one, as the node reads the newest first.
+    assert!(Uuid::now_v7().to_string() > id.to_string());
 }

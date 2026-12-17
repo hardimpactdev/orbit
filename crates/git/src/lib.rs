@@ -1446,21 +1446,46 @@ pub(crate) fn trustable(at: Option<&At>, path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// A full ref name Git accepts (`git check-ref-format` rules) under `refs/`, which cannot read as an option.
+/// The longest branch name, and the longest component of any ref name, in bytes: a file name's limit.
+const NAME_MAX: usize = 255;
+
+/// A full ref name Git accepts (`git check-ref-format` rules) under `refs/`, which cannot read as an option. A branch,
+/// tag or remote-tracking branch may be as long as a branch name under its `heads/`, `tags/` or `remotes/<remote>/`
+/// prefix; any other ref, and every component, is at most [`NAME_MAX`] bytes after `refs/`.
 pub(crate) fn full_ref(value: &str) -> Result<&str, Failure> {
-    if value.strip_prefix("refs/").is_some_and(branch_name)
-        && value.split('/').all(|part| !part.starts_with('.'))
-    {
+    let valid = value.strip_prefix("refs/").is_some_and(|rest| {
+        ref_syntax(rest)
+            && short_name(rest).len() <= NAME_MAX
+            && rest.split('/').all(|part| part.len() <= NAME_MAX)
+    }) && value.split('/').all(|part| !part.starts_with('.'));
+    if valid {
         Ok(value)
     } else {
         Err(invalid("ref is not a full ref name under refs/"))
     }
 }
 
+/// The name a ref under `refs/` gives below its namespace: `heads/<name>`, `tags/<name>` or `remotes/<remote>/<name>`;
+/// any other ref is its own name.
+fn short_name(rest: &str) -> &str {
+    rest.strip_prefix("heads/")
+        .or_else(|| rest.strip_prefix("tags/"))
+        .or_else(|| {
+            rest.strip_prefix("remotes/")
+                .and_then(|remote| remote.split_once('/'))
+                .map(|(_, name)| name)
+        })
+        .unwrap_or(rest)
+}
+
 /// A branch name Git accepts that cannot read as an option or leave `refs/heads`.
 pub(crate) fn branch_name(branch: &str) -> bool {
+    branch.len() <= NAME_MAX && ref_syntax(branch)
+}
+
+/// Git's ref name rules for a name of any length, which cannot read as an option.
+fn ref_syntax(branch: &str) -> bool {
     !branch.is_empty()
-        && branch.len() <= 255
         && !branch.starts_with(['-', '/', '.'])
         && !branch.ends_with(['/', '.'])
         && !Path::new(branch)

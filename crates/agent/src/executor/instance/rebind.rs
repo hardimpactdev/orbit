@@ -1084,7 +1084,7 @@ pub fn files(
     pkg_cache: bool,
 ) -> Result<Vec<File>, String> {
     let mut files: Vec<File> =
-        instances::node_bound_files(s, rt, &egress::origin(gateway), pkg_cache)
+        instances::node_bound_files(s, rt, &egress::origin(gateway), pkg_cache, super::FLAVOR)
             .into_iter()
             .map(|(path, content)| File {
                 path,
@@ -1154,11 +1154,7 @@ pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> R
                 .map_err(incus::incus_error)?;
         }
     }
-    let pkg_cache = instances::dev_pkg_cache_supported(
-        &client,
-        instances::in_container(),
-        &instances::pool(&s, super::FLAVOR),
-    )?;
+    let pkg_cache = super::dev_pkg_cache(&s, &client, project)?;
     let rt = super::runtime(project, name)?;
     for file in files(&s, &rt, &gateway, s.mailpit_smtp_port, web, pkg_cache)? {
         if let Some(marker) = file.only_over {
@@ -1276,7 +1272,7 @@ mod tests {
             .content;
         assert!(
             shell.contains(
-                "export PATH=/opt/orbit-alt-runtime/bun/1.4/bin:/opt/orbit-alt-runtime/bin:$PATH"
+                "PATH=/opt/orbit-alt-runtime/bun/1.4/bin:/opt/orbit-alt-runtime/bin${_orbit_path:+:$_orbit_path}\n"
             ),
             "{shell}"
         );

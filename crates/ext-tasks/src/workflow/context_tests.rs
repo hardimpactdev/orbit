@@ -189,7 +189,9 @@ async fn the_implementer_prompt_carries_the_context_and_one_receipt_reminder(_ap
     .await
     .unwrap();
     let prompt = pending_prompt(&interactive);
-    assert_eq!(prompt.matches("orbit-receipt").count(), 1, "{prompt}");
+    assert_eq!(prompt.matches("Write your receipt").count(), 1, "{prompt}");
+    // The handoff ID and the receipt command are added as the turn is dispatched, under its request ID.
+    assert!(!prompt.contains("orbit-receipt"), "{prompt}");
     assert!(prompt.contains("task_check `cargo test`"), "{prompt}");
 }
 
