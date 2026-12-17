@@ -3298,6 +3298,15 @@ where
                 metadata,
             )
             .await;
+            if matches!(
+                candidate.product,
+                SigningProduct::AgentStation | SigningProduct::Commander
+            ) {
+                crate::gateway_release::app_delivery::spawn_reconcile(
+                    gateway.clone(),
+                    Some(storage_root.clone()),
+                );
+            }
             if candidate.product == SigningProduct::DarwinTechnician {
                 Ok(CandidateOutcome::DarwinTechnicianReady)
             } else {

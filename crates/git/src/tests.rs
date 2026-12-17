@@ -459,6 +459,74 @@ fn snapshot(folder: &Path) -> Vec<(PathBuf, std::time::SystemTime, u64)> {
 }
 
 #[test]
+fn a_verification_read_ignores_the_excludes_file_and_counts_every_submodule_change() {
+    let s = scratch();
+    let (tree, _, second) = work(&s);
+    // A nested repository at a gitlink whose commit differs from the recorded one: a changed submodule.
+    let sub = tree.join("sub");
+    std::fs::create_dir(&sub).expect("sub");
+    git(&sub, &["init", "--quiet"]);
+    git(&sub, &["commit", "--quiet", "--allow-empty", "-m", "sub"]);
+    git(
+        &tree,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{second},sub"),
+        ],
+    );
+    git(&tree, &["commit", "--quiet", "-m", "gitlink"]);
+    git(&tree, &["config", "diff.ignoreSubmodules", "all"]);
+    let excludes = s.at("excludes");
+    std::fs::write(&excludes, "*\n").expect("excludes");
+    git(
+        &tree,
+        &[
+            "config",
+            "core.excludesFile",
+            excludes.to_str().expect("utf-8"),
+        ],
+    );
+    std::fs::write(tree.join("planted"), "x\n").expect("untracked");
+    let tree_text = tree.to_str().expect("utf-8");
+
+    let plain = git_fixture!(worktree_read, &s.system, &json!({"worktree": tree})).expect("read");
+    let read::Worktree::Present {
+        modified,
+        untracked,
+        ..
+    } = plain
+    else {
+        panic!("present")
+    };
+    assert_eq!(
+        (modified.count, untracked.count),
+        (0, 0),
+        "the repository's settings hide both"
+    );
+
+    let verified = worktree_read(
+        &s.system,
+        &read::ReadInput::verification(tree_text, None).expect("input"),
+    )
+    .expect("read");
+    let read::Worktree::Present {
+        head,
+        branch,
+        modified,
+        untracked,
+        ..
+    } = verified
+    else {
+        panic!("present")
+    };
+    assert!(head.is_some() && branch.is_some());
+    assert_eq!(modified.paths, ["sub"]);
+    assert_eq!(untracked.paths, ["planted"]);
+}
+
+#[test]
 fn worktree_read_counts_changes_heads_stashes_and_ahead_behind_and_writes_nothing() {
     let s = scratch();
     let (tree, first, second) = work(&s);

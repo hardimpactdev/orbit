@@ -1,0 +1,1855 @@
+//! Automatic Hub Linux Agent Station (`conn-server`) discovery, UpCloud S3 mirroring, max-5
+//! retention pruning, presigned URL minting, and scoped `app-dev` fleet rollout.
+//!
+//! Architecture & invariants:
+//! - Runs strictly error-isolated, non-blocking, and single-flight coalesced so Station sync
+//!   errors never delay or pause Gateway, Agent, macOS Signing, or Polar automation.
+//! - Discovers newer green Linux Station builds (`orbit-station-<sha>-linux-x86_64.tar.gz` +
+//!   `.sha256`) on `builds-main` independently of Gateway/Agent commits, so a Conn Server-only
+//!   merge on `main` rolls out automatically without rebuilding `orbit-agent` or restarting Gateway.
+//! - Verifies exact byte count, streaming SHA-256 against the `.sha256` sidecar, and archive
+//!   structure (`gzip` + `tar`, single top-level directory containing executable `conn-server`,
+//!   `chrome.json`, `sdk-host/index.mjs`, with zero symlinks, hard links, or path traversal)
+//!   before streaming to UpCloud S3 (`ArtifactKey::LinuxStation`) and pruning to max-5 revisions
+//!   while protecting active and node-reported pins.
+//! - Mints ephemeral 35-minute (`2100`s) SigV4 presigned GET URLs strictly at `node.converge`
+//!   dispatch time; raw SigV4 query signatures are NEVER persisted to SQLite (`operations`,
+//!   `operation_steps`, `activities`) or emitted in logs.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Read as _};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use chrono::{DateTime, TimeDelta, Utc};
+use orbit_gateway_core::db::{self, Status, activities::NewActivity};
+use orbit_gateway_core::locks::{Key, ResourceKind};
+use orbit_gateway_core::release_storage::{
+    ArtifactKey, MULTIPART_CHUNK_BYTES, PruneOptions, PublicationRecord, PublishOutcome,
+    PublishRequest, ReleaseStorageConfig, config, http_client, publish_artifact_with_options,
+    run_prune_with_config,
+};
+use orbit_proto::station::{MAX_STATION_BYTES, StationIdentity, StationPin};
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio::time;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::github::release::{Binary, CHECK_TIMEOUT, Download, Platform};
+
+/// Presigned GET URL validity window minted at `node.converge` dispatch time (35 minutes).
+pub(crate) const STATION_PRESIGN_TTL_SECS: u64 = 35 * 60;
+
+const AUDIT_COMMAND: &str = "gateway:station-delivery:sync";
+const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
+
+/// Upper bound on tar entries inspected during Hub sanity verification.
+const MAX_ARCHIVE_INSPECT_ENTRIES: usize = 100_000;
+/// Upper bound on decompressed tar bytes scanned during Hub sanity verification (`2 * MAX_STATION_BYTES`).
+const MAX_DECOMPRESSED_ARCHIVE_BYTES: u64 = MAX_STATION_BYTES.saturating_mul(2);
+
+/// Initial backoff after a failed or non-advancing Station converge attempt on a node.
+const BACKOFF_INITIAL: Duration = Duration::from_secs(60);
+/// Maximum capped backoff between retries for a single node on the same target digest.
+const BACKOFF_MAX: Duration = Duration::from_secs(30 * 60);
+/// Retry delay when an eligible `app-dev` node is temporarily busy.
+const BUSY_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// Retry delay after a transient GitHub or S3 error.
+const SOURCE_ERROR_RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// Process-local single-flight coordinator for background Linux Station sync & rollout.
+///
+/// Mirrors `app_delivery::SingleFlightCoalescer`:
+/// - Cold `try_enter` claims `in_flight` without storing a stale `Notify` permit so the first
+///   `RetryAfter` sleep is never woken spuriously at 0s.
+/// - Concurrent wakes mark `dirty` and notify only when a worker is already in flight.
+/// - A `Drop` [`PanicGuard`] releases `in_flight` on panic so background sync can never wedge.
+struct ReconcileCoordinator {
+    in_flight: AtomicBool,
+    dirty: AtomicBool,
+    wake: Notify,
+    backoff: Mutex<RolloutBackoff>,
+}
+
+impl ReconcileCoordinator {
+    fn new() -> Self {
+        Self {
+            in_flight: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            wake: Notify::new(),
+            backoff: Mutex::new(RolloutBackoff::default()),
+        }
+    }
+
+    fn try_enter(&self) -> bool {
+        if self
+            .in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return true;
+        }
+        self.dirty.store(true, Ordering::Release);
+        self.wake.notify_one();
+        self.in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn notify_if_in_flight(&self) {
+        if self.in_flight.load(Ordering::Acquire) {
+            self.dirty.store(true, Ordering::Release);
+            self.wake.notify_one();
+        }
+    }
+
+    fn should_continue_or_release(&self) -> bool {
+        if self.dirty.swap(false, Ordering::AcqRel) {
+            return true;
+        }
+        self.in_flight.store(false, Ordering::Release);
+        self.dirty.load(Ordering::Acquire)
+            && self
+                .in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    /// Drives the single-flight worker loop once [`Self::try_enter`] returned `true`.
+    async fn run_loop<F, Fut>(&self, mut pass: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = ReconcileOutcome>,
+    {
+        struct PanicGuard<'a> {
+            coord: &'a ReconcileCoordinator,
+            armed: bool,
+        }
+        impl Drop for PanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.coord.in_flight.store(false, Ordering::Release);
+                }
+            }
+        }
+        let mut guard = PanicGuard {
+            coord: self,
+            armed: true,
+        };
+
+        loop {
+            self.dirty.store(false, Ordering::Release);
+            let outcome = pass().await;
+            if let ReconcileOutcome::RetryAfter(delay) = outcome {
+                let wake_notified = self.wake.notified();
+                tokio::pin!(wake_notified);
+                wake_notified.as_mut().enable();
+                if !self.dirty.load(Ordering::Acquire) {
+                    tokio::select! {
+                        () = time::sleep(delay) => {}
+                        () = &mut wake_notified => {}
+                    }
+                }
+                continue;
+            }
+            if !self.should_continue_or_release() {
+                guard.armed = false;
+                break;
+            }
+        }
+    }
+}
+
+static COORDINATOR: OnceLock<ReconcileCoordinator> = OnceLock::new();
+
+fn coordinator() -> &'static ReconcileCoordinator {
+    COORDINATOR.get_or_init(ReconcileCoordinator::new)
+}
+
+/// Signals any in-flight Linux Station reconciler that a relevant GitHub webhook arrived.
+/// Never spawns tasks, performs network I/O, or stores a stale permit when idle.
+pub(crate) fn notify_webhook() {
+    coordinator().notify_if_in_flight();
+}
+
+/// Triggers a non-blocking, single-flight coalesced, error-isolated Linux Station sync & rollout
+/// pass. Safe to call on every `builds-main` webhook wakeup and periodic automation tick.
+pub(crate) fn spawn_reconcile(gateway: AppState, release: super::Service) {
+    let coord = coordinator();
+    if !coord.try_enter() {
+        return;
+    }
+
+    laravel::task::spawn(async move {
+        let coord = coordinator();
+        coord
+            .run_loop(|| reconcile_once(&gateway, &release, &coord.backoff))
+            .await;
+    });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconcileOutcome {
+    Idle,
+    RetryAfter(Duration),
+}
+
+/// Per-node rollout attempt and exponential failure backoff state.
+#[derive(Debug, Default)]
+pub(crate) struct RolloutBackoff {
+    nodes: HashMap<String, NodeRolloutState>,
+}
+
+#[derive(Debug, Clone)]
+struct NodeRolloutState {
+    target_digest: String,
+    last_op_id: Option<Uuid>,
+    consecutive_failures: u32,
+    next_retry_at: Option<DateTime<Utc>>,
+}
+
+impl RolloutBackoff {
+    fn clear_node(&mut self, node: &str) {
+        self.nodes.remove(node);
+    }
+
+    fn reset_if_target_changed(&mut self, node: &str, target_digest: &str) {
+        if self
+            .nodes
+            .get(node)
+            .is_some_and(|st| st.target_digest != target_digest)
+        {
+            self.nodes.remove(node);
+        }
+    }
+
+    fn last_op_id(&self, node: &str) -> Option<Uuid> {
+        self.nodes.get(node).and_then(|st| st.last_op_id)
+    }
+
+    fn next_retry_at(&self, node: &str) -> Option<DateTime<Utc>> {
+        self.nodes.get(node).and_then(|st| st.next_retry_at)
+    }
+
+    fn record_admitted(&mut self, node: &str, target_digest: &str, op_id: Uuid) {
+        let entry = self
+            .nodes
+            .entry(node.to_owned())
+            .or_insert_with(|| NodeRolloutState {
+                target_digest: target_digest.to_owned(),
+                last_op_id: None,
+                consecutive_failures: 0,
+                next_retry_at: None,
+            });
+        entry.target_digest = target_digest.to_owned();
+        entry.last_op_id = Some(op_id);
+        entry.next_retry_at = None;
+    }
+
+    fn record_failure(&mut self, node: &str, target_digest: &str, now: DateTime<Utc>) -> Duration {
+        let entry = self
+            .nodes
+            .entry(node.to_owned())
+            .or_insert_with(|| NodeRolloutState {
+                target_digest: target_digest.to_owned(),
+                last_op_id: None,
+                consecutive_failures: 0,
+                next_retry_at: None,
+            });
+        if entry.target_digest != target_digest {
+            entry.target_digest = target_digest.to_owned();
+            entry.consecutive_failures = 0;
+        }
+        entry.last_op_id = None;
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let shift = entry.consecutive_failures.saturating_sub(1).min(10);
+        let factor = 1_u32.checked_shl(shift).unwrap_or(u32::MAX);
+        let delay = BACKOFF_INITIAL.saturating_mul(factor).min(BACKOFF_MAX);
+        let delta = TimeDelta::from_std(delay).unwrap_or_else(|_| TimeDelta::minutes(30));
+        entry.next_retry_at = Some(now + delta);
+        delay
+    }
+}
+
+/// Mints a fresh ephemeral 35-minute SigV4 presigned GET [`StationPin`] for the currently active
+/// S3-published Linux Station release, or returns `Ok(None)` when UpCloud S3 storage is not
+/// configured or no Linux Station has been published yet.
+///
+/// Called strictly at `node.converge` dispatch time so raw SigV4 query signatures are NEVER stored
+/// in SQLite (`operations`, `operation_steps`, `activities`) or emitted in logs.
+pub(crate) async fn mint_active_station_pin() -> Result<Option<StationPin>, String> {
+    mint_active_station_pin_at(Utc::now()).await
+}
+
+pub(crate) async fn mint_active_station_pin_at(
+    now: DateTime<Utc>,
+) -> Result<Option<StationPin>, String> {
+    let Some(cfg) = config::load_config()
+        .await
+        .map_err(|err| format!("load release artifact storage: {err}"))?
+    else {
+        return Ok(None);
+    };
+    let key = ArtifactKey::LinuxStation.as_str();
+    let Some(record) = config::latest_active_publication(&key)
+        .await
+        .map_err(|err| format!("load active Linux Station publication: {err}"))?
+    else {
+        return Ok(None);
+    };
+    let Some(identity) = record.station_identity() else {
+        return Ok(None);
+    };
+    let http = http_client().map_err(|err| format!("build S3 client: {err}"))?;
+    let presigned = cfg
+        .s3(&http)
+        .presign_get_at(&record.archive_key(), STATION_PRESIGN_TTL_SECS, now)
+        .map_err(|err| format!("presign Linux Station archive: {err}"))?;
+    let pin = StationPin {
+        identity,
+        url: presigned.into(),
+    };
+    pin.validate()
+        .map_err(|err| format!("invalid Linux Station pin: {err}"))?;
+    Ok(Some(pin))
+}
+
+/// Sanity-checks a downloaded Linux Station `.tar.gz` archive on Hub before S3 publication:
+/// - non-empty and within [`MAX_STATION_BYTES`],
+/// - valid gzip + tar archive with `<= MAX_ARCHIVE_INSPECT_ENTRIES` entries and decompressed
+///   stream `<= MAX_DECOMPRESSED_ARCHIVE_BYTES`,
+/// - zero symlinks, hard links, device/FIFO entries, absolute paths, or `..` traversal,
+/// - single safe top-level directory containing all required Station files matching the agent's
+///   `runtime::station::REQUIRED_FILES` contract: executable regular `conn-server`, regular
+///   `chrome.json`, `sdk-host/index.mjs`, `sdk-host/drivers/claude.mjs`, and
+///   `sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json`.
+pub(crate) fn verify_station_archive(path: &Path) -> Result<(), String> {
+    verify_station_archive_with_limit(path, MAX_DECOMPRESSED_ARCHIVE_BYTES)
+}
+
+fn verify_station_archive_with_limit(path: &Path, max_decompressed: u64) -> Result<(), String> {
+    let meta = fs::metadata(path).map_err(|e| format!("stat station archive: {e}"))?;
+    if meta.len() == 0 || meta.len() > MAX_STATION_BYTES {
+        return Err(format!(
+            "station archive size {} is outside 1..={MAX_STATION_BYTES}",
+            meta.len()
+        ));
+    }
+
+    let file =
+        io::BufReader::new(fs::File::open(path).map_err(|e| format!("open station archive: {e}"))?);
+    let gz = flate2::bufread::GzDecoder::new(file).take(max_decompressed.saturating_add(1));
+    let mut archive = tar::Archive::new(gz);
+
+    let mut top_dir: Option<String> = None;
+    let mut total_entry_bytes: u64 = 0;
+    let mut has_conn_server = false;
+    let mut has_chrome_json = false;
+    let mut has_sdk_host_index = false;
+    let mut has_sdk_host_claude = false;
+    let mut has_sdk_host_pkg = false;
+
+    for (count, entry) in archive
+        .entries()
+        .map_err(|e| format!("read station tar archive: {e}"))?
+        .enumerate()
+    {
+        if count >= MAX_ARCHIVE_INSPECT_ENTRIES {
+            return Err(format!(
+                "station archive exceeds {MAX_ARCHIVE_INSPECT_ENTRIES} entries"
+            ));
+        }
+        let entry = entry.map_err(|e| format!("read station tar entry: {e}"))?;
+        let kind = entry.header().entry_type();
+        if kind == tar::EntryType::XGlobalHeader {
+            continue;
+        }
+        if kind.is_symlink() || kind.is_hard_link() {
+            return Err("station archive contains forbidden link entry".into());
+        }
+        if !matches!(
+            kind,
+            tar::EntryType::Regular | tar::EntryType::Continuous | tar::EntryType::Directory
+        ) {
+            return Err(format!(
+                "station archive contains unsupported entry type {kind:?}"
+            ));
+        }
+
+        total_entry_bytes = total_entry_bytes.saturating_add(entry.size());
+        if total_entry_bytes > max_decompressed {
+            return Err(format!(
+                "station archive decompressed content exceeds {max_decompressed} bytes"
+            ));
+        }
+
+        let entry_path = entry
+            .path()
+            .map_err(|e| format!("invalid station tar entry path: {e}"))?;
+        let mut parts: Vec<&str> = Vec::new();
+        for component in entry_path.components() {
+            match component {
+                Component::Normal(part) => {
+                    let s = part.to_str().ok_or_else(|| {
+                        "station archive entry path is not valid UTF-8".to_owned()
+                    })?;
+                    if s.is_empty()
+                        || s == "."
+                        || s == ".."
+                        || s.contains(['/', '\\'])
+                        || s.bytes().any(|b| b == 0 || b.is_ascii_control())
+                    {
+                        return Err(format!(
+                            "station archive contains invalid path segment {s:?}"
+                        ));
+                    }
+                    parts.push(s);
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err("station archive contains path traversal or absolute entry".into());
+                }
+            }
+        }
+
+        let Some(&first) = parts.first() else {
+            if kind == tar::EntryType::Directory {
+                continue;
+            }
+            return Err("station archive contains unnamed non-directory entry".into());
+        };
+        if parts.len() == 1 && kind != tar::EntryType::Directory {
+            return Err(format!(
+                "station archive top-level entry {first:?} is not a directory"
+            ));
+        }
+
+        match &top_dir {
+            None => top_dir = Some(first.to_owned()),
+            Some(existing) if existing == first => {}
+            Some(existing) => {
+                return Err(format!(
+                    "station archive has multiple top-level directories ({existing} and {first})"
+                ));
+            }
+        }
+
+        if matches!(kind, tar::EntryType::Regular | tar::EntryType::Continuous) && parts.len() >= 2
+        {
+            let size = entry.size();
+            let rel = &parts[1..];
+            if rel == ["conn-server"] {
+                let mode = entry
+                    .header()
+                    .mode()
+                    .map_err(|e| format!("read conn-server mode: {e}"))?;
+                if size == 0 || (mode & 0o111) == 0 {
+                    return Err("station archive conn-server must be a non-empty executable".into());
+                }
+                has_conn_server = true;
+            } else if rel == ["chrome.json"] {
+                if size == 0 {
+                    return Err("station archive chrome.json is empty".into());
+                }
+                has_chrome_json = true;
+            } else if rel == ["sdk-host", "index.mjs"] {
+                if size == 0 {
+                    return Err("station archive sdk-host/index.mjs is empty".into());
+                }
+                has_sdk_host_index = true;
+            } else if rel == ["sdk-host", "drivers", "claude.mjs"] {
+                if size == 0 {
+                    return Err("station archive sdk-host/drivers/claude.mjs is empty".into());
+                }
+                has_sdk_host_claude = true;
+            } else if rel
+                == [
+                    "sdk-host",
+                    "node_modules",
+                    "@anthropic-ai",
+                    "claude-agent-sdk",
+                    "package.json",
+                ]
+            {
+                if size == 0 {
+                    return Err(
+                        "station archive sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json is empty"
+                            .into(),
+                    );
+                }
+                has_sdk_host_pkg = true;
+            }
+        }
+    }
+
+    // Drain any trailing gzip bytes within the bounded cap to verify gzip integrity and catch
+    // oversized padding bombs past the tar EOF marker.
+    let mut bounded = archive.into_inner();
+    io::copy(&mut bounded, &mut io::sink())
+        .map_err(|e| format!("finish reading station gzip stream: {e}"))?;
+    if bounded.limit() == 0 {
+        return Err(format!(
+            "station archive decompressed stream exceeds {max_decompressed} bytes"
+        ));
+    }
+
+    if top_dir.is_none() {
+        return Err("station archive is empty".into());
+    }
+    if !has_conn_server {
+        return Err("station archive is missing executable conn-server".into());
+    }
+    if !has_chrome_json {
+        return Err("station archive is missing chrome.json".into());
+    }
+    if !has_sdk_host_index {
+        return Err("station archive is missing sdk-host/index.mjs".into());
+    }
+    if !has_sdk_host_claude {
+        return Err("station archive is missing sdk-host/drivers/claude.mjs".into());
+    }
+    if !has_sdk_host_pkg {
+        return Err(
+            "station archive is missing sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Verified local Linux Station archive ready for immutable UpCloud S3 publication.
+pub(crate) struct VerifiedStationArchive {
+    pub commit: String,
+    pub filename: String,
+    pub path: PathBuf,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+/// Summary returned by one Linux Station discovery + mirror + rollout pass.
+#[derive(Debug, Default)]
+pub(crate) struct ReconcileReport {
+    pub mirrored_commit: Option<String>,
+    pub active_commit: Option<String>,
+    pub admitted_operations: Vec<(String, Uuid)>,
+    pub skipped_converged: Vec<String>,
+    pub skipped_busy: Vec<String>,
+    pub skipped_offline: Vec<String>,
+    pub skipped_backoff: Vec<String>,
+    pub retry_after: Option<Duration>,
+    pub errors: Vec<String>,
+}
+
+fn current_time(fixed_now: Option<DateTime<Utc>>) -> DateTime<Utc> {
+    fixed_now.unwrap_or_else(Utc::now)
+}
+
+async fn reconcile_once(
+    gateway: &AppState,
+    release: &super::Service,
+    backoff: &Mutex<RolloutBackoff>,
+) -> ReconcileOutcome {
+    match super::automation::state().await {
+        Ok(state) if state.running() => {}
+        Ok(_) => return ReconcileOutcome::Idle,
+        Err(err) => {
+            tracing::warn!(%err, "linux station sync: could not read release automation state");
+            return ReconcileOutcome::Idle;
+        }
+    }
+
+    let storage_cfg = match config::load_config().await {
+        Ok(Some(cfg)) => cfg,
+        Ok(None) => {
+            tracing::debug!(
+                "linux station sync skipped: UpCloud S3 release artifact storage is not configured"
+            );
+            return ReconcileOutcome::Idle;
+        }
+        Err(err) => {
+            tracing::warn!(%err, "linux station sync: could not load release artifact storage config");
+            return ReconcileOutcome::RetryAfter(SOURCE_ERROR_RETRY_DELAY);
+        }
+    };
+
+    let http = match http_client() {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::warn!(%err, "linux station sync: could not build hardened S3 HTTP client");
+            return ReconcileOutcome::RetryAfter(SOURCE_ERROR_RETRY_DELAY);
+        }
+    };
+
+    let report = reconcile_with(
+        gateway,
+        backoff,
+        None,
+        async |previous| {
+            time::timeout(
+                CHECK_TIMEOUT,
+                release
+                    .source
+                    .newer_green_station(&gateway.github_api, previous.as_deref()),
+            )
+            .await
+            .unwrap_or(Err(crate::github::GitHubError::Unavailable))
+            .map_err(|err| err.to_string())
+        },
+        async |commit, staging_dir| {
+            release
+                .source
+                .download(
+                    &gateway.github_api,
+                    Binary::Station(Platform::LinuxX86_64),
+                    &commit,
+                    &staging_dir,
+                )
+                .await
+                .map_err(|err| err.to_string())
+        },
+        |verified| publish_and_prune_linux_station(gateway, &storage_cfg, &http, verified, None),
+    )
+    .await;
+
+    if !report.errors.is_empty() {
+        tracing::warn!(
+            active_commit = ?report.active_commit,
+            mirrored_commit = ?report.mirrored_commit,
+            admitted = report.admitted_operations.len(),
+            errors = ?report.errors,
+            "linux station sync completed with non-fatal warnings"
+        );
+    } else if report.mirrored_commit.is_some() || !report.admitted_operations.is_empty() {
+        tracing::info!(
+            active_commit = ?report.active_commit,
+            mirrored_commit = ?report.mirrored_commit,
+            admitted = report.admitted_operations.len(),
+            skipped_converged = report.skipped_converged.len(),
+            skipped_busy = report.skipped_busy.len(),
+            skipped_offline = report.skipped_offline.len(),
+            "linux station sync completed"
+        );
+    }
+
+    match report.retry_after {
+        Some(delay) => ReconcileOutcome::RetryAfter(delay),
+        None => ReconcileOutcome::Idle,
+    }
+}
+
+async fn publish_and_prune_linux_station(
+    gateway: &AppState,
+    storage_cfg: &ReleaseStorageConfig,
+    http: &reqwest::Client,
+    verified: VerifiedStationArchive,
+    fixed_now: Option<DateTime<Utc>>,
+) -> Result<PublicationRecord, String> {
+    let s3 = storage_cfg.s3(http);
+    let outcome = publish_artifact_with_options(
+        &s3,
+        &PublishRequest {
+            artifact_key: ArtifactKey::LinuxStation,
+            revision: &verified.commit,
+            archive_filename: &verified.filename,
+            archive_path: &verified.path,
+            expected_sha256: &verified.sha256,
+            expected_bytes: verified.bytes,
+            signing_operation_id: None,
+            metadata: json!({
+                "source": "builds-main",
+                "platform": Platform::LinuxX86_64.as_str(),
+                "commit": &verified.commit,
+            }),
+        },
+        MULTIPART_CHUNK_BYTES,
+        current_time(fixed_now),
+    )
+    .await
+    .map_err(|err| format!("publish linux/station to S3: {err}"))?;
+
+    let (outcome_label, archive_key, record) = match outcome {
+        PublishOutcome::Published { paths, record, .. } => ("published", paths.archive_key, record),
+        PublishOutcome::AlreadyPublished { paths, record, .. } => {
+            ("already_published", paths.archive_key, record)
+        }
+    };
+
+    let prune_report = run_prune_with_config(
+        Some(storage_cfg),
+        Some(http),
+        &PruneOptions {
+            artifact_keys: Some(vec![ArtifactKey::LinuxStation]),
+            newly_published: Some((ArtifactKey::LinuxStation, verified.commit.clone())),
+            now: current_time(fixed_now),
+            node_states: Some(&gateway.node_states),
+            ..PruneOptions::default()
+        },
+    )
+    .await;
+
+    let pruned_s3_revisions: usize = prune_report
+        .artifacts
+        .iter()
+        .map(|a| a.pruned_s3_revisions.len())
+        .sum();
+    if !prune_report.errors.is_empty() {
+        tracing::warn!(
+            commit = %verified.commit,
+            pruned_s3_revisions,
+            errors = ?prune_report.errors,
+            "linux station S3 retention prune reported non-fatal warnings"
+        );
+    }
+
+    record_sync_audit(
+        &verified.commit,
+        "succeeded",
+        None,
+        None,
+        json!({
+            "outcome": outcome_label,
+            "archive_key": archive_key,
+            "sha256": &verified.sha256,
+            "bytes": verified.bytes,
+            "pruned_s3_revisions": pruned_s3_revisions,
+        }),
+    )
+    .await;
+
+    Ok(record)
+}
+
+/// Core injectable discovery + verification + S3 mirror + scoped `app-dev` rollout pass.
+///
+/// Pass `fixed_now: None` in production so each stage (publish, prune, node freshness, backoff)
+/// samples a fresh `Utc::now()`, or `Some(ts)` in deterministic tests.
+pub(crate) async fn reconcile_with<F1, F2, F3, Fut1, Fut2, Fut3>(
+    gateway: &AppState,
+    backoff: &Mutex<RolloutBackoff>,
+    fixed_now: Option<DateTime<Utc>>,
+    newer_station: F1,
+    download_station: F2,
+    mut publish_station: F3,
+) -> ReconcileReport
+where
+    F1: FnOnce(Option<String>) -> Fut1,
+    Fut1: Future<Output = Result<Option<String>, String>>,
+    F2: FnOnce(String, PathBuf) -> Fut2,
+    Fut2: Future<Output = Result<Option<Download>, String>>,
+    F3: FnMut(VerifiedStationArchive) -> Fut3,
+    Fut3: Future<Output = Result<PublicationRecord, String>>,
+{
+    let mut report = ReconcileReport::default();
+    let artifact_key = ArtifactKey::LinuxStation.as_str();
+
+    let mut active = match config::latest_active_publication(&artifact_key).await {
+        Ok(record) => record,
+        Err(err) => {
+            report
+                .errors
+                .push(format!("load active linux/station publication: {err}"));
+            merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+            return report;
+        }
+    };
+
+    // 1. Discover any newer green Linux Station commit on `builds-main`.
+    let previous_commit = active.as_ref().map(|r| r.revision.clone());
+    match newer_station(previous_commit.clone()).await {
+        Ok(Some(commit)) if previous_commit.as_deref() != Some(commit.as_str()) => {
+            match mirror_candidate(&commit, download_station, &mut publish_station).await {
+                Ok(Some(record)) => {
+                    report.mirrored_commit = Some(commit);
+                    active = Some(record);
+                }
+                Ok(None) => {
+                    report.errors.push(format!(
+                        "station archive for {commit} vanished before download"
+                    ));
+                    merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+                }
+                Err(err) => {
+                    record_sync_audit(
+                        &commit,
+                        "failed",
+                        Some("station.sync_failed"),
+                        Some(&err),
+                        json!({"stage": "mirror"}),
+                    )
+                    .await;
+                    report.errors.push(err);
+                    merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+                }
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            report
+                .errors
+                .push(format!("inspect builds-main for Linux Station: {err}"));
+            merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+        }
+    }
+
+    let Some(active) = active else {
+        return report;
+    };
+    let Some(identity) = active.station_identity() else {
+        report.errors.push(format!(
+            "active linux/station publication {} is invalid",
+            active.revision
+        ));
+        return report;
+    };
+    report.active_commit = Some(identity.commit.clone());
+    let target_digest = identity.digest();
+
+    // 2. Roll out active Linux Station via scoped `node.converge` (`roles: ["app-dev"]`, `full: false`)
+    //    to online drifted Linux `app-dev` nodes.
+    let nodes = match db::list_nodes(None, i64::MAX as usize).await {
+        Ok(nodes) => nodes,
+        Err(err) => {
+            report
+                .errors
+                .push(format!("list nodes for Linux Station rollout: {err}"));
+            merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+            return report;
+        }
+    };
+
+    for node in nodes {
+        if !node.agent
+            || node.platform != "linux"
+            || !node
+                .roles
+                .iter()
+                .any(|r| r.role == "app-dev" && r.status != "removing")
+        {
+            continue;
+        }
+
+        let observed = gateway
+            .node_states
+            .fresh(&node.name, current_time(fixed_now));
+        if observed
+            .as_ref()
+            .and_then(|s| s.station.as_deref())
+            .is_some_and(|digest| digest == target_digest)
+        {
+            backoff
+                .lock()
+                .expect("station backoff lock")
+                .clear_node(&node.name);
+            report.skipped_converged.push(node.name);
+            continue;
+        }
+
+        if !gateway.presence.is_online(&node.name) {
+            report.skipped_offline.push(node.name);
+            continue;
+        }
+
+        if node
+            .roles
+            .iter()
+            .any(|r| matches!(r.status.as_str(), "pending" | "removing"))
+        {
+            report.skipped_busy.push(node.name);
+            merge_retry(&mut report.retry_after, BUSY_RETRY_DELAY);
+            continue;
+        }
+
+        let prev_op_id = {
+            let mut guard = backoff.lock().expect("station backoff lock");
+            guard.reset_if_target_changed(&node.name, &target_digest);
+            guard.last_op_id(&node.name)
+        };
+
+        if let Some(op_id) = prev_op_id {
+            match db::get_operation(op_id).await {
+                Ok(Some(op)) if op.status.is_open() => {
+                    report.skipped_busy.push(node.name);
+                    merge_retry(&mut report.retry_after, BUSY_RETRY_DELAY);
+                    continue;
+                }
+                Ok(Some(op)) => {
+                    // Operation finished, yet `observed.station` still does not match
+                    // `target_digest` (either the converge failed, or an older pre-PR-#363 agent
+                    // succeeded while ignoring `params.station`). Apply exponential backoff so Hub
+                    // never spin-loops converging the node.
+                    if op.status == Status::Succeeded {
+                        tracing::debug!(
+                            node = %node.name,
+                            operation_id = %op.id,
+                            commit = %identity.commit,
+                            "station converge succeeded without advancing NodeState.station; applying backoff"
+                        );
+                    }
+                    let delay = backoff
+                        .lock()
+                        .expect("station backoff lock")
+                        .record_failure(&node.name, &target_digest, current_time(fixed_now));
+                    report.skipped_backoff.push(node.name);
+                    merge_retry(&mut report.retry_after, delay);
+                    continue;
+                }
+                Ok(None) => {
+                    let delay = backoff
+                        .lock()
+                        .expect("station backoff lock")
+                        .record_failure(&node.name, &target_digest, current_time(fixed_now));
+                    report.skipped_backoff.push(node.name);
+                    merge_retry(&mut report.retry_after, delay);
+                    continue;
+                }
+                Err(err) => {
+                    report.errors.push(format!(
+                        "read previous station converge operation {op_id} for {}: {err}",
+                        node.name
+                    ));
+                    merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+                    continue;
+                }
+            }
+        }
+
+        let check_now = current_time(fixed_now);
+        if let Some(next_at) = backoff
+            .lock()
+            .expect("station backoff lock")
+            .next_retry_at(&node.name)
+            && check_now < next_at
+        {
+            let wait = (next_at - check_now).to_std().unwrap_or(BUSY_RETRY_DELAY);
+            report.skipped_backoff.push(node.name);
+            merge_retry(&mut report.retry_after, wait);
+            continue;
+        }
+
+        if gateway
+            .locks
+            .held(&Key::new(ResourceKind::Node, &node.name))
+        {
+            report.skipped_busy.push(node.name);
+            merge_retry(&mut report.retry_after, BUSY_RETRY_DELAY);
+            continue;
+        }
+        match db::has_running_node_operation(&node.name).await {
+            Ok(true) => {
+                report.skipped_busy.push(node.name);
+                merge_retry(&mut report.retry_after, BUSY_RETRY_DELAY);
+                continue;
+            }
+            Ok(false) => {}
+            Err(err) => {
+                report.errors.push(format!(
+                    "check running operations on {} for station rollout: {err}",
+                    node.name
+                ));
+                merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+                continue;
+            }
+        }
+
+        let scope = vec!["app-dev".to_owned()];
+        match crate::api::transaction(async || {
+            crate::api::converge::admit_node(gateway, &node.name, Some(&scope), false).await
+        })
+        .await
+        {
+            Ok(admitted) => {
+                let op_id = admitted.operation.id;
+                backoff
+                    .lock()
+                    .expect("station backoff lock")
+                    .record_admitted(&node.name, &target_digest, op_id);
+                admitted.start(gateway);
+                report.admitted_operations.push((node.name, op_id));
+            }
+            Err(err) if err.status() == StatusCode::CONFLICT => {
+                report.skipped_busy.push(node.name);
+                merge_retry(&mut report.retry_after, BUSY_RETRY_DELAY);
+            }
+            Err(err) => {
+                let delay = backoff
+                    .lock()
+                    .expect("station backoff lock")
+                    .record_failure(&node.name, &target_digest, current_time(fixed_now));
+                report.errors.push(format!(
+                    "admit scoped app-dev converge for {}: {} ({})",
+                    node.name, err.message, err.code
+                ));
+                merge_retry(&mut report.retry_after, delay);
+            }
+        }
+    }
+
+    report
+}
+
+async fn mirror_candidate<F2, F3, Fut2, Fut3>(
+    commit: &str,
+    download_station: F2,
+    publish_station: &mut F3,
+) -> Result<Option<PublicationRecord>, String>
+where
+    F2: FnOnce(String, PathBuf) -> Fut2,
+    Fut2: Future<Output = Result<Option<Download>, String>>,
+    F3: FnMut(VerifiedStationArchive) -> Fut3,
+    Fut3: Future<Output = Result<PublicationRecord, String>>,
+{
+    let staging = tempfile::Builder::new()
+        .prefix("orbit-station-sync-")
+        .tempdir()
+        .map_err(|err| format!("create private station staging dir: {err}"))?;
+    let Some(download) = download_station(commit.to_owned(), staging.path().to_path_buf()).await?
+    else {
+        return Ok(None);
+    };
+
+    let bytes = download
+        .file
+        .as_file()
+        .metadata()
+        .map_err(|err| format!("stat downloaded station tarball: {err}"))?
+        .len();
+    let identity = StationIdentity {
+        commit: commit.to_owned(),
+        sha256: download.sha256.clone(),
+        bytes,
+    };
+    identity
+        .validate()
+        .map_err(|err| format!("downloaded station identity invalid: {err}"))?;
+
+    let archive_path = download.file.path().to_path_buf();
+    tokio::task::spawn_blocking(move || verify_station_archive(&archive_path))
+        .await
+        .map_err(|err| format!("station archive verify task panicked: {err}"))??;
+
+    let filename = Binary::Station(Platform::LinuxX86_64).asset(commit);
+    let record = publish_station(VerifiedStationArchive {
+        commit: commit.to_owned(),
+        filename,
+        path: download.file.path().to_path_buf(),
+        sha256: download.sha256.clone(),
+        bytes,
+    })
+    .await?;
+
+    Ok(Some(record))
+}
+
+fn merge_retry(slot: &mut Option<Duration>, candidate: Duration) {
+    *slot = Some(match *slot {
+        Some(existing) => existing.min(candidate),
+        None => candidate,
+    });
+}
+
+async fn record_sync_audit(
+    commit: &str,
+    status: &'static str,
+    error_code: Option<&str>,
+    message: Option<&str>,
+    properties: Value,
+) {
+    if let Err(err) = db::activities::insert(&NewActivity {
+        request_id: Uuid::new_v4().to_string(),
+        command: AUDIT_COMMAND.into(),
+        method: "SYSTEM".into(),
+        path: AUDIT_PATH.into(),
+        status,
+        http_status: None,
+        error_code: error_code.map(str::to_owned),
+        message: message.map(orbit_redact::redact_credentials),
+        caller_node: None,
+        caller_ip: None,
+        target_node: None,
+        target_type: Some("linux_station_release".into()),
+        target_id: Some(commit.to_owned()),
+        operation_id: None,
+        duration_ms: 0,
+        properties,
+        created_at: Utc::now(),
+    })
+    .await
+    {
+        tracing::debug!(%err, "failed to record linux station sync audit activity");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use chrono::{TimeDelta, Utc};
+    use flate2::Compression as GzCompression;
+    use flate2::write::GzEncoder;
+    use laravel::Application;
+    use orbit_gateway_core::db;
+    use orbit_gateway_core::release_storage::{
+        ArtifactKey,
+        config::{self, NewPublication},
+    };
+    use orbit_proto::action;
+    use orbit_proto::state::{NodeState, RoleState};
+    use serde_json::json;
+    use sha2::{Digest as _, Sha256};
+
+    use super::*;
+    use crate::api::tests::{finished, state as test_state};
+
+    fn commit_sha(byte: u8) -> String {
+        format!("{byte:02x}").repeat(20)
+    }
+
+    fn build_tarball(
+        dir: &Path,
+        add: impl FnOnce(&mut tar::Builder<GzEncoder<fs::File>>),
+    ) -> Download {
+        let file = tempfile::NamedTempFile::new_in(dir).expect("temp tarball");
+        {
+            let gz = GzEncoder::new(file.reopen().expect("reopen"), GzCompression::fast());
+            let mut builder = tar::Builder::new(gz);
+            add(&mut builder);
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+        let mut sha = Sha256::new();
+        io::copy(&mut file.reopen().expect("reopen for sha"), &mut sha).expect("hash");
+        let sha256 = format!("{:x}", sha.finalize());
+        Download { file, sha256 }
+    }
+
+    fn append_file(
+        builder: &mut tar::Builder<GzEncoder<fs::File>>,
+        path: &str,
+        mode: u32,
+        body: &[u8],
+    ) {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(body.len() as u64);
+        header.set_mode(mode);
+        builder.append_data(&mut header, path, body).unwrap();
+    }
+
+    fn valid_station_download(dir: &Path) -> Download {
+        let top = "conn-server-0.8.0-linux-x64";
+        build_tarball(dir, |b| {
+            append_file(
+                b,
+                &format!("{top}/conn-server"),
+                0o755,
+                b"#!/bin/sh\necho conn-server 0.8.0\n",
+            );
+            append_file(b, &format!("{top}/chrome.json"), 0o644, b"{}");
+            append_file(
+                b,
+                &format!("{top}/sdk-host/index.mjs"),
+                0o644,
+                b"export const ok = true;\n",
+            );
+            append_file(
+                b,
+                &format!("{top}/sdk-host/drivers/claude.mjs"),
+                0o644,
+                b"export default {};\n",
+            );
+            append_file(
+                b,
+                &format!("{top}/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json"),
+                0o644,
+                b"{\"name\":\"@anthropic-ai/claude-agent-sdk\",\"version\":\"0.1.0\"}",
+            );
+        })
+    }
+
+    async fn seed_s3_storage_config(endpoint: &str) {
+        let access = db::encrypt("station-test-access-key".to_owned())
+            .await
+            .expect("encrypt access");
+        let secret = db::encrypt("station-test-secret-key".to_owned())
+            .await
+            .expect("encrypt secret");
+        db::sql(
+            "INSERT INTO release_artifact_storage
+                (id, endpoint, region, bucket, access_key_id, secret_access_key_ciphertext,
+                 max_releases_per_artifact, updated_at, updated_by_node)
+             VALUES (1, ?1, 'nl-ams1', 'orbit-releases', ?2, ?3, 5, '2026-12-17T10:00:00Z', NULL)",
+        )
+        .expect("prepare storage insert")
+        .bind(endpoint)
+        .bind(access)
+        .bind(secret)
+        .update()
+        .await
+        .expect("insert release_artifact_storage");
+    }
+
+    async fn insert_node_with_roles(name: &str, platform: &str, roles: &[(&str, &str)]) {
+        db::insert_node(name, "10.0.0.5", &[], Utc::now())
+            .await
+            .expect("insert node");
+        if platform != "linux" {
+            db::sql("UPDATE nodes SET platform = ?1 WHERE name = ?2")
+                .expect("sql")
+                .bind(platform)
+                .bind(name)
+                .update()
+                .await
+                .expect("update platform");
+        }
+        for (role, status) in roles {
+            db::set_role(name, role, status, Utc::now())
+                .await
+                .expect("set role");
+        }
+    }
+
+    fn record_node_state(
+        state: &crate::api::tests::TestState,
+        node: &str,
+        station_digest: Option<String>,
+        now: DateTime<Utc>,
+    ) {
+        state.node_states.record(
+            NodeState {
+                apt_auto_upgrades_disabled: None,
+                fleet_root_ca_sha256: None,
+                reboot_required: false,
+                kernel: None,
+                time: None,
+                dns: None,
+                wireguard_peer: None,
+                instance_power: Default::default(),
+                node: node.into(),
+                observed_at: now,
+                tool_names: BTreeMap::new(),
+                tool_updates: BTreeMap::new(),
+                tool_updates_checked_at: None,
+                roles: BTreeMap::from([(
+                    "app-dev".into(),
+                    RoleState {
+                        planned: "p".into(),
+                        applied: Some("p".into()),
+                        drift: vec![],
+                    },
+                )]),
+                tools: BTreeMap::new(),
+                settings: "s".into(),
+                role_settings: Some(orbit_proto::RoleSettings::default().digest()),
+                pki: None,
+                runtimes: None,
+                station: station_digest,
+                bridge_address: None,
+                apt_repositories: Default::default(),
+                firewall: Some(orbit_proto::firewall::FirewallState {
+                    mode: orbit_proto::firewall::PolicyMode::Enforce,
+                    detected_mode: Some(orbit_proto::firewall::PolicyMode::Enforce),
+                    transport_ports: Some(state.firewall_ports.transport()),
+                    in_sync: Some(true),
+                }),
+                reserved: BTreeMap::new(),
+            },
+            now,
+        );
+    }
+
+    #[test]
+    fn verify_station_archive_accepts_valid_and_rejects_malformed_archives() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Valid archive passes.
+        let good = valid_station_download(dir.path());
+        assert_eq!(verify_station_archive(good.file.path()), Ok(()));
+
+        // Symlink inside archive is rejected.
+        let symlink_dl = build_tarball(dir.path(), |b| {
+            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+            append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, "top/evil", "/etc/passwd").unwrap();
+        });
+        assert!(
+            verify_station_archive(symlink_dl.file.path())
+                .unwrap_err()
+                .contains("forbidden link")
+        );
+
+        // Hard link is rejected.
+        let hardlink_dl = build_tarball(dir.path(), |b| {
+            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+            append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Link);
+            h.set_size(0);
+            h.set_mode(0o644);
+            b.append_link(&mut h, "top/hl", "top/chrome.json").unwrap();
+        });
+        assert!(
+            verify_station_archive(hardlink_dl.file.path())
+                .unwrap_err()
+                .contains("forbidden link")
+        );
+
+        // Path traversal is rejected.
+        let traversal_dl = build_tarball(dir.path(), |b| {
+            let mut header = tar::Header::new_old();
+            header.as_old_mut().name[..15].copy_from_slice(b"../escaped-file");
+            header.set_size(1);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_cksum();
+            b.append(&header, &b"x"[..]).unwrap();
+        });
+        assert!(
+            verify_station_archive(traversal_dl.file.path())
+                .unwrap_err()
+                .contains("traversal")
+        );
+
+        // Multiple top-level dirs rejected.
+        let multi_dl = build_tarball(dir.path(), |b| {
+            append_file(b, "dir-a/conn-server", 0o755, b"bin");
+            append_file(b, "dir-b/chrome.json", 0o644, b"{}");
+            append_file(b, "dir-a/sdk-host/index.mjs", 0o644, b"ok");
+        });
+        assert!(
+            verify_station_archive(multi_dl.file.path())
+                .unwrap_err()
+                .contains("multiple top-level")
+        );
+
+        // Non-executable conn-server rejected.
+        let non_exec_dl = build_tarball(dir.path(), |b| {
+            append_file(b, "top/conn-server", 0o644, b"bin");
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+            append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
+        });
+        assert!(
+            verify_station_archive(non_exec_dl.file.path())
+                .unwrap_err()
+                .contains("executable")
+        );
+
+        // Missing sdk-host/index.mjs rejected.
+        let missing_sdk = build_tarball(dir.path(), |b| {
+            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+        });
+        assert!(
+            verify_station_archive(missing_sdk.file.path())
+                .unwrap_err()
+                .contains("sdk-host/index.mjs")
+        );
+
+        // Missing sdk-host/drivers/claude.mjs rejected (parity with agent REQUIRED_FILES).
+        let missing_claude = build_tarball(dir.path(), |b| {
+            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+            append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
+            append_file(
+                b,
+                "top/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                0o644,
+                b"{}",
+            );
+        });
+        assert!(
+            verify_station_archive(missing_claude.file.path())
+                .unwrap_err()
+                .contains("sdk-host/drivers/claude.mjs")
+        );
+
+        // Missing claude-agent-sdk package.json rejected.
+        let missing_pkg = build_tarball(dir.path(), |b| {
+            append_file(b, "top/conn-server", 0o755, b"bin");
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+            append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
+            append_file(b, "top/sdk-host/drivers/claude.mjs", 0o644, b"ok");
+        });
+        assert!(
+            verify_station_archive(missing_pkg.file.path())
+                .unwrap_err()
+                .contains("claude-agent-sdk/package.json")
+        );
+
+        // Decompression bomb exceeding bounded decompressed limit is rejected.
+        let bomb_dl = build_tarball(dir.path(), |b| {
+            append_file(b, "top/conn-server", 0o755, &vec![b'A'; 4096]);
+            append_file(b, "top/chrome.json", 0o644, b"{}");
+            append_file(b, "top/sdk-host/index.mjs", 0o644, b"ok");
+            append_file(b, "top/sdk-host/drivers/claude.mjs", 0o644, b"ok");
+            append_file(
+                b,
+                "top/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                0o644,
+                b"{}",
+            );
+        });
+        assert!(
+            verify_station_archive_with_limit(bomb_dl.file.path(), 2048)
+                .unwrap_err()
+                .contains("exceeds")
+        );
+
+        // Corrupt non-gzip bytes rejected.
+        let mut bad_gz = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        bad_gz.write_all(b"not-a-gzip-archive").unwrap();
+        assert!(verify_station_archive(bad_gz.path()).is_err());
+    }
+
+    fn with_station_agent() -> Application {
+        crate::app::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new(|kind, params| match kind {
+                action::NODE_CONVERGE => {
+                    let station_digest = params
+                        .get("station")
+                        .and_then(|v| serde_json::from_value::<StationPin>(v.clone()).ok())
+                        .map(|pin| pin.identity.digest());
+                    Ok(json!({
+                        "roles": {"app-dev": {"status": "converged"}},
+                        "state": {
+                            "node": "dev-drifted",
+                            "observed_at": Utc::now(),
+                            "roles": {"app-dev": {"planned": "p", "applied": "p", "drift": []}},
+                            "tools": {},
+                            "settings": "s",
+                            "role_settings": orbit_proto::RoleSettings::default().digest(),
+                            "station": station_digest,
+                        }
+                    }))
+                }
+                action::ROUTE_CADDY_CONVERGE => Ok(json!({"applied": true})),
+                other => panic!("unexpected action {other}"),
+            });
+            state.bus = Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    fn with_failing_station_agent() -> Application {
+        crate::app::testing_with(|state| {
+            let agent = crate::bus::fake::Agent::new(|kind, _| match kind {
+                action::NODE_CONVERGE => Ok(json!({
+                    "roles": {
+                        "app-dev": {
+                            "status": "failed",
+                            "error_code": "station.download_failed",
+                            "error": "simulated station fetch error",
+                        }
+                    }
+                })),
+                other => panic!("unexpected action {other}"),
+            });
+            state.bus = Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+    }
+
+    #[laravel::test(app = with_station_agent)]
+    async fn reconcile_mirrors_verifies_triggers_scoped_app_dev_and_never_persists_presigned_url(
+        app: Application,
+    ) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().expect("fake agent");
+        let now = Utc::now();
+        let commit = commit_sha(0x9a);
+
+        // Unconfigured S3: mint_active_station_pin returns None cleanly (embedded fallback stays intact).
+        assert_eq!(mint_active_station_pin_at(now).await.unwrap(), None);
+
+        // Configure S3 with a public UpCloud HTTPS endpoint (presign_get_at is pure local SigV4).
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+
+        // Seed nodes covering every eligibility/skip case:
+        // 1. dev-drifted: online Linux app-dev without Station -> MUST be converged!
+        // 2. dev-converged: online Linux app-dev already matching target digest -> MUST be skipped!
+        // 3. dev-offline: offline Linux app-dev -> MUST be skipped!
+        // 4. dev-busy: online Linux app-dev with active node lock -> MUST be skipped!
+        // 5. prod-only: online Linux app-prod (no app-dev) -> MUST be ignored!
+        // 6. mac-dev: online macOS node -> MUST be ignored!
+        insert_node_with_roles("dev-drifted", "linux", &[("app-dev", "active")]).await;
+        insert_node_with_roles("dev-converged", "linux", &[("app-dev", "active")]).await;
+        insert_node_with_roles("dev-offline", "linux", &[("app-dev", "active")]).await;
+        insert_node_with_roles("dev-busy", "linux", &[("app-dev", "active")]).await;
+        insert_node_with_roles("prod-only", "linux", &[("app-prod", "active")]).await;
+        insert_node_with_roles("mac-dev", "macos", &[("app-dev", "active")]).await;
+
+        for online_node in [
+            "dev-drifted",
+            "dev-converged",
+            "dev-busy",
+            "prod-only",
+            "mac-dev",
+        ] {
+            db::record_seal_key(online_node, &agent.seal_key(online_node))
+                .await
+                .unwrap();
+            crate::presence::test_seen(online_node, "0.1.0", now)
+                .await
+                .unwrap();
+        }
+        // Hold node lock on dev-busy so rollout skips it cleanly.
+        let _busy_claim = state
+            .locks
+            .try_claim_all(ResourceKind::Node, &["dev-busy".to_owned()])
+            .expect("claim dev-busy");
+
+        // Pre-compute the exact tarball identity so dev-converged can report it up front.
+        let preview_dir = tempfile::tempdir().unwrap();
+        let preview_dl = valid_station_download(preview_dir.path());
+        let expected_bytes = preview_dl.file.as_file().metadata().unwrap().len();
+        let expected_sha256 = preview_dl.sha256.clone();
+        let expected_identity = StationIdentity {
+            commit: commit.clone(),
+            sha256: expected_sha256.clone(),
+            bytes: expected_bytes,
+        };
+        let expected_digest = expected_identity.digest();
+
+        record_node_state(&state, "dev-drifted", None, now);
+        record_node_state(&state, "dev-converged", Some(expected_digest.clone()), now);
+        record_node_state(&state, "dev-busy", None, now);
+        record_node_state(&state, "dev-offline", None, now);
+
+        // Capture every tracing log line emitted during mirror + converge to prove zero signature leaks.
+        let captured_logs = Arc::new(StdMutex::new(Vec::<u8>::new()));
+        struct SharedBuf(Arc<StdMutex<Vec<u8>>>);
+        impl io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let log_writer = Arc::clone(&captured_logs);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || SharedBuf(Arc::clone(&log_writer)))
+            .finish();
+        let _log_guard = tracing::subscriber::set_default(subscriber);
+
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let commit_for_dl = commit.clone();
+        let report = reconcile_with(
+            &state,
+            &backoff,
+            Some(now),
+            async |prev| {
+                assert_eq!(prev, None);
+                Ok(Some(commit_for_dl.clone()))
+            },
+            async |requested_commit, staging_dir| {
+                assert_eq!(requested_commit, commit_for_dl);
+                Ok(Some(valid_station_download(&staging_dir)))
+            },
+            |verified| async move {
+                let paths = ArtifactKey::LinuxStation
+                    .object_paths(&verified.commit, &verified.filename)
+                    .expect("paths");
+                config::record_publication(&NewPublication {
+                    artifact_key: &ArtifactKey::LinuxStation.as_str(),
+                    revision: &verified.commit,
+                    s3_prefix: &paths.prefix,
+                    archive_filename: &verified.filename,
+                    archive_sha256: &verified.sha256,
+                    archive_bytes: verified.bytes,
+                    signing_operation_id: None,
+                    published_at: now,
+                })
+                .await
+                .map_err(|e| e.to_string())
+            },
+        )
+        .await;
+
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(report.mirrored_commit.as_deref(), Some(commit.as_str()));
+        assert_eq!(report.active_commit.as_deref(), Some(commit.as_str()));
+        assert_eq!(report.admitted_operations.len(), 1);
+        assert_eq!(report.admitted_operations[0].0, "dev-drifted");
+        assert_eq!(report.skipped_converged, vec!["dev-converged"]);
+        assert_eq!(report.skipped_busy, vec!["dev-busy"]);
+        assert_eq!(report.skipped_offline, vec!["dev-offline"]);
+        assert!(report.retry_after.is_some());
+
+        // Wait for the scoped `app-dev` converge operation on `dev-drifted` to finish.
+        let op_id = report.admitted_operations[0].1;
+        let done = finished(&state, &op_id.to_string()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
+
+        // Verify the agent received a valid `node.converge` with `roles: ["app-dev"]`, `full: false`,
+        // and a freshly minted 35-minute SigV4 presigned `station` pin!
+        let runs = agent.runs();
+        let converge_runs: Vec<_> = runs
+            .iter()
+            .filter(|r| r.kind == action::NODE_CONVERGE)
+            .collect();
+        assert_eq!(converge_runs.len(), 1, "{runs:?}");
+        assert_eq!(converge_runs[0].node, "dev-drifted");
+        assert_eq!(converge_runs[0].params["roles"], json!(["app-dev"]));
+        assert_eq!(converge_runs[0].params["full"], json!(false));
+
+        let sent_pin: StationPin =
+            serde_json::from_value(converge_runs[0].params["station"].clone())
+                .expect("station pin");
+        assert_eq!(sent_pin.validate(), Ok(()));
+        assert_eq!(sent_pin.identity, expected_identity);
+        assert!(
+            sent_pin.url.starts_with(&format!(
+                "https://s3.nl-ams1.upcloudobjects.com/orbit-releases/linux/station/{commit}/orbit-station-{commit}-linux-x86_64.tar.gz?"
+            )),
+            "unexpected url: {}",
+            sent_pin.url
+        );
+        assert!(sent_pin.url.contains("X-Amz-Expires=2100"));
+        assert!(sent_pin.url.contains("X-Amz-Signature="));
+
+        // CRITICAL SECURITY CHECK: the presigned S3 URL / X-Amz-Signature MUST NEVER be persisted
+        // in `operations`, `operation_steps`, `activities`, or emitted in tracing logs!
+        let op_row = db::get_operation(op_id).await.unwrap().unwrap();
+        assert_eq!(op_row.input, json!({"roles": ["app-dev"], "full": false}));
+        let serialized_op = serde_json::to_string(&op_row).unwrap();
+        assert!(!serialized_op.contains("X-Amz-Signature"));
+        assert!(!serialized_op.contains("X-Amz-Credential"));
+
+        let step_rows = db::sql("SELECT result FROM operation_steps")
+            .unwrap()
+            .select()
+            .await
+            .unwrap();
+        for row in step_rows {
+            let payload: String = row.try_get(0).unwrap();
+            assert!(!payload.contains("X-Amz-Signature"), "{payload}");
+            assert!(!payload.contains("X-Amz-Credential"), "{payload}");
+        }
+
+        let activity_rows = db::sql("SELECT message, properties FROM activities")
+            .unwrap()
+            .select()
+            .await
+            .unwrap();
+        for row in activity_rows {
+            for col in [0usize, 1usize] {
+                if let Ok(Some(text)) = row.try_get::<Option<String>>(col) {
+                    assert!(!text.contains("X-Amz-Signature"), "{text}");
+                    assert!(!text.contains("X-Amz-Credential"), "{text}");
+                }
+            }
+        }
+
+        let logs = String::from_utf8_lossy(&captured_logs.lock().unwrap()).into_owned();
+        assert!(
+            !logs.contains("X-Amz-Signature"),
+            "signature leaked in logs: {logs}"
+        );
+        assert!(
+            !logs.contains("X-Amz-Credential"),
+            "credential leaked in logs: {logs}"
+        );
+    }
+
+    #[laravel::test(app = with_failing_station_agent)]
+    async fn rollout_applies_exponential_backoff_after_failed_converge_and_resets_on_new_commit(
+        app: Application,
+    ) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().expect("fake agent");
+        let now = Utc::now();
+        let commit_a = commit_sha(0xaa);
+        let commit_b = commit_sha(0xbb);
+
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        insert_node_with_roles("dev-fail", "linux", &[("app-dev", "active")]).await;
+        db::record_seal_key("dev-fail", &agent.seal_key("dev-fail"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("dev-fail", "0.1.0", now)
+            .await
+            .unwrap();
+        record_node_state(&state, "dev-fail", None, now);
+
+        // Seed active publication for commit_a.
+        let filename_a = Binary::Station(Platform::LinuxX86_64).asset(&commit_a);
+        let paths_a = ArtifactKey::LinuxStation
+            .object_paths(&commit_a, &filename_a)
+            .unwrap();
+        config::record_publication(&NewPublication {
+            artifact_key: &ArtifactKey::LinuxStation.as_str(),
+            revision: &commit_a,
+            s3_prefix: &paths_a.prefix,
+            archive_filename: &filename_a,
+            archive_sha256: &"1".repeat(64),
+            archive_bytes: 2048,
+            signing_operation_id: None,
+            published_at: now,
+        })
+        .await
+        .unwrap();
+
+        let backoff = Mutex::new(RolloutBackoff::default());
+        // Pass 1: admits converge for dev-fail (which will fail because no seal key is recorded).
+        let r1 = reconcile_with(
+            &state,
+            &backoff,
+            Some(now),
+            async |_| Ok(None),
+            async |_, _| unreachable!(),
+            |_| async { unreachable!() },
+        )
+        .await;
+        assert_eq!(r1.admitted_operations.len(), 1);
+        let op1 = r1.admitted_operations[0].1;
+        let done = finished(&state, &op1.to_string()).await;
+        assert_eq!(done["status"], "failed", "{done}");
+
+        // Pass 2 immediately after failure: transitions into 60s backoff and does NOT re-admit.
+        let r2 = reconcile_with(
+            &state,
+            &backoff,
+            Some(now + TimeDelta::seconds(5)),
+            async |_| Ok(None),
+            async |_, _| unreachable!(),
+            |_| async { unreachable!() },
+        )
+        .await;
+        assert!(r2.admitted_operations.is_empty());
+        assert_eq!(r2.skipped_backoff, vec!["dev-fail"]);
+        assert_eq!(r2.retry_after, Some(BACKOFF_INITIAL));
+
+        // Pass 3 while still inside backoff window: still skipped.
+        let r3 = reconcile_with(
+            &state,
+            &backoff,
+            Some(now + TimeDelta::seconds(30)),
+            async |_| Ok(None),
+            async |_, _| unreachable!(),
+            |_| async { unreachable!() },
+        )
+        .await;
+        assert!(r3.admitted_operations.is_empty());
+        assert_eq!(r3.skipped_backoff, vec!["dev-fail"]);
+
+        // Pass 4 when a brand new commit_b arrives: backoff resets immediately and admits!
+        let filename_b = Binary::Station(Platform::LinuxX86_64).asset(&commit_b);
+        let paths_b = ArtifactKey::LinuxStation
+            .object_paths(&commit_b, &filename_b)
+            .unwrap();
+        config::record_publication(&NewPublication {
+            artifact_key: &ArtifactKey::LinuxStation.as_str(),
+            revision: &commit_b,
+            s3_prefix: &paths_b.prefix,
+            archive_filename: &filename_b,
+            archive_sha256: &"2".repeat(64),
+            archive_bytes: 4096,
+            signing_operation_id: None,
+            published_at: now + TimeDelta::seconds(35),
+        })
+        .await
+        .unwrap();
+        let r4 = reconcile_with(
+            &state,
+            &backoff,
+            Some(now + TimeDelta::seconds(35)),
+            async |_| Ok(None),
+            async |_, _| unreachable!(),
+            |_| async { unreachable!() },
+        )
+        .await;
+        assert_eq!(r4.admitted_operations.len(), 1);
+        let _ = finished(&state, &r4.admitted_operations[0].1.to_string()).await;
+    }
+
+    #[test]
+    fn mint_active_station_pin_url_is_never_leaked_in_debug() {
+        let pin = StationPin {
+            identity: StationIdentity {
+                commit: commit_sha(0x11),
+                sha256: "a".repeat(64),
+                bytes: 1234,
+            },
+            url: "https://s3.nl-ams1.upcloudobjects.com/orbit-releases/linux/station/a/file.tar.gz?X-Amz-Signature=topsecret123".into(),
+        };
+        let dbg = format!("{pin:?}");
+        assert!(!dbg.contains("topsecret123"), "{dbg}");
+        assert!(!dbg.contains("X-Amz-Signature"), "{dbg}");
+    }
+
+    #[tokio::test]
+    async fn coordinator_clears_in_flight_on_panic_and_has_no_spurious_cold_spawn_wake() {
+        use std::sync::atomic::AtomicUsize;
+
+        let coord = Arc::new(ReconcileCoordinator::new());
+
+        // 1. Cold `notify_if_in_flight` while idle must NOT store a stale Notify permit.
+        coord.notify_if_in_flight();
+
+        // 2. Cold `try_enter` + `RetryAfter(80ms)` must genuinely sleep (no 0s spurious wake).
+        assert!(coord.try_enter());
+        let passes = Arc::new(AtomicUsize::new(0));
+        let started = tokio::time::Instant::now();
+        {
+            let passes = Arc::clone(&passes);
+            coord
+                .run_loop(move || {
+                    let count = passes.fetch_add(1, Ordering::AcqRel);
+                    async move {
+                        if count == 0 {
+                            ReconcileOutcome::RetryAfter(Duration::from_millis(80))
+                        } else {
+                            ReconcileOutcome::Idle
+                        }
+                    }
+                })
+                .await;
+        }
+        assert_eq!(passes.load(Ordering::Acquire), 2);
+        assert!(
+            started.elapsed() >= Duration::from_millis(60),
+            "cold spawn must not wake immediately on a stale Notify permit; elapsed={:?}",
+            started.elapsed()
+        );
+        assert!(!coord.in_flight.load(Ordering::Acquire));
+
+        // 3. Panic inside worker task must release `in_flight` via `PanicGuard` so subsequent
+        //    `try_enter` succeeds immediately instead of wedging until Gateway restarts.
+        assert!(coord.try_enter());
+        let coord_for_panic = Arc::clone(&coord);
+        let handle = tokio::spawn(async move {
+            coord_for_panic
+                .run_loop(|| async {
+                    panic!("simulated panic in station reconcile");
+                })
+                .await;
+        });
+        assert!(handle.await.is_err(), "panic task must unwind");
+        assert!(
+            !coord.in_flight.load(Ordering::Acquire),
+            "PanicGuard must clear in_flight on unwind"
+        );
+        assert!(
+            coord.try_enter(),
+            "subsequent try_enter must succeed after panic cleanup"
+        );
+        assert!(!coord.should_continue_or_release());
+    }
+}

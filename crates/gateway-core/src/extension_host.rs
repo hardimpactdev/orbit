@@ -795,6 +795,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                 application,
                 command,
                 merge_round,
+                branch: instance.branch.clone(),
             };
             let output = crate::operations::send_action(
                 &self.state,
