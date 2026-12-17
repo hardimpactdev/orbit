@@ -773,6 +773,7 @@ class FakeRelease:
         self.next_id = 1000
         self.writes = []
         self.fail_upload = set()  # names whose upload GitHub leaves as `starter`
+        self.lock_input_paths = []
 
     def add(self, name, data, state="uploaded", label="", created_at="2026-12-16T00:00:00Z"):
         self.next_id += 1
@@ -802,10 +803,20 @@ class FakeRelease:
         if args[:3] == ["api", "--method", "POST"]:
             query = dict(part.split("=", 1) for part in args[5].split("?", 1)[1].split("&"))
             name, label = query["name"], query["label"]
+            if len(args) < 8 or args[6] != "--input":
+                raise AssertionError(f"expected --input flag in {args}")
+            input_arg = args[7]
+            if input_arg == "-":
+                raise subprocess.CalledProcessError(1, "gh", stderr="gh: Bad Content-Length (HTTP 400)")
+            if input_text is not None:
+                raise AssertionError("uploads.github.com must read from a real file, not stdin")
+            payload_path = Path(input_arg)
+            self.lock_input_paths.append(payload_path)
+            body = payload_path.read_bytes()
             if any(row["name"] == name for row in self.rows):
                 raise subprocess.CalledProcessError(1, "gh", stderr="already_exists (HTTP 422)")
             self.writes.append(("lock", label))
-            self.add(name, input_text.encode(), label=label, created_at=self.now_text)
+            self.add(name, body, label=label, created_at=self.now_text)
             return "{}"
         raise AssertionError(f"unexpected gh call {args}")
 
@@ -1034,6 +1045,46 @@ class StationPublisherTests(unittest.TestCase):
                 github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish", wait=0,
                                             sleep=lambda s: None, now=lambda: start + 5)
             self.assertEqual(release.writes, [])
+
+    def test_acquire_station_lock_uploads_real_temp_file_and_cleans_up(self):
+        seen = []
+
+        def fake_gh(*args, input_text=None):
+            self.assertIsNone(input_text)
+            self.assertEqual(args[:4], ("api", "--method", "POST", "-H"))
+            input_index = args.index("--input")
+            input_arg = args[input_index + 1]
+            self.assertNotEqual(input_arg, "-")
+            payload = Path(input_arg)
+            self.assertTrue(payload.is_file())
+            seen.append((payload, payload.read_bytes()))
+            return "{}"
+
+        with patch.object(github, "gh", fake_gh), patch.object(github, "assets", lambda release_id: []):
+            github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish")
+
+        self.assertEqual(len(seen), 1)
+        payload, body = seen[0]
+        self.assertEqual(body, b"900-1-publish\n")
+        self.assertFalse(payload.exists())
+        self.assertFalse(payload.parent.exists())
+
+        # Temp file and directory are also cleaned up when `gh api` fails.
+        failed_paths = []
+
+        def failing_gh(*args, input_text=None):
+            payload = Path(args[args.index("--input") + 1])
+            self.assertTrue(payload.is_file())
+            failed_paths.append(payload)
+            raise subprocess.CalledProcessError(1, "gh", stderr="internal error (HTTP 500)")
+
+        with patch.object(github, "gh", failing_gh), patch.object(github, "assets", lambda release_id: []):
+            with self.assertRaises(subprocess.CalledProcessError):
+                github.acquire_station_lock("hardimpactdev/orbit", 7, "900-1-publish")
+
+        self.assertEqual(len(failed_paths), 1)
+        self.assertFalse(failed_paths[0].exists())
+        self.assertFalse(failed_paths[0].parent.exists())
 
     def test_concurrent_publications_serialize_and_neither_is_dropped(self):
         # Two runs race: the second finds the lock, waits, then publishes its own pair.
