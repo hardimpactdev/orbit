@@ -4437,8 +4437,34 @@ class StationWorkflowTests(unittest.TestCase):
         download = next(s for s in jobs["publish"]["steps"] if s.get("uses", "").startswith("actions/download-artifact@"))
         self.assertEqual(download["with"]["name"], "station-linux-x86_64-attempt-${{ github.run_attempt }}")
         upload = self.steps(jobs["publish"])["Upload the Linux Station pair to builds-main"]
+        self.assertIn("set -euo pipefail", upload["run"])
         self.assertIn('github.py station-publish "$RUNNER_TEMP/station" "$GITHUB_SHA" --sha256 "$SHA256"', upload["run"])
         self.assertEqual(upload["env"]["SHA256"], "${{ needs.build.outputs.sha256 }}")
+
+    def test_station_piped_tee_steps_enable_pipefail(self):
+        jobs = self.station()["jobs"]
+        piped_steps = []
+        for job_name, job in jobs.items():
+            for step in job.get("steps", []):
+                script = str(step.get("run", ""))
+                if "| tee" in script:
+                    piped_steps.append((job_name, step.get("name", ""), script))
+                    self.assertIn("set -euo pipefail", script, f"{job_name}: {step.get('name')}")
+        self.assertTrue(any(job == "publish" and "station-publish" in script for job, _, script in piped_steps))
+        # Verify the upload step fails cleanly when station-publish exits non-zero (never masked by tee).
+        upload_run = self.steps(jobs["publish"])["Upload the Linux Station pair to builds-main"]["run"]
+        with tempfile.TemporaryDirectory() as bin_dir:
+            fake_python = Path(bin_dir) / "python3"
+            fake_python.write_text("#!/bin/sh\necho 'gh: Bad Content-Length (HTTP 400)' >&2\nexit 1\n")
+            fake_python.chmod(0o755)
+            status, out, _, logs = run_step(
+                upload_run,
+                {"PATH": f"{bin_dir}:{os.environ['PATH']}", "RUNNER_TEMP": bin_dir,
+                 "GITHUB_SHA": "a" * 40, "SHA256": "b" * 64},
+            )
+            self.assertNotEqual(status, 0)
+            self.assertEqual(out, "")
+            self.assertIn("Bad Content-Length", logs)
 
     def test_verification_downloads_anonymously_and_checks_the_published_digest(self):
         verify = self.station()["jobs"]["verify"]

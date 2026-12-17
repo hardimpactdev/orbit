@@ -968,3 +968,124 @@ pub async fn count_non_cleaned_assignments_for_set(set_record_id: Uuid) -> Resul
         None => Ok(0),
     }
 }
+
+/// One non-cleaned native macOS Scale Set as `ci:inventory` lists it. It never reads the session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SetSummary {
+    pub id: Uuid,
+    pub node: String,
+    pub organization: String,
+    pub repository: String,
+    pub repository_id: i64,
+    pub scale_set_name: String,
+    pub scale_set_id: Option<i64>,
+    pub phase: SetPhase,
+    pub quarantine_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One non-cleaned native macOS assignment as `ci:inventory` lists it. It never reads the order,
+/// queue job, request or Technician slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignmentSummary {
+    pub operation_id: Uuid,
+    pub node: String,
+    pub host_slot: Option<u8>,
+    pub organization: String,
+    pub repository: String,
+    pub repository_id: i64,
+    pub scale_set_name: String,
+    pub runner_name: Option<String>,
+    pub job_name: String,
+    pub job_id: i64,
+    pub phase: AssignmentPhase,
+    pub quarantine_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// Every native macOS Scale Set that is not `cleaned`, most recently updated first.
+pub async fn list_uncleaned_sets() -> Result<Vec<SetSummary>> {
+    sql(
+        "SELECT id, node, organization, repository, repository_id, scale_set_name, scale_set_id,
+            phase, quarantine_reason, created_at, updated_at
+         FROM ci_scaleset_macos_sets
+         WHERE phase != 'cleaned'
+         ORDER BY updated_at DESC, id",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        let id_raw: String = r.try_get(0)?;
+        let phase_raw: String = r.try_get(7)?;
+        Ok(SetSummary {
+            id: id_raw
+                .parse()
+                .map_err(|err| laravel::Error::msg(format!("invalid set id {id_raw:?}: {err}")))?,
+            node: r.try_get(1)?,
+            organization: r.try_get(2)?,
+            repository: r.try_get(3)?,
+            repository_id: r.try_get(4)?,
+            scale_set_name: r.try_get(5)?,
+            scale_set_id: r.try_get(6)?,
+            phase: SetPhase::parse(&phase_raw).ok_or_else(|| {
+                laravel::Error::msg(format!("unknown macos scaleset phase {phase_raw:?}"))
+            })?,
+            quarantine_reason: r.try_get(8)?,
+            created_at: time(r, 9)?,
+            updated_at: time(r, 10)?,
+        })
+    })
+    .collect()
+}
+
+/// Every native macOS assignment that is not `cleaned`, most recently updated first.
+pub async fn list_uncleaned_assignments() -> Result<Vec<AssignmentSummary>> {
+    sql(
+        "SELECT operation_id, node, host_slot, organization, repository, repository_id,
+            scale_set_name, runner_name, job_name, job_id, phase, quarantine_reason, created_at,
+            updated_at
+         FROM ci_scaleset_macos_assignments
+         WHERE phase != 'cleaned'
+         ORDER BY updated_at DESC, operation_id",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        let op_raw: String = r.try_get(0)?;
+        let host_slot: Option<i64> = r.try_get(2)?;
+        let phase_raw: String = r.try_get(10)?;
+        Ok(AssignmentSummary {
+            operation_id: op_raw.parse().map_err(|err| {
+                laravel::Error::msg(format!("invalid operation_id {op_raw:?}: {err}"))
+            })?,
+            node: r.try_get(1)?,
+            host_slot: host_slot
+                .map(|slot| {
+                    u8::try_from(slot).map_err(|_| {
+                        laravel::Error::msg(format!(
+                            "invalid host_slot {slot} in ci_scaleset_macos_assignments"
+                        ))
+                    })
+                })
+                .transpose()?,
+            organization: r.try_get(3)?,
+            repository: r.try_get(4)?,
+            repository_id: r.try_get(5)?,
+            scale_set_name: r.try_get(6)?,
+            runner_name: r.try_get(7)?,
+            job_name: r.try_get(8)?,
+            job_id: r.try_get(9)?,
+            phase: AssignmentPhase::parse(&phase_raw).ok_or_else(|| {
+                laravel::Error::msg(format!("unknown macos assignment phase {phase_raw:?}"))
+            })?,
+            quarantine_reason: r.try_get(11)?,
+            created_at: time(r, 12)?,
+            updated_at: time(r, 13)?,
+        })
+    })
+    .collect()
+}
