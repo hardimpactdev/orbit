@@ -558,6 +558,20 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         | (Post, Some(["instances"]))
         | (Post, Some(["realtime", "auth"])) => true,
         (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"])) => is_orbit_id(id),
+        // Read-only Orbit Project documents for the Files viewer (`documents.rs`).
+        (Get, Some(["projects", project, "documents", entry]))
+        | (
+            Get,
+            Some(
+                [
+                    "projects",
+                    project,
+                    "documents",
+                    entry,
+                    "content" | "download",
+                ],
+            ),
+        ) => is_key(project) && is_orbit_id(entry),
         (Get, Some(["operations", id])) => is_operation_id(id),
         _ => false,
     }

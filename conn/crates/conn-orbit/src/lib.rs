@@ -26,6 +26,7 @@
 pub mod board;
 pub mod client;
 pub mod detail;
+pub mod documents;
 pub mod fixtures;
 pub mod fleet;
 pub mod format;
@@ -44,6 +45,9 @@ pub mod workspace_editor;
 pub use client::{
     OrbitErrorReason, OrbitTasksClient, TasksError, TasksErrorReason, TasksInvalidation,
     TasksResult,
+};
+pub use documents::{
+    OrbitDocument, OrbitDocumentBody, OrbitDocumentError, OrbitDocumentFormat, OrbitDocumentsClient,
 };
 pub use fleet::{
     BearerCheckOutcome, EnvironmentConnectPlan, OrbitFleet, OrbitFleetClient, OrbitHeldSession,
