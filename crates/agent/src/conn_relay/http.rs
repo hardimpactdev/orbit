@@ -2,7 +2,7 @@ use std::io;
 use std::time::Duration;
 
 use futures::{Stream, TryStreamExt as _};
-use orbit_proto::conn::{LineDiff, Usage};
+use orbit_proto::conn::{LineDiff, ThreadActivity, Usage};
 use orbit_proto::rpc::{TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
@@ -78,6 +78,18 @@ impl Session {
         workspace: &str,
         call: TaskTurn,
     ) -> Result<TaskTurnReply, String> {
+        let (mcp, session) = self.open_mcp(http).await?;
+        let result = prompt(&mcp, workspace, call).await;
+        // Closing the transport does not stop the run or delay the RPC reply.
+        self.close_mcp(http, session);
+        result
+    }
+
+    /// Opens an MCP session: the request that carries it, and its ID for [`Self::close_mcp`].
+    async fn open_mcp(
+        &self,
+        http: &Client,
+    ) -> Result<(RequestBuilder, reqwest::header::HeaderValue), String> {
         let response = mcp_send(self.mcp(http).json(&json!({
             "jsonrpc": "2.0", "id": 0, "method": "initialize",
             "params": {
@@ -97,18 +109,20 @@ impl Session {
             "jsonrpc": "2.0", "method": "notifications/initialized"
         })))
         .await?;
-        let result = prompt(&mcp, workspace, call).await;
-        // Conn keeps transport sessions in memory. An aborted call leaves one to expire.
+        Ok((mcp, session))
+    }
+
+    /// Ends an MCP session in the background. Conn keeps transport sessions in memory, and an
+    /// aborted call leaves one to expire.
+    fn close_mcp(&self, http: &Client, session: reqwest::header::HeaderValue) {
         let close = http
             .delete(format!("{}/mcp", self.origin))
             .bearer_auth(self.token.as_str())
             .header("mcp-session-id", session)
             .timeout(Duration::from_secs(2));
-        // Closing the transport does not stop the run or delay the RPC reply.
         tokio::spawn(async move {
             let _ = close.send().await;
         });
-        result
     }
 
     /// Opens an MCP session for [`Self::wait_settled`]. `Err` is how the call ended.
@@ -150,11 +164,27 @@ impl Session {
         thread: &str,
         timeout: Duration,
     ) -> TaskMetricsReply {
-        let (usage, line_diff) = tokio::join!(
+        let (usage, line_diff, activity) = tokio::join!(
             self.metric::<Usage>(http, thread, "usage", timeout),
             self.metric::<LineDiff>(http, thread, "line-diff", timeout),
+            tokio::time::timeout(timeout, self.activity(http, thread)),
         );
-        TaskMetricsReply { usage, line_diff }
+        TaskMetricsReply {
+            usage,
+            line_diff,
+            activity: activity.ok().flatten(),
+        }
+    }
+
+    /// The thread's live activity, from the read-only tools every Conn Server serves:
+    /// `conn_thread_read` for its runs and items, and `conn_thread_wait` with
+    /// `untilDelegatedWorkSettled` and a 1 ms limit for whether its delegated work is settled.
+    /// `None` when Conn did not answer the read.
+    async fn activity(&self, http: &Client, thread: &str) -> Option<ThreadActivity> {
+        let (mcp, session) = self.open_mcp(http).await.ok()?;
+        let activity = read_activity(&mcp, thread).await;
+        self.close_mcp(http, session);
+        activity
     }
 
     async fn metric<T: DeserializeOwned>(
@@ -366,6 +396,61 @@ struct Project {
 }
 
 const MCP_INVALID: &str = "conn.response_invalid: Conn returned an unreadable MCP answer";
+
+/// Reads [`ThreadActivity`] on an open MCP session. Unknown answer fields are ignored.
+async fn read_activity(mcp: &RequestBuilder, thread: &str) -> Option<ThreadActivity> {
+    #[derive(serde::Deserialize)]
+    struct Read {
+        thread: ReadThread,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ReadThread {
+        thread_id: String,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        active_run_id: Option<String>,
+        #[serde(default)]
+        run_count: u64,
+        #[serde(default)]
+        item_count: u64,
+        #[serde(default)]
+        updated_at: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Wait {
+        timed_out: bool,
+    }
+
+    let read: Read = tool(
+        mcp,
+        "conn_thread_read",
+        json!({"threadId": thread, "limit": 1, "runLimit": 1, "maxCharsPerItem": 1}),
+    )
+    .await
+    .ok()?;
+    if read.thread.thread_id != thread {
+        return None;
+    }
+    // A wait that times out at once means Conn still holds a run or delegated work open.
+    let wait = tool::<Wait>(
+        mcp,
+        "conn_thread_wait",
+        json!({"threadId": thread, "untilDelegatedWorkSettled": true, "timeoutMs": 1}),
+    )
+    .await
+    .ok();
+    Some(ThreadActivity {
+        status: read.thread.status,
+        active_run_id: read.thread.active_run_id,
+        run_count: read.thread.run_count,
+        item_count: read.thread.item_count,
+        updated_at: read.thread.updated_at,
+        work_settled: wait.map(|wait| !wait.timed_out),
+    })
+}
 
 /// Sends `call`'s prompt, on its thread or on one launched for it.
 async fn prompt(

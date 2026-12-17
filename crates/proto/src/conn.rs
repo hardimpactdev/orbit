@@ -133,6 +133,47 @@ pub struct Usage {
     pub cost_source: CostSource,
 }
 
+/// Live activity of a thread, read with Conn's existing `conn_thread_read` and
+/// `conn_thread_wait` tools. It shows progress inside a run that has not finished yet, and
+/// whether the thread still holds delegated work. Every field is optional: an older agent or
+/// Conn Server leaves it out.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadActivity {
+    /// The status of the active run, else of the latest run (`idle` with no run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// The run that is still live (`preparing`, `starting`, `running` or `waiting`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
+    /// The runs of the thread.
+    #[serde(default)]
+    pub run_count: u64,
+    /// The thread's visible turn items. A run in flight adds them as it works.
+    #[serde(default)]
+    pub item_count: u64,
+    /// When the thread last changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// Whether Conn answered that the thread's delegated work is settled
+    /// (`conn_thread_wait` with `untilDelegatedWorkSettled`). `None` when it was not asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_settled: Option<bool>,
+}
+
+impl ThreadActivity {
+    /// Whether Conn reports a live run or delegated work it still waits for.
+    #[must_use]
+    pub fn busy(&self) -> bool {
+        self.active_run_id.is_some()
+            || matches!(
+                self.status.as_deref(),
+                Some("preparing" | "starting" | "running" | "waiting")
+            )
+            || self.work_settled == Some(false)
+    }
+}
+
 /// A thread's cumulative line diff through its latest completed checkpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
