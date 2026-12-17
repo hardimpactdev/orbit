@@ -2839,7 +2839,26 @@ impl Inner {
             if let Translated::Event(draft) = &mut translated
                 && draft.event_type == "turn-item.updated"
             {
-                crate::store::cap_inline_tool_output(&mut draft.payload);
+                let extracted = crate::store::cap_inline_tool_output(&mut draft.payload);
+                if !extracted.is_empty()
+                    && let Some(hub) = self.turn_hub.get()
+                    && let Some(item_id) = draft.payload["id"].as_str()
+                    && !item_id.is_empty()
+                {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
+                    let pack_day = crate::cold_pack::ColdPackStore::utc_day_from_ms(now_ms);
+                    let store = Arc::clone(hub.store());
+                    let tid = thread_id.clone();
+                    let iid = item_id.to_owned();
+                    tokio::spawn(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            store.store_cold_fields(&tid, &iid, &pack_day, now_ms, &extracted)
+                        })
+                        .await;
+                    });
+                }
             }
             // T3's `ProviderEventIngestor` names the session's instance on every event it
             // stores.

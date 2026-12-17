@@ -761,7 +761,7 @@ pub(crate) async fn run(
             }
         };
 
-        if discovery.is_none() && should_try_quic(guards.protocol, None) {
+        if discovery.is_none() && guards.protocol != ProtocolPreference::JsonWsV2 {
             discovery = fetch_environment_discovery(&state.config.http_base_url).await;
         }
 

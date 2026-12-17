@@ -17,24 +17,42 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
 use conn_proto::{
-    DEFAULT_MAX_DECODED_BYTES, Turn, TurnItem, TurnItemKind, TurnItemStatus, TurnStatus,
-    decode_frame_with_limit, encode_frame,
+    DEFAULT_MAX_DECODED_BYTES, FLAG_LZ4, FLAG_RAW, STORAGE_BLOB_FORMAT_V1, Turn, TurnItem,
+    TurnItemKind, TurnItemStatus, TurnSegment, TurnStatus, decode_frame_with_limit,
+    decode_versioned_blob, encode_versioned_blob,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 
-use crate::lock;
+use crate::{
+    cold_pack::{ColdPackLoc, ColdPackStore, ColdReadOutcome},
+    lock,
+    tool_tiering::{ColdFieldPayload, hydrate_turn_item_field, tier_turn_item_payload},
+};
 
 /// Per-connection prepared statement cache capacity.
 const STMT_CACHE_CAPACITY: usize = 32;
 
-/// Exactly four lean tables backing M2.3 turn-blob storage.
+/// Number of read-only WAL connections kept open for file-backed `TurnStore` instances so
+/// concurrent history/sync reads never stall behind the writer mutex or incremental vacuum.
+const READ_POOL_SIZE: usize = 4;
+
+/// Maximum WAL size kept after passive checkpoints (64 MiB).
+const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Maximum items packed into a single bounded [`TurnSegment`] row.
+pub const MAX_ITEMS_PER_SEGMENT: usize = 64;
+
+/// Maximum uncompressed UTF-8 text bytes packed into a single [`TurnSegment`] row (256 KiB).
+pub const MAX_TEXT_BYTES_PER_SEGMENT: usize = 256 * 1024;
+
+/// Canonical v3 turn-blob + segmented storage + cold pack index schema.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS threads (
   thread_id     TEXT PRIMARY KEY,
@@ -44,7 +62,9 @@ CREATE TABLE IF NOT EXISTS threads (
   next_turn_idx INTEGER NOT NULL DEFAULT 0,
   created_at_ms INTEGER NOT NULL DEFAULT 0,
   updated_at_ms INTEGER NOT NULL DEFAULT 0,
-  meta_blob     BLOB NOT NULL DEFAULT X''
+  meta_blob     BLOB NOT NULL DEFAULT X'',
+  generation    INTEGER NOT NULL DEFAULT 1,
+  pruned_at_ms  INTEGER
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS turns (
@@ -55,7 +75,25 @@ CREATE TABLE IF NOT EXISTS turns (
   created_at_ms   INTEGER NOT NULL,
   completed_at_ms INTEGER,
   blob            BLOB NOT NULL,
+  format_version  INTEGER NOT NULL DEFAULT 1,
+  generation      INTEGER NOT NULL DEFAULT 1,
+  revision        INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (thread_id, turn_idx)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS turn_segments (
+  thread_id       TEXT NOT NULL,
+  generation      INTEGER NOT NULL DEFAULT 1,
+  turn_idx        INTEGER NOT NULL,
+  seg_idx         INTEGER NOT NULL,
+  revision        INTEGER NOT NULL DEFAULT 1,
+  turn_id         TEXT NOT NULL,
+  status          TEXT NOT NULL,
+  created_at_ms   INTEGER NOT NULL,
+  completed_at_ms INTEGER,
+  format_version  INTEGER NOT NULL DEFAULT 1,
+  blob            BLOB NOT NULL,
+  PRIMARY KEY (thread_id, generation, turn_idx, seg_idx)
 ) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS active_draft (
@@ -75,6 +113,20 @@ CREATE TABLE IF NOT EXISTS receipts (
   created_at_ms INTEGER NOT NULL,
   result_blob   BLOB NOT NULL DEFAULT X''
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS cold_output_refs (
+  thread_id      TEXT NOT NULL,
+  item_id        TEXT NOT NULL,
+  field          TEXT NOT NULL,
+  pack_day       TEXT NOT NULL,
+  offset         INTEGER NOT NULL,
+  compressed_len INTEGER NOT NULL,
+  raw_len        INTEGER NOT NULL,
+  sha256         TEXT NOT NULL,
+  created_at_ms  INTEGER NOT NULL,
+  PRIMARY KEY (thread_id, item_id, field)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS cold_output_refs_by_day ON cold_output_refs (pack_day);
 ";
 
 /// Stored metadata row in the `threads` table.
@@ -189,10 +241,25 @@ impl WriteCounters {
     }
 }
 
-/// 4-table turn-blob SQLite sink (`threads`, `turns`, `active_draft`, `receipts`).
+/// Outcome of attempting to hydrate a turn item's tiered fields from [`ColdPackStore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HydrateStatus {
+    /// Item had no cold-stored fields.
+    InlineOnly,
+    /// All cold-stored fields were hydrated losslessly.
+    Hydrated { fields: usize },
+    /// One or more cold fields expired (> retention window) and retain inline previews only.
+    Expired { hydrated: usize, expired: usize },
+}
+
+/// Turn-blob SQLite sink (`threads`, `turns`, `turn_segments`, `active_draft`, `receipts`,
+/// `cold_output_refs`) with read-only WAL pool and daily compressed [`ColdPackStore`].
 pub struct TurnStore {
     conn: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    read_rr: AtomicUsize,
     path: Option<PathBuf>,
+    cold: Option<Arc<ColdPackStore>>,
     counters: WriteCounters,
 }
 
@@ -218,48 +285,507 @@ fn turn_status_str(status: TurnStatus) -> &'static str {
     }
 }
 
+fn encode_turn_blob(turn: &Turn) -> Result<Vec<u8>, String> {
+    encode_versioned_blob(turn, DEFAULT_MAX_DECODED_BYTES)
+        .map_err(|e| store_err("encode_turn_blob", e))
+}
+
+fn decode_turn_blob(blob: &[u8]) -> Result<Turn, String> {
+    if blob.len() >= 2
+        && blob[0] == STORAGE_BLOB_FORMAT_V1
+        && matches!(blob[1], FLAG_RAW | FLAG_LZ4)
+        && let Ok((_, turn)) = decode_versioned_blob::<Turn>(blob, DEFAULT_MAX_DECODED_BYTES)
+    {
+        return Ok(turn);
+    }
+    decode_frame_with_limit::<Turn>(blob, DEFAULT_MAX_DECODED_BYTES)
+        .map_err(|e| store_err("decode_turn_blob", e))
+}
+
+fn ensure_column(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    alter_sql: &str,
+) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| store_err("table_info", e))?;
+    let exists = stmt
+        .query_map([], |r| r.get::<_, String>(1))
+        .map_err(|e| store_err("table_info", e))?
+        .filter_map(Result::ok)
+        .any(|name| name == column);
+    if !exists {
+        conn.execute_batch(alter_sql)
+            .map_err(|e| store_err("alter_column", e))?;
+    }
+    Ok(())
+}
+
 fn configure_connection(conn: &Connection) -> Result<(), String> {
     conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
-    conn.execute_batch(
+    // Must run BEFORE schema creation so brand-new databases enable incremental auto_vacuum!
+    let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;");
+    conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 5000;
          PRAGMA cache_size = -4096;
+         PRAGMA journal_size_limit = {WAL_JOURNAL_SIZE_LIMIT_BYTES};
          PRAGMA temp_store = MEMORY;
-         PRAGMA foreign_keys = OFF;",
-    )
+         PRAGMA foreign_keys = OFF;"
+    ))
     .map_err(|e| store_err("pragmas", e))?;
     conn.execute_batch(SCHEMA)
         .map_err(|e| store_err("schema", e))?;
+    // Idempotent upgrades for existing turns-v3.sqlite files created before M2.5.
+    ensure_column(
+        conn,
+        "threads",
+        "generation",
+        "ALTER TABLE threads ADD COLUMN generation INTEGER NOT NULL DEFAULT 1;",
+    )?;
+    ensure_column(
+        conn,
+        "threads",
+        "pruned_at_ms",
+        "ALTER TABLE threads ADD COLUMN pruned_at_ms INTEGER;",
+    )?;
+    ensure_column(
+        conn,
+        "turns",
+        "format_version",
+        "ALTER TABLE turns ADD COLUMN format_version INTEGER NOT NULL DEFAULT 1;",
+    )?;
+    ensure_column(
+        conn,
+        "turns",
+        "generation",
+        "ALTER TABLE turns ADD COLUMN generation INTEGER NOT NULL DEFAULT 1;",
+    )?;
+    ensure_column(
+        conn,
+        "turns",
+        "revision",
+        "ALTER TABLE turns ADD COLUMN revision INTEGER NOT NULL DEFAULT 1;",
+    )?;
     Ok(())
 }
 
+fn open_read_pool(path: &Path) -> Vec<Mutex<Connection>> {
+    let mut readers = Vec::with_capacity(READ_POOL_SIZE);
+    for _ in 0..READ_POOL_SIZE {
+        let Ok(conn) = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            continue;
+        };
+        conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
+        let _ = conn.execute_batch(
+            "PRAGMA busy_timeout = 5000;
+             PRAGMA cache_size = -4096;
+             PRAGMA temp_store = MEMORY;",
+        );
+        readers.push(Mutex::new(conn));
+    }
+    readers
+}
+
 impl TurnStore {
-    /// Opens or creates the 4-table turn-blob SQLite database at `path`.
+    /// Opens or creates the v3 turn-blob SQLite database at `path` (alongside a 4-reader WAL
+    /// pool and daily compressed [`ColdPackStore`] at `<parent>/cold/`).
     pub fn open(path: &Path) -> Result<Self, String> {
-        if let Some(parent) = path.parent()
+        let cold_dir = if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             std::fs::create_dir_all(parent).map_err(|e| store_err("mkdir", e))?;
-        }
+            Some(parent.join("cold"))
+        } else {
+            None
+        };
         let conn = Connection::open(path).map_err(|e| store_err("open", e))?;
         configure_connection(&conn)?;
+        let readers = open_read_pool(path);
+        let cold = match cold_dir {
+            Some(dir) => Some(Arc::new(ColdPackStore::open(dir)?)),
+            None => None,
+        };
         Ok(Self {
             conn: Mutex::new(conn),
+            readers,
+            read_rr: AtomicUsize::new(0),
             path: Some(path.to_path_buf()),
+            cold,
             counters: WriteCounters::default(),
         })
     }
 
-    /// Opens an in-memory 4-table turn-blob SQLite store for unit tests.
+    /// Opens an in-memory v3 turn-blob SQLite store for unit tests.
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| store_err("open_in_memory", e))?;
         configure_connection(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            readers: Vec::new(),
+            read_rr: AtomicUsize::new(0),
             path: None,
+            cold: None,
             counters: WriteCounters::default(),
         })
+    }
+
+    /// Runs a read-only closure against the WAL read pool (or writer connection for `:memory:`).
+    fn with_reader<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, String>,
+    ) -> Result<T, String> {
+        if self.readers.is_empty() {
+            let conn = lock(&self.conn);
+            return f(&conn);
+        }
+        let idx = self.read_rr.fetch_add(1, Ordering::Relaxed) % self.readers.len();
+        let conn = lock(&self.readers[idx]);
+        f(&conn)
+    }
+
+    /// Returns the attached [`ColdPackStore`], if file-backed.
+    #[must_use]
+    pub fn cold_store(&self) -> Option<&Arc<ColdPackStore>> {
+        self.cold.as_ref()
+    }
+
+    /// Returns the current SQLite `auto_vacuum` mode (`2` == `INCREMENTAL`).
+    pub fn auto_vacuum_mode(&self) -> Result<i64, String> {
+        self.with_reader(|conn| {
+            conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))
+                .map_err(|e| store_err("auto_vacuum", e))
+        })
+    }
+
+    /// Steps `PRAGMA incremental_vacuum(pages)` completely to EOF so SQLite actually releases
+    /// up to `pages` freelist pages (stepping only once reclaims at most one page).
+    pub fn incremental_vacuum(&self, pages: u32) -> Result<usize, String> {
+        let pages = pages.max(1);
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA incremental_vacuum({pages})"))
+            .map_err(|e| store_err("incremental_vacuum", e))?;
+        let mut rows = stmt
+            .query([])
+            .map_err(|e| store_err("incremental_vacuum", e))?;
+        let mut steps = 0usize;
+        while rows
+            .next()
+            .map_err(|e| store_err("incremental_vacuum_step", e))?
+            .is_some()
+        {
+            steps += 1;
+        }
+        Ok(steps)
+    }
+
+    /// Appends extracted [`ColdFieldPayload`] entries to the daily compressed pack store and
+    /// records their server-only `cold_output_refs` index rows.
+    pub fn store_cold_fields(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+        pack_day: &str,
+        now_ms: i64,
+        fields: &[ColdFieldPayload],
+    ) -> Result<usize, String> {
+        if fields.is_empty() {
+            return Ok(0);
+        }
+        let Some(cold) = self.cold.as_ref() else {
+            return Ok(0);
+        };
+        let mut locs = Vec::with_capacity(fields.len());
+        for f in fields {
+            let loc = cold.append(pack_day, &f.raw_json_bytes)?;
+            locs.push((f.field.as_str(), loc));
+        }
+        let mut conn = lock(&self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| store_err("cold_refs_tx", e))?;
+        for (field, loc) in &locs {
+            tx.prepare_cached(
+                "INSERT OR REPLACE INTO cold_output_refs
+                   (thread_id, item_id, field, pack_day, offset, compressed_len, raw_len, sha256, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .map_err(|e| store_err("insert_cold_ref", e))?
+            .execute(params![
+                thread_id,
+                item_id,
+                *field,
+                loc.pack_day,
+                i64::try_from(loc.offset).unwrap_or(i64::MAX),
+                i64::from(loc.compressed_len),
+                i64::from(loc.raw_len),
+                loc.sha256,
+                now_ms,
+            ])
+            .map_err(|e| store_err("insert_cold_ref", e))?;
+        }
+        tx.commit().map_err(|e| store_err("commit_cold_refs", e))?;
+        Ok(locs.len())
+    }
+
+    /// Hydrates any cold-tiered fields on `item` via `O(1)` positioned reads from [`ColdPackStore`].
+    /// If a referenced daily pack was unlinked (> retention window), marks `item["outputExpired"] = true`
+    /// while preserving the inline preview cleanly.
+    pub fn hydrate_turn_item(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+        item: &mut Value,
+    ) -> Result<HydrateStatus, String> {
+        let Some(cold) = self.cold.as_ref() else {
+            return Ok(HydrateStatus::InlineOnly);
+        };
+        let refs: Vec<(String, ColdPackLoc)> = self.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT field, pack_day, offset, compressed_len, raw_len, sha256
+                     FROM cold_output_refs
+                     WHERE thread_id = ?1 AND item_id = ?2",
+                )
+                .map_err(|e| store_err("select_cold_refs", e))?;
+            let rows = stmt
+                .query_map(params![thread_id, item_id], |r| {
+                    let offset_raw: i64 = r.get(2)?;
+                    let comp_raw: i64 = r.get(3)?;
+                    let raw_len_raw: i64 = r.get(4)?;
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        ColdPackLoc {
+                            pack_day: r.get(1)?,
+                            offset: u64::try_from(offset_raw).unwrap_or(0),
+                            compressed_len: u32::try_from(comp_raw).unwrap_or(0),
+                            raw_len: u32::try_from(raw_len_raw).unwrap_or(0),
+                            sha256: r.get(5)?,
+                        },
+                    ))
+                })
+                .map_err(|e| store_err("select_cold_refs", e))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| store_err("select_cold_refs", e))
+        })?;
+        if refs.is_empty() {
+            return Ok(HydrateStatus::InlineOnly);
+        }
+        let mut hydrated = 0usize;
+        let mut expired = 0usize;
+        for (field, loc) in refs {
+            match cold.read(&loc)? {
+                ColdReadOutcome::Found(raw_json_bytes) => {
+                    if hydrate_turn_item_field(item, &field, &raw_json_bytes) {
+                        hydrated += 1;
+                    } else {
+                        expired += 1;
+                    }
+                }
+                ColdReadOutcome::Expired => {
+                    expired += 1;
+                }
+            }
+        }
+        if expired > 0 {
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("outputExpired".to_owned(), Value::Bool(true));
+            }
+            Ok(HydrateStatus::Expired { hydrated, expired })
+        } else {
+            Ok(HydrateStatus::Hydrated { fields: hydrated })
+        }
+    }
+
+    /// Removes `cold_output_refs` rows for unlinked daily packs.
+    pub fn delete_cold_refs_for_days(&self, days: &[String]) -> Result<usize, String> {
+        if days.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = lock(&self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| store_err("delete_cold_refs_tx", e))?;
+        let mut deleted = 0usize;
+        for day in days {
+            deleted += tx
+                .prepare_cached("DELETE FROM cold_output_refs WHERE pack_day = ?1")
+                .map_err(|e| store_err("delete_cold_refs", e))?
+                .execute([day])
+                .map_err(|e| store_err("delete_cold_refs", e))?;
+        }
+        tx.commit()
+            .map_err(|e| store_err("commit_delete_cold_refs", e))?;
+        Ok(deleted)
+    }
+
+    /// Returns the monotonic `generation` of `thread_id` (`1` if unset).
+    pub fn thread_generation(&self, thread_id: &str) -> Result<u64, String> {
+        self.with_reader(|conn| {
+            let gen_raw: Option<i64> = conn
+                .prepare_cached("SELECT generation FROM threads WHERE thread_id = ?1")
+                .map_err(|e| store_err("thread_generation", e))?
+                .query_row([thread_id], |r| r.get(0))
+                .optional()
+                .map_err(|e| store_err("thread_generation", e))?;
+            Ok(gen_raw
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(1)
+                .max(1))
+        })
+    }
+
+    /// Atomically commits one bounded immutable [`TurnSegment`] row (versioned + LZ4 compressed).
+    pub fn commit_turn_segment(&self, segment: &TurnSegment) -> Result<usize, String> {
+        let blob = encode_versioned_blob(segment, DEFAULT_MAX_DECODED_BYTES)
+            .map_err(|e| store_err("encode_turn_segment", e))?;
+        let blob_len = blob.len();
+        let conn = lock(&self.conn);
+        conn.prepare_cached(
+            "INSERT OR REPLACE INTO turn_segments
+               (thread_id, generation, turn_idx, seg_idx, revision, turn_id, status, created_at_ms, completed_at_ms, format_version, blob)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )
+        .map_err(|e| store_err("commit_turn_segment", e))?
+        .execute(params![
+            segment.thread_id,
+            i64::try_from(segment.generation.max(1)).unwrap_or(i64::MAX),
+            i64::try_from(segment.turn_idx).unwrap_or(i64::MAX),
+            i64::from(segment.seg_idx),
+            i64::try_from(segment.revision.max(1)).unwrap_or(i64::MAX),
+            segment.turn_id,
+            turn_status_str(segment.status),
+            segment.created_at_ms,
+            segment.completed_at_ms,
+            i64::from(STORAGE_BLOB_FORMAT_V1),
+            blob,
+        ])
+        .map_err(|e| store_err("commit_turn_segment", e))?;
+        self.counters.transactions.fetch_add(1, Ordering::Relaxed);
+        self.counters.statements.fetch_add(1, Ordering::Relaxed);
+        self.counters
+            .blob_bytes_written
+            .fetch_add(blob_len as u64, Ordering::Relaxed);
+        Ok(blob_len)
+    }
+
+    /// Reads all bounded [`TurnSegment`]s for `(thread_id, turn_idx)` in the thread's active generation.
+    pub fn read_turn_segments(
+        &self,
+        thread_id: &str,
+        turn_idx: u64,
+    ) -> Result<Vec<TurnSegment>, String> {
+        let generation = self.thread_generation(thread_id)?;
+        self.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT blob FROM turn_segments
+                     WHERE thread_id = ?1 AND generation = ?2 AND turn_idx = ?3
+                     ORDER BY seg_idx ASC",
+                )
+                .map_err(|e| store_err("read_turn_segments", e))?;
+            let rows = stmt
+                .query_map(
+                    params![
+                        thread_id,
+                        i64::try_from(generation).unwrap_or(i64::MAX),
+                        i64::try_from(turn_idx).unwrap_or(i64::MAX)
+                    ],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+                .map_err(|e| store_err("read_turn_segments", e))?;
+            let blobs = rows
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| store_err("read_turn_segments", e))?;
+            blobs
+                .into_iter()
+                .map(|blob| {
+                    decode_versioned_blob::<TurnSegment>(&blob, DEFAULT_MAX_DECODED_BYTES)
+                        .map(|(_, seg)| seg)
+                        .map_err(|e| store_err("decode_turn_segment", e))
+                })
+                .collect()
+        })
+    }
+
+    /// Atomically transitions a settled thread to a durable ~500-byte stub: bumps `generation`,
+    /// records `pruned_at_ms`, preserves thread metadata & `next_turn_idx` (and terminal receipts),
+    /// and deletes all heavy `turns`, `turn_segments`, `active_draft`, and `cold_output_refs`.
+    /// Returns the new `generation` if stubbed, or `None` if the thread was not present.
+    pub fn stub_settled_thread(&self, thread_id: &str, now_ms: i64) -> Result<Option<u64>, String> {
+        let mut conn = lock(&self.conn);
+        let tx = conn
+            .transaction()
+            .map_err(|e| store_err("stub_thread_tx", e))?;
+        let current_gen: Option<i64> = tx
+            .prepare_cached("SELECT generation FROM threads WHERE thread_id = ?1")
+            .map_err(|e| store_err("stub_select_gen", e))?
+            .query_row([thread_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| store_err("stub_select_gen", e))?;
+        let Some(gen_raw) = current_gen else {
+            return Ok(None);
+        };
+        let next_gen = u64::try_from(gen_raw).unwrap_or(1).saturating_add(1);
+        tx.prepare_cached(
+            "UPDATE threads
+             SET status = 'pruned_stub',
+                 generation = ?2,
+                 pruned_at_ms = ?3
+             WHERE thread_id = ?1",
+        )
+        .map_err(|e| store_err("stub_update_thread", e))?
+        .execute(params![
+            thread_id,
+            i64::try_from(next_gen).unwrap_or(i64::MAX),
+            now_ms,
+        ])
+        .map_err(|e| store_err("stub_update_thread", e))?;
+        tx.prepare_cached("DELETE FROM turns WHERE thread_id = ?1")
+            .map_err(|e| store_err("stub_delete_turns", e))?
+            .execute([thread_id])
+            .map_err(|e| store_err("stub_delete_turns", e))?;
+        tx.prepare_cached("DELETE FROM turn_segments WHERE thread_id = ?1")
+            .map_err(|e| store_err("stub_delete_segments", e))?
+            .execute([thread_id])
+            .map_err(|e| store_err("stub_delete_segments", e))?;
+        tx.prepare_cached("DELETE FROM active_draft WHERE thread_id = ?1")
+            .map_err(|e| store_err("stub_delete_draft", e))?
+            .execute([thread_id])
+            .map_err(|e| store_err("stub_delete_draft", e))?;
+        tx.prepare_cached("DELETE FROM cold_output_refs WHERE thread_id = ?1")
+            .map_err(|e| store_err("stub_delete_cold_refs", e))?
+            .execute([thread_id])
+            .map_err(|e| store_err("stub_delete_cold_refs", e))?;
+        tx.commit().map_err(|e| store_err("stub_commit", e))?;
+        Ok(Some(next_gen))
+    }
+
+    /// Prunes expired `receipts` older than `cutoff_ms` in bounded batches (keeping recent receipts
+    /// and any receipts with `created_at_ms == 0` unless `cutoff_ms > 0`).
+    pub fn prune_expired_receipts(&self, cutoff_ms: i64, limit: usize) -> Result<usize, String> {
+        let conn = lock(&self.conn);
+        let limit_i64 = i64::try_from(limit.max(1)).unwrap_or(1000);
+        let deleted = conn
+            .prepare_cached(
+                "DELETE FROM receipts
+                 WHERE command_id IN (
+                   SELECT command_id FROM receipts
+                   WHERE created_at_ms > 0 AND created_at_ms < ?1
+                   LIMIT ?2
+                 )",
+            )
+            .map_err(|e| store_err("prune_receipts", e))?
+            .execute(params![cutoff_ms, limit_i64])
+            .map_err(|e| store_err("prune_receipts", e))?;
+        Ok(deleted)
     }
 
     /// Returns the filesystem path of the SQLite database, if file-backed.
@@ -326,40 +852,13 @@ impl TurnStore {
 
     /// Fetches a thread row by `thread_id`.
     pub fn get_thread(&self, thread_id: &str) -> Result<Option<StoredThread>, String> {
-        let conn = lock(&self.conn);
-        conn.prepare_cached(
-            "SELECT thread_id, project_id, title, status, next_turn_idx, created_at_ms, updated_at_ms, meta_blob
-             FROM threads WHERE thread_id = ?1",
-        )
-        .map_err(|e| store_err("get_thread", e))?
-        .query_row([thread_id], |row| {
-            let next_raw: i64 = row.get(4)?;
-            Ok(StoredThread {
-                thread_id: row.get(0)?,
-                project_id: row.get(1)?,
-                title: row.get(2)?,
-                status: row.get(3)?,
-                next_turn_idx: u64::try_from(next_raw).unwrap_or(0),
-                created_at_ms: row.get(5)?,
-                updated_at_ms: row.get(6)?,
-                meta_blob: row.get(7)?,
-            })
-        })
-        .optional()
-        .map_err(|e| store_err("get_thread", e))
-    }
-
-    /// Lists all stored threads ordered by `updated_at_ms DESC`.
-    pub fn list_threads(&self) -> Result<Vec<StoredThread>, String> {
-        let conn = lock(&self.conn);
-        let mut stmt = conn
-            .prepare_cached(
+        self.with_reader(|conn| {
+            conn.prepare_cached(
                 "SELECT thread_id, project_id, title, status, next_turn_idx, created_at_ms, updated_at_ms, meta_blob
-                 FROM threads ORDER BY updated_at_ms DESC, thread_id ASC",
+                 FROM threads WHERE thread_id = ?1",
             )
-            .map_err(|e| store_err("list_threads", e))?;
-        let rows = stmt
-            .query_map([], |row| {
+            .map_err(|e| store_err("get_thread", e))?
+            .query_row([thread_id], |row| {
                 let next_raw: i64 = row.get(4)?;
                 Ok(StoredThread {
                     thread_id: row.get(0)?,
@@ -372,55 +871,86 @@ impl TurnStore {
                     meta_blob: row.get(7)?,
                 })
             })
-            .map_err(|e| store_err("list_threads", e))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(|e| store_err("list_threads", e))
+            .optional()
+            .map_err(|e| store_err("get_thread", e))
+        })
+    }
+
+    /// Lists all stored threads ordered by `updated_at_ms DESC`.
+    pub fn list_threads(&self) -> Result<Vec<StoredThread>, String> {
+        self.with_reader(|conn| {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT thread_id, project_id, title, status, next_turn_idx, created_at_ms, updated_at_ms, meta_blob
+                     FROM threads ORDER BY updated_at_ms DESC, thread_id ASC",
+                )
+                .map_err(|e| store_err("list_threads", e))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let next_raw: i64 = row.get(4)?;
+                    Ok(StoredThread {
+                        thread_id: row.get(0)?,
+                        project_id: row.get(1)?,
+                        title: row.get(2)?,
+                        status: row.get(3)?,
+                        next_turn_idx: u64::try_from(next_raw).unwrap_or(0),
+                        created_at_ms: row.get(5)?,
+                        updated_at_ms: row.get(6)?,
+                        meta_blob: row.get(7)?,
+                    })
+                })
+                .map_err(|e| store_err("list_threads", e))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| store_err("list_threads", e))
+        })
     }
 
     /// Returns the next monotonic `turn_idx` for `thread_id` (0 when no turns exist).
     pub fn next_turn_idx(&self, thread_id: &str) -> Result<u64, String> {
-        let conn = lock(&self.conn);
-        let from_thread: Option<i64> = conn
-            .prepare_cached("SELECT next_turn_idx FROM threads WHERE thread_id = ?1")
-            .map_err(|e| store_err("next_turn_idx", e))?
-            .query_row([thread_id], |row| row.get(0))
-            .optional()
-            .map_err(|e| store_err("next_turn_idx", e))?;
-        let from_turns: Option<i64> = conn
-            .prepare_cached("SELECT MAX(turn_idx) FROM turns WHERE thread_id = ?1")
-            .map_err(|e| store_err("next_turn_idx", e))?
-            .query_row([thread_id], |row| row.get(0))
-            .optional()
-            .map_err(|e| store_err("next_turn_idx", e))?
-            .flatten();
-        let t_next = from_thread.and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
-        let max_next = from_turns
-            .and_then(|v| u64::try_from(v).ok())
-            .map_or(0, |v| v.saturating_add(1));
-        Ok(t_next.max(max_next))
+        self.with_reader(|conn| {
+            let from_thread: Option<i64> = conn
+                .prepare_cached("SELECT next_turn_idx FROM threads WHERE thread_id = ?1")
+                .map_err(|e| store_err("next_turn_idx", e))?
+                .query_row([thread_id], |row| row.get(0))
+                .optional()
+                .map_err(|e| store_err("next_turn_idx", e))?;
+            let from_turns: Option<i64> = conn
+                .prepare_cached("SELECT MAX(turn_idx) FROM turns WHERE thread_id = ?1")
+                .map_err(|e| store_err("next_turn_idx", e))?
+                .query_row([thread_id], |row| row.get(0))
+                .optional()
+                .map_err(|e| store_err("next_turn_idx", e))?
+                .flatten();
+            let t_next = from_thread.and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
+            let max_next = from_turns
+                .and_then(|v| u64::try_from(v).ok())
+                .map_or(0, |v| v.saturating_add(1));
+            Ok(t_next.max(max_next))
+        })
     }
 
     /// Looks up a command idempotency receipt in `receipts`.
     pub fn get_receipt(&self, command_id: &str) -> Result<Option<TurnReceipt>, String> {
-        let conn = lock(&self.conn);
-        conn.prepare_cached(
-            "SELECT command_id, thread_id, command_type, turn_idx, created_at_ms, result_blob
-             FROM receipts WHERE command_id = ?1",
-        )
-        .map_err(|e| store_err("get_receipt", e))?
-        .query_row([command_id], |row| {
-            let turn_idx_raw: Option<i64> = row.get(3)?;
-            Ok(TurnReceipt {
-                command_id: row.get(0)?,
-                thread_id: row.get(1)?,
-                command_type: row.get(2)?,
-                turn_idx: turn_idx_raw.and_then(|v| u64::try_from(v).ok()),
-                created_at_ms: row.get(4)?,
-                result_blob: row.get(5)?,
+        self.with_reader(|conn| {
+            conn.prepare_cached(
+                "SELECT command_id, thread_id, command_type, turn_idx, created_at_ms, result_blob
+                 FROM receipts WHERE command_id = ?1",
+            )
+            .map_err(|e| store_err("get_receipt", e))?
+            .query_row([command_id], |row| {
+                let turn_idx_raw: Option<i64> = row.get(3)?;
+                Ok(TurnReceipt {
+                    command_id: row.get(0)?,
+                    thread_id: row.get(1)?,
+                    command_type: row.get(2)?,
+                    turn_idx: turn_idx_raw.and_then(|v| u64::try_from(v).ok()),
+                    created_at_ms: row.get(4)?,
+                    result_blob: row.get(5)?,
+                })
             })
+            .optional()
+            .map_err(|e| store_err("get_receipt", e))
         })
-        .optional()
-        .map_err(|e| store_err("get_receipt", e))
     }
 
     /// Inserts a receipt if not already present (returns `true` if inserted, `false` if duplicate).
@@ -452,7 +982,7 @@ impl TurnStore {
 
     /// Overwrites the single crash-recovery row in `active_draft` for a running thread (~3s cadence).
     pub fn write_active_draft(&self, draft: &ActiveDraft) -> Result<usize, String> {
-        let blob = encode_frame(&draft.turn).map_err(|e| store_err("encode_active_draft", e))?;
+        let blob = encode_turn_blob(&draft.turn)?;
         let blob_len = blob.len();
         let conn = lock(&self.conn);
         let turn_idx = i64::try_from(draft.turn_idx).unwrap_or(i64::MAX);
@@ -483,48 +1013,48 @@ impl TurnStore {
 
     /// Reads the current `active_draft` row for `thread_id`, if any.
     pub fn read_active_draft(&self, thread_id: &str) -> Result<Option<ActiveDraft>, String> {
-        let conn = lock(&self.conn);
-        let row: Option<(String, i64, String, i64, i64, Vec<u8>)> = conn
-            .prepare_cached(
-                "SELECT thread_id, turn_idx, turn_id, epoch, updated_at_ms, blob
-                 FROM active_draft WHERE thread_id = ?1",
-            )
-            .map_err(|e| store_err("read_active_draft", e))?
-            .query_row([thread_id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })
-            .optional()
-            .map_err(|e| store_err("read_active_draft", e))?;
-        let Some((thread_id, turn_idx, turn_id, epoch, updated_at_ms, blob)) = row else {
-            return Ok(None);
-        };
-        let turn: Turn = decode_frame_with_limit(&blob, DEFAULT_MAX_DECODED_BYTES)
-            .map_err(|e| store_err("decode_active_draft", e))?;
-        Ok(Some(ActiveDraft {
-            thread_id,
-            turn_idx: u64::try_from(turn_idx).unwrap_or(0),
-            turn_id,
-            epoch: u64::try_from(epoch).unwrap_or(0),
-            updated_at_ms,
-            turn,
-        }))
+        self.with_reader(|conn| {
+            let row: Option<(String, i64, String, i64, i64, Vec<u8>)> = conn
+                .prepare_cached(
+                    "SELECT thread_id, turn_idx, turn_id, epoch, updated_at_ms, blob
+                     FROM active_draft WHERE thread_id = ?1",
+                )
+                .map_err(|e| store_err("read_active_draft", e))?
+                .query_row([thread_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })
+                .optional()
+                .map_err(|e| store_err("read_active_draft", e))?;
+            let Some((thread_id, turn_idx, turn_id, epoch, updated_at_ms, blob)) = row else {
+                return Ok(None);
+            };
+            let turn = decode_turn_blob(&blob)?;
+            Ok(Some(ActiveDraft {
+                thread_id,
+                turn_idx: u64::try_from(turn_idx).unwrap_or(0),
+                turn_id,
+                epoch: u64::try_from(epoch).unwrap_or(0),
+                updated_at_ms,
+                turn,
+            }))
+        })
     }
 
-    /// Atomically commits one immutable settled [`Turn`] blob into `turns`, advances
-    /// `threads.next_turn_idx`, clears `active_draft` for the thread, and records any receipt.
+    /// Atomically commits one immutable settled [`Turn`] blob into `turns` (versioned + encode-checked),
+    /// advances `threads.next_turn_idx`, clears `active_draft` for the thread, and records any receipt.
     pub fn commit_settled_turn(
         &self,
         turn: &Turn,
         receipt: Option<&TurnReceipt>,
     ) -> Result<usize, String> {
-        let blob = encode_frame(turn).map_err(|e| store_err("encode_turn", e))?;
+        let blob = encode_turn_blob(turn)?;
         let blob_len = blob.len();
         let mut conn = lock(&self.conn);
         let tx = conn
@@ -534,10 +1064,27 @@ impl TurnStore {
         let next_turn_idx = i64::try_from(turn.turn_idx.saturating_add(1)).unwrap_or(i64::MAX);
         let updated_at = turn.completed_at_ms.unwrap_or(turn.created_at_ms);
 
+        let generation: i64 = tx
+            .prepare_cached("SELECT generation FROM threads WHERE thread_id = ?1")
+            .map_err(|e| store_err("select_thread_gen", e))?
+            .query_row([&turn.thread_id], |r| r.get(0))
+            .optional()
+            .map_err(|e| store_err("select_thread_gen", e))?
+            .unwrap_or(1)
+            .max(1);
+
         tx.prepare_cached(
-            "INSERT OR REPLACE INTO turns
-               (thread_id, turn_idx, turn_id, status, created_at_ms, completed_at_ms, blob)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO turns
+               (thread_id, turn_idx, turn_id, status, created_at_ms, completed_at_ms, blob, format_version, generation, revision)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
+             ON CONFLICT(thread_id, turn_idx) DO UPDATE SET
+               turn_id         = excluded.turn_id,
+               status          = excluded.status,
+               completed_at_ms = excluded.completed_at_ms,
+               blob            = excluded.blob,
+               format_version  = excluded.format_version,
+               generation      = excluded.generation,
+               revision        = turns.revision + 1",
         )
         .map_err(|e| store_err("insert_turn", e))?
         .execute(params![
@@ -548,6 +1095,8 @@ impl TurnStore {
             turn.created_at_ms,
             turn.completed_at_ms,
             blob,
+            i64::from(STORAGE_BLOB_FORMAT_V1),
+            generation,
         ])
         .map_err(|e| store_err("insert_turn", e))?;
 
@@ -615,45 +1164,43 @@ impl TurnStore {
         thread_id: &str,
         have_turn_idx: Option<u64>,
     ) -> Result<Vec<Turn>, String> {
-        let conn = lock(&self.conn);
-        let blobs: Vec<Vec<u8>> = match have_turn_idx {
-            Some(after) => {
-                let after_i64 = i64::try_from(after).unwrap_or(i64::MAX);
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT blob FROM turns
-                         WHERE thread_id = ?1 AND turn_idx > ?2
-                         ORDER BY turn_idx ASC",
-                    )
-                    .map_err(|e| store_err("read_turns_after", e))?;
-                let rows = stmt
-                    .query_map(params![thread_id, after_i64], |r| r.get::<_, Vec<u8>>(0))
-                    .map_err(|e| store_err("read_turns_after", e))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|e| store_err("read_turns_after", e))?
-            }
-            None => {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT blob FROM turns
-                         WHERE thread_id = ?1
-                         ORDER BY turn_idx ASC",
-                    )
-                    .map_err(|e| store_err("read_turns_after", e))?;
-                let rows = stmt
-                    .query_map([thread_id], |r| r.get::<_, Vec<u8>>(0))
-                    .map_err(|e| store_err("read_turns_after", e))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|e| store_err("read_turns_after", e))?
-            }
-        };
-        blobs
-            .into_iter()
-            .map(|blob| {
-                decode_frame_with_limit::<Turn>(&blob, DEFAULT_MAX_DECODED_BYTES)
-                    .map_err(|e| store_err("decode_turn", e))
-            })
-            .collect()
+        self.with_reader(|conn| {
+            let blobs: Vec<Vec<u8>> = match have_turn_idx {
+                Some(after) => {
+                    let after_i64 = i64::try_from(after).unwrap_or(i64::MAX);
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT blob FROM turns
+                             WHERE thread_id = ?1 AND turn_idx > ?2
+                             ORDER BY turn_idx ASC",
+                        )
+                        .map_err(|e| store_err("read_turns_after", e))?;
+                    let rows = stmt
+                        .query_map(params![thread_id, after_i64], |r| r.get::<_, Vec<u8>>(0))
+                        .map_err(|e| store_err("read_turns_after", e))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(|e| store_err("read_turns_after", e))?
+                }
+                None => {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT blob FROM turns
+                             WHERE thread_id = ?1
+                             ORDER BY turn_idx ASC",
+                        )
+                        .map_err(|e| store_err("read_turns_after", e))?;
+                    let rows = stmt
+                        .query_map([thread_id], |r| r.get::<_, Vec<u8>>(0))
+                        .map_err(|e| store_err("read_turns_after", e))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(|e| store_err("read_turns_after", e))?
+                }
+            };
+            blobs
+                .into_iter()
+                .map(|blob| decode_turn_blob(&blob))
+                .collect()
+        })
     }
 
     /// Reads up to `limit` contiguous settled turns strictly before `before_turn_idx` (or the
@@ -665,76 +1212,74 @@ impl TurnStore {
         before_turn_idx: Option<u64>,
         limit: u32,
     ) -> Result<TurnPageResult, String> {
-        let conn = lock(&self.conn);
-        let total_raw: i64 = conn
-            .prepare_cached("SELECT COUNT(*) FROM turns WHERE thread_id = ?1")
-            .map_err(|e| store_err("count_turns", e))?
-            .query_row([thread_id], |r| r.get(0))
-            .map_err(|e| store_err("count_turns", e))?;
-        let total_turns = u64::try_from(total_raw).unwrap_or(0);
+        self.with_reader(|conn| {
+            let total_raw: i64 = conn
+                .prepare_cached("SELECT COUNT(*) FROM turns WHERE thread_id = ?1")
+                .map_err(|e| store_err("count_turns", e))?
+                .query_row([thread_id], |r| r.get(0))
+                .map_err(|e| store_err("count_turns", e))?;
+            let total_turns = u64::try_from(total_raw).unwrap_or(0);
 
-        let fetch_limit: i64 = if limit == 0 {
-            i64::MAX
-        } else {
-            i64::from(limit).saturating_add(1)
-        };
+            let fetch_limit: i64 = if limit == 0 {
+                i64::MAX
+            } else {
+                i64::from(limit).saturating_add(1)
+            };
 
-        let mut blobs: Vec<Vec<u8>> = match before_turn_idx {
-            Some(before) => {
-                let before_i64 = i64::try_from(before).unwrap_or(i64::MAX);
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT blob FROM turns
-                         WHERE thread_id = ?1 AND turn_idx < ?2
-                         ORDER BY turn_idx DESC
-                         LIMIT ?3",
-                    )
-                    .map_err(|e| store_err("read_turns_before", e))?;
-                let rows = stmt
-                    .query_map(params![thread_id, before_i64, fetch_limit], |r| {
-                        r.get::<_, Vec<u8>>(0)
-                    })
-                    .map_err(|e| store_err("read_turns_before", e))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|e| store_err("read_turns_before", e))?
-            }
-            None => {
-                let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT blob FROM turns
-                         WHERE thread_id = ?1
-                         ORDER BY turn_idx DESC
-                         LIMIT ?2",
-                    )
-                    .map_err(|e| store_err("read_turns_before", e))?;
-                let rows = stmt
-                    .query_map(params![thread_id, fetch_limit], |r| r.get::<_, Vec<u8>>(0))
-                    .map_err(|e| store_err("read_turns_before", e))?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()
-                    .map_err(|e| store_err("read_turns_before", e))?
-            }
-        };
+            let mut blobs: Vec<Vec<u8>> = match before_turn_idx {
+                Some(before) => {
+                    let before_i64 = i64::try_from(before).unwrap_or(i64::MAX);
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT blob FROM turns
+                             WHERE thread_id = ?1 AND turn_idx < ?2
+                             ORDER BY turn_idx DESC
+                             LIMIT ?3",
+                        )
+                        .map_err(|e| store_err("read_turns_before", e))?;
+                    let rows = stmt
+                        .query_map(params![thread_id, before_i64, fetch_limit], |r| {
+                            r.get::<_, Vec<u8>>(0)
+                        })
+                        .map_err(|e| store_err("read_turns_before", e))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(|e| store_err("read_turns_before", e))?
+                }
+                None => {
+                    let mut stmt = conn
+                        .prepare_cached(
+                            "SELECT blob FROM turns
+                             WHERE thread_id = ?1
+                             ORDER BY turn_idx DESC
+                             LIMIT ?2",
+                        )
+                        .map_err(|e| store_err("read_turns_before", e))?;
+                    let rows = stmt
+                        .query_map(params![thread_id, fetch_limit], |r| r.get::<_, Vec<u8>>(0))
+                        .map_err(|e| store_err("read_turns_before", e))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()
+                        .map_err(|e| store_err("read_turns_before", e))?
+                }
+            };
 
-        let has_more = if limit > 0 && blobs.len() > limit as usize {
-            blobs.truncate(limit as usize);
-            true
-        } else {
-            false
-        };
-        blobs.reverse();
+            let has_more = if limit > 0 && blobs.len() > limit as usize {
+                blobs.truncate(limit as usize);
+                true
+            } else {
+                false
+            };
+            blobs.reverse();
 
-        let turns = blobs
-            .into_iter()
-            .map(|blob| {
-                decode_frame_with_limit::<Turn>(&blob, DEFAULT_MAX_DECODED_BYTES)
-                    .map_err(|e| store_err("decode_turn", e))
+            let turns = blobs
+                .into_iter()
+                .map(|blob| decode_turn_blob(&blob))
+                .collect::<Result<Vec<_>, _>>()?;
+
+            Ok(TurnPageResult {
+                turns,
+                total_turns,
+                has_more,
             })
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(TurnPageResult {
-            turns,
-            total_turns,
-            has_more,
         })
     }
 
@@ -772,8 +1317,7 @@ impl TurnStore {
         for (thread_id, turn_idx_raw, turn_id, epoch_raw, blob) in pending {
             let turn_idx = u64::try_from(turn_idx_raw).unwrap_or(0);
             let epoch = u64::try_from(epoch_raw).unwrap_or(0);
-            let mut turn: Turn = decode_frame_with_limit(&blob, DEFAULT_MAX_DECODED_BYTES)
-                .map_err(|e| store_err("decode_recovery_draft", e))?;
+            let mut turn: Turn = decode_turn_blob(&blob)?;
             turn.thread_id.clone_from(&thread_id);
             turn.turn_idx = turn_idx;
             turn.turn_id.clone_from(&turn_id);
@@ -785,7 +1329,7 @@ impl TurnStore {
                     item.updated_at_ms = now_ms;
                 }
             }
-            let encoded = encode_frame(&turn).map_err(|e| store_err("encode_recovered_turn", e))?;
+            let encoded = encode_turn_blob(&turn)?;
             bytes_written = bytes_written.saturating_add(encoded.len() as u64);
 
             let next_turn_idx = i64::try_from(turn_idx.saturating_add(1)).unwrap_or(i64::MAX);
@@ -852,13 +1396,23 @@ impl TurnStore {
             .map_err(|e| store_err("wal_checkpoint", e))
     }
 
-    /// Losslessly migrates every live thread, turn/item/message, and receipt from a legacy v2
-    /// `engine.sqlite` database (opened read-only) into this 4-table turn-blob store.
-    ///
-    /// Safe and idempotent: the source v2 database is never modified, and re-running migration on
-    /// an already-migrated destination overwrites identically without duplicating turns or losing
-    /// receipts.
+    /// Streaming, bounded-memory migration from a legacy v2 `engine.sqlite` database (opened
+    /// read-only) into this v3 turn-blob store. Streams one thread at a time (never holds all
+    /// threads in memory), tiers `>= 8 KiB` tool outputs into [`ColdPackStore`] when attached,
+    /// writes versioned turn blobs, and keeps the source database completely untouched.
     pub fn migrate_from_v2_sqlite(&self, v2_db_path: &Path) -> Result<MigrationReport, String> {
+        self.migrate_from_v2_sqlite_with_options(v2_db_path, None, 0)
+    }
+
+    /// Streaming per-thread v2 → v3 migration with optional 14-day retention stubbing
+    /// (`retention_cutoff_ms`: threads with `updated_at_ms < cutoff` and no protected lineage are
+    /// written as durable stubs with zero heavy turns/cold packs).
+    pub fn migrate_from_v2_sqlite_with_options(
+        &self,
+        v2_db_path: &Path,
+        retention_cutoff_ms: Option<i64>,
+        now_ms: i64,
+    ) -> Result<MigrationReport, String> {
         let src = Connection::open_with_flags(
             v2_db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -866,7 +1420,7 @@ impl TurnStore {
         .map_err(|e| store_err("open_v2_source", e))?;
         let source_bytes = file_and_wal_bytes(v2_db_path);
 
-        // 1. Read non-deleted threads from v2 `threads`.
+        // 1. Read lightweight thread list (`id, project_id, activity_at, thread`).
         let v2_threads: Vec<(String, String, String, String)> = {
             let mut stmt = src
                 .prepare(
@@ -883,35 +1437,34 @@ impl TurnStore {
                 .map_err(|e| store_err("v2_select_threads", e))?
         };
 
-        // 2. Read receipts from v2 `receipts` (if table exists).
-        let has_receipts: bool = src
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipts')",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(false);
-        let v2_receipts: Vec<(String, String, i64)> = if has_receipts {
-            let mut stmt = src
-                .prepare("SELECT command_id, command_type, sequence FROM receipts")
-                .map_err(|e| store_err("v2_select_receipts", e))?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .map_err(|e| store_err("v2_select_receipts", e))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|e| store_err("v2_select_receipts", e))?
-        } else {
-            Vec::new()
-        };
+        // Determine protected fork ancestors if retention stubbing is active.
+        let mut protected_ancestors = std::collections::HashSet::<String>::new();
+        if let Some(cutoff_ms) = retention_cutoff_ms {
+            for (_, _, activity_at, thread_json) in &v2_threads {
+                let val: Value = serde_json::from_str(thread_json).unwrap_or(Value::Null);
+                let updated = val["updatedAt"]
+                    .as_str()
+                    .and_then(parse_iso_ms)
+                    .or_else(|| parse_iso_ms(activity_at))
+                    .unwrap_or(0);
+                if updated >= cutoff_ms {
+                    for key in ["forkedFromThreadId", "parentThreadId", "sourceThreadId"] {
+                        if let Some(anc) = val[key].as_str()
+                            && !anc.is_empty()
+                        {
+                            protected_ancestors.insert(anc.to_owned());
+                        }
+                    }
+                }
+            }
+        }
 
         let mut report = MigrationReport {
             source_bytes,
             ..MigrationReport::default()
         };
 
-        // Collect all migrated thread payloads before taking the writer lock.
-        let mut migrated_threads: Vec<(StoredThread, Vec<Turn>)> =
-            Vec::with_capacity(v2_threads.len());
+        // 2. Stream ONE thread at a time to keep RSS bounded (< 64 MiB even on 9+ GiB DBs).
         for (thread_id, project_id, activity_at, thread_json) in v2_threads {
             let thread_val: Value =
                 serde_json::from_str(&thread_json).unwrap_or(Value::Object(Default::default()));
@@ -926,109 +1479,152 @@ impl TurnStore {
                 .or_else(|| parse_iso_ms(&activity_at))
                 .unwrap_or(created_at_ms);
 
-            let turns = extract_v2_thread_turns(&src, &thread_id)?;
+            let should_stub = retention_cutoff_ms.is_some_and(|cutoff| {
+                updated_at_ms > 0
+                    && updated_at_ms < cutoff
+                    && !protected_ancestors.contains(&thread_id)
+            });
+
+            if should_stub {
+                let conn = lock(&self.conn);
+                conn.prepare_cached(
+                    "INSERT INTO threads
+                       (thread_id, project_id, title, status, next_turn_idx, created_at_ms, updated_at_ms, meta_blob, generation, pruned_at_ms)
+                     VALUES (?1, ?2, ?3, 'pruned_stub', 0, ?4, ?5, ?6, 2, ?7)
+                     ON CONFLICT(thread_id) DO UPDATE SET
+                       status       = 'pruned_stub',
+                       generation   = threads.generation + 1,
+                       pruned_at_ms = excluded.pruned_at_ms",
+                )
+                .map_err(|e| store_err("migrate_insert_stub", e))?
+                .execute(params![
+                    thread_id,
+                    project_id,
+                    title,
+                    created_at_ms,
+                    updated_at_ms,
+                    thread_json.as_bytes(),
+                    now_ms,
+                ])
+                .map_err(|e| store_err("migrate_insert_stub", e))?;
+                report.threads_migrated += 1;
+                continue;
+            }
+
+            let pack_day = ColdPackStore::utc_day_from_ms(if updated_at_ms > 0 {
+                updated_at_ms
+            } else {
+                now_ms
+            });
+            let (turns, extracted_cold) =
+                extract_v2_thread_turns(&src, &thread_id, self.cold.is_some())?;
+            for (item_id, fields) in &extracted_cold {
+                self.store_cold_fields(&thread_id, item_id, &pack_day, updated_at_ms, fields)?;
+            }
+
             let item_count: u64 = turns.iter().map(|t| t.items.len() as u64).sum();
             report.threads_migrated += 1;
             report.turns_migrated += turns.len() as u64;
             report.items_migrated += item_count;
 
-            let stored_thread = StoredThread {
-                thread_id,
-                project_id,
-                title,
-                status: "idle".to_owned(),
-                next_turn_idx: turns.len() as u64,
-                created_at_ms,
-                updated_at_ms,
-                meta_blob: thread_json.into_bytes(),
-            };
-            migrated_threads.push((stored_thread, turns));
-        }
-
-        // Write everything in one atomic destination transaction.
-        {
+            let next_idx = i64::try_from(turns.len()).unwrap_or(i64::MAX);
             let mut dst = lock(&self.conn);
             let tx = dst
                 .transaction()
-                .map_err(|e| store_err("migrate_dst_tx", e))?;
+                .map_err(|e| store_err("migrate_thread_tx", e))?;
             let mut stmts: u64 = 0;
             let mut blob_bytes: u64 = 0;
 
-            for (thread, turns) in &migrated_threads {
-                let next_idx = i64::try_from(thread.next_turn_idx).unwrap_or(i64::MAX);
+            tx.prepare_cached(
+                "INSERT INTO threads
+                   (thread_id, project_id, title, status, next_turn_idx, created_at_ms, updated_at_ms, meta_blob, generation, pruned_at_ms)
+                 VALUES (?1, ?2, ?3, 'idle', ?4, ?5, ?6, ?7, 1, NULL)
+                 ON CONFLICT(thread_id) DO UPDATE SET
+                   project_id    = excluded.project_id,
+                   title         = excluded.title,
+                   status        = excluded.status,
+                   next_turn_idx = MAX(threads.next_turn_idx, excluded.next_turn_idx),
+                   updated_at_ms = MAX(threads.updated_at_ms, excluded.updated_at_ms),
+                   meta_blob     = excluded.meta_blob",
+            )
+            .map_err(|e| store_err("migrate_insert_thread", e))?
+            .execute(params![
+                thread_id,
+                project_id,
+                title,
+                next_idx,
+                created_at_ms,
+                updated_at_ms,
+                thread_json.as_bytes(),
+            ])
+            .map_err(|e| store_err("migrate_insert_thread", e))?;
+            stmts += 1;
+
+            for turn in &turns {
+                let blob = encode_turn_blob(turn)?;
+                blob_bytes = blob_bytes.saturating_add(blob.len() as u64);
+                let turn_idx = i64::try_from(turn.turn_idx).unwrap_or(i64::MAX);
                 tx.prepare_cached(
-                    "INSERT INTO threads
-                       (thread_id, project_id, title, status, next_turn_idx, created_at_ms, updated_at_ms, meta_blob)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-                     ON CONFLICT(thread_id) DO UPDATE SET
-                       project_id    = excluded.project_id,
-                       title         = excluded.title,
-                       status        = excluded.status,
-                       next_turn_idx = MAX(threads.next_turn_idx, excluded.next_turn_idx),
-                       updated_at_ms = MAX(threads.updated_at_ms, excluded.updated_at_ms),
-                       meta_blob     = excluded.meta_blob",
+                    "INSERT OR REPLACE INTO turns
+                       (thread_id, turn_idx, turn_id, status, created_at_ms, completed_at_ms, blob, format_version, generation, revision)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, 1)",
                 )
-                .map_err(|e| store_err("migrate_insert_thread", e))?
+                .map_err(|e| store_err("migrate_insert_turn", e))?
                 .execute(params![
-                    thread.thread_id,
-                    thread.project_id,
-                    thread.title,
-                    thread.status,
-                    next_idx,
-                    thread.created_at_ms,
-                    thread.updated_at_ms,
-                    thread.meta_blob,
+                    turn.thread_id,
+                    turn_idx,
+                    turn.turn_id,
+                    turn_status_str(turn.status),
+                    turn.created_at_ms,
+                    turn.completed_at_ms,
+                    blob,
+                    i64::from(STORAGE_BLOB_FORMAT_V1),
                 ])
-                .map_err(|e| store_err("migrate_insert_thread", e))?;
+                .map_err(|e| store_err("migrate_insert_turn", e))?;
                 stmts += 1;
-
-                for turn in turns {
-                    let blob = encode_frame(turn).map_err(|e| store_err("migrate_encode", e))?;
-                    blob_bytes = blob_bytes.saturating_add(blob.len() as u64);
-                    let turn_idx = i64::try_from(turn.turn_idx).unwrap_or(i64::MAX);
-                    tx.prepare_cached(
-                        "INSERT OR REPLACE INTO turns
-                           (thread_id, turn_idx, turn_id, status, created_at_ms, completed_at_ms, blob)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                    )
-                    .map_err(|e| store_err("migrate_insert_turn", e))?
-                    .execute(params![
-                        turn.thread_id,
-                        turn_idx,
-                        turn.turn_id,
-                        turn_status_str(turn.status),
-                        turn.created_at_ms,
-                        turn.completed_at_ms,
-                        blob,
-                    ])
-                    .map_err(|e| store_err("migrate_insert_turn", e))?;
-                    stmts += 1;
-                }
             }
-
-            for (command_id, command_type, sequence) in &v2_receipts {
-                let result_blob = sequence.to_le_bytes().to_vec();
-                tx.prepare_cached(
-                    "INSERT OR IGNORE INTO receipts
-                       (command_id, thread_id, command_type, turn_idx, created_at_ms, result_blob)
-                     VALUES (?1, '', ?2, NULL, 0, ?3)",
-                )
-                .map_err(|e| store_err("migrate_insert_receipt", e))?
-                .execute(params![command_id, command_type, result_blob])
-                .map_err(|e| store_err("migrate_insert_receipt", e))?;
-                stmts += 1;
-                report.receipts_migrated += 1;
-            }
-
-            tx.commit().map_err(|e| store_err("migrate_commit", e))?;
+            tx.commit()
+                .map_err(|e| store_err("migrate_thread_commit", e))?;
             self.counters.transactions.fetch_add(1, Ordering::Relaxed);
             self.counters.statements.fetch_add(stmts, Ordering::Relaxed);
             self.counters
                 .settled_turns
-                .fetch_add(report.turns_migrated, Ordering::Relaxed);
+                .fetch_add(turns.len() as u64, Ordering::Relaxed);
             self.counters
                 .blob_bytes_written
                 .fetch_add(blob_bytes, Ordering::Relaxed);
+        }
+
+        // 3. Stream receipts in bounded chunks (10,000 rows per transaction).
+        let has_receipts: bool = src
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='receipts')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if has_receipts {
+            let mut stmt = src
+                .prepare("SELECT command_id, command_type, sequence FROM receipts")
+                .map_err(|e| store_err("v2_select_receipts", e))?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| store_err("v2_select_receipts", e))?;
+            let mut batch: Vec<(String, String, i64)> = Vec::with_capacity(4096);
+            while let Some(r) = rows.next().map_err(|e| store_err("v2_receipt_row", e))? {
+                batch.push((
+                    r.get(0).map_err(|e| store_err("v2_receipt_col", e))?,
+                    r.get(1).map_err(|e| store_err("v2_receipt_col", e))?,
+                    r.get(2).map_err(|e| store_err("v2_receipt_col", e))?,
+                ));
+                if batch.len() >= 4096 {
+                    report.receipts_migrated += self.insert_receipt_batch(&batch, now_ms)?;
+                    batch.clear();
+                }
+            }
+            if !batch.is_empty() {
+                report.receipts_migrated += self.insert_receipt_batch(&batch, now_ms)?;
+            }
         }
 
         if let Some(dst_path) = &self.path {
@@ -1037,6 +1633,35 @@ impl TurnStore {
         }
 
         Ok(report)
+    }
+
+    fn insert_receipt_batch(
+        &self,
+        batch: &[(String, String, i64)],
+        now_ms: i64,
+    ) -> Result<u64, String> {
+        let mut dst = lock(&self.conn);
+        let tx = dst
+            .transaction()
+            .map_err(|e| store_err("migrate_receipts_tx", e))?;
+        let mut count = 0u64;
+        for (command_id, command_type, sequence) in batch {
+            let result_blob = sequence.to_le_bytes().to_vec();
+            tx.prepare_cached(
+                "INSERT OR IGNORE INTO receipts
+                   (command_id, thread_id, command_type, turn_idx, created_at_ms, result_blob)
+                 VALUES (?1, '', ?2, NULL, ?3, ?4)",
+            )
+            .map_err(|e| store_err("migrate_insert_receipt", e))?
+            .execute(params![command_id, command_type, now_ms, result_blob])
+            .map_err(|e| store_err("migrate_insert_receipt", e))?;
+            count += 1;
+        }
+        tx.commit()
+            .map_err(|e| store_err("migrate_receipts_commit", e))?;
+        self.counters.transactions.fetch_add(1, Ordering::Relaxed);
+        self.counters.statements.fetch_add(count, Ordering::Relaxed);
+        Ok(count)
     }
 }
 
@@ -1054,7 +1679,13 @@ fn parse_iso_ms(s: &str) -> Option<i64> {
         .map(|t| t.as_millisecond())
 }
 
-fn extract_v2_thread_turns(src: &Connection, thread_id: &str) -> Result<Vec<Turn>, String> {
+type ExtractedColdItems = Vec<(String, Vec<ColdFieldPayload>)>;
+
+fn extract_v2_thread_turns(
+    src: &Connection,
+    thread_id: &str,
+    tier_large_tools: bool,
+) -> Result<(Vec<Turn>, ExtractedColdItems), String> {
     // Load messages map (`message_id -> Value`) for resolving turnItem message bodies.
     let mut messages_by_id: HashMap<String, Value> = HashMap::new();
     let mut message_rows: Vec<(i64, String, Value)> = Vec::new();
@@ -1146,8 +1777,15 @@ fn extract_v2_thread_turns(src: &Connection, thread_id: &str) -> Result<Vec<Turn
     // Group turnItems into logical turns keyed by run order (or fallback ordinal order).
     let mut grouped: BTreeMap<(i64, String), Vec<TurnItem>> = BTreeMap::new();
     let mut used_message_ids: HashMap<String, ()> = HashMap::new();
+    let mut extracted_cold: Vec<(String, Vec<ColdFieldPayload>)> = Vec::new();
 
-    for (ordinal, first_seq, id, val) in turn_items {
+    for (ordinal, first_seq, id, mut val) in turn_items {
+        if tier_large_tools {
+            let cold_fields = tier_turn_item_payload(&mut val);
+            if !cold_fields.is_empty() {
+                extracted_cold.push((id.clone(), cold_fields));
+            }
+        }
         let run_id = val["runId"].as_str().map(str::to_owned);
         let msg_id = val["messageId"].as_str();
         let linked_msg = msg_id.and_then(|mid| {
@@ -1279,7 +1917,7 @@ fn extract_v2_thread_turns(src: &Connection, thread_id: &str) -> Result<Vec<Turn
             items,
         });
     }
-    Ok(turns)
+    Ok((turns, extracted_cold))
 }
 
 fn map_v2_item_kind(item_type: &str, val: &Value) -> TurnItemKind {

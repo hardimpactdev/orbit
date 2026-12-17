@@ -6,6 +6,10 @@ use thiserror::Error;
 /// Payloads strictly larger than 4 KiB are transparently compressed with `lz4_flex`.
 pub const COMPRESSION_THRESHOLD_BYTES: usize = 4 * 1024;
 
+/// Storage blob format version byte prepended to durable SQLite `postcard` blobs so future
+/// schema evolutions never silently fail to decode historical rows.
+pub const STORAGE_BLOB_FORMAT_V1: u8 = 1;
+
 /// Header byte for an uncompressed `postcard` payload.
 pub const FLAG_RAW: u8 = 0;
 
@@ -28,6 +32,8 @@ pub enum ProtoError {
     EmptyFrame,
     #[error("unknown compression flag byte: 0x{0:02x}")]
     UnknownFlag(u8),
+    #[error("unsupported storage blob schema version: {0}")]
+    UnsupportedBlobVersion(u8),
     #[error("truncated compressed frame header")]
     TruncatedHeader,
     #[error("frame exceeds maximum allowed size ({actual} > {limit} bytes)")]
@@ -36,6 +42,61 @@ pub enum ProtoError {
     Postcard(#[from] postcard::Error),
     #[error("lz4 decompression error: {0}")]
     Lz4(String),
+}
+
+/// Encodes `value` into a `conn-proto` wire frame, enforcing an encode-side upper bound on
+/// the raw serialized payload so a writer can never persist a blob that the decoder will reject.
+pub fn encode_frame_checked<T: Serialize>(
+    value: &T,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>, ProtoError> {
+    let raw = postcard::to_allocvec(value)?;
+    if raw.len() > max_decoded_bytes {
+        return Err(ProtoError::FrameTooLarge {
+            actual: raw.len(),
+            limit: max_decoded_bytes,
+        });
+    }
+    if raw.len() > COMPRESSION_THRESHOLD_BYTES {
+        let compressed = lz4_flex::compress_prepend_size(&raw);
+        if compressed.len() < raw.len() {
+            let mut out = Vec::with_capacity(1 + compressed.len());
+            out.push(FLAG_LZ4);
+            out.extend_from_slice(&compressed);
+            return Ok(out);
+        }
+    }
+    let mut out = Vec::with_capacity(1 + raw.len());
+    out.push(FLAG_RAW);
+    out.extend_from_slice(&raw);
+    Ok(out)
+}
+
+/// Encodes `value` into a versioned durable storage blob (`[STORAGE_BLOB_FORMAT_V1][flag][body]`)
+/// enforcing `max_decoded_bytes` on the raw `postcard` payload before compression.
+pub fn encode_versioned_blob<T: Serialize>(
+    value: &T,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>, ProtoError> {
+    let frame = encode_frame_checked(value, max_decoded_bytes)?;
+    let mut out = Vec::with_capacity(1 + frame.len());
+    out.push(STORAGE_BLOB_FORMAT_V1);
+    out.extend_from_slice(&frame);
+    Ok(out)
+}
+
+/// Decodes a versioned durable storage blob produced by [`encode_versioned_blob`].
+/// Returns `(format_version, value)`.
+pub fn decode_versioned_blob<T: DeserializeOwned>(
+    bytes: &[u8],
+    max_decoded_bytes: usize,
+) -> Result<(u8, T), ProtoError> {
+    let (&version, rest) = bytes.split_first().ok_or(ProtoError::EmptyFrame)?;
+    if version != STORAGE_BLOB_FORMAT_V1 {
+        return Err(ProtoError::UnsupportedBlobVersion(version));
+    }
+    let value = decode_frame_with_limit(rest, max_decoded_bytes)?;
+    Ok((version, value))
 }
 
 /// Encodes `value` into a `conn-proto` wire frame using [`COMPRESSION_THRESHOLD_BYTES`] (4 KiB).

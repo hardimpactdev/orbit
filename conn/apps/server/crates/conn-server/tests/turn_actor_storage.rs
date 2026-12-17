@@ -202,11 +202,13 @@ async fn four_table_schema_lz4_blobs_receipts_and_fetch_turns() {
         tables,
         vec![
             "active_draft".to_owned(),
+            "cold_output_refs".to_owned(),
             "receipts".to_owned(),
             "threads".to_owned(),
+            "turn_segments".to_owned(),
             "turns".to_owned(),
         ],
-        "TurnStore must have exactly the 4 canonical tables"
+        "TurnStore must have exactly the 6 canonical v3 tables"
     );
 
     let thread_id = "thread-schema-1";
@@ -652,6 +654,10 @@ fn apply_live_frame_strict(
             None
         }
         LiveFrame::TurnSettled { turn_idx, .. } => Some(turn_idx),
+        LiveFrame::ThreadInvalidated { .. } => {
+            items.clear();
+            None
+        }
     }
 }
 
