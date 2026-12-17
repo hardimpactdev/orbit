@@ -386,7 +386,16 @@ cases:
               expect:
                 status: 200
                 json:
-                  - {path: data.0.input.instance_id, equals: "${staged}"}
+                  - {path: data.0.id, not_null: true}
+          # A list row carries no `input`: read the whole Operation to see which Instance it created.
+          - api:
+              method: GET
+              path: "operations/${staged_create}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.kind, equals: instance.create}
+                  - {path: data.input.instance_id, equals: "${staged}"}
           - api:
               method: POST
               path: "instances/${staged}/promote"
@@ -764,17 +773,33 @@ cases:
                   - {path: status, equals: succeeded}
                   - {path: result.instance_id, equals: "${copy}"}
         expect:
-          # The start answers before the wake ends: the wake runs in its own Operation.
+          # The start answers before the wake ends: the wake runs in its own Operation. A list row carries no `input`,
+          # so wait for the newest wake to succeed, then read it whole to see that it woke the task instance.
           - api:
               method: GET
               path: operations
               query: {kind: instance.wake, limit: 1}
               until_seconds: 900
+              save: {data.0.id: wake}
               expect:
                 status: 200
                 json:
-                  - {path: data.0.input.instance_id, equals: "${copy}"}
                   - {path: data.0.status, equals: succeeded}
+          - api:
+              method: GET
+              path: "operations/${wake}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.kind, equals: instance.wake}
+                  - {path: data.status, equals: succeeded}
+                  - {path: data.input.instance_id, equals: "${copy}"}
+          # Exactly one wake of the task instance in the whole case: the start's.
+          - sqlite_facts:
+              query: >-
+                SELECT COUNT(*) AS n FROM operations WHERE kind = 'instance.wake'
+                AND json_extract(params, '$.instance_id') = ${copy}
+              expect: [{path: rows.0.n, equals: 1}]
           - api:
               method: GET
               path: "instances/${copy}"
