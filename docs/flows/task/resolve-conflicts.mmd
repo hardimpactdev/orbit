@@ -1,0 +1,152 @@
+sequenceDiagram
+  %% command: task:resolve-conflicts
+  %% kind: tasks.resolve_conflicts
+  %% not built yet: the whole command; `POST /api/v1/tasks/{task}/resolve-conflicts`, the MCP tool `task-resolve-conflicts`, the refusals below and the conflict round record come with the Gateway change, together with `docs/openapi.json` and the matching client pins
+  %% not built yet: the automatic trigger without `auto_merge`; today only Factory's merge queue (`TaskMergeQueue`) reads `mergeable: false`, and only while the Project has `auto_merge` on, and it calls `start_merge_round` (crates/ext-tasks/src/workflow.rs) without the identity, hold and capacity checks below
+  %% internal: a conflict round is the existing merge round (`merge_round` on the task's workflow, `prepare_task_merge` on the node, one implementer turn, `tasks.check`, a fresh reviewer, `tasks.sync` · `tasks.publish` · `tasks.pr_ready`); this chart adds its admission, its identity and its recovery. It never sets `feedback_base` and is not a `task:request-changes` correction, which stays the path for an approved task held before publication
+  %% internal: a round is keyed by task, pull request number, pinned head and pinned base; the key, the Operation that started it, the implementer turn's client request ID and the round's step are saved with the workflow, so a restart, a replay and a racing caller all find the same round
+  %% not built yet: parking a waiting task instance (see `task/park-and-wake` once it lands); a sleeping task instance is woken with that chart's wake handling before the turn, the saved round resumes when the wake ends, and a wake refused for lack of room is the capacity refusal below
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=reacts tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane GH icon=cloud pill=external tone=teal
+  %% lane I icon=server pill=instance tone=amber
+  participant C as HTTP / MCP · webhook<br/>Resolve conflicts · signed event
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records
+  participant GH as GitHub<br/>pull request · branch
+  participant I as Task Instance<br/>Conn Server · agents · tasks.check
+  alt signed GitHub event
+    C-)G: Relevant event for a published task<br/>push to the default branch · pull_request · check · publication
+    %%> What it does:
+    %%> - a signed `push` to a Project's default branch considers every eligible publication of that Project; a `pull_request` event (`opened`, `reopened`, `ready_for_review`, `synchronize`, `edited` with a new base) or a check event considers the one task pull request it names; a finished publication of the task considers its own pull request
+    %%> - a red check is only a reason to read the pull request: CI failure alone never starts a conflict round
+    %%> - the event is untrusted until its signature checks (see `github/webhook`); a redelivered GUID, an event for a repository or Project no task uses, or one that names an unrelated pull request changes nothing
+  else Resolve conflicts on request
+    C->>G: task:resolve-conflicts<br/>POST /api/v1/tasks/{task}/resolve-conflicts
+    %%> Request:
+    %%> - `POST /api/v1/tasks/{task}/resolve-conflicts` with no body and optional `Idempotency-Key`
+    %%> - MCP: `tools/call` `task-resolve-conflicts` with `{ "task": <id> }`
+    %%> Checks:
+    %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`), a task that exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`)
+  end
+  Note over G,D: Take the task lock and read the saved round<br/>one round per task · pull request · head · base
+  %%> Checks:
+  %%> - no start, cancel, complete, finish, publication, correction or other round step holds the task (`409 extension.busy`); an event waits for the lock instead
+  %%> - everything below is checked again under the lock, so a racing event and request, or two requests, act once
+  alt a saved round needs recovery
+    G->>D: Read the saved round<br/>step · dispatch record · approved commit
+    alt its implementer turn was never delivered
+      G->>I: Ask Conn about the saved client request ID<br/>no new turn yet
+      %%> Checks:
+      %%> - the dispatch record shows the turn refused, timed out or lost, and Conn confirms that no run with that client request ID is active or accepted
+      alt Conn confirms no turn
+        G->>I: Send the saved turn again<br/>same prompt · same client request ID
+        G-->>C: 202 Accepted<br/>tasks.resolve_conflicts · outcome resumed
+        %%> Result:
+        %%> - only a request resumes a saved turn; an event never does. The round keeps its key, its pinned commits and its review count
+      else Conn has the turn
+        G->>D: Adopt the accepted turn<br/>round continues
+        G-->>C: 202 Accepted<br/>the round's Operation · outcome existing
+      else delivery stays uncertain
+        G--xC: 409 tasks.dispatch_unacknowledged<br/>task stays flagged turn_failed
+        %%> Errors:
+        %%> - Conn cannot confirm either way; nothing is sent, and the message names the client request ID to reconcile in Conn before calling Resolve conflicts again
+      end
+    else its approved commit failed to publish
+      G->>GH: Read the task's branch and pull request<br/>live head · state · author
+      %%> What it does:
+      %%> - publication-only retry: the implementer and reviewer never run again and the task instance is never destroyed
+      alt the branch already has the approved commit
+        G->>D: Record the publication<br/>no push · waiting_for_review · publish_failed cleared
+        G-->>C: 202 Accepted<br/>outcome already_published
+      else the branch still has the round's pinned head
+        G->>GH: Push the approved commit to the same pull request<br/>only over the pinned head · tasks.sync · tasks.publish · tasks.pr_ready
+        %%> Checks:
+        %%> - the pull request is still open, ready and the task's own; the approval is current for that commit; no hold or other round started since
+        %%> - the push succeeds only while the branch head is the pinned head, so a racing push is never overwritten
+        G->>D: Record the publication<br/>waiting_for_review · publish_failed cleared
+        G-->>C: 202 Accepted<br/>outcome published
+      else the branch or pull request changed in another way
+        G--xC: 409 tasks.publication_moved<br/>task stays flagged publish_failed
+        %%> Errors:
+        %%> - an unrelated commit, a closed or draft pull request, or another branch: recovery stops and nothing is pushed; the message names the live head
+      end
+    end
+  else no saved round for this conflict
+    G->>D: Check the task<br/>status · approval · holds · Instance
+    %%> Checks:
+    %%> - the task is `waiting_for_review` with an approved commit and a recorded publication whose commit is that approved commit (`409 tasks.merge_round_unavailable`)
+    %%> - no operator hold: no `needs_attention` flag, no trusted feedback waiting, no red CI, feedback or correction round running (`409 tasks.repair_held`)
+    %%> - the task's own active Instance in the task's Project (`409 tasks.instance_unavailable`), with room to run its agents now (`409 tasks.capacity_unavailable`)
+    G->>GH: Read the pull request and its base branch<br/>state · draft · author · head · base · mergeable
+    %%> Checks:
+    %%> - the pull request is the one the task published, open, not a draft, opened by the Orbit GitHub App on the task's branch (`409 tasks.not_published`)
+    %%> - its live head is the recorded, approved publication, and its base is the expected target branch, the Project's default branch (`409 tasks.publication_moved`)
+    %%> - GitHub's base commit is the live tip of that branch; an answer computed for an older base counts as unknown
+    %%> - GitHub could not be read: `503 github.unavailable`, and nothing changes
+    alt mergeable unknown
+      G--xC: 409 tasks.mergeability_unknown<br/>retryable · no round
+      %%> Errors:
+      %%> - GitHub often answers `null` on the first read while it computes mergeability, and may send no event when it is done; nothing waits on a timer. Call Resolve conflicts again, or a later relevant event checks again
+    else mergeable true
+      G--xC: 409 tasks.no_conflict<br/>no round
+    else mergeable false
+      G->>D: Record the conflict round<br/>key · pinned head · pinned base · Operation · source
+      %%> What it does:
+      %%> - only GitHub's explicit `mergeable: false` confirms a conflict
+      %%> - the published head's approval stops admitting a merge in the same transaction: the merge queue refuses the pull request while the round is pending, and the round never queues it (see `task/publish-and-merge`)
+      %%> - the task moves to `running`; the round is its own piece of work for the review round guard
+      G-->>C: 202 Accepted<br/>tasks.resolve_conflicts · outcome started
+      %%> Result:
+      %%> - the Operation result names `task_id`, `pull_request`, `head`, `base`, `base_branch`, `outcome` and `replayed`
+      %%> - a repeat for the same task, pull request, head and base returns this Operation with `replayed: true`, whichever path started the round, and starts nothing
+    end
+  end
+  Note over G,C: An event that is refused changes nothing<br/>every refusal above is silent for a webhook
+  %%> What it does:
+  %%> - the webhook still answers GitHub as `github/webhook` describes; the task stays as it was and waits for another relevant event or an explicit Resolve conflicts
+  opt round started or resumed
+    G->>I: Fetch the pinned base and send one implementer turn<br/>node fetch · original Instance · same conversation
+    %%> What it does:
+    %%> - the node fetches the exact base commit into the task's checkout; the implementer, in its existing Conn conversation, merges that commit into the pinned head on the task's branch, resolves the conflicts and writes a delivery receipt
+    %%> - the Gateway records the dispatch with its client request ID before Conn sees it, so a retry or restart never sends the turn twice
+    alt the turn cannot be delivered
+      I--xG: Turn delivery failed
+      G->>D: Flag needs_attention<br/>turn_failed · round kept
+      %%> Errors:
+      %%> - Resolve conflicts resumes the saved turn as above
+    else delivery receipt
+      I-->>G: Delivery receipt<br/>candidate commit
+      G->>I: Run the Project check<br/>tasks.check · ancestry of both pinned commits
+      %%> Checks:
+      %%> - the candidate has both the pinned head and the pinned base as ancestors; a candidate without both, or equal to the pinned head, fails the check and goes back to the implementer
+      %%> - three failed repairs in a row stop the round with `needs_attention` `check_failed`; nothing is pushed and the pull request keeps its head
+      G->>I: Fresh independent reviewer turn<br/>pinned head · pinned base · candidate
+      alt changes requested
+        I-->>G: Review receipt<br/>changes_requested
+        G->>D: Back to the implementer<br/>same round · third time stops with review_limit
+        %%> What it does:
+        %%> - the third `changes_requested` in this round flags `review_limit` instead of a fourth turn (see `task/lifecycle`); `task:start` sends the held turn
+      else approved
+        I-->>G: Approved review receipt<br/>new commit
+        G->>GH: Push the new commit to the same pull request<br/>only over the pinned head · tasks.sync · tasks.publish · tasks.pr_ready
+        alt branch moved or push refused
+          GH--xG: Push refused
+          G->>D: Flag needs_attention<br/>publish_failed · approved commit kept
+          %%> Errors:
+          %%> - a racing push is never overwritten; Resolve conflicts retries only the publication
+        else pushed
+          GH-->>G: Pull request head is the new commit
+          G->>D: Mark waiting_for_review<br/>publication updated · round completed
+          %%> Result:
+          %%> - merge stays a separate decision: the new head needs green CI and, with `auto_merge` on, the usual merge queue admission (see `task/publish-and-merge`); the round never enables auto-merge or changes a Project setting
+        end
+      end
+    end
+  end
+  Note over G,I: Restart and cancel<br/>recovery keeps the round, its pins and its count
+  %%> What it does:
+  %%> - a Gateway restart resumes the round from its saved step: an unacknowledged dispatch is reconciled with its client request ID, a committed check without its Operation starts once, a pending review restarts the reviewer turn, and a publication reconciles the branch before any push
+  %%> - `task:cancel` and a merged or closed pull request end the task at any step (see `task/publish-and-merge`)
