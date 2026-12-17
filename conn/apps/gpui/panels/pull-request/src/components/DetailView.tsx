@@ -304,7 +304,7 @@ export function DetailView({
       }}
     >
       {/* Header */}
-      <div className="border-b border-border bg-card px-3 py-2.5">
+      <div className="border-b border-border bg-card px-[var(--pr-gutter)] py-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 items-center gap-1.5">
             <button
@@ -557,7 +557,7 @@ export function DetailView({
                     setEditingTitle(true);
                   }}
                   title="Edit title"
-                  className="shrink-0 rounded p-1 text-muted-foreground opacity-60 hover:bg-secondary hover:text-foreground group-hover:opacity-100"
+                  className="-mr-1 shrink-0 rounded p-1 text-muted-foreground opacity-60 hover:bg-secondary hover:text-foreground group-hover:opacity-100"
                 >
                   <Edit3 className="h-3 w-3" />
                 </button>
@@ -815,7 +815,7 @@ export function DetailView({
 
       {/* Notice banner */}
       {notice && (
-        <div className="flex items-center justify-between gap-2 border-b border-border bg-warning/12 px-3 py-1.5 text-[11px] text-warning-foreground">
+        <div className="flex items-center justify-between gap-2 border-b border-border bg-warning/12 px-[var(--pr-gutter)] py-1.5 text-[11px] text-warning-foreground">
           <span className="break-words">{notice}</span>
           <button type="button" onClick={onDismissNotice} className="shrink-0 hover:opacity-75">
             <X className="h-3.5 w-3.5" />
@@ -824,7 +824,7 @@ export function DetailView({
       )}
 
       {/* Tabs */}
-      <div className="flex items-center gap-1 border-b border-border bg-card/70 px-3 pt-1.5">
+      <div className="flex items-center gap-5 border-b border-border bg-card/70 px-[var(--pr-gutter)] pt-1.5">
         {(
           [
             ["description", "Description", null],
@@ -847,7 +847,7 @@ export function DetailView({
             key={id}
             type="button"
             onClick={() => onTabChange(id)}
-            className={`inline-flex items-center gap-1.5 border-b-2 px-2.5 py-1.5 text-xs transition-colors ${
+            className={`inline-flex items-center gap-1.5 border-b-2 px-0 py-1.5 text-xs transition-colors ${
               activeTab === id
                 ? "border-primary font-medium text-foreground"
                 : "border-transparent text-muted-foreground hover:text-foreground"
@@ -872,9 +872,9 @@ export function DetailView({
       </div>
 
       {/* Tab Body */}
-      <div className="min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
         {activeTab === "description" && (
-          <div className="h-full overflow-y-auto p-3">
+          <div className="min-h-0 flex-1 overflow-y-auto px-[var(--pr-gutter)] py-3.5">
             <div className="mb-2 flex items-center justify-between">
               <span className="text-[11px] font-medium text-muted-foreground">Description</span>
               {canEdit && !editingBody && (
@@ -918,7 +918,7 @@ export function DetailView({
                 </div>
               </div>
             ) : (
-              <div className="rounded-md border border-border bg-card p-3">
+              <div>
                 <MarkdownBody
                   content={detail.body}
                   emptyText="No description provided."
@@ -935,8 +935,8 @@ export function DetailView({
         )}
 
         {activeTab === "checks" && (
-          <div className="flex h-full flex-col overflow-hidden">
-            <div className="flex items-center justify-between gap-2 border-b border-border bg-card/60 px-3 py-2 text-xs">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="flex items-center justify-between gap-2 border-b border-border bg-card/60 px-[var(--pr-gutter)] py-2 text-xs">
               <div className="flex items-center gap-2 text-muted-foreground">
                 <span className="text-success-foreground">{checksSummary.passing} passed</span>
                 <span>·</span>
@@ -965,7 +965,7 @@ export function DetailView({
                 </button>
               )}
             </div>
-            <div className="flex-1 overflow-y-auto p-3">
+            <div className="min-h-0 flex-1 overflow-y-auto px-[var(--pr-gutter)] py-3">
               {detail.checks.length === 0 ? (
                 <div className="py-10 text-center text-xs text-muted-foreground">
                   No CI checks reported yet.

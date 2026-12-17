@@ -31,11 +31,14 @@
   --shell-field: #25292d;
   --shell-control: #272b2e;
   --shell-divider: #2b2e32;
+  --shell-highlight: color-mix(in srgb, var(--foreground) 8%, transparent);
+  --pr-gutter: 20px;
   --radius: 0.5rem;
 }
 
 :root[data-appearance="light"] {
   color-scheme: light;
+  --shell-highlight: color-mix(in srgb, var(--foreground) 6%, transparent);
 }
 
 @theme inline {
@@ -156,4 +159,38 @@ body,
   border: 1px solid var(--border);
   padding: 0.3rem 0.5rem;
   text-align: left;
+}
+
+/* PR inbox rows: 16px concentric corner radius inside the 8px-padded list (24px shell - 8px inset),
+   with an opaque hover-aware cutout disc for the top-right status badge. */
+.pr-inbox-row {
+  --pr-row-bg: transparent;
+  border-radius: 16px;
+  background-color: var(--pr-row-bg);
+}
+.pr-inbox-row:hover {
+  --pr-row-bg: var(--shell-highlight);
+}
+.pr-inbox-row:focus-visible {
+  --pr-row-bg: var(--shell-highlight);
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.pr-status-disc {
+  background-color: var(--background);
+  background-image: linear-gradient(var(--pr-row-bg), var(--pr-row-bg));
+}
+
+@keyframes pr-badge-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.pr-badge-turn {
+  animation: pr-badge-spin 8s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pr-badge-turn {
+    animation: none;
+  }
 }

@@ -136,9 +136,9 @@ export function TimelineTab({
   }
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
       {/* Filter & Review bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-card/60 px-[var(--pr-gutter)] py-2">
         <div className="flex items-center gap-1">
           {(
             [
@@ -188,7 +188,7 @@ export function TimelineTab({
 
       {/* Submit review drawer */}
       {reviewOpen && verdicts.length > 0 && (
-        <div className="border-b border-border bg-muted/40 p-3">
+        <div className="border-b border-border bg-muted/40 px-[var(--pr-gutter)] py-3">
           <div className="mb-2 flex items-center gap-1.5">
             {verdicts.map((v) => (
               <button
@@ -242,7 +242,7 @@ export function TimelineTab({
       )}
 
       {/* Timeline content */}
-      <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
+      <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-[var(--pr-gutter)] py-3">
         {/* Review threads */}
         {(filter === "all" || filter === "unresolved") &&
           (filter === "unresolved" ? unresolvedThreads : reviewThreads).map((thread) => (
@@ -399,7 +399,7 @@ export function TimelineTab({
 
       {/* Add top-level comment composer */}
       {canComment && (
-        <div className="border-t border-border bg-card p-2.5">
+        <div className="border-t border-border bg-card px-[var(--pr-gutter)] py-2.5">
           <div className="flex items-end gap-1.5">
             <textarea
               rows={2}

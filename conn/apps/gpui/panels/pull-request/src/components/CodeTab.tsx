@@ -1,7 +1,6 @@
 import {
   Check,
   CheckSquare,
-  FileCode2,
   Loader2,
   MessageSquare,
   Search,
@@ -11,8 +10,10 @@ import {
 import { useMemo, useState } from "react";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ReactionsBar } from "@/components/ReactionsBar";
+import { SuperheroIcon } from "@/components/SuperheroIcon";
 import type { CodeFileEntry, ParsedDiffFile } from "@/lib/diff";
 import { formatRelativeTime } from "@/lib/prLogic";
+import { fileDiffOpticalInsetPx } from "@/lib/prStatus";
 import type {
   IssueReactionContent,
   PullRequestFileViewedState,
@@ -126,7 +127,11 @@ export function CodeTab({
   }
 
   if (filesError && files.length === 0) {
-    return <div className="p-3 text-xs text-destructive-foreground">{filesError}</div>;
+    return (
+      <div className="px-[var(--pr-gutter)] py-3 text-xs text-destructive-foreground">
+        {filesError}
+      </div>
+    );
   }
 
   if (files.length === 0) {
@@ -219,14 +224,16 @@ export function CodeTab({
   );
 
   const attachedThreadIds = new Set<string>();
+  const fileIconSize = 14;
+  const fileIconOpticalLeft = -fileDiffOpticalInsetPx(fileIconSize);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
       {/* File picker bar */}
-      <div className="flex flex-col gap-1.5 border-b border-border bg-card/70 p-2.5">
-        <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-          <span>
-            {files.length} {files.length === 1 ? "file" : "files"}
+      <div className="flex shrink-0 flex-col gap-1.5 border-b border-border bg-card/70 pt-2.5 pb-2">
+        <div className="flex items-center justify-between gap-2 px-[var(--pr-gutter)] text-[11px] text-muted-foreground">
+          <span className="tabular-nums">
+            {files.length} changed {files.length === 1 ? "file" : "files"}
             {canToggleViewed ? ` · ${viewedCount}/${files.length} viewed` : ""}
           </span>
           <div className="relative w-44">
@@ -240,7 +247,7 @@ export function CodeTab({
             />
           </div>
         </div>
-        <div className="max-h-36 space-y-0.5 overflow-y-auto pr-0.5">
+        <div className="max-h-36 space-y-0.5 overflow-y-auto px-[calc(var(--pr-gutter)-8px)]">
           {filteredFiles.map((file) => {
             const isSelected = activeFile?.path === file.path;
             const isViewed = viewedStates[file.path] === "viewed";
@@ -253,12 +260,43 @@ export function CodeTab({
             return (
               <div
                 key={file.path}
-                className={`flex items-center gap-1.5 rounded px-1.5 py-1 text-[11.5px] transition-colors ${
+                className={`flex items-center gap-2 rounded-lg px-[8px] py-1 text-[11.5px] transition-colors ${
                   isSelected
                     ? "bg-accent text-accent-foreground"
                     : "text-foreground hover:bg-muted/70"
                 }`}
               >
+                <button
+                  type="button"
+                  onClick={() => onSelectFile(file.path)}
+                  className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+                >
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <SuperheroIcon
+                      name="file-diff"
+                      size={fileIconSize}
+                      className="text-muted-foreground"
+                      style={{ marginLeft: fileIconOpticalLeft }}
+                    />
+                    <span
+                      className={`truncate font-mono text-[11px] ${
+                        isViewed ? "text-muted-foreground line-through decoration-border" : ""
+                      }`}
+                    >
+                      {file.path}
+                    </span>
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
+                    {unresolvedCount > 0 && (
+                      <span className="inline-flex items-center gap-0.5 rounded bg-warning/15 px-1 text-warning-foreground">
+                        <MessageSquare className="h-2.5 w-2.5" />
+                        {unresolvedCount}
+                      </span>
+                    )}
+                    <span className="text-success-foreground">+{adds}</span>
+                    <span className="text-destructive-foreground">-{dels}</span>
+                  </span>
+                </button>
                 {canToggleViewed && (
                   <button
                     type="button"
@@ -273,29 +311,6 @@ export function CodeTab({
                     )}
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => onSelectFile(file.path)}
-                  className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
-                >
-                  <span
-                    className={`truncate font-mono text-[11px] ${
-                      isViewed ? "text-muted-foreground line-through decoration-border" : ""
-                    }`}
-                  >
-                    {file.path}
-                  </span>
-                  <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
-                    {unresolvedCount > 0 && (
-                      <span className="inline-flex items-center gap-0.5 rounded bg-warning/15 px-1 text-warning-foreground">
-                        <MessageSquare className="h-2.5 w-2.5" />
-                        {unresolvedCount}
-                      </span>
-                    )}
-                    <span className="text-success-foreground">+{adds}</span>
-                    <span className="text-destructive-foreground">-{dels}</span>
-                  </span>
-                </button>
               </div>
             );
           })}
@@ -305,9 +320,14 @@ export function CodeTab({
       {/* Active file diff */}
       {activeFile && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="flex items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-1.5 text-[11px]">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/40 px-[var(--pr-gutter)] py-1.5 text-[11px]">
             <div className="flex min-w-0 items-center gap-1.5">
-              <FileCode2 className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <SuperheroIcon
+                name="file-diff"
+                size={fileIconSize}
+                className="text-muted-foreground"
+                style={{ marginLeft: fileIconOpticalLeft }}
+              />
               <span className="truncate font-mono text-foreground">{activeFile.path}</span>
               {activeDiffState?.diff?.approximate && (
                 <span className="shrink-0 rounded bg-warning/15 px-1.5 py-0.2 text-[10px] text-warning-foreground">
@@ -328,25 +348,25 @@ export function CodeTab({
             )}
           </div>
 
-          <div className="flex-1 overflow-auto bg-code-background font-mono text-[11.5px] leading-relaxed">
+          <div className="min-h-0 flex-1 overflow-auto bg-code-background font-mono text-[11.5px] leading-relaxed">
             {activeDiffState?.status === "loading" ? (
               <div className="flex h-32 items-center justify-center gap-2 font-sans text-xs text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin" />
                 <span>Loading file diff…</span>
               </div>
             ) : activeDiffState?.status === "error" ? (
-              <div className="p-3 font-sans text-xs text-destructive-foreground">
+              <div className="px-[var(--pr-gutter)] py-3 font-sans text-xs text-destructive-foreground">
                 {activeDiffState.error}
               </div>
             ) : activeDiffState?.diff?.isBinary ? (
-              <div className="p-4 font-sans text-xs text-muted-foreground">
+              <div className="px-[var(--pr-gutter)] py-4 font-sans text-xs text-muted-foreground">
                 Binary file changed.
               </div>
             ) : activeDiffState?.diff && activeDiffState.diff.hunks.length > 0 ? (
               <div className="min-w-fit">
                 {activeDiffState.diff.hunks.map((hunk, hunkIdx) => (
                   <div key={`${hunk.header}-${hunkIdx}`}>
-                    <div className="border-y border-border/60 bg-info/10 px-3 py-0.5 text-[11px] text-info-foreground">
+                    <div className="border-y border-border/60 bg-info/10 px-[var(--pr-gutter)] py-0.5 text-[11px] text-info-foreground">
                       {hunk.header}
                     </div>
                     {hunk.lines.map((line, lineIdx) => {
@@ -367,7 +387,7 @@ export function CodeTab({
                         line.kind === "added" ? "+" : line.kind === "deleted" ? "-" : " ";
                       return (
                         <div key={lineIdx}>
-                          <div className={`flex whitespace-pre px-2 ${rowBg}`}>
+                          <div className={`flex whitespace-pre px-[var(--pr-gutter)] ${rowBg}`}>
                             <span className="w-10 shrink-0 select-none pr-2 text-right text-[10.5px] text-muted-foreground/60">
                               {line.oldLine ?? ""}
                             </span>
@@ -388,7 +408,7 @@ export function CodeTab({
                             <span className="flex-1">{line.text}</span>
                           </div>
                           {matchingThreads.length > 0 && (
-                            <div className="border-y border-border/60 bg-background px-3 py-1">
+                            <div className="border-y border-border/60 bg-background px-[var(--pr-gutter)] py-1">
                               {matchingThreads.map(renderInlineThread)}
                             </div>
                           )}
@@ -418,7 +438,7 @@ export function CodeTab({
             )}
             {/* Review threads on binary, withheld, empty, or out-of-hunk lines */}
             {activeThreads.filter((t) => !attachedThreadIds.has(t.id)).length > 0 && (
-              <div className="border-t border-border bg-background p-3">
+              <div className="border-t border-border bg-background px-[var(--pr-gutter)] py-3">
                 <div className="mb-1.5 font-sans text-[11px] font-medium text-muted-foreground">
                   {attachedThreadIds.size > 0
                     ? "Other review threads on this file"

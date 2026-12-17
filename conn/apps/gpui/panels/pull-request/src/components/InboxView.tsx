@@ -1,11 +1,5 @@
 import {
   AlertCircle,
-  CheckCircle2,
-  Clock,
-  GitMerge,
-  GitPullRequest,
-  GitPullRequestClosed,
-  GitPullRequestDraft,
   Loader2,
   RefreshCw,
   Search,
@@ -13,7 +7,9 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { connRpc } from "@/bridge";
+import { ProjectStatusMark, SuperheroIcon } from "@/components/SuperheroIcon";
 import { formatRelativeTime } from "@/lib/prLogic";
+import { resolveInboxStatusBadge } from "@/lib/prStatus";
 import type {
   ConnPanelBridgeConfig,
   ConnPanelContext,
@@ -227,10 +223,10 @@ export function InboxView({
   return (
     <div className="flex h-full flex-col overflow-hidden bg-background text-foreground">
       {/* Toolbar */}
-      <div className="flex flex-col gap-2 border-b border-border bg-card px-3 py-2.5">
+      <div className="flex flex-col gap-2 border-b border-border bg-card px-[var(--pr-gutter)] py-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5">
-            <GitPullRequest className="h-3.5 w-3.5 text-muted-foreground" />
+            <SuperheroIcon name="pull-request" size={14} className="text-muted-foreground" />
             <span className="text-xs font-semibold tracking-tight">Pull requests</span>
             <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
               {entries.length}
@@ -312,21 +308,21 @@ export function InboxView({
       </div>
 
       {providerNotice && (
-        <div className="flex items-center gap-1.5 border-b border-border bg-warning/10 px-3 py-1.5 text-[11px] text-warning-foreground">
+        <div className="flex items-center gap-1.5 border-b border-border bg-warning/10 px-[var(--pr-gutter)] py-1.5 text-[11px] text-warning-foreground">
           <AlertCircle className="h-3.5 w-3.5 shrink-0" />
           <span className="truncate">{providerNotice}</span>
         </div>
       )}
 
       {error && (
-        <div className="flex items-center gap-1.5 border-b border-border bg-destructive/10 px-3 py-2 text-xs text-destructive-foreground">
+        <div className="flex items-center gap-1.5 border-b border-border bg-destructive/10 px-[var(--pr-gutter)] py-2 text-xs text-destructive-foreground">
           <XCircle className="h-3.5 w-3.5 shrink-0" />
           <span className="flex-1 break-words">{error}</span>
         </div>
       )}
 
       {/* List */}
-      <div className="flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto">
         {loading && entries.length === 0 ? (
           <div className="flex h-40 items-center justify-center gap-2 text-xs text-muted-foreground">
             <Loader2 className="h-4 w-4 animate-spin" />
@@ -334,19 +330,20 @@ export function InboxView({
           </div>
         ) : entries.length === 0 ? (
           <div className="flex h-48 flex-col items-center justify-center gap-1.5 px-6 text-center">
-            <GitPullRequest className="h-6 w-6 text-muted-foreground/60" />
+            <SuperheroIcon name="pull-request" size={24} className="text-muted-foreground/60" />
             <div className="text-xs font-medium text-foreground">No pull requests match</div>
             <div className="text-[11px] text-muted-foreground">
               Adjust filters or switch between current project and all projects.
             </div>
           </div>
         ) : (
-          <div className="divide-y divide-border">
+          <div className="flex flex-col gap-0.5 p-[8px]">
             {entries.map((entry) => {
               const key = entryKey(entry);
               const hydrated = statsByKey[key];
               const additions = hydrated ? hydrated.additions : entry.additions;
               const deletions = hydrated ? hydrated.deletions : entry.deletions;
+              const badge = resolveInboxStatusBadge(entry);
               return (
                 <button
                   key={key}
@@ -362,26 +359,20 @@ export function InboxView({
                       url: entry.url,
                     })
                   }
-                  className="flex w-full flex-col gap-1 px-3 py-2.5 text-left transition-colors hover:bg-muted/60"
+                  className="pr-inbox-row flex w-full cursor-pointer flex-col overflow-visible px-[12px] py-[10px] text-left transition-colors"
                 >
-                  <div className="flex items-start gap-2">
-                    <span className="mt-0.5 shrink-0">
-                      {entry.state === "merged" ? (
-                        <GitMerge className="h-3.5 w-3.5 text-[var(--merged)]" />
-                      ) : entry.state === "closed" ? (
-                        <GitPullRequestClosed className="h-3.5 w-3.5 text-destructive-foreground" />
-                      ) : entry.isDraft ? (
-                        <GitPullRequestDraft className="h-3.5 w-3.5 text-muted-foreground" />
-                      ) : (
-                        <GitPullRequest className="h-3.5 w-3.5 text-success-foreground" />
-                      )}
-                    </span>
+                  <div className="flex items-start gap-[12px] overflow-visible">
+                    <ProjectStatusMark
+                      repository={entry.repository}
+                      projectTitle={entry.projectTitle}
+                      badge={badge}
+                    />
                     <div className="min-w-0 flex-1">
                       <div className="flex items-baseline justify-between gap-2">
-                        <span className="truncate text-[12.5px] font-medium text-foreground">
+                        <span className="truncate text-[12.5px] font-medium leading-[18px] text-foreground">
                           {entry.title}
                         </span>
-                        <span className="shrink-0 text-[10.5px] text-muted-foreground">
+                        <span className="shrink-0 text-[10.5px] tabular-nums text-muted-foreground">
                           {formatRelativeTime(entry.updatedAt)}
                         </span>
                       </div>
@@ -394,21 +385,6 @@ export function InboxView({
                           <span className="font-mono text-[10.5px] tabular-nums">
                             <span className="text-success-foreground">+{additions}</span>{" "}
                             <span className="text-destructive-foreground">-{deletions}</span>
-                          </span>
-                        )}
-                        {entry.checksState === "passing" && (
-                          <span className="inline-flex items-center gap-0.5 text-success-foreground">
-                            <CheckCircle2 className="h-3 w-3" />
-                          </span>
-                        )}
-                        {entry.checksState === "failing" && (
-                          <span className="inline-flex items-center gap-0.5 text-destructive-foreground">
-                            <XCircle className="h-3 w-3" />
-                          </span>
-                        )}
-                        {entry.checksState === "pending" && (
-                          <span className="inline-flex items-center gap-0.5 text-warning-foreground">
-                            <Clock className="h-3 w-3" />
                           </span>
                         )}
                         {entry.reviewDecision === "approved" && (

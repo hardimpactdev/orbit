@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   buildUnifiedDiffFromContents,
   extractFilesFromDiffPage,
@@ -19,6 +21,13 @@ import {
   resolveThreadPullRequestTarget,
   summarizeChecks,
 } from "../src/lib/prLogic";
+import {
+  deriveProjectIdentity,
+  FILE_DIFF_VIEWBOX_LEFT_INSET,
+  fileDiffOpticalInsetPx,
+  projectMonogram,
+  resolveInboxStatusBadge,
+} from "../src/lib/prStatus";
 import type { PullRequestDetail } from "../src/types";
 
 describe("git diff parsing and host merge", () => {
@@ -297,5 +306,122 @@ describe("pull request URL, target resolution, permissions, and safety", () => {
         },
       ]),
     ).toContain("src/app.ts:42 (@nick): Handle empty state here");
+  });
+});
+
+describe("PR inbox status badges, project monograms, optical inset, and reduced motion", () => {
+  test("maps all 6 PR states plus open fallback with empty/unknown checks", () => {
+    expect(
+      resolveInboxStatusBadge({ state: "open", isDraft: false, checksState: "passing" }),
+    ).toEqual({
+      key: "open-passed",
+      icon: "pull-request",
+      color: "var(--success)",
+      label: "Open · Checks passed",
+      turns: false,
+    });
+    expect(resolveInboxStatusBadge({ state: "open", isDraft: false, checksState: null })).toEqual({
+      key: "open-passed",
+      icon: "pull-request",
+      color: "var(--success)",
+      label: "Open",
+      turns: false,
+    });
+    expect(
+      resolveInboxStatusBadge({ state: "open", isDraft: false, checksState: undefined }),
+    ).toEqual({
+      key: "open-passed",
+      icon: "pull-request",
+      color: "var(--success)",
+      label: "Open",
+      turns: false,
+    });
+    expect(
+      resolveInboxStatusBadge({ state: "open", isDraft: false, checksState: "pending" }),
+    ).toEqual({
+      key: "open-running",
+      icon: "circle-dashed-dot",
+      color: "var(--info)",
+      label: "Open · Checks running",
+      turns: true,
+    });
+    expect(
+      resolveInboxStatusBadge({ state: "open", isDraft: false, checksState: "failing" }),
+    ).toEqual({
+      key: "open-failed",
+      icon: "error-circle",
+      color: "var(--destructive)",
+      label: "Open · Checks failed",
+      turns: false,
+    });
+    expect(
+      resolveInboxStatusBadge({ state: "open", isDraft: true, checksState: "failing" }),
+    ).toEqual({
+      key: "draft",
+      icon: "pull-request-draft",
+      color: "var(--muted-foreground)",
+      label: "Draft",
+      turns: false,
+    });
+    expect(
+      resolveInboxStatusBadge({ state: "closed", isDraft: false, checksState: "passing" }),
+    ).toEqual({
+      key: "closed",
+      icon: "pull-request-closed",
+      color: "var(--destructive)",
+      label: "Closed",
+      turns: false,
+    });
+    expect(
+      resolveInboxStatusBadge({ state: "merged", isDraft: false, checksState: "passing" }),
+    ).toEqual({
+      key: "merged",
+      icon: "merge",
+      color: "var(--info)",
+      label: "Merged",
+      turns: false,
+    });
+  });
+
+  test("derives deterministic 2-char project monograms and theme-derived palette colors", () => {
+    expect(projectMonogram("conn")).toBe("CN");
+    expect(projectMonogram("orbit-runner")).toBe("OR");
+    expect(projectMonogram("hero-router")).toBe("HR");
+    expect(projectMonogram("t3code")).toBe("T3");
+    expect(projectMonogram("---")).toBe("PR");
+
+    const connId = deriveProjectIdentity("nckrtl/conn");
+    expect(connId.text).toBe("CN");
+    expect(connId.cssColor).toMatch(/var\(--/);
+    expect(deriveProjectIdentity("nckrtl/conn")).toEqual(connId);
+  });
+
+  test("scales file-diff optical left inset and enforces reduced-motion + opaque cutout CSS", () => {
+    expect(FILE_DIFF_VIEWBOX_LEFT_INSET).toBe(2.5);
+    expect(fileDiffOpticalInsetPx(16)).toBe(2.5);
+    expect(fileDiffOpticalInsetPx(14)).toBe(2.1875);
+
+    const panelRoot = resolve(import.meta.dir, "..");
+    const css = readFileSync(resolve(panelRoot, "src/index.css"), "utf8");
+    expect(css).toContain("border-radius: 16px;");
+    expect(css).toContain("background-color: var(--background);");
+    expect(css).toContain("background-image: linear-gradient(var(--pr-row-bg), var(--pr-row-bg));");
+    expect(css).toContain("pr-badge-spin 8s linear infinite");
+    expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{\s*\.pr-badge-turn\s*\{\s*animation:\s*none;/);
+
+    const assetsRoot = resolve(panelRoot, "../../crates/conn-assets/assets/icons/superhero/16/solid");
+    for (const name of [
+      "circle-dashed-dot",
+      "error-circle",
+      "file-diff",
+      "merge",
+      "pull-request",
+      "pull-request-closed",
+      "pull-request-draft",
+    ]) {
+      const localSvg = readFileSync(resolve(panelRoot, `src/assets/superhero/${name}.svg`), "utf8");
+      const sourceSvg = readFileSync(resolve(assetsRoot, `${name}.svg`), "utf8");
+      expect(localSvg).toBe(sourceSvg);
+    }
   });
 });
