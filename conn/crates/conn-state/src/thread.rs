@@ -2216,11 +2216,15 @@ impl ThreadState {
     pub fn apply(&mut self, item: ThreadStreamItem) -> bool {
         let changed = match item {
             ThreadStreamItem::Synchronized(_) => {
-                if !self.synchronized {
+                let cleared = self.clear_live_previews();
+                let sync_changed = !self.synchronized;
+                if sync_changed {
                     self.synchronized = true;
+                }
+                if sync_changed || cleared {
                     self.revision = next_revision();
                 }
-                return false;
+                return cleared;
             }
             ThreadStreamItem::Snapshot(snapshot) => {
                 // The stream's snapshot is the server's thread now, as when it was created again.
@@ -2606,8 +2610,24 @@ impl ThreadState {
                 let next_working = self.runs.values().any(is_tracked_run_working);
                 let working_changed = self.working != next_working;
                 self.working = next_working;
+                let previews_changed = if has_run_ended(ev.payload.status) {
+                    let before = self.live_previews.len();
+                    self.live_previews
+                        .retain(|_, ov| ov.run_id.as_deref() != Some(ev.payload.id.as_str()));
+                    if !next_working && !self.live_previews.is_empty() {
+                        self.live_previews.clear();
+                    }
+                    self.live_previews.len() != before
+                } else {
+                    false
+                };
                 let queue_changed = self.reconcile_queued_runs(false);
-                run_changed || timing_changed || working_changed || queue_changed || requests_changed
+                run_changed
+                    || timing_changed
+                    || working_changed
+                    || previews_changed
+                    || queue_changed
+                    || requests_changed
             }
             DomainEvent::RuntimeRequestUpdated(ev) => {
                 self.apply_request_update(&ev.payload, ev.run_id.as_deref(), sequence)
@@ -2755,6 +2775,7 @@ impl ThreadState {
                 self.thread = Some(Box::new(ev.payload));
                 goal_changed
             }
+            DomainEvent::CheckpointRollbackRequested(_) => self.clear_live_previews(),
             // Projection metadata events that do not directly add or alter timeline entries.
             DomainEvent::ThreadCreated(_)
             | DomainEvent::ThreadPullRequestLinkUpdated(_)
@@ -2767,7 +2788,6 @@ impl ThreadState {
             | DomainEvent::ProviderSessionDetached(_)
             | DomainEvent::PlanUpdated(_)
             | DomainEvent::CheckpointScopeCreated(_)
-            | DomainEvent::CheckpointRollbackRequested(_)
             | DomainEvent::ContextHandoffUpdated(_)
             | DomainEvent::ContextTransferCreated(_)
             | DomainEvent::ContextTransferUpdated(_) => false,
@@ -6099,6 +6119,94 @@ mod live_preview_tests {
             }
             other => panic!("expected synthetic Assistant entry, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn synchronized_clears_stale_live_previews_and_bumps_revision() {
+        let mut state = ThreadState::new("t1");
+        state.synchronized = true;
+        assert!(state.apply(preview("replace", "i1", 1, None, None, Some("Ghost text"))));
+        let rev_before = state.revision;
+        assert!(state.live_preview("i1").is_some());
+
+        // Incremental reconnect / server restart delivers `Synchronized` before any new live
+        // previews; any stale overlay from before the disconnect must disappear immediately.
+        let sync_item: ThreadStreamItem =
+            conn_contract::from_json(serde_json::json!({"kind": "synchronized"}))
+                .expect("synchronized");
+        assert!(
+            state.apply(sync_item.clone()),
+            "Synchronized must report change when clearing stale live previews"
+        );
+        assert!(state.live_preview("i1").is_none());
+        assert_ne!(state.revision, rev_before);
+
+        // Subsequent Synchronized with no active previews remains a no-op.
+        let rev_after = state.revision;
+        assert!(!state.apply(sync_item));
+        assert_eq!(state.revision, rev_after);
+    }
+
+    #[test]
+    fn terminal_run_updated_and_rollback_clear_live_previews() {
+        let mut state = ThreadState::new("t1");
+        assert!(state.apply(preview("replace", "i1", 1, None, None, Some("In-flight"))));
+        assert!(state.live_preview("i1").is_some());
+
+        let run_event: super::DomainEvent = conn_contract::from_json(serde_json::json!({
+            "id": "ev-11",
+            "threadId": "t1",
+            "runId": "run-1",
+            "occurredAt": "2026-12-17T00:00:00Z",
+            "type": "run.updated",
+            "payload": {
+                "id": "run-1",
+                "threadId": "t1",
+                "ordinal": 1,
+                "providerInstanceId": "claudeAgent",
+                "modelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-4-5"},
+                "userMessageId": "m1",
+                "status": "cancelled",
+                "requestedAt": "2026-12-17T00:00:00Z"
+            }
+        }))
+        .expect("DomainEvent::RunUpdated");
+        let cancelled_run =
+            ThreadStreamItem::Event(conn_contract::OrchestrationV2ThreadStreamItemEvent {
+                kind: lit::Event,
+                sequence: 11,
+                event: run_event,
+            });
+        let rev_before = state.revision;
+        assert!(state.apply(cancelled_run));
+        assert!(
+            state.live_preview("i1").is_none(),
+            "terminal RunUpdated must drop stale live previews"
+        );
+        assert_ne!(state.revision, rev_before);
+
+        // CheckpointRollbackRequested also clears any active preview overlays.
+        assert!(state.apply(preview("replace", "i2", 1, None, None, Some("Rolled back"))));
+        let rollback_event: super::DomainEvent = conn_contract::from_json(serde_json::json!({
+            "id": "ev-12",
+            "threadId": "t1",
+            "occurredAt": "2026-12-17T00:00:02Z",
+            "type": "checkpoint.rollback-requested",
+            "payload": {
+                "scopeId": "scope:t1",
+                "checkpointId": "cp-1",
+                "requestedAt": "2026-12-17T00:00:02Z"
+            }
+        }))
+        .expect("DomainEvent::CheckpointRollbackRequested");
+        let rollback =
+            ThreadStreamItem::Event(conn_contract::OrchestrationV2ThreadStreamItemEvent {
+                kind: lit::Event,
+                sequence: 12,
+                event: rollback_event,
+            });
+        assert!(state.apply(rollback));
+        assert!(state.live_preview("i2").is_none());
     }
 }
 
