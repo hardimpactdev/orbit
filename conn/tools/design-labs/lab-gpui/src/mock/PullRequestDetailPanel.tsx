@@ -300,7 +300,7 @@ function PullRequestRecord({
       )}
       {active === "code" && !sample && <p>File patches are unavailable in this preview.</p>}
       {active === "code" && sample && (
-        <section aria-label="Pull request code">
+        <section className="pr-detail-code-section" aria-label="Pull request code">
           <div className="pr-detail-toolbar">
             <strong>
               {sample.files.length} changed {sample.files.length === 1 ? "file" : "files"}
