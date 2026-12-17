@@ -14,7 +14,7 @@ use orbit_extension::{
 use orbit_proto::{
     conn::{Event, LineDiff, Observation, ReceiptFile, Usage},
     instance_check::{Checked, Commit, MergeRound},
-    rpc::{ModelOption, TaskTurnModel, TaskTurnTarget},
+    rpc::{self, ModelOption, TaskTurnModel, TaskTurnTarget},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1317,13 +1317,15 @@ fn dispatch_inner<'a>(
                 relay::turn(host, task, request_id, agent.target(&work.title), text).await;
             match accepted {
                 Err(error) => {
-                    let message = if conflict_round {
+                    let generic = if conflict_round {
                         "Conn did not acknowledge the conflict round's implementer prompt. Use task:resolve-conflicts to resume it."
                     } else if has_saved_prompt {
                         "Conn did not acknowledge the agent prompt. Use task:start to retry it."
                     } else {
                         "Conn did not acknowledge the interactive follow-up prompt. Replay task:turn with the same request_id and prompt to reconcile it."
                     };
+                    let refused = conn_refusal(&error);
+                    let message = refused.as_deref().unwrap_or(generic);
                     tasks::transaction(async {
                         tracing::warn!(task, code = error.code, "Could not start task agent turn");
                         store::state(agent_id, AgentState::Failed).await?;
@@ -1749,6 +1751,28 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
     store::save(task, &workflow).await
 }
 
+/// The longest Conn Server refusal text shown, in UTF-8 bytes, counted before the code is added.
+const MAX_CONN_REFUSAL: usize = 512;
+
+/// The `turn_failed` attention message for the Conn Server's model or effort refusal: its short
+/// code (`model_refused` or `effort_refused`), one space and its text, unchanged. Only the exact
+/// [`rpc::TASK_MODEL_REFUSED`] and [`rpc::TASK_EFFORT_REFUSED`] codes qualify, and only with one
+/// nonblank printable line of at most [`MAX_CONN_REFUSAL`] bytes. `None` keeps the generic message.
+fn conn_refusal(error: &Refusal) -> Option<String> {
+    let code = match error.code {
+        rpc::TASK_MODEL_REFUSED => "model_refused",
+        rpc::TASK_EFFORT_REFUSED => "effort_refused",
+        _ => return None,
+    };
+    let text = error.message.as_str();
+    let safe = text.len() <= MAX_CONN_REFUSAL
+        && !text.trim().is_empty()
+        && !text
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
+    safe.then(|| format!("{code} {text}"))
+}
+
 async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult<()> {
     let (state, message) = match reason {
         AttentionReason::AgentQuestion => (
@@ -1950,6 +1974,23 @@ pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPull
             "The checked commit has no approved review receipt.",
         )),
     }
+}
+
+/// Whether task `task`'s workflow only waits on its open pull request (`task/park-and-wake`): its step is the approval
+/// of a commit that is the published pull request's head, so no agent turn is queued, sent or unsettled and no check
+/// runs; no publication step is in flight; and no fix-up round waits to start. An approval held before publication is
+/// not published, so it does not count. Called with the task lock.
+pub(crate) async fn waits_on_pull_request(task: i64) -> HostResult<bool> {
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(false);
+    };
+    let Step::Approved(commit) = &workflow.step else {
+        return Ok(false);
+    };
+    if workflow.publish_operation.is_some() || workflow.interactive.is_some() {
+        return Ok(false);
+    }
+    Ok(publish::already_published(task, commit).await? && !feedback::pending(task).await?)
 }
 
 /// The approval a top-level task's workflow holds, as `task:request-changes` and its read see it.
@@ -2168,6 +2209,8 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
     for task in &waking {
         wake::start(*task);
     }
+    // Each open task that only waits parks once the loop let go of its lock; the Gateway's start does not wait for it.
+    let mut settled = Vec::new();
     for task in store::active_workflows().await? {
         if waking.contains(&task) {
             continue;
@@ -2182,7 +2225,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
         };
         let group = tasks::find(task).await?;
         match recovery(task, &workflow, &group).await? {
-            Recovery::None => {}
+            Recovery::None => settled.push(task),
             Recovery::Dispatch => {
                 tracing::info!(task, "Resending an unacknowledged task agent prompt");
                 // A conflict round's first turn needs its pinned base in the checkout before it goes out.
@@ -2215,6 +2258,9 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                 crate::flag_attention(task, reason, Some(message)).await?;
             }
         }
+    }
+    for task in settled {
+        crate::park::schedule(task);
     }
     Ok(())
 }
@@ -2730,13 +2776,33 @@ async fn plan_interactive_turn(task: &Row, input: &InteractiveTurnInput) -> Host
     }
 }
 
-/// Validates whether `task` can accept `input` as a follow-up interactive turn.
+/// Validates whether `task` can accept `input` as a follow-up interactive turn now. Called with the task lock.
 pub(crate) async fn check_interactive_turn(
+    host: &dyn Host,
     task: &Row,
     input: &InteractiveTurnInput,
 ) -> HostResult<()> {
-    let _ = plan_interactive_turn(task, input).await?;
+    let plan = plan_interactive_turn(task, input).await?;
+    ready_for_turn(host, task.id, &plan).await
+}
+
+/// A follow-up turn's prompt is never stored, so a turn that would send it to a task instance that is not ready is
+/// refused `tasks.instance_waking` once the wake is requested, before anything is recorded or sent: the caller sends
+/// the same turn again when the task instance is awake. A deduplicated turn sends nothing and needs no task instance.
+async fn ready_for_turn(host: &dyn Host, task: i64, plan: &TurnPlan) -> HostResult<()> {
+    if !matches!(plan, TurnPlan::Deduplicated { .. }) && !wake::ready(host, task).await? {
+        return Err(turn_waking());
+    }
     Ok(())
+}
+
+/// [`wake::waking`]'s code for a turn, whose text is dropped and must be sent again: unlike a publication or merge
+/// round, it does not run by itself after the wake.
+fn turn_waking() -> Refusal {
+    Refusal::conflict(
+        "tasks.instance_waking",
+        "The task instance is being woken; nothing was recorded. Send the same turn again once it is awake.",
+    )
 }
 
 /// Executes an interactive follow-up turn under the task lock.
@@ -2747,6 +2813,7 @@ pub(crate) async fn interactive_turn(
 ) -> HostResult<TurnOutcome> {
     let group = tasks::find(task).await?;
     let plan = plan_interactive_turn(&group, &input).await?;
+    ready_for_turn(&**host, task, &plan).await?;
     match plan {
         TurnPlan::Deduplicated {
             agent_id,
@@ -3155,6 +3222,8 @@ pub(crate) async fn interactive_view(task: &Row) -> HostResult<Value> {
         "pending_request_id": pending_request_id,
         "last_run_id": last_run_id,
         "agent": implementer,
+        // Only an authorized task read fills it in, and only for this task's active copy and live private Route.
+        "preview": null,
     }))
 }
 

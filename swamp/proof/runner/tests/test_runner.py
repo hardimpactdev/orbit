@@ -815,6 +815,96 @@ class RunnerExecutionTest(unittest.TestCase):
         self.assertLess(max(pools), min(starts))
 
 
+class ApiExtensionBusyRetryTest(unittest.TestCase):
+    @staticmethod
+    def _reply(status, body=None, text=None, operation=None):
+        return {'status': status, 'headers': {}, 'request_id': None, 'body': body, 'text': text,
+                'secs': 0.01, 'operation': operation, 'operation_error': None}
+
+    def _run(self, fake, step_args):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = runner.Run(fake, None, tmp, target='gateway')
+            run.names['web.id'] = 42
+            slept = []
+            with patch.object(steps.time, 'sleep', side_effect=slept.append):
+                failures = steps.api(run, run.resolve(step_args))
+            return failures, slept, sorted(p.name for p in Path(tmp).glob('api-*.json')), run
+
+    def test_finish_late_turn_default_terminal_transient_and_op_snapshot(self):
+        loaded = spec_module.load(PROOF_ROOT / 'task' / 'finish.cases.yaml', PROOF_ROOT / 'batches.yaml')
+        opted = [s.args for c in loaded.cases for s in spec_module.case_steps(c) if s.args.get('retry_on_extension_busy')]
+        self.assertEqual(len(opted), 1)
+        late = opted[0]
+        self.assertEqual((late['method'], late['path']), ('POST', 'tasks/${web.id}/turns'))
+        busy = self._reply(409, {'error': {'code': 'extension.busy', 'message': 'Another request holds this extension resource.'}})
+        finishing = self._reply(409, {'error': {'code': 'tasks.already_finishing', 'message': 'Already finishing.'}})
+
+        # Default api (no opt-in) does not retry; terminal first attempt does not sleep.
+        fake = FakeFleet(responses=[busy, finishing])
+        failures, slept, evidence, _ = self._run(fake, {k: v for k, v in late.items() if k != 'retry_on_extension_busy'})
+        self.assertEqual((len(fake.api_calls), slept, evidence), (1, [], ['api-1.json']))
+        self.assertIn('extension.busy', failures[0])
+
+        fake = FakeFleet(responses=[finishing])
+        self.assertEqual(self._run(fake, late)[:3], ([], [], ['api-1.json']))
+        self.assertEqual(len(fake.api_calls), 1)
+
+        # Transient busy retries unchanged inputs with short bounded delays and per-attempt evidence.
+        fake = FakeFleet(responses=[busy, busy, finishing])
+        fake.ops = [{'id': 'op-check-1', 'kind': 'tasks.check'}]
+        self.assertEqual(self._run(fake, late)[:3], ([], [0.1, 0.25], ['api-1.json', 'api-2.json', 'api-3.json']))
+        self.assertEqual(len(fake.api_calls), 3)
+        self.assertTrue(all(call == fake.api_calls[0] for call in fake.api_calls))
+
+        # request: none snapshot spans all attempts: an Operation started on a retry fails.
+        fake = FakeFleet()
+        fake.ops = [{'id': 'op-check-1', 'kind': 'tasks.check'}]
+        fake.responses = [busy, lambda _req: (fake.ops.append({'id': 'op-turn-c'}), finishing)[1]]
+        failures, slept, _, _ = self._run(fake, late)
+        self.assertEqual((len(fake.api_calls), slept), (2, [0.1]))
+        self.assertTrue(any('started Operation(s)' in f and 'op-turn-c' in f for f in failures), failures)
+
+    def test_busy_retry_rejects_unexpected_transport_errors_and_exhaustion(self):
+        loaded = spec_module.load(PROOF_ROOT / 'task' / 'finish.cases.yaml', PROOF_ROOT / 'batches.yaml')
+        late = [s.args for c in loaded.cases for s in spec_module.case_steps(c) if s.args.get('retry_on_extension_busy')][0]
+        busy = self._reply(409, {'error': {'code': 'extension.busy', 'message': 'Another request holds this extension resource.'}})
+        finishing = self._reply(409, {'error': {'code': 'tasks.already_finishing', 'message': 'Already finishing.'}})
+        for label, reply in (
+            ('other-409', self._reply(409, {'error': {'code': 'tasks.turn_in_progress', 'message': 'Refused.'}})),
+            ('non-409-busy', self._reply(500, {'error': {'code': 'extension.busy', 'message': 'Refused.'}})),
+            ('unexpected-202', self._reply(202, {'data': {'id': 'op-turn-c'}})),
+            ('busy-with-op', self._reply(409, {'error': {'code': 'extension.busy', 'message': 'busy'}}, operation={'status': 'running'})),
+            ('non-json-409', self._reply(409, None, text='409 conflict')),
+            ('malformed-409', self._reply(409, {'error': {'code': 'extension.busy'}})),
+        ):
+            with self.subTest(case=label):
+                fake = FakeFleet(responses=[reply, finishing])
+                failures, slept, _, _ = self._run(fake, late)
+                self.assertEqual((len(fake.api_calls), slept, bool(failures)), (1, [], True), label)
+
+        fake = FakeFleet(responses=[busy, self._reply(202, {'data': {'id': 'op-turn-c'}}), finishing])
+        failures, slept, _, _ = self._run(fake, late)
+        self.assertEqual((len(fake.api_calls), slept, bool(failures)), (2, [0.1], True))
+
+        def boom(_req):
+            raise fleet_module.FleetError('connection reset')
+
+        fake = FakeFleet(responses=[boom, finishing])
+        with self.assertRaisesRegex(steps.Infra, 'connection reset'):
+            self._run(fake, late)
+        self.assertEqual(len(fake.api_calls), 1)
+
+        # Exhaustion fails after the full bounded schedule (<4s), keeps all evidence, and never saves.
+        fake = FakeFleet(responses=[busy] * 10)
+        failures, slept, evidence, run = self._run(fake, {**late, 'save': {'error.code': 'saved_code'}})
+        self.assertEqual(slept, list(steps.API_BUSY_BACKOFF))
+        self.assertLess(sum(slept), 4.0)
+        self.assertEqual((len(fake.api_calls), len(evidence)), (len(steps.API_BUSY_BACKOFF) + 1,) * 2)
+        self.assertTrue(any('tasks.already_finishing' in f for f in failures), failures)
+        self.assertTrue(any('still HTTP 409 extension.busy after 6 attempts' in f for f in failures), failures)
+        self.assertNotIn('saved_code', run.names)
+
+
 if __name__ == '__main__':
     unittest.main()
 

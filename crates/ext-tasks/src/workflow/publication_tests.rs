@@ -1,0 +1,327 @@
+//! A committed task publication sends one publication hint for its head (`ci.actions_observe`, chart
+//! `docs/flows/ci/actions-observe.mmd`): from automatic scheduling and from `task:complete`, never from a publication
+//! that rolled back or failed, and without changing the publication's outcome. The steps run against the wake tests'
+//! fake Host.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use orbit_extension::task_publication::{TaskPublicationHook, TaskPublished};
+
+use super::*;
+
+const NEWER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+/// The Gateway's publication hook as the test sees it: every hint, in order. While `failing`, the work each hint
+/// starts in the background fails or never ends, as a broken or stalled observer would.
+#[derive(Default)]
+struct Hints {
+    sent: Mutex<Vec<TaskPublished>>,
+    failing: AtomicBool,
+}
+
+impl TaskPublicationHook for Hints {
+    fn published(&self, publication: TaskPublished) {
+        self.sent.lock().unwrap().push(publication);
+        if self.failing.load(Ordering::SeqCst) {
+            laravel::task::spawn(async {
+                Err::<(), _>(Refusal::conflict("github.forbidden", "x"))
+            });
+            laravel::task::spawn(std::future::pending::<()>());
+        }
+    }
+}
+
+/// The wake tests' app with [`Hints`] bound as the publication hook and the Fake opening transactions.
+fn hooked() -> Application {
+    crate::tests::app_with(|services| {
+        services.singleton(|_| async { Ok(Fake::default()) });
+        services.singleton_as(|app| async move {
+            let fake: Arc<Fake> = app.resolve::<Fake>().await?;
+            let host: Arc<dyn Host> = fake;
+            Ok(host)
+        });
+        services.singleton_as(|app| async move {
+            let fake: Arc<Fake> = app.resolve::<Fake>().await?;
+            let transactions: Arc<dyn Transactions> = fake;
+            Ok(transactions)
+        });
+        services.singleton(|_| async { Ok(MergeQueue::default()) });
+        services.singleton_as(|app| async move {
+            let queue: Arc<MergeQueue> = app.resolve::<MergeQueue>().await?;
+            let queue: Arc<dyn TaskMergeQueue> = queue;
+            Ok(queue)
+        });
+        services.singleton(|_| async { Ok(Hints::default()) });
+        services.singleton_as(|app| async move {
+            let hints: Arc<Hints> = app.resolve::<Hints>().await?;
+            let hook: Arc<dyn TaskPublicationHook> = hints;
+            Ok(hook)
+        });
+    })
+}
+
+async fn hints() -> Arc<Hints> {
+    laravel::container::resolve::<Hints>().await.unwrap().into()
+}
+
+async fn merge_queue() -> Arc<MergeQueue> {
+    laravel::container::resolve::<MergeQueue>()
+        .await
+        .unwrap()
+        .into()
+}
+
+fn hint(task: i64, head: &str) -> TaskPublished {
+    TaskPublished {
+        task,
+        repository_id: REPOSITORY_ID,
+        pull_request: 7,
+        head: commit(head),
+    }
+}
+
+/// `group`'s reviewer approved `head` in its agent run `run`, in `pr_when_done` mode, and it is not published yet.
+async fn approve(group: &Row, head: &str, run: &str) {
+    let mut workflow = queue(
+        group,
+        group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(commit(head)),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected the reviewer")
+    };
+    let review: Review = serde_json::from_value(json!({
+        "verdict": "approved",
+        "commit": head,
+        "blocking_findings": [],
+        "title": "Fix checkout",
+        "body": "Describe what changed.",
+    }))
+    .unwrap();
+    store::handoff(group.id, group.id, active.id, run, Receipt::Review(&review))
+        .await
+        .unwrap();
+    workflow.checked_mode = Some(publish::Mode::PrWhenDone);
+    workflow.step = Step::Approved(commit(head));
+    store::save(group.id, &workflow).await.unwrap();
+    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+}
+
+/// Publishes `task` as automatic scheduling does and waits until its background work has ended.
+async fn schedule(fake: &Arc<Fake>, task: i64) {
+    let before = fake.calls().len();
+    publish::schedule(fake.host(), task);
+    for _ in 0..400 {
+        let calls = fake.calls();
+        let tail = &calls[before..];
+        // The schedule ends with a park after a publication, or right after a publication that failed.
+        if tail.contains(&"instance_sleep_frozen")
+            || (tail.contains(&"ready_task_pull_request")
+                && fake.publish_refusal.lock().unwrap().is_some())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Let the publication's last transaction and the hint after it run.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    woken(fake).await;
+}
+
+/// What a publication leaves behind: the Host steps, the task's status and attention, the recorded pull request and
+/// the tasks the merge queue was told about.
+#[derive(Debug, PartialEq)]
+struct Outcome {
+    calls: Vec<&'static str>,
+    status: TaskStatus,
+    attention: Option<AttentionReason>,
+    pull_request: Option<(u64, String)>,
+    merge_queue: Vec<i64>,
+}
+
+async fn outcome(fake: &Fake, task: i64) -> Outcome {
+    let row = tasks::find(task).await.unwrap();
+    Outcome {
+        calls: fake.calls(),
+        status: tasks::status_of(&row).unwrap(),
+        attention: attention(&row),
+        pull_request: publish::pull_request(task)
+            .await
+            .unwrap()
+            .map(|pr| (pr.number, pr.commit.as_str().to_owned())),
+        merge_queue: merge_queue().await.published.lock().unwrap().clone(),
+    }
+}
+
+/// The outcome of publishing `HEAD` by automatic scheduling, with or without a hook bound.
+fn published_outcome(task: i64) -> Outcome {
+    Outcome {
+        calls: vec![
+            "export_task_branch",
+            "push_task_branch",
+            "ready_task_pull_request",
+            "instance_sleep_frozen",
+        ],
+        status: TaskStatus::WaitingForReview,
+        attention: None,
+        pull_request: Some((7, HEAD.to_owned())),
+        merge_queue: vec![task],
+    }
+}
+
+#[laravel::test(app = hooked)]
+async fn automatic_publication_requests_one_refresh_for_the_published_head(_app: Application) {
+    let group = task_with_instance().await;
+    approve(&group, HEAD, "run-1").await;
+    let fake = fake("awake").await;
+
+    schedule(&fake, group.id).await;
+
+    assert_eq!(*hints().await.sent.lock().unwrap(), [hint(group.id, HEAD)]);
+    assert_eq!(outcome(&fake, group.id).await, published_outcome(group.id));
+}
+
+#[laravel::test(app = hooked)]
+async fn task_complete_requests_one_refresh_for_the_published_head(_app: Application) {
+    let group = task_with_instance().await;
+    approve(&group, HEAD, "run-1").await;
+    let fake = fake("awake").await;
+
+    lifecycle::end(fake.host(), group.id, lifecycle::End::Complete)
+        .await
+        .unwrap();
+    woken(&fake).await;
+
+    assert_eq!(*hints().await.sent.lock().unwrap(), [hint(group.id, HEAD)]);
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Completed);
+    assert!(
+        publish::already_published(group.id, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        fake.calls(),
+        [
+            "export_task_branch",
+            "push_task_branch",
+            "ready_task_pull_request",
+            "instance_destroy"
+        ]
+    );
+}
+
+#[laravel::test(app = hooked)]
+async fn a_rolled_back_publication_requests_no_refresh(_app: Application) {
+    let group = task_with_instance().await;
+    approve(&group, HEAD, "run-1").await;
+    let fake = fake("awake").await;
+    *fake.rollback_publication.lock().unwrap() = true;
+
+    let refused = publish::release(&fake.host(), group.id).await.unwrap_err();
+    assert_eq!(refused.code, "internal", "{refused:?}");
+
+    assert!(hints().await.sent.lock().unwrap().is_empty());
+    assert!(publish::pull_request(group.id).await.unwrap().is_none());
+    // The pull request reached GitHub, but nothing counts as published.
+    assert_eq!(
+        fake.calls(),
+        [
+            "export_task_branch",
+            "push_task_branch",
+            "ready_task_pull_request"
+        ]
+    );
+}
+
+#[laravel::test(app = hooked)]
+async fn a_failed_publication_requests_no_refresh(_app: Application) {
+    let group = task_with_instance().await;
+    approve(&group, HEAD, "run-1").await;
+    let fake = fake("awake").await;
+    *fake.publish_refusal.lock().unwrap() = Some(Refusal::conflict(
+        "tasks.pull_request_unowned",
+        "The pull request is outside the task's GitHub App publication.",
+    ));
+
+    schedule(&fake, group.id).await;
+
+    assert!(hints().await.sent.lock().unwrap().is_empty());
+    assert!(publish::pull_request(group.id).await.unwrap().is_none());
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::PublishFailed));
+}
+
+#[laravel::test(app = hooked)]
+async fn an_observer_failure_leaves_the_publication_successful(_app: Application) {
+    let group = task_with_instance().await;
+    approve(&group, HEAD, "run-1").await;
+    let fake = fake("awake").await;
+    hints().await.failing.store(true, Ordering::SeqCst);
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        publish::release(&fake.host(), group.id),
+    )
+    .await
+    .expect("the publication does not wait for the observer")
+    .unwrap();
+
+    assert_eq!(*hints().await.sent.lock().unwrap(), [hint(group.id, HEAD)]);
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), None);
+    assert_eq!(
+        tasks::status_of(&task).unwrap(),
+        TaskStatus::WaitingForReview
+    );
+    assert!(
+        publish::already_published(group.id, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+}
+
+#[laravel::test(app = hooked)]
+async fn a_republication_with_a_newer_head_requests_the_new_head(_app: Application) {
+    let group = task_with_instance().await;
+    approve(&group, HEAD, "run-1").await;
+    let fake = fake("awake").await;
+    publish::release(&fake.host(), group.id).await.unwrap();
+
+    approve(&group, NEWER, "run-2").await;
+    publish::release(&fake.host(), group.id).await.unwrap();
+
+    assert_eq!(
+        *hints().await.sent.lock().unwrap(),
+        [hint(group.id, HEAD), hint(group.id, NEWER)]
+    );
+    // The newer publication replaces the task's pull request record, as before.
+    let stored = publish::pull_request(group.id).await.unwrap().unwrap();
+    assert_eq!((stored.number, stored.commit), (7, commit(NEWER)));
+}
+
+#[laravel::test(app = hooked)]
+async fn task_status_and_merge_behaviour_with_the_hook_bound(_app: Application) {
+    let group = task_with_instance().await;
+    approve(&group, HEAD, "run-1").await;
+    let fake = fake("awake").await;
+    schedule(&fake, group.id).await;
+    assert_eq!(outcome(&fake, group.id).await, published_outcome(group.id));
+}
+
+/// The same publication without a hook bound, as before publication hints: the outcome is identical.
+#[laravel::test(app = app)]
+async fn task_status_and_merge_behaviour_without_a_hook(_app: Application) {
+    let group = task_with_instance().await;
+    approve(&group, HEAD, "run-1").await;
+    let fake = fake("awake").await;
+    schedule(&fake, group.id).await;
+    assert_eq!(outcome(&fake, group.id).await, published_outcome(group.id));
+}

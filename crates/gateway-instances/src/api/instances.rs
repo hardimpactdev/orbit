@@ -15,7 +15,7 @@ mod logs;
 mod mailpit;
 pub mod node_services;
 pub mod power;
-pub use power::wake_for_task;
+pub use power::{sleep_for_task, wake_for_task};
 mod production;
 mod promote;
 mod rename;
@@ -861,10 +861,7 @@ fn nested_ready(state: &AppState, node: &db::Node) -> ApiResult<()> {
         .node_states
         .fresh(&node.name, Utc::now())
         .ok_or_else(|| unavailable("it has no fresh state report"))?;
-    let app_dev = report.roles.get("app-dev");
-    let applied = report.role_settings.as_deref() == Some(node.settings.digest().as_str())
-        && app_dev.is_some_and(|r| r.applied.as_deref() == Some(r.planned.as_str()));
-    if applied {
+    if orbit_gateway_core::converge::settings_applied(&report, node) {
         Ok(())
     } else {
         Err(unavailable(
@@ -1099,6 +1096,12 @@ pub async fn clone_restricted(
     }
     // A macOS runner clones its typed VMPal template on its own node; no default, seed or Linux role is involved.
     if let Some(runner) = clone.runner {
+        if clone.preview {
+            return Err(ApiError::validation(
+                "runner",
+                "a macOS runner takes no Linux preview",
+            ));
+        }
         let request = Create {
             project: project.slug,
             node: runner.node.clone(),
@@ -1115,6 +1118,11 @@ pub async fn clone_restricted(
         };
         return create_instance(state, request, Some(clone.files)).await;
     }
+    // The preview is the copy's own private Route under the configured suffix, named after its reserved name, so no
+    // caller picks a public or foreign domain and every retry asks for the same one.
+    let domain = clone
+        .preview
+        .then(|| format!("{}.{}", clone.name, state.domain_suffix));
     let request = Create {
         project: project.slug,
         // Resolved atomically inside `create_instance`'s transaction.
@@ -1122,7 +1130,7 @@ pub async fn clone_restricted(
         name: clone.name,
         branch: None,
         root: None,
-        domain: None,
+        domain,
         seed_archive: None,
         databases: Vec::new(),
         php_version: None,

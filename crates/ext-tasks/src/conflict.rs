@@ -487,7 +487,7 @@ async fn start(
     let admitted = round.clone();
     let admit: orbit_extension::AdmitOperation = Box::new(move |operation: Uuid| {
         Box::pin(async move {
-            tasks::transaction(async {
+            let duplicate = tasks::transaction(async {
                 let inserted = store::sql(
                     "INSERT INTO task_conflict_rounds (task_id, pull_request, head, base, base_branch, operation_id,
                          source, request_id, created_at)
@@ -507,14 +507,21 @@ async fn start(
                 .await
                 .map_err(database_error)?;
                 if inserted.rows_affected() == 0 {
-                    return Err(refuse(
-                        "tasks.merge_round_unavailable",
-                        "This head and base already had a conflict round.",
-                    ));
+                    return Ok(true);
                 }
-                workflow::begin_merge_round(task, implementer, admitted, request_id, &text).await
+                workflow::begin_merge_round(task, implementer, admitted, request_id, &text).await?;
+                Ok(false)
             })
-            .await
+            .await?;
+            if duplicate {
+                // The base was already tried: the task only waits again, once the caller lets go of the task lock.
+                crate::park::schedule(task);
+                return Err(refuse(
+                    "tasks.merge_round_unavailable",
+                    "This head and base already had a conflict round.",
+                ));
+            }
+            Ok(())
         })
     });
     let worker = Arc::clone(&host);

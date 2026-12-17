@@ -1296,6 +1296,7 @@ class GatewayInventorySelection(unittest.TestCase):
         for path in ("contracts/gateway_inventory.py", "contracts/test_gateway_inventory.py",
                      "contracts/gateway-inventory/inventory.json", "contracts/gateway-inventory/callers.json",
                      "contracts/gateway-inventory/callers.py", "contracts/gateway-inventory/test_callers.py",
+                     "contracts/gateway-inventory/test_production_hub.py",
                      "contracts/check-gateway-api.sh", "contracts/check-gateway-negative.sh",
                      "contracts/check-gateway-lib.sh", surfaces.CATALOGUE_EXPORT, f"{api}/tests/release-2214.txt"):
             with self.subTest(path):

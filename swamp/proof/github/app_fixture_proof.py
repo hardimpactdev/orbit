@@ -3,7 +3,7 @@
 
 Runs inside a clone's inner `gateway` container, next to the Gateway, with the standard library only. It serves
 recorded GitHub REST answers on 127.0.0.1:18787 and drives the Gateway's HTTP API through register, callback, show,
-sync, the signed webhook, destroy and adopt. The Gateway must run with ORBIT_GITHUB_API_URL=http://127.0.0.1:18787
+sync, the signed webhook and its Actions observation hint, destroy and adopt. The Gateway must run with ORBIT_GITHUB_API_URL=http://127.0.0.1:18787
 (the clone is disposable; never point a real Gateway at this). No request reaches github.com.
 
     python3 app_fixture_proof.py --key test_app_key.pem [--api http://10.232.2.11:8080] [--env /etc/orbit/gateway.env]
@@ -38,6 +38,12 @@ FIXTURE_PORT = 18787
 
 HITS: dict[str, int] = {}
 JWT_ISSUERS: list[str] = []
+# The head SHAs Actions observation read by `head_sha`, in order.
+HEAD_READS: list[str] = []
+
+# The observed source: hardimpactdev/orbit through its installation (ci/actions-observe).
+SOURCE_REPOSITORY = 1486801149
+SOURCE_INSTALLATION = 164772419
 
 
 def app_answer() -> dict:
@@ -80,8 +86,12 @@ def fixture_handler(pem: str):
             return str(json.loads(base64.urlsafe_b64decode(claims)).get("iss"))
 
         def do_GET(self):
-            path = self.path.split("?")[0]
+            path, _, query = self.path.partition("?")
             HITS[path] = HITS.get(path, 0) + 1
+            if path == f"/repositories/{SOURCE_REPOSITORY}/actions/runs":
+                params = urllib.parse.parse_qs(query)
+                HEAD_READS.extend(params.get("head_sha", []))
+                return self.answer(200, {"total_count": 0, "workflow_runs": []})
             if path == "/app":
                 JWT_ISSUERS.append(self.jwt_issuer() or "")
                 return self.answer(200, app_answer())
@@ -96,6 +106,14 @@ def fixture_handler(pem: str):
             if path == "/app-manifests/fixture-code/conversions":
                 body = dict(app_answer(), pem=pem, webhook_secret=WEBHOOK_SECRET)
                 return self.answer(201, body)
+            if path == f"/app/installations/{SOURCE_INSTALLATION}/access_tokens":
+                expires = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 59 * 60))
+                return self.answer(201, {
+                    "token": "ghs_fixture_observer", "expires_at": expires,
+                    "permissions": {"actions": "read", "metadata": "read"},
+                    "repository_selection": "selected",
+                    "repositories": [{"id": SOURCE_REPOSITORY, "full_name": "hardimpactdev/orbit"}],
+                })
             self.answer(404, {"message": "Not Found"})
 
     return Handler
@@ -184,6 +202,61 @@ def env_value(path: str, name: str) -> str:
             if line.startswith(f"{name}="):
                 return line.split("=", 1)[1].strip().strip("'\"")
     raise SystemExit(f"{name} is not in {path}")
+
+
+def head_read(sha: str, timeout: float = 15.0) -> bool:
+    """Whether Actions observation reads `sha` by head within `timeout`; the hint is served as soon as it arrives."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if sha in HEAD_READS:
+            return True
+        time.sleep(0.2)
+    return sha in HEAD_READS
+
+
+def prove_actions_hint(peer: Gateway, gw: Gateway) -> None:
+    """A handled signed check_run or push hints Actions observation to read its head; the reply stays as before."""
+    st, before, _, _ = gw.call("GET", "github/app")
+    head = "c" * 40
+    check_run = json.dumps({
+        "action": "created",
+        "repository": {"id": SOURCE_REPOSITORY, "full_name": "orbit-proof/unregistered-repository"},
+        "check_run": {"name": "CI", "head_sha": head, "check_suite": {"head_branch": "main"}},
+    }).encode()
+    unsigned = {"X-GitHub-Event": "check_run", "X-GitHub-Delivery": "proof-hint-unsigned"}
+    st, body, _, _ = peer.call("POST", "github/webhook", raw=check_run, headers=unsigned)
+    check("an unsigned check_run is refused", st == 401 and body["error"]["code"] == "github.signature_invalid")
+    check("an unsigned check_run sends no hint", not head_read(head, timeout=3), str(HEAD_READS))
+
+    headers = {"X-GitHub-Event": "check_run", "X-Hub-Signature-256": sign(check_run),
+               "X-GitHub-Delivery": "proof-hint-check-run"}
+    st, body, _, _ = peer.call("POST", "github/webhook", raw=check_run, headers=headers)
+    check("a signed check_run keeps its reply",
+          st == 202 and body["data"] == {"event": "check_run", "handled": "ignored"}, str(body))
+    check("a signed check_run hints a read of exactly its head", head_read(head), str(HEAD_READS))
+    reads = len(HEAD_READS)
+    st, body, _, _ = peer.call("POST", "github/webhook", raw=check_run, headers=headers)
+    check("a duplicate check_run is answered as before",
+          st == 200 and body["data"] == {"event": "check_run", "handled": "duplicate"}, str(body))
+    time.sleep(3)
+    check("a duplicate check_run sends no hint", len(HEAD_READS) == reads, str(HEAD_READS))
+
+    pushed = "d" * 40
+    push = json.dumps({
+        "repository": {"id": SOURCE_REPOSITORY, "full_name": "orbit-proof/unregistered-repository"},
+        "ref": "refs/heads/proof", "after": pushed,
+    }).encode()
+    st, body, _, _ = peer.call("POST", "github/webhook", raw=push, headers={
+        "X-GitHub-Event": "push", "X-Hub-Signature-256": sign(push), "X-GitHub-Delivery": "proof-hint-push"})
+    check("a signed push keeps its reply", st == 202 and body["data"] == {"event": "push", "handled": "ignored"},
+          str(body))
+    check("a signed push hints a read of its new head", head_read(pushed), str(HEAD_READS))
+
+    st, after, _, _ = gw.call("GET", "github/app")
+    for field in ("webhook_events_ok", "missing_events", "events"):
+        check(f"the hint leaves github:app:show {field} unchanged", after["data"][field] == before["data"][field])
+    sources = [s for s in after["data"]["actions_observation"] if s["repository_id"] == SOURCE_REPOSITORY]
+    check("github:app:show reports the hinted source", len(sources) == 1, str(after["data"]["actions_observation"]))
 
 
 def main() -> int:
@@ -278,6 +351,8 @@ def main() -> int:
     st, body, _, _ = peer.call("POST", "github/webhook", raw=push, headers=headers)
     check("an ignored signed push records its delivery GUID",
           st == 200 and body["data"] == {"event": "push", "handled": "duplicate"}, str(body))
+
+    prove_actions_hint(peer, gw)
 
     # Stored encrypted.
     con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)

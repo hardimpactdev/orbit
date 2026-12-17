@@ -1595,3 +1595,45 @@ async fn each_approval_gets_a_new_identifier_and_a_correction_stays_held(_app: A
     assert!(held.held);
     assert_eq!(held.approval_id.as_deref(), Some(second.as_str()));
 }
+
+/// Only the exact coded Conn Server refusal with a safe text becomes `<short code> <text>`; every
+/// other turn failure keeps the generic message.
+#[test]
+fn only_a_safe_coded_conn_refusal_names_its_cause() {
+    let text = "The Conn Server does not accept the task's model.";
+    let refusal = |code: &'static str, message: &str| Refusal::new(502, code, message);
+    assert_eq!(
+        conn_refusal(&refusal(rpc::TASK_MODEL_REFUSED, text)).as_deref(),
+        Some(format!("model_refused {text}").as_str())
+    );
+    assert_eq!(
+        conn_refusal(&refusal(rpc::TASK_EFFORT_REFUSED, text)).as_deref(),
+        Some(format!("effort_refused {text}").as_str())
+    );
+    // The bound counts the Conn Server's text alone, before the code is added.
+    let at_bound = format!("{}ü", "a".repeat(510));
+    assert_eq!(at_bound.len(), 512);
+    assert_eq!(
+        conn_refusal(&refusal(rpc::TASK_EFFORT_REFUSED, &at_bound)),
+        Some(format!("effort_refused {at_bound}"))
+    );
+
+    for (code, message) in [
+        (rpc::TASK_MODEL_REFUSED, format!("{}ü", "a".repeat(511))),
+        (rpc::TASK_MODEL_REFUSED, "a".repeat(513)),
+        (rpc::TASK_MODEL_REFUSED, String::new()),
+        (rpc::TASK_MODEL_REFUSED, " \t ".into()),
+        (rpc::TASK_MODEL_REFUSED, format!("{text}\r\nmore")),
+        (rpc::TASK_EFFORT_REFUSED, format!("{text}\u{1b}[0m")),
+        (rpc::TASK_EFFORT_REFUSED, format!("{text}\u{2029}")),
+        ("conn.prompt_failed", format!("tasks.model_refused: {text}")),
+        ("conn.prompt_failed", text.into()),
+        ("tasks.instance_unavailable", text.into()),
+    ] {
+        assert_eq!(
+            conn_refusal(&refusal(code, &message)),
+            None,
+            "{code} {message:?}"
+        );
+    }
+}

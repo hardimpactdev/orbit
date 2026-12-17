@@ -1358,3 +1358,123 @@ async fn a_scheduled_pass_removes_attempts_finished_over_thirty_days_ago_and_kee
     );
     assert_eq!(h.source().await.last_reconciled_at, Some(late));
 }
+
+/// The head reads sent so far.
+fn head_reads(h: &Harness) -> usize {
+    h.sent().iter().filter(|r| r.contains("head_sha=")).count()
+}
+
+#[laravel::test(app = testing)]
+async fn a_head_with_no_jobs_yet_is_retried_on_the_bounded_schedule_then_left_to_the_scheduled_pass()
+ {
+    let h = Harness::new(Limits::default()).await;
+    let start = h.now();
+    // A publication hint for a head GitHub has no run for yet.
+    h.observer.refresh(REPOSITORY, Some(SHA));
+    h.observer.serve_requests(&h.api).await;
+    assert_eq!(head_reads(&h), 1);
+    assert_eq!(h.observer.next_retry(), Some(start + HEAD_RETRIES[0]));
+
+    // Nothing is read before a retry is due.
+    h.advance_to(start + HEAD_RETRIES[0] - TimeDelta::seconds(1));
+    h.observer.serve_requests(&h.api).await;
+    assert_eq!(head_reads(&h), 1);
+
+    // Each retry reads the head once, counted from the first read: 30 seconds, 2 minutes, 10 minutes.
+    for (i, after) in HEAD_RETRIES.iter().enumerate() {
+        h.advance_to(start + *after);
+        h.observer.serve_requests(&h.api).await;
+        assert_eq!(head_reads(&h), i + 2, "retry {i}");
+        assert_eq!(
+            h.observer.next_retry(),
+            HEAD_RETRIES.get(i + 1).map(|next| start + *next)
+        );
+    }
+
+    // Then the head is left to the scheduled pass: no further head read, and nothing is stored for it.
+    h.advance_to(start + TimeDelta::hours(1));
+    h.observer.serve_requests(&h.api).await;
+    assert_eq!(head_reads(&h), 4);
+    assert_eq!(stored_attempts().await, 0);
+    let tick = h.sent().len();
+    h.tick().await;
+    assert_eq!(
+        h.sent()[tick..]
+            .iter()
+            .filter(|r| r.contains("head_sha="))
+            .count(),
+        0
+    );
+}
+
+#[laravel::test(app = testing)]
+async fn a_head_whose_jobs_appear_ends_its_retries() {
+    let h = Harness::new(Limits::default()).await;
+    let start = h.now();
+    h.observer.refresh(REPOSITORY, Some(SHA));
+    h.observer.serve_requests(&h.api).await;
+    assert_eq!(h.observer.next_retry(), Some(start + HEAD_RETRIES[0]));
+
+    // GitHub reports the jobs before the first retry.
+    h.world()
+        .put(97, 1, attempt("queued", vec![job(970, "queued")]));
+    h.advance_to(start + HEAD_RETRIES[0]);
+    h.observer.serve_requests(&h.api).await;
+    assert_eq!(head_reads(&h), 2);
+    assert_eq!(h.observer.next_retry(), None);
+    assert_eq!(
+        store::jobs(REPOSITORY, 97, 1).await.unwrap(),
+        vec![stored_job(
+            970,
+            store::Status::Queued,
+            None,
+            None,
+            start + HEAD_RETRIES[0]
+        )]
+    );
+}
+
+#[laravel::test(app = testing)]
+async fn a_failed_retry_read_still_counts_so_retries_stay_bounded() {
+    let h = Harness::new(Limits::default()).await;
+    let start = h.now();
+    h.observer.refresh(REPOSITORY, Some(SHA));
+    h.observer.serve_requests(&h.api).await;
+    for after in HEAD_RETRIES {
+        h.world().fault("head_sha=", client::response().status(502));
+        h.advance_to(start + after);
+        h.observer.serve_requests(&h.api).await;
+    }
+    assert_eq!(head_reads(&h), 4);
+    assert_eq!(h.observer.next_retry(), None);
+}
+
+#[laravel::test(app = testing)]
+async fn a_newer_head_is_refreshed_and_the_older_heads_records_are_kept() {
+    const NEWER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+    let h = Harness::new(Limits::default()).await;
+    h.world()
+        .put(98, 1, attempt("queued", vec![job(980, "queued")]));
+    h.observer.refresh(REPOSITORY, Some(SHA));
+    h.observer.serve_requests(&h.api).await;
+    let older = store::jobs(REPOSITORY, 98, 1).await.unwrap();
+    assert_eq!(older.len(), 1);
+
+    // The task republishes a newer head: that head is read, and the older head's records stay.
+    h.observer.refresh(REPOSITORY, Some(NEWER));
+    assert!(h.observer.wants(REPOSITORY, NEWER));
+    h.observer.serve_requests(&h.api).await;
+    assert!(
+        h.sent()
+            .iter()
+            .any(|r| r.contains(&format!("head_sha={NEWER}")))
+    );
+    assert_eq!(store::jobs(REPOSITORY, 98, 1).await.unwrap(), older);
+    assert_eq!(
+        store::attempt(REPOSITORY, 98, 1)
+            .await
+            .unwrap()
+            .map(|a| a.head_sha),
+        Some(SHA.to_owned())
+    );
+}

@@ -536,7 +536,7 @@ jobs:
           node-version: 24
       - run: python3 flows/check.py
       - run: python3 -m unittest discover -s flows
-      - run: node --test flows/render_test.mjs
+      - run: node --test flows/render_test.mjs ../tools/sequence-diagram/test/conn-site.test.mjs
       - run: npm install --global mint@4.3.153
       - run: python3 flows/build.py --check
       - run: mint validate
@@ -637,7 +637,7 @@ jobs:
           python3 -I contracts/gateway-inventory/callers.py check
           python3 -I contracts/gateway_inventory.py check --require-callers | tee -a "$GITHUB_STEP_SUMMARY"
           python3 -I tools/ci-plan/gate_names.py check | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py
+          python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py contracts/gateway-inventory/test_production_hub.py
 
   conn-gpui:
     name: Conn core and GPUI

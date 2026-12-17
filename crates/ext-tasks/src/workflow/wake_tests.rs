@@ -2,6 +2,7 @@
 //! whose task instance refuses each step while it sleeps, as the Gateway's do.
 
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -14,11 +15,11 @@ use orbit_extension::{
     ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialTarget,
     DockerProcess, ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess,
     GitHubRunner, Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts,
-    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
-    RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts, Secret, StartProcess,
-    TaskPullRequest, Transactions,
+    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
+    PublishedPullRequest, Refusal, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
+    Secret, StartProcess, TaskPullRequest, Transactions,
     live::PendingEvent,
-    task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback},
+    task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback, TaskMergeQueue},
     testing::TestTransactions,
 };
 use orbit_proto::instance_check::{Checked, Commit, MergeRound};
@@ -31,6 +32,8 @@ const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
 const NAME: &str = "task-1-copy";
 const INSTANCE: i64 = 41;
+/// GitHub's ID for the task's repository.
+const REPOSITORY_ID: i64 = 1_486_801_149;
 
 /// A Host whose one task instance sleeps or is awake. Each step that needs the task instance refuses while it sleeps.
 #[derive(Default)]
@@ -42,8 +45,43 @@ struct Fake {
     gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The error the next wake fails with; `None` wakes the task instance.
     wake_error: Mutex<Option<String>>,
+    /// The code a freeze-only sleep refuses with; `None` puts the task instance to sleep.
+    sleep_refusal: Mutex<Option<&'static str>>,
+    /// While set, a freeze-only sleep waits for it, as one the node is still carrying out.
+    sleep_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// A freeze-only sleep's Operation runs and holds the task instance.
+    parking: Mutex<bool>,
+    /// How many task locks are held now, and whether one was held while a freeze-only sleep ran on the node.
+    task_locks: Arc<std::sync::atomic::AtomicUsize>,
+    locked_during_sleep: Mutex<bool>,
     calls: Mutex<Vec<&'static str>>,
+    /// The prompt of each agent turn sent, in order.
+    prompts: Mutex<Vec<String>>,
+    /// How the Conn Server refuses the next agent turns, while set.
+    turn_refusal: Mutex<Option<Refusal>>,
+    /// The `wake:{task}` locks, held as the Gateway holds them: by the wake's Operation until it ends.
+    wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     operations: Mutex<Vec<Run>>,
+    /// How GitHub refuses the next pull request publications, while set.
+    publish_refusal: Mutex<Option<Refusal>>,
+    /// While set, a transaction that leaves a task publication recorded rolls back, as a failed commit would.
+    rollback_publication: Mutex<bool>,
+}
+
+/// A task lock the Fake counts while it is held; it does not exclude anyone.
+struct TaskLock(Arc<std::sync::atomic::AtomicUsize>);
+
+impl TaskLock {
+    fn held(locks: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        locks.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(locks)
+    }
+}
+
+impl Drop for TaskLock {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// An internal Operation and its job, which runs on its own as the Gateway's do.
@@ -117,11 +155,29 @@ impl Fake {
 }
 
 impl Transactions for Fake {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests without a Gateway have no lock map to mark"
+    )]
     fn transaction<'a>(
         &'a self,
         work: BoxFuture<'a, laravel::Result<()>>,
     ) -> BoxFuture<'a, laravel::Result<()>> {
-        TestTransactions.transaction(work)
+        if !*self.rollback_publication.lock().unwrap() {
+            return TestTransactions.transaction(work);
+        }
+        Box::pin(laravel::db::transaction(async move |_| {
+            work.await?;
+            let recorded = laravel::db::default_connection()?
+                .query("SELECT count(*) FROM task_publications")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+            if recorded > 0 {
+                return Err(laravel::Error::msg("the publication did not commit"));
+            }
+            Ok(())
+        }))
     }
 }
 
@@ -135,7 +191,8 @@ impl Host for Fake {
     }
 
     fn nats(&self) -> HostResult<async_nats::Client> {
-        unreachable!("nats")
+        // Only the end of a task asks, to tell the node agents; it logs the refusal and carries on.
+        Err(Refusal::new(503, "nats.unavailable", "No NATS here."))
     }
 
     fn node_http_address(&self) -> Option<std::net::SocketAddr> {
@@ -180,7 +237,22 @@ impl Host for Fake {
     }
 
     fn node<'a>(&'a self, name: &'a str) -> BoxFuture<'a, HostResult<Option<NodeFacts>>> {
-        unreachable!("node")
+        let name = name.to_owned();
+        Box::pin(async move {
+            Ok(Some(NodeFacts {
+                name,
+                platform: "linux".into(),
+                online: true,
+                private_address: None,
+                wireguard_peer: false,
+                wireguard_address: None,
+                serves_routes: false,
+                roles: vec!["app-dev".into()],
+                max_concurrent_vms: 2,
+                task_instances: Some(true),
+                task_slots: None,
+            }))
+        })
     }
 
     fn conn_environment_access<'a>(
@@ -214,7 +286,17 @@ impl Host for Fake {
     }
 
     fn project_by_id(&self, id: i64) -> BoxFuture<'_, HostResult<Option<ProjectFacts>>> {
-        unreachable!("project_by_id")
+        Box::pin(async move {
+            Ok(Some(ProjectFacts {
+                id,
+                slug: "p".into(),
+                name: "p".into(),
+                repository_url: None,
+                github_repository: Some("acme/shop".into()),
+                default_branch: Some("main".into()),
+                serves_web: false,
+            }))
+        })
     }
 
     fn github_queue_access(&self, project: i64) -> BoxFuture<'_, HostResult<GitHubQueueAccess>> {
@@ -288,7 +370,11 @@ impl Host for Fake {
     ) -> BoxFuture<'_, HostResult<AcceptedTaskTurn>> {
         Box::pin(async move {
             self.awake("conn.instance_unavailable")?;
+            self.prompts.lock().unwrap().push(call.prompt.clone());
             let turn = self.called("task_turn");
+            if let Some(refusal) = self.turn_refusal.lock().unwrap().clone() {
+                return Err(refusal);
+            }
             Ok(AcceptedTaskTurn {
                 environment_id: "env".into(),
                 thread_id: format!("thread-{}", call.request_id),
@@ -367,13 +453,19 @@ impl Host for Fake {
         &self,
         _instance: i64,
         review: ReviewedPullRequest,
-    ) -> BoxFuture<'_, HostResult<TaskPullRequest>> {
+    ) -> BoxFuture<'_, HostResult<PublishedPullRequest>> {
         Box::pin(async move {
             self.called("ready_task_pull_request");
-            Ok(TaskPullRequest {
-                number: 7,
-                url: "https://github.com/acme/shop/pull/7".into(),
-                commit: review.commit,
+            if let Some(refusal) = self.publish_refusal.lock().unwrap().clone() {
+                return Err(refusal);
+            }
+            Ok(PublishedPullRequest {
+                pull_request: TaskPullRequest {
+                    number: 7,
+                    url: "https://github.com/acme/shop/pull/7".into(),
+                    commit: review.commit,
+                },
+                repository_id: Some(REPOSITORY_ID),
             })
         })
     }
@@ -394,7 +486,10 @@ impl Host for Fake {
     }
 
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
-        unreachable!("instance_destroy")
+        Box::pin(async move {
+            self.called("instance_destroy");
+            Ok(None)
+        })
     }
 
     fn instance_wake(&self, _id: i64) -> BoxFuture<'_, HostResult<()>> {
@@ -403,6 +498,11 @@ impl Host for Fake {
             let gate = self.gate.lock().unwrap().clone();
             if let Some(gate) = gate {
                 gate.notified().await;
+            }
+            // The wake waits for a park's sleep Operation to end, as core's waits for any Operation that holds the
+            // task instance.
+            while *self.parking.lock().unwrap() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
             }
             // The wake waits for a running sleep to end: then the task instance sleeps.
             if std::mem::take(&mut *self.sleeping.lock().unwrap()) {
@@ -413,6 +513,42 @@ impl Host for Fake {
             }
             *self.power.lock().unwrap() = "awake";
             Ok(())
+        })
+    }
+
+    fn instance_sleep_frozen(&self, _id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        Box::pin(async move {
+            self.called("instance_sleep_frozen");
+            if self.power() != "awake" {
+                return Ok(None);
+            }
+            // The Operation holds the task instance from its record on; the power reads awake until it ends.
+            *self.sleeping.lock().unwrap() = true;
+            *self.parking.lock().unwrap() = true;
+            let gate = self.sleep_gate.lock().unwrap().clone();
+            let refusal = *self.sleep_refusal.lock().unwrap();
+            let locks = Arc::clone(&self.task_locks);
+            let job = async move {
+                if let Some(gate) = gate {
+                    gate.notified().await;
+                }
+                let fake = laravel::container::resolve::<Fake>().await.unwrap();
+                if locks.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+                    *fake.locked_during_sleep.lock().unwrap() = true;
+                }
+                if refusal.is_none() {
+                    *fake.power.lock().unwrap() = "asleep";
+                }
+                *fake.sleeping.lock().unwrap() = false;
+                *fake.parking.lock().unwrap() = false;
+                match refusal {
+                    Some(code) => Err(Refusal::conflict(code, "The task instance stays awake.")),
+                    None => Ok(()),
+                }
+            };
+            self.start_internal_operation("instance.sleep", HostLock::new(()), Box::pin(job))
+                .await
+                .map(Some)
         })
     }
 
@@ -520,7 +656,15 @@ impl Host for Fake {
         lock: HostLock,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
-        unreachable!("start_operation_with_output")
+        // `task:complete` and `task:cancel` run here; their job runs as an internal Operation's would.
+        let job: BoxFuture<'static, HostResult<()>> =
+            Box::pin(async move { job.await.map(|_| ()) });
+        Box::pin(async move {
+            self.start_internal_operation(kind, lock, job).await?;
+            Ok(axum::response::IntoResponse::into_response(
+                axum::http::StatusCode::ACCEPTED,
+            ))
+        })
     }
 
     fn start_admitted_operation(
@@ -530,7 +674,11 @@ impl Host for Fake {
         admit: AdmitOperation,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
-        unreachable!("start_admitted_operation")
+        Box::pin(async move {
+            let id = Uuid::new_v4();
+            admit(id).await?;
+            self.start_operation_with_output(kind, lock, job).await
+        })
     }
 
     fn accepted_operation(
@@ -543,9 +691,15 @@ impl Host for Fake {
     fn start_internal_operation(
         &self,
         kind: &'static str,
-        _lock: HostLock,
+        lock: HostLock,
         job: BoxFuture<'static, HostResult<()>>,
     ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        // The Operation holds its lock until its job ends.
+        let job = Box::pin(async move {
+            let result = job.await;
+            drop(lock);
+            result
+        });
         Box::pin(async move {
             let facts = OperationFacts {
                 id: Uuid::new_v4(),
@@ -595,9 +749,25 @@ impl Host for Fake {
     fn lock<'a>(
         &'a self,
         _extension: &'static str,
-        _key: &str,
+        key: &str,
     ) -> BoxFuture<'a, HostResult<HostLock>> {
-        Box::pin(async { Ok(HostLock::new(())) })
+        // Only a task's wake lock is real here: one wake runs per task at a time.
+        let wake = key.starts_with("wake:").then(|| {
+            Arc::clone(
+                self.wake_locks
+                    .lock()
+                    .unwrap()
+                    .entry(key.to_owned())
+                    .or_default(),
+            )
+        });
+        let locks = Arc::clone(&self.task_locks);
+        Box::pin(async move {
+            Ok(match wake {
+                Some(lock) => HostLock::new(lock.lock_owned().await),
+                None => HostLock::new(TaskLock::held(locks)),
+            })
+        })
     }
 
     fn extension_enabled<'a>(&'a self, _slug: &'a str) -> BoxFuture<'a, HostResult<bool>> {
@@ -613,7 +783,63 @@ impl Host for Fake {
     }
 }
 
-/// The test database with one [`Fake`] bound as the Gateway's Host, so live events and the steps both reach it.
+/// The merge queue as Factory runs it for a published task.
+#[derive(Default)]
+struct MergeQueue {
+    /// The live pull request `conflict_pull` answers with, if a test sets one.
+    live: Mutex<Option<orbit_extension::task_merge::LivePullRequest>>,
+    /// Each task the queue was told was published, in order.
+    published: Mutex<Vec<i64>>,
+}
+
+impl TaskMergeQueue for MergeQueue {
+    fn github_event(
+        &self,
+        _project: i64,
+        _event: orbit_extension::task_merge::MergeEvent,
+    ) -> BoxFuture<'_, HostResult<usize>> {
+        unreachable!("github_event")
+    }
+
+    fn task_published(&self, task: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.published.lock().unwrap().push(task);
+            Ok(())
+        })
+    }
+
+    fn conflict_pull(
+        &self,
+        _project: i64,
+        _number: u64,
+    ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::LivePullRequest>> {
+        Box::pin(async move {
+            self.live
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| Refusal::new(503, "github.unavailable", "No live pull request."))
+        })
+    }
+
+    fn withdraw(&self, _project: i64, _number: u64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn start(&self, _task: i64, _pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("start")
+    }
+
+    fn start_dependency_merge(
+        &self,
+        _tasks: Vec<i64>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("start_dependency_merge")
+    }
+}
+
+/// The test database with one [`Fake`] bound as the Gateway's Host, so live events and the steps both reach it, and a
+/// [`MergeQueue`] that starts no round until a test gives it one.
 fn app() -> Application {
     crate::tests::app_with(|services| {
         services.singleton(|_| async { Ok(Fake::default()) });
@@ -621,6 +847,12 @@ fn app() -> Application {
             let fake: Arc<Fake> = app.resolve::<Fake>().await?;
             let host: Arc<dyn Host> = fake;
             Ok(host)
+        });
+        services.singleton(|_| async { Ok(MergeQueue::default()) });
+        services.singleton_as(|app| async move {
+            let queue: Arc<MergeQueue> = app.resolve::<MergeQueue>().await?;
+            let queue: Arc<dyn TaskMergeQueue> = queue;
+            Ok(queue)
         });
     })
 }
@@ -982,11 +1214,13 @@ async fn a_merge_round_wakes_before_it_fetches_the_base(_app: Application) {
     assert_eq!(fake.calls(), Vec::<&str>::new());
     woken(&fake).await;
 
+    // The wake resumes the recorded round before parking is looked at, so the woken task instance stays awake for it.
     assert_eq!(
         fake.calls()[..3],
         ["instance_wake", "prepare_task_merge", "task_turn"]
     );
     assert!(crate::conflict::prepared(group.id, &round).await.unwrap());
+    assert_eq!(fake.power(), "awake");
 }
 
 #[laravel::test(app = app)]
@@ -1054,7 +1288,9 @@ async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Applicatio
             "instance_wake",
             "export_task_branch",
             "push_task_branch",
-            "ready_task_pull_request"
+            "ready_task_pull_request",
+            // The republished task only waits again: it parks.
+            "instance_sleep_frozen"
         ]
     );
     assert!(
@@ -1063,6 +1299,7 @@ async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Applicatio
             .unwrap()
     );
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert_eq!(fake.power(), "asleep");
 }
 
 #[laravel::test(app = app)]
@@ -1191,3 +1428,260 @@ async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases
     assert_eq!(workflow.review.count, REVIEW_LIMIT);
     assert!(turn_accepted(&workflow));
 }
+
+/// An interactive task on its task instance with its first turn queued, as `task:start` leaves it.
+async fn interactive_started() -> Row {
+    tasks_store::sql(
+        "INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')",
+    )
+    .unwrap()
+    .statement()
+    .await
+    .unwrap();
+    let id = tasks_store::insert(
+        &tasks_store::New {
+            project_id: 1,
+            parent: None,
+            title: "Edit the page",
+            brief: "Add the proof markers",
+            status: "running",
+            deliverables: None,
+            issue: None,
+            pr_mode: None,
+            runner: None,
+            mode: Some(crate::model::TaskMode::Interactive),
+            ready_at: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tasks_store::reserve_instance(id, NAME).await.unwrap();
+    tasks_store::provisioned(id, INSTANCE, Utc::now())
+        .await
+        .unwrap();
+    assert!(prepare_start(id).await.unwrap());
+    tasks::find(id).await.unwrap()
+}
+
+/// An interactive task idle on its task instance after its first turn, as `task:turn` finds it.
+async fn interactive_idle() -> Row {
+    let id = interactive_started().await.id;
+    let mut workflow = store::workflow(id).await.unwrap().unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected the first turn")
+    };
+    workflow.step = Step::InteractiveIdle {
+        agent_id: active.id,
+        candidate: None,
+    };
+    store::save(id, &workflow).await.unwrap();
+    tasks::find(id).await.unwrap()
+}
+
+fn edit(request_id: Uuid) -> InteractiveTurnInput {
+    InteractiveTurnInput {
+        prompt: "PROOF-EDIT-B: add marker B.".into(),
+        request_id: Some(request_id),
+    }
+}
+
+/// No turn was recorded: the task is still idle and no request was taken.
+async fn no_turn_recorded(task: i64) {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    assert!(matches!(workflow.step, Step::InteractiveIdle { .. }));
+    assert!(workflow.interactive.unwrap().last_request.is_none());
+}
+
+#[laravel::test(app = app)]
+async fn an_interactive_turn_to_a_sleeping_task_instance_is_refused_waking_and_its_replay_runs(
+    _app: Application,
+) {
+    let group = interactive_idle().await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let request = Uuid::new_v4();
+
+    // task:turn's check refuses before its Operation: the wake is requested, nothing is recorded or sent.
+    let refused = check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (refused.status, refused.code),
+        (409, "tasks.instance_waking")
+    );
+    // The caller must send the turn again: nothing says it runs by itself after the wake.
+    assert!(refused.message.contains("Send the same turn again"));
+    assert!(!refused.message.contains("runs once it is awake"));
+    no_turn_recorded(group.id).await;
+    // The turn's Operation refuses the same way, should the task instance fall asleep after the check.
+    let refused = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "tasks.instance_waking");
+    no_turn_recorded(group.id).await;
+
+    gate.notify_one();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    no_turn_recorded(group.id).await;
+
+    // The replay of the same turn runs and carries its text.
+    let group = tasks::find(group.id).await.unwrap();
+    check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap();
+    let outcome = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert_eq!(outcome.request_id, request);
+    assert_eq!(outcome.run_id.as_deref(), Some("run-1"));
+    assert!(!outcome.deduplicated);
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].starts_with("PROOF-EDIT-B: add marker B."));
+}
+
+#[laravel::test(app = app)]
+async fn two_interactive_turns_during_one_wake_cause_one_wake(_app: Application) {
+    let group = interactive_idle().await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let request = Uuid::new_v4();
+
+    let first = check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(first.code, "tasks.instance_waking");
+    // The node is still carrying out that wake when the caller sends the turn again.
+    for _ in 0..400 {
+        if fake.calls().contains(&"instance_wake") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    let second = check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(second.code, "tasks.instance_waking");
+    no_turn_recorded(group.id).await;
+
+    gate.notify_one();
+    woken(&fake).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    assert_eq!(
+        fake.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run| run.facts.kind == wake::KIND)
+            .count(),
+        1
+    );
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+    no_turn_recorded(group.id).await;
+}
+
+#[laravel::test(app = app)]
+async fn an_interactive_turn_to_an_awake_task_instance_is_sent_without_a_wake(_app: Application) {
+    let group = interactive_idle().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let request = Uuid::new_v4();
+
+    check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap();
+    let outcome = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert_eq!(outcome.run_id.as_deref(), Some("run-1"));
+    assert_eq!(fake.calls(), ["task_turn"]);
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+}
+
+#[laravel::test(app = app)]
+async fn a_replayed_interactive_turn_that_was_sent_needs_no_wake(_app: Application) {
+    let group = interactive_idle().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let request = Uuid::new_v4();
+    interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+
+    // Deduplicated: it sends nothing, so a sleeping task instance neither refuses nor wakes for it.
+    *fake.power.lock().unwrap() = "asleep";
+    let group = tasks::find(group.id).await.unwrap();
+    check_interactive_turn(&*host, &group, &edit(request))
+        .await
+        .unwrap();
+    let outcome = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert!(outcome.deduplicated);
+    assert_eq!(fake.calls(), ["task_turn"]);
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+}
+
+/// #304 on an interactive task: the Conn Server refuses the first turn for its model. The start still ends with the
+/// task running on its task instance, the refusal is the task's `turn_failed` message, the interactive phase is
+/// `dispatch_failed` with the first turn kept, and `task:start` resends it.
+#[laravel::test(app = app)]
+async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and_start_resends_it(
+    _app: Application,
+) {
+    const TEXT: &str = "The Conn Server cannot run the task's model on its provider instance.";
+    let group = interactive_started().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    *fake.turn_refusal.lock().unwrap() = Some(Refusal::new(
+        502,
+        orbit_proto::rpc::TASK_MODEL_REFUSED,
+        TEXT,
+    ));
+
+    start(&host, group.id).await.unwrap();
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::TurnFailed));
+    assert_eq!(
+        task.attention.as_ref().unwrap().message.as_deref(),
+        Some(format!("model_refused {TEXT}").as_str())
+    );
+    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Running);
+    assert_eq!(
+        interactive_view(&task).await.unwrap()["phase"],
+        "dispatch_failed"
+    );
+    assert!(turn_pending(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+    assert_eq!(fake.calls(), ["task_turn"]);
+
+    // The Conn Server takes it now: task:start resends the same first turn, and the task is working.
+    *fake.turn_refusal.lock().unwrap() = None;
+    start(&host, group.id).await.unwrap();
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), None);
+    assert_eq!(interactive_view(&task).await.unwrap()["phase"], "working");
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+    assert_eq!(fake.calls(), ["task_turn", "task_turn"]);
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert_eq!(prompts[0], prompts[1]);
+}
+
+#[path = "park_tests.rs"]
+mod park_tests;
+
+#[path = "publication_tests.rs"]
+mod publication_tests;

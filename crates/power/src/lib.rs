@@ -30,6 +30,18 @@ const READER_BOUND: Duration = Duration::from_secs(10);
 pub const READERS_BUSY: &str = "instance.restore_readers_busy";
 /// The refusal of a discard whose target is not stopped.
 pub const DISCARD_FAILED: &str = "instance.power_discard_failed";
+/// The refusal of a freeze-only sleep ([`Power::sleep_frozen`]) whose memory does not fit in swap: the container was
+/// thawed again and runs as before.
+pub const SLEEP_WOULD_STOP: &str = "instance.sleep_would_stop";
+
+/// What a sleep does with a development container whose memory does not fit in swap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhenFull {
+    /// Stop it: its running processes end.
+    Stop,
+    /// Thaw it and refuse with [`SLEEP_WOULD_STOP`], so it keeps running.
+    Refuse,
+}
 
 /// The container needs recovery after an interrupted sleep.
 #[derive(Debug)]
@@ -261,8 +273,31 @@ impl Power {
         self.sleep_with(&self.incus, id, operation)
     }
 
+    /// Sleep that only ever freezes: a container whose memory does not fit in swap is thawed again and the sleep refuses
+    /// with [`SLEEP_WOULD_STOP`], where [`Power::sleep`] would stop it. A stopped container is refused as inactive.
+    ///
+    /// # Errors
+    /// As [`Power::sleep`], and [`SLEEP_WOULD_STOP`] when the memory does not fit.
+    pub fn sleep_frozen(&self, id: &str, operation: &str) -> io::Result<Receipt> {
+        self.sleep_frozen_with(&self.incus, id, operation)
+    }
+
     fn sleep_with(&self, api: &dyn Api, id: &str, operation: &str) -> io::Result<Receipt> {
-        let result = self.capture_sleep(api, id, operation);
+        self.sleep_when_full(api, id, operation, WhenFull::Stop)
+    }
+
+    fn sleep_frozen_with(&self, api: &dyn Api, id: &str, operation: &str) -> io::Result<Receipt> {
+        self.sleep_when_full(api, id, operation, WhenFull::Refuse)
+    }
+
+    fn sleep_when_full(
+        &self,
+        api: &dyn Api,
+        id: &str,
+        operation: &str,
+        full: WhenFull,
+    ) -> io::Result<Receipt> {
+        let result = self.capture_sleep(api, id, operation, full);
         if result.is_err() && self.has_frozen_limits(api, id) {
             return Err(io::Error::other(IncompleteSleep));
         }
@@ -466,7 +501,13 @@ impl Power {
                 .any(|l| l == "frozen 1"))
     }
 
-    fn capture_sleep(&self, api: &dyn Api, id: &str, operation: &str) -> io::Result<Receipt> {
+    fn capture_sleep(
+        &self,
+        api: &dyn Api,
+        id: &str,
+        operation: &str,
+        full: WhenFull,
+    ) -> io::Result<Receipt> {
         if !valid_id(id) {
             return Err(invalid("unknown_target"));
         }
@@ -476,7 +517,7 @@ impl Power {
         let base = self.state.join(id);
         private_dir(&base)?;
         if instance.status == "stopped" {
-            if is_live_release(id) {
+            if is_live_release(id) || full == WhenFull::Refuse {
                 return Err(invalid("instance.container_inactive"));
             }
             self.discard(id)?;
@@ -523,7 +564,7 @@ impl Power {
             .count();
         let mut sleep = "frozen";
         if anon > RESIDUAL_ANON {
-            self.swap_full(api, id, &instance, &base, &identity)?;
+            self.swap_full(api, id, &instance, &base, &identity, full)?;
             sleep = "stopped";
         }
         let receipt = Receipt {
@@ -623,6 +664,7 @@ impl Power {
         instance: &Instance,
         base: &Path,
         identity: &Identity,
+        full: WhenFull,
     ) -> io::Result<()> {
         let root = self.cgroups.join(&identity.cgroup);
         // Never prefetch while swap is full. A nested fleet must retain its /run state.
@@ -639,6 +681,10 @@ impl Power {
         self.close_limits(base, identity)?;
         if is_live_release(id) {
             return Err(invalid("instance.container_freeze_failed"));
+        }
+        // A freeze-only sleep leaves the thawed container running, as a live release's does.
+        if full == WhenFull::Refuse {
+            return Err(invalid(SLEEP_WOULD_STOP));
         }
         api.change(instance, "stop")?;
         // Incus can answer a stop that did not stop this container; never discard the state of a live guest.

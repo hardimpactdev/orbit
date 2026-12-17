@@ -1049,3 +1049,121 @@ async fn two_feedback_deliveries_during_a_wake_are_both_recorded_and_run_in_orde
     })
     .await;
 }
+
+/// [`waking_node_order`], with a node that freezes a parked task instance.
+fn parking_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_SLEEP_FROZEN => Ok(json!({"sleep": "frozen", "plan": "ready"})),
+        _ => waking_node_order(kind, params),
+    }
+}
+
+/// The Gateway's start parks the waiting task, and the node holds its freeze-only sleep until the test releases it.
+async fn park_held(s: &TestState, instance: i64) {
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
+    crate::extensions::reconcile_runtime("tasks").await;
+    agent.wait_for_held_receipt().await;
+    assert_eq!(
+        instances::get(instance).await.unwrap().unwrap().power,
+        instances::power::AWAKE
+    );
+}
+
+#[tokio::test]
+async fn feedback_and_green_ci_during_a_park_are_answered_and_the_round_runs_after_the_sleep() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), parking_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = feedback_task(&s, &github).await;
+        park_held(&s, instance).await;
+
+        // Like GitHub, each delivery gives up when the Gateway does not answer in time; the park holds no task lock.
+        let patient = Duration::from_secs(3);
+        let fix = fix_comment(70, &format!("/fix {REQUEST} During the park."));
+        let answered =
+            tokio::time::timeout(patient, deliver(&s, "issue_comment", &fix, true)).await;
+        assert_eq!(
+            answered.expect("the /fix delivery was answered").0,
+            StatusCode::ACCEPTED
+        );
+        let green = completed_check("check_run", 61, HEAD);
+        let (status, body) = tokio::time::timeout(patient, deliver(&s, "check_run", &green, true))
+            .await
+            .expect("the check_run delivery was answered");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        // Acted on in order: the green head does not merge while the round the comment opened is pending.
+        assert_eq!(body["data"]["handled"], "ignored", "{body}");
+        assert!(operations("tasks.pr_merge").await.is_empty());
+        // task:start is not refused for a held task lock either.
+        let (_, started) = call(
+            &s,
+            Method::POST,
+            &format!("/api/v1/tasks/{task}/start"),
+            None,
+        )
+        .await;
+        assert_ne!(started["error"]["code"], "extension.busy", "{started}");
+
+        // The sleep ends; the round's wake waits for it, wakes the task instance, and sends the round's turn.
+        s.bus.release_held();
+        let turns = turns_after_the_round(&s, task).await;
+        assert_eq!(turns.len(), 1, "{turns:?}");
+        assert!(
+            turns[0].params["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("During the park.")
+        );
+        let work = subtasks(&s, task).await;
+        assert_eq!(work.len(), 1, "{work:?}");
+        assert_eq!(work[0]["status"], "running");
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["attention"], Value::Null, "{shown}");
+        assert_eq!(shown["data"]["hub"]["power"], "awake", "{shown}");
+        // Working again, not parked: one sleep, then one wake.
+        let agent = s.bus.agent().unwrap();
+        let power: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|run| {
+                matches!(
+                    run.kind.as_str(),
+                    action::INSTANCE_SLEEP_FROZEN | action::INSTANCE_WAKE
+                )
+            })
+            .map(|run| run.kind)
+            .collect();
+        assert_eq!(
+            power,
+            [action::INSTANCE_SLEEP_FROZEN, action::INSTANCE_WAKE]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn task_cancel_during_a_park_is_admitted_at_once() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), parking_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = feedback_task(&s, &github).await;
+        park_held(&s, instance).await;
+        let (status, body) = tokio::time::timeout(
+            Duration::from_secs(3),
+            call(
+                &s,
+                Method::POST,
+                &format!("/api/v1/tasks/{task}/cancel"),
+                None,
+            ),
+        )
+        .await
+        .expect("task:cancel was answered");
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        s.bus.release_held();
+    })
+    .await;
+}

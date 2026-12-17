@@ -1,5 +1,7 @@
 # Tasks extension `task:start` (`tasks.provision`): a start requested while the Project's default refreshes its seed
 # waits on the task record without holding a lock, and resumes with the same reserved copy once the deploy succeeds.
+# An interactive task of a web Project starts on a restricted Linux copy with a private preview, placed, counted and
+# queued by core exactly like every other Linux task copy; the start names no node.
 #
 # The review round guard (`review_limit`) is proven here only as its published contract: the served API document names
 # the reason, and a task the guard never stopped shows no attention and still refuses `task:request-changes`. Not
@@ -8,6 +10,29 @@
 # more round or a new implementer turn after the refusal's `check_failed`, the per-subtask and per-fixup counts, an
 # interactive task counting only after `task:finish`, and the count kept across a nudge, a reload and a restart are
 # proven by the Tasks workflow tests in crates/ext-tasks/src/workflow/review_guard_tests.rs.
+#
+# Parking (`task/park-and-wake`) is proven here only where no agent loop is needed: a flagged `running` task never parks,
+# so its task instance is still awake when the operator puts it to sleep. Not proven here, for the same reason as the
+# review loop: a published task parking on its own, re-parking after a round, the freeze-only sleep refusing a container
+# whose memory does not fit in swap (`instance.sleep_would_stop`), and a lagging node agent refusing it
+# (`action.unknown`). Those are proven by crates/ext-tasks/src/workflow/park_tests.rs, the gateway-instances test
+# `a_task_sleep_only_freezes_and_a_refusal_leaves_the_instance_awake`, the agent's dispatch tests and the power crate's
+# freeze-only tests; the slot a park frees is proven by the Gateway test
+# `linux_task_parked_task_instance_frees_its_slot_for_a_queued_start`. A park holds no task lock while the node freezes
+# the task instance (`feedback_and_green_ci_during_a_park_are_answered_and_the_round_runs_after_the_sleep`,
+# `task_cancel_during_a_park_is_admitted_at_once`), and a Gateway restart resumes its sleep
+# (`a_restart_during_a_task_sleep_resumes_it_and_keeps_the_instance_held`).
+#
+# The Conn Server's model or effort refusal (`model_refused`, `effort_refused`; see docs/api/task/start.mdx, "When the
+# Conn Server refuses the model") is proven here only as its published contract: `turn_failed` stays the attention
+# reason and neither the task nor its attention gains a field. Provisioning is not proof of either refusal: the cases
+# above stop at the task's own copy, and a first turn their clone cannot hand off proves nothing about why it failed.
+# The live refusal is `pending` below, because no public input chooses a task's model or effort and a fan-out clone has
+# no Conn Server provider instance that refuses one. Until it runs, these tests hold the refusal: the Station's marker in
+# conn/apps/server/crates/conn-mcp (tools/task_refusal.rs, tests/threads_handoff.rs, tests/thread_send.rs), orbit-agent's
+# relay, bounds, old peers and lost acknowledgements in crates/agent/tests/conn_relay.rs, the Gateway's exact-code mapping
+# in crates/ext-tasks/src/workflow/tests.rs, and a refused launch, a refused first send, the resent turn, redaction and the
+# generic fallback in crates/gateway/src/api/tasks_interactive_tests.rs.
 command: task:start
 chart: task/start
 target: gateway
@@ -26,7 +51,7 @@ cases:
       - "a repeated start is admitted (no lock held) and keeps waiting"
       - "an untouched todo task is never started"
       - "after the default's deploy succeeds, the task-bound resume clones the reserved name: the task's own record shows its Instance and no wait"
-      - "provisioning is proved without the implementer's provider: the task is running on its own copy; a failed first turn shows as turn_failed and is not counted as success"
+      - "provisioning is proved without the implementer's provider: the task is running on its own copy; a first turn that fails shows as turn_failed, is not counted as success and proves no model or effort refusal"
     summary: >-
       Hold the default's deploy by pausing the app-dev agent, start a todo task and see it wait, release the agent,
       and wait on the task itself until its start resumed into its own copy.
@@ -119,7 +144,7 @@ cases:
                   - {path: data.name, contains: "task-${waiting.id}-"}
                   - {path: data.status, equals: active}
           # Provisioning only. The implementer's first turn needs a provider the clone may not have; a failed turn
-          # shows as turn_failed and is not counted as a successful implementation.
+          # shows as turn_failed and is not counted as a successful implementation, nor as a model or effort refusal.
           - api:
               method: GET
               path: "tasks/${waiting.id}"
@@ -235,6 +260,7 @@ cases:
   # default. The start that a Gateway restart cuts off between core's succeeded create and the task's binding cannot be
   # driven through the public API; the Gateway regression in crates/gateway/src/api/tasks_extension_tests.rs holds that
   # replay. The waiting-start cases above stay the control for a requested start with no created copy.
+
   - id: requested-start-retains-allocated-copy
     batch: enrolled-nodes
     exclusive: true
@@ -360,7 +386,16 @@ cases:
               expect:
                 status: 200
                 json:
-                  - {path: data.0.input.instance_id, equals: "${staged}"}
+                  - {path: data.0.id, not_null: true}
+          # A list row carries no `input`: read the whole Operation to see which Instance it created.
+          - api:
+              method: GET
+              path: "operations/${staged_create}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.kind, equals: instance.create}
+                  - {path: data.input.instance_id, equals: "${staged}"}
           - api:
               method: POST
               path: "instances/${staged}/promote"
@@ -628,6 +663,7 @@ cases:
     timeout: 7200
     covers:
       - "once the first turn failed (the model upstream refuses) and the task is flagged, nothing automatic reaches the task instance, so the operator's sleep stays until task:start"
+      - "a flagged running task never parks: its task instance is still awake when the operator puts it to sleep"
       - "a running task whose task instance an operator put to sleep is accepted by task:start, which records a wake request and answers without waiting; the wake runs as its own Operation and resends the turn after it"
       - "the wake is an instance.wake Operation on the task instance, and the task instance is awake afterwards"
       - "the start's Operation succeeds and the task stays running: nothing failed against the sleeping task instance"
@@ -695,6 +731,14 @@ cases:
                 status: 200
                 json:
                   - {path: data.needs_attention, equals: true}
+          # Not parked: the task is flagged and not waiting for review, so Orbit left its task instance awake.
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.power, equals: awake}
           - api:
               method: POST
               path: "instances/${copy}/sleep"
@@ -729,17 +773,33 @@ cases:
                   - {path: status, equals: succeeded}
                   - {path: result.instance_id, equals: "${copy}"}
         expect:
-          # The start answers before the wake ends: the wake runs in its own Operation.
+          # The start answers before the wake ends: the wake runs in its own Operation. A list row carries no `input`,
+          # so wait for the newest wake to succeed, then read it whole to see that it woke the task instance.
           - api:
               method: GET
               path: operations
               query: {kind: instance.wake, limit: 1}
               until_seconds: 900
+              save: {data.0.id: wake}
               expect:
                 status: 200
                 json:
-                  - {path: data.0.input.instance_id, equals: "${copy}"}
                   - {path: data.0.status, equals: succeeded}
+          - api:
+              method: GET
+              path: "operations/${wake}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.kind, equals: instance.wake}
+                  - {path: data.status, equals: succeeded}
+                  - {path: data.input.instance_id, equals: "${copy}"}
+          # Exactly one wake of the task instance in the whole case: the start's.
+          - sqlite_facts:
+              query: >-
+                SELECT COUNT(*) AS n FROM operations WHERE kind = 'instance.wake'
+                AND json_extract(params, '$.instance_id') = ${copy}
+              expect: [{path: rows.0.n, equals: 1}]
           - api:
               method: GET
               path: "instances/${copy}"
@@ -765,6 +825,326 @@ cases:
                 operation: [{path: status, equals: succeeded}]
         expect:
           - api: {method: GET, path: "instances/${copy}", expect: {status: 404}}
+
+  - id: start-admits-interactive-linux-only-for-web-projects
+    batch: enrolled-nodes
+    timeout: 300
+    covers:
+      - "an interactive task of a package Project without a macOS runner is refused 422 tasks.macos_runner_required and reserves nothing"
+      - "a start body naming a destination node is refused 422 validation_failed before any reservation: core alone places a Linux task copy"
+    summary: >-
+      Refuse the interactive and node-naming starts that never reach core placement.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - task_fixture: {as: interactive, project_id: "${proj.id}", title: Proof interactive package, mode: interactive}
+      - task_fixture: {as: automated, project_id: "${proj.id}", title: Proof start naming a node}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${interactive.id}/start"
+              expect: {status: 422, code: tasks.macos_runner_required}
+          - api:
+              method: POST
+              path: "tasks/${automated.id}/start"
+              body: {destination: {node: app-dev}}
+              expect: {status: 422, code: validation_failed}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${interactive.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting, is_null: true}
+          - api:
+              method: GET
+              path: "tasks/${automated.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting, is_null: true}
+
+  - id: interactive-web-start-waits-for-the-default-refresh-and-resumes-with-its-preview
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 1500
+    covers:
+      - "an interactive web start while the default deploys waits with instance.default_seed_in_flight; no copy, Route or preview exists while it waits"
+      - "after the deploy succeeds, the task-bound resume clones the reserved copy on the node core's Linux task placement picks (app-dev, the only opted-in app-dev node) and records its private preview"
+      - "the preview's Route is private, active and the copy's own; its HTTPS URL serves the copy's working tree"
+    summary: >-
+      Opt app-dev into task Instances, hold the default's deploy by pausing the app-dev agent, start an interactive web
+      task and see it wait, release the agent, and wait on the task until its start resumed into its own copy with a
+      working private preview.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture: {as: waiting, project_id: "${proj.id}", title: Proof waiting web start, mode: interactive}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: true, task_slots: 2}
+          expect: {status: 200}
+    stages:
+      - act:
+          - agent_pause: {on: app-dev, paused: true}
+          - api:
+              method: POST
+              path: "instances/${def.id}/deploy"
+              save: {data.id: deploy_op}
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: instance.deploy}
+          - api:
+              method: POST
+              path: "tasks/${waiting.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.task_id, equals: "${waiting.id}"}
+                  - {path: result.waiting.code, equals: instance.default_seed_in_flight}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${waiting.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting.code, equals: instance.default_seed_in_flight}
+                  - {path: data.interactive.preview, is_null: true}
+          - api:
+              method: GET
+              path: instances
+              query: {project: "${proj.slug}"}
+              expect: {status: 200, request: none, json: [{path: data, len: 1}]}
+      - act:
+          - agent_pause: {on: app-dev, paused: false}
+          - api:
+              method: GET
+              path: "operations/${deploy_op}"
+              operation_seconds: 600
+              expect:
+                status: 200
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${waiting.id}"
+              until_seconds: 900
+              save:
+                data.instance_id: copy_id
+                data.interactive.preview.url: preview_url
+              expect:
+                status: 200
+                json:
+                  - {path: data.start_waiting, is_null: true}
+                  - {path: data.instance_id, not_null: true}
+                  - {path: data.interactive.preview.node, equals: app-dev}
+                  - {path: data.interactive.preview.url, matches: "^https://task-${waiting.id}-[0-9a-f-]+\\.[a-z0-9.-]+$"}
+        expect:
+          - api:
+              method: GET
+              path: "instances/${copy_id}"
+              save: {data.container: copy_container}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, contains: "task-${waiting.id}-"}
+                  - {path: data.node, equals: app-dev}
+                  - {path: data.status, equals: active}
+          - api:
+              method: GET
+              path: routes
+              query: {instance: "${copy_id}"}
+              save: {data.0.domain: preview_domain}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.publication, equals: private}
+                  - {path: data.0.status, equals: active}
+                  - {path: data.0.node, equals: app-dev}
+          # A file written into the copy's checkout (not the default's) is what its preview serves.
+          - node_sh:
+              on: app-dev
+              timeout: 90
+              cmd: |
+                test 'https://${preview_domain}' = '${preview_url}' && echo preview-owned
+                incus exec --project orbit-instances '${copy_container}' -- sh -c \
+                  'mkdir -p /srv/workspace/public && echo orbit-proof-copy-only > /srv/workspace/public/orbit-proof.html'
+                curl --fail --silent --show-error --noproxy '*' --max-time 30 \
+                  --cacert /var/lib/orbit/caddy/orbit-ca/root.crt \
+                  --resolve '${preview_domain}:443:127.0.0.1' 'https://${preview_domain}/orbit-proof.html'
+              contains: [preview-owned, orbit-proof-copy-only]
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${waiting.id}/cancel"
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: PATCH
+              path: nodes/app-dev/settings
+              body: {task_instances: null, task_slots: null}
+              expect: {status: 200}
+        expect:
+          - api: {method: GET, path: "instances/${copy_id}", expect: {status: 404}}
+          - api:
+              method: GET
+              path: routes
+              query: {instance: "${copy_id}"}
+              expect: {status: 200, request: none, json: [{path: data, len: 0}]}
+
+  - id: interactive-web-start-counts-against-task-slots-and-waits-in-the-linux-fifo-queue
+    batch: enrolled-nodes
+    exclusive: true
+    timeout: 2400
+    covers:
+      - "an interactive web task's copy counts against the opted-in node's task_slots like any Linux task copy: with app-dev at task_slots 1, the first interactive web start takes the slot and gets its private preview"
+      - "a second interactive web start on the full node waits in the Linux first-in, first-out queue with start_waiting.code instance.task_capacity_reached and position 1; no copy, Route or preview exists while it waits"
+      - "cancelling the first task destroys its copy and withdraws its private preview Route, and the freed slot wakes the queue: the waiting task provisions its own copy on app-dev with its own private preview"
+    summary: >-
+      Opt app-dev in with one task slot, start two interactive web tasks and see the second wait in the Linux FIFO
+      queue, cancel the first and see its copy and preview go and the second resume into its own copy and preview.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture: {as: first, project_id: "${proj.id}", title: Proof web slot holder, mode: interactive}
+      - task_fixture: {as: second, project_id: "${proj.id}", title: Proof web FIFO waiter, mode: interactive}
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: true, task_slots: 1}
+          expect: {status: 200}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${first.id}/start"
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+          # No model upstream is configured, so only the copy and its preview are awaited, not the first turn.
+          - api:
+              method: GET
+              path: "tasks/${first.id}"
+              until_seconds: 900
+              save: {data.instance_id: first_copy}
+              expect:
+                status: 200
+                json:
+                  - {path: data.instance_id, not_null: true}
+                  - {path: data.interactive.preview.node, equals: app-dev}
+                  - {path: data.interactive.preview.url, matches: "^https://task-${first.id}-[0-9a-f-]+\\.[a-z0-9.-]+$"}
+          - api:
+              method: POST
+              path: "tasks/${second.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.task_id, equals: "${second.id}"}
+                  - {path: result.waiting.code, equals: instance.task_capacity_reached}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${second.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: todo}
+                  - {path: data.instance_id, is_null: true}
+                  - {path: data.start_waiting.code, equals: instance.task_capacity_reached}
+                  - {path: data.start_waiting.position, equals: 1}
+                  - {path: data.interactive.preview, is_null: true}
+          - api:
+              method: GET
+              path: routes
+              query: {instance: "${first_copy}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.publication, equals: private}
+                  - {path: data.0.status, equals: active}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${first.id}/cancel"
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: GET
+              path: "tasks/${second.id}"
+              until_seconds: 900
+              save: {data.instance_id: second_copy}
+              expect:
+                status: 200
+                json:
+                  - {path: data.start_waiting, is_null: true}
+                  - {path: data.instance_id, not_null: true}
+                  - {path: data.interactive.preview.node, equals: app-dev}
+                  - {path: data.interactive.preview.url, matches: "^https://task-${second.id}-[0-9a-f-]+\\.[a-z0-9.-]+$"}
+        expect:
+          - api: {method: GET, path: "instances/${first_copy}", expect: {status: 404}}
+          - api:
+              method: GET
+              path: routes
+              query: {instance: "${first_copy}"}
+              expect: {status: 200, request: none, json: [{path: data, len: 0}]}
+          - api:
+              method: GET
+              path: "instances/${second_copy}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.name, contains: "task-${second.id}-"}
+                  - {path: data.node, equals: app-dev}
+                  - {path: data.status, equals: active}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${second.id}/cancel"
+              operation_seconds: 900
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: PATCH
+              path: nodes/app-dev/settings
+              body: {task_instances: null, task_slots: null}
+              expect: {status: 200}
+        expect:
+          - api: {method: GET, path: "instances/${second_copy}", expect: {status: 404}}
+
   - id: start-review-round-guard-contract
     batch: enrolled-nodes
     exclusive: true
@@ -806,3 +1186,131 @@ cases:
             json:
               - {path: data.needs_attention, equals: false}
               - {path: data.attention, is_null: true}
+
+  - id: start-conn-refusal-contract
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "GET /api/v1/openapi.json keeps turn_failed among the TaskAttention reasons, and TaskAttention keeps only reason, message and since"
+      - "the Task schema and the task response gain no task_refusal field"
+      - "a task never started shows needs_attention false and no attention, and reading it starts no Operation"
+      - "published contract only: this case proves neither refusal, which is the pending case start-conn-refusal-shows-reason-and-start-resends"
+    summary: >-
+      Read the served API document for the unchanged turn_failed attention and task shape the Conn Server's refusal
+      relies on, and check that a task outside any first turn carries no attention, with no Operation started.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-conn-refusal}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof Conn refusal contract}
+    act:
+      - api:
+          method: GET
+          path: openapi.json
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: components.schemas.TaskAttention.properties.reason.enum, contains: turn_failed}
+              - {path: components.schemas.TaskAttention.properties, has_keys: [reason, message, since], len: 3}
+              - {path: components.schemas.Task.properties, lacks_keys: [task_refusal]}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: "tasks/${task.id}"
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, lacks_keys: [task_refusal]}
+              - {path: data.needs_attention, equals: false}
+              - {path: data.attention, is_null: true}
+
+  # The live refusal. Both refusal points share this case: which one runs depends only on the task Instance's Conn
+  # Server (a provider instance that cannot run the role profile's model refuses the launch; one that lacks its effort
+  # refuses the first queued send). The title carries a synthetic private marker; it reaches the implementer's prompt
+  # and must never appear in the attention message.
+  - id: start-conn-refusal-shows-reason-and-start-resends
+    batch: enrolled-nodes
+    exclusive: true
+    pending: "not run: needs a task Instance whose Conn Server has a provider instance that refuses the task role profile's model (launch refusal, model_refused) or effort (first queued send refusal, effort_refused). No public task, Project or task:start input chooses the model or effort (role profiles are out of scope), and a fan-out clone's task Instance has no such provider instance, so this waits for the installed proof (2H). Provisioning alone does not stand in for it. Until then the refusal is held by the Conn Server, orbit-agent and Gateway tests named in this file's header."
+    timeout: 1800
+    covers:
+      - "a refused launch or first queued send fails the turn: the task keeps running on its Instance and needs attention with reason turn_failed"
+      - "the attention message is model_refused or effort_refused, one space and the Conn Server's text unchanged, the same in task:show and task:list"
+      - "the attention message carries no part of the task's title or prompt (synthetic private marker)"
+      - "a repeated task:start resends the turn on the same Instance and, refused again, shows the same message"
+    summary: >-
+      Start a task whose Conn Server refuses its model or effort, see turn_failed with the short code and the Conn
+      Server's text in show and list without the private marker, then start it again and see the same Instance and message.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, type: laravel-package, repository_url: "https://github.com/laravel/prompts.git", default_branch: main, root: "."}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      - task_fixture: {as: refused, project_id: "${proj.id}", title: Proof refusal PROOF-PRIVATE-7f3c19}
+    stages:
+      # Reads in this case carry no `request: none`: a running task's workflow may start Operations of its own.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${refused.id}/start"
+              operation_seconds: 900
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+          - api:
+              method: GET
+              path: "tasks/${refused.id}"
+              until_seconds: 900
+              save: {data.instance_id: task_instance, data.attention.message: refusal}
+              expect:
+                status: 200
+                json:
+                  - {path: data.attention.reason, equals: turn_failed}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${refused.id}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.instance_id, not_null: true}
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: turn_failed}
+                  - {path: data.attention.message, matches: "^(model_refused|effort_refused) [^\\s][^\\x00-\\x1f\\x7f]*$"}
+                  - {path: data.attention.message, not_contains: PROOF-PRIVATE-7f3c19}
+                  - {path: data, lacks_keys: [task_refusal]}
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}"}
+              expect:
+                status: 200
+                json:
+                  - {path: data, len: 1}
+                  - {path: data.0.attention.reason, equals: turn_failed}
+                  - {path: data.0.attention.message, equals: "${refusal}"}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${refused.id}/start"
+              operation_seconds: 900
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${refused.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.instance_id, equals: "${task_instance}"}
+                  - {path: data.attention.reason, equals: turn_failed}
+                  - {path: data.attention.message, equals: "${refusal}"}

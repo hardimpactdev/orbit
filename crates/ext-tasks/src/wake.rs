@@ -160,6 +160,14 @@ async fn wake(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
             "The merge queue could not look at the woken task"
         );
     }
+    // A wake whose step turned out to have nothing left to do, or that the merge queue did not use, parks again.
+    if waiting && let Err(error) = crate::park::consider(host, task).await {
+        tracing::warn!(
+            task,
+            code = error.code,
+            "Could not look at parking the woken task"
+        );
+    }
     Ok(())
 }
 

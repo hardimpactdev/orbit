@@ -201,7 +201,7 @@ pub trait Resources: Send + Sync + 'static {
         &self,
         id: i64,
         review: orbit_extension::ReviewedPullRequest,
-    ) -> BoxFuture<'_, HostResult<orbit_extension::TaskPullRequest>>;
+    ) -> BoxFuture<'_, HostResult<orbit_extension::PublishedPullRequest>>;
 
     fn instance_clone(
         &self,
@@ -211,6 +211,8 @@ pub trait Resources: Send + Sync + 'static {
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
 
     fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
+
+    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
 
     fn process_create(&self, process: DockerProcess) -> BoxFuture<'_, HostResult<OperationFacts>>;
 
@@ -739,7 +741,7 @@ impl<S: Resources> Host for GatewayHost<S> {
         &self,
         id: i64,
         review: orbit_extension::ReviewedPullRequest,
-    ) -> BoxFuture<'_, HostResult<orbit_extension::TaskPullRequest>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::PublishedPullRequest>> {
         self.resources.ready_task_pull_request(id, review)
     }
 
@@ -772,6 +774,10 @@ impl<S: Resources> Host for GatewayHost<S> {
 
     fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>> {
         self.resources.instance_wake(id)
+    }
+
+    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
+        self.resources.instance_sleep_frozen(id)
     }
 
     fn process<'a>(

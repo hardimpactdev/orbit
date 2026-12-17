@@ -27,15 +27,25 @@ async fn navigation_workspace(
     let Some(files) = state.deps.files.clone() else {
         return Err(Box::new(StatusCode::SERVICE_UNAVAILABLE.into_response()));
     };
-    let Some(root) = Layout::load(state.engine.as_ref())
+    Ok((files, navigation_root(state.engine.as_ref(), thread).await?))
+}
+
+/// The folder navigation reads for `thread`. A thread bound to its own folder is refused
+/// (`409`), never given its project's root.
+async fn navigation_root(
+    engine: Option<&Arc<dyn conn_engine::Engine>>,
+    thread: &str,
+) -> Result<String, Box<Response>> {
+    match Layout::load(engine)
         .await
-        .thread_root(thread)
-    else {
-        return Err(Box::new(
+        .thread_root(thread, "Code navigation")
+    {
+        Ok(Some(root)) => Ok(root),
+        Ok(None) => Err(Box::new(
             (StatusCode::NOT_FOUND, "Thread workspace is unavailable.").into_response(),
-        ));
-    };
-    Ok((files, root))
+        )),
+        Err(message) => Err(Box::new((StatusCode::CONFLICT, message).into_response())),
+    }
 }
 
 pub async fn prepare_php(Json(input): Json<PreparePhpNavigation>) -> Response {
@@ -75,4 +85,37 @@ pub async fn definition(
         .map(Json)
         .map_err(|message| (StatusCode::UNPROCESSABLE_ENTITY, message))
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::methods::folder_binding_fixture::{THREAD, bound};
+
+    async fn body(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// Definitions and PHP warming read no folder for a bound thread: `409`, never the
+    /// project's root, live or archived.
+    #[tokio::test(flavor = "current_thread")]
+    async fn folder_binding_definitions_refuse_a_bound_thread() {
+        for archived in [false, true] {
+            let b = bound(&format!("definitions-{archived}"), archived).await;
+            let engine = b.engine();
+            let Err(response) = navigation_root(Some(&engine), THREAD).await else {
+                panic!("archived={archived}: a bound thread got a navigation root")
+            };
+            let status = response.status();
+            let text = body(*response).await;
+            assert!(
+                status == StatusCode::CONFLICT || (archived && status == StatusCode::NOT_FOUND),
+                "archived={archived}: {status} {text}"
+            );
+            assert!(!text.contains(&b.project), "{text}");
+        }
+    }
 }

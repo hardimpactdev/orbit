@@ -64,6 +64,7 @@ fn linux_agent(fail_first_create: bool, fail_destroy: bool) -> Arc<Agent> {
                 Ok(json!({}))
             }
             action::INSTANCE_SLEEP => Ok(json!({})),
+            action::INSTANCE_SLEEP_FROZEN => Ok(json!({"sleep": "frozen"})),
             action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => Ok(json!({"installed": []})),
             _ => Ok(json!({})),
         }
@@ -601,6 +602,38 @@ async fn linux_task_slots_count_task_instances_never_feature_instances(app: Appl
     idb::set_power(held, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
+    settle_linux_wakeups().await;
+    let copy = wait_task_copy(project, &waiter).await;
+    assert_eq!(copy.node, "beast");
+    let created = wait_create_for(&s, copy.id).await;
+    assert_eq!(created["status"], "succeeded", "{created}");
+    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+}
+
+/// Parking a waiting task (`task/park-and-wake`) puts its task instance to sleep through the Host's freeze-only sleep:
+/// the sleep frees its slot, and a start queued for that slot is admitted at once.
+#[laravel::test(app = linux_app)]
+async fn linux_task_parked_task_instance_frees_its_slot_for_a_queued_start(app: Application) {
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    let default_id = add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+    let parked = add_active_task_copy(project, default_id, "beast", "parked-task").await;
+    let waiter = todo_task(&s, project).await;
+    let op = begin_start(&app, &s, &waiter).await;
+    assert_eq!(
+        op.result.as_ref().unwrap()["waiting"]["code"],
+        INSTANCE_TASK_CAPACITY_REACHED
+    );
+
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let sleep = host.instance_sleep_frozen(parked).await.unwrap().unwrap();
+    let ended = host
+        .wait_operation(sleep.id, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(ended.status, orbit_extension::OperationStatus::Succeeded);
+    assert_eq!(idb::get(parked).await.unwrap().unwrap().power, "asleep");
     settle_linux_wakeups().await;
     let copy = wait_task_copy(project, &waiter).await;
     assert_eq!(copy.node, "beast");
@@ -1228,4 +1261,85 @@ async fn linux_task_wakes_on_replica_opt_out_fallback_and_instance_transfer(app:
         .expect("instance transfer off beast woke t_transfer");
     assert_eq!(copy_transfer.node, "beast");
     assert_eq!(idb::get(shark_holder).await.unwrap().unwrap().node, "shark");
+}
+
+/// The Operation of the next refresh of `default_id`'s replica on `node` after Operation `before`, once it finished.
+async fn refreshed_replica(s: &TestState, default_id: i64, node: &str, before: &Value) -> Value {
+    for _ in 0..500 {
+        let (st, body) = call(
+            s,
+            Method::GET,
+            &format!("/api/v1/instances/{default_id}/replicas"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{body}");
+        let row = body["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["destination"] == node)
+            .cloned()
+            .unwrap();
+        if row["operation_id"] != *before {
+            let op = finished(s, row["operation_id"].as_str().unwrap()).await;
+            return op;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("no new refresh of the replica on {node}");
+}
+
+/// A start that waits because the only free node's replica missed a deployment is admitted once the refresh that
+/// runs again when that node comes back verifies the replica.
+#[laravel::test(app = linux_app)]
+async fn linux_task_admitted_after_a_stale_replica_refreshes_by_itself(app: Application) {
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    add_linux_node(&s, "shark", "10.44.0.6", None, true).await;
+    let cluster = clusters::insert(
+        &clusters::Fields {
+            name: "lan".into(),
+            tld: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    for node in ["beast", "shark"] {
+        clusters::add_member(cluster, node, Utc::now())
+            .await
+            .unwrap();
+    }
+    let default_id = add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+    add_active_task_copy(project, default_id, "beast", "held-1").await;
+    patch_task_settings(&s, "shark", json!(true), json!(1)).await;
+    let first = enable_replica(&s, default_id, "shark").await;
+
+    // The default deploys while shark is away: its refresh fails and the replica is stale.
+    s.presence.forget("shark");
+    let next = "2".repeat(40);
+    idb::set_seed(default_id, &format!("seed-{next}"), &next, Utc::now())
+        .await
+        .unwrap();
+    crate::api::instances::replicas::refresh((*s).clone(), default_id);
+    let failed = refreshed_replica(&s, default_id, "shark", &first["id"]).await;
+    assert_eq!(failed["error_code"], "node.offline", "{failed}");
+    let task = todo_task(&s, project).await;
+    let op = begin_start(&app, &s, &task).await;
+    assert_eq!(
+        op.result.as_ref().unwrap()["waiting"]["code"],
+        INSTANCE_TASK_CAPACITY_REACHED
+    );
+
+    assert!(
+        crate::presence::test_come_online(&s, "shark", Utc::now())
+            .await
+            .unwrap()
+    );
+    let verified = refreshed_replica(&s, default_id, "shark", &failed["id"]).await;
+    assert_eq!(verified["status"], "succeeded", "{verified}");
+    settle_linux_wakeups().await;
+    assert_eq!(wait_task_copy(project, &task).await.node, "shark");
 }
