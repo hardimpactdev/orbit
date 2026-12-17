@@ -374,6 +374,7 @@ async fn ws(
     };
     // The handler is registered before the upgrade completes: a fence that lands now closes
     // the socket on its first check.
+    let shutdown = state.app.deps.shutdown.clone();
     let options = SessionOptions {
         frame_parts: protocol == conn_proto::PROTOCOL_VERSION_V2
             && query.contains_key(conn_ws::frame_parts::QUERY_PARAM),
@@ -382,11 +383,14 @@ async fn ws(
         gate: Some(SessionGate(handle)),
         engine: state.app.engine.clone(),
         turn_hub: state.app.deps.turn_hub.clone(),
+        shutdown: shutdown.as_ref().map(session::Shutdown::watch),
     };
+    let ws_guard = shutdown.as_ref().map(session::Shutdown::track);
     upgrade
         .max_message_size(crate::http::MAX_MESSAGE_BYTES)
         .max_frame_size(crate::http::MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
+            let _ws_guard = ws_guard;
             if protocol == conn_proto::PROTOCOL_VERSION_V3 {
                 crate::session_v3::run(socket, table, options).await;
             } else {
@@ -541,6 +545,7 @@ async fn preview(
         &query,
         Some(gate),
         None,
+        state.app.deps.shutdown.clone(),
     )
     .await
 }

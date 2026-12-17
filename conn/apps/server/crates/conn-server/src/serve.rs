@@ -61,6 +61,10 @@ pub struct ServeOptions {
     /// Conn MCP tool results `/mcp` records for ACP agents that drop them; `main` gives the
     /// same store to the ACP providers.
     pub mcp_tool_results: conn_provider::McpToolResults,
+    /// Pre-claimed systemd socket-activated TCP listener (`LISTEN_FDS`), adopted before any
+    /// startup subprocess (`login_env`, `AgentScope`, providers) spawns so raw fd 3 is closed
+    /// and the active fd carries `FD_CLOEXEC`.
+    pub activated_listener: Option<std::net::TcpListener>,
 }
 
 impl ServeOptions {
@@ -109,6 +113,13 @@ impl ServeOptions {
             args.projects
                 .retain(|(root, title)| !(root == &cwd && title.is_none()));
         }
+        // Adopt systemd socket activation (if any) before `login_env::hydrate()` or any provider
+        // spawns a subprocess, ensuring original raw fd 3 is closed and the adopted fd has
+        // `FD_CLOEXEC`. Fail fast if systemd handed us `LISTEN_FDS` that cannot be adopted.
+        let activated_listener = or_exit(
+            crate::systemd_socket::take_tcp_listener(),
+            "cannot adopt systemd socket activation fd",
+        );
         Self {
             listen: args.listen,
             state_dir: args.state_dir,
@@ -123,6 +134,7 @@ impl ServeOptions {
             model_manifest: crate::model_manifest::live(),
             status_notifier: conn_provider::StatusNotifier::default(),
             mcp_tool_results: conn_provider::McpToolResults::default(),
+            activated_listener,
         }
     }
 }
@@ -166,7 +178,16 @@ pub async fn serve_with_instances(
         model_manifest: _,
         status_notifier,
         mcp_tool_results,
+        mut activated_listener,
     } = options;
+    // Also adopt systemd socket activation here if `serve_with_instances` was invoked without
+    // going through `ServeOptions::from_serve_args`, before `AgentScope` or providers spawn.
+    if activated_listener.is_none() {
+        activated_listener = or_exit(
+            crate::systemd_socket::take_tcp_listener(),
+            "cannot adopt systemd socket activation fd",
+        );
+    }
     // SIGHUP asks for a reload (`reload.rs`). Its default action stops the process, so the
     // handler goes in before any startup work an Orbit finalize could overlap.
     let hangup = or_exit(crate::reload::hangup(), "cannot handle SIGHUP");
@@ -361,14 +382,23 @@ pub async fn serve_with_instances(
         Ok(Err(error)) => or_exit(Err(error), "cannot import the T3 server's state"),
         Err(error) => or_exit(Err(error), "cannot import the T3 server's state"),
     }
-    // Bound before the engine opens: every `/mcp` credential carries this address. Clients
-    // wait in the backlog until the router serves, below.
-    let listener = match tokio::net::TcpListener::bind(listen).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!("conn-server: cannot listen on {listen}: {error}");
-            std::process::exit(1);
-        }
+    // Bound (or adopted from systemd socket activation) before the engine opens: every `/mcp`
+    // credential carries this address. Clients wait in the backlog until the router serves, below.
+    let listener = match activated_listener {
+        Some(std_listener) => match tokio::net::TcpListener::from_std(std_listener) {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("conn-server: cannot register systemd socket listener: {error}");
+                std::process::exit(1);
+            }
+        },
+        None => match tokio::net::TcpListener::bind(listen).await {
+            Ok(listener) => listener,
+            Err(error) => {
+                eprintln!("conn-server: cannot listen on {listen}: {error}");
+                std::process::exit(1);
+            }
+        },
     };
     let addr = or_exit(listener.local_addr(), "cannot read the listening address");
     let mut config = EngineConfig::new(state_dir.join("engine.sqlite"));
@@ -453,6 +483,7 @@ pub async fn serve_with_instances(
             }
         }
     };
+    let shutdown = crate::session::Shutdown::new();
     let mut deps = Deps {
         features,
         engine: Some(engine.clone()),
@@ -473,6 +504,7 @@ pub async fn serve_with_instances(
         }),
         provider_status: crate::methods::provider::ProviderStatus::with_notifier(status_notifier),
         laravel_app: Some(laravel_app.clone()),
+        shutdown: Some(shutdown.clone()),
         ..Deps::default()
     };
     deps.mcp = crate::routes::mcp::service(&deps, addr);
@@ -707,7 +739,7 @@ pub async fn serve_with_instances(
     // authorizes connections; `conn-server pair` issues a device code on request.
 
     let mcp = state.deps.mcp.clone();
-    let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+    let mut stop_rx = shutdown.watch();
     #[cfg(unix)]
     let mcp_uds = mcp_uds_path.and_then(|path| {
         crate::routes::mcp::start_uds_server(state.clone(), path, stop_rx.clone())
@@ -736,9 +768,13 @@ pub async fn serve_with_instances(
             if let Some(mcp) = &mcp {
                 mcp.begin_stopping_remote_tasks();
             }
-            let _ = stop_tx.send(true);
-            // Open WebSockets keep the graceful stop waiting; give them a moment, no more.
-            let _ = tokio::time::timeout(Duration::from_secs(2), &mut server).await;
+            // Stop accepting new HTTP requests and broadcast Close `1012 Service Restart` to all
+            // open WebSockets, then wait (tightly bounded) for HTTP and WS close frames to flush.
+            shutdown.trigger();
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                let _ = tokio::join!(&mut server, shutdown.wait_drained());
+            })
+            .await;
         }
     }
     stop_in_order(StopParts {

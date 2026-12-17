@@ -62,8 +62,10 @@ the folder they ran in, and only new threads use the new one. The server refuses
 when another project already uses that folder.
 CONN_SERVER_INERT=1 serves a rehearsal copy of a state folder: it imports and answers, but runs
 no agent (no providers, no run recovery, no scheduled tasks, no task followers or PR sweeps).
+Systemd socket activation: when LISTEN_PID matches this process and LISTEN_FDS>=1 on Linux, serves
+on the inherited TCP listener fd instead of binding a new socket.
 Environment: T3CODE_HOME, T3CODE_PORT, T3CODE_HOST, T3CODE_MODE, T3CODE_BOOTSTRAP_FD, CONN_SERVER_BROWSER_PATH,
-CONN_SERVER_INERT.";
+CONN_SERVER_INERT, LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES.";
 
 pub const DEFAULT_PORT: u16 = 3773;
 
@@ -1412,5 +1414,18 @@ mod tests {
                 "cli::parse must reject malformed directory flag in {raw:?}"
             );
         }
+    }
+
+    #[test]
+    fn usage_documents_listen_fds_for_socket_activation_probe() {
+        assert_eq!(
+            parse(vec!["serve".into(), "--help".into()]),
+            Ok(Command::Help),
+            "conn-server serve --help resolves to Command::Help"
+        );
+        assert!(
+            USAGE.contains("LISTEN_FDS") && USAGE.contains("LISTEN_PID"),
+            "USAGE must document LISTEN_FDS and LISTEN_PID so orbit-agent can detect socket activation support"
+        );
     }
 }

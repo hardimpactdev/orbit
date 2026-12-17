@@ -244,6 +244,8 @@ export const RUN_DROPPED = [
   "SSL_CERT_FILE",
   // The user's systemd manager (agent_scope.rs): a test run must not start real agent scopes.
   "XDG_RUNTIME_DIR",
+  // Systemd socket activation (systemd_socket.rs): sealed test runs must not adopt inherited sockets.
+  "LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES",
 ];
 
 /** The prefix of the cargo runner's temp folders: `conn-run-<runner pid>-XXXXXX`. */

@@ -702,6 +702,7 @@ async fn handle_connection(
         gate: None,
         engine,
         turn_hub,
+        shutdown: None,
     };
 
     tokio::select! {

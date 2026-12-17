@@ -273,7 +273,7 @@ fn reconcile_project_after_runtime(
         |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
         |id, name, state| match state {
             "Running" => {
-                let unit_migrated = conn::migrate_stopped_unit(s, project, name)?;
+                let unit_migrated = conn::migrate_running_exec_start(s, project, name)?;
                 let model_restarted = rebind::sync_running_model_env_changed(ctx, project, name)?;
                 let station_restarted = conn::reconcile_running_station(
                     s,

@@ -262,6 +262,7 @@ async fn ws(
         Err(response) => return *response,
     };
     let session_id = principal.session_id.clone();
+    let shutdown = state.deps.shutdown.clone();
     let options = SessionOptions {
         frame_parts: protocol == conn_proto::PROTOCOL_VERSION_V2
             && query.contains_key(conn_ws::frame_parts::QUERY_PARAM),
@@ -274,6 +275,7 @@ async fn ws(
         gate: None,
         engine: state.engine.clone(),
         turn_hub: state.deps.turn_hub.clone(),
+        shutdown: shutdown.as_ref().map(session::Shutdown::watch),
     };
     let table = state.table.clone();
     let auth = state.auth;
@@ -285,7 +287,9 @@ async fn ws(
     let Ok((response, socket)) = upgrade.upgrade(ws_options) else {
         return error_invalid();
     };
+    let ws_guard = shutdown.as_ref().map(session::Shutdown::track);
     tokio::spawn(async move {
+        let _ws_guard = ws_guard;
         let Ok(socket) = socket.await else { return };
         let _connected = auth.connect(&session_id);
         // A revoked session loses its open sockets at once, as with the T3 server.
@@ -4347,6 +4351,96 @@ done
         };
         let reply: Value = serde_json::from_slice(reply.payload()).unwrap();
         assert_eq!(reply["exit"]["value"]["big"].as_str(), Some(big.as_str()));
+    }
+
+    /// Graceful shutdown broadcasts RFC 6455 Close `1012 Service Restart` to connected v2 and v3
+    /// WebSocket clients instead of dropping them with an abrupt TCP reset.
+    #[tokio::test(flavor = "current_thread")]
+    async fn graceful_shutdown_sends_ws_close_1012_service_restart_for_v2_and_v3() {
+        let auth = AuthStore::in_memory();
+        let shutdown = session::Shutdown::new();
+        let state = AppState {
+            table: Arc::new(MethodTable::new()),
+            auth: auth.clone(),
+            descriptor: crate::environment::fixed_descriptor(crate::environment::descriptor(
+                "env-test", "Test", false, None,
+            )),
+            engine: None,
+            deps: crate::methods::Deps {
+                shutdown: Some(shutdown.clone()),
+                ..Default::default()
+            },
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut stop_rx = shutdown.watch();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router(state))
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.wait_for(|stop| *stop).await;
+                })
+                .await;
+        });
+
+        let token = standard_session(&auth);
+        let connect = |proto: &str| {
+            let url = format!("ws://{addr}/ws?orchestrationProtocol={proto}")
+                .parse()
+                .unwrap();
+            let request = yawc::HttpRequestBuilder::new()
+                .header(header::AUTHORIZATION, format!("Bearer {token}"));
+            yawc::WebSocket::connect(url)
+                .with_options(yawc::Options::default().with_max_payload_read(MAX_MESSAGE_BYTES))
+                .with_request(request)
+        };
+        let mut v2 = connect("2").await.unwrap();
+        let mut v3 = connect("3").await.unwrap();
+
+        // Confirm v2 is live before shutdown.
+        futures_util::SinkExt::send(
+            &mut v2,
+            yawc::Frame::text(json!({"_tag": "Ping"}).to_string()),
+        )
+        .await
+        .unwrap();
+        let pong = v2.next_frame().await.unwrap();
+        assert_eq!(
+            pong.opcode(),
+            yawc::OpCode::Text,
+            "v2 responds to Ping before shutdown"
+        );
+
+        shutdown.trigger();
+
+        for (label, socket) in [("v2", &mut v2), ("v3", &mut v3)] {
+            let frame = tokio::time::timeout(Duration::from_secs(2), socket.next_frame())
+                .await
+                .expect("close frame must arrive promptly on shutdown")
+                .expect("client must receive Close frame, not abrupt reset");
+            assert_eq!(
+                frame.opcode(),
+                yawc::OpCode::Close,
+                "{label} socket must receive Close frame on shutdown"
+            );
+            assert_eq!(
+                frame.close_code().map(u16::from),
+                Some(session::CLOSE_SERVICE_RESTART),
+                "{label} socket must receive RFC 6455 close code 1012"
+            );
+            assert_eq!(
+                frame.close_reason().unwrap(),
+                Some(session::CLOSE_SERVICE_RESTART_REASON),
+                "{label} socket close reason must be service restart"
+            );
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), shutdown.wait_drained())
+            .await
+            .expect("tracked WebSocket tasks drain promptly");
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("axum server stops promptly")
+            .expect("server task finishes cleanly");
     }
 
     fn standard_session(auth: &AuthStore) -> String {

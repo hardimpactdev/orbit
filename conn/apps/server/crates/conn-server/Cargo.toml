@@ -85,6 +85,11 @@ laravel-rust.workspace = true
 orbit-target-notices.workspace = true
 async-nats.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Closes original inherited systemd socket-activation fds (`SD_LISTEN_FDS_START`) after
+# duplicating with `FD_CLOEXEC`, without `unsafe`; already in the workspace graph.
+nix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
 conn-support = { workspace = true, features = ["test-util"] }
 conn-text-generation = { workspace = true, features = ["test-util"] }

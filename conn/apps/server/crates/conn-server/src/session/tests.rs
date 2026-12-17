@@ -709,3 +709,46 @@ async fn accepted_sockets_get_keepalive() {
     assert_eq!(sockopt::tcp_keepintvl(&stream).unwrap(), KEEPALIVE_INTERVAL);
     assert_eq!(sockopt::tcp_keepcnt(&stream).unwrap(), KEEPALIVE_PROBES);
 }
+
+#[tokio::test(start_paused = true)]
+async fn shutdown_signal_closes_idle_session_with_1012_service_restart() {
+    let shutdown = Shutdown::new();
+    let mut client = Client::connect(
+        MethodTable::new(),
+        SessionOptions {
+            shutdown: Some(shutdown.watch()),
+            ..options()
+        },
+    );
+    settle().await;
+    shutdown.trigger();
+    assert_eq!(
+        client.drain().await,
+        vec![Sent::Close(CLOSE_SERVICE_RESTART)],
+        "graceful shutdown must send Close 1012 Service Restart"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_wait_drained_returns_immediately_when_idle_and_waits_for_guards() {
+    let shutdown = Shutdown::new();
+    tokio::time::timeout(Duration::from_millis(50), shutdown.wait_drained())
+        .await
+        .expect("idle shutdown drains immediately");
+
+    let guard = shutdown.track();
+    let waiter = {
+        let shutdown = shutdown.clone();
+        tokio::spawn(async move { shutdown.wait_drained().await })
+    };
+    tokio::task::yield_now().await;
+    assert!(
+        !waiter.is_finished(),
+        "waiter stays pending while guard is held"
+    );
+    drop(guard);
+    tokio::time::timeout(Duration::from_millis(200), waiter)
+        .await
+        .expect("waiter resolves once last guard drops")
+        .expect("waiter task succeeds");
+}

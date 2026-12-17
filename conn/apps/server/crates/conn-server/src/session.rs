@@ -12,7 +12,7 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -37,6 +37,119 @@ pub const CLOSE_TOO_LARGE: u16 = 1009;
 /// The managed gate closed: the caller's grant was fenced, its token expired, or managed
 /// authority was lost.
 pub const CLOSE_POLICY: u16 = 1008;
+/// RFC 6455 / IANA WebSocket close code 1012: Service Restart.
+/// Signals connected clients that the server is restarting cleanly and they should reconnect.
+pub const CLOSE_SERVICE_RESTART: u16 = 1012;
+pub const CLOSE_SERVICE_RESTART_REASON: &str = "service restart";
+/// Upper bound for flushing a `1012 Service Restart` close frame on a single socket so a stalled
+/// peer cannot block shutdown.
+pub(crate) const RESTART_CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
+
+#[derive(Default)]
+struct ActiveSockets {
+    count: AtomicUsize,
+    drained: tokio::sync::Notify,
+}
+
+/// Coordinates graceful server shutdown across HTTP and all open WebSockets:
+/// - [`Self::trigger`] notifies `axum::serve` and every open WebSocket handler to send RFC 6455
+///   Close `1012` (`"service restart"`) and flush cleanly.
+/// - [`Self::track`] returns a [`ShutdownGuard`] held for the lifetime of each upgraded WebSocket
+///   task so [`Self::wait_drained`] returns immediately when idle and waits only until active
+///   sockets finish flushing their close frames.
+#[derive(Clone)]
+pub struct Shutdown {
+    tx: tokio::sync::watch::Sender<bool>,
+    active: Arc<ActiveSockets>,
+}
+
+impl std::fmt::Debug for Shutdown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shutdown")
+            .field("triggered", &*self.tx.borrow())
+            .field("active_sockets", &self.active.count.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl Default for Shutdown {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Shutdown {
+    #[must_use]
+    pub fn new() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Self {
+            tx,
+            active: Arc::new(ActiveSockets::default()),
+        }
+    }
+
+    /// Subscribes to the shutdown broadcast (`true` once [`Self::trigger`] has been called).
+    #[must_use]
+    pub fn watch(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+
+    /// Triggers graceful shutdown for `axum::serve` and all active WebSockets.
+    pub fn trigger(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    /// Registers one active WebSocket task until the returned guard is dropped.
+    #[must_use]
+    pub fn track(&self) -> ShutdownGuard {
+        self.active.count.fetch_add(1, Ordering::AcqRel);
+        ShutdownGuard(self.active.clone())
+    }
+
+    /// Resolves once all tracked WebSocket tasks have finished flushing their close frames and
+    /// exited. Returns immediately when no WebSocket is open.
+    pub async fn wait_drained(&self) {
+        loop {
+            let notified = self.active.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active.count.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Keeps an active WebSocket counted in [`Shutdown::wait_drained`] until dropped.
+pub struct ShutdownGuard(Arc<ActiveSockets>);
+
+impl std::fmt::Debug for ShutdownGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ShutdownGuard")
+    }
+}
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.drained.notify_waiters();
+        }
+    }
+}
+
+/// Resolves once `shutdown` transitions to `true`. Never resolves when `None` or if the sender
+/// was dropped without signalling shutdown.
+pub(crate) async fn wait_shutdown(shutdown: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    match shutdown {
+        Some(rx) => {
+            if rx.wait_for(|stop| *stop).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
 
 /// TCP keepalive on an accepted socket: the first probe after this much silence, then
 /// [`KEEPALIVE_PROBES`] probes [`KEEPALIVE_INTERVAL`] apart. A vanished peer is reaped after
@@ -160,6 +273,15 @@ async fn revoke<T: Transport>(socket: &mut T) {
     .await;
 }
 
+/// Ends a session on graceful server shutdown with RFC 6455 Close `1012 Service Restart`.
+async fn restart_close<T: Transport>(socket: &mut T) {
+    let _ = tokio::time::timeout(
+        RESTART_CLOSE_TIMEOUT,
+        socket.close(CLOSE_SERVICE_RESTART, CLOSE_SERVICE_RESTART_REASON),
+    )
+    .await;
+}
+
 /// The gate of one session. Holding it keeps the managed handler registered; the session
 /// drops it when it ends.
 #[derive(Clone)]
@@ -185,6 +307,9 @@ pub struct SessionOptions {
     pub engine: Option<Arc<dyn conn_engine::Engine>>,
     /// M2.3 `ThreadActorHub` backing native `FetchTurns` and `SyncThread` (`{ thread_id, have_turn_idx }`).
     pub turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
+    /// Broadcast receiver that becomes `true` on graceful server shutdown (`SIGTERM` / `SIGINT` /
+    /// restart), causing the socket to send Close `1012 Service Restart` and flush cleanly.
+    pub shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl std::fmt::Debug for SessionOptions {
@@ -196,6 +321,7 @@ impl std::fmt::Debug for SessionOptions {
             .field("gate", &self.gate)
             .field("has_engine", &self.engine.is_some())
             .field("has_turn_hub", &self.turn_hub.is_some())
+            .field("has_shutdown", &self.shutdown.is_some())
             .finish()
     }
 }
@@ -209,6 +335,7 @@ impl Default for SessionOptions {
             gate: None,
             engine: None,
             turn_hub: None,
+            shutdown: None,
         }
     }
 }
@@ -377,6 +504,7 @@ pub async fn run<T: Transport>(mut socket: T, table: Arc<MethodTable>, options: 
     let mut joiner = frame_parts::Joiner::new(options.max_message_bytes);
     let mut ended = false;
     let gate = options.gate.clone();
+    let mut shutdown = options.shutdown.clone();
     let gate_closed = match &gate {
         Some(gate) => gate.0.closed(),
         None => Box::pin(std::future::pending()),
@@ -384,6 +512,10 @@ pub async fn run<T: Transport>(mut socket: T, table: Arc<MethodTable>, options: 
     tokio::pin!(gate_closed);
 
     loop {
+        if shutdown.as_ref().is_some_and(|rx| *rx.borrow()) {
+            restart_close(&mut socket).await;
+            return;
+        }
         if !pass(gate.as_ref()).await {
             // Calls drop with `calls`: their tasks abort and their queued frames go unsent.
             revoke(&mut socket).await;
@@ -394,6 +526,10 @@ pub async fn run<T: Transport>(mut socket: T, table: Arc<MethodTable>, options: 
             return;
         }
         tokio::select! {
+            () = wait_shutdown(&mut shutdown) => {
+                restart_close(&mut socket).await;
+                return;
+            }
             Some(frame) = out.recv() => {
                 let text = match frame {
                     // A call that was interrupted may still have frames queued: drop them.
