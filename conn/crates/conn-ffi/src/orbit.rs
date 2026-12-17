@@ -3046,6 +3046,70 @@ impl OrbitCore {
         .await
     }
 
+    /// Reads the caller's GitHub auth & write readiness status (`GET /api/v1/github/oauth/status`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    pub async fn github_auth_status_json(&self) -> Result<String, FfiError> {
+        let client = self.pull_requests_client();
+        self.spawn_on_rt(async move {
+            let status = client.github_auth_status().await.map_err(FfiError::from)?;
+            serde_json::to_string(&status).map_err(|err| FfiError::Orbit {
+                reason: FfiOrbitErrorReason::InvalidResponse,
+                message: format!("Failed to encode GitHub auth status: {err}"),
+            })
+        })
+        .await
+    }
+
+    /// Starts user-to-server GitHub OAuth on Hub (`POST /api/v1/github/oauth/start`), returning
+    /// the GitHub `authorize_url` to open in the system browser.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    pub async fn start_github_oauth_url(&self) -> Result<String, FfiError> {
+        let client = self.pull_requests_client();
+        self.spawn_on_rt(async move {
+            let started = client.start_github_oauth().await.map_err(FfiError::from)?;
+            Ok(started.authorize_url)
+        })
+        .await
+    }
+
+    /// Executes a pull request write mutation (`actions`, `comment`, `review`, `reply`,
+    /// `resolution`, `reaction`, `edit`) via Orbit Hub (`POST /api/v1/pull-requests/{project}/{number}/{endpoint}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+    pub async fn post_pull_request_write_json(
+        &self,
+        project: String,
+        number: i64,
+        endpoint: String,
+        payload_json: String,
+    ) -> Result<String, FfiError> {
+        let payload: Value =
+            serde_json::from_str(&payload_json).map_err(|err| FfiError::Orbit {
+                reason: FfiOrbitErrorReason::Gateway,
+                message: format!("Invalid pull request write payload JSON: {err}"),
+            })?;
+        let client = self.pull_requests_client();
+        self.spawn_on_rt(async move {
+            let result = client
+                .post_pull_request_write(&project, number, &endpoint, &payload)
+                .await
+                .map_err(FfiError::from)?;
+            serde_json::to_string(&result).map_err(|err| FfiError::Orbit {
+                reason: FfiOrbitErrorReason::InvalidResponse,
+                message: format!("Failed to encode Hub pull request write result: {err}"),
+            })
+        })
+        .await
+    }
+
     /// Starts Orbit's realtime follower (`conn_orbit::realtime`: Orbit NATS `EVENTS` +
     /// `PROFILE_NOTICES`, plus a
     /// 30 s fallback poll) and forwards task/fleet/profile invalidations to `listener`. Binds

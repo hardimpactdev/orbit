@@ -4002,6 +4002,15 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func getReservation(reservationId: String) async throws  -> FfiOrbitReservation
     
     /**
+     * Reads the caller's GitHub auth & write readiness status (`GET /api/v1/github/oauth/status`).
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+    func githubAuthStatusJson() async throws  -> String
+    
+    /**
      * Lists projected pull requests from Orbit Hub (`GET /api/v1/pull-requests`), returning
      * the serialized `HubPullRequestListResponse` JSON object.
      *
@@ -4031,6 +4040,16 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
      * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
      */
     func me() async throws  -> FfiOrbitMe
+    
+    /**
+     * Executes a pull request write mutation (`actions`, `comment`, `review`, `reply`,
+     * `resolution`, `reaction`, `edit`) via Orbit Hub (`POST /api/v1/pull-requests/{project}/{number}/{endpoint}`).
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+    func postPullRequestWriteJson(project: String, number: Int64, endpoint: String, payloadJson: String) async throws  -> String
     
     /**
      * Selects the primary Orbit `agent`-role Node (`select_primary_agent_node` with `None`
@@ -4139,6 +4158,16 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
      * agent node exists or pairing fails, or any connection/RPC [`FfiError`].
      */
     func startGeneralThread(text: String, cachedBearer: String?, listener: CoreListener) async throws  -> FfiStartedOrbitThread
+    
+    /**
+     * Starts user-to-server GitHub OAuth on Hub (`POST /api/v1/github/oauth/start`), returning
+     * the GitHub `authorize_url` to open in the system browser.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+    func startGithubOauthUrl() async throws  -> String
     
     /**
      * Starts a thread in an existing or newly created Orbit Instance through a held session.
@@ -4417,6 +4446,29 @@ open func getReservation(reservationId: String)async throws  -> FfiOrbitReservat
 }
     
     /**
+     * Reads the caller's GitHub auth & write readiness status (`GET /api/v1/github/oauth/status`).
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+open func githubAuthStatusJson()async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_github_auth_status_json(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
      * Lists projected pull requests from Orbit Hub (`GET /api/v1/pull-requests`), returning
      * the serialized `HubPullRequestListResponse` JSON object.
      *
@@ -4485,6 +4537,30 @@ open func me()async throws  -> FfiOrbitMe  {
             completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFfiOrbitMe_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Executes a pull request write mutation (`actions`, `comment`, `review`, `reply`,
+     * `resolution`, `reaction`, `edit`) via Orbit Hub (`POST /api/v1/pull-requests/{project}/{number}/{endpoint}`).
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+open func postPullRequestWriteJson(project: String, number: Int64, endpoint: String, payloadJson: String)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_post_pull_request_write_json(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(project),FfiConverterInt64.lower(number),FfiConverterString.lower(endpoint),FfiConverterString.lower(payloadJson)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
 }
@@ -4747,6 +4823,30 @@ open func startGeneralThread(text: String, cachedBearer: String?, listener: Core
             completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFfiStartedOrbitThread_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Starts user-to-server GitHub OAuth on Hub (`POST /api/v1/github/oauth/start`), returning
+     * the GitHub `authorize_url` to open in the system browser.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+open func startGithubOauthUrl()async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_start_github_oauth_url(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
 }
@@ -23061,6 +23161,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_get_reservation() != 28352) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_github_auth_status_json() != 40747) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_orbitcore_list_pull_requests_json() != 6161) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23068,6 +23171,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_me() != 57472) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_post_pull_request_write_json() != 43306) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_primary_agent() != 35) {
@@ -23101,6 +23207,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_general_thread() != 18888) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_start_github_oauth_url() != 59885) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_project_thread() != 62391) {

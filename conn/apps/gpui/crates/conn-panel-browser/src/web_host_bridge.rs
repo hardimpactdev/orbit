@@ -133,6 +133,9 @@ pub enum HostPanelAction {
         agent_role: Option<String>,
     },
     CloseTaskAgent,
+    /// Initiates user-to-server GitHub OAuth on Orbit Hub natively and opens the authorize URL
+    /// in the system browser (keeping `POST /api/v1/github/oauth/start` out of CEF).
+    ConnectGitHub,
     #[serde(rename_all = "camelCase")]
     OpenTab {
         url: String,
@@ -261,7 +264,9 @@ pub fn validate_host_action(
             }
             Ok(())
         }
-        HostPanelAction::OpenPullRequestsInbox | HostPanelAction::CloseTaskAgent => Ok(()),
+        HostPanelAction::OpenPullRequestsInbox
+        | HostPanelAction::CloseTaskAgent
+        | HostPanelAction::ConnectGitHub => Ok(()),
         HostPanelAction::OpenIssue { url, .. } => {
             if !is_http_or_https_url(url) {
                 return Err((400, "Invalid issue URL"));

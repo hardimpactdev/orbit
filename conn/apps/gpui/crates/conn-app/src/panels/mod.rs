@@ -3741,6 +3741,17 @@ impl RightPanel {
             }
             web_host_bridge::HostPanelAction::OpenIssue { url, .. }
             | web_host_bridge::HostPanelAction::OpenExternal { url } => open_external(url),
+            web_host_bridge::HostPanelAction::ConnectGitHub => {
+                if !conn_ui::in_test() {
+                    conn_ui::RT.spawn(async move {
+                        if let Ok(client) = conn_desktop::orbit::OrbitPullRequestsClient::live()
+                            && let Ok(started) = client.start_github_oauth().await
+                        {
+                            open_external(&started.authorize_url);
+                        }
+                    });
+                }
+            }
             web_host_bridge::HostPanelAction::SendPrompt { prompt } => {
                 cx.emit(RightPanelEvent::SendPrompt(prompt.clone()));
             }

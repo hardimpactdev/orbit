@@ -461,12 +461,18 @@ struct PullRequestRecord: View {
                 Task {
                     defer { submitting = false }
                     do {
-                        typealias Result = Bool?
-                        var input = row.ref
-                        input["verdict"] = verdict
-                        input["body"] = bodyText
-                        input["comments"] = [String]()
-                        _ = try await store.pullRequest(.submitReview, input: input, as: Result.self)
+                        try await store.hubPostPullRequestWrite(
+                            project: row.projectSlug,
+                            repository: row.repository,
+                            host: row.host,
+                            number: row.number,
+                            endpoint: "review",
+                            payload: [
+                                "verdict": verdict,
+                                "body": bodyText,
+                                "comments": [[String: Any]](),
+                            ]
+                        )
                         bodyText = ""
                         attempt += 1
                     } catch { failure = error.localizedDescription }
@@ -603,24 +609,36 @@ private struct ReviewFileView: View {
 
     private func submit() async {
         guard !sending, let line else { return }
-        let position: [String: Any]
-        switch (line.oldLine, line.newLine) {
-        case let (old?, new?): position = ["kind": "context", "oldLine": old, "newLine": new, "side": "right"]
-        case let (nil, new?): position = ["kind": "added", "newLine": new]
-        case let (old?, nil): position = ["kind": "deleted", "oldLine": old]
-        case (nil, nil): return
-        }
         guard let path = file.patch.newPath ?? file.patch.oldPath else { return }
-        var comment: [String: Any] = ["path": path, "position": position, "body": draft]
-        if let old = file.patch.oldPath, old != path { comment["oldPath"] = old }
-        var input = row.ref
-        input["verdict"] = "comment"
-        input["body"] = ""
-        input["comments"] = [comment]
+        let lineNumber: Int?
+        let side: String
+        switch (line.oldLine, line.newLine) {
+        case let (_, new?):
+            lineNumber = Int(new)
+            side = "RIGHT"
+        case let (old?, nil):
+            lineNumber = Int(old)
+            side = "LEFT"
+        case (nil, nil):
+            return
+        }
+        var comment: [String: Any] = ["path": path, "body": draft, "side": side]
+        if let lineNumber { comment["line"] = lineNumber }
         sending = true
         defer { sending = false }
         do {
-            _ = try await store.pullRequest(.submitReview, input: input, as: Bool?.self)
+            try await store.hubPostPullRequestWrite(
+                project: row.projectSlug,
+                repository: row.repository,
+                host: row.host,
+                number: row.number,
+                endpoint: "review",
+                payload: [
+                    "verdict": "comment",
+                    "body": "",
+                    "comments": [comment],
+                ]
+            )
             revision += 1
             self.line = nil
             draft = ""
@@ -647,10 +665,19 @@ private struct OmittedPatch: View {
         .toolbar(.hidden, for: .bottomBar)
         .task {
             do {
-                var input = row.ref
-                input["path"] = path
-                let page = try await store.pullRequest(.diff, input: input, as: PullRequestRecord.DiffPage.self)
-                change = await Task.detached { parseFilePatches(patch: page.patch).first.map(PullRequestRecord.FileChange.init) }.value
+                let page = try await store.hubShowPullRequestView(
+                    project: row.projectSlug,
+                    repository: row.repository,
+                    host: row.host,
+                    number: row.number,
+                    view: "diff",
+                    as: PullRequestRecord.DiffPage.self
+                )
+                change = await Task.detached {
+                    parseFilePatches(patch: page.patch)
+                        .first { $0.path == path || $0.newPath == path || $0.oldPath == path }
+                        .map(PullRequestRecord.FileChange.init)
+                }.value
                 if change == nil { error = "No diff available" }
             } catch { self.error = error.localizedDescription }
         }

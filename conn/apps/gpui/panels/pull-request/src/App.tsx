@@ -4,6 +4,7 @@ import {
   bootstrapConnPanel,
   connRpc,
   dispatchHostAction,
+  hubPullRequestWrite,
   hubRefreshPullRequests,
   hubShowPullRequestView,
   resolveHubProjectSlug,
@@ -952,20 +953,22 @@ export function App() {
       setActionPending(true);
       setNotice(null);
       try {
-        const payload: Record<string, unknown> = {
-          ...refPayload(opTarget.reference),
-          action,
-        };
+        const projectSlug = await resolveHubProjectSlug(cur.bridge, opTarget.reference);
+        const payload: Record<string, unknown> = { action };
         if (opts?.mergeMethod) payload.mergeMethod = opts.mergeMethod;
-        if (opts?.updateMethod) payload.updateMethod = opts.updateMethod;
-        // Scope expectedHeadSha to head-sensitive actions only.
         if (
           cur.detail?.headSha &&
-          (action === "merge" || action === "enable-auto-merge")
+          (action === "merge" || action === "update-branch" || action === "enable-auto-merge")
         ) {
-          payload.expectedHeadSha = cur.detail.headSha;
+          payload.expectedHead = cur.detail.headSha;
         }
-        await connRpc(cur.bridge, "pullRequests.runAction", payload);
+        await hubPullRequestWrite(
+          cur.bridge,
+          projectSlug,
+          opTarget.reference.number,
+          "actions",
+          payload,
+        );
         if (actionGenRef.current === actionGen && stateRef.current.targetKey === opKey) {
           await loadDetailAndActivity(opTarget, true);
         }
@@ -990,10 +993,14 @@ export function App() {
       const opKey = cur.targetKey;
       setNotice(null);
       try {
-        await connRpc(cur.bridge, "pullRequests.update", {
-          ...refPayload(opTarget.reference),
-          ...patch,
-        });
+        const projectSlug = await resolveHubProjectSlug(cur.bridge, opTarget.reference);
+        await hubPullRequestWrite(
+          cur.bridge,
+          projectSlug,
+          opTarget.reference.number,
+          "edit",
+          patch,
+        );
         if (stateRef.current.targetKey === opKey) {
           await loadDetailAndActivity(opTarget, true);
         }
@@ -1134,10 +1141,14 @@ export function App() {
       const opTarget = cur.target;
       const opKey = cur.targetKey;
       try {
-        await connRpc(cur.bridge, "pullRequests.comment", {
-          ...refPayload(opTarget.reference),
-          body,
-        });
+        const projectSlug = await resolveHubProjectSlug(cur.bridge, opTarget.reference);
+        await hubPullRequestWrite(
+          cur.bridge,
+          projectSlug,
+          opTarget.reference.number,
+          "comment",
+          { body },
+        );
         if (stateRef.current.targetKey === opKey) {
           await loadDetailAndActivity(opTarget, true);
         }
@@ -1158,11 +1169,14 @@ export function App() {
       const opTarget = cur.target;
       const opKey = cur.targetKey;
       try {
-        await connRpc(cur.bridge, "pullRequests.replyToThread", {
-          ...refPayload(opTarget.reference),
-          threadId,
-          body,
-        });
+        const projectSlug = await resolveHubProjectSlug(cur.bridge, opTarget.reference);
+        await hubPullRequestWrite(
+          cur.bridge,
+          projectSlug,
+          opTarget.reference.number,
+          "reply",
+          { threadId, body },
+        );
         if (stateRef.current.targetKey === opKey) {
           await loadDetailAndActivity(opTarget, true);
         }
@@ -1183,11 +1197,14 @@ export function App() {
       const opTarget = cur.target;
       const opKey = cur.targetKey;
       try {
-        await connRpc(cur.bridge, "pullRequests.setThreadResolution", {
-          ...refPayload(opTarget.reference),
-          threadId,
-          resolved,
-        });
+        const projectSlug = await resolveHubProjectSlug(cur.bridge, opTarget.reference);
+        await hubPullRequestWrite(
+          cur.bridge,
+          projectSlug,
+          opTarget.reference.number,
+          "resolution",
+          { threadId, resolved },
+        );
         if (stateRef.current.targetKey === opKey) {
           await loadDetailAndActivity(opTarget, true);
         }
@@ -1207,12 +1224,19 @@ export function App() {
       const opTarget = cur.target;
       const opKey = cur.targetKey;
       try {
-        await connRpc(cur.bridge, "pullRequests.submitReview", {
-          ...refPayload(opTarget.reference),
-          verdict,
-          body,
-          comments: [],
-        });
+        const projectSlug = await resolveHubProjectSlug(cur.bridge, opTarget.reference);
+        await hubPullRequestWrite(
+          cur.bridge,
+          projectSlug,
+          opTarget.reference.number,
+          "review",
+          {
+            verdict,
+            body,
+            ...(cur.detail?.headSha ? { commitId: cur.detail.headSha } : {}),
+            comments: [],
+          },
+        );
         if (stateRef.current.targetKey === opKey) {
           await loadDetailAndActivity(opTarget, true);
         }
@@ -1232,13 +1256,18 @@ export function App() {
       if (!cur.bridge || !cur.target || !cur.targetKey) return;
       const opTarget = cur.target;
       const opKey = cur.targetKey;
-      const payload: Record<string, unknown> = {
-        ...refPayload(opTarget.reference),
-        content,
-        reacted,
-      };
+      const payload: Record<string, unknown> = { content, reacted };
       if (subjectId) payload.subjectId = subjectId;
-      void connRpc(cur.bridge, "pullRequests.setReaction", payload)
+      void resolveHubProjectSlug(cur.bridge, opTarget.reference)
+        .then((projectSlug) =>
+          hubPullRequestWrite(
+            cur.bridge!,
+            projectSlug,
+            opTarget.reference.number,
+            "reaction",
+            payload,
+          ),
+        )
         .then(() => {
           if (stateRef.current.targetKey === opKey) {
             return loadDetailAndActivity(opTarget, true);
