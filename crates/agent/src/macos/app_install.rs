@@ -941,14 +941,31 @@ fn verify_bundle_against_order(
     expect_str("CFBundleExecutable", order.app.executable_name())?;
     expect_str("CFBundleShortVersionString", &order.release_version)?;
     expect_str(order.app.source_commit_plist_key(), &order.source_commit)?;
+    match plist.strings.get("CFBundleIconFile").map(String::as_str) {
+        Some(actual) if order.app.matches_icon_plist_value(actual) => {}
+        Some(_) => {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "Info.plist CFBundleIconFile does not match expected order value",
+            ));
+        }
+        None => {
+            return Err(ActionError::coded(
+                error_code::VERIFY_FAILED,
+                "Info.plist is missing required string key CFBundleIconFile",
+            ));
+        }
+    }
 
     if let Some(expected_cef) = &order.expected_cef_runtime {
         verify_cef_plist_binding(&plist, expected_cef)?;
     }
 
-    // Main executable must exist as a real executable file.
+    // Main executable and app icon must exist as real regular files.
     let main_exec = app_path.join(order.app.main_executable_path());
     verify_regular_executable(&main_exec, "main bundle executable")?;
+    let icon_path = app_path.join(order.app.icon_relative_path());
+    verify_regular_nonempty_file(&icon_path, order.app.icon_relative_path())?;
 
     // 4. Bundled helper signature verification.
     for helper in order.app.expected_helpers() {
@@ -1028,6 +1045,28 @@ fn verify_regular_executable(path: &Path, label: &str) -> Result<(), ActionError
         return Err(ActionError::coded(
             error_code::VERIFY_FAILED,
             format!("required executable {label} lacks executable permission"),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_regular_nonempty_file(path: &Path, label: &str) -> Result<(), ActionError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| {
+        ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!("required bundle file {label} is missing"),
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!("required bundle file {label} is not a regular file"),
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(ActionError::coded(
+            error_code::VERIFY_FAILED,
+            format!("required bundle file {label} is empty"),
         ));
     }
     Ok(())
@@ -1295,6 +1334,16 @@ pub(crate) fn extract_hardened_app_zip(
         return Err(ActionError::coded(
             error_code::ARCHIVE_INVALID,
             "extracted bundle is missing main executable",
+        ));
+    }
+    let icon_file = app_root.join(app.icon_relative_path());
+    if !fs::symlink_metadata(&icon_file).is_ok_and(|m| m.file_type().is_file() && m.len() > 0) {
+        return Err(ActionError::coded(
+            error_code::ARCHIVE_INVALID,
+            format!(
+                "extracted bundle is missing non-empty app icon {}",
+                app.icon_relative_path()
+            ),
         ));
     }
 
@@ -2088,6 +2137,8 @@ mod tests {
   <string>{bundle_id}</string>
   <key>CFBundleExecutable</key>
   <string>conn-app</string>
+  <key>CFBundleIconFile</key>
+  <string>Conn</string>
   <key>CFBundleShortVersionString</key>
   <string>{version}</string>
   <key>OrbitSourceCommit</key>
@@ -2136,10 +2187,15 @@ mod tests {
                 .unwrap();
             zip.add_directory("Conn GPUI.app/Contents/MacOS/", dir_opts)
                 .unwrap();
+            zip.add_directory("Conn GPUI.app/Contents/Resources/", dir_opts)
+                .unwrap();
             zip.start_file("Conn GPUI.app/Contents/Info.plist", file_opts)
                 .unwrap();
             zip.write_all(build_info_plist("com.nckrtl.conn", version, commit, cef).as_bytes())
                 .unwrap();
+            zip.start_file("Conn GPUI.app/Contents/Resources/Conn.icns", file_opts)
+                .unwrap();
+            zip.write_all(b"icns-conn-fixture").unwrap();
 
             zip.start_file("Conn GPUI.app/Contents/MacOS/conn-app", exec_opts)
                 .unwrap();
@@ -3140,6 +3196,217 @@ mod tests {
                 & 0o777,
             0o755
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_or_mismatched_commander_icon_before_swap() {
+        let build_variant =
+            |icon_key: Option<&str>, icon_bytes: Option<&[u8]>| -> (Vec<u8>, String) {
+                let mut cursor = Cursor::new(Vec::new());
+                {
+                    let mut zip = ZipWriter::new(&mut cursor);
+                    let dir_opts = SimpleFileOptions::default()
+                        .compression_method(CompressionMethod::Stored)
+                        .unix_permissions(0o755);
+                    let file_opts = SimpleFileOptions::default()
+                        .compression_method(CompressionMethod::Deflated)
+                        .unix_permissions(0o644);
+                    let exec_opts = SimpleFileOptions::default()
+                        .compression_method(CompressionMethod::Deflated)
+                        .unix_permissions(0o755);
+
+                    zip.add_directory("Conn GPUI.app/", dir_opts).unwrap();
+                    zip.add_directory("Conn GPUI.app/Contents/", dir_opts)
+                        .unwrap();
+                    zip.add_directory("Conn GPUI.app/Contents/MacOS/", dir_opts)
+                        .unwrap();
+                    zip.add_directory("Conn GPUI.app/Contents/Resources/", dir_opts)
+                        .unwrap();
+
+                    let mut plist = build_info_plist("com.nckrtl.conn", "0.5.0", COMMIT_V1, None);
+                    match icon_key {
+                        Some(v) => {
+                            plist = plist.replace(
+                                "<key>CFBundleIconFile</key>\n  <string>Conn</string>",
+                                &format!("<key>CFBundleIconFile</key>\n  <string>{v}</string>"),
+                            );
+                        }
+                        None => {
+                            plist = plist.replace(
+                                "  <key>CFBundleIconFile</key>\n  <string>Conn</string>\n",
+                                "",
+                            );
+                        }
+                    }
+                    zip.start_file("Conn GPUI.app/Contents/Info.plist", file_opts)
+                        .unwrap();
+                    zip.write_all(plist.as_bytes()).unwrap();
+                    zip.start_file("Conn GPUI.app/Contents/MacOS/conn-app", exec_opts)
+                        .unwrap();
+                    zip.write_all(b"#!/bin/sh\necho v1\n").unwrap();
+                    for helper in ApprovedMacApp::Commander.expected_helpers() {
+                        zip.start_file(
+                            format!("Conn GPUI.app/{}", helper.relative_path()),
+                            exec_opts,
+                        )
+                        .unwrap();
+                        zip.write_all(b"helper").unwrap();
+                    }
+                    if let Some(bytes) = icon_bytes {
+                        zip.start_file("Conn GPUI.app/Contents/Resources/Conn.icns", file_opts)
+                            .unwrap();
+                        zip.write_all(bytes).unwrap();
+                    }
+                    zip.finish().unwrap();
+                }
+                let bytes = cursor.into_inner();
+                let sha = hex_digest(&Sha256::digest(&bytes));
+                (bytes, sha)
+            };
+
+        let (missing_key_zip, missing_key_sha) = build_variant(None, Some(b"icns-data"));
+        let (wrong_key_zip, wrong_key_sha) = build_variant(Some("AppIcon"), Some(b"icns-data"));
+        let (missing_icns_zip, missing_icns_sha) = build_variant(Some("Conn"), None);
+        let (empty_icns_zip, empty_icns_sha) = build_variant(Some("Conn"), Some(b""));
+        let (suffix_ok_zip, suffix_ok_sha) = build_variant(Some("Conn.icns"), Some(b"icns-data"));
+
+        let p_missing_key = Arc::new(missing_key_zip);
+        let p_wrong_key = Arc::new(wrong_key_zip);
+        let p_missing_icns = Arc::new(missing_icns_zip);
+        let p_empty_icns = Arc::new(empty_icns_zip);
+        let p_suffix_ok = Arc::new(suffix_ok_zip);
+
+        let router = Router::new()
+            .route(
+                "/missing-key.zip",
+                get({
+                    let p = Arc::clone(&p_missing_key);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/wrong-key.zip",
+                get({
+                    let p = Arc::clone(&p_wrong_key);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/missing-icns.zip",
+                get({
+                    let p = Arc::clone(&p_missing_icns);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/empty-icns.zip",
+                get({
+                    let p = Arc::clone(&p_empty_icns);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/suffix-ok.zip",
+                get({
+                    let p = Arc::clone(&p_suffix_ok);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            );
+        let (base_url, server) = spawn_archive_server(router).await;
+        let fetcher = LocalHttpTestFetcher {
+            base_url,
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(&dir);
+        let live_app = env.system_applications_dir.join("Conn GPUI.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+
+        for (label, file, bytes, sha, expected_code) in [
+            (
+                "missing CFBundleIconFile",
+                "missing-key.zip",
+                p_missing_key.len() as u64,
+                missing_key_sha,
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "wrong CFBundleIconFile",
+                "wrong-key.zip",
+                p_wrong_key.len() as u64,
+                wrong_key_sha,
+                error_code::VERIFY_FAILED,
+            ),
+            (
+                "missing Conn.icns",
+                "missing-icns.zip",
+                p_missing_icns.len() as u64,
+                missing_icns_sha,
+                error_code::ARCHIVE_INVALID,
+            ),
+            (
+                "empty Conn.icns",
+                "empty-icns.zip",
+                p_empty_icns.len() as u64,
+                empty_icns_sha,
+                error_code::ARCHIVE_INVALID,
+            ),
+        ] {
+            let order = make_order("0.5.0", COMMIT_V1, bytes, &sha, None, file);
+            let err = run_with_deps(
+                &env,
+                &fetcher,
+                verifier.clone(),
+                &serde_json::to_value(&order).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(err.code(), expected_code, "{label}: {err}");
+            assert!(!live_app.exists(), "{label} must not install");
+        }
+
+        // `CFBundleIconFile = Conn.icns` with non-empty `Contents/Resources/Conn.icns` installs cleanly.
+        let ok_order = make_order(
+            "0.5.0",
+            COMMIT_V1,
+            p_suffix_ok.len() as u64,
+            &suffix_ok_sha,
+            None,
+            "suffix-ok.zip",
+        );
+        let receipt: AppInstallReceipt = serde_json::from_value(
+            run_with_deps(
+                &env,
+                &fetcher,
+                verifier,
+                &serde_json::to_value(&ok_order).unwrap(),
+                &RunControls::default(),
+            )
+            .await
+            .expect("Conn.icns suffix should install cleanly"),
+        )
+        .unwrap();
+        assert_eq!(receipt.outcome, AppInstallOutcome::Installed);
+        assert!(live_app.join("Contents/Resources/Conn.icns").is_file());
 
         server.abort();
     }

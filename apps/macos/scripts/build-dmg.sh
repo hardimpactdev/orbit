@@ -141,6 +141,8 @@ else
 fi
 
 [[ ! -L "$AGENT_SOURCE" && -f "$AGENT_SOURCE" ]] || die "signed orbit-agent binary missing or not a regular file: $AGENT_SOURCE"
+ICON_SOURCE="$APP_DIR/Resources/Orbit.icns"
+[[ ! -L "$ICON_SOURCE" && -f "$ICON_SOURCE" && -s "$ICON_SOURCE" ]] || die "missing app icon at $ICON_SOURCE"
 [[ -f "$VERIFY_SCRIPT" ]] || die "missing signature verifier: $VERIFY_SCRIPT"
 [[ "$CODESIGN_BIN" == /* && -x "$CODESIGN_BIN" ]] || die "codesign executable unavailable at $CODESIGN_BIN"
 [[ "$HDIUTIL_BIN" == /* && -x "$HDIUTIL_BIN" ]] || die "hdiutil executable unavailable at $HDIUTIL_BIN"
@@ -186,6 +188,7 @@ mkdir -p "$STAGE_APP/Contents/MacOS" \
 
 cp "$BIN_DIR/OrbitApp" "$STAGE_APP/Contents/MacOS/OrbitApp"
 cp -p "$STAGED_AGENT" "$STAGE_APP/Contents/MacOS/orbit-agent"
+cp "$ICON_SOURCE" "$STAGE_APP/Contents/Resources/Orbit.icns"
 cp "$APP_DIR/Resources/dev.hardimpact.orbit-agent.plist" \
    "$STAGE_APP/Contents/Library/LaunchDaemons/dev.hardimpact.orbit-agent.plist"
 
@@ -207,6 +210,8 @@ cat > "$STAGE_APP/Contents/Info.plist" <<'EOF'
     <string>Orbit</string>
     <key>CFBundleExecutable</key>
     <string>OrbitApp</string>
+    <key>CFBundleIconFile</key>
+    <string>Orbit</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

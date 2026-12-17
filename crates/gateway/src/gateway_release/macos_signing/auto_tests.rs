@@ -147,6 +147,13 @@ fn make_station_manifest(
                 "mode": 0o644,
                 "size": 128,
                 "sha256": sha256_hex(b"plist").as_str(),
+            },
+            {
+                "path": "Conn Server.app/Contents/Resources/AppIcon.icns",
+                "type": "file",
+                "mode": 0o644,
+                "size": 64,
+                "sha256": sha256_hex(b"icns-station").as_str(),
             }
         ],
     })
@@ -2340,6 +2347,10 @@ struct CommanderBundleOpts {
     different_cef_renderer: bool,
     extra_macos_binary: bool,
     include_code_signature: bool,
+    omit_icon_plist_key: bool,
+    icon_plist_override: Option<String>,
+    omit_icon_file: bool,
+    empty_icon_file: bool,
 }
 
 fn make_commander_inner_zip(
@@ -2367,6 +2378,12 @@ fn make_commander_inner_zip(
     <string>{commit}</string>
 "#
     );
+    if !opts.omit_icon_plist_key {
+        let icon_value = opts.icon_plist_override.as_deref().unwrap_or("Conn");
+        plist.push_str(&format!(
+            "    <key>CFBundleIconFile</key>\n    <string>{icon_value}</string>\n"
+        ));
+    }
     if let Some((cef_ver, cef_sha, cef_bytes)) = cef_pin {
         plist.push_str(&format!(
             "    <key>OrbitCefVersion</key>\n    <string>{cef_ver}</string>\n"
@@ -2422,6 +2439,18 @@ fn make_commander_inner_zip(
             Some(0o100_755),
         ),
     ];
+    if !opts.omit_icon_file {
+        let icon_bytes = if opts.empty_icon_file {
+            Vec::new()
+        } else {
+            b"icns-conn-fixture".to_vec()
+        };
+        entries.push((
+            "Conn GPUI.app/Contents/Resources/Conn.icns",
+            icon_bytes,
+            Some(0o100_644),
+        ));
+    }
     if opts.extra_macos_binary {
         entries.push((
             "Conn GPUI.app/Contents/MacOS/unexpected-helper",
@@ -5199,4 +5228,137 @@ async fn darwin_technician_signing_allows_rolled_back_mini_via_confirmed_intent_
     .unwrap();
     assert_eq!(out, ReconcileOutcome::RecheckFleet);
     assert_eq!(mini_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn unsigned_zip_verification_enforces_bundle_icon_for_commander_and_station() {
+    let expected_cef = SignedCefRuntimeBinding::for_pinned(
+        Sha256Hex::parse("a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90")
+            .unwrap(),
+        orbit_proto::macos_signing::MIN_CEF_SIGNED_ZIP_BYTES,
+    )
+    .unwrap();
+    let pin = Some((
+        expected_cef.cef_version.as_str(),
+        expected_cef.archive_sha256.as_str(),
+        expected_cef.archive_bytes,
+    ));
+
+    // Commander accepts both `Conn` and `Conn.icns` when non-empty `Conn.icns` is present.
+    let ok_default =
+        make_commander_inner_zip("0.8.0", COMMIT_1, pin, CommanderBundleOpts::default());
+    verify_commander_unsigned_zip(&ok_default, "0.8.0", COMMIT_1, &expected_cef)
+        .expect("default Commander bundle with Conn icon should pass");
+
+    let ok_suffix = make_commander_inner_zip(
+        "0.8.0",
+        COMMIT_1,
+        pin,
+        CommanderBundleOpts {
+            icon_plist_override: Some("Conn.icns".into()),
+            ..CommanderBundleOpts::default()
+        },
+    );
+    verify_commander_unsigned_zip(&ok_suffix, "0.8.0", COMMIT_1, &expected_cef)
+        .expect("Commander bundle with Conn.icns suffix should pass");
+
+    for (label, opts) in [
+        (
+            "missing CFBundleIconFile",
+            CommanderBundleOpts {
+                omit_icon_plist_key: true,
+                ..CommanderBundleOpts::default()
+            },
+        ),
+        (
+            "wrong CFBundleIconFile",
+            CommanderBundleOpts {
+                icon_plist_override: Some("AppIcon".into()),
+                ..CommanderBundleOpts::default()
+            },
+        ),
+        (
+            "missing Conn.icns",
+            CommanderBundleOpts {
+                omit_icon_file: true,
+                ..CommanderBundleOpts::default()
+            },
+        ),
+        (
+            "empty Conn.icns",
+            CommanderBundleOpts {
+                empty_icon_file: true,
+                ..CommanderBundleOpts::default()
+            },
+        ),
+    ] {
+        let zip = make_commander_inner_zip("0.8.0", COMMIT_1, pin, opts);
+        let err =
+            verify_commander_unsigned_zip(&zip, "0.8.0", COMMIT_1, &expected_cef).expect_err(label);
+        assert!(
+            matches!(err, SignError::PolicyViolation(_)),
+            "{label}: expected PolicyViolation, got {err:?}"
+        );
+    }
+
+    // Station outer ZIP refuses manifest lacking non-empty `Contents/Resources/AppIcon.icns`.
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_no_icon = json!({
+        "schema": 1,
+        "kind": "conn-server-macos-arm64-unsigned",
+        "version": "0.8.0",
+        "tag": null,
+        "commit": COMMIT_1,
+        "repository": APPROVED_REPOSITORY,
+        "run": {"id": "4100", "attempt": "1"},
+        "zip": {
+            "name": "conn-server-0.8.0-macos-arm64-unsigned.zip",
+            "sha256": sha256_hex(UNSIGNED_STATION_ZIP).as_str(),
+            "bytes": UNSIGNED_STATION_ZIP.len(),
+        },
+        "bundle": {
+            "identifier": "com.nckrtl.conn-server",
+            "shortVersion": "0.8.0",
+            "build": "1",
+            "commit": COMMIT_1,
+        },
+        "entries": [
+            {
+                "path": "Conn Server.app/Contents/Info.plist",
+                "type": "file",
+                "mode": 0o644,
+                "size": 128,
+                "sha256": sha256_hex(b"plist").as_str(),
+            }
+        ],
+    })
+    .to_string()
+    .into_bytes();
+    let outer_no_icon = make_outer_zip(&[
+        (
+            "conn-server-0.8.0-macos-arm64-unsigned.zip",
+            UNSIGNED_STATION_ZIP,
+            Some(0o100_644),
+        ),
+        (
+            "conn-server-0.8.0-macos-arm64-unsigned.json",
+            &manifest_no_icon,
+            Some(0o100_644),
+        ),
+    ]);
+    let cand = verified_candidate(
+        SigningProduct::AgentStation,
+        COMMIT_1,
+        4100,
+        1,
+        9410,
+        &outer_no_icon,
+    );
+    let outer_file = write_downloaded_zip(dir.path(), &outer_no_icon);
+    let err = extract_and_bind_artifact_zip(&cand, outer_file.file.path(), None)
+        .expect_err("Station manifest without AppIcon.icns must fail");
+    assert!(
+        matches!(err, SignError::PolicyViolation(_)),
+        "expected PolicyViolation, got {err:?}"
+    );
 }
