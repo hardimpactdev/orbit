@@ -2394,6 +2394,7 @@ async fn a_promotion_or_rollback_resumes_starts_its_old_default_held(app: Applic
             role_settings: Some(settings.digest()),
             pki: None,
             runtimes: None,
+            station: None,
             bridge_address: None,
             apt_repositories: Default::default(),
             firewall: None,

@@ -118,6 +118,7 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
         role_settings: Some(s.role_settings_digest()),
         pki: s.pki.as_ref().map(orbit_proto::pki::NodePki::digest),
         runtimes: Some(s.runtimes().digest()),
+        station: observed_station(s),
         bridge_address: bridge_address(s),
         firewall: firewall::observe(s),
         wireguard_peer: orbit_agent_vpn::observe(s.wireguard_interface(), &s.prefix),
@@ -130,6 +131,25 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
             }
         },
     }
+}
+
+/// Truthfully reports the active Station identity digest only when `<state>/station.json` holds
+/// a valid identity AND `<runtime_root>/conn-server/current` resolves to that exact commit on disk
+/// with all required Station files present.
+pub(crate) fn observed_station(s: &Settings) -> Option<String> {
+    observed_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref())
+}
+
+fn observed_station_at(
+    runtime_root: &Path,
+    station: Option<&orbit_proto::station::StationIdentity>,
+) -> Option<String> {
+    let identity = station?;
+    if identity.validate().is_err() {
+        return None;
+    }
+    let (active_id, _) = roles::runtime::active_station(runtime_root)?;
+    (active_id == identity.commit).then(|| identity.digest())
 }
 
 fn instance_power(s: &Settings) -> Result<BTreeMap<u64, orbit_proto::PowerState>, String> {
@@ -222,6 +242,7 @@ fn content(state: &NodeState) -> String {
         &state.apt_repositories,
         &state.role_settings,
         &state.runtimes,
+        &state.station,
         &state.firewall,
         &state.wireguard_peer,
         &state.instance_power,
@@ -246,6 +267,12 @@ fn stamp(s: &Settings) -> Vec<(String, Option<(i64, i64)>)> {
         REBOOT_MARKER.to_owned(),
         s.role_settings_path(),
         s.runtimes_path(),
+        s.station_path(),
+        format!(
+            "{}/{}/current",
+            roles::runtime::root(s),
+            roles::runtime::station::DIR_NAME
+        ),
         "/etc/chrony/chrony.conf".to_owned(),
         "/etc/chrony/conf.d".to_owned(),
         "/etc/chrony/sources.d".to_owned(),
@@ -496,5 +523,62 @@ mod tests {
         );
         assert!(!sender.stale(tick(0) + KEEPALIVE - Duration::from_millis(1)));
         fs::remove_dir_all(&s.state).unwrap();
+    }
+
+    #[test]
+    fn observed_station_reports_digest_only_when_disk_matches_persisted_identity() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("opt/orbit-runtime");
+        let commit = "a".repeat(40);
+        let identity = orbit_proto::station::StationIdentity {
+            commit: commit.clone(),
+            sha256: "b".repeat(64),
+            bytes: 2048,
+        };
+
+        // Nothing installed on disk -> None even if station.json has an identity.
+        assert_eq!(observed_station_at(&root, Some(&identity)), None);
+
+        // Install complete Station tree under `<root>/conn-server/<commit>`.
+        let dir = root.join("conn-server").join(&commit);
+        for (rel, exec) in [
+            ("conn-server", true),
+            ("chrome.json", false),
+            ("sdk-host/index.mjs", false),
+            ("sdk-host/drivers/claude.mjs", false),
+            (
+                "sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                false,
+            ),
+        ] {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, b"ok").unwrap();
+            if exec {
+                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+
+        // Still None until `current` symlink points to `commit`.
+        assert_eq!(observed_station_at(&root, Some(&identity)), None);
+
+        symlink(&commit, root.join("conn-server/current")).unwrap();
+        assert_eq!(
+            observed_station_at(&root, Some(&identity)),
+            Some(identity.digest())
+        );
+
+        // If `station.json` names a different commit than `current`, report None (drift!).
+        let other = orbit_proto::station::StationIdentity {
+            commit: "c".repeat(40),
+            ..identity.clone()
+        };
+        assert_eq!(observed_station_at(&root, Some(&other)), None);
+
+        // If a required file is removed from disk, report None (truthful drift!).
+        fs::remove_file(dir.join("sdk-host/index.mjs")).unwrap();
+        assert_eq!(observed_station_at(&root, Some(&identity)), None);
     }
 }
