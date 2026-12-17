@@ -203,6 +203,7 @@ impl ConnApp {
                 environment_id,
             } => self.activate_thread(&thread_id, environment_id.as_deref(), cx),
             DeepLink::WorkspaceRoot(root) => self.activate_workspace_root(&root, cx).is_ok(),
+            DeepLink::Document(link) => self.open_orbit_document(&link, cx),
         }
     }
 

@@ -4303,3 +4303,154 @@ async fn pull_request_agent_tool_sequences_prerequisite_before_followup(cx: &mut
         cx.remove_global::<TestPanelPages>();
     });
 }
+
+/// Hub as an Orbit document test sees it: one Markdown document, one image, and a 404.
+struct ScriptedOrbitDocuments;
+
+impl conn_panel_files::OrbitDocumentSource for ScriptedOrbitDocuments {
+    fn load(
+        &self,
+        document: conn_state::OrbitDocumentRef,
+    ) -> conn_panel_files::LocalFuture<Result<conn_panel_files::OrbitDocumentView, String>> {
+        use conn_panel_files::{OrbitDocumentContent, OrbitDocumentView};
+        let answer = match (document.project(), document.entry()) {
+            ("orbit", 341) => Ok(OrbitDocumentView {
+                name: "Migration orchestrator guide.md".into(),
+                path:
+                    "Orbit - Hub and Commander implementation plan/Migration orchestrator guide.md"
+                        .into(),
+                revision: 1,
+                media_type: "text/markdown".into(),
+                content: OrbitDocumentContent::Text("# Migration orchestrator guide\n".into()),
+            }),
+            ("orbit", 9) => Ok(OrbitDocumentView {
+                name: "shot.png".into(),
+                path: "Shots/shot.png".into(),
+                revision: 2,
+                media_type: "image/png".into(),
+                content: OrbitDocumentContent::Image {
+                    mime: "image/png",
+                    bytes: tiny_png(),
+                },
+            }),
+            _ => Err(
+                "This Orbit document does not exist. It may have been archived or deleted.".into(),
+            ),
+        };
+        Box::pin(async move { answer })
+    }
+
+    fn load_image(
+        &self,
+        _url: String,
+    ) -> conn_panel_files::LocalFuture<Result<(&'static str, Vec<u8>), String>> {
+        Box::pin(async { Ok(("image/png", tiny_png())) })
+    }
+}
+
+fn tiny_png() -> Vec<u8> {
+    let picture = image::RgbaImage::from_pixel(4, 3, image::Rgba([10, 120, 200, 255]));
+    let mut out = std::io::Cursor::new(Vec::new());
+    picture
+        .write_to(&mut out, image::ImageFormat::Png)
+        .expect("encodes");
+    out.into_inner()
+}
+
+/// A clicked Orbit document link opens the document read-only in the Files viewer as its own tab,
+/// with no thread selected and no server connection. Every scheme opens it, the app's own
+/// `conn://document-start` label opens nothing, a missing document shows its error in the tab,
+/// and an image document opens in the image viewer when clicked.
+#[gpui_kit::test]
+fn an_orbit_document_link_opens_in_the_files_panel_without_a_thread(cx: &mut TestAppContext) {
+    use conn_state::{OrbitDocumentRef, PanelSurface};
+    let (window, app) = super::mount_app(cx);
+    let files = cx.update(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .files_for_test()
+    });
+    cx.update(|cx| {
+        files.update(cx, |files, _| {
+            files.set_orbit_document_source(std::rc::Rc::new(ScriptedOrbitDocuments));
+        });
+    });
+    let chat = cx.update(|cx| app.read(cx).chat_for_test());
+    let click = |cx: &mut TestAppContext, url: &str| {
+        cx.update(|cx| {
+            chat.update(cx, |_, cx| {
+                cx.emit(crate::chat::ChatEvent::OpenDeepLink(url.to_owned()));
+            });
+        });
+        render_frames(cx, window);
+    };
+    let active =
+        |cx: &mut TestAppContext| cx.update(|cx| app.read(cx).right_panel_tabs().active().cloned());
+    let doc = |entry: u64| OrbitDocumentRef::new("orbit", entry).expect("a document");
+
+    cx.update(|cx| app.update(cx, |app, cx| app.clear_thread_for_test(cx)));
+    render_frames(cx, window);
+    assert_eq!(
+        cx.read(|cx| app.read(cx).layout().selected_thread_id.clone()),
+        None
+    );
+    click(cx, "conn://document/orbit/341");
+    assert_eq!(active(cx), Some(PanelSurface::OrbitDocument(doc(341))));
+    cx.update(|cx| {
+        let files = files.read(cx);
+        assert_eq!(
+            files.preview_for_test(),
+            ("text", "# Migration orchestrator guide\n".into())
+        );
+        assert_eq!(
+            files.orbit_header_for_test(),
+            Some((
+                "orbit · Orbit - Hub and Commander implementation plan/Migration orchestrator guide.md · rev 1"
+                    .into(),
+                false
+            ))
+        );
+    });
+    cx.update_window(window, |_, window, _| {
+        assert!(window.try_find_by_label("Read-only").is_some());
+        assert!(window.try_find_by_label("Refresh from Orbit").is_some());
+    })
+    .expect("window");
+    assert!(cx.read(|cx| app.read(cx).layout().right_panel_open));
+
+    // The other schemes, and the OS deep link path, open the same way.
+    click(cx, "orbit-dev://document/orbit/404");
+    assert_eq!(active(cx), Some(PanelSurface::OrbitDocument(doc(404))));
+    cx.update(|cx| {
+        assert_eq!(
+            files.read(cx).preview_for_test(),
+            (
+                "error",
+                "This Orbit document does not exist. It may have been archived or deleted.".into()
+            )
+        );
+    });
+    assert!(cx.update(|cx| app.update(cx, |app, cx| {
+        app.handle_deep_link("orbit://document/orbit/9", cx)
+    })));
+    render_frames(cx, window);
+    assert_eq!(active(cx), Some(PanelSurface::OrbitDocument(doc(9))));
+    assert_eq!(cx.update(|cx| files.read(cx).preview_for_test().0), "image");
+
+    // Clicking the image opens Conn's image viewer on it.
+    cx.update_window(window, |_, window, cx| {
+        window.click("files-orbit-image", cx)
+    })
+    .expect("window");
+    render_frames(cx, window);
+    assert!(cx.update(|cx| app.read(cx).image_viewer_for_test().is_some()));
+
+    // The app's own labels are not document links.
+    assert!(!cx.update(|cx| app.update(cx, |app, cx| {
+        app.handle_deep_link("conn://document-start", cx)
+    })));
+    assert!(
+        !cx.update(|cx| app.update(cx, |app, cx| app.handle_deep_link("conn://annotations", cx)))
+    );
+}

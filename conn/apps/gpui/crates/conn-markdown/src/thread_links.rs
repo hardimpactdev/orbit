@@ -143,6 +143,9 @@ pub fn chip_label(
 pub enum ProsePart {
     Text(String),
     ThreadLink(String),
+    /// An Orbit document link written out in prose (`conn://document/orbit/341`): clicking opens
+    /// the document in the Files panel.
+    DocumentLink(String),
 }
 
 const BARE_SCHEMES: [&str; 4] = [
@@ -165,8 +168,10 @@ pub fn split_bare_links(text: &str) -> Vec<ProsePart> {
     let mut plain_from = 0;
     let mut at = 0;
     while at < text.len() {
-        let Some(start) = next_scheme(text, at) else {
-            break;
+        let start = match (next_scheme(text, at), next_document(text, at)) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(start), None) | (None, Some(start)) => start,
+            (None, None) => break,
         };
         let after_word = text[..start]
             .chars()
@@ -176,11 +181,20 @@ pub fn split_bare_links(text: &str) -> Vec<ProsePart> {
             .find(conn_desktop::control::is_thread_link_terminator)
             .map_or(text.len(), |offset| start + offset);
         let candidate = text[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?', ']']);
-        if after_word && names_a_thread(candidate) {
+        let part = if !after_word {
+            None
+        } else if names_a_thread(candidate) {
+            Some(ProsePart::ThreadLink(candidate.to_owned()))
+        } else if conn_desktop::control::parse_document_link(candidate).is_some() {
+            Some(ProsePart::DocumentLink(candidate.to_owned()))
+        } else {
+            None
+        };
+        if let Some(part) = part {
             if plain_from < start {
                 parts.push(ProsePart::Text(text[plain_from..start].to_owned()));
             }
-            parts.push(ProsePart::ThreadLink(candidate.to_owned()));
+            parts.push(part);
             plain_from = start + candidate.len();
             at = plain_from;
         } else {
@@ -204,6 +218,27 @@ fn names_a_thread(link: &str) -> bool {
                 ..
             })
         )
+}
+
+/// The byte offset of the first Orbit document link (`conn://document/`, `conn-dev://…`,
+/// `orbit://…`, `orbit-dev://…`, any case) starting at or after `from`.
+fn next_document(text: &str, from: usize) -> Option<usize> {
+    const MARKER: &str = "://document/";
+    const SCHEMES: [&str; 4] = ["conn-dev", "orbit-dev", "conn", "orbit"];
+    let lower = text.to_ascii_lowercase();
+    let mut search = from;
+    while let Some(offset) = lower.get(search..)?.find(MARKER) {
+        let marker = search + offset;
+        let found = SCHEMES.iter().find_map(|scheme| {
+            let start = marker.checked_sub(scheme.len())?;
+            (start >= from && lower.get(start..marker) == Some(*scheme)).then_some(start)
+        });
+        if let Some(start) = found {
+            return Some(start);
+        }
+        search = marker + MARKER.len();
+    }
+    None
 }
 
 /// The byte offset of the first thread link scheme in `text` from `from`.
@@ -236,6 +271,52 @@ mod tests {
                 ("thr-twin", Some("env-box"), "Twin on box"),
             ],
         )
+    }
+
+    #[test]
+    fn splits_out_bare_document_links_in_every_scheme() {
+        assert_eq!(
+            split_bare_links("Also conn-dev://document/x/1 and ORBIT://document/orbit/2!"),
+            vec![
+                ProsePart::Text("Also ".to_owned()),
+                ProsePart::DocumentLink("conn-dev://document/x/1".to_owned()),
+                ProsePart::Text(" and ".to_owned()),
+                ProsePart::DocumentLink("ORBIT://document/orbit/2".to_owned()),
+                ProsePart::Text("!".to_owned()),
+            ]
+        );
+        assert_eq!(
+            split_bare_links("Read conn://document/orbit/341, then (orbit://document/42/7)."),
+            vec![
+                ProsePart::Text("Read ".to_owned()),
+                ProsePart::DocumentLink("conn://document/orbit/341".to_owned()),
+                ProsePart::Text(", then (".to_owned()),
+                ProsePart::DocumentLink("orbit://document/42/7".to_owned()),
+                ProsePart::Text(").".to_owned()),
+            ]
+        );
+        for text in [
+            "conn://document-start",
+            "conn://annotations",
+            "xconn://document/orbit/1",
+            "conn://document/orbit/0",
+            "conn://document/orbit",
+            "https://gateway.orbit/api/v1/projects/orbit/documents/341/content",
+        ] {
+            assert_eq!(
+                split_bare_links(text),
+                vec![ProsePart::Text(text.to_owned())],
+                "{text}"
+            );
+        }
+        assert_eq!(
+            split_bare_links("conn://thread/e1/t1 conn-dev://document/orbit/9"),
+            vec![
+                ProsePart::ThreadLink("conn://thread/e1/t1".to_owned()),
+                ProsePart::Text(" ".to_owned()),
+                ProsePart::DocumentLink("conn-dev://document/orbit/9".to_owned()),
+            ]
+        );
     }
 
     #[test]

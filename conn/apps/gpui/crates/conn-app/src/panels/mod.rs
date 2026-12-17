@@ -189,6 +189,12 @@ pub(crate) enum RightPanelEvent {
     DisplayedFileChanged,
     /// The Files tree asked to open a file as its own tab.
     OpenFile(String),
+    /// An Orbit document's picture should open in the image viewer.
+    OpenImage {
+        name: String,
+        mime: String,
+        bytes: Arc<Vec<u8>>,
+    },
     Definition(conn_contract::source::SourceLocation),
     /// A debug-bar source link asked for a file in Conn's Files panel.
     OpenSource(conn_contract::source::SourceLocation),
@@ -369,6 +375,8 @@ pub struct RightPanel {
     tabs: RightPanelTabs,
     /// The open file when `tab` is [`RightPanelTab::File`].
     file: Option<String>,
+    /// The Orbit document the file tab shows instead of `file`.
+    orbit_document: Option<conn_state::OrbitDocumentRef>,
     add_menu_open: bool,
     maximized: bool,
     project_id: Option<String>,
@@ -545,6 +553,7 @@ impl RightPanel {
                     &crate::chat::markdown::MarkdownOptions::files_preview(),
                 )
             }));
+            files.set_orbit_document_source(Rc::new(crate::orbit_documents::LiveOrbitDocuments));
             files
         });
         cx.subscribe(
@@ -566,6 +575,13 @@ impl RightPanel {
                 }
                 files::FilesEvent::AddToChat(mention) => {
                     cx.emit(RightPanelEvent::InsertMention(mention.clone()));
+                }
+                files::FilesEvent::OpenImage { name, mime, bytes } => {
+                    cx.emit(RightPanelEvent::OpenImage {
+                        name: name.clone(),
+                        mime: mime.clone(),
+                        bytes: bytes.clone(),
+                    });
                 }
                 files::FilesEvent::OpenInBrowser(url) => {
                     let _ = this;
@@ -602,6 +618,7 @@ impl RightPanel {
                 tabs
             },
             file: None,
+            orbit_document: None,
             add_menu_open: false,
             maximized: false,
             project_id: None,
@@ -3059,7 +3076,9 @@ impl RightPanel {
             other => other,
         };
         if tab == RightPanelTab::File {
-            if let Some(path) = self.file.clone() {
+            if let Some(document) = self.orbit_document.clone() {
+                self.set_orbit_document(document, cx);
+            } else if let Some(path) = self.file.clone() {
                 self.set_file(path, cx);
             }
             return;
@@ -3190,7 +3209,25 @@ impl RightPanel {
         self.add_menu_open = false;
         self.tab = RightPanelTab::File;
         self.file = Some(path.clone());
+        self.orbit_document = None;
         self.files.update(cx, |p, cx| p.show_preview_at(path, cx));
+        self.sync_surface_visibility(cx);
+        cx.notify();
+    }
+
+    /// Shows the Orbit document `document` read-only in the file tab, reading it from Hub.
+    pub fn set_orbit_document(
+        &mut self,
+        document: conn_state::OrbitDocumentRef,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.tabs
+            .activate(PanelSurface::OrbitDocument(document.clone()));
+        self.add_menu_open = false;
+        self.tab = RightPanelTab::File;
+        self.orbit_document = Some(document.clone());
+        self.files
+            .update(cx, |files, cx| files.show_orbit_document(document, cx));
         self.sync_surface_visibility(cx);
         cx.notify();
     }
@@ -3201,6 +3238,7 @@ impl RightPanel {
             PanelSurface::Kind(tab) => self.set_tab(tab.clone(), cx),
             PanelSurface::File(path) => self.set_file(path.clone(), cx),
             PanelSurface::Browser(id) => self.set_browser(*id, cx),
+            PanelSurface::OrbitDocument(document) => self.set_orbit_document(document.clone(), cx),
         }
     }
 
@@ -3222,6 +3260,11 @@ impl RightPanel {
     /// The active surface.
     #[must_use]
     pub fn surface(&self) -> PanelSurface {
+        if self.tab == RightPanelTab::File
+            && let Some(document) = &self.orbit_document
+        {
+            return PanelSurface::OrbitDocument(document.clone());
+        }
         match (&self.tab, &self.file, self.active_browser) {
             (RightPanelTab::File, Some(path), _) => PanelSurface::File(path.clone()),
             (RightPanelTab::Browser, _, Some(id)) => PanelSurface::Browser(id),
@@ -3292,6 +3335,11 @@ impl RightPanel {
     }
 
     pub(crate) fn release_closed_file(&mut self, tab: &PanelSurface, cx: &mut Context<'_, Self>) {
+        if let PanelSurface::OrbitDocument(document) = tab
+            && self.orbit_document.as_ref() == Some(document)
+        {
+            self.orbit_document = None;
+        }
         if let PanelSurface::File(path) = tab {
             self.files.update(cx, |files, cx| {
                 files.release_closed_file(file_path::split_line_suffix(path).0, cx)

@@ -17,6 +17,7 @@ mod header;
 pub(crate) use conn_ui::icons;
 mod live;
 mod menus;
+mod orbit_documents;
 mod orbit_sync;
 pub(crate) use conn_panel_browser::orbit_tasks;
 #[cfg(test)]

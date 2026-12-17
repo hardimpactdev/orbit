@@ -907,7 +907,9 @@ fn push_text(out: &mut Vec<InlineSpan>, text: &str, style: InlineStyle, link: Op
     for part in split_bare_links(text) {
         match part {
             ProsePart::Text(text) => push_span(out, &text, style, None),
-            ProsePart::ThreadLink(url) => push_span(out, &url, style, Some(&url)),
+            ProsePart::ThreadLink(url) | ProsePart::DocumentLink(url) => {
+                push_span(out, &url, style, Some(&url));
+            }
         }
     }
 }
@@ -2147,10 +2149,27 @@ fn parse_plain_inline_spans(line: &str, workspace_root: Option<&str>) -> Vec<Inl
             && let Some((end_rel, label, target)) = parse_plain_markdown_link(rest, workspace_root)
         {
             flush_plain(&mut out, &line[plain_start..cursor]);
-            push_span(&mut out, label, InlineStyle::default(), Some(target));
+            push_span(&mut out, &label, InlineStyle::default(), Some(target));
             cursor += end_rel;
             plain_start = cursor;
             continue;
+        }
+        if conn_desktop::control::starts_document_link(rest) {
+            let after_word = line[..cursor]
+                .chars()
+                .next_back()
+                .is_none_or(|ch| !(ch.is_alphanumeric() || matches!(ch, '/' | '-' | '_')));
+            let rel_end = rest
+                .find(conn_desktop::control::is_thread_link_terminator)
+                .unwrap_or(rest.len());
+            let candidate = rest[..rel_end].trim_end_matches(['.', ',', ';', ':', '!', '?', ']']);
+            if after_word && conn_desktop::control::parse_document_link(candidate).is_some() {
+                flush_plain(&mut out, &line[plain_start..cursor]);
+                push_span(&mut out, candidate, InlineStyle::default(), Some(candidate));
+                cursor += candidate.len();
+                plain_start = cursor;
+                continue;
+            }
         }
         if rest.starts_with("file://") {
             let after_word = line[..cursor]
@@ -2185,10 +2204,32 @@ fn parse_plain_inline_spans(line: &str, workspace_root: Option<&str>) -> Vec<Inl
 fn parse_plain_markdown_link<'a>(
     slice: &'a str,
     workspace_root: Option<&str>,
-) -> Option<(usize, &'a str, &'a str)> {
-    let close_bracket = slice.get(1..)?.find(']')? + 1;
-    let label = &slice[1..close_bracket];
-    if label.is_empty() || label.contains('[') {
+) -> Option<(usize, String, &'a str)> {
+    // The label ends at the first `]` that is not escaped; `\[`, `\]` and `\\` stand for
+    // themselves, as Hub escapes them in a document's name (`[Plan \[draft\]](conn://…)`).
+    let mut label = String::new();
+    let mut close_bracket = None;
+    let mut chars = slice.char_indices().skip(1);
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '\\' => match chars.next() {
+                Some((_, escaped @ ('[' | ']' | '\\'))) => label.push(escaped),
+                Some((_, other)) => {
+                    label.push('\\');
+                    label.push(other);
+                }
+                None => return None,
+            },
+            ']' => {
+                close_bracket = Some(index);
+                break;
+            }
+            '[' => return None,
+            _ => label.push(ch),
+        }
+    }
+    let close_bracket = close_bracket?;
+    if label.is_empty() {
         return None;
     }
     let after = slice.get(close_bracket + 1..)?;
@@ -2197,10 +2238,15 @@ fn parse_plain_markdown_link<'a>(
     }
     let close_paren = after.get(1..)?.find(')')? + 1;
     let target = after[1..close_paren].trim();
+    let target = target
+        .strip_prefix('<')
+        .and_then(|inner| inner.strip_suffix('>'))
+        .unwrap_or(target);
     if target.is_empty() {
         return None;
     }
     let is_supported = parse_thread_link(target).is_some()
+        || conn_desktop::control::parse_document_link(target).is_some()
         || resolve_markdown_file_link(target, workspace_root).is_some();
     if !is_supported {
         return None;
@@ -4212,6 +4258,90 @@ mod tests {
         assert_eq!(
             text,
             "See conn://thread/env-1/thr-1, then t3-thread://v2/env-1/thr-2."
+        );
+    }
+
+    #[test]
+    fn orbit_document_links_open_in_the_app_in_every_form() {
+        let doc = |url: &str| ClickTarget::DeepLink(url.to_owned());
+        for url in [
+            "conn://document/orbit/341",
+            "conn-dev://document/orbit/341",
+            "orbit://document/orbit/341",
+            "orbit-dev://document/42/7",
+        ] {
+            // A Markdown link keeps its label; a bare link and an autolink are the link itself.
+            assert_eq!(
+                click_targets(&format!("Read [Guide]({url}) now.")),
+                vec![doc(url)],
+                "{url}"
+            );
+            assert_eq!(
+                click_targets(&format!("Read {url}.")),
+                vec![doc(url)],
+                "{url}"
+            );
+            assert_eq!(
+                click_targets(&format!("Read <{url}>.")),
+                vec![doc(url)],
+                "{url}"
+            );
+            assert_eq!(
+                link_click_target(url, true, Some("/repo")),
+                doc(url),
+                "never a workspace file"
+            );
+        }
+        // Hub escapes brackets in a document's name.
+        let spans = paragraph_spans(r"Read [Plan \[draft\] v2](conn://document/orbit/341).");
+        assert_eq!(
+            linked(&spans),
+            vec![("Plan [draft] v2", "conn://document/orbit/341")]
+        );
+        // The app's own labels and Gateway URLs are left alone.
+        assert!(
+            linked(&paragraph_spans(
+                "conn://document-start and conn://annotations"
+            ))
+            .is_empty()
+        );
+        let gateway = "https://gateway.orbit/api/v1/projects/orbit/documents/341/content";
+        assert_eq!(
+            click_targets(&format!("[raw]({gateway})")),
+            vec![ClickTarget::Url(gateway.to_owned())]
+        );
+    }
+
+    #[test]
+    fn user_bubbles_link_bare_and_escaped_document_links() {
+        let spans = parse_plain_inline_spans(
+            r"See [Plan \[draft\]](conn://document/orbit/341) and orbit://document/42/7, \
+              not conn://document-start or xconn://document/a/1.",
+            None,
+        );
+        assert_eq!(
+            linked(&spans),
+            vec![
+                ("Plan [draft]", "conn://document/orbit/341"),
+                ("orbit://document/42/7", "orbit://document/42/7"),
+            ]
+        );
+        let text: String = spans.iter().map(|s| s.text.as_str()).collect();
+        assert!(text.ends_with("not conn://document-start or xconn://document/a/1."));
+        let spans = parse_plain_inline_spans("[Guide](<conn-dev://document/orbit/9>)", None);
+        assert_eq!(
+            linked(&spans),
+            vec![("Guide", "conn-dev://document/orbit/9")]
+        );
+        // An escaped label still links a thread, and a label with an open bracket stays text.
+        let spans = parse_plain_inline_spans(r"[a \] b](conn://thread/env-1/thr-1)", None);
+        assert_eq!(linked(&spans), vec![("a ] b", "conn://thread/env-1/thr-1")]);
+        assert_eq!(
+            linked(&parse_plain_inline_spans(
+                "[a [b](conn://document/o/1)",
+                None
+            )),
+            vec![("b", "conn://document/o/1")]
         );
     }
 
