@@ -426,3 +426,133 @@ async fn a_workflow_saved_before_parking_existed_parks(_app: Application) {
     let fake = fake("awake").await;
     assert!(consider(&fake, group.id).await);
 }
+
+/// Starts a park in the background while the node holds its sleep, and waits until the sleep Operation runs.
+async fn park_held(
+    fake: &Arc<Fake>,
+    task: i64,
+) -> (Arc<tokio::sync::Notify>, tokio::task::JoinHandle<bool>) {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.sleep_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let host = fake.host();
+    let parking = laravel::task::spawn(async move { park::consider(&host, task).await.unwrap() });
+    for _ in 0..400 {
+        if sleeps(fake) == 1 {
+            return (gate, parking);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!("the park did not start its sleep: {:?}", fake.calls());
+}
+
+#[laravel::test(app = app)]
+async fn a_park_lets_go_of_the_task_while_the_node_puts_it_to_sleep(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("awake").await;
+    let (gate, parking) = park_held(&fake, group.id).await;
+
+    // The sleep runs on the node and no task lock is held: every other step can take the task.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(fake.task_locks.load(std::sync::atomic::Ordering::SeqCst), 0);
+    gate.notify_one();
+    assert!(parking.await.unwrap());
+    assert!(!*fake.locked_during_sleep.lock().unwrap());
+    assert_eq!(fake.power(), "asleep");
+}
+
+#[laravel::test(app = app)]
+async fn a_second_park_during_a_sleep_in_flight_starts_no_second_sleep(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("awake").await;
+    let (gate, parking) = park_held(&fake, group.id).await;
+
+    // The running sleep holds the task instance, so a second trigger finds nothing to park.
+    assert!(!consider(&fake, group.id).await);
+    reconcile(&fake.host()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(sleeps(&fake), 1);
+
+    gate.notify_one();
+    assert!(parking.await.unwrap());
+    assert_eq!(sleeps(&fake), 1);
+}
+
+#[laravel::test(app = app)]
+async fn feedback_during_a_held_sleep_is_recorded_at_once_and_its_round_runs_after_a_wake(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("awake").await;
+    let (gate, parking) = park_held(&fake, group.id).await;
+
+    // The round is recorded while the node still freezes the task instance; its turn waits for a wake.
+    tokio::time::timeout(Duration::from_secs(2), feedback_round(&fake.host(), &group))
+        .await
+        .expect("the feedback waited for the sleep");
+    assert!(tasks_store::wake_requested(group.id).await.unwrap());
+    assert!(!fake.calls().contains(&"task_turn"));
+
+    // The sleep ends, the wake waits for it and wakes the task instance, and the round's turn goes out.
+    gate.notify_one();
+    assert!(parking.await.unwrap());
+    woken(&fake).await;
+    assert_eq!(
+        fake.calls(),
+        ["instance_sleep_frozen", "instance_wake", "task_turn"]
+    );
+    assert_eq!(fake.power(), "awake");
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+#[laravel::test(app = app)]
+async fn an_interactive_linux_task_never_parks_also_after_finish_and_publication(
+    _app: Application,
+) {
+    let group = interactive_started().await;
+    // The user finished: the finished commit was checked, approved and published, and the task waits for review.
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    workflow.interactive = Some(InteractiveWorkflow {
+        turns: 2,
+        last_request: None,
+        last_run_id: None,
+        finished_commit: Some(commit(HEAD)),
+    });
+    workflow.step = Step::Approved(commit(HEAD));
+    store::save(group.id, &workflow).await.unwrap();
+    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+    tasks_store::sql(
+        "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)",
+    )
+    .unwrap()
+    .bind(group.id)
+    .bind(
+        json!({"number": 7, "url": "https://github.com/acme/shop/pull/7", "commit": HEAD})
+            .to_string(),
+    )
+    .bind(tasks_store::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+    // Its copy is a Linux task instance, with no macOS host.
+    assert!(
+        tasks_store::task_instance(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .host
+            .is_none()
+    );
+    let fake = fake("awake").await;
+    stays_awake(&fake, group.id).await;
+    reconcile(&fake.host()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(sleeps(&fake), 0);
+}

@@ -800,7 +800,7 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 10] = [
+pub const DURABLE: [&str; 11] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
@@ -811,6 +811,8 @@ pub const DURABLE: [&str; 10] = [
     kinds::CI_SCALESET_PROOF,
     kinds::CI_SCALESET_MACOS_NATIVE,
     kinds::MACOS_POLAR_RELEASE,
+    // Only a task instance's freeze-only sleep resumes; every other sleep still ends `failed` at a restart.
+    kinds::INSTANCE_SLEEP,
 ];
 
 /// After a Gateway restart: every running durable Operation runs again and waits for the orders it already sent;

@@ -276,10 +276,12 @@ impl Resources for GatewayResources {
         })
     }
 
-    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<()>> {
+    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
         Box::pin(async move {
             outside_transaction()?;
-            Ok(api::instances::sleep_for_task(&self.state, id).await?)
+            Ok(api::instances::sleep_for_task(&self.state, id)
+                .await?
+                .map(operation_facts))
         })
     }
 

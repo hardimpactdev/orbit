@@ -12,9 +12,9 @@
 //! Operation holds the task instance, the node is offline or its agent lacks the freeze-only sleep) leaves the task
 //! awake on its slot and unflagged; the next of those steps tries again.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use orbit_extension::{Host, HostResult};
+use orbit_extension::{Host, HostResult, OperationStatus};
 
 use crate::{
     SLUG,
@@ -40,10 +40,15 @@ pub(crate) fn schedule(task: i64) {
     });
 }
 
-/// Takes the task lock, and when task `task` only waits, puts its task instance to sleep. Holds the task lock until
-/// the sleep ends, so no step starts beside it; a step that comes meanwhile waits for the lock, then wakes the task
-/// instance again. Answers whether it parked. Errors are the Gateway database's only: a sleep that does not happen
-/// changes nothing.
+/// How long a park waits for its sleep Operation without the task lock: core's answer timeout for a power order, and a
+/// little more.
+const SLEEP_WAIT: Duration = Duration::from_secs(6 * 60 + 30);
+
+/// When task `task` only waits, puts its task instance to sleep. Under the task lock it checks the task and starts the
+/// sleep Operation, which holds the task instance from then on; then it lets go of the task lock and waits for the
+/// sleep without it, as no step waits on a node while it holds a task. A step that comes meanwhile finds the task
+/// instance held and goes through the wake (`tasks.wake` waits for the sleep, then wakes it). Answers whether it parked.
+/// Errors are the Gateway database's only: a sleep that does not happen changes nothing.
 pub(crate) async fn consider(host: &Arc<dyn Host>, task: i64) -> HostResult<bool> {
     let lock = host.lock(SLUG, &task.to_string()).await?;
     if !host.extension_enabled(SLUG).await? {
@@ -56,17 +61,32 @@ pub(crate) async fn consider(host: &Arc<dyn Host>, task: i64) -> HostResult<bool
     if let Ok(id) = u64::try_from(instance) {
         workflow::complete(&**host, task, id).await?;
     }
-    if let Err(error) = host.instance_sleep_frozen(instance).await {
+    let sleep = host.instance_sleep_frozen(instance).await;
+    drop(lock);
+    // The code the sleep refused or failed with, if it did not put the task instance to sleep.
+    let refused = match sleep {
+        Ok(None) => return Ok(false),
+        Ok(Some(operation)) => match host.wait_operation(operation.id, SLEEP_WAIT).await {
+            Ok(ended) if ended.status == OperationStatus::Succeeded => None,
+            Ok(ended) => Some(
+                ended
+                    .error_code
+                    .unwrap_or_else(|| "instance.sleep_failed".into()),
+            ),
+            Err(error) => Some(error.code.to_owned()),
+        },
+        Err(error) => Some(error.code.to_owned()),
+    };
+    if let Some(code) = refused {
         tracing::info!(
             task,
             instance,
-            code = error.code,
+            code,
             "The waiting task's task instance stays awake"
         );
         return Ok(false);
     }
     tasks::transaction(async { workflow::changed(task).await }).await?;
-    drop(lock);
     tracing::info!(task, instance, "Parked the waiting task's task instance");
     Ok(true)
 }

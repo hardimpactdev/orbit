@@ -120,13 +120,15 @@ pub async fn wake_for_task(state: &AppState, id: i64) -> ApiResult<()> {
     run_wake(state, op, true).await?.map_err(wake_failed)
 }
 
-/// Puts awake task Instance `id` to sleep for Tasks (`task/park-and-wake`), freeze only: an `instance.sleep` Operation
-/// that runs the agent's `instance.sleep_frozen`, so the container is frozen or keeps running, never stopped. Answers
-/// once the sleep ended. Refuses at once with `409 instance.lifecycle_busy` while another Operation holds the Instance,
-/// `node.unsupported_platform` for a macOS VM, and the sleep's error when it failed (`instance.sleep_would_stop` when
-/// its memory does not fit in swap, `action.unknown` from a node agent without the freeze-only sleep). An Instance that
-/// is not awake needs no sleep.
-pub async fn sleep_for_task(state: &AppState, id: i64) -> ApiResult<()> {
+/// Starts putting awake task Instance `id` to sleep for Tasks (`task/park-and-wake`), freeze only: an `instance.sleep`
+/// Operation that runs the agent's `instance.sleep_frozen`, so the container is frozen or keeps running, never stopped.
+/// Answers the running Operation at once; it holds the Instance until it ends, and fails with
+/// `instance.sleep_would_stop` when the memory does not fit in swap and `action.unknown` from a node agent without the
+/// freeze-only sleep. Refuses at once with `409 instance.lifecycle_busy` while another Operation holds the Instance and
+/// `node.unsupported_platform` for a macOS VM. An Instance that is not awake needs no sleep (`None`). A Gateway restart
+/// resumes the Operation ([`crate::operations::resumable`]), so the Instance stays held until the node's answer is
+/// recorded.
+pub async fn sleep_for_task(state: &AppState, id: i64) -> ApiResult<Option<db::Operation>> {
     let op = crate::api::transaction(async || {
         let i = idb::get(id)
             .await?
@@ -142,32 +144,15 @@ pub async fn sleep_for_task(state: &AppState, id: i64) -> ApiResult<()> {
             return Ok(None);
         }
         Ok(Some(
-            operations::record(
-                &i.node,
-                power::SLEEP,
-                json!({"instance_id": i.id, "freeze_only": true}),
-            )
-            .await?,
+            operations::record(&i.node, power::SLEEP, power::frozen_input(i.id)).await?,
         ))
     })
     .await?;
-    let Some(op) = op else {
-        return Ok(());
-    };
-    let wait = orbit_gateway_core::operations::POWER_ACTION_TIMEOUT + Duration::from_secs(15);
-    let ended = run_until_ended(state, op, wait, move |s| power::sleep_frozen(s, id)).await?;
-    ended.map_err(|ended| {
-        let code = if ended.code.as_deref() == Some(SLEEP_WOULD_STOP) {
-            SLEEP_WOULD_STOP
-        } else {
-            "instance.sleep_failed"
-        };
-        ApiError::conflict(code, ended.message)
-    })
+    if let Some(op) = &op {
+        operations::run(state, op.clone(), move |s| power::sleep_frozen(s, id));
+    }
+    Ok(op)
 }
-
-/// The refusal of a freeze-only sleep whose memory does not fit in swap (`orbit_power::SLEEP_WOULD_STOP`).
-const SLEEP_WOULD_STOP: &str = "instance.sleep_would_stop";
 
 fn busy() -> ApiError {
     ApiError::conflict(
@@ -205,60 +190,30 @@ async fn run_wake(
     op: db::Operation,
     conn: bool,
 ) -> ApiResult<Result<(), String>> {
-    let instance = op.input["instance_id"].as_i64().unwrap_or_default();
-    // A task step waits for the wake to end, however long the node takes within its answer timeout; a request waits as
-    // long as a visit.
+    let (op_id, instance) = (op.id, op.input["instance_id"].as_i64().unwrap_or_default());
+    // The wake's end is a release of the lock map. A task step waits for the wake to end, however long the node takes
+    // within its answer timeout; a request waits as long as a visit.
     let wait = if conn {
         orbit_gateway_core::operations::POWER_ACTION_TIMEOUT + Duration::from_secs(15)
     } else {
         Duration::from_secs(power::READY_SECONDS + 15)
     };
-    Ok(
-        run_until_ended(state, op, wait, move |s| power::wake(s, instance, conn))
-            .await?
-            .map_err(|ended| ended.message),
-    )
-}
-
-/// How a power Operation that did not succeed ended: its error code and message.
-struct Ended {
-    code: Option<String>,
-    message: String,
-}
-
-/// Runs recorded power Operation `op` with `job` and answers once it ended, or after `wait`, with how it failed.
-async fn run_until_ended<F, Fut>(
-    state: &AppState,
-    op: db::Operation,
-    wait: Duration,
-    job: F,
-) -> ApiResult<Result<(), Ended>>
-where
-    F: FnOnce(AppState) -> Fut + Send + 'static,
-    Fut: std::future::Future<Output = operations::JobResult> + Send + 'static,
-{
-    let op_id = op.id;
-    // The Operation's end is a release of the lock map.
     let mut ended = state.locks.releases(Some(wait));
-    operations::run(state, op, job);
+    operations::run(state, op, move |s| power::wake(s, instance, conn));
     loop {
         let op = db::get_operation(op_id)
             .await?
-            .ok_or_else(|| ApiError::not_found("The Gateway lost the power Operation."))?;
+            .ok_or_else(|| ApiError::not_found("The Gateway lost the wake Operation."))?;
         match op.status {
             db::Status::Succeeded => return Ok(Ok(())),
             db::Status::Failed | db::Status::Cancelled => {
-                return Ok(Err(Ended {
-                    code: op.error_code,
-                    message: op.error.unwrap_or_default(),
-                }));
+                return Ok(Err(op.error.unwrap_or_default()));
             }
             db::Status::Queued | db::Status::Running => {
                 if !ended.next().await {
-                    return Ok(Err(Ended {
-                        code: None,
-                        message: format!("{} (Operation {op_id}) is still running", op.kind),
-                    }));
+                    return Ok(Err(format!(
+                        "the wake (Operation {op_id}) is still running"
+                    )));
                 }
             }
         }

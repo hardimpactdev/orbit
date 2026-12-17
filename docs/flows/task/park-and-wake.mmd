@@ -35,7 +35,7 @@ sequenceDiagram
     %%> - no Project check (`tasks.check`) runs, and no publication step (`tasks.sync`, `tasks.publish`, `tasks.pr_ready`) is in flight or ended without a known outcome
     %%> - no round waits to start: no open fix-up subtask, no red CI round recorded and not yet run, no merge base fetched and not yet worked
     %%> - the task is not flagged for a reason raised before publication; after publication, a `ci_failed` hold still parks
-    %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock and keeps it until the sleep ends
+    %%> - no start, cancel, complete, correction, publication or merge step holds the task: parking takes the task lock only to check this and to record the sleep Operation, which holds the task instance from then on
     alt work is pending or something runs
       G->>D: Leave the task instance awake<br/>nothing recorded
       %%> What it does:
@@ -45,6 +45,10 @@ sequenceDiagram
       %%> What it does:
       %%> - usage is read while the task instance is still awake, so completing or cancelling a parked task needs no wake to read it
       G->>I: Put the task instance to sleep<br/>instance.sleep · freeze only · asked for by tasks
+      %%> What it does:
+      %%> - parking lets go of the task lock once the sleep Operation is recorded and waits for the sleep without it: nothing holds the task lock while it waits on a node, so GitHub deliveries, `task:start`, `task:cancel`, `task:complete` and `task:request-changes` go on meanwhile
+      %%> - a step that needs the task instance meanwhile finds it held by the sleep and goes through the wake below: `tasks.wake` waits for the sleep to end, then wakes it and resumes the step; a second look at parking finds it held and starts no second sleep
+      %%> - a Gateway restart resumes the freeze-only sleep under the same order instead of failing it, so the task instance stays held, and a step after the restart goes through the wake, until the node's answer is recorded
       I->>T: Freeze the container<br/>never stop it · instance.sleep_frozen
       %%> What it does:
       %%> - the node agent's `instance.sleep_frozen` freezes the container and reclaims its memory into swap, as `instance.sleep` does; a container whose memory does not fit in swap is thawed again and keeps running, and the sleep refuses `instance.sleep_would_stop`: parking never stops a container, so the agents' Conn threads survive for the next round
@@ -52,11 +56,11 @@ sequenceDiagram
       %%> - the checkout, the task branch and `.git/orbit/receipts` stay on disk
       alt asleep
         I-->>G: Operation succeeded<br/>power asleep
-        G->>D: Record the park<br/>parked_at · status stays waiting_for_review
+        G->>D: Record the park<br/>power asleep · parked_at · status stays waiting_for_review
         G-)C: task.updated live event<br/>task instance asleep
         %%> Result:
         %%> - `task:show` and `task:list` show the task `waiting_for_review` with its task instance asleep since `parked_at`; the node's memory and CPU go back to other Instances
-        %%> - the task lock goes once the park is recorded
+        %%> - nothing takes the task lock to record it: core records the power when the sleep ends
       else sleep refused or failed
         I--xG: 409 instance.lifecycle_busy · instance.sleep_would_stop<br/>action.unknown · node offline · Operation failed
         G->>D: Leave the task instance awake<br/>no needs_attention

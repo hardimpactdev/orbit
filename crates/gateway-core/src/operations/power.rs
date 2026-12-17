@@ -290,6 +290,12 @@ pub async fn sleep_frozen(state: AppState, id: i64) -> JobResult {
     sleep_with(state, id, action::INSTANCE_SLEEP_FROZEN).await
 }
 
+/// The input of a task instance's freeze-only `instance.sleep` ([`sleep_frozen`]): `freeze_only` tells a Gateway restart
+/// to resume it.
+pub fn frozen_input(id: i64) -> Value {
+    json!({"instance_id": id, "freeze_only": true})
+}
+
 async fn sleep_with(state: AppState, id: i64, kind: &str) -> JobResult {
     if let Some(rollback) = load_step(STEP_ROLLBACK_START).await? {
         return finish_sleep_rollback(&state, id, &rollback).await;

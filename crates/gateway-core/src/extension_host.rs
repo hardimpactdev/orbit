@@ -212,7 +212,7 @@ pub trait Resources: Send + Sync + 'static {
 
     fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
 
-    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
+    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
 
     fn process_create(&self, process: DockerProcess) -> BoxFuture<'_, HostResult<OperationFacts>>;
 
@@ -776,7 +776,7 @@ impl<S: Resources> Host for GatewayHost<S> {
         self.resources.instance_wake(id)
     }
 
-    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<()>> {
+    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
         self.resources.instance_sleep_frozen(id)
     }
 

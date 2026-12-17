@@ -627,7 +627,12 @@ async fn linux_task_parked_task_instance_frees_its_slot_for_a_queued_start(app: 
     );
 
     let host = app.resolve::<dyn orbit_extension::Host>().await;
-    host.instance_sleep_frozen(parked).await.unwrap();
+    let sleep = host.instance_sleep_frozen(parked).await.unwrap().unwrap();
+    let ended = host
+        .wait_operation(sleep.id, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(ended.status, orbit_extension::OperationStatus::Succeeded);
     assert_eq!(idb::get(parked).await.unwrap().unwrap().power, "asleep");
     settle_linux_wakeups().await;
     let copy = wait_task_copy(project, &waiter).await;

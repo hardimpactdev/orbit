@@ -734,12 +734,12 @@ pub trait Host: Transactions {
     /// for any Operation that holds the Instance, then for the wake, and answers once the Instance is awake and its
     /// Conn Server answers. An Instance that is not asleep needs no wake. Refuses with the wake's error when it fails.
     fn instance_wake(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
-    /// Puts awake restricted Instance `id` to sleep for Tasks, freeze only: an `instance.sleep` Operation whose container
-    /// is frozen, or keeps running when its memory does not fit in swap (`instance.sleep_would_stop`); it is never
-    /// stopped. Answers once the sleep ended. Refuses at once while another Operation holds the Instance
-    /// (`instance.lifecycle_busy`) and for a macOS VM (`node.unsupported_platform`), and with the sleep's error when it
-    /// failed. An Instance that is not awake needs no sleep.
-    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<()>>;
+    /// Starts putting awake restricted Instance `id` to sleep for Tasks, freeze only: an `instance.sleep` Operation whose
+    /// container is frozen, or keeps running when its memory does not fit in swap (`instance.sleep_would_stop`); it is
+    /// never stopped. Answers the running Operation, which holds the Instance until it ends ([`Host::wait_operation`]),
+    /// or `None` for an Instance that is not awake. Refuses at once while another Operation holds the Instance
+    /// (`instance.lifecycle_busy`) and for a macOS VM (`node.unsupported_platform`).
+    fn instance_sleep_frozen(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>>;
     /// A node-owned Process by node and name.
     fn process<'a>(
         &'a self,

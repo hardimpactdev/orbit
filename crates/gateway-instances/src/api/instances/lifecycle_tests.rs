@@ -2118,6 +2118,20 @@ fn task_sleep_app() -> Application {
     })
 }
 
+/// Starts a task instance's freeze-only sleep and waits for its Operation: its outcome and error code.
+async fn task_sleep(s: &TestState, id: i64) -> (db::Status, Option<String>) {
+    let op = super::sleep_for_task(s, id)
+        .await
+        .unwrap()
+        .expect("an awake Instance gets a sleep");
+    assert_eq!(op.kind, operations::power::SLEEP);
+    assert_eq!(op.input["freeze_only"], true);
+    let ended = operations::wait_settled(s, op.id, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    (ended.status, ended.error_code)
+}
+
 #[laravel::test(app = task_sleep_app)]
 async fn a_task_sleep_only_freezes_and_a_refusal_leaves_the_instance_awake(app: Application) {
     let s = state(&app).await;
@@ -2132,27 +2146,20 @@ async fn a_task_sleep_only_freezes_and_a_refusal_leaves_the_instance_awake(app: 
     assert_eq!((frozen, full, old), (1, 2, 3));
 
     // The container froze: the Instance sleeps, through an `instance.sleep` Operation that asked for freeze only.
-    super::sleep_for_task(&s, frozen).await.unwrap();
+    assert_eq!(task_sleep(&s, frozen).await, (db::Status::Succeeded, None));
     assert_eq!(idb::get(frozen).await.unwrap().unwrap().power, "asleep");
-    let op = db::latest_instance_operation(frozen, operations::power::SLEEP)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(op.input["freeze_only"], true);
-    assert_eq!(op.status, db::Status::Succeeded);
     // A sleeping Instance needs no sleep.
-    super::sleep_for_task(&s, frozen).await.unwrap();
+    assert!(super::sleep_for_task(&s, frozen).await.unwrap().is_none());
 
-    // The memory did not fit and the old agent does not know the action: both refuse, and the Instance stays awake.
-    let error = super::sleep_for_task(&s, full).await.unwrap_err();
-    assert_eq!(error.code, "instance.sleep_would_stop");
+    // The memory did not fit and the old agent does not know the action: both fail, and the Instance stays awake.
+    assert_eq!(
+        task_sleep(&s, full).await,
+        (db::Status::Failed, Some("instance.sleep_would_stop".into()))
+    );
     assert_eq!(idb::get(full).await.unwrap().unwrap().power, "awake");
-    let error = super::sleep_for_task(&s, old).await.unwrap_err();
-    assert_eq!(error.code, "instance.sleep_failed");
-    assert!(
-        error.message.contains("unknown action kind"),
-        "{}",
-        error.message
+    assert_eq!(
+        task_sleep(&s, old).await,
+        (db::Status::Failed, Some("action.unknown".into()))
     );
     assert_eq!(idb::get(old).await.unwrap().unwrap().power, "awake");
 
@@ -2181,7 +2188,63 @@ async fn a_task_sleep_on_an_offline_node_leaves_the_instance_awake(app: Applicat
     let s = state(&app).await;
     dev_node("dev", "10.9.0.5", false).await;
     let id = instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
-    let error = super::sleep_for_task(&s, id).await.unwrap_err();
-    assert_eq!(error.code, "instance.sleep_failed");
+    let (status, _) = task_sleep(&s, id).await;
+    assert_eq!(status, db::Status::Failed);
     assert_eq!(idb::get(id).await.unwrap().unwrap().power, "awake");
+}
+
+/// A Gateway restart while a task instance's freeze-only sleep runs resumes it: the Instance stays held, so a task step
+/// that comes first goes through the wake; the node answers the same order and the Instance is recorded asleep. Any
+/// other sleep still ends interrupted.
+#[laravel::test(app = task_sleep_app)]
+async fn a_restart_during_a_task_sleep_resumes_it_and_keeps_the_instance_held(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    let id = instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
+    // The sleep was recorded and running when the Gateway stopped.
+    let parked = operations::record(
+        "dev",
+        operations::power::SLEEP,
+        operations::power::frozen_input(id),
+    )
+    .await
+    .unwrap();
+    let other = instance_on("dev", "plain", "laravel-app", idb::status::ACTIVE).await;
+    let plain = operations::record(
+        "dev",
+        operations::power::SLEEP,
+        json!({"instance_id": other}),
+    )
+    .await
+    .unwrap();
+    s.locks.release(parked.id);
+    s.locks.release(plain.id);
+    agent.hold_kind(action::INSTANCE_SLEEP_FROZEN);
+
+    fn resumable(
+        state: &crate::AppState,
+        op: &db::Operation,
+    ) -> Option<orbit_gateway_core::operations::Resumed> {
+        crate::operations::resumable(state, op).map(Into::into)
+    }
+    orbit_gateway_core::operations::resume(&s, resumable)
+        .await
+        .unwrap();
+    // Until the node answers, the Instance is held: a task step's readiness check sends it to the wake.
+    agent.wait_for_held_receipt().await;
+    assert!(operations::instances::busy(id, &operations::instances::busy_kinds()).await);
+    assert_eq!(idb::get(id).await.unwrap().unwrap().power, "awake");
+    s.bus.release_held();
+    let ended = operations::wait_settled(&s, parked.id, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    assert_eq!(ended.status, db::Status::Succeeded);
+    assert_eq!(idb::get(id).await.unwrap().unwrap().power, "asleep");
+    // The plain sleep was not resumed.
+    let plain = db::get_operation(plain.id).await.unwrap().unwrap();
+    assert_eq!(plain.status, db::Status::Failed);
 }
