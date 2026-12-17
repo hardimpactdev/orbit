@@ -55,6 +55,7 @@ sequenceDiagram
       G->>I: Destroy the task Instance<br/>instance.destroy · a parked Instance is not woken
       %%> What it does:
       %%> - destroying the Instance stops its agents and their Conn Server turns; core's destroy runs extension teardown before it removes the Instance, so the task's AI Router key and model guard go with it
+      %%> - core's destroy also withdraws the Instance's own Routes, so an interactive web task's private preview stops answering with its copy; only the Route bound to this Instance goes, never a Route of the default, a replica or another task
       %%> - a parked Instance runs no check and no agent, so it is destroyed asleep; core's destroy wakes it only to run the Project's teardown steps, and a wake that fails fails the destroy (see `task/park-and-wake`)
     end
     alt destroy fails
@@ -66,6 +67,7 @@ sequenceDiagram
       G->>D: Mark cancelled and release the task<br/>ended_at · attention cleared · reservation and slot
       %%> What it does:
       %%> - one transaction: the status becomes `cancelled`, every subtask still `todo`, `running` or `reviewing` becomes `cancelled`, and the reservation, any `start_waiting`, the macOS queue entry and the VM slot go, so a waiting or queued start never resumes
+      %%> - `interactive.preview` becomes null, so the task no longer names a URL
       %%> - the workflow stops and its agents show `stopped`
       G-)G: Wake the macOS host's queue<br/>only when a slot was held · see task/slot-release
       %%> What it does:

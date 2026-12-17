@@ -51,6 +51,7 @@ fn project_facts(project: projects::Project) -> ProjectFacts {
     let github_repository = crate::github::token::project_repository(&project)
         .map(|repository| format!("{}/{}", repository.owner, repository.name));
     ProjectFacts {
+        serves_web: orbit_gateway_core::validation::instance::serves_web(&project),
         github_repository,
         id: project.id,
         slug: project.slug,

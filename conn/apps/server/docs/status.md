@@ -84,6 +84,12 @@ lines a thread changed from its checkpoints; `GET /api/orbit/work` lists unpushe
 uncommitted changes and stashes per checkout. All need `orchestration:read`. Contract:
 [`orbit-sidecar.md`](orbit-sidecar.md). Not yet proven against a running orbit-agent.
 
+**Simultaneous requests in sidecar events (2026-12-17):** each open question, approval and
+waiting secret has its own `waiting_for_input` and one `input_resolved`, also when another
+request is shown over it. Shell rows carry every open request's ID, kind and time in a
+Conn-only `openRequests` field; `pendingRuntimeRequest` and its order are unchanged. Proven by
+the stream tests in `routes/open_requests.rs`; Technician and Hub recovery is not proven here.
+
 **Annotations are claimed, not queued (2026-12-11):** an annotation no longer queues a run in
 a thread. Any thread claims any `todo` annotation (`annotations_claim`), and the claim records
 its thread as `claimedByThreadId` (migration `2026_12_11_000010`). Only that thread, or its

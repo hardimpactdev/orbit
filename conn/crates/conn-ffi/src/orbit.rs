@@ -1256,6 +1256,7 @@ pub enum FfiTaskAction {
     Start,
     Complete,
     Cancel,
+    RequestChanges,
 }
 
 impl From<TaskAction> for FfiTaskAction {
@@ -1265,6 +1266,7 @@ impl From<TaskAction> for FfiTaskAction {
             TaskAction::Start => Self::Start,
             TaskAction::Complete => Self::Complete,
             TaskAction::Cancel => Self::Cancel,
+            TaskAction::RequestChanges => Self::RequestChanges,
         }
     }
 }
@@ -1275,7 +1277,11 @@ pub struct FfiHubTaskState {
     pub power: FfiTaskPower,
     pub setup: FfiTaskSetup,
     pub station: FfiTaskStation,
+    /// Hub's admitted transitions in Hub order, unfiltered. An empty list grants nothing.
     pub available_actions: Vec<FfiTaskAction>,
+    /// The current verified approval while Hub offers `RequestChanges`, exactly as Hub sent it.
+    #[serde(default)]
+    pub review_approval_id: Option<String>,
 }
 
 impl From<&HubTaskState> for FfiHubTaskState {
@@ -1290,6 +1296,7 @@ impl From<&HubTaskState> for FfiHubTaskState {
                 .copied()
                 .map(Into::into)
                 .collect(),
+            review_approval_id: value.review_approval_id.clone(),
         }
     }
 }
@@ -1469,16 +1476,7 @@ pub struct FfiTaskSummary {
 impl From<&TaskSummary> for FfiTaskSummary {
     fn from(task: &TaskSummary) -> Self {
         let finer = task.label();
-        let hub = task.hub.as_ref().map(|hub| FfiHubTaskState {
-            power: hub.power.into(),
-            setup: hub.setup.into(),
-            station: hub.station.into(),
-            available_actions: task
-                .allowed_hub_actions()
-                .into_iter()
-                .map(Into::into)
-                .collect(),
-        });
+        let hub = task.hub.as_ref().map(FfiHubTaskState::from);
         Self {
             id: task.id,
             title: task.title.clone(),
@@ -4399,7 +4397,7 @@ pub(crate) mod tests {
 
     #[test]
     fn maps_hub_state_and_independent_attention_fields_on_ffi_summary() {
-        let mut summary = conn_orbit::tasks::decode_task_created(&json!({
+        let summary = conn_orbit::tasks::decode_task_created(&json!({
             "data": {
                 "id": 77,
                 "project": { "id": 7, "slug": "shop", "name": "shop", "code": "SHO" },
@@ -4424,13 +4422,7 @@ pub(crate) mod tests {
         }))
         .expect("decoded");
 
-        // Even if a caller mutates stale actions onto TaskSummary directly, FFI filters them out.
-        summary
-            .hub
-            .as_mut()
-            .expect("hub")
-            .available_actions
-            .push(TaskAction::Complete);
+        // The projection carries Hub's list as decoded, adding and removing nothing.
         let ffi = FfiTaskSummary::from(&summary);
         assert_eq!(ffi.instance_id, Some(81));
         assert!(ffi.needs_attention);
@@ -4451,6 +4443,7 @@ pub(crate) mod tests {
                 setup: FfiTaskSetup::Ready,
                 station: FfiTaskStation::Unknown,
                 available_actions: vec![FfiTaskAction::Start, FfiTaskAction::Cancel],
+                review_approval_id: None,
             })
         );
         assert_eq!(ffi.environment, FfiTaskEnvironmentState::Unreachable);

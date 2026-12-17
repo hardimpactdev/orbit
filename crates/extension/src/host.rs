@@ -157,6 +157,9 @@ pub struct ProjectFacts {
     pub github_repository: Option<String>,
     /// Its configured source branch, if any.
     pub default_branch: Option<String>,
+    /// Whether its Instances serve web pages (every type but `laravel-package` and `node-package`), so a copy can
+    /// have a Route.
+    pub serves_web: bool,
 }
 
 /// Access to the GitHub merge queue for one Project's source repository.
@@ -240,8 +243,12 @@ pub struct RestrictedClone {
     /// Files to install in the agent user's home before workspace setup.
     pub files: Vec<AgentHomeFile>,
     /// The macOS node and `VMPal` template that run the Instance instead of a clone of the Project's default.
-    /// `None` clones the default onto its own node.
+    /// `None` clones the default onto the Linux node core places it on.
     pub runner: Option<MacRunner>,
+    /// Whether the copy serves a private HTTPS preview at `{name}.{domain suffix}`: core reserves it as the copy's
+    /// own private Route with the Instance and withdraws it with the Instance. Only for a Linux copy of a web-serving
+    /// Project.
+    pub preview: bool,
 }
 
 /// A macOS node and the typed `VMPal` template its Instance clones.

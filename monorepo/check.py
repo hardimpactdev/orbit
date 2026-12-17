@@ -318,7 +318,8 @@ def plan(paths: list[str]) -> tuple[list[Step], dict]:
                  [sys.executable, "-I", "contracts/gateway_inventory.py", "check", "--require-callers"]),
             Step("gateway-inventory", "gate test names", ".", [sys.executable, "-I", "tools/ci-plan/gate_names.py", "check"]),
             Step("gateway-inventory", "unit tests", ".", [sys.executable, "-m", "unittest", "contracts/test_gateway_inventory.py",
-                                                          "contracts/gateway-inventory/test_callers.py"]),
+                                                          "contracts/gateway-inventory/test_callers.py",
+                                                          "contracts/gateway-inventory/test_production_hub.py"]),
         ]
     if sel.tooling:
         steps += [

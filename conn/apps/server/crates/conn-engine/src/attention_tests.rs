@@ -130,6 +130,14 @@ impl Fixture {
         due(self.store.raw(), u64::MAX >> 2, 100).unwrap()
     }
 
+    /// Every shell change recorded so far, oldest first.
+    fn changes(&self) -> Vec<Value> {
+        self.store
+            .shell_changes_since(0)
+            .unwrap()
+            .unwrap_or_default()
+    }
+
     fn sent(&self) -> Vec<(Type, Option<Kind>, Option<String>)> {
         self.outbox()
             .into_iter()
@@ -194,6 +202,57 @@ fn a_pending_secret_is_input() {
             .unwrap();
     });
     assert_eq!(f.sent(), vec![raised(Kind::Input, Some("secret-1"))]);
+}
+
+/// A request answered behind the shown one changes only `openRequests`: the shell row moves
+/// (a shell change the event stream reads), and no attention or thread-push row is written.
+#[test]
+fn a_hidden_answer_changes_open_requests_and_nothing_else() {
+    let mut f = Fixture::new(true);
+    f.store.thread_push = Some(Arc::new(tokio::sync::Notify::new()));
+    f.run("r1", 1, "running");
+    f.request("q1", "user_input", "pending");
+    f.request("p1", "command", "pending");
+    let shell = f.store.stored_shell("t").unwrap().unwrap();
+    assert_eq!(shell["pendingRuntimeRequest"]["id"], "p1");
+    let open: Vec<&str> = shell["openRequests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(open, ["q1", "p1"]);
+    assert_eq!(shell["openRequests"][0]["kind"], "user_input");
+    let attention = f.outbox().len();
+    let pushes = |f: &Fixture| -> i64 {
+        f.store
+            .raw()
+            .query_row("SELECT count(*) FROM thread_push_outbox", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    let (pushes_before, changes_before) = (pushes(&f), f.changes());
+
+    f.request("q1", "user_input", "resolved");
+    let shell = f.store.stored_shell("t").unwrap().unwrap();
+    assert_eq!(shell["pendingRuntimeRequest"]["id"], "p1");
+    assert_eq!(
+        shell["openRequests"],
+        json!([shell["pendingRuntimeRequest"]])
+    );
+    let changes = f.changes();
+    assert_eq!(changes.len(), changes_before.len() + 1, "one shell change");
+    assert_eq!(
+        changes.last().unwrap()["thread"]["openRequests"][0]["id"],
+        "p1"
+    );
+    assert_eq!(f.outbox().len(), attention, "no attention row");
+    assert_eq!(pushes(&f), pushes_before, "no thread-push row");
+
+    f.request("p1", "command", "resolved");
+    let shell = f.store.stored_shell("t").unwrap().unwrap();
+    assert!(shell.get("openRequests").is_none(), "{shell}");
 }
 
 #[test]

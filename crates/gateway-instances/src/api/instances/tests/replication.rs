@@ -819,3 +819,82 @@ async fn replica_placed_restricted_clone_keeps_retry_pin_after_opt_out_and_promo
     assert_eq!(kept.node, "remote");
     assert_eq!(kept.source_instance_id, Some(default_id));
 }
+
+/// Core's refusal of a task copy, as its error envelope; a refused copy leaves no Instance.
+async fn refused(s: &TestState, clone: orbit_extension::RestrictedClone) -> Value {
+    let name = clone.name.clone();
+    let project = clone.project;
+    let error = super::super::clone_restricted(s, clone)
+        .await
+        .unwrap_err()
+        .body();
+    assert!(
+        idb::by_name(project, &name).await.unwrap().is_none(),
+        "a refused copy leaves no Instance: {error}"
+    );
+    error["error"].clone()
+}
+
+/// An interactive web task's copy, placed by core like every Linux task copy, reserves its preview as the copy's own
+/// private Route under the configured suffix; a retry replays it, a held domain refuses it, and a package takes none.
+#[laravel::test(app = replica_app)]
+async fn a_task_copy_preview_is_its_own_private_route_wherever_core_places_it(app: Application) {
+    let s = state(&app).await;
+    let (id, _) = fixture(&s).await;
+    let project = idb::get(id).await.unwrap().unwrap().project_id;
+    let preview = |project, name: &str| orbit_extension::RestrictedClone {
+        preview: true,
+        ..restricted(project, name)
+    };
+
+    let (copy, op) = super::super::clone_restricted(&s, preview(project, "task-1-a"))
+        .await
+        .unwrap();
+    assert_eq!(done(&s, &json!({"id": op.id})).await["status"], "succeeded");
+    let made = idb::get(copy).await.unwrap().unwrap();
+    assert_eq!(made.node, "dev", "core placed it; the caller named no node");
+    assert_eq!(made.domain.as_deref(), Some("task-1-a.orbit"));
+    assert_eq!(made.source_instance_id, Some(id));
+    let routes = db::routes::for_instance(copy).await.unwrap();
+    assert_eq!(routes.len(), 1);
+    assert_eq!(
+        (
+            routes[0].domain.as_str(),
+            routes[0].publication.as_str(),
+            routes[0].status.as_str()
+        ),
+        ("task-1-a.orbit", "private", "active")
+    );
+    // A retry replays the same copy; it never makes a second one.
+    let (again, _) = super::super::clone_restricted(&s, preview(project, "task-1-a"))
+        .await
+        .unwrap();
+    assert_eq!(again, copy);
+
+    // A preview domain another Route holds fails the copy: no Instance, no other name.
+    db::routes::insert(
+        &db::routes::NewRoute {
+            domain: "task-4-d.orbit".into(),
+            publication: "private".into(),
+            node: "dev".into(),
+            instance_id: None,
+            web_root: None,
+            upstream: Some("127.0.0.1:9".into()),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let e = refused(&s, preview(project, "task-4-d")).await;
+    assert_eq!(e["code"], "route.domain_conflict", "{e}");
+
+    // A package serves no web pages, so its copy takes no preview.
+    let package = instance_on("dev", "lib", "laravel-package", status::ACTIVE).await;
+    idb::set_seed(package, "seed-abc1234", "abc1234", Utc::now())
+        .await
+        .unwrap();
+    let lib = idb::get(package).await.unwrap().unwrap().project_id;
+    let e = refused(&s, preview(lib, "task-5-e")).await;
+    assert_eq!(e["code"], "validation.failed", "{e}");
+}

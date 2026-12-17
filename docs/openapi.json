@@ -20985,7 +20985,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place. An interactive task (`mode: interactive`) requires a macOS runner (`422 tasks.macos_runner_required`) and never falls back to a Linux Instance; when its first turn completes, it pauses in interactive idle until `task:turn` or `task:finish`.",
+        "description": "Starts a todo task. The Operation clones the Project\u2019s development seed, installs receipt tooling, and applies the task model guard. The task becomes running and exposes its Instance ID after provisioning succeeds. After provisioning, the Gateway starts the first implementer agent. Retry a failed provisioning Operation or an unacknowledged agent prompt with this endpoint. For Linux tasks, admission dynamically selects across the Project's active default node and ready/verified same-cluster replicas (preferring lower utilization ratio, more free slots, higher `task_slots`, default node, then node name) using atomic capacity accounting against the awake/creating task Instances on each node (feature Instances and defaults never count); if no candidate node is opted in (`task_instances: true` with `task_slots >= 1`, outside legacy unconfigured default fallback), provisioning fails fast with `instance.no_eligible_task_node`. While the Project's default is creating, refreshing, failed or catching up (`instance.default_seed_in_flight`), or while every opted-in Linux task node is full, offline, or waiting on a ready replica (`instance.task_capacity_reached`), the start waits instead: the Operation succeeds with `result.waiting`, the task stays todo with `start_waiting` (including 1-based FIFO `position` for `instance.task_capacity_reached`), and the Gateway resumes it with the same reserved Instance name when admission may have reopened (default create/deploy/auto-deploy/promote, or post-commit Instance destroy, sleep, failed create, replica verification, Linux `app-dev` node online, node task settings enable/raise, or Gateway startup), draining Linux capacity waits in FIFO order without head-of-line blocking across Projects. Any other failure ends the wait and is not retried. A task whose runner is a macOS node takes one of the node's VM slots (`max_concurrent_vms`, default `2`); with none free, or with starts queued ahead, it waits in the node's first-in, first-out queue with `start_waiting.code` `instance.vm_limit_reached` and its place in `start_waiting.position`. A task that ends or is cancelled and whose VM is gone, a failed clone, or a higher cap starts the oldest queued start, never a timer; a host that refuses the VM at its own limit puts the start back at its original place. An interactive task (`mode: interactive`) with a macOS runner always starts on it and never falls back to a Linux Instance. Without a macOS runner, an interactive task of a web-serving Project starts on a restricted Linux copy of the Project's development default, placed, counted and queued exactly like every other Linux task copy, and serves a private HTTPS preview at `https://{reserved name}.{private suffix}` once the copy is active and its Route is live; any other Project is refused `422 tasks.macos_runner_required`. When its first turn completes, an interactive task pauses in interactive idle until `task:turn` or `task:finish`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -21050,7 +21050,7 @@
             }
           },
           "422": {
-            "description": "Invalid task ID (`validation_failed`), or the task's macOS runner names a node that does not exist or does not run macOS, or the task or Project has no valid `vm_template` (`validation.failed`; `details.node` names the node).",
+            "description": "Invalid task ID (`validation_failed`), the task's macOS runner names a node that does not exist or does not run macOS, or the task or Project has no valid `vm_template` (`validation.failed`; `details.node` names the node). An interactive task without a macOS runner whose Project is not web-serving is refused `tasks.macos_runner_required`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -21091,7 +21091,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Sends a user-directed follow-up edit prompt to an active interactive task, reusing the same macOS guest Instance and Conn agent thread in `/srv/workspace`. Does not trigger check, review, publication, or cleanup when the turn ends. Refuses active turns (`409 tasks.turn_in_progress`), unanswered input or approval waits (`409 tasks.awaiting_input`), or tasks that are already finishing (`409 tasks.already_finishing`). Pass `request_id` (UUID) or `Idempotency-Key` for safe retries after disconnects or lost replies.",
+        "description": "Sends a user-directed follow-up edit prompt to an active interactive task, reusing the same Instance (a macOS guest, or a restricted Linux copy whose private preview keeps its URL) and Conn agent thread in `/srv/workspace`. Does not trigger check, review, publication, or cleanup when the turn ends. Refuses active turns (`409 tasks.turn_in_progress`), unanswered input or approval waits (`409 tasks.awaiting_input`), or tasks that are already finishing (`409 tasks.already_finishing`). A turn sent while the task instance is asleep or held by another Operation is refused `409 tasks.instance_waking` once its wake is requested, and nothing is recorded or sent: send the same turn again when the task instance is awake. Pass `request_id` (UUID) or `Idempotency-Key` for safe retries after disconnects or lost replies.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -21145,7 +21145,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled, the task is not interactive, is not running, is already finishing, is waiting for input/approval (`tasks.awaiting_input`), has an active turn (`tasks.turn_in_progress`), has an unacknowledged dispatch that must be reconciled first (`tasks.dispatch_unacknowledged`), or reuses a request_id with a different prompt (`tasks.idempotency_conflict`).",
+            "description": "Tasks is disabled, the task is not interactive, is not running, is already finishing, is waiting for input/approval (`tasks.awaiting_input`), has an active turn (`tasks.turn_in_progress`), has an unacknowledged dispatch that must be reconciled first (`tasks.dispatch_unacknowledged`), or reuses a request_id with a different prompt (`tasks.idempotency_conflict`), or its task instance is being woken (`tasks.instance_waking`; send the same turn again).",
             "content": {
               "application/json": {
                 "schema": {
@@ -21186,7 +21186,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Hands the latest verified delivery receipt candidate of an idle interactive task to the normal guarded Project check (`tasks.check`), independent reviewer, and publication flow once. Refuses busy turns (`409 tasks.turn_in_progress`), unanswered questions or approvals (`409 tasks.awaiting_input`), failed turns (`409 tasks.turn_failed`), or idle turns with no valid delivery receipt (`409 tasks.candidate_missing`). Safe to repeat after disconnects or restarts: confirms an in-progress finish or resumes an interrupted check without starting a second check or review.",
+        "description": "Hands the latest verified delivery receipt candidate of an idle interactive task to the normal guarded Project check (`tasks.check`), independent reviewer, and publication flow once. Refuses busy turns (`409 tasks.turn_in_progress`), unanswered questions or approvals (`409 tasks.awaiting_input`), failed turns (`409 tasks.turn_failed`), or idle turns with no valid delivery receipt (`409 tasks.candidate_missing`). Safe to repeat after disconnects or restarts: confirms an in-progress finish or resumes an interrupted check without starting a second check or review. Finish never pushes, opens or merges on its own: publication follows the task's `pr_mode`, and with the Project's `auto_merge` off only a person merges. An interactive Linux task keeps its copy and private preview until `task:complete` or `task:cancel` destroys the Instance.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -29283,7 +29283,8 @@
           "webhook_route_id",
           "installations",
           "installations_status",
-          "observed_at"
+          "observed_at",
+          "actions_observation"
         ],
         "properties": {
           "status": {
@@ -29405,6 +29406,59 @@
             ],
             "format": "date-time",
             "description": "UTC timestamp of the last installation sync, or null before the first sync."
+          },
+          "actions_observation": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "repository_id",
+                "installation_id",
+                "state",
+                "last_reconciled_at",
+                "active_attempts",
+                "last_refusal_code"
+              ],
+              "properties": {
+                "repository_id": {
+                  "type": "integer",
+                  "description": "GitHub repository ID of the observed source."
+                },
+                "installation_id": {
+                  "type": "integer",
+                  "description": "GitHub App installation ID the source is read through."
+                },
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "current",
+                    "rate_limited",
+                    "unknown"
+                  ],
+                  "description": "`current` after a complete read, `rate_limited` while GitHub limits requests, or `unknown` while authorization fails or before the first complete read."
+                },
+                "last_reconciled_at": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "format": "date-time",
+                  "description": "When the last complete reconciliation of the source finished, or null."
+                },
+                "active_attempts": {
+                  "type": "integer",
+                  "description": "Stored run attempts that GitHub has not yet reported as completed."
+                },
+                "last_refusal_code": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The code of the last read GitHub refused, or null."
+                }
+              }
+            },
+            "description": "GitHub Actions observation, one entry per observed source. Empty, or its source `unknown`, before the first complete reconciliation."
           }
         }
       },
@@ -30238,7 +30292,7 @@
               "automated",
               "interactive"
             ],
-            "description": "Task execution mode. Defaults to automated; interactive enables user-directed follow-up turns on a macOS runner until explicit task:finish."
+            "description": "Task execution mode. Defaults to automated; interactive enables user-directed follow-up turns until explicit task:finish, on a macOS runner when one is set, otherwise on a restricted Linux copy with a private preview for a web-serving Project."
           },
           "interactive": {
             "oneOf": [
@@ -31245,6 +31299,28 @@
               }
             },
             "description": "The single interactive implementer agent binding; omits prompt and conversation history."
+          },
+          "preview": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "required": [
+              "url",
+              "node"
+            ],
+            "properties": {
+              "url": {
+                "type": "string",
+                "format": "uri",
+                "description": "`https://{reserved name}.{private suffix}`: the private HTTPS Route of the task's copy, under the Gateway's configured private suffix."
+              },
+              "node": {
+                "type": "string",
+                "description": "The Linux node that runs the copy."
+              }
+            },
+            "description": "The private preview of an interactive Linux task's copy, present once the copy is active and its Route is live; null before then, after cancellation, or on a macOS runner."
           }
         }
       }

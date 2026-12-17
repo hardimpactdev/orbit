@@ -54,6 +54,8 @@ struct Server {
     root: PathBuf,
     addr: std::net::SocketAddr,
     engine: Arc<SqliteEngine>,
+    /// The engine's one provider: a test sends its sessions typed provider events.
+    fake: Arc<conn_engine::fake::FakeProvider>,
     /// A session with every standard scope.
     token: String,
     /// A session without `orchestration:read`.
@@ -80,9 +82,8 @@ async fn serve_in(dir: TempDir, root: PathBuf) -> Server {
         title: "Project".into(),
         workspace_root: root.to_string_lossy().into_owned(),
     }];
-    config.providers = vec![Arc::new(conn_engine::fake::FakeProvider::new(
-        "claudeAgent",
-    ))];
+    let fake = Arc::new(conn_engine::fake::FakeProvider::new("claudeAgent"));
+    config.providers = vec![fake.clone()];
     // As `serve` sets it for every server but an inert copy.
     config.checkpoints = true;
     let engine = Arc::new(SqliteEngine::open(config).unwrap());
@@ -121,6 +122,7 @@ async fn serve_in(dir: TempDir, root: PathBuf) -> Server {
         root,
         addr,
         engine,
+        fake,
         token,
         narrow,
     }
@@ -490,3 +492,6 @@ async fn events_give_the_current_state_then_live_turns() {
     assert!(asking["requestId"].is_string());
     assert!(!seen.contains("Secret title"), "no titles on the wire");
 }
+
+#[path = "open_requests.rs"]
+mod open_requests;

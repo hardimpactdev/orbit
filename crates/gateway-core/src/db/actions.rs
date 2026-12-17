@@ -86,9 +86,33 @@ pub struct Source {
     pub state: SourceState,
     pub retry_after: Option<DateTime<Utc>>,
     pub last_reconciled_at: Option<DateTime<Utc>>,
-    /// Recent discovery under way: its `created>=` bound and the next page to read.
-    pub discovery: Option<(DateTime<Utc>, i64)>,
+    /// Recent discovery under way, as last committed with the data of the page before it.
+    pub discovery: Option<Cursor>,
+    /// The code of the last read GitHub refused.
+    pub last_refusal_code: Option<String>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// How far recent discovery got: its `created>=` bound, the next page to read, and the count and
+/// newest run of the first page it began with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    pub since: DateTime<Utc>,
+    pub page: i64,
+    pub total: i64,
+    pub newest_run: i64,
+}
+
+/// One source as `github:app:show` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub repository_id: i64,
+    pub installation_id: i64,
+    pub state: SourceState,
+    pub last_reconciled_at: Option<DateTime<Utc>>,
+    /// Stored run attempts GitHub has not reported `completed`.
+    pub active_attempts: i64,
+    pub last_refusal_code: Option<String>,
 }
 
 /// One run attempt's facts.
@@ -136,8 +160,8 @@ pub struct Observed {
 pub enum Discovery {
     #[default]
     Unchanged,
-    /// Under way from `since`, with `page` the next page to read.
-    At { since: DateTime<Utc>, page: i64 },
+    /// Under way, with the cursor's page the next one to read.
+    At(Cursor),
     /// Finished: no discovery is under way.
     Done,
 }
@@ -191,21 +215,24 @@ pub async fn remove_source(repository_id: i64) -> Result<()> {
     .await
 }
 
-/// Marks a source `unknown` after authorization was lost; its facts stay as last read.
-pub async fn mark_unknown(repository_id: i64, now: DateTime<Utc>) -> Result<()> {
-    set_state(repository_id, SourceState::Unknown, None, now).await
+/// Marks a source `unknown` after authorization was lost, with the refusal's `code`; its facts stay
+/// as last read.
+pub async fn mark_unknown(repository_id: i64, code: &str, now: DateTime<Utc>) -> Result<()> {
+    set_state(repository_id, SourceState::Unknown, None, code, now).await
 }
 
-/// Marks a source `rate_limited` until `retry_after`; no fact changes.
+/// Marks a source `rate_limited` until `retry_after`, with the refusal's `code`; no fact changes.
 pub async fn mark_rate_limited(
     repository_id: i64,
     retry_after: DateTime<Utc>,
+    code: &str,
     now: DateTime<Utc>,
 ) -> Result<()> {
     set_state(
         repository_id,
         SourceState::RateLimited,
         Some(retry_after),
+        code,
         now,
     )
     .await
@@ -215,15 +242,18 @@ async fn set_state(
     repository_id: i64,
     state: SourceState,
     retry_after: Option<DateTime<Utc>>,
+    code: &str,
     now: DateTime<Utc>,
 ) -> Result<()> {
     let changed = sql(
-        "UPDATE ci_actions_sources SET state = ?2, retry_after = ?3, updated_at = ?4
+        "UPDATE ci_actions_sources SET state = ?2, retry_after = ?3, last_refusal_code = ?4,
+            updated_at = ?5
          WHERE repository_id = ?1",
     )?
     .bind(repository_id)
     .bind(state.as_str())
     .bind(retry_after.map(ts))
+    .bind(code)
     .bind(ts(now))
     .update()
     .await?;
@@ -247,26 +277,28 @@ pub async fn record(
     progress: &Progress,
     now: DateTime<Utc>,
 ) -> Result<()> {
+    let cursor = match progress.discovery {
+        Discovery::At(cursor) => Some(cursor),
+        _ => None,
+    };
     super::transaction(async |_| {
         let changed = sql(
             "UPDATE ci_actions_sources SET state = 'current', retry_after = NULL,
                 last_reconciled_at = COALESCE(?2, last_reconciled_at),
                 discovery_since = CASE ?3 WHEN 0 THEN discovery_since ELSE ?4 END,
                 discovery_page = CASE ?3 WHEN 0 THEN discovery_page ELSE ?5 END,
-                updated_at = ?6
+                discovery_total = CASE ?3 WHEN 0 THEN discovery_total ELSE ?6 END,
+                discovery_newest = CASE ?3 WHEN 0 THEN discovery_newest ELSE ?7 END,
+                updated_at = ?8
              WHERE repository_id = ?1",
         )?
         .bind(repository_id)
         .bind(progress.reconciled_at.map(ts))
         .bind(i64::from(progress.discovery != Discovery::Unchanged))
-        .bind(match progress.discovery {
-            Discovery::At { since, .. } => Some(ts(since)),
-            _ => None,
-        })
-        .bind(match progress.discovery {
-            Discovery::At { page, .. } => Some(page),
-            _ => None,
-        })
+        .bind(cursor.map(|c| ts(c.since)))
+        .bind(cursor.map(|c| c.page))
+        .bind(cursor.map(|c| c.total))
+        .bind(cursor.map(|c| c.newest_run))
         .bind(ts(now))
         .update()
         .await?;
@@ -512,7 +544,8 @@ pub async fn sweep(now: DateTime<Utc>) -> Result<u64> {
 
 pub async fn source(repository_id: i64) -> Result<Option<Source>> {
     let Some(r) = sql("SELECT repository_id, installation_id, state, retry_after,
-            last_reconciled_at, discovery_since, discovery_page, updated_at
+            last_reconciled_at, discovery_since, discovery_page, updated_at, last_refusal_code,
+            discovery_total, discovery_newest
          FROM ci_actions_sources WHERE repository_id = ?1")?
     .bind(repository_id)
     .select_one()
@@ -523,16 +556,57 @@ pub async fn source(repository_id: i64) -> Result<Option<Source>> {
     let state: String = r.try_get(2)?;
     let since = opt_time(&r, 5)?;
     let page: Option<i64> = r.try_get(6)?;
+    let total: Option<i64> = r.try_get(9)?;
+    let newest: Option<i64> = r.try_get(10)?;
     Ok(Some(Source {
         repository_id: r.try_get(0)?,
         installation_id: r.try_get(1)?,
-        state: SourceState::parse(&state)
-            .ok_or_else(|| laravel::Error::msg(format!("unknown source state {state:?}")))?,
+        state: source_state(&state)?,
         retry_after: opt_time(&r, 3)?,
         last_reconciled_at: opt_time(&r, 4)?,
-        discovery: since.zip(page),
+        discovery: match (since, page, total, newest) {
+            (Some(since), Some(page), Some(total), Some(newest_run)) => Some(Cursor {
+                since,
+                page,
+                total,
+                newest_run,
+            }),
+            _ => None,
+        },
+        last_refusal_code: r.try_get(8)?,
         updated_at: time(&r, 7)?,
     }))
+}
+
+fn source_state(raw: &str) -> Result<SourceState> {
+    SourceState::parse(raw)
+        .ok_or_else(|| laravel::Error::msg(format!("unknown source state {raw:?}")))
+}
+
+/// Every source with its count of active attempts, by repository ID.
+pub async fn summaries() -> Result<Vec<Summary>> {
+    sql(
+        "SELECT s.repository_id, s.installation_id, s.state, s.last_reconciled_at,
+            s.last_refusal_code,
+            (SELECT COUNT(*) FROM ci_actions_attempts a
+             WHERE a.repository_id = s.repository_id AND a.status != 'completed')
+         FROM ci_actions_sources s ORDER BY s.repository_id",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        let state: String = r.try_get(2)?;
+        Ok(Summary {
+            repository_id: r.try_get(0)?,
+            installation_id: r.try_get(1)?,
+            state: source_state(&state)?,
+            last_reconciled_at: opt_time(r, 3)?,
+            last_refusal_code: r.try_get(4)?,
+            active_attempts: r.try_get(5)?,
+        })
+    })
+    .collect()
 }
 
 macro_rules! attempt_columns {
@@ -996,17 +1070,22 @@ mod tests {
     #[laravel::test(app = crate::testing::testing)]
     async fn health_and_progress_commit_with_their_data_or_not_at_all() {
         sources().await;
-        mark_rate_limited(ORBIT, at(30), at(10)).await.unwrap();
+        mark_rate_limited(ORBIT, at(30), "github.rate_limited", at(10))
+            .await
+            .unwrap();
         let limited = source(ORBIT).await.unwrap().unwrap();
         assert_eq!(limited.state, SourceState::RateLimited);
         assert_eq!(limited.retry_after, Some(at(30)));
 
+        let cursor = Cursor {
+            since: at(-1440),
+            page: 3,
+            total: 250,
+            newest_run: 9,
+        };
         let progress = Progress {
             reconciled_at: Some(at(40)),
-            discovery: Discovery::At {
-                since: at(-1440),
-                page: 3,
-            },
+            discovery: Discovery::At(cursor),
         };
         // A job the database refuses (job ID 0) fails the whole write: no attempt, no job,
         // and the source's health and progress stay as they were.
@@ -1044,7 +1123,12 @@ mod tests {
         assert_eq!(current.state, SourceState::Current);
         assert_eq!(current.retry_after, None);
         assert_eq!(current.last_reconciled_at, Some(at(40)));
-        assert_eq!(current.discovery, Some((at(-1440), 3)));
+        assert_eq!(current.discovery, Some(cursor));
+        // The refusal code stays as the last one GitHub gave.
+        assert_eq!(
+            current.last_refusal_code.as_deref(),
+            Some("github.rate_limited")
+        );
 
         // Facts for another repository are refused before anything is written.
         let foreign = Observed {
@@ -1059,11 +1143,54 @@ mod tests {
         assert_eq!(source(ORBIT).await.unwrap(), Some(current));
     }
 
+    #[laravel::test(app = crate::testing::testing)]
+    async fn summaries_count_active_attempts_and_keep_the_last_refusal_per_source() {
+        assert!(summaries().await.unwrap().is_empty());
+        sources().await;
+        store(
+            run(ORBIT, 7, 1, Status::Completed, 2),
+            vec![completed(71, 5, 2)],
+        )
+        .await;
+        store(run(ORBIT, 8, 1, Status::Queued, 2), vec![queued(81, 2)]).await;
+        store(
+            run(ORBIT, 9, 1, Status::InProgress, 2),
+            vec![assigned(91, 5, 2)],
+        )
+        .await;
+        mark_unknown(OTHER, "github.forbidden", at(3))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            summaries().await.unwrap(),
+            vec![
+                Summary {
+                    repository_id: OTHER,
+                    installation_id: INSTALLATION,
+                    state: SourceState::Unknown,
+                    last_reconciled_at: None,
+                    active_attempts: 0,
+                    last_refusal_code: Some("github.forbidden".into()),
+                },
+                Summary {
+                    repository_id: ORBIT,
+                    installation_id: INSTALLATION,
+                    state: SourceState::Current,
+                    last_reconciled_at: None,
+                    active_attempts: 2,
+                    last_refusal_code: None,
+                },
+            ]
+        );
+    }
+
     /// An existing database upgrades to the new tables with its rows intact, and observations
     /// survive a restart.
     #[test]
     fn ci_actions_upgrade_keeps_existing_rows_and_new_rows_survive_a_restart() {
         const MIGRATION: &str = "2026_12_16_090000_ci_actions_observations";
+        const OBSERVER: &str = "2026_12_16_230000_ci_actions_observer";
         let dir =
             std::env::temp_dir().join(format!("orbit-actions-upgrade-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1102,9 +1229,10 @@ mod tests {
             ] {
                 db::sql(statement).unwrap().statement().await.unwrap();
             }
-            db::sql("DELETE FROM migrations WHERE migration = ?1")
+            db::sql("DELETE FROM migrations WHERE migration IN (?1, ?2)")
                 .unwrap()
                 .bind(MIGRATION)
+                .bind(OBSERVER)
                 .statement()
                 .await
                 .unwrap();
