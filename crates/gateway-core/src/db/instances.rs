@@ -352,12 +352,21 @@ pub(crate) async fn metrics_web_instances(node: &str) -> Result<Vec<i64>> {
 }
 
 /// Reads the current idle sleep policy for an active Instance on its own node.
+/// Restricted task Instances (`instance_restricted_guests`) are never eligible for HTTP-idle
+/// sleep: task execution runs over Conn RPC without generating Caddy HTTP traffic, and task
+/// parking is managed exclusively by the tasks extension.
 pub async fn allows_idle_sleep(id: i64, node: &str) -> Result<bool> {
     Ok(sql(concat!(
         "SELECT NOT ",
         never_sleep!(),
         " FROM instances
-                    WHERE id = ?1 AND node = ?2 AND status = 'active'"
+         WHERE id = ?1
+           AND node = ?2
+           AND status = 'active'
+           AND NOT EXISTS (
+               SELECT 1 FROM instance_restricted_guests AS r
+               WHERE r.instance_id = instances.id
+           )"
     ))?
     .bind(id)
     .bind(node)
@@ -935,6 +944,34 @@ pub async fn set_power(id: i64, next_power: &str, now: DateTime<Utc>) -> Result<
     .await
 }
 
+/// Whether moving Instance `id` to `destination` can change Linux task placement capacity:
+/// true only when the node actually changes and the Instance is either a counted awake Linux task
+/// copy (freeing a slot on the source node) or a development `default` (changing a Project's
+/// default placement node). Ordinary feature Instances and sleeping/failed task copies return false.
+async fn move_affects_linux_task_capacity(id: i64, destination: &str) -> Result<bool> {
+    let moved_node = sql("SELECT 1 FROM instances WHERE id = ?1 AND node != ?2")?
+        .bind(id)
+        .bind(destination)
+        .select_one()
+        .await?
+        .is_some();
+    if !moved_node {
+        return Ok(false);
+    }
+    if is_counted_linux_task_copy(id).await? {
+        return Ok(true);
+    }
+    Ok(
+        sql("SELECT 1 FROM instances WHERE id = ?1 AND kind != ?2 AND name = ?3")?
+            .bind(id)
+            .bind(kind::PRODUCTION)
+            .bind(DEFAULT)
+            .select_one()
+            .await?
+            .is_some(),
+    )
+}
+
 /// Records a transfer's move: the Instance, its Processes and its Routes now live on `node` in `container` at `address`,
 /// awake. A default's seed snapshot stays behind on the source, so it is no longer recorded.
 pub async fn move_to(
@@ -946,12 +983,7 @@ pub async fn move_to(
 ) -> Result<()> {
     let now = ts(now);
     crate::db::transaction(async |_| {
-        let moved_node = sql("SELECT 1 FROM instances WHERE id = ?1 AND node != ?2")?
-            .bind(id)
-            .bind(node)
-            .select_one()
-            .await?
-            .is_some();
+        let capacity_changed = move_affects_linux_task_capacity(id, node).await?;
         sql("UPDATE instances SET node = ?2, container = ?3, address = ?4, power = 'awake', seed_snapshot = NULL,
              seed_commit = NULL, updated_at = ?5 WHERE id = ?1")?
         .bind(id)
@@ -961,7 +993,7 @@ pub async fn move_to(
         .bind(&now)
         .update()
         .await?;
-        if moved_node {
+        if capacity_changed {
             crate::extensions::linux_task_capacity_changed().await?;
         }
         realtime::updated(Record::Instance(id)).await?;
@@ -1021,32 +1053,7 @@ pub async fn rename(
 pub async fn delete(id: i64) -> Result<()> {
     // One transaction, so a failed delete drops its queued events.
     crate::db::transaction(async |_| {
-        let freed_linux_slot = sql("SELECT 1 FROM instances AS i
-             WHERE i.id = ?1
-               AND i.kind != ?2
-               AND i.name != ?3
-               AND NOT EXISTS (
-                   SELECT 1 FROM instance_nested AS n
-                   WHERE n.instance_id = i.id AND n.candidate = 1
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM project_previous_defaults AS pd
-                   WHERE pd.instance_id = i.id
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM instance_vm_templates AS v
-                   WHERE v.instance_id = i.id
-               )
-               AND EXISTS (
-                   SELECT 1 FROM instance_restricted_guests AS r
-                   WHERE r.instance_id = i.id
-               )")?
-        .bind(id)
-        .bind(kind::PRODUCTION)
-        .bind(DEFAULT)
-        .select_one()
-        .await?
-        .is_some();
+        let freed_linux_slot = is_counted_linux_task_copy(id).await?;
         let processes = sql("SELECT id FROM processes WHERE instance_id = ?1")?
             .bind(id)
             .select()
@@ -1090,6 +1097,112 @@ pub async fn awake_task_copy_count(node: &str) -> Result<usize> {
     .await?
     .unwrap_or(0);
     Ok(usize::try_from(count).unwrap_or(0))
+}
+
+/// Counts awake Linux task Instances grouped by node across all Projects, using the same filter as
+/// [`awake_task_copy_count`]. Nodes with zero awake task copies are omitted from the returned map.
+pub async fn awake_task_copy_counts() -> Result<std::collections::HashMap<String, usize>> {
+    let rows = sql(concat!(
+        "SELECT i.node, COUNT(*) FROM instances AS i WHERE ?1 = 1 AND ",
+        counted_linux_task_copy!(),
+        " GROUP BY i.node"
+    ))?
+    .bind(1_i64)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .bind(status::CREATING)
+    .bind(status::ACTIVE)
+    .bind(status::DESTROYING)
+    .bind(power::AWAKE)
+    .select()
+    .await?;
+    let mut counts = std::collections::HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let node: String = row.try_get(0)?;
+        let count: i64 = row.try_get(1)?;
+        counts.insert(node, usize::try_from(count).unwrap_or(0));
+    }
+    Ok(counts)
+}
+
+/// Counts running `instance.transfer` Operations moving a restricted Linux task Instance onto
+/// `node` whose records have not yet cut over to `node`, so concurrent transfers or creates into
+/// the same destination cannot race past `task_slots`.
+pub async fn incoming_task_transfer_count(node: &str) -> Result<usize> {
+    let count: i64 = sql("SELECT COUNT(DISTINCT i.id)
+         FROM operations AS o
+         JOIN instances AS i ON i.id = json_extract(o.params, '$.instance_id')
+         WHERE o.status = 'running'
+           AND o.kind = 'instance.transfer'
+           AND json_extract(o.params, '$.destination') = ?1
+           AND i.node != ?1
+           AND i.kind != ?2
+           AND i.name != ?3
+           AND NOT EXISTS (
+               SELECT 1 FROM instance_nested AS n
+               WHERE n.instance_id = i.id AND n.candidate = 1
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM project_previous_defaults AS pd
+               WHERE pd.instance_id = i.id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM instance_vm_templates AS v
+               WHERE v.instance_id = i.id
+           )
+           AND EXISTS (
+               SELECT 1 FROM instance_restricted_guests AS r
+               WHERE r.instance_id = i.id
+           )")?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .scalar()
+    .await?
+    .unwrap_or(0);
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+/// Total Linux `task_slots` currently reserved on `node`: awake counted Linux task Instances on
+/// `node` plus in-flight `instance.transfer` Operations moving a restricted Linux task Instance
+/// onto `node` before cutover.
+pub async fn reserved_linux_task_slots(node: &str) -> Result<usize> {
+    Ok(awake_task_copy_count(node).await? + incoming_task_transfer_count(node).await?)
+}
+
+/// Whether Instance `instance_id` is a restricted Linux task copy still residing off
+/// `destination` (so an ended pre-cutover `instance.transfer` targeting `destination` just
+/// released its reserved slot there).
+pub(crate) async fn holds_incoming_task_slot(instance_id: i64, destination: &str) -> Result<bool> {
+    Ok(sql("SELECT 1
+         FROM instances AS i
+         WHERE i.id = ?1
+           AND i.node != ?2
+           AND i.kind != ?3
+           AND i.name != ?4
+           AND NOT EXISTS (
+               SELECT 1 FROM instance_nested AS n
+               WHERE n.instance_id = i.id AND n.candidate = 1
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM project_previous_defaults AS pd
+               WHERE pd.instance_id = i.id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM instance_vm_templates AS v
+               WHERE v.instance_id = i.id
+           )
+           AND EXISTS (
+               SELECT 1 FROM instance_restricted_guests AS r
+               WHERE r.instance_id = i.id
+           )")?
+    .bind(instance_id)
+    .bind(destination)
+    .bind(kind::PRODUCTION)
+    .bind(DEFAULT)
+    .select_one()
+    .await?
+    .is_some())
 }
 
 /// How many Instances were copied from the default `id`.
@@ -1424,6 +1537,10 @@ mod unit_tests {
 
         assert_eq!(awake_task_copy_count("n1").await.unwrap(), 3);
         assert_eq!(awake_task_copy_count("n2").await.unwrap(), 1);
+        let all_counts = awake_task_copy_counts().await.unwrap();
+        assert_eq!(all_counts.get("n1").copied(), Some(3));
+        assert_eq!(all_counts.get("n2").copied(), Some(1));
+        assert_eq!(all_counts.len(), 2);
 
         // A feature Instance never holds a slot, so its sleep, wake, failure or destroy frees none and never signals.
         for &id in &features {
@@ -1461,6 +1578,295 @@ mod unit_tests {
         // Waking it takes its slot back.
         set_power(active_task.id, power::AWAKE, now).await.unwrap();
         assert_eq!(awake_task_copy_count("n1").await.unwrap(), 1);
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn allows_idle_sleep_excludes_restricted_task_copies() {
+        let now = Utc::now();
+        db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
+        let pid = project("alpha").await;
+        let def = insert(&new(pid, DEFAULT, None), now).await.unwrap();
+        set_status(def.id, status::ACTIVE, now).await.unwrap();
+
+        let feature = insert(&new(pid, "feat-1", Some(def.id)), now)
+            .await
+            .unwrap();
+        set_status(feature.id, status::ACTIVE, now).await.unwrap();
+
+        let task = insert(&new(pid, "task-1-work", Some(def.id)), now)
+            .await
+            .unwrap();
+        restrict_guest(task.id).await.unwrap();
+        set_status(task.id, status::ACTIVE, now).await.unwrap();
+
+        assert!(allows_idle_sleep(feature.id, "n1").await.unwrap());
+        assert!(
+            crate::power_notices::idle_eligibility(
+                "n1",
+                orbit_proto::IdleSleepRequest {
+                    idle_instance_id: feature.id.unsigned_abs(),
+                },
+            )
+            .await
+            .eligible
+        );
+
+        assert!(!allows_idle_sleep(task.id, "n1").await.unwrap());
+        assert!(
+            !crate::power_notices::idle_eligibility(
+                "n1",
+                orbit_proto::IdleSleepRequest {
+                    idle_instance_id: task.id.unsigned_abs(),
+                },
+            )
+            .await
+            .eligible
+        );
+
+        // Even an explicit `never_sleep = false` override must not make a restricted task copy
+        // eligible for HTTP-idle sleep.
+        set_never_sleep(task.id, Some(false), now).await.unwrap();
+        assert!(!allows_idle_sleep(task.id, "n1").await.unwrap());
+        assert!(
+            !crate::power_notices::idle_eligibility(
+                "n1",
+                orbit_proto::IdleSleepRequest {
+                    idle_instance_id: task.id.unsigned_abs(),
+                },
+            )
+            .await
+            .eligible
+        );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn delete_and_move_to_only_signal_linux_task_capacity_when_capacity_changes() {
+        use crate::extensions::count_linux_task_capacity_signals as count;
+
+        let now = Utc::now();
+        db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
+        db::insert_node("n2", "10.44.0.6", &[], now).await.unwrap();
+        let pid = project("alpha").await;
+        let def = insert(&new(pid, DEFAULT, None), now).await.unwrap();
+        set_status(def.id, status::ACTIVE, now).await.unwrap();
+
+        // Feature Instance: moving and deleting emit zero capacity wakeups.
+        let feature = insert(&new(pid, "feat-1", Some(def.id)), now)
+            .await
+            .unwrap();
+        set_status(feature.id, status::ACTIVE, now).await.unwrap();
+        let (res, signals) = count(move_to(feature.id, "n2", "c-feat", "10.253.1.2", now)).await;
+        res.unwrap();
+        assert_eq!(signals, 0, "moving a feature Instance must not wake tasks");
+        let (res, signals) = count(delete(feature.id)).await;
+        res.unwrap();
+        assert_eq!(
+            signals, 0,
+            "deleting a feature Instance must not wake tasks"
+        );
+
+        // Sleeping task copy: moving and deleting emit zero capacity wakeups.
+        let sleeping_task = insert(&new(pid, "task-sleep", Some(def.id)), now)
+            .await
+            .unwrap();
+        restrict_guest(sleeping_task.id).await.unwrap();
+        set_status(sleeping_task.id, status::ACTIVE, now)
+            .await
+            .unwrap();
+        set_power(sleeping_task.id, power::ASLEEP, now)
+            .await
+            .unwrap();
+        let (res, signals) = count(delete(sleeping_task.id)).await;
+        res.unwrap();
+        assert_eq!(
+            signals, 0,
+            "deleting a sleeping task copy must not emit a capacity wakeup"
+        );
+
+        // Moving a sleeping task copy frees no slot on the source node.
+        let sleeping_move = insert(&new(pid, "task-sleep-move", Some(def.id)), now)
+            .await
+            .unwrap();
+        restrict_guest(sleeping_move.id).await.unwrap();
+        set_status(sleeping_move.id, status::ACTIVE, now)
+            .await
+            .unwrap();
+        set_power(sleeping_move.id, power::ASLEEP, now)
+            .await
+            .unwrap();
+        let (res, signals) =
+            count(move_to(sleeping_move.id, "n2", "c-sm", "10.253.1.3", now)).await;
+        res.unwrap();
+        assert_eq!(
+            signals, 0,
+            "moving a sleeping task copy frees no slot on the source node"
+        );
+        // After move_to it is awake on n2, so deleting it now DOES free a slot.
+        let (res, signals) = count(delete(sleeping_move.id)).await;
+        res.unwrap();
+        assert_eq!(signals, 1, "deleting an awake task copy frees a slot");
+
+        // Failed task copy: deleting emits zero capacity wakeups.
+        let failed_task = insert(&new(pid, "task-failed", Some(def.id)), now)
+            .await
+            .unwrap();
+        restrict_guest(failed_task.id).await.unwrap();
+        set_status(failed_task.id, status::FAILED, now)
+            .await
+            .unwrap();
+        let (res, signals) = count(delete(failed_task.id)).await;
+        res.unwrap();
+        assert_eq!(
+            signals, 0,
+            "deleting a failed task copy must not emit a capacity wakeup"
+        );
+
+        // Awake task copy: same-node move emits 0; cross-node move emits 1; delete emits 1.
+        let awake_task = insert(&new(pid, "task-awake", Some(def.id)), now)
+            .await
+            .unwrap();
+        restrict_guest(awake_task.id).await.unwrap();
+        set_status(awake_task.id, status::ACTIVE, now)
+            .await
+            .unwrap();
+        let (res, signals) = count(move_to(awake_task.id, "n1", "c-aw", "10.253.0.4", now)).await;
+        res.unwrap();
+        assert_eq!(signals, 0, "same-node move must not emit a capacity wakeup");
+        let (res, signals) = count(move_to(awake_task.id, "n2", "c-aw", "10.253.1.4", now)).await;
+        res.unwrap();
+        assert_eq!(
+            signals, 1,
+            "moving an awake task copy frees a slot on source"
+        );
+        let (res, signals) = count(delete(awake_task.id)).await;
+        res.unwrap();
+        assert_eq!(signals, 1, "deleting an awake task copy frees its slot");
+
+        // Moving a development default to another node emits 1 capacity wakeup.
+        let (res, signals) = count(move_to(def.id, "n2", "c-def", "10.253.1.5", now)).await;
+        res.unwrap();
+        assert_eq!(
+            signals, 1,
+            "moving a default Instance changes project placement node and must emit a wakeup"
+        );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn failed_incoming_task_transfer_signals_capacity_wakeup_only_before_cutover() {
+        use crate::extensions::count_linux_task_capacity_signals as count;
+
+        let now = Utc::now();
+        db::insert_node("n1", "10.44.0.5", &[], now).await.unwrap();
+        db::insert_node("n2", "10.44.0.6", &[], now).await.unwrap();
+        let pid = project("alpha").await;
+        let def = insert(&new(pid, DEFAULT, None), now).await.unwrap();
+        set_status(def.id, status::ACTIVE, now).await.unwrap();
+
+        let task = insert(&new(pid, "task-transfer", Some(def.id)), now)
+            .await
+            .unwrap();
+        restrict_guest(task.id).await.unwrap();
+        set_status(task.id, status::ACTIVE, now).await.unwrap();
+
+        let feature = insert(&new(pid, "feat-transfer", Some(def.id)), now)
+            .await
+            .unwrap();
+        set_status(feature.id, status::ACTIVE, now).await.unwrap();
+
+        // 1. Pre-cutover running task transfer into `n2` reserves 1 slot in
+        //    `reserved_linux_task_slots("n2")`; failing it drops the slot and emits 1 wakeup.
+        let mut op = db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: "n1".into(),
+            kind: crate::operations::kinds::INSTANCE_TRANSFER.into(),
+            input: serde_json::json!({
+                "instance_id": task.id,
+                "source": "n1",
+                "destination": "n2",
+            }),
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        };
+        db::insert_operation(&op).await.unwrap();
+        assert_eq!(awake_task_copy_count("n2").await.unwrap(), 0);
+        assert_eq!(incoming_task_transfer_count("n2").await.unwrap(), 1);
+        assert_eq!(reserved_linux_task_slots("n2").await.unwrap(), 1);
+
+        op.status = db::Status::Failed;
+        op.finished_at = Some(now);
+        let (res, signals) = count(db::finish_operation(&op)).await;
+        res.unwrap();
+        assert_eq!(
+            signals, 1,
+            "failing a pre-cutover task transfer must emit a capacity wakeup"
+        );
+        assert_eq!(reserved_linux_task_slots("n2").await.unwrap(), 0);
+
+        // 2. Failing a feature Instance transfer emits 0 wakeups.
+        let mut feat_op = db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: "n1".into(),
+            kind: crate::operations::kinds::INSTANCE_TRANSFER.into(),
+            input: serde_json::json!({
+                "instance_id": feature.id,
+                "source": "n1",
+                "destination": "n2",
+            }),
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        };
+        db::insert_operation(&feat_op).await.unwrap();
+        assert_eq!(reserved_linux_task_slots("n2").await.unwrap(), 0);
+        feat_op.status = db::Status::Failed;
+        feat_op.finished_at = Some(now);
+        let (res, signals) = count(db::finish_operation(&feat_op)).await;
+        res.unwrap();
+        assert_eq!(
+            signals, 0,
+            "failing a feature Instance transfer must not emit a capacity wakeup"
+        );
+
+        // 3. Failing a post-cutover task transfer (where `task.node == destination`) emits 0
+        //    extra wakeups because the slot on `n2` was NOT freed.
+        let mut post_op = db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: "n1".into(),
+            kind: crate::operations::kinds::INSTANCE_TRANSFER.into(),
+            input: serde_json::json!({
+                "instance_id": task.id,
+                "source": "n1",
+                "destination": "n2",
+            }),
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        };
+        db::insert_operation(&post_op).await.unwrap();
+        move_to(task.id, "n2", "c-moved", "10.253.1.9", now)
+            .await
+            .unwrap();
+        assert_eq!(awake_task_copy_count("n2").await.unwrap(), 1);
+        assert_eq!(incoming_task_transfer_count("n2").await.unwrap(), 0);
+        assert_eq!(reserved_linux_task_slots("n2").await.unwrap(), 1);
+        post_op.status = db::Status::Failed;
+        post_op.finished_at = Some(now);
+        let (res, signals) = count(db::finish_operation(&post_op)).await;
+        res.unwrap();
+        assert_eq!(
+            signals, 0,
+            "failing a post-cutover task transfer does not free a destination slot"
+        );
     }
 
     #[laravel::test(app = crate::testing::testing)]

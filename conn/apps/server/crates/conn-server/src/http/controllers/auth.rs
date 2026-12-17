@@ -501,8 +501,8 @@ pub struct ExtendRequest {
 }
 
 /// `POST /api/auth/clients/extend` (Conn only): moves a session's end out, the caller's own
-/// without `sessionId`. Orbit upgrades held sessions here instead of pairing again, and a
-/// peer link's holder upgrades its own MCP session.
+/// without `sessionId`. Orbit upgrades held sessions here instead of pairing again. A stored
+/// peer link's MCP session can no longer extend itself (plan 227).
 pub async fn extend_client(headers: HeaderMap, Json(request): Json<ExtendRequest>) -> Response {
     let state = match app_state().await {
         Ok(state) => state,
@@ -518,8 +518,8 @@ fn extend_client_blocking(
     headers: &HeaderMap,
     request: ExtendRequest,
 ) -> Response {
-    // A peer link's MCP session may extend itself, so links upgrade without a re-pair.
-    // Any other MCP session, and any `sessionId`, needs a native session with access:write.
+    // An MCP session never extends here: a stored peer link's is refused (plan 227) and any
+    // other needs a native session with access:write, as any `sessionId` does.
     let mcp = match bearer(headers) {
         Some(token) => match state.auth.authenticate_mcp_client(token) {
             Ok(mcp) => mcp,
@@ -531,7 +531,6 @@ fn extend_client_blocking(
         None => None,
     };
     let id = match (mcp, request.session_id) {
-        (Some(mcp), None) if mcp.peer_link => mcp.session_id,
         (Some(_), _) => return scope_required("access:write"),
         (None, session_id) => match require_scope_blocking(state, headers, "access:write") {
             Ok(principal) => session_id.unwrap_or(principal.session_id),

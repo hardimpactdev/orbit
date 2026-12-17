@@ -273,7 +273,21 @@ async fn codex_direct_listing_over_http() {
     };
     let main = agent("main", false);
     let child = agent("child", true);
-    let outside = Secret::new(server.orbit_session("{}").await.token);
+    let outside = Secret::new(
+        server
+            .auth()
+            .issue_session(auth::SessionRequest {
+                scopes: auth::STANDARD_SCOPES
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
+                label: Some("Outside".into()),
+                subject: None,
+                ttl_ms: auth::SESSION_TTL_MS,
+            })
+            .unwrap()
+            .token,
+    );
     let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
     let direct = ("t3-direct-tools", "1".to_owned());
     for (token, is_agent, subagent) in [
@@ -454,10 +468,11 @@ async fn assert_child_is_a_subagent(here: &Server, token: &str, parent: &str, th
     );
 }
 
-/// (a) An MCP client session that Orbit holds for this Node there, as a link's pairing makes
-/// it: the session there is that MCP client session, read from Orbit for the call.
+/// (a) An MCP client session made by a link's pairing, even when Orbit hands it out, is a
+/// stored peer link's session: it no longer enters there (plan 227). The delegate is refused,
+/// and nothing starts there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_mcp_client_session_from_orbit_delegates_a_subagent() {
+async fn an_mcp_peer_link_session_from_orbit_is_refused_there() {
     let there = Server::start("link-there", "There", None).await;
     let link = there
         .auth()
@@ -472,26 +487,29 @@ async fn an_mcp_client_session_from_orbit_delegates_a_subagent() {
     let orbit = gateway(there.id(), there.url.clone(), link.token.clone());
     let here = Server::start("link-here", "Here", Some(orbit)).await;
     let (parent, token) = here.running_thread().await;
-    assert_child_is_a_subagent(&here, &token, &parent, &there).await;
+    assert_refused_there(&here, &token, &parent, &there).await;
 }
 
-/// A read-only session there, from Orbit, on a server that has the delegate launch: the task
+/// The delegate from `parent` here to `there` is refused, and no thread starts there.
+async fn assert_refused_there(here: &Server, token: &str, parent: &str, there: &Server) {
+    let before = thread_ids(there).await;
+    let reply = here.delegate(token, there).await;
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert_eq!(thread_ids(there).await, before, "a thread started there");
+    let rows = subagents(here, parent).await;
+    assert!(rows.as_array().is_none_or(|rows| rows.is_empty()), "{rows}");
+}
+
+/// A read-only held session there, from Orbit, on a server that has the delegate launch: the task
 /// is refused for the session's access, never with the upgrade message, and nothing starts
 /// there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_only_session_is_refused_for_access_not_version() {
     let there = Server::start("ro-there", "There", None).await;
-    let link = there
-        .auth()
-        .issue_mcp_client_session(
-            "Here",
-            "read-only",
-            true,
-            ClientInfo::default(),
-            auth::MCP_CLIENT_SESSION_TTL_MS,
-        )
-        .unwrap();
-    let orbit = gateway(there.id(), there.url.clone(), link.token.clone());
+    let held = there
+        .orbit_session(r#"{"orbitHeld":true,"scopes":["orchestration:read"]}"#)
+        .await;
+    let orbit = gateway(there.id(), there.url.clone(), held.token.clone());
     let here = Server::start("ro-here", "Here", Some(orbit)).await;
     let (_, token) = here.running_thread().await;
     let before = there.engine.shell_snapshot().await.unwrap()["threads"].clone();
@@ -521,34 +539,18 @@ async fn an_orbit_held_delegate_is_a_subagent_there() {
     }
 }
 
-/// (c) The session Orbit pairs for another Node with a plain pairing code: subject
-/// `one-time-token`, no peer link, as in the agent → beast/mini/nick links.
+/// (c) A session from a plain pairing code (subject `one-time-token`, no peer link), as the
+/// old agent → beast/mini/nick links had, no longer enters there (plan 227), even when Orbit
+/// hands it out: the delegate is refused, and nothing starts there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_one_time_token_delegate_is_a_subagent_there() {
+async fn a_one_time_token_session_from_orbit_is_refused_there() {
     let there = Server::start("ott-there", "Beast", None).await;
     let session = there.orbit_session("{}").await;
     assert_eq!(session.principal.subject, auth::SUBJECT_ONE_TIME_TOKEN);
     let orbit = gateway(there.id(), there.url.clone(), session.token.clone());
     let here = Server::start("ott-here", "Agent", Some(orbit)).await;
     let (parent, token) = here.running_thread().await;
-    assert_child_is_a_subagent(&here, &token, &parent, &there).await;
-
-    // The same session's own launch stays a top-level thread there.
-    let own = ok(&mcp_call(
-        &there.url,
-        &session.token,
-        "conn_thread_launch",
-        json!({"projectId": there.project_id, "title": "Mine",
-            "delegatedFrom": {"environmentId": here.id(), "threadId": parent, "title": "P"},
-            "modelSelection": {"instanceId": "claudeAgent", "model": MODEL}}),
-    )
-    .await);
-    assert!(
-        there
-            .delegated_from(own["threadId"].as_str().unwrap())
-            .await
-            .is_null()
-    );
+    assert_refused_there(&here, &token, &parent, &there).await;
 }
 
 /// (d) A server from before the delegate launch has no such tool. `delegate_task` stops with an

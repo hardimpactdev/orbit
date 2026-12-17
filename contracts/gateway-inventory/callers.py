@@ -16,7 +16,13 @@ source for Gateway calls and fails when the two disagree:
 - a boundary that guards dynamic calls (the conn-orbit allowlist, the tasks panel's bridge) that
   changed shape;
 - a classified non-call (the native attention sender, the test-only panels helper) that became a
-  call.
+  call;
+- a Commander request Hub does not serve that the `commander` block does not decide: a live gap
+  call of a Commander client, or a release 2214 `unsupported` id that is no decision, no Station
+  entry and no GAP with a retirement. A decision is a served replacement (checked against
+  docs/openapi.json and the call site) or a removal that is not adopted and that Nick decides. A
+  replacement that drops fields names them in `lost`, which is a removal too.
+  `callers.py commander` lists every such request.
 
 `validate(root, document)` is the join the inventory (`contracts/gateway_inventory.py`) calls. Run
 on its own, the script builds that document from `docs/openapi.json`, release 2214's ids
@@ -149,6 +155,49 @@ def code_lines(text: str, rel: str, test_file: bool | None = None) -> list[tuple
                     test_close = raw[: len(raw) - len(raw.lstrip())] + "}"
         out.append((number, code, in_test))
     return out
+
+
+def strip_block_comments(text: str) -> str:
+    """Rust `/* … */` comments blanked, wherever they start, keeping line breaks and strings.
+
+    A string literal (`"…"`, with `\\` escapes) and a char literal (`'"'`) are copied as they are,
+    so `"a/*b"` stays code. Used where a commented-out call must not count as one.
+    """
+    out: list[str] = []
+    i, n, depth = 0, len(text), 0
+    while i < n:
+        c = text[i]
+        if depth:
+            if text.startswith("*/", i):
+                depth -= 1
+                i += 2
+                out.append("  ")
+            elif text.startswith("/*", i):
+                depth += 1
+                i += 2
+                out.append("  ")
+            else:
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        if text.startswith("/*", i):
+            depth, i = 1, i + 2
+            out.append("  ")
+            continue
+        if c == "'" and i + 2 < n and text[i + 2] == "'":
+            out.append(text[i:i + 3])
+            i += 3
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
 
 
 def strip_trailing_comment(line: str, shell: bool) -> str:
@@ -684,6 +733,7 @@ def inventory(root: Path, document: dict) -> tuple[list[dict], list[dict], list[
             "source": f"{row['file']}:{lines[0]}" if lines else row["file"],
             "kind": site["kind"], "status": row["status"], "scope": row.get("scope", "hub"),
             "contract_owner": row["owner"], "fixture": row.get("fixture"), "note": row.get("note"),
+            "sites": len(matches),
         }
         if row["status"] in CALL_STATUSES and not row.get("calls") and \
                 (site["method"] not in METHODS or any(sites[i].get("dynamic") for i in matches)):
@@ -751,6 +801,7 @@ def inventory(root: Path, document: dict) -> tuple[list[dict], list[dict], list[
     for check in data["non_callers"]:
         record = non_caller(root, check)
         other.append(record)
+    loose += commander_view(root, data, calls_out, document)["problems"]
     return calls_out, other, loose
 
 
@@ -772,6 +823,322 @@ def baseline_entries(data: dict) -> tuple[dict[tuple, dict], list[str]]:
             problems.append(f"two unsupported baseline entries for {where} in {entry['file']}")
         out[key] = entry
     return out, problems
+
+
+# ─── Commander decisions ────────────────────────────────────────────────────
+
+# The only calls the `commander` block may exclude: slice 2D-4 owns the iPhone push-device pair.
+EXCLUDABLE = {("iPhone PushRegistration", "PUT", "/api/v1/conn/me/push-device"),
+              ("iPhone PushRegistration", "DELETE", "/api/v1/conn/me/push-device/{}")}
+EXCLUDE_OWNER = "2D-4"
+
+
+def text_missing(entry: dict, *keys: str) -> list[str]:
+    """The keys with no text, each written with its article (`an owner`, `a reason`)."""
+    return [("an " if k[0] in "aeiou" else "a ") + k
+            for k in keys if not isinstance(entry.get(k), str) or not entry[k].strip()]
+
+
+def commander_view(root: Path, data: dict, calls: list[dict], document: dict) -> dict:
+    """Every request Commander makes or made that Hub does not serve, with its decision.
+
+    A request is a release 2214 id that operations.txt marks `unsupported`, or a live gap call of a
+    Commander client (`commander.clients`). Each ends as `replaced`, `removal`, `excluded`, `station`
+    (Conn Server's: a GAP id owned by inventory.json, or a `station` entry) or UNRESOLVED.
+    Returns {"requests": [...], "problems": [...], "counts": {...}}.
+    """
+    block = data.get("commander")
+    problems: list[str] = []
+    if not isinstance(block, dict):
+        problems.append("callers.json has no `commander` block: every Commander request Hub does "
+                        "not serve needs a decision")
+        block = {}
+    clients, station_clients = block.get("clients", []), block.get("station_clients", [])
+    consumers = {r["consumer"] for r in data["rows"]}
+    for name in clients + station_clients:
+        if name not in consumers:
+            problems.append(f"commander names the client {name}, which no callers.json row has")
+    for name in sorted(set(clients) & set(station_clients)):
+        problems.append(f"commander lists {name} as both Commander and Station")
+    live = [r for r in calls if r["status"] in GAP_STATUSES]
+    for r in live:
+        if r["client"] not in clients and r["client"] not in station_clients:
+            problems.append(f"unclassified client for an unsupported call: {r['client']} "
+                            f"{r['method']} {r['path']} at {r['source']}; list it in commander.clients "
+                            f"or commander.station_clients")
+    live = [r for r in live if r["client"] in clients]
+
+    unsupported = {h["id"]: h for h in document["historical"]
+                   if "unsupported" in (h.get("support"), h.get("kind"))}
+    owned = {i for i, h in unsupported.items() if h.get("gap")}
+    for i in sorted(owned):
+        if "retirement" in unsupported[i] and not unsupported[i]["retirement"]:
+            problems.append(f"release 2214 GAP id {i} has no retirement owner in inventory.json")
+
+    data_cache: dict[str, str | None] = {}
+
+    def source_text(rel: str) -> str | None:
+        if rel not in data_cache:
+            path = root / rel
+            data_cache[rel] = path.read_text(encoding="utf-8") if path.is_file() else None
+        return data_cache[rel]
+
+    def served_problem(label: str, method: str, path: str) -> str | None:
+        served, _ = lookup(document, method, path)
+        return f"commander decision {label}: {method} {path} is served ({served['id']}); it is not " \
+               f"a gap" if served else None
+
+    def check_served(label: str, op: dict, what: str) -> None:
+        missing = text_missing(op, "operationId", "method", "path")
+        if missing or op["method"] not in METHODS:
+            problems.append(f"commander decision {label}: {what} needs operationId, method and "
+                            f"path: {op}")
+            return
+        served, _ = lookup(document, op["method"], op["path"])
+        if not served:
+            problems.append(f"commander decision {label}: {what} {op['operationId']} "
+                            f"{op['method']} {op['path']} is not served by docs/openapi.json")
+        elif served["id"] != op["operationId"]:
+            problems.append(f"commander decision {label}: {what} {op['method']} {op['path']} is "
+                            f"served as {served['id']}, not {op['operationId']}")
+
+    def check_call_site(label: str, site: dict, withs: list[dict]) -> None:
+        """Each replacement is a shipped supported call inside `fn`, or inside a helper of the same
+        file that `fn` calls and that the site names in `via`."""
+        if not isinstance(site, dict) or text_missing(site, "file", "fn"):
+            problems.append(f"commander decision {label}: call_site needs file and fn")
+            return
+        via = site.get("via", [])
+        if not isinstance(via, list) or not all(isinstance(v, str) and v for v in via):
+            problems.append(f"commander decision {label}: call_site via must list function names")
+            return
+        text = source_text(site["file"])
+        if text is None:
+            problems.append(f"commander decision {label}: call_site file {site['file']} not found")
+            return
+        # Only shipped code counts: test items and comments are blanked, line numbers kept.
+        shipped = [""] * (text.count("\n") + 1)
+        for number, code, in_test in code_lines(text, site["file"]):
+            if not in_test:
+                shipped[number - 1] = code
+        text = strip_block_comments("\n".join(shipped))
+        spans: list[tuple[int, int]] = []
+        used: list[str] = []
+        for name in [site["fn"]] + via:
+            found = function_body(text, name) if site["file"].endswith(".rs") else None
+            if not found:
+                problems.append(f"commander decision {label}: fn {name} not found in shipped "
+                                f"code of {site['file']}")
+                continue
+            body, first = found
+            if name != site["fn"]:
+                own = function_body(text, site["fn"])
+                if own and not re.search(r"\b" + re.escape(name) + r"\s*\(", own[0]):
+                    problems.append(f"commander decision {label}: fn {site['fn']} does not call "
+                                    f"its via helper {name}")
+                    continue
+            spans.append((first, first + body.count("\n")))
+            used.append(name)
+        if not spans:
+            return
+        for op in withs:
+            if not any(r["status"] == "supported" and r["kind"] != "allowlist"
+                       and r["source"].rsplit(":", 1)[0] == site["file"]
+                       and any(a <= int(r["source"].rsplit(":", 1)[1]) <= b for a, b in spans)
+                       and r["method"] == op.get("method")
+                       and shape(r["path"]) == shape(str(op.get("path")))
+                       for r in calls):
+                names = " or ".join(used)
+                problems.append(f"commander decision {label}: fn {names} in {site['file']} makes "
+                                f"no shipped supported call {op.get('method')} {op.get('path')}")
+
+    def live_key(r: dict) -> tuple:
+        """A live gap call: client, method, path shape, file and status. A decision covers only
+        calls that match all five, so a new file or a new status is a new, unclassified call."""
+        return (r["client"], r["method"], shape(r["path"]), r["source"].rsplit(":", 1)[0],
+                r["status"])
+
+    site_limits: dict[tuple, int] = {}  # live key -> call sites its decision or exclusion names
+    entries: dict[str, dict] = {}      # label -> request row
+    seen_ids: set[str] = set()
+    call_keys: dict[tuple, str] = {}   # (client, method, shape) -> label, for live-call entries
+    for d in block.get("decisions", []):
+        request, call = d.get("request"), d.get("call")
+        if (request is None) == (call is None):
+            problems.append(f"commander decision needs exactly one of request and call: {d}")
+            continue
+        method, path = d.get("method"), d.get("path")
+        label = request or f"{call} {method} {path}"
+        if method not in METHODS or not str(path).startswith("/api/v1/"):
+            problems.append(f"commander decision {label}: bad method or path: {method} {path}")
+            continue
+        status = d.get("decision")
+        if request:
+            if request in seen_ids or request in entries:
+                problems.append(f"commander decision {request}: decided more than once")
+            seen_ids.add(request)
+            if request in owned:
+                problems.append(f"commander decision {request}: a GAP id is owned by its "
+                                f"inventory.json retirement, not by a decision")
+            old = unsupported.get(request)
+            if old is None:
+                problems.append(f"commander decision {request}: not an unsupported release 2214 id")
+            elif (old["method"], shape(old["path"])) != (method, shape(path)):
+                problems.append(f"commander decision {request}: {method} {path} differs from "
+                                f"release 2214's {old['method']} {old['path']}")
+        else:
+            for field in text_missing(d, "file", "status"):
+                problems.append(f"commander decision {label}: a live call decision needs {field}")
+            key = (call, method, shape(path), d.get("file"), d.get("status"))
+            if key in call_keys:
+                problems.append(f"commander decision {label}: decided more than once")
+            call_keys[key] = label
+            site_limits[key] = d.get("sites", 1)
+            if not any(live_key(r) == key for r in live):
+                problems.append(f"stale commander decision: {label} is not an unsupported call "
+                                f"any Commander client makes")
+        entries[label] = {"request": request, "call": call, "method": method, "path": path,
+                          "status": status, "detail": {}}
+        served = served_problem(label, method, path)
+        if served:
+            problems.append(served)
+        if status == "replaced":
+            withs = d.get("with")
+            if not isinstance(withs, list) or not withs:
+                problems.append(f"commander decision {label}: a replacement needs `with`")
+                withs = []
+            for op in withs:
+                check_served(label, op, "replacement")
+            check_call_site(label, d.get("call_site"), withs)
+            if len(str(d.get("equivalence", "")).strip()) < 20:
+                problems.append(f"commander decision {label}: a replacement needs a concrete "
+                                f"`equivalence`")
+            lost = d.get("lost")
+            if lost is not None:
+                # What the served operations do not carry is a removal of its own: owned, with
+                # its impact, and not adopted until Nick decides.
+                if not isinstance(lost, dict):
+                    problems.append(f"commander decision {label}: `lost` must be an object")
+                    lost = {}
+                for key in text_missing(lost, "what", "owner", "impact"):
+                    problems.append(f"commander decision {label}: `lost` needs {key}")
+                if lost.get("adopted") is not False:
+                    problems.append(f"commander decision {label}: `lost` adopted must be false "
+                                    f"until Nick decides")
+                if lost.get("decide") != "Nick":
+                    problems.append(f"commander decision {label}: `lost` decide must be Nick")
+            entries[label]["detail"] = {
+                "with": [f"{o.get('operationId')} {o.get('method')} {o.get('path')}" for o in withs],
+                "call_site": d.get("call_site"), "equivalence": d.get("equivalence"),
+                "lost": lost}
+        elif status == "removal":
+            for key in text_missing(d, "owner", "impact"):
+                problems.append(f"commander removal {label}: needs {key}")
+            if d.get("adopted") is not False:
+                problems.append(f"commander removal {label}: adopted must be false until Nick "
+                                f"decides")
+            if d.get("decide") != "Nick":
+                problems.append(f"commander removal {label}: decide must be Nick")
+            for op in d.get("partial", []):
+                check_served(label, op, "partial")
+            entries[label]["detail"] = {k: d.get(k) for k in ("owner", "impact", "adopted",
+                                                                "decide", "partial")}
+        else:
+            problems.append(f"commander decision {label}: decision must be replaced or removal, "
+                            f"not {status!r}")
+
+    rows: list[dict] = []
+    stations: dict[str, dict] = {}
+    for s in block.get("station", []):
+        request = s.get("request")
+        for key in text_missing(s, "request", "owner", "reason"):
+            problems.append(f"commander station entry {request}: needs {key}")
+        if request in stations or request in seen_ids:
+            problems.append(f"commander station entry {request}: listed or decided more than once")
+        if request in owned:
+            problems.append(f"commander station entry {request}: a GAP id is owned by its "
+                            f"inventory.json retirement, not here")
+        elif request not in unsupported:
+            problems.append(f"commander station entry {request}: not an unsupported release 2214 id")
+        stations[request] = s
+
+    for h in document["historical"]:
+        i = h["id"]
+        if i not in unsupported:
+            continue
+        row = {"request": i, "call": None, "method": h["method"], "path": h["path"],
+               "status": "UNRESOLVED", "detail": {}}
+        if i in owned:
+            retirement = h.get("retirement") or {}
+            row.update(status="station", detail={"owner": retirement.get("owner"),
+                                                 "reason": "GAP: owned by inventory.json"})
+        elif i in entries and entries[i]["request"] == i:
+            row = entries[i]
+        elif i in stations:
+            row.update(status="station", detail={"owner": stations[i].get("owner"),
+                                                 "reason": stations[i].get("reason")})
+        else:
+            problems.append(f"release 2214 id {i} ({h['method']} {h['path']}) is unsupported and "
+                            f"has no Commander decision, station entry or GAP retirement")
+        rows.append(row)
+
+    excluded: dict[tuple, dict] = {}
+    for e in block.get("excluded", []):
+        key = (e.get("caller"), e.get("method"), shape(str(e.get("path"))), e.get("file"),
+               e.get("status"))
+        label = f"{e.get('caller')} {e.get('method')} {e.get('path')}"
+        for field in text_missing(e, "caller", "method", "path", "file", "status", "owner",
+                                  "reason"):
+            problems.append(f"Commander exclusion {label}: needs {field}")
+        site_limits[key] = e.get("sites", 1)
+        if e.get("owner") != EXCLUDE_OWNER or key[:3] not in EXCLUDABLE:
+            problems.append(f"Commander exclusion not allowed: {label}; only the iPhone push-device "
+                            f"calls owned by {EXCLUDE_OWNER} may be excluded")
+        if key in excluded:
+            problems.append(f"Commander exclusion {label}: listed more than once")
+        excluded[key] = e
+        if not any(live_key(r) == key for r in live):
+            problems.append(f"stale Commander exclusion: {label} is not called any more; remove "
+                            f"the entry")
+
+    groups: dict[tuple, list[dict]] = {}
+    for r in live:
+        groups.setdefault(live_key(r), []).append(r)
+    for key, group in groups.items():
+        r = group[0]
+        label = call_keys.get(key)
+        # Count source sites, not records: one row can cover several sites (`count`).
+        found = sum(x.get("sites", 1) for x in group)
+        if (label or key in excluded) and found > site_limits.get(key, 1):
+            problems.append(f"Commander call {r['method']} {r['path']} ({r['client']}) has "
+                            f"{found} sites in {key[3]}; its entry names "
+                            f"{site_limits.get(key, 1)}: "
+                            + ", ".join(x["source"] for x in group))
+        row = {"request": None, "call": r["client"], "method": r["method"], "path": r["path"],
+               "source": r["source"], "status": "UNRESOLVED", "detail": {}}
+        if label and key in excluded:
+            problems.append(f"Commander call {r['method']} {r['path']} ({r['client']}) is both "
+                            f"decided and excluded")
+        elif label:
+            row = {**entries[label], "source": r["source"]}
+        elif key in excluded:
+            row.update(status="excluded", detail={"owner": excluded[key].get("owner"),
+                                                  "reason": excluded[key].get("reason")})
+        else:
+            for x in group:
+                problems.append(f"unclassified Commander call: {x['method']} {x['path']} "
+                                f"({x['client']}) at {x['source']}")
+        rows.append(row)
+
+    count = {s: sum(r["status"] == s for r in rows)
+             for s in ("UNRESOLVED", "replaced", "removal", "excluded", "station")}
+    counts = {"unresolved": count["UNRESOLVED"], "replaced": count["replaced"],
+              "removal": count["removal"], "excluded": count["excluded"],
+              "station": count["station"],
+              "station_gap": sum(r["status"] == "station" and r["request"] in owned for r in rows),
+              "replaced_with_loss": sum(r["status"] == "replaced" and bool(r["detail"].get("lost"))
+                                        for r in rows)}
+    return {"requests": rows, "problems": problems, "counts": counts}
 
 
 def validate(root: Path, document: dict) -> list[dict]:
@@ -882,26 +1249,79 @@ def inputs(root: Path) -> list[str]:
     data = load(root)
     named = {row["file"] for row in data["rows"]} | {c["file"] for c in data["non_callers"]} | \
         {b["file"] for b in data.get("boundaries", [])}
+    named |= {d["call_site"]["file"] for d in data.get("commander", {}).get("decisions", [])
+              if isinstance(d.get("call_site"), dict) and d["call_site"].get("file")}
     return sorted(named | {DATA.as_posix(), OPENAPI.as_posix(), OPERATIONS.as_posix(),
                            HISTORICAL.as_posix(), INVENTORY.as_posix()})
 
 
+def print_commander(view: dict, json_out: str | None) -> int:
+    """Each Commander request with its decision (or UNRESOLVED), the counts, then every problem.
+    Exit 1 when any request is unresolved or a decision is invalid."""
+    if json_out is not None:
+        out = json.dumps({"counts": view["counts"], "requests": view["requests"],
+                          "problems": view["problems"]}, indent=2) + "\n"
+        if json_out == "-":
+            sys.stdout.write(out)
+        else:
+            Path(json_out).write_text(out, encoding="utf-8")
+    else:
+        for r in view["requests"]:
+            name = r["request"] or f"{r['call']} (live call at {r.get('source')})"
+            detail = r["detail"]
+            if r["status"] == "replaced":
+                site = detail.get("call_site") if isinstance(detail.get("call_site"), dict) else {}
+                text = "with " + "; ".join(detail.get("with") or []) + \
+                       f" ({site.get('file', 'no call_site')} fn {site.get('fn', '?')})"
+                if isinstance(detail.get("lost"), dict) and detail["lost"]:
+                    text += f"; loses {detail['lost'].get('what')} (not adopted; Nick decides)"
+            elif r["status"] == "removal":
+                text = f"owner {detail.get('owner')}; not adopted; Nick decides"
+            elif r["status"] in ("excluded", "station"):
+                text = f"owner {detail.get('owner')}"
+            else:
+                text = "no decision"
+            print(f"{r['status']:<10} {name}: {r['method']} {r['path']}  {text}".rstrip())
+        c = view["counts"]
+        print(f"commander: unresolved {c['unresolved']}, replaced {c['replaced']} "
+              f"({c['replaced_with_loss']} with loss), removal "
+              f"{c['removal']}, excluded {c['excluded']}, station {c['station']} "
+              f"({c['station_gap']} GAP)"
+              + (f"; coverage incomplete: {c['inventory_problems']} inventory problems"
+                 if c.get("inventory_problems") else ""))
+    # JSON on stdout carries the problems itself; the FAIL lines then go to stderr.
+    stream = sys.stderr if json_out == "-" else sys.stdout
+    for problem in view["problems"]:
+        print(f"FAIL {problem}", file=stream)
+    return 1 if view["counts"]["unresolved"] or view["problems"] else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("command", choices=("check", "report", "files"))
+    parser.add_argument("command", choices=("check", "report", "files", "commander"))
     parser.add_argument("--root", type=Path, default=HERE.parent.parent)
-    parser.add_argument("--json", help="report: write the records here (- for stdout)")
+    parser.add_argument("--json", help="report, commander: write the records here (- for stdout)")
     args = parser.parse_args(argv)
     try:
         if args.command == "files":
             print("\n".join(inputs(args.root)))
             return 0
-        calls, other, loose = inventory(args.root, document_from(args.root))
+        document = document_from(args.root)
+        calls, other, loose = inventory(args.root, document)
+        view = commander_view(args.root, load(args.root), calls, document)
     except (OSError, ValueError, KeyError) as error:
         print(f"callers: cannot read inputs: {error}", file=sys.stderr)
         return 2
     problems = [p for r in calls + other for p in r["problems"]] + loose
+    if args.command == "commander":
+        # A call the scanner cannot classify is not a Commander gap yet, but coverage is not
+        # complete either: the report carries every inventory problem and fails on it.
+        others = [p for p in problems if p not in view["problems"]]
+        view = {**view, "problems": others + view["problems"],
+                "counts": {**view["counts"], "inventory_problems": len(others)}}
+        return print_commander(view, args.json)
     summary = counts(calls, other)
+    summary["commander"] = view["counts"]
     if args.command == "report":
         out = json.dumps({"counts": summary, "calls": calls, "classified": other,
                           "dev_scope": dev_scope(args.root, load(args.root))}, indent=2) + "\n"

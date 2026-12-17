@@ -29,7 +29,9 @@ Where they disagree, this file says which to follow and why.
 
 ## 2. Before you hand back code
 
-Run these and fix everything they report:
+When the owning repository names a build wrapper or targeted-crate checks, use those instead of the commands below. In Orbit, `AGENTS.orbit.md` says to run `dev/cargo.sh` with `-p <touched-crate>` on Linux, not workspace-wide `--all-targets --all-features`.
+
+Otherwise run these and fix everything they report:
 
 ```bash
 cargo fmt

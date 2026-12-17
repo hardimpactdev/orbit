@@ -50,6 +50,12 @@ pub use history::{history_read, Answer, History, HistoryInput, Query as HistoryQ
 pub use read::{worktree_read, ReadInput as WorktreeInput, Worktree};
 pub use source::{head_objects, is_tree_path, source_files, SourceEntry};
 
+/// The `user.name` an Instance's agents commit under when nothing names another: a Linux container's system Git
+/// configuration and a macOS guest checkout's own configuration both carry it.
+pub const DEFAULT_USER_NAME: &str = "Orbit";
+/// The `user.email` that goes with [`DEFAULT_USER_NAME`].
+pub const DEFAULT_USER_EMAIL: &str = "orbit@orbit.test";
+
 const GIT: &str = HardenedGit::BINARY;
 const TIMEOUT: &str = "/usr/bin/timeout";
 #[cfg(all(test, target_os = "linux"))]

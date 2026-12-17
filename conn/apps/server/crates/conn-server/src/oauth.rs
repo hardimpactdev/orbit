@@ -824,13 +824,18 @@ mod tests {
             expires_in > (auth::MAX_TTL_MS / 1000).saturating_sub(60),
             "{expires_in}"
         );
-        let session = auth
-            .authenticate_mcp_client(token["access_token"].as_str().unwrap())
-            .unwrap()
-            .unwrap();
-        assert_eq!(session.access, "auto");
-        assert!(session.peer_link, "the session is a peer link");
-        assert_eq!(session.label, "T3 Code · other");
+        // The link is stored as before, but a peer link's session no longer enters `/mcp`
+        // (plan 227): calls between environments go through Orbit's held sessions.
+        assert_eq!(
+            auth.authenticate_mcp_client(token["access_token"].as_str().unwrap()),
+            Ok(None)
+        );
+        let sessions = auth.client_sessions(None);
+        let [session] = sessions.as_slice() else {
+            panic!("one session: {sessions:?}")
+        };
+        assert_eq!(session.subject, auth::SUBJECT_MCP_CLIENT);
+        assert_eq!(session.client.label.as_deref(), Some("T3 Code · other"));
         // A code is spent once.
         let again = oauth.exchange(
             &auth,
