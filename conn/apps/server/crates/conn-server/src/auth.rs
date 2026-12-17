@@ -3213,9 +3213,9 @@ mod tests {
         let store = AuthStore::in_memory();
         let issued = store
             .issue_mcp_client_session(
-                "Conn · peer",
+                "Conn · agent",
                 "full-access",
-                true,
+                false,
                 ClientInfo::default(),
                 MCP_CLIENT_SESSION_TTL_MS,
             )
@@ -3333,6 +3333,14 @@ mod tests {
         );
     }
 
+    /// A code for a session the Orbit Gateway holds ([`SUBJECT_ORBIT_HELD`]), with the standard
+    /// scopes: the pairing that still grants a session that may enter (plan 227).
+    fn held_code(store: &AuthStore, ttl_ms: u64) -> IssuedPairingCode {
+        store
+            .issue_orbit_held_pairing(PairingRequest::standard(None, ttl_ms))
+            .unwrap()
+    }
+
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("conn-server-{name}-{}", random_hex(6)));
         fs::create_dir_all(&dir).unwrap();
@@ -3420,7 +3428,7 @@ mod tests {
     #[test]
     fn pairing_codes_are_single_use_and_case_insensitive() {
         let store = AuthStore::in_memory();
-        let issued = store.issue_pairing_code(None, PAIRING_CODE_TTL_MS).unwrap();
+        let issued = held_code(&store, PAIRING_CODE_TTL_MS);
         assert_eq!(issued.code.len(), PAIRING_CODE_LENGTH);
         assert!(
             issued
@@ -3527,10 +3535,7 @@ mod tests {
     #[test]
     fn tickets_are_bound_to_their_route_and_session() {
         let store = AuthStore::in_memory();
-        let code = store
-            .issue_pairing_code(None, PAIRING_CODE_TTL_MS)
-            .unwrap()
-            .code;
+        let code = held_code(&store, PAIRING_CODE_TTL_MS).code;
         let session = store.exchange(&code, None, ClientInfo::default()).unwrap();
         assert!(
             store
@@ -3665,20 +3670,14 @@ mod tests {
         let mut changes = store.subscribe();
         let me = store
             .exchange(
-                &store
-                    .issue_pairing_code(None, PAIRING_CODE_TTL_MS)
-                    .unwrap()
-                    .code,
+                &held_code(&store, PAIRING_CODE_TTL_MS).code,
                 None,
                 ClientInfo::default(),
             )
             .unwrap();
         let other = store
             .exchange(
-                &store
-                    .issue_pairing_code(None, PAIRING_CODE_TTL_MS)
-                    .unwrap()
-                    .code,
+                &held_code(&store, PAIRING_CODE_TTL_MS).code,
                 None,
                 ClientInfo::default(),
             )
@@ -3792,10 +3791,7 @@ mod tests {
         let dir = temp_dir("auth");
         let file = dir.join("auth.json");
         let store = AuthStore::open(file.clone()).unwrap();
-        let code = store
-            .issue_pairing_code(None, PAIRING_CODE_TTL_MS)
-            .unwrap()
-            .code;
+        let code = held_code(&store, PAIRING_CODE_TTL_MS).code;
         let session = store.exchange(&code, None, ClientInfo::default()).unwrap();
         let link = store
             .issue_pairing_code(Some("later".into()), PAIRING_CODE_TTL_MS)
@@ -3836,10 +3832,7 @@ mod tests {
         let dir = temp_dir("auth-readonly");
         let file = dir.join("auth.json");
         let store = AuthStore::open(file.clone()).unwrap();
-        let code = store
-            .issue_pairing_code(None, PAIRING_CODE_TTL_MS)
-            .unwrap()
-            .code;
+        let code = held_code(&store, PAIRING_CODE_TTL_MS).code;
         let db = store.db.as_ref().unwrap();
         let rev_before = db.read_revision().unwrap();
         // Force a SQLite write failure inside the transaction.
@@ -4172,7 +4165,8 @@ mod tests {
         write_t3_import(
             &dir.join("auth.json"),
             vec![
-                t3_session("s-native", "one-time-token", later),
+                t3_session("s-native", SUBJECT_CLI_SESSION, later),
+                t3_session("s-paired", SUBJECT_ONE_TIME_TOKEN, later),
                 t3_session("s-peer", SUBJECT_MCP_CLIENT, later),
             ],
             vec![T3PairingLink {
@@ -4190,7 +4184,7 @@ mod tests {
         .unwrap();
         let store = AuthStore::open(dir.join("auth.json")).unwrap();
         let claims = |sid: &str, exp: u64| {
-            serde_json::json!({"v": 1, "kind": "session", "sid": sid, "sub": "one-time-token",
+            serde_json::json!({"v": 1, "kind": "session", "sid": sid, "sub": SUBJECT_CLI_SESSION,
                 "scopes": ["orchestration:read"], "method": "bearer-access-token",
                 "iat": now_ms(), "exp": exp})
         };
@@ -4259,22 +4253,37 @@ mod tests {
                 .is_none()
         );
 
-        // A peer link's MCP session keeps its signed ceiling and mark.
-        let mut peer = claims("s-peer", later);
-        peer["sub"] = SUBJECT_MCP_CLIENT.into();
-        peer["rtc"] = "full-access".into();
-        peer["plk"] = 1.into();
-        let peer = t3_token(&key, peer);
+        // A carried session an ordinary pairing code granted enters nowhere (plan 227).
+        let mut paired = claims("s-paired", later);
+        paired["sub"] = SUBJECT_ONE_TIME_TOKEN.into();
+        let paired = t3_token(&key, paired);
+        assert!(store.authenticate_bearer(&paired).unwrap().is_none());
+        assert!(store.issue_ticket(&paired, Some("rpc")).unwrap().is_none());
+
+        // An MCP client's session keeps its signed ceiling; one marked as a peer link is
+        // refused on /mcp too, as stored links are.
+        let mut agent = claims("s-peer", later);
+        agent["sub"] = SUBJECT_MCP_CLIENT.into();
+        agent["rtc"] = "full-access".into();
+        let mut peer = agent.clone();
+        let agent = t3_token(&key, agent);
         let mcp = store
-            .authenticate_mcp_client(&peer)
+            .authenticate_mcp_client(&agent)
             .unwrap()
-            .expect("peer token accepted on /mcp");
+            .expect("agent token accepted on /mcp");
         assert_eq!(mcp.access, "full-access");
-        assert!(mcp.peer_link);
+        assert!(!mcp.peer_link);
         assert!(
-            store.authenticate_bearer(&peer).unwrap().is_none(),
+            store.authenticate_bearer(&agent).unwrap().is_none(),
             "MCP sessions stay off native paths"
         );
+        peer["plk"] = 1.into();
+        let peer = t3_token(&key, peer);
+        assert!(
+            store.authenticate_mcp_client(&peer).unwrap().is_none(),
+            "a carried peer link is refused on /mcp"
+        );
+        assert!(store.authenticate_bearer(&peer).unwrap().is_none());
 
         // The pairing code is spent as any code here, case-insensitively.
         assert_eq!(store.pairing_links().len(), 1);
@@ -4571,8 +4580,8 @@ mod tests {
         write_t3_import(
             &auth_path,
             vec![
-                t3_session("s-keep", "one-time-token", later),
-                t3_session("s-revoked", "one-time-token", later),
+                t3_session("s-keep", SUBJECT_CLI_SESSION, later),
+                t3_session("s-revoked", SUBJECT_CLI_SESSION, later),
             ],
             Vec::new(),
             false,
@@ -4583,7 +4592,7 @@ mod tests {
 
         let claims = |sid: &str| {
             serde_json::json!({
-                "v": 1, "kind": "session", "sid": sid, "sub": "one-time-token",
+                "v": 1, "kind": "session", "sid": sid, "sub": SUBJECT_CLI_SESSION,
                 "scopes": ["orchestration:read"], "method": "bearer-access-token",
                 "iat": now_ms(), "exp": later
             })
@@ -4692,7 +4701,7 @@ mod tests {
         let inert_pending = inert_dir.join("t3-carry.pending");
         write_t3_import(
             &inert_auth,
-            vec![t3_session("s-keep", "one-time-token", later)],
+            vec![t3_session("s-keep", SUBJECT_CLI_SESSION, later)],
             Vec::new(),
             false,
             now_ms(),
@@ -5633,7 +5642,7 @@ mod tests {
                 StoredSession {
                     id: "s-t3-keep".to_owned(),
                     token_hash: t3_keep_hash.clone(),
-                    subject: SUBJECT_ONE_TIME_TOKEN.to_owned(),
+                    subject: SUBJECT_CLI_SESSION.to_owned(),
                     scopes: vec!["orchestration:read".to_owned()],
                     method: METHOD_BEARER.to_owned(),
                     client: ClientInfo::default(),
@@ -5664,7 +5673,7 @@ mod tests {
                     id: "p-t3-keep".to_owned(),
                     code_hash: hex(&hash("T3KEEP123456")),
                     scopes: vec!["orchestration:read".to_owned()],
-                    subject: SUBJECT_ONE_TIME_TOKEN.to_owned(),
+                    subject: SUBJECT_CLI_SESSION.to_owned(),
                     label: Some("T3 Keep".to_owned()),
                     created_at_ms: now,
                     expires_at_ms: later,
@@ -5675,7 +5684,7 @@ mod tests {
                     id: "p-native-spent".to_owned(),
                     code_hash: hex(&hash("NATIVESPENT1")),
                     scopes: vec!["orchestration:read".to_owned()],
-                    subject: SUBJECT_ONE_TIME_TOKEN.to_owned(),
+                    subject: SUBJECT_CLI_SESSION.to_owned(),
                     label: Some("Native Spent".to_owned()),
                     created_at_ms: now,
                     expires_at_ms: later,
@@ -5716,8 +5725,8 @@ mod tests {
                     session_id, token_hash, subject, scopes_json, method,
                     client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
                 ) VALUES
-                    ('s-t3-revoked', ?1, 'one-time-token', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', ?4, ?5, 0, 1),
-                    ('s-t3-keep', ?2, 'one-time-token', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', ?4, ?5, 0, 1),
+                    ('s-t3-revoked', ?1, 'cli-issued-session', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', ?4, ?5, 0, 1),
+                    ('s-t3-keep', ?2, 'cli-issued-session', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', ?4, ?5, 0, 1),
                     ('s-native-keep', ?3, 'cli-issued-session', '[\"orchestration:read\"]', 'bearer-access-token', 'bot', ?4, ?5, 0, 0)",
                 params![t3_revoked_hash, t3_keep_hash, native_keep_hash, now_i64, later_i64],
             )
@@ -5728,7 +5737,7 @@ mod tests {
                     created_at_ms, expires_at_ms, t3, session_ttl_ms
                 ) VALUES (
                     'p-t3-revoked', ?1, '[\"orchestration:read\"]',
-                    'one-time-token', 'Revoked T3', ?2, ?3, 1, NULL
+                    'cli-issued-session', 'Revoked T3', ?2, ?3, 1, NULL
                 )",
                 params![t3_link_revoked_hash, now_i64, later_i64],
             )
@@ -5737,7 +5746,7 @@ mod tests {
 
         let claims = |sid: &str| {
             serde_json::json!({
-                "v": 1, "kind": "session", "sid": sid, "sub": "one-time-token",
+                "v": 1, "kind": "session", "sid": sid, "sub": SUBJECT_CLI_SESSION,
                 "scopes": ["orchestration:read"], "method": "bearer-access-token",
                 "iat": now, "exp": later
             })
@@ -5847,7 +5856,7 @@ mod tests {
                 StoredSession {
                     id: "s-t3-new".to_owned(),
                     token_hash: hex(&t3_session_key("s-t3-new")),
-                    subject: SUBJECT_ONE_TIME_TOKEN.to_owned(),
+                    subject: SUBJECT_CLI_SESSION.to_owned(),
                     scopes: vec!["orchestration:read".to_owned()],
                     method: METHOD_BEARER.to_owned(),
                     client: ClientInfo::default(),
@@ -5877,7 +5886,7 @@ mod tests {
                 id: "p-native-spent".to_owned(),
                 code_hash: hex(&hash("NATIVESPENT2")),
                 scopes: vec!["orchestration:read".to_owned()],
-                subject: SUBJECT_ONE_TIME_TOKEN.to_owned(),
+                subject: SUBJECT_CLI_SESSION.to_owned(),
                 label: Some("Native Spent".to_owned()),
                 created_at_ms: now,
                 expires_at_ms: later,
@@ -5911,7 +5920,7 @@ mod tests {
                     session_id, token_hash, subject, scopes_json, method,
                     client_device_type, issued_at_ms, expires_at_ms, peer_link, t3_signed
                 ) VALUES (
-                    's-t3-old', ?1, 'one-time-token', '[\"orchestration:read\"]',
+                    's-t3-old', ?1, 'cli-issued-session', '[\"orchestration:read\"]',
                     'bearer-access-token', 'bot', ?2, ?3, 0, 1
                 )",
                 params![old_t3_hash, now_i64, later_i64],
@@ -5921,7 +5930,7 @@ mod tests {
 
         let claims = |sid: &str| {
             serde_json::json!({
-                "v": 1, "kind": "session", "sid": sid, "sub": "one-time-token",
+                "v": 1, "kind": "session", "sid": sid, "sub": SUBJECT_CLI_SESSION,
                 "scopes": ["orchestration:read"], "method": "bearer-access-token",
                 "iat": now, "exp": later
             })

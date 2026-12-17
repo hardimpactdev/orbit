@@ -437,7 +437,6 @@ impl<T: IntoResponse> WithStatus for T {
 #[cfg(test)]
 mod tests {
     use crate::auth::ClientInfo;
-    use conn_support::time::iso_from_ms;
 
     /// A thaw after a freeze in which the monotonic clock ran on: one tick, then the period.
     #[tokio::test(flavor = "current_thread", start_paused = true)]
@@ -467,6 +466,13 @@ mod tests {
         let (addr, _) = serve().await;
         let (status, _) = call(addr, "GET / HTTP/1.1", "").await;
         assert_eq!(status, 200);
+    }
+
+    /// A code for a session the Orbit Gateway holds, with the standard scopes: the pairing
+    /// that still grants a session that may enter (plan 227).
+    fn held_code(auth: &AuthStore, ttl_ms: u64) -> auth::IssuedPairingCode {
+        auth.issue_orbit_held_pairing(auth::PairingRequest::standard(None, ttl_ms))
+            .unwrap()
     }
 
     async fn serve() -> (std::net::SocketAddr, Arc<AuthStore>) {
@@ -825,7 +831,12 @@ mod tests {
         assert_eq!(status, 403, "{reply}");
         assert!(reply.contains("linked_environments_off"), "{reply}");
         let (status, reply) = open(device.token).await;
-        assert_eq!(status, 200, "a device session is no link: {reply}");
+        assert_eq!(
+            status, 401,
+            "an ordinary pairing session enters nowhere: {reply}"
+        );
+        let (status, reply) = open(admin.clone()).await;
+        assert_eq!(status, 200, "the Gateway's own session is no link: {reply}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -879,13 +890,19 @@ mod tests {
             .to_owned();
         let held = auth.exchange(&code, None, ClientInfo::default()).unwrap();
         assert_eq!(held.principal.subject, auth::SUBJECT_ORBIT_HELD);
-        for token in [other_cli, device] {
-            let (status, reply) = mint(token.clone(), r#"{"orbitHeld":true}"#).await;
-            assert_eq!(status, 403, "{reply}");
-            assert!(reply.contains("operation_forbidden"), "{reply}");
-            let (status, reply) = mint(token, "{}").await;
-            assert_eq!(status, 200, "an ordinary code: {reply}");
+        let (status, reply) = mint(other_cli.clone(), r#"{"orbitHeld":true}"#).await;
+        assert_eq!(status, 403, "{reply}");
+        assert!(reply.contains("operation_forbidden"), "{reply}");
+        let (status, reply) = mint(other_cli, "{}").await;
+        assert_eq!(status, 200, "an ordinary code: {reply}");
+        // A paired device that calls itself "Orbit Gateway" enters nowhere (plan 227), so it
+        // mints nothing.
+        let links = auth.pairing_links().len();
+        for body in [r#"{"orbitHeld":true}"#, "{}"] {
+            let (status, reply) = mint(device.clone(), body).await;
+            assert_eq!(status, 401, "{body}: {reply}");
         }
+        assert_eq!(auth.pairing_links().len(), links);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1845,10 +1862,7 @@ mod tests {
             false
         );
 
-        let code = auth
-            .issue_pairing_code(None, auth::PAIRING_CODE_TTL_MS)
-            .unwrap()
-            .code;
+        let code = held_code(&auth, auth::PAIRING_CODE_TTL_MS).code;
         let form = format!(
             "grant_type={}&subject_token={code}&subject_token_type={}&requested_token_type={}",
             "urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange",
@@ -1943,10 +1957,7 @@ mod tests {
         let (addr, auth) = serve_with(Some(engine)).await;
         let access = auth
             .exchange(
-                &auth
-                    .issue_pairing_code(None, auth::PAIRING_CODE_TTL_MS)
-                    .unwrap()
-                    .code,
+                &held_code(&auth, auth::PAIRING_CODE_TTL_MS).code,
                 None,
                 ClientInfo::default(),
             )
@@ -3679,7 +3690,7 @@ done
 
         let (status, body) = post(
             "/api/auth/pairing-token",
-            r#"{"label":"node via Orbit","scopes":["relay:read","access:read"]}"#,
+            r#"{"label":"node via Orbit","scopes":["relay:read","access:read"],"orbitHeld":true}"#,
         )
         .await;
         assert_eq!(status, 200, "{body}");
@@ -3736,7 +3747,7 @@ done
         }
         let (status, body) = post(
             "/api/auth/pairing-token",
-            r#"{"scopes":["access:read"],"sessionTtl":"until-revoked"}"#,
+            r#"{"scopes":["access:read"],"sessionTtl":"until-revoked","orbitHeld":true}"#,
         )
         .await;
         assert_eq!(status, 200, "{body}");
@@ -3831,30 +3842,31 @@ done
                 "POST /api/auth/clients/extend HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json"
             )
         };
-        for (token, body) in [
-            (
-                &peer.token,
-                format!(
-                    r#"{{"sessionId":"{}","sessionTtl":"until-revoked"}}"#,
-                    peer.principal.session_id
-                ),
-            ),
-            (&agent.token, r#"{"sessionTtl":"until-revoked"}"#.to_owned()),
-        ] {
-            let (status, reply) = call(addr, &mcp_head(token), &body).await;
-            assert_eq!(status, 403, "{body}: {reply}");
-        }
-        let (status, body) = call(
+        let (status, reply) = call(
             addr,
-            &mcp_head(&peer.token),
+            &mcp_head(&agent.token),
             r#"{"sessionTtl":"until-revoked"}"#,
         )
         .await;
-        assert_eq!(status, 200, "{body}");
-        let extended: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(extended["sessionId"], peer.principal.session_id.as_str());
-        let a_year_on = iso_from_ms(peer.principal.expires_at_ms + 365 * 24 * 3_600_000);
-        assert!(extended["expiresAt"].as_str().unwrap() > a_year_on.as_str());
+        assert_eq!(status, 403, "{reply}");
+        // A stored peer link's session no longer enters (plan 227): it extends nothing, not
+        // even itself, and its end stays where it was.
+        let peer_end = || {
+            auth.client_session(&peer.principal.session_id, None)
+                .map(|s| s.expires_at)
+        };
+        let before = peer_end();
+        for body in [
+            format!(
+                r#"{{"sessionId":"{}","sessionTtl":"until-revoked"}}"#,
+                peer.principal.session_id
+            ),
+            r#"{"sessionTtl":"until-revoked"}"#.to_owned(),
+        ] {
+            let (status, reply) = call(addr, &mcp_head(&peer.token), &body).await;
+            assert_eq!(status, 401, "{body}: {reply}");
+        }
+        assert_eq!(peer_end(), before);
         for token in [&peer.token, &agent.token] {
             auth.logout(token).unwrap().unwrap();
         }
@@ -3952,10 +3964,7 @@ done
         let (addr, auth) = serve().await;
         let session = auth
             .exchange(
-                &auth
-                    .issue_pairing_code(None, auth::PAIRING_CODE_TTL_MS)
-                    .unwrap()
-                    .code,
+                &held_code(&auth, auth::PAIRING_CODE_TTL_MS).code,
                 None,
                 ClientInfo::default(),
             )
@@ -4277,10 +4286,7 @@ done
     #[tokio::test(flavor = "current_thread")]
     async fn credential_responses_are_never_cached() {
         let (addr, auth) = serve().await;
-        let code = auth
-            .issue_pairing_code(None, auth::PAIRING_CODE_TTL_MS)
-            .unwrap()
-            .code;
+        let code = held_code(&auth, auth::PAIRING_CODE_TTL_MS).code;
         let form = format!(
             "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token={code}&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token"
         );

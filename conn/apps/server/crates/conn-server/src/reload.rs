@@ -308,7 +308,10 @@ mod tests {
         let session = auth
             .exchange(
                 &auth
-                    .issue_pairing_code(None, crate::auth::PAIRING_CODE_TTL_MS)
+                    .issue_orbit_held_pairing(crate::auth::PairingRequest::standard(
+                        None,
+                        crate::auth::PAIRING_CODE_TTL_MS,
+                    ))
                     .unwrap()
                     .code,
                 None,
