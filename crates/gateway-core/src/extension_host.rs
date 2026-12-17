@@ -181,11 +181,12 @@ fn classify_metrics_reply(
     TaskTurnStatus::Active { usage, line_diff }
 }
 
-/// Counts awake Linux task copies on `node` plus sleeping Linux restricted task copies that
-/// currently have an open (`queued`/`running`) `instance.wake` Operation, so wakes in flight are
-/// never oversubscribed by concurrent wakes or `queue::drain_linux`.
+/// Counts reserved Linux task slots on `node` (awake task copies + incoming task transfers) plus
+/// sleeping Linux restricted task copies that currently have an open (`queued`/`running`)
+/// `instance.wake` Operation, so wakes in flight and incoming transfers are never oversubscribed
+/// by concurrent wakes or `queue::drain_linux`.
 async fn occupied_linux_task_slots(node: &str) -> HostResult<usize> {
-    let awake = instances::awake_task_copy_count(node)
+    let awake = instances::reserved_linux_task_slots(node)
         .await
         .map_err(db_error)?;
     let waking: i64 = db::sql(

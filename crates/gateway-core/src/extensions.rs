@@ -196,10 +196,33 @@ async fn tell_vm_capacity_raised(node: &str) {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    static LINUX_CAPACITY_SIGNALS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+}
+
+/// Runs `f` and returns how many committed `linux_task_capacity_changed()` signals it emitted on
+/// this task, isolated from concurrent tests.
+#[cfg(test)]
+pub(crate) async fn count_linux_task_capacity_signals<F, T>(f: F) -> (T, usize)
+where
+    F: std::future::Future<Output = T>,
+{
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let out = LINUX_CAPACITY_SIGNALS.scope(counter.clone(), f).await;
+    (out, counter.load(std::sync::atomic::Ordering::SeqCst))
+}
+
 /// Sends the typed Linux task-capacity signal once the caller's transaction commits (now, outside one). Extensions
 /// recheck admission themselves; the signal never admits a copy.
 pub async fn linux_task_capacity_changed() -> crate::db::Result<()> {
-    laravel::db::after_commit(|| async move {
+    #[cfg(test)]
+    let counter = LINUX_CAPACITY_SIGNALS.try_with(std::sync::Arc::clone).ok();
+    laravel::db::after_commit(move || async move {
+        #[cfg(test)]
+        if let Some(counter) = counter {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         spawn_linux_task_capacity_signal();
         Ok(())
     })

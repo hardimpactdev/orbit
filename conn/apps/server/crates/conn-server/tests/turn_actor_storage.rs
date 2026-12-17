@@ -81,16 +81,19 @@ async fn start_v3_turn_server(tag: &str, draft_flush_interval: Duration) -> Test
         .expect("load isolated environment"),
     );
     let auth: Arc<AuthStore> = env.auth.clone();
-    let pairing = auth
-        .issue_pairing_code(None, conn_server::auth::PAIRING_CODE_TTL_MS)
-        .expect("issue pairing code");
+    // Plan 227: an ordinary pairing session no longer enters, so the fixture uses a CLI session
+    // with the standard scopes a paired device had.
     let exchanged = auth
-        .exchange(
-            &pairing.code,
-            None,
-            conn_server::auth::ClientInfo::default(),
-        )
-        .expect("exchange pairing code");
+        .issue_session(conn_server::auth::SessionRequest {
+            scopes: conn_server::auth::STANDARD_SCOPES
+                .iter()
+                .map(|scope| (*scope).to_owned())
+                .collect(),
+            label: Some("turn-actor-storage-test".to_owned()),
+            subject: None,
+            ttl_ms: 60 * 60 * 1000,
+        })
+        .expect("issue cli session");
 
     let store = Arc::new(
         TurnStore::open(&state_dir.join("turns-v3.sqlite")).expect("open turns-v3.sqlite"),

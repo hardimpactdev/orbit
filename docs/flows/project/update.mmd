@@ -14,11 +14,12 @@ sequenceDiagram
   participant D as Database<br/>Gateway records
   participant GH as Git remote<br/>default branch
   %% deviation: drops engine_composed rollout switch (all Operations run natively without Swamp) and adds nullable instructions field on Project — matches built Project schema
-  %% not built yet: task settings (task_check, task_workspace_routed) on project:update
+  %% not built yet: task_workspace_routed setting on project:update
   C->>G: Update a Project<br/>PATCH /api/v1/projects/{project}
   %%> Request:
   %%> - `PATCH /api/v1/projects/{project}` and one or more updatable fields (`name`, `code`, `type`, `slug`, `repository_url`, `source_access`, `default_branch`, `root`, `instructions`)
   %%> - omitted fields stay unchanged; unknown fields and `null` values (other than `instructions: null`, which clears instructions) are refused (`422 validation.failed`)
+  %%> - with the Tasks extension enabled, the request may also set its Project settings `task_orchestration`, `task_pr_mode`, `task_check` and `task_runner`; `task_check` takes a nonblank command of at most 8192 bytes, or `null` to clear it
   Note over G: Authenticate and load Project<br/>WireGuard peer · lookup by slug
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`)

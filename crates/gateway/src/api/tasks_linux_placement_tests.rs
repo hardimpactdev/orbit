@@ -1636,3 +1636,182 @@ async fn linux_queue_ignores_non_task_node_convergence_and_full_capacity_wakes(a
     settle_linux_wakeups().await;
     assert_eq!(wait_task_copy(project, &queued_task).await.node, "beast");
 }
+
+fn linux_failing_transfer_app() -> Application {
+    crate::app::testing_with(|state| {
+        state.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
+        let fail_first_create = AtomicBool::new(true);
+        let agent = Agent::new(move |kind, params| {
+            let identity = json!({"container": "c".repeat(64), "inner": null});
+            match kind {
+                action::INSTANCE_REPLICA => match params["action"]["step"].as_str().unwrap() {
+                    "probe" => Ok(json!("192.168.42.11")),
+                    "inspect" => Ok(identity),
+                    "offer" => Ok(json!({"sealed": "fixture", "operation": "fixture"})),
+                    "verify" => Ok(json!({
+                        "generation": params["plan"]["generation"],
+                        "identity": identity,
+                    })),
+                    "cleanup" => Ok(json!({"generation": params["plan"]["generation"]})),
+                    _ => Ok(json!({})),
+                },
+                action::INSTANCE_CREATE => {
+                    if fail_first_create.swap(false, Ordering::SeqCst) {
+                        return Err(ActionError::coded(
+                            "instance.create_failed",
+                            "simulated create failure to pin copy on shark",
+                        ));
+                    }
+                    let id = params["instance_id"].as_i64().unwrap();
+                    Ok(json!({
+                        "container": format!("instance-{id}"),
+                        "address": "10.253.0.41",
+                        "branch": params["branch"],
+                        "commit": C1,
+                        "conn": {"environment_id": format!("env-{id}")},
+                        "started": [],
+                        "phases": {},
+                    }))
+                }
+                action::INSTANCE_TRANSFER_EXPORT => Err(ActionError::coded(
+                    "instance.transfer_send_failed",
+                    "simulated transfer export failure",
+                )),
+                action::INSTANCE_TRANSFER_RESTORE
+                | action::INSTANCE_WAKE
+                | action::INSTANCE_SLEEP
+                | action::INSTANCE_SLEEP_FROZEN => Ok(json!({})),
+                action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => Ok(json!({"installed": []})),
+                _ => Ok(json!({})),
+            }
+        });
+        agent.hold_kind(action::INSTANCE_TRANSFER_EXPORT);
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// An in-flight incoming task transfer reserves a slot on its destination node symmetrically for
+/// both fresh `select_linux_task_placement` and pinned `enforce_pinned_linux_task_capacity`; when
+/// that transfer fails and rolls back before cutover, `finish_operation_in_tx` emits a post-commit
+/// capacity wakeup that admits the queued waiter onto the destination node.
+#[laravel::test(app = linux_failing_transfer_app)]
+async fn incoming_task_transfer_blocks_placement_and_pinned_retry_until_failure_wakes_waiters(
+    app: Application,
+) {
+    let (s, project) = ready(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    add_linux_node(&s, "shark", "10.44.0.6", None, true).await;
+    let cluster = clusters::insert(
+        &clusters::Fields {
+            name: "lan".into(),
+            tld: None,
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    for node in ["beast", "shark"] {
+        clusters::add_member(cluster, node, Utc::now())
+            .await
+            .unwrap();
+    }
+    let default_id = add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+    patch_task_settings(&s, "shark", json!(true), json!(1)).await;
+    enable_replica(&s, default_id, "shark").await;
+
+    // 1. Place one active task copy on `beast` (`beast` is now 1/1 full, `shark` is 0/1) with
+    //    stored `.env` so `instance:transfer` admits it onto `shark`.
+    let moving_id = add_active_task_copy(project, default_id, "beast", "held-moving").await;
+    idb::set_environment(
+        moving_id,
+        &serde_json::Map::from_iter([("APP_KEY".into(), json!("k"))]),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    idb::set_container(
+        moving_id,
+        &format!("instance-{moving_id}"),
+        "10.253.0.15",
+        "held-moving",
+        C1,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+
+    // First create fails once to leave a real failed pinned copy for `t_pinned` on `shark`,
+    // releasing `shark`'s slot back to 0/1.
+    let t_pinned = todo_task(&s, project).await;
+    let failed_first = begin_start(&app, &s, &t_pinned).await;
+    assert_eq!(failed_first.status, db::Status::Failed, "{failed_first:?}");
+    let pinned_copy = task_copy(project, &t_pinned)
+        .await
+        .expect("failed pinned copy recorded on shark");
+    assert_eq!(pinned_copy.node, "shark");
+    assert_eq!(pinned_copy.status, idb::status::FAILED);
+    assert_eq!(idb::reserved_linux_task_slots("shark").await.unwrap(), 0);
+
+    // 2. Start `instance:transfer` moving `moving_id` from `beast` to `shark`. The export order is
+    //    held so the transfer stays running before cutover (`shark` reserved = 0 awake + 1 incoming).
+    let (st, transfer_res) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{moving_id}/transfer"),
+        Some(json!({"node": "shark"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{transfer_res}");
+    agent.wait_for_held_receipt().await;
+    assert_eq!(idb::awake_task_copy_count("shark").await.unwrap(), 0);
+    assert_eq!(idb::incoming_task_transfer_count("shark").await.unwrap(), 1);
+    assert_eq!(idb::reserved_linux_task_slots("shark").await.unwrap(), 1);
+
+    // 3. While the transfer is in flight, BOTH a fresh task start (`select_linux_task_placement`)
+    //    AND retrying the failed pinned copy on `shark` (`enforce_pinned_linux_task_capacity`)
+    //    must see `shark` at 1/1 and wait with `instance.task_capacity_reached` (zero oversubscription).
+    let t_fresh = todo_task(&s, project).await;
+    let op_fresh = begin_start(&app, &s, &t_fresh).await;
+    assert_eq!(
+        op_fresh.result.as_ref().unwrap()["waiting"]["code"],
+        INSTANCE_TASK_CAPACITY_REACHED,
+        "fresh placement must count incoming task transfers on shark"
+    );
+    assert!(task_copy(project, &t_fresh).await.is_none());
+
+    let op_pinned = begin_start(&app, &s, &t_pinned).await;
+    assert_eq!(
+        op_pinned.result.as_ref().unwrap()["waiting"]["code"],
+        INSTANCE_TASK_CAPACITY_REACHED,
+        "pinned retry must count incoming task transfers on shark"
+    );
+    assert_eq!(
+        idb::get(pinned_copy.id).await.unwrap().unwrap().status,
+        idb::status::FAILED
+    );
+
+    // 4. Release the held export so the transfer fails and rolls back before cutover. Finishing
+    //    the failed transfer must release `shark`'s reserved slot and wake the oldest queued task
+    //    (`t_fresh`, FIFO) onto `shark` automatically!
+    s.bus.release_held();
+    let failed_transfer = finished(&s, transfer_res["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(failed_transfer["status"], "failed", "{failed_transfer}");
+    assert_eq!(idb::incoming_task_transfer_count("shark").await.unwrap(), 0);
+
+    settle_linux_wakeups().await;
+    let woke = wait_task_copy(project, &t_fresh).await;
+    assert_eq!(
+        woke.node, "shark",
+        "failing incoming transfer must wake queued task onto shark"
+    );
+    let created = wait_create_for(&s, woke.id).await;
+    assert_eq!(created["status"], "succeeded", "{created}");
+    // `shark` is now 1/1 full again with `t_fresh`; `t_pinned` stays queued rather than oversubscribing.
+    assert_eq!(idb::reserved_linux_task_slots("shark").await.unwrap(), 1);
+    assert_eq!(
+        idb::get(pinned_copy.id).await.unwrap().unwrap().status,
+        idb::status::FAILED
+    );
+}
