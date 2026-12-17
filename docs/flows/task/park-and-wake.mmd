@@ -1,7 +1,7 @@
 sequenceDiagram
   %% kind: tasks.park_and_wake
   %% internal: `tasks.park_and_wake` names the tasks extension's own reactions that put a waiting task's task instance to sleep and wake it before work resumes; it is not a public API command, HTTP endpoint or MCP tool. It uses core's `instance.sleep` and `instance.wake` Operations (see `instance/sleep` and `instance/wake`) and adds no endpoint
-  %% not built yet: the finish below where `task/complete` and `task/cancel` still list it; the park and the wake are built, decided by the owner on 2026-12-16: a task whose agents are finished and that is only waiting must not hold room on its node
+  %% not built yet: the finish below for `task:cancel` and a pull request closed without merging, where `task/cancel` still lists it; a merged pull request and `task:complete` end a parked task as below; the park and the wake are built, decided by the owner on 2026-12-16: a task whose agents are finished and that is only waiting must not hold room on its node
   %% not built yet: `parked_at` on `task:show` and `task:list`; today they show the task instance's power
   %% not built yet: a third red CI round flagged `ci_failed` as a point that looks at parking (see `task/publish-and-merge`); today any flag keeps a task awake
   %% not built yet: core's task liveness guard on `instance.sleep` (listed in `instance/sleep`), so the agent's idle sweep and `instance:sleep` refuse a task instance; only this reaction puts it to sleep, under the task lock
@@ -124,6 +124,7 @@ sequenceDiagram
     %%> What it does:
     %%> - no check runs and no agent works on a parked task, so nothing needs cancelling inside it; its last usage reading was taken when it parked
     %%> - core's destroy wakes a sleeping Instance first only when the Project has teardown steps to run in it (see `instance/destroy`); otherwise it removes the frozen or stopped container directly
+    %%> - a park or a wake still in flight holds the task instance, so its destroy is refused: the end flags `cleanup_failed` and runs again as soon as that park or wake ends; a wake that ends for a merged task that only waits resumes no step (see `task/publish-and-merge`)
     alt task instance gone
       I-->>G: Operation succeeded
       G->>D: Mark completed or cancelled<br/>as in task/complete and task/cancel

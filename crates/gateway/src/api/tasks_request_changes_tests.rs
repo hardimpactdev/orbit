@@ -735,3 +735,6 @@ async fn refused_and_lost_dispatches_recover_and_a_concurrent_complete_never_rel
     })
     .await;
 }
+
+#[path = "tasks_merged_held_tests.rs"]
+mod merged_held;

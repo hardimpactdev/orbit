@@ -140,6 +140,8 @@ async fn finish(
         ),
         Err(error) => Some(error.code.to_owned()),
     };
+    // An end of a merged task that this sleep held off runs now (`crate::merged`).
+    crate::merged::after_hold(task).await?;
     if let Some(code) = failed {
         refused(task, instance, &code);
         return Ok(false);
@@ -164,7 +166,9 @@ async fn parkable(host: &dyn Host, task: i64) -> HostResult<Option<i64>> {
     let Some(row) = store::get(task).await? else {
         return Ok(None);
     };
-    if !only_waiting(&row)? || merged(task).await? || !workflow::waits_on_pull_request(task).await?
+    if !only_waiting(&row)?
+        || row.merged_at.is_some()
+        || !workflow::waits_on_pull_request(task).await?
     {
         return Ok(None);
     }
@@ -198,15 +202,4 @@ fn only_waiting(task: &Row) -> HostResult<bool> {
         && task.attention.is_none()
         && !task.mode.is_interactive()
         && tasks::status_of(task)? == TaskStatus::WaitingForReview)
-}
-
-async fn merged(task: i64) -> HostResult<bool> {
-    Ok(
-        store::sql("SELECT merged_at IS NOT NULL FROM tasks WHERE id = ?1")?
-            .bind(task)
-            .scalar::<bool>()
-            .await
-            .map_err(crate::database_error)?
-            .unwrap_or(false),
-    )
 }
