@@ -237,6 +237,19 @@ fn encode(receipt: &impl Serialize) -> HostResult<String> {
     serde_json::to_string(receipt).map_err(invalid_record)
 }
 
+/// Whether `task` already has any recorded delivery or review handoff row.
+pub(super) async fn has_handoffs(task: i64) -> HostResult<bool> {
+    Ok(
+        sql("SELECT EXISTS(SELECT 1 FROM task_handoffs WHERE task_id = ?1)")?
+            .bind(task)
+            .scalar::<i64>()
+            .await
+            .map_err(crate::database_error)?
+            .unwrap_or(0)
+            != 0,
+    )
+}
+
 pub(super) async fn handoff(
     task: i64,
     work: i64,

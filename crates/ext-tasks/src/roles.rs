@@ -571,6 +571,19 @@ pub(crate) async fn freeze(
     Ok((target, selection))
 }
 
+/// Whether `agent` already has at least one accepted relay turn recorded in `task_agent_turns`.
+pub(crate) async fn has_accepted_turn(agent: i64) -> HostResult<bool> {
+    Ok(sql(
+        "SELECT EXISTS(SELECT 1 FROM task_agent_turns WHERE agent_id = ?1 AND state = 'accepted')",
+    )?
+    .bind(agent)
+    .scalar::<i64>()
+    .await
+    .map_err(crate::database_error)?
+    .unwrap_or(0)
+        != 0)
+}
+
 /// Records what became of an agent's relay request. An accepted request stays accepted.
 pub(crate) async fn settle(agent: i64, request_id: Uuid, state: TurnState) -> HostResult<()> {
     sql("UPDATE task_agent_turns SET state = ?3 WHERE agent_id = ?1 AND request_id = ?2 AND state <> 'accepted'")?
