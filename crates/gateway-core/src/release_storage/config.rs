@@ -296,6 +296,17 @@ pub fn is_valid_bucket(bucket: &str) -> bool {
             .any(|suffix| bucket.ends_with(suffix))
 }
 
+/// Returns whether singleton S3 release artifact storage is currently configured (without
+/// decrypting stored credentials).
+pub async fn is_configured() -> Result<bool, ConfigError> {
+    let row = db::sql("SELECT 1 FROM release_artifact_storage WHERE id = 1")
+        .map_err(|_| ConfigError::Database("Could not read release artifact storage.".into()))?
+        .select_one()
+        .await
+        .map_err(|_| ConfigError::Database("Could not read release artifact storage.".into()))?;
+    Ok(row.is_some())
+}
+
 /// Loads the configured S3 release artifact storage row, or `Ok(None)` when not configured.
 pub async fn load_config() -> Result<Option<ReleaseStorageConfig>, ConfigError> {
     let row = db::sql(
@@ -607,6 +618,27 @@ pub struct PublicationRecord {
     pub pruned_at: Option<DateTime<Utc>>,
 }
 
+impl PublicationRecord {
+    /// Full immutable S3 object key for the published archive (`<s3_prefix><archive_filename>`).
+    #[must_use]
+    pub fn archive_key(&self) -> String {
+        format!("{}{}", self.s3_prefix, self.archive_filename)
+    }
+
+    /// Builds a validated [`orbit_proto::station::StationIdentity`] from this publication row, or
+    /// `None` if any field is invalid.
+    #[must_use]
+    pub fn station_identity(&self) -> Option<orbit_proto::station::StationIdentity> {
+        let identity = orbit_proto::station::StationIdentity {
+            commit: self.revision.clone(),
+            sha256: self.archive_sha256.clone(),
+            bytes: self.archive_bytes,
+        };
+        identity.validate().ok()?;
+        Some(identity)
+    }
+}
+
 /// Parameters for inserting or verifying a `release_publications` row.
 #[derive(Debug, Clone)]
 pub struct NewPublication<'a> {
@@ -656,6 +688,41 @@ pub async fn find_publication(
     .map_err(|e| LedgerError::Database(e.to_string()))?;
 
     row.as_ref().map(parse_publication_row).transpose()
+}
+
+/// Returns the newest unpruned publication for `artifact_key` ordered by
+/// `(published_at DESC, id DESC)`.
+pub async fn latest_active_publication(
+    artifact_key: &str,
+) -> Result<Option<PublicationRecord>, LedgerError> {
+    let row = db::sql(
+        "SELECT id, artifact_key, revision, s3_prefix, archive_filename, archive_sha256,
+                archive_bytes, signing_operation_id, published_at, pruned_at
+         FROM release_publications
+         WHERE artifact_key = ?1 AND pruned_at IS NULL
+         ORDER BY published_at DESC, id DESC
+         LIMIT 1",
+    )
+    .map_err(|e| LedgerError::Database(e.to_string()))?
+    .bind(artifact_key)
+    .select_one()
+    .await
+    .map_err(|e| LedgerError::Database(e.to_string()))?;
+
+    row.as_ref().map(parse_publication_row).transpose()
+}
+
+/// Returns the active verified S3-published Linux Station release when S3 storage is configured
+/// and at least one valid unpruned `linux/station` publication exists.
+pub async fn active_linux_station() -> Result<Option<PublicationRecord>, ConfigError> {
+    if !is_configured().await? {
+        return Ok(None);
+    }
+    let key = super::ArtifactKey::LinuxStation.as_str();
+    let record = latest_active_publication(&key)
+        .await
+        .map_err(|e| ConfigError::Database(e.to_string()))?;
+    Ok(record.filter(|r| r.station_identity().is_some()))
 }
 
 /// Lists all unpruned (`pruned_at IS NULL`) publications for `artifact_key` ordered newest-first

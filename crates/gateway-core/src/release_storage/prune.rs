@@ -52,6 +52,10 @@ pub struct PruneOptions<'a> {
     pub grace_window: Duration,
     /// Reference UTC clock (defaults to `Utc::now()`; injectable for deterministic tests).
     pub now: DateTime<Utc>,
+    /// Optional live node-state store used to trace reported `NodeState.station` digests back to
+    /// `release_publications` rows so max-`N` S3 pruning never deletes a Linux Station revision
+    /// still active on any known host.
+    pub node_states: Option<&'a crate::converge::NodeStates>,
 }
 
 impl Default for PruneOptions<'_> {
@@ -64,6 +68,7 @@ impl Default for PruneOptions<'_> {
             max_releases_override: None,
             grace_window: DEFAULT_PRUNE_GRACE_WINDOW,
             now: Utc::now(),
+            node_states: None,
         }
     }
 }
@@ -101,6 +106,9 @@ pub(crate) struct ProtectedPins {
     pub scoped_revisions: BTreeMap<String, BTreeSet<String>>,
     /// Protected archive SHA-256 digests referenced by tools/nodes/operations.
     pub archive_sha256s: BTreeSet<String>,
+    /// Protected [`orbit_proto::station::StationIdentity::digest`] values reported by live/known
+    /// nodes (`NodeState.station`).
+    pub station_digests: BTreeSet<String>,
     /// Open `operations.id` values whose local retained directories must NEVER be removed.
     pub open_operation_ids: BTreeSet<Uuid>,
 }
@@ -205,9 +213,15 @@ pub async fn run_prune_with_config(
             }
         };
 
-        // Any active publication whose archive_sha256 is referenced by a node/tool enters P.
+        // Any active publication whose archive_sha256 or Linux Station identity digest is
+        // referenced by a node/tool enters P.
         for row in &active_rows {
-            if pins.archive_sha256s.contains(&row.archive_sha256) {
+            if pins.archive_sha256s.contains(&row.archive_sha256)
+                || (*key == ArtifactKey::LinuxStation
+                    && row
+                        .station_identity()
+                        .is_some_and(|id| pins.station_digests.contains(&id.digest())))
+            {
                 pins.insert_scoped(&key_str, row.revision.clone());
             }
         }
@@ -452,6 +466,7 @@ async fn resolve_artifact_keys(options: &PruneOptions<'_>) -> Result<Vec<Artifac
         ArtifactKey::MacosStation,
         ArtifactKey::MacosTechnician,
         ArtifactKey::MacosChromium,
+        ArtifactKey::LinuxStation,
     ];
     let mut seen: BTreeSet<String> = keys.iter().map(ArtifactKey::as_str).collect();
 
@@ -509,6 +524,13 @@ pub(crate) async fn collect_protected_pins(
         for rev in revisions {
             pins.insert_scoped(artifact_key, rev.clone());
         }
+    }
+
+    // Node-reported Station digests (`NodeState.station`), traced back to `linux/station`
+    // publications during pruning so no revision active on any known host is ever deleted.
+    if let Some(node_states) = options.node_states {
+        pins.station_digests
+            .extend(node_states.reported_station_digests());
     }
 
     // 1. Open operations (`status IN ('queued', 'running')`).
@@ -616,6 +638,18 @@ pub(crate) async fn collect_protected_pins(
             Err(err) => errors.push(format!("read gateway_releases for prune pins: {err}")),
         },
         Err(err) => errors.push(format!("prepare gateway_releases prune query: {err}")),
+    }
+
+    // 6. Currently active verified Linux Station publication (`linux/station`).
+    let linux_station_key = ArtifactKey::LinuxStation.as_str();
+    match config::latest_active_publication(&linux_station_key).await {
+        Ok(Some(active)) => {
+            pins.insert_scoped(&linux_station_key, active.revision);
+        }
+        Ok(None) => {}
+        Err(err) => errors.push(format!(
+            "read active linux/station publication for prune pins: {err}"
+        )),
     }
 
     if !errors.is_empty() {

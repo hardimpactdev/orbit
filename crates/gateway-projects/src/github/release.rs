@@ -91,6 +91,28 @@ impl Settings {
             .green)
     }
 
+    /// The newest first-parent commit on main with a verified check result and a Linux Station build.
+    pub async fn latest_green_station(&self, api: &str) -> Result<Option<String>> {
+        self.newer_green_station(api, None).await
+    }
+
+    /// Finds the newest green Linux Station build that advances the last active commit.
+    pub async fn newer_green_station(
+        &self,
+        api: &str,
+        previous: Option<&str>,
+    ) -> Result<Option<String>> {
+        Ok(Source::open(self, api)
+            .await?
+            .inspect(
+                Binary::Station(Platform::LinuxX86_64),
+                previous,
+                &HashSet::new(),
+            )
+            .await?
+            .green)
+    }
+
     pub async fn manual_is_older(&self, api: &str, target: &str, current: &str) -> Result<bool> {
         let source = Source::open(self, api).await?;
         if source.descends_from(current, target).await? {
@@ -468,6 +490,146 @@ mod tests {
             assert_eq!(result.green.as_deref(), Some(GREEN));
         }
         http.assert_sent_count(6); // One history, check and comparison request per binary.
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn selective_station_build_discovers_green_linux_station_on_main() {
+        use axum::{Json, Router, extract::Query, routing::get};
+        use laravel::http::client;
+        use serde_json::json;
+
+        // HEAD has a broken zero-byte station tarball; FAILED has a valid pair but failed check;
+        // GREEN has a complete valid Linux Station pair spanning pages 1 & 2.
+        let assets = async |Query(query): Query<HashMap<String, usize>>| {
+            let head_station = format!("orbit-station-{HEAD}-linux-x86_64.tar.gz");
+            let failed_station = format!("orbit-station-{FAILED}-linux-x86_64.tar.gz");
+            let green_station = format!("orbit-station-{GREEN}-linux-x86_64.tar.gz");
+            let entries: Vec<(String, u64)> = match query["page"] {
+                1 => {
+                    let mut list: Vec<(String, u64)> =
+                        (0..95).map(|i| (format!("other-{i}"), 1)).collect();
+                    list.extend([
+                        (head_station.clone(), 0),
+                        (format!("{head_station}.sha256"), 100),
+                        (failed_station.clone(), 1024),
+                        (format!("{failed_station}.sha256"), 100),
+                        (green_station, 2048),
+                    ]);
+                    list
+                }
+                2 => vec![(format!("{green_station}.sha256"), 100)],
+                _ => panic!("unexpected asset page"),
+            };
+            Json(
+                entries
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, size))| {
+                        json!({
+                            "name": name,
+                            "id": query["page"] * 100 + i,
+                            "size": size,
+                            "state": "uploaded"
+                        })
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let routes = Router::new()
+            .route(
+                "/repos/a/shop/releases/tags/builds-main",
+                get(async || Json(json!({"id": 9}))),
+            )
+            .route("/repos/a/shop/releases/9/assets", get(assets));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let history = vec![
+            json!({"sha": HEAD, "parents": [{"sha": FAILED}]}),
+            json!({"sha": FAILED, "parents": [{"sha": GREEN}]}),
+            json!({"sha": GREEN, "parents": [{"sha": DEPLOYED}]}),
+            json!({"sha": DEPLOYED, "parents": []}),
+        ];
+        let http = client::fake()
+            .with("*/repos/a/shop/commits?*", json!(history))
+            .with(
+                &format!("*/commits/{FAILED}/check-runs?*"),
+                json!({
+                    "total_count": 1,
+                    "check_runs": [{
+                        "name": DEFAULT_CHECK,
+                        "app": {"slug": "github-actions"},
+                        "head_sha": FAILED,
+                        "status": "completed",
+                        "conclusion": "failure"
+                    }]
+                }),
+            )
+            .with(
+                &format!("*/commits/{GREEN}/check-runs?*"),
+                json!({
+                    "total_count": 1,
+                    "check_runs": [{
+                        "name": DEFAULT_CHECK,
+                        "app": {"slug": "github-actions"},
+                        "head_sha": GREEN,
+                        "status": "completed",
+                        "conclusion": "success"
+                    }]
+                }),
+            )
+            .with(
+                &format!("*/compare/{DEPLOYED}...{GREEN}?*"),
+                json!({
+                    "base_commit": {"sha": DEPLOYED},
+                    "merge_base_commit": {"sha": DEPLOYED},
+                    "status": "ahead"
+                }),
+            )
+            .prevent_stray_requests();
+
+        let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+        let source = Source {
+            settings: &settings,
+            api: &api,
+            token: "fixture".into(),
+        };
+
+        // Without previous commit: skips HEAD (0-byte asset) and FAILED (red check), picks GREEN.
+        let latest = source
+            .inspect(
+                Binary::Station(Platform::LinuxX86_64),
+                None,
+                &HashSet::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(latest.head, HEAD);
+        assert_eq!(latest.green.as_deref(), Some(GREEN));
+
+        // With previous = DEPLOYED: verifies GREEN descends from DEPLOYED.
+        let newer = source
+            .inspect(
+                Binary::Station(Platform::LinuxX86_64),
+                Some(DEPLOYED),
+                &HashSet::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(newer.green.as_deref(), Some(GREEN));
+
+        // With previous = GREEN: stops at GREEN and returns None (already up to date).
+        let up_to_date = source
+            .inspect(
+                Binary::Station(Platform::LinuxX86_64),
+                Some(GREEN),
+                &HashSet::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_to_date.green, None);
+        http.assert_sent_count(9);
     }
 
     #[tokio::test]

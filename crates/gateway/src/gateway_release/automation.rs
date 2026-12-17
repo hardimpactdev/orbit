@@ -16,6 +16,7 @@ use super::macos_signing::auto as macos_auto;
 use super::macos_signing::chromium as chromium_auto;
 use super::polar as polar_auto;
 use super::records::{self, Admission, Record, Trigger};
+use super::station as station_auto;
 use super::{Outcome, agent_assets, release_id};
 use crate::db::{self, Operation, Result, activities::NewActivity};
 use crate::github::release::{BRANCH, BUILDS_TAG, CHECK_TIMEOUT, Inspection, SigningProduct};
@@ -48,7 +49,7 @@ pub(crate) struct State {
 }
 
 impl State {
-    fn running(&self) -> bool {
+    pub(super) fn running(&self) -> bool {
         self.enabled && self.pause.is_none()
     }
 
@@ -317,6 +318,7 @@ async fn audit(
 
 pub(crate) async fn wake() {
     polar_auto::polar_wake().notify_one();
+    station_auto::notify_webhook();
     if let Ok(release) = super::service().await {
         release.wake.notify_one();
     }
@@ -350,6 +352,7 @@ pub(crate) async fn webhook(
     };
     if matches && state().await?.running() {
         polar_auto::polar_wake().notify_one();
+        station_auto::notify_webhook();
         release.wake.notify_one();
         return Ok(true);
     }
@@ -711,6 +714,10 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
     let mut fallback = None;
     let mut woke_handover_replicas_for: Option<String> = None;
     loop {
+        // Trigger Linux Station discovery, S3 mirroring, and scoped `app-dev` rollout in a
+        // non-blocking, single-flight coalesced, error-isolated background task on every webhook
+        // wakeup and periodic tick so Station sync never delays Gateway/Agent/Signing rollouts.
+        station_auto::spawn_reconcile(gateway.clone(), release.clone());
         let handover_sha = pending_auto_handover_sha(&release).await;
         let webhook_configured =
             match db::github::webhook_events_ready(db::github::RELEASE_EVENTS).await {

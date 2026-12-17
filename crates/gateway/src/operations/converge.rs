@@ -443,6 +443,9 @@ async fn prepare(
         runtimes: orbit_gateway_core::converge::runtimes_digest(&node)
             .await
             .map_err(db_err)?,
+        station: orbit_gateway_core::converge::station_digest(&node)
+            .await
+            .map_err(db_err)?,
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
@@ -673,6 +676,15 @@ pub(crate) async fn role_params(
                 .map(|(id, address)| json!({"id": id, "address": address}))
                 .collect::<Vec<_>>()
         );
+        // Mint the ephemeral 35-minute presigned S3 GET URL ONLY at dispatch time inside the
+        // sealed `node.converge` payload (never persisted to `operations`, `operation_steps`, or logs).
+        if node.agent
+            && node.platform == "linux"
+            && let Some(station) =
+                crate::gateway_release::station::mint_active_station_pin().await?
+        {
+            params["station"] = json!(station);
+        }
     }
     Ok(params)
 }

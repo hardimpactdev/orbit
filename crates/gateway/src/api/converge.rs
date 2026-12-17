@@ -144,6 +144,26 @@ pub(crate) async fn admit_many(
     .await
 }
 
+/// Shares single-node (optionally role-scoped) admission with automation. The caller owns the
+/// transaction.
+pub(crate) async fn admit_node(
+    state: &AppState,
+    node: &str,
+    roles: Option<&[String]>,
+    full: bool,
+) -> ApiResult<Admitted> {
+    let names = [node.to_owned()];
+    admit_operation(
+        state,
+        node,
+        json!({"roles": roles, "full": full}),
+        &names,
+        roles,
+        full,
+    )
+    .await
+}
+
 async fn admit_operation(
     state: &AppState,
     op_node: &str,
