@@ -5,9 +5,9 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::post,
 };
-use orbit_agent::conn_relay::{Access, Instances, Relay, Session};
+use orbit_agent::conn_relay::{Access, Instances, OpenRequests, Relay, Session};
 use orbit_proto::{
-    conn::ReceiptFile,
+    conn::{Event, Observation, ReceiptFile},
     rpc::{TaskTurn, TaskTurnModel, TaskTurnTarget},
 };
 use serde_json::{Value, json};
@@ -923,4 +923,110 @@ async fn model_selection_a_refused_configure_relays_the_station_refusal_and_send
         format!("tasks.effort_refused: {EFFORT_TEXT}")
     );
     assert_eq!(station.names(), ["conn_thread_configure"]);
+}
+
+fn observed(thread: &str, event: Event) -> Observation {
+    let event_id = match &event {
+        Event::Input { request_id, .. } | Event::Approval { request_id, .. } => {
+            format!("{thread}:waiting_for_input:{request_id}")
+        }
+        Event::Cleared { request_id } => format!("{thread}:input_resolved:{request_id}"),
+        other => panic!("not a request event: {other:?}"),
+    };
+    Observation {
+        instance_id: 7,
+        event_id,
+        thread_id: thread.into(),
+        project_id: "p".into(),
+        delegated: false,
+        occurred_at: chrono::Utc::now(),
+        initial: false,
+        event,
+    }
+}
+
+fn question(thread: &str, id: &str) -> Observation {
+    observed(
+        thread,
+        Event::Input {
+            run_id: Some(format!("run:{thread}:1")),
+            request_id: id.into(),
+        },
+    )
+}
+
+fn approval(thread: &str, id: &str) -> Observation {
+    observed(
+        thread,
+        Event::Approval {
+            run_id: Some(format!("run:{thread}:1")),
+            request_id: id.into(),
+        },
+    )
+}
+
+fn ids(observations: &[Observation]) -> Vec<&str> {
+    observations.iter().map(|o| o.event_id.as_str()).collect()
+}
+
+/// A question and a higher-priority approval wait on one thread at once. The question is
+/// answered while the relay is disconnected: the reconnect snapshot reports only the
+/// approval, so the question resolves once and the approval stays open.
+#[test]
+fn a_hidden_question_answered_while_disconnected_resolves_once() {
+    let mut open = OpenRequests::default();
+    open.observe(question("t1", "q1"));
+    open.observe(approval("t1", "a1"));
+    assert_eq!(open.waiting("t1"), ["q1", "a1"]);
+
+    let snapshot = [approval("t1", "a1")];
+    let cleared = open.cleared(&snapshot, chrono::Utc::now());
+    assert_eq!(ids(&cleared), ["t1:input_resolved:q1"]);
+    assert_eq!(
+        cleared[0].event,
+        Event::Cleared {
+            request_id: "q1".into()
+        }
+    );
+    for observation in cleared {
+        open.observe(observation);
+    }
+    assert_eq!(open.waiting("t1"), ["a1"]);
+
+    // A second reconnect with the same snapshot resolves nothing again.
+    assert!(open.cleared(&snapshot, chrono::Utc::now()).is_empty());
+    assert_eq!(open.waiting("t1"), ["a1"]);
+}
+
+/// Each open request on a thread resolves on its own, a replayed wait is not counted twice,
+/// and other threads keep their waits.
+#[test]
+fn each_open_request_per_thread_resolves_on_its_own() {
+    let mut open = OpenRequests::default();
+    open.observe(question("t1", "q1"));
+    open.observe(approval("t1", "a1"));
+    open.observe(approval("t1", "a1"));
+    open.observe(question("t2", "q2"));
+    assert_eq!(open.waiting("t1"), ["q1", "a1"]);
+
+    open.observe(observed(
+        "t1",
+        Event::Cleared {
+            request_id: "a1".into(),
+        },
+    ));
+    assert_eq!(open.waiting("t1"), ["q1"]);
+    assert_eq!(open.waiting("t2"), ["q2"]);
+
+    // Both threads were answered while disconnected: each request resolves once.
+    let cleared = open.cleared(&[], chrono::Utc::now());
+    assert_eq!(
+        ids(&cleared),
+        ["t1:input_resolved:q1", "t2:input_resolved:q2"]
+    );
+    for observation in cleared {
+        open.observe(observation);
+    }
+    assert!(open.waiting("t1").is_empty());
+    assert!(open.cleared(&[], chrono::Utc::now()).is_empty());
 }

@@ -1,0 +1,372 @@
+# The Station -> Technician -> Hub event path (Phase 2D-6). One interactive web task runs in a task copy on app-dev. Its
+# Station (the candidate Conn Server built from the clone's own checkout) reports each open request; the Technician
+# (orbit-agent on app-dev) relays each one to the clone's JetStream stream; Hub (the tasks extension in the inner
+# Gateway) keeps every open request of the turn and the attention it raises. The case follows the task through
+# startup, filing, rename, a question and an approval open at once, the hidden question answered while the relay is
+# disconnected, the reconnect, the stop of the turn and the stop of the task, and after each transition checks:
+#
+# - the exact event IDs Hub received, oldest first, from the clone's stream `ORBIT_CONN_OBSERVATIONS` (`conn_events`,
+#   swamp/proof/runner/step_ops/conn_event_path.py): each expected event once, nothing else, in order;
+# - Hub's exact state: the open requests of the accepted turn in `task_workflows` and the task's attention;
+# - the Station's own view of the thread (title, Orbit Project, pending question and approval), read in the copy.
+#
+# What it proves of the Technician (crates/agent/src/conn_relay.rs, `OpenRequests`): it keeps every open request of a
+# thread, the hidden question as well as the approval shown over it, and when it reconnects to a Station that no longer
+# reports the question it relays `<thread>:input_resolved:<question>` once and leaves the approval open. On the base
+# relay, which kept one request per thread, the approval replaced the question and that resolution never reached Hub:
+# the reconnect stage fails there with `dropped event <thread>:input_resolved:<question>` and Hub still holds both.
+#
+# How each transition is made, with no real model and no change to production code:
+# - The question and the approval come from the scripted provider (swamp/proof/task/scripted_model.py, `model_stub`).
+#   Its `ask` rule answers the task's first prompt with one message calling `AskUserQuestion` and the shell tool on
+#   the read-only command `ls -la /srv/workspace`. A managed Claude setting written into the default Instance before
+#   the copy is made (`permissions.ask` for that exact command) makes the agent ask for an approval although the
+#   thread runs in full access. Both calls are concurrency-safe, so the agent asks both at once and the question is
+#   open, hidden behind the approval, when the approval arrives. If an agent build runs them one after the other, the
+#   start stage fails visibly: the task never needs attention for the approval while the question is open.
+# - The relay disconnect is the Technician's own connection to the Station: `relay_cut` resets that TCP connection on
+#   app-dev and rejects new ones with a rule in its own nftables table until the case restores it, so the Technician
+#   stays running with its open requests in memory and reconnects to a fresh Station snapshot. Stopping the Technician
+#   unit would drop that memory, and blocking NATS leaves the Station stream connected; neither reaches the
+#   reconnect reconciliation this case proves. Cleanup always deletes the table.
+# - Rename, filing, the answer and the stop of the turn are Conn MCP calls (`conn_thread_update`,
+#   `conn_thread_organize`, `conn_pending_request`, `conn_thread_interrupt`) made inside the copy with a session the
+#   step issues for 10 minutes and revokes after each call; the token never leaves the copy and is never printed.
+#
+# Guarded, isolated and disposable. `event_path_guard` runs first and refuses unless the runner works inside a
+# disposable fan-out clone (its /etc/orbit/orbit-fanout marker names this container, its base and its host), the
+# inner guests are the clone's own addresses, the inner Gateway and the Technician use the clone's own NATS server
+# (nats://127.0.0.1:4222 on `gateway`, nats://10.232.2.11:4222 for agents), and the Technician on app-dev runs the
+# agent binary the inner Gateway distributes. The stream is read with the inner Gateway's own NATS user, derived in the
+# guest from its seed, which is never printed. Nothing reaches the live fleet or live NATS.
+#
+# One build. The Gateway (Hub) and the agent (Technician) are the clone runtime built from the clone's HEAD (the
+# fan-out proof refuses a stale runtime), and the Station is the candidate built from the same checkout, mounted by
+# `candidate_station`. Build it once per clone before the case, as swamp/proof/task/model-set.cases.yaml says:
+#   dev/fanout/fanout-build.sh <host> --clone <clone> --cwd conn/apps/server -- build-musl-release
+#   dev/fanout/fanout-x.sh --host <host> --cwd /srv/workspace/conn/apps/server <clone> -- \
+#     node tools/release-tarball.mjs --binary target/x86_64-unknown-linux-musl/release/conn-server --out target/release-tarball
+#
+# Run it on a disposable clone (the case enrolls its own nodes, so it needs no batch setup):
+#   dev/fanout/fanout-proof.sh --host <host> --reset <clone> proof-conn-event-path -- \
+#     python3 swamp/proof/runner/runner.py case station-technician-hub-event-path --file swamp/proof/conn/event-path.cases.yaml
+#
+# Teardown: the task is cancelled and its copy removed in the last stage, and the case's cleanup cancels the task,
+# removes the Project with its Instances, the scripted provider, the candidate Station mount and the relay cut, also
+# when a stage fails.
+command: conn:event-path
+chart: decisions/conn-server-task-events
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: station-technician-hub-event-path
+    batch: fresh-fleet
+    exclusive: true
+    fails_on_base: true
+    timeout: 3600
+    covers:
+      - "startup: on a guarded disposable clone with its own NATS, one Station, Technician and Hub build runs an interactive task whose first turn asks a question and an approval at once through the scripted provider; Hub receives <thread>:waiting_for_input:<question> (input) then <thread>:waiting_for_input:<approval> (approval), keeps both open in that order and needs attention for the approval"
+      - "filing and rename: the thread renamed and filed to the task's Project in the Station relays no event, and Hub's open requests and attention stay as they were"
+      - "the hidden question answered in the Station while the Technician is disconnected from it reaches Hub as nothing until the reconnect: Hub still holds both requests"
+      - "on reconnect the Technician relays <thread>:input_resolved:<question> exactly once and keeps the approval open: Hub holds only the approval and still needs attention for it"
+      - "stopping the turn resolves the approval: Hub receives <thread>:input_resolved:<approval> exactly once, holds no open request and needs no attention"
+      - "stopping the task cancels it and removes its copy; no event follows, and the relay cut is gone"
+      - "the base relay, which kept one request per thread, never relays the question's resolution: the reconnect stage fails with a dropped event"
+    summary: >-
+      Follow one interactive task from startup through filing, rename, a simultaneous question and approval, the
+      hidden question answered while the relay is cut, the reconnect, the stop of the turn and the stop of the task,
+      checking Hub's exact event IDs and state after each transition.
+    setup:
+      - event_path_guard: {node: app-dev}
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-dev: [app-dev]
+            app-prod: [app-prod]
+      - candidate_station: {as: station}
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - model_stub:
+          as: model
+          rules:
+            - id: ask
+              when: "PROOF-ASK"
+              ask:
+                question: Proceed with the event path proof?
+                options: ["Yes", "No"]
+                approve: ls -la /srv/workspace
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${model.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            json:
+              - {path: data.enabled, equals: true}
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: def, project: "${proj.slug}", node: app-dev, name: default}
+      # The copy is made from the default's seed when the task starts, so it starts with this managed setting.
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            incus exec --project orbit-instances ${def.container} -- sh -c
+            'install -d -m 755 /etc/claude-code && umask 022 && cat > /etc/claude-code/managed-settings.json'
+          stdin: '{"permissions": {"ask": ["Bash(ls -la /srv/workspace)"]}}'
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {task_instances: true, task_slots: 2}
+          expect: {status: 200}
+      - task_fixture:
+          as: web
+          project_id: "${proj.id}"
+          title: Proof event path
+          mode: interactive
+          brief: |
+            **Problem:**
+            - PROOF-ASK: the proof needs a question and an approval open at once.
+
+            **Expected outcome:**
+            - Hub keeps both requests and resolves each once.
+
+            **Guardrails:**
+            - Must hold: nothing is edited, pushed or published.
+    stages:
+      # Startup: the first turn asks the question and the approval at once.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              save: {operation.result.instance_id: copy_id}
+              expect:
+                status: 202
+                json:
+                  - {path: data.kind, equals: tasks.provision}
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              save: {data.interactive.agent.thread_id: thread}
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: approval}
+        expect:
+          - conn_station:
+              instance: "${copy_id}"
+              thread: "${thread}"
+              save: {pending_question: question, pending_approval: approval}
+              expect:
+                - {path: pending_question, not_null: true}
+                - {path: pending_approval, not_null: true}
+          - conn_events:
+              instance: "${copy_id}"
+              expect:
+                - {id: "${thread}:waiting_for_input:${question}", type: input}
+                - {id: "${thread}:waiting_for_input:${approval}", type: approval}
+          - sqlite_facts:
+              query: >-
+                SELECT json_array_length(json_extract(w.state, '$.step.Agent.turn.Accepted.requests')) AS n,
+                json_extract(w.state, '$.step.Agent.turn.Accepted.requests[0].id') AS first_id,
+                json_extract(w.state, '$.step.Agent.turn.Accepted.requests[0].reason') AS first_reason,
+                json_extract(w.state, '$.step.Agent.turn.Accepted.requests[1].id') AS second_id,
+                json_extract(w.state, '$.step.Agent.turn.Accepted.requests[1].reason') AS second_reason,
+                t.attention_reason AS attention
+                FROM task_workflows w JOIN tasks t ON t.id = w.task_id WHERE w.task_id = ${web.id}
+              expect:
+                - {path: count, equals: 1}
+                - {path: rows.0.n, equals: 2}
+                - {path: rows.0.first_id, equals: "${question}"}
+                - {path: rows.0.first_reason, equals: agent_question}
+                - {path: rows.0.second_id, equals: "${approval}"}
+                - {path: rows.0.second_reason, equals: approval}
+                - {path: rows.0.attention, equals: approval}
+      # Filing and rename: the Station records both, and Hub receives nothing new.
+      - act:
+          - conn_station:
+              instance: "${copy_id}"
+              tool: conn_thread_update
+              arguments: {threadId: "${thread}", action: rename, title: Proof event path renamed}
+              expect:
+                - {path: is_error, equals: false}
+                - {path: result.title, equals: Proof event path renamed}
+          - conn_station:
+              instance: "${copy_id}"
+              tool: conn_thread_organize
+              arguments:
+                threadId: "${thread}"
+                action: file_project
+                orbitProject: {id: "${proj.id}", slug: "${proj.slug}"}
+              expect:
+                - {path: is_error, equals: false}
+        expect:
+          - conn_station:
+              instance: "${copy_id}"
+              thread: "${thread}"
+              expect:
+                - {path: title, equals: Proof event path renamed}
+                - {path: orbit_project.slug, equals: "${proj.slug}"}
+                - {path: pending_question, equals: "${question}"}
+                - {path: pending_approval, equals: "${approval}"}
+          - conn_events:
+              instance: "${copy_id}"
+              expect:
+                - {id: "${thread}:waiting_for_input:${question}", type: input}
+                - {id: "${thread}:waiting_for_input:${approval}", type: approval}
+          - sqlite_facts:
+              query: >-
+                SELECT json_array_length(json_extract(w.state, '$.step.Agent.turn.Accepted.requests')) AS n,
+                t.attention_reason AS attention
+                FROM task_workflows w JOIN tasks t ON t.id = w.task_id WHERE w.task_id = ${web.id}
+              expect:
+                - {path: rows.0.n, equals: 2}
+                - {path: rows.0.attention, equals: approval}
+      # The relay disconnects, and the hidden question is answered in the Station meanwhile.
+      - act:
+          - relay_cut: {on: app-dev, instance: "${copy_id}", cut: true}
+          - conn_station:
+              instance: "${copy_id}"
+              tool: conn_pending_request
+              arguments:
+                action: respond
+                threadId: "${thread}"
+                requestId: "${question}"
+                answers: {"Proceed with the event path proof?": "Yes"}
+              expect:
+                - {path: is_error, equals: false}
+          - conn_station:
+              instance: "${copy_id}"
+              thread: "${thread}"
+              until_seconds: 120
+              expect:
+                - {path: pending_question, is_null: true}
+                - {path: pending_approval, equals: "${approval}"}
+        expect:
+          - conn_events:
+              instance: "${copy_id}"
+              settle_seconds: 20
+              expect:
+                - {id: "${thread}:waiting_for_input:${question}", type: input}
+                - {id: "${thread}:waiting_for_input:${approval}", type: approval}
+          - sqlite_facts:
+              query: >-
+                SELECT json_array_length(json_extract(w.state, '$.step.Agent.turn.Accepted.requests')) AS n,
+                t.attention_reason AS attention
+                FROM task_workflows w JOIN tasks t ON t.id = w.task_id WHERE w.task_id = ${web.id}
+              expect:
+                - {path: rows.0.n, equals: 2}
+                - {path: rows.0.attention, equals: approval}
+      # Reconnect: the question's resolution reaches Hub once, and the approval stays open.
+      - act:
+          - relay_cut: {on: app-dev, instance: "${copy_id}", cut: false}
+        expect:
+          - conn_events:
+              instance: "${copy_id}"
+              expect:
+                - {id: "${thread}:waiting_for_input:${question}", type: input}
+                - {id: "${thread}:waiting_for_input:${approval}", type: approval}
+                - {id: "${thread}:input_resolved:${question}", type: cleared}
+          - sqlite_facts:
+              query: >-
+                SELECT json_array_length(json_extract(w.state, '$.step.Agent.turn.Accepted.requests')) AS n,
+                json_extract(w.state, '$.step.Agent.turn.Accepted.requests[0].id') AS first_id,
+                json_extract(w.state, '$.step.Agent.turn.Accepted.requests[0].reason') AS first_reason,
+                t.attention_reason AS attention
+                FROM task_workflows w JOIN tasks t ON t.id = w.task_id WHERE w.task_id = ${web.id}
+              expect:
+                - {path: rows.0.n, equals: 1}
+                - {path: rows.0.first_id, equals: "${approval}"}
+                - {path: rows.0.first_reason, equals: approval}
+                - {path: rows.0.attention, equals: approval}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: approval}
+          - conn_station:
+              instance: "${copy_id}"
+              thread: "${thread}"
+              expect:
+                - {path: pending_question, is_null: true}
+                - {path: pending_approval, equals: "${approval}"}
+      # Stop the turn: the approval resolves once, and Hub holds no open request.
+      - act:
+          - conn_station:
+              instance: "${copy_id}"
+              tool: conn_thread_interrupt
+              arguments: {threadId: "${thread}"}
+              expect:
+                - {path: is_error, equals: false}
+        expect:
+          - conn_events:
+              instance: "${copy_id}"
+              expect:
+                - {id: "${thread}:waiting_for_input:${question}", type: input}
+                - {id: "${thread}:waiting_for_input:${approval}", type: approval}
+                - {id: "${thread}:input_resolved:${question}", type: cleared}
+                - {id: "${thread}:input_resolved:${approval}", type: cleared}
+          - sqlite_facts:
+              query: >-
+                SELECT json_array_length(json_extract(w.state, '$.step.Agent.turn.Accepted.requests')) AS n,
+                t.attention_reason AS attention
+                FROM task_workflows w JOIN tasks t ON t.id = w.task_id WHERE w.task_id = ${web.id}
+              expect:
+                - {path: rows.0.n, equals: 0}
+                - {path: rows.0.attention, is_null: true}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.needs_attention, equals: false}
+      # Stop the task: it is cancelled, its copy is gone, no event follows, and the relay cut is gone.
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.interactive.phase, equals: ended}
+          - api:
+              method: GET
+              path: "instances/${copy_id}"
+              expect: {status: 404, request: none}
+          - conn_events:
+              instance: "${copy_id}"
+              expect:
+                - {id: "${thread}:waiting_for_input:${question}", type: input}
+                - {id: "${thread}:waiting_for_input:${approval}", type: approval}
+                - {id: "${thread}:input_resolved:${question}", type: cleared}
+                - {id: "${thread}:input_resolved:${approval}", type: cleared}
+          - node_sh:
+              on: app-dev
+              cmd: nft list table inet orbit_proof_relay_cut
+              expect_exit: 1

@@ -11,6 +11,12 @@ call inside an AND-list, where `set -e` has no effect; the tool's result is answ
 `end_turn`. Every other request, such as a title or a receipt nudge, gets a
 short text and `end_turn`, so a turn without a matching rule ends without a receipt and the proof sees it.
 
+A rule may instead be `{"id", "when", "ask"}`, `ask` being `{"question", "options", "approve"}`: the answer is one
+assistant message with two calls the agent runs side by side, the `AskUserQuestion` tool asking `question` with the
+option labels `options` (two to four), then the shell tool running the plain command `approve` as it is. A permission
+`ask` rule for that exact command makes the agent ask for an approval while the question is open, so a proof sees a
+question and an approval pending at once. A request that offers no `AskUserQuestion` tool gets a text answer.
+
 `run` may use `{{RUN_ID}}`, the Conn run ID of the prompt (`run:{thread}:{ordinal}`: Conn numbers runs per thread and
 the Orbit relay names the thread in every prompt it sends), and `{{name}}` for a named group of `when`. A value outside
 `SAFE_VALUE` gets a text answer instead of a call.
@@ -43,6 +49,7 @@ import uuid
 THREAD_LINE = re.compile(r'conn_thread_read on thread (\S+?)\.(?:\s|$)')
 TOOL_PREFIX = 'toolu_proof_'
 SHELL_TOOLS = ('Bash', 'bash', 'shell', 'shell_command')
+QUESTION_TOOL = 'AskUserQuestion'
 CONTEXT_BLOCK = re.compile(r'\s*<system-reminder>.*</system-reminder>\s*', re.S)
 SAFE_VALUE = re.compile(r'[A-Za-z0-9:._/-]*')
 STRICT_BASH = ('bash', '-eu', '-o', 'pipefail', '-c')
@@ -173,13 +180,18 @@ def run_id(messages):
     return f'run:{thread}:{ordinal}'
 
 
+def tool_names(body):
+    return [tool.get('name') for tool in body.get('tools') or [] if isinstance(tool, dict)]
+
+
 def shell_tool(body):
-    names = [tool.get('name') for tool in body.get('tools') or [] if isinstance(tool, dict)]
+    names = tool_names(body)
     return next((name for name in SHELL_TOOLS if name in names), None)
 
 
 def decide(body, rules):
-    """What to answer: `('text', text, None)` or `('tool', tool name, {'command': ..., 'rule': id})`."""
+    """What to answer: `('text', text, None)`, `('tool', tool name, {'command': ..., 'rule': id})`, or for an `ask` rule
+    `('ask', shell tool name, {'ask': {...}, 'rule': id})`."""
     messages = _conversation(body.get('messages') or [])
     last = messages[-1] if messages else {}
     if last.get('role') == 'user' and any(str(r.get('tool_use_id', '')).startswith(TOOL_PREFIX)
@@ -196,6 +208,10 @@ def decide(body, rules):
         found = re.search(rule['when'], prompt)
         if not found:
             continue
+        if 'ask' in rule:
+            if QUESTION_TOOL not in tool_names(body):
+                return 'text', 'No question tool offered.', None
+            return 'ask', tool, {'ask': rule['ask'], 'rule': rule['id']}
         script = rule['run']
         turn = run_id(messages)
         if '{{RUN_ID}}' in script:
@@ -222,6 +238,15 @@ def message(body, kind, value, call):
     if kind == 'tool':
         content = [{'type': 'tool_use', 'id': TOOL_PREFIX + uuid.uuid4().hex, 'name': value,
                     'input': {'command': call['command'], 'description': f"Proof edit {call['rule']}"}}]
+        stop = 'tool_use'
+    elif kind == 'ask':
+        ask = call['ask']
+        question = {'question': ask['question'], 'header': 'Proof', 'multiSelect': False,
+                    'options': [{'label': label, 'description': label} for label in ask['options']]}
+        content = [{'type': 'tool_use', 'id': TOOL_PREFIX + uuid.uuid4().hex, 'name': QUESTION_TOOL,
+                    'input': {'questions': [question]}},
+                   {'type': 'tool_use', 'id': TOOL_PREFIX + uuid.uuid4().hex, 'name': value,
+                    'input': {'command': ask['approve'], 'description': f"Proof approval {call['rule']}"}}]
         stop = 'tool_use'
     else:
         content = [{'type': 'text', 'text': value}]
