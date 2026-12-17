@@ -413,6 +413,9 @@ pub struct Hooks {
     pub github_webhook: Option<NotifyGitHubWebhook>,
     pub github_webhook_changed: Option<fn() -> BoxFuture<'static, ()>>,
     pub refresh_replicas: Option<fn(AppState, i64)>,
+    /// Starts again the replica refreshes on a Node that failed because a Node was not ready, once it came online or
+    /// newly reported its settings applied.
+    pub retry_replicas: Option<fn(AppState, String)>,
     pub wake_auto_deploy: Option<fn(i64, AutoDeployWakeReason) -> BoxFuture<'static, ()>>,
     pub converge_runtimes: Option<ConvergeRuntimes>,
 }
