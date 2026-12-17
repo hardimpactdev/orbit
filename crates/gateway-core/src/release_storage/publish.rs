@@ -223,6 +223,12 @@ pub async fn publish_artifact_with_options(
         let archive_matches = archive_head
             .as_ref()
             .is_some_and(|head| head.content_length == request.expected_bytes);
+        let expected_checksum_line =
+            checksum_sidecar_line(request.expected_sha256, request.archive_filename);
+        let checksum_matches = s3
+            .get_object_bytes(&paths.checksum_key, MAX_CHECKSUM_BYTES)
+            .await?
+            .is_some_and(|bytes| constant_time_eq(&bytes, expected_checksum_line.as_bytes()));
 
         if digest_matches
             && existing_manifest.archive_bytes == request.expected_bytes
@@ -230,6 +236,7 @@ pub async fn publish_artifact_with_options(
             && existing_manifest.artifact_key == artifact_key_str
             && existing_manifest.revision == request.revision
             && archive_matches
+            && checksum_matches
         {
             let record = config::record_publication(&NewPublication {
                 artifact_key: &artifact_key_str,

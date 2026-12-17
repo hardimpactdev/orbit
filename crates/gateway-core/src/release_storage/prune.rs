@@ -125,8 +125,9 @@ impl ProtectedPins {
 /// Executes a full max-`N` retention prune pass across S3 (when configured) and Hub local retained
 /// signing directories (when `local_storage_root` is provided).
 ///
-/// Errors in S3 or individual directories are recorded in [`PruneReport::errors`] and logged rather
-/// than failing the call, ensuring pruning never breaks or pauses release automation.
+/// Fails CLOSED on any database config or pin read error: records the error in
+/// [`PruneReport::errors`] and aborts pruning without deleting any S3 objects or local directories,
+/// while still returning a non-fatal report so automation never pauses.
 pub async fn run_prune(http: Option<&reqwest::Client>, options: &PruneOptions<'_>) -> PruneReport {
     let loaded_config = match config::load_config().await {
         Ok(cfg) => cfg,
@@ -139,11 +140,9 @@ pub async fn run_prune(http: Option<&reqwest::Client>, options: &PruneOptions<'_
                     .max(1),
                 ..PruneReport::default()
             };
-            report
-                .errors
-                .push(format!("load release storage config: {err}"));
-            // Even if S3 config failed to load, still attempt local disk prune below.
-            prune_local_with_pins(&mut report, options, &BTreeMap::new()).await;
+            report.errors.push(format!(
+                "load release storage config (aborting prune fail-closed): {err}"
+            ));
             return report;
         }
     };
@@ -157,11 +156,11 @@ pub async fn run_prune_with_config(
     http: Option<&reqwest::Client>,
     options: &PruneOptions<'_>,
 ) -> PruneReport {
-    let max_releases = options
-        .max_releases_override
-        .or_else(|| storage_config.map(|c| c.max_releases_per_artifact))
-        .unwrap_or(DEFAULT_MAX_RELEASES_PER_ARTIFACT as usize)
-        .max(1);
+    let max_releases = match (options.max_releases_override, storage_config) {
+        (Some(n), _) => n.max(1),
+        (None, Some(cfg)) => cfg.max_releases_per_artifact.max(1),
+        (None, None) => config::configured_max_releases().await.max(1),
+    };
 
     let mut report = PruneReport {
         s3_configured: storage_config.is_some(),
@@ -169,23 +168,40 @@ pub async fn run_prune_with_config(
         ..PruneReport::default()
     };
 
-    let mut pins = collect_protected_pins(options, &mut report.errors).await;
+    // Fail CLOSED if ANY protected pin query fails — never prune with an incomplete pin set `P`.
+    let mut pins = match collect_protected_pins(options).await {
+        Ok(pins) => pins,
+        Err(pin_errors) => {
+            report.errors.extend(pin_errors);
+            return report;
+        }
+    };
 
-    // Resolve target artifact keys.
-    let artifact_keys = resolve_artifact_keys(options, &mut report.errors).await;
+    // Fail CLOSED if resolving target artifact keys from SQLite fails.
+    let artifact_keys = match resolve_artifact_keys(options).await {
+        Ok(keys) => keys,
+        Err(err) => {
+            report.errors.push(err);
+            return report;
+        }
+    };
 
     // Map of `artifact_key -> Keep Set K` built from `P ∪ Top-N(release_publications)`.
     let mut keep_sets_by_artifact: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut failed_artifact_keys: BTreeSet<String> = BTreeSet::new();
 
     for key in &artifact_keys {
         let key_str = key.as_str();
         let active_rows = match config::list_active_publications(&key_str).await {
             Ok(rows) => rows,
             Err(err) => {
-                report
-                    .errors
-                    .push(format!("list active publications for {key_str}: {err}"));
-                Vec::new()
+                // Fail CLOSED for this artifact key: record error and skip ALL S3 and local
+                // pruning for it rather than falling back to an empty publication list.
+                report.errors.push(format!(
+                    "list active publications for {key_str} (skipping prune fail-closed): {err}"
+                ));
+                failed_artifact_keys.insert(key_str);
+                continue;
             }
         };
 
@@ -217,8 +233,9 @@ pub async fn run_prune_with_config(
             prune_s3_artifact(
                 &s3,
                 key,
-                &keep_set,
+                &mut keep_set,
                 &active_rows,
+                max_releases,
                 options.grace_window,
                 options.now,
                 &mut summary,
@@ -232,66 +249,62 @@ pub async fn run_prune_with_config(
     }
 
     // Always prune Hub local retained signing directories when `local_storage_root` is provided,
-    // even if S3 storage is not yet configured!
+    // even if S3 storage is not yet configured — strictly scoped to `options.artifact_keys` (when
+    // specified) and excluding any artifact key whose ledger query failed.
     if let Some(local_root) = options.local_storage_root {
-        let policy = LocalPrunePolicy {
-            max_releases_per_artifact: max_releases,
-            grace_window: options.grace_window,
-            now: options.now,
-            protected_global_revisions: pins.global_revisions,
-            protected_scoped_revisions: pins.scoped_revisions,
-            protected_sha256s: pins.archive_sha256s,
-            protected_operation_ids: pins.open_operation_ids,
-            keep_revisions_by_artifact: keep_sets_by_artifact,
+        let allowed_artifact_keys: Option<BTreeSet<String>> = match &options.artifact_keys {
+            Some(requested) => Some(
+                requested
+                    .iter()
+                    .map(ArtifactKey::as_str)
+                    .filter(|k| !failed_artifact_keys.contains(k))
+                    .collect(),
+            ),
+            None if !failed_artifact_keys.is_empty() => Some(
+                artifact_keys
+                    .iter()
+                    .map(ArtifactKey::as_str)
+                    .filter(|k| !failed_artifact_keys.contains(k))
+                    .collect(),
+            ),
+            None => None,
         };
-        let local_root_buf = local_root.to_path_buf();
-        match tokio::task::spawn_blocking(move || prune_retained(&local_root_buf, &policy)).await {
-            Ok(Ok(local_report)) => apply_local_report(&mut report, local_report),
-            Ok(Err(err)) => {
-                report
-                    .errors
-                    .push(format!("local retained storage prune failed: {err}"));
-            }
-            Err(err) => {
-                report
-                    .errors
-                    .push(format!("local retained storage prune task panicked: {err}"));
+
+        if allowed_artifact_keys
+            .as_ref()
+            .is_none_or(|set| !set.is_empty())
+        {
+            let policy = LocalPrunePolicy {
+                max_releases_per_artifact: max_releases,
+                grace_window: options.grace_window,
+                now: options.now,
+                protected_global_revisions: pins.global_revisions,
+                protected_scoped_revisions: pins.scoped_revisions,
+                protected_sha256s: pins.archive_sha256s,
+                protected_operation_ids: pins.open_operation_ids,
+                keep_revisions_by_artifact: keep_sets_by_artifact,
+                allowed_artifact_keys,
+            };
+            let local_root_buf = local_root.to_path_buf();
+            match tokio::task::spawn_blocking(move || prune_retained(&local_root_buf, &policy))
+                .await
+            {
+                Ok(Ok(local_report)) => apply_local_report(&mut report, local_report),
+                Ok(Err(err)) => {
+                    report
+                        .errors
+                        .push(format!("local retained storage prune failed: {err}"));
+                }
+                Err(err) => {
+                    report
+                        .errors
+                        .push(format!("local retained storage prune task panicked: {err}"));
+                }
             }
         }
     }
 
     report
-}
-
-async fn prune_local_with_pins(
-    report: &mut PruneReport,
-    options: &PruneOptions<'_>,
-    keep_sets: &BTreeMap<String, BTreeSet<String>>,
-) {
-    let Some(local_root) = options.local_storage_root else {
-        return;
-    };
-    let pins = collect_protected_pins(options, &mut report.errors).await;
-    let policy = LocalPrunePolicy {
-        max_releases_per_artifact: report.max_releases_per_artifact,
-        grace_window: options.grace_window,
-        now: options.now,
-        protected_global_revisions: pins.global_revisions,
-        protected_scoped_revisions: pins.scoped_revisions,
-        protected_sha256s: pins.archive_sha256s,
-        protected_operation_ids: pins.open_operation_ids,
-        keep_revisions_by_artifact: keep_sets.clone(),
-    };
-    let local_root_buf = local_root.to_path_buf();
-    match tokio::task::spawn_blocking(move || prune_retained(&local_root_buf, &policy)).await {
-        Ok(Ok(local_report)) => apply_local_report(report, local_report),
-        Ok(Err(err)) => report
-            .errors
-            .push(format!("local retained storage prune failed: {err}")),
-        Err(err) => report
-            .errors
-            .push(format!("local retained storage prune task panicked: {err}")),
-    }
 }
 
 fn apply_local_report(report: &mut PruneReport, local: LocalPruneReport) {
@@ -303,13 +316,14 @@ fn apply_local_report(report: &mut PruneReport, local: LocalPruneReport) {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper threads S3 client, keep set, ledger rows, grace window, and output accumulators"
+    reason = "internal helper threads S3 client, keep set, ledger rows, max_releases, grace window, and output accumulators"
 )]
 async fn prune_s3_artifact(
     s3: &S3Client<'_>,
     artifact_key: &ArtifactKey,
-    keep_set: &BTreeSet<String>,
+    keep_set: &mut BTreeSet<String>,
     active_rows: &[config::PublicationRecord],
+    max_releases: usize,
     grace_window: Duration,
     now: DateTime<Utc>,
     summary: &mut ArtifactPruneSummary,
@@ -335,6 +349,29 @@ async fn prune_s3_artifact(
         if let Some(revision) = artifact_key.revision_from_object_key(&obj.key) {
             by_revision.entry(revision).or_default().push(obj);
         }
+    }
+
+    // Protect pre-existing S3 objects not yet tracked in `release_publications` (e.g., a fresh or
+    // restored Gateway pointing at an existing `orbit-releases` bucket): when SQLite holds fewer
+    // than `max_releases` active rows, union the top `max_releases` newest S3 revisions (ordered
+    // by newest object `last_modified` DESC) into `keep_set`.
+    if active_rows.len() < max_releases && !by_revision.is_empty() {
+        let mut s3_ranked: Vec<(Option<DateTime<Utc>>, &String)> = by_revision
+            .iter()
+            .map(|(rev, objs)| {
+                let newest = objs
+                    .iter()
+                    .filter_map(|o| o.last_modified)
+                    .chain(ledger_published_at.get(rev.as_str()).copied())
+                    .max();
+                (newest, rev)
+            })
+            .collect();
+        s3_ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(a.1)));
+        for (_, rev) in s3_ranked.into_iter().take(max_releases) {
+            keep_set.insert(rev.clone());
+        }
+        summary.kept_revisions = keep_set.iter().cloned().collect();
     }
 
     let grace_delta = TimeDelta::from_std(grace_window).unwrap_or_else(|_| TimeDelta::minutes(10));
@@ -406,12 +443,9 @@ fn delete_order_rank(key: &str) -> u8 {
     }
 }
 
-async fn resolve_artifact_keys(
-    options: &PruneOptions<'_>,
-    errors: &mut Vec<String>,
-) -> Vec<ArtifactKey> {
+async fn resolve_artifact_keys(options: &PruneOptions<'_>) -> Result<Vec<ArtifactKey>, String> {
     if let Some(explicit) = &options.artifact_keys {
-        return explicit.clone();
+        return Ok(explicit.clone());
     }
     let mut keys: Vec<ArtifactKey> = vec![
         ArtifactKey::MacosCommander,
@@ -434,28 +468,29 @@ async fn resolve_artifact_keys(
             keys.push(parsed);
         }
     }
-    match config::list_active_artifact_keys().await {
-        Ok(db_keys) => {
-            for key_str in db_keys {
-                if let Ok(parsed) = ArtifactKey::parse(&key_str)
-                    && seen.insert(parsed.as_str())
-                {
-                    keys.push(parsed);
-                }
-            }
+    let db_keys = config::list_active_artifact_keys()
+        .await
+        .map_err(|err| format!("list active artifact keys (aborting prune fail-closed): {err}"))?;
+    for key_str in db_keys {
+        if let Ok(parsed) = ArtifactKey::parse(&key_str)
+            && seen.insert(parsed.as_str())
+        {
+            keys.push(parsed);
         }
-        Err(err) => errors.push(format!("list active artifact keys: {err}")),
     }
 
-    keys
+    Ok(keys)
 }
 
 /// Builds the **Protected Pin Set `P`** from live SQLite tables plus caller pins.
+///
+/// Fails CLOSED (`Err(errors)`) if ANY pin query fails so pruning never proceeds with an
+/// incomplete pin set.
 pub(crate) async fn collect_protected_pins(
     options: &PruneOptions<'_>,
-    errors: &mut Vec<String>,
-) -> ProtectedPins {
+) -> Result<ProtectedPins, Vec<String>> {
     let mut pins = ProtectedPins::default();
+    let mut errors = Vec::new();
 
     // Always pin the compiled-in Chromium CEF runtime revision so active Commander signing never
     // loses its runtime dependency.
@@ -542,37 +577,52 @@ pub(crate) async fn collect_protected_pins(
     }
 
     // 4. Gateway fleet rollout state (`gateway_fleet_rollout`).
-    if let Ok(q) = db::sql(
+    match db::sql(
         "SELECT last_rolled_out_gateway_sha, last_rolled_out_agent_sha, latest
          FROM gateway_fleet_rollout
          WHERE id = 1",
-    ) && let Ok(Some(row)) = q.select_one().await
-    {
-        for col in 0..3 {
-            if let Ok(Some(raw)) = row.try_get::<Option<String>>(col) {
-                extract_pins_from_text(&raw, &mut pins);
+    ) {
+        Ok(q) => match q.select_one().await {
+            Ok(Some(row)) => {
+                for col in 0..3 {
+                    if let Ok(Some(raw)) = row.try_get::<Option<String>>(col) {
+                        extract_pins_from_text(&raw, &mut pins);
+                    }
+                }
             }
-        }
+            Ok(None) => {}
+            Err(err) => errors.push(format!("read gateway_fleet_rollout for prune pins: {err}")),
+        },
+        Err(err) => errors.push(format!("prepare gateway_fleet_rollout prune query: {err}")),
     }
 
     // 5. Gateway releases (active or most recent verified + its rollback `previous`).
-    if let Ok(q) = db::sql(
+    match db::sql(
         "SELECT sha, previous
          FROM gateway_releases
          WHERE outcome IN ('queued', 'running')
             OR id = (SELECT id FROM gateway_releases WHERE outcome = 'verified' ORDER BY id DESC LIMIT 1)",
-    ) && let Ok(rows) = q.select().await
-    {
-        for row in rows {
-            for col in 0..2 {
-                if let Ok(Some(raw)) = row.try_get::<Option<String>>(col) {
-                    extract_pins_from_text(&raw, &mut pins);
+    ) {
+        Ok(q) => match q.select().await {
+            Ok(rows) => {
+                for row in rows {
+                    for col in 0..2 {
+                        if let Ok(Some(raw)) = row.try_get::<Option<String>>(col) {
+                            extract_pins_from_text(&raw, &mut pins);
+                        }
+                    }
                 }
             }
-        }
+            Err(err) => errors.push(format!("read gateway_releases for prune pins: {err}")),
+        },
+        Err(err) => errors.push(format!("prepare gateway_releases prune query: {err}")),
     }
 
-    pins
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+
+    Ok(pins)
 }
 
 /// Extracts protected commit SHAs (40-hex), archive SHA-256 digests (64-hex), and CEF

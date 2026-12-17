@@ -705,7 +705,7 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
             .is_err()
     );
 
-    // Endpoint and bucket validation.
+    // Endpoint and bucket validation (including SSRF protections).
     for bad in [
         "http://example.test",
         "https://user:pass@example.test",
@@ -713,11 +713,29 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
         "https://example.test/?k=v",
         "https://example.test/#frag",
         "https://example.test:0",
+        "https://127.0.0.1",
+        "https://127.0.0.1:8443",
+        "https://[::1]",
+        "https://169.254.169.254",
+        "https://10.44.0.1",
+        "https://2130706433",
+        "https://0177.0.0.1",
+        "https://127.1",
+        "https://localhost",
+        "https://s3.localhost",
+        "https://mini.local",
+        "https://s3.internal",
+        "https://bucket.home.arpa",
+        "https://singlelabel",
+        "https://example.test.",
     ] {
-        assert!(matches!(
-            validate_https_origin(bad),
-            Err(ConfigError::Validation { .. })
-        ));
+        assert!(
+            matches!(
+                validate_https_origin(bad),
+                Err(ConfigError::Validation { .. })
+            ),
+            "expected SSRF/origin validator to reject {bad}"
+        );
     }
     assert!(validate_https_origin("https://s3.nl-ams1.upcloudobjects.com").is_ok());
     assert!(is_valid_bucket("orbit-releases"));
@@ -852,96 +870,101 @@ async fn encrypted_config_probe_and_app_key_rotation() {
     let app = test_app_in_memory();
 
     app.scope(async || {
-        // Starts unconfigured.
-        let status = config::load_status().await.expect("status");
-        assert!(!status.configured);
-        assert_eq!(status.max_releases_per_artifact, 5);
-        assert!(config::load_config().await.expect("load").is_none());
+        config::allow_loopback_for_test(async {
+            // Starts unconfigured.
+            let status = config::load_status().await.expect("status");
+            assert!(!status.configured);
+            assert_eq!(status.max_releases_per_artifact, 5);
+            assert!(config::load_config().await.expect("load").is_none());
 
-        // Probe failure preserves unconfigured state and never leaks secrets.
-        mock.state.lock().expect("state").fail_probe = true;
-        let bad = config::configure(
-            ReleaseStorageUpdate::parse(
-                json!({
-                    "endpoint": mock.endpoint.as_str(),
-                    "region": REGION,
-                    "bucket": BUCKET,
-                    "access_key_id": ACCESS_KEY,
-                    "secret_access_key": SECRET_KEY,
-                })
-                .to_string()
-                .as_bytes(),
+            // Probe failure preserves unconfigured state and never leaks secrets.
+            mock.state.lock().expect("state").fail_probe = true;
+            let bad = config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
             )
-            .expect("parse"),
-            None,
-            &mock.client,
-        )
-        .await
-        .expect_err("probe should fail");
-        assert!(matches!(bad, ConfigError::Unavailable(_)));
-        assert!(!bad.to_string().contains(ACCESS_KEY));
-        assert!(!bad.to_string().contains(SECRET_KEY));
-        assert!(!config::load_status().await.expect("still unconfigured").configured);
+            .await
+            .expect_err("probe should fail");
+            assert!(matches!(bad, ConfigError::Unavailable(_)));
+            assert!(!bad.to_string().contains(ACCESS_KEY));
+            assert!(!bad.to_string().contains(SECRET_KEY));
+            assert!(!config::load_status().await.expect("still unconfigured").configured);
 
-        // Probe succeeds -> stores encrypted credentials.
-        mock.state.lock().expect("state").fail_probe = false;
-        let saved = config::configure(
-            ReleaseStorageUpdate::parse(
-                json!({
-                    "endpoint": mock.endpoint.as_str(),
-                    "region": REGION,
-                    "bucket": BUCKET,
-                    "access_key_id": ACCESS_KEY,
-                    "secret_access_key": SECRET_KEY,
-                    "max_releases_per_artifact": 7
-                })
-                .to_string()
-                .as_bytes(),
+            // Probe succeeds -> stores encrypted credentials.
+            mock.state.lock().expect("state").fail_probe = false;
+            let saved = config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 7
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
             )
-            .expect("parse"),
-            None,
-            &mock.client,
-        )
-        .await
-        .expect("configure succeeds");
-        assert!(saved.configured);
-        assert!(saved.credentials_configured);
-        assert_eq!(saved.bucket.as_deref(), Some(BUCKET));
-        assert_eq!(saved.max_releases_per_artifact, 7);
-        let saved_json = serde_json::to_string(&saved).expect("serialize");
-        assert!(!saved_json.contains(ACCESS_KEY));
-        assert!(!saved_json.contains(SECRET_KEY));
+            .await
+            .expect("configure succeeds");
+            assert!(saved.configured);
+            assert!(saved.credentials_configured);
+            assert_eq!(saved.bucket.as_deref(), Some(BUCKET));
+            assert_eq!(saved.max_releases_per_artifact, 7);
+            let saved_json = serde_json::to_string(&saved).expect("serialize");
+            assert!(!saved_json.contains(ACCESS_KEY));
+            assert!(!saved_json.contains(SECRET_KEY));
 
-        // Verify raw SQLite columns are encrypted ciphertexts.
-        let row = db::sql(
-            "SELECT access_key_id, secret_access_key_ciphertext FROM release_artifact_storage WHERE id = 1",
-        )
-        .expect("sql")
-        .select_one()
-        .await
-        .expect("query")
-        .expect("row");
-        let ak_ct: String = row.try_get(0).expect("ak");
-        let sk_ct: String = row.try_get(1).expect("sk");
-        assert!(!ak_ct.contains(ACCESS_KEY));
-        assert!(!sk_ct.contains(SECRET_KEY));
-
-        // Partial update reuses existing encrypted credentials.
-        let updated = config::configure(
-            ReleaseStorageUpdate::parse(
-                json!({ "max_releases_per_artifact": 5 }).to_string().as_bytes(),
+            // Verify raw SQLite columns are encrypted ciphertexts.
+            let row = db::sql(
+                "SELECT access_key_id, secret_access_key_ciphertext FROM release_artifact_storage WHERE id = 1",
             )
-            .expect("parse"),
-            None,
-            &mock.client,
-        )
-        .await
-        .expect("partial update");
-        assert_eq!(updated.max_releases_per_artifact, 5);
-        assert_eq!(updated.bucket.as_deref(), Some(BUCKET));
+            .expect("sql")
+            .select_one()
+            .await
+            .expect("query")
+            .expect("row");
+            let ak_ct: String = row.try_get(0).expect("ak");
+            let sk_ct: String = row.try_get(1).expect("sk");
+            assert!(!ak_ct.contains(ACCESS_KEY));
+            assert!(!sk_ct.contains(SECRET_KEY));
 
-        // Verify encrypted column registration assertion passes.
-        secrets::assert_encrypted_columns_registered().await;
+            // Partial update reuses existing encrypted credentials.
+            let updated = config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({ "max_releases_per_artifact": 5 })
+                        .to_string()
+                        .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("partial update");
+            assert_eq!(updated.max_releases_per_artifact, 5);
+            assert_eq!(updated.bucket.as_deref(), Some(BUCKET));
+
+            // Verify encrypted column registration assertion passes.
+            secrets::assert_encrypted_columns_registered().await;
+        })
+        .await;
     })
     .await;
 
@@ -950,38 +973,44 @@ async fn encrypted_config_probe_and_app_key_rotation() {
     let db_path = db_dir.path().join("gateway.db");
     let app1 = test_app_file(&db_path, &key1, None);
     app1.scope(async || {
-        crate::app::migrate().await.expect("migrate");
-        config::configure(
-            ReleaseStorageUpdate::parse(
-                json!({
-                    "endpoint": mock.endpoint.as_str(),
-                    "region": REGION,
-                    "bucket": BUCKET,
-                    "access_key_id": ACCESS_KEY,
-                    "secret_access_key": SECRET_KEY
-                })
-                .to_string()
-                .as_bytes(),
+        config::allow_loopback_for_test(async {
+            crate::app::migrate().await.expect("migrate");
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
             )
-            .expect("parse"),
-            None,
-            &mock.client,
-        )
-        .await
-        .expect("save under key1");
+            .await
+            .expect("save under key1");
+        })
+        .await;
     })
     .await;
 
     let app2 = test_app_file(&db_path, &key2, Some(&key1));
     app2.scope(async || {
-        let rotated = secrets::reencrypt().await.expect("reencrypt");
-        assert_eq!(rotated, 2);
-        let cfg = config::load_config()
-            .await
-            .expect("load")
-            .expect("configured");
-        assert_eq!(cfg.credentials().access_key_id, ACCESS_KEY);
-        assert_eq!(cfg.credentials().secret_access_key, SECRET_KEY);
+        config::allow_loopback_for_test(async {
+            let rotated = secrets::reencrypt().await.expect("reencrypt");
+            assert_eq!(rotated, 2);
+            let cfg = config::load_config()
+                .await
+                .expect("load")
+                .expect("configured");
+            assert_eq!(cfg.credentials().access_key_id, ACCESS_KEY);
+            assert_eq!(cfg.credentials().secret_access_key, SECRET_KEY);
+        })
+        .await;
     })
     .await;
 }
@@ -1100,6 +1129,18 @@ async fn publish_order_idempotency_and_immutable_conflict_refusal() {
                 .as_ref(),
             payload
         );
+
+        // If `.sha256` sidecar is missing while `manifest.json` exists, re-publish must NOT
+        // silently return `AlreadyPublished` (fails closed).
+        mock.state
+            .lock()
+            .expect("state")
+            .objects
+            .remove(&format!("macos/technician/{sha}/{filename}.sha256"));
+        let missing_checksum_err = publish_artifact_with_options(&s3, &req, 16, now)
+            .await
+            .expect_err("missing .sha256 must fail closed");
+        assert_eq!(missing_checksum_err.code(), IMMUTABLE_CONFLICT_CODE);
     })
     .await;
 }
@@ -1180,6 +1221,7 @@ async fn max5_pruner_preserves_pins_in_flight_grace_and_deletes_reverse_commit_o
     let tmp = tempfile::tempdir().expect("tempdir");
 
     app.scope(async || {
+        config::allow_loopback_for_test(async {
         config::configure(
             ReleaseStorageUpdate::parse(
                 json!({
@@ -1353,6 +1395,8 @@ async fn max5_pruner_preserves_pins_in_flight_grace_and_deletes_reverse_commit_o
                 .expect("kept row");
             assert!(row.pruned_at.is_none());
         }
+        })
+        .await;
     })
     .await;
 }
@@ -1432,6 +1476,7 @@ async fn local_prune_retained_preserves_adr0229_nofollow_and_runs_when_s3_unconf
             protected_sha256s: BTreeSet::new(),
             protected_operation_ids: BTreeSet::from([op_ids[0]]),
             keep_revisions_by_artifact: BTreeMap::new(),
+            allowed_artifact_keys: None,
         };
         let local_report = prune_retained(&root, &policy).expect("prune_retained");
 
@@ -1504,85 +1549,525 @@ async fn chromium_depth2_pruning_always_protects_compiled_cef_pin() {
     let tmp = tempfile::tempdir().expect("tempdir");
 
     app.scope(async || {
-        config::configure(
-            ReleaseStorageUpdate::parse(
-                json!({
-                    "endpoint": mock.endpoint.as_str(),
-                    "region": REGION,
-                    "bucket": BUCKET,
-                    "access_key_id": ACCESS_KEY,
-                    "secret_access_key": SECRET_KEY,
-                    "max_releases_per_artifact": 2
-                })
-                .to_string()
-                .as_bytes(),
+        config::allow_loopback_for_test(async {
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 2
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
             )
-            .expect("parse"),
-            None,
-            &mock.client,
-        )
-        .await
-        .expect("configure S3");
+            .await
+            .expect("configure S3");
 
-        let dest = mock.destination();
-        let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
-        let base_time = Utc
-            .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
-            .single()
-            .expect("base");
-        let prune_now = base_time + TimeDelta::hours(2);
+            let dest = mock.destination();
+            let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+            let base_time = Utc
+                .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
+                .single()
+                .expect("base");
+            let prune_now = base_time + TimeDelta::hours(2);
 
-        // Publish 4 Chromium revisions: oldest is compiled-in CEF_VERSION/CEF_PLATFORM (MUST stay
-        // pinned even outside Top-2!), next is old unpinned (MUST be pruned), newest 2 are Top-2.
-        let revisions = [
-            format!("{CEF_VERSION}/{CEF_PLATFORM}"),
-            "140.0.1-g0000001/macosarm64".to_owned(),
-            "157.0.1-g1111111/macosarm64".to_owned(),
-            "158.0.1-g2222222/macosarm64".to_owned(),
-        ];
-        for (i, rev) in revisions.iter().enumerate() {
-            let bytes = format!("PK\x03\x04cef-runtime-{i}").into_bytes();
-            let digest = sha256_hex(&bytes);
-            let file_path = tmp.path().join(format!("cef-{i}.zip"));
-            std::fs::write(&file_path, &bytes).expect("write cef");
-            let t = base_time + TimeDelta::minutes(i as i64);
-            mock.state.lock().expect("state").fixed_last_modified = Some(t);
-            let req = PublishRequest {
-                artifact_key: ArtifactKey::MacosChromium,
-                revision: rev,
-                archive_filename: CEF_ASSET_NAME,
-                archive_path: &file_path,
-                expected_sha256: &digest,
-                expected_bytes: bytes.len() as u64,
-                signing_operation_id: None,
-                metadata: Value::Null,
-            };
-            publish_artifact_with_options(&s3, &req, 64 * 1024, t)
+            // Publish 4 Chromium revisions: oldest is compiled-in CEF_VERSION/CEF_PLATFORM (MUST stay
+            // pinned even outside Top-2!), next is old unpinned (MUST be pruned), newest 2 are Top-2.
+            let revisions = [
+                format!("{CEF_VERSION}/{CEF_PLATFORM}"),
+                "140.0.1-g0000001/macosarm64".to_owned(),
+                "157.0.1-g1111111/macosarm64".to_owned(),
+                "158.0.1-g2222222/macosarm64".to_owned(),
+            ];
+            for (i, rev) in revisions.iter().enumerate() {
+                let bytes = format!("PK\x03\x04cef-runtime-{i}").into_bytes();
+                let digest = sha256_hex(&bytes);
+                let file_path = tmp.path().join(format!("cef-{i}.zip"));
+                std::fs::write(&file_path, &bytes).expect("write cef");
+                let t = base_time + TimeDelta::minutes(i as i64);
+                mock.state.lock().expect("state").fixed_last_modified = Some(t);
+                let req = PublishRequest {
+                    artifact_key: ArtifactKey::MacosChromium,
+                    revision: rev,
+                    archive_filename: CEF_ASSET_NAME,
+                    archive_path: &file_path,
+                    expected_sha256: &digest,
+                    expected_bytes: bytes.len() as u64,
+                    signing_operation_id: None,
+                    metadata: Value::Null,
+                };
+                publish_artifact_with_options(&s3, &req, 64 * 1024, t)
+                    .await
+                    .expect("publish cef");
+            }
+
+            let report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(vec![ArtifactKey::MacosChromium]),
+                    max_releases_override: Some(2),
+                    now: prune_now,
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+
+            assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+            let summary = &report.artifacts[0];
+            assert_eq!(
+                summary.pruned_s3_revisions,
+                vec!["140.0.1-g0000001/macosarm64".to_owned()]
+            );
+            assert!(summary.pinned_revisions.contains(&revisions[0]));
+            assert!(summary.kept_revisions.contains(&revisions[0]));
+            assert!(summary.kept_revisions.contains(&revisions[2]));
+            assert!(summary.kept_revisions.contains(&revisions[3]));
+        })
+        .await;
+    })
+    .await;
+}
+
+/// Helper to create a valid owner-only `0700`/`0600` retained signing directory for an app target
+/// (`agent-station` or `commander`).
+fn write_app_retained_dir(
+    root: &Path,
+    op_id: Uuid,
+    target: &str,
+    bundle_id: &str,
+    source_commit: &str,
+    archive_bytes: &[u8],
+) {
+    let dir = root.join(op_id.to_string());
+    let mut b = std::fs::DirBuilder::new();
+    b.mode(0o700);
+    b.create(&dir).expect("mkdir op dir");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let sha = sha256_hex(archive_bytes);
+    let artifact_path = dir.join("signed.zip");
+    std::fs::write(&artifact_path, archive_bytes).expect("write artifact");
+    std::fs::set_permissions(&artifact_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600");
+
+    let checksum_path = dir.join("signed.zip.sha256");
+    std::fs::write(&checksum_path, format!("{sha}  signed.zip\n")).expect("write checksum");
+    std::fs::set_permissions(&checksum_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600");
+
+    let bundle_kind = if target == "commander" {
+        "conn_gpui"
+    } else {
+        "station"
+    };
+    let binding = json!({
+        "schema_version": 1,
+        "operation_id": op_id,
+        "caller_scope": "hub",
+        "idempotency_key": format!("k-{op_id}"),
+        "fingerprint": "fp",
+        "policy": target,
+        "target": target,
+        "repository": "hardimpactdev/orbit",
+        "release_version": "0.9.0",
+        "source_commit": source_commit,
+        "input_sha256": sha,
+        "input_bytes": archive_bytes.len(),
+        "artifact_filename": "signed.zip",
+        "receipt": {
+            "bundle": bundle_kind,
+            "bundle_id": bundle_id,
+            "team_id": TRUSTED_TEAM_ID,
+            "signed_helpers": [],
+            "sha256": sha,
+            "bytes": archive_bytes.len(),
+            "output": {
+                "bucket": "orbit-out-mini",
+                "object": "sign-out-00000001"
+            }
+        },
+    });
+    let binding_path = dir.join("binding.json");
+    std::fs::write(
+        &binding_path,
+        serde_json::to_vec_pretty(&binding).expect("binding json"),
+    )
+    .expect("write binding");
+    std::fs::set_permissions(&binding_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600");
+}
+
+#[tokio::test]
+async fn fresh_gateway_with_empty_ledger_preserves_5_newest_preexisting_s3_revisions() {
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 5
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure S3");
+
+            let base_time = Utc
+                .with_ymd_and_hms(2026, 12, 17, 8, 0, 0)
+                .single()
+                .expect("base");
+            let prune_now = base_time + TimeDelta::hours(3);
+
+            // Seed 7 pre-existing S3 revisions directly in the bucket with ZERO rows in SQLite
+            // `release_publications` (simulating a fresh or restored Gateway!).
+            let mut shas = Vec::new();
+            {
+                let mut st = mock.state.lock().expect("state");
+                for idx in 1u8..=7 {
+                    let sha = commit_sha(0x90 + idx);
+                    let t = base_time + TimeDelta::minutes(i64::from(idx));
+                    for name in [
+                        "conn-commander-macos-arm64.zip",
+                        "conn-commander-macos-arm64.zip.sha256",
+                        "manifest.json",
+                    ] {
+                        let key = format!("macos/commander/{sha}/{name}");
+                        st.objects.insert(
+                            key,
+                            StoredObject {
+                                bytes: Bytes::from_static(b"preexisting"),
+                                content_type: "application/octet-stream".into(),
+                                etag: "\"etag\"".into(),
+                                last_modified: t,
+                            },
+                        );
+                    }
+                    shas.push(sha);
+                }
+            }
+
+            let report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(vec![ArtifactKey::MacosCommander]),
+                    now: prune_now,
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+
+            assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+            let summary = &report.artifacts[0];
+            // Only the 2 oldest (shas[0], shas[1]) may be pruned; the 5 newest (shas[2..7]) MUST survive!
+            let mut pruned = summary.pruned_s3_revisions.clone();
+            pruned.sort();
+            let mut expected_pruned = vec![shas[0].clone(), shas[1].clone()];
+            expected_pruned.sort();
+            assert_eq!(pruned, expected_pruned);
+
+            let remaining_keys: Vec<String> = mock
+                .state
+                .lock()
+                .expect("state")
+                .objects
+                .keys()
+                .cloned()
+                .collect();
+            for kept in &shas[2..] {
+                assert!(
+                    remaining_keys
+                        .iter()
+                        .any(|k| k.starts_with(&format!("macos/commander/{kept}/"))),
+                    "pre-existing S3 revision {kept} must be preserved"
+                );
+            }
+            for gone in &shas[..2] {
+                assert!(
+                    !remaining_keys
+                        .iter()
+                        .any(|k| k.starts_with(&format!("macos/commander/{gone}/"))),
+                    "oldest S3 revision {gone} should be pruned"
+                );
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pruner_fails_closed_on_db_pin_publication_and_config_read_errors() {
+    let mock = MockS3::start().await;
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("macos-signing-retained");
+    let mut b = std::fs::DirBuilder::new();
+    b.mode(0o700);
+    b.create(&root).expect("create root");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    // Seed 7 old local retained directories.
+    let mut local_ops = Vec::new();
+    for idx in 1u8..=7 {
+        let op_id = Uuid::new_v4();
+        let sha = commit_sha(0x30 + idx);
+        write_retained_dir(&root, op_id, &sha, &gzip_fixture(&format!("fc-{idx}")));
+        local_ops.push(op_id);
+    }
+    // Seed 7 old S3 revisions.
+    let base_time = Utc
+        .with_ymd_and_hms(2026, 12, 17, 8, 0, 0)
+        .single()
+        .expect("base");
+    let prune_now = base_time + TimeDelta::hours(3);
+    {
+        let mut st = mock.state.lock().expect("state");
+        for idx in 1u8..=7 {
+            let sha = commit_sha(0x30 + idx);
+            let key = format!("macos/technician/{sha}/manifest.json");
+            st.objects.insert(
+                key,
+                StoredObject {
+                    bytes: Bytes::from_static(b"{}"),
+                    content_type: "application/json".into(),
+                    etag: "\"e\"".into(),
+                    last_modified: base_time + TimeDelta::minutes(i64::from(idx)),
+                },
+            );
+        }
+    }
+
+    // Case A: Pin query failure (`DROP TABLE tools`) -> aborts ALL S3 & local deletions!
+    let app_a = test_app_in_memory();
+    app_a
+        .scope(async || {
+            config::allow_loopback_for_test(async {
+                config::configure(
+                    ReleaseStorageUpdate::parse(
+                        json!({
+                            "endpoint": mock.endpoint.as_str(),
+                            "region": REGION,
+                            "bucket": BUCKET,
+                            "access_key_id": ACCESS_KEY,
+                            "secret_access_key": SECRET_KEY,
+                            "max_releases_per_artifact": 2
+                        })
+                        .to_string()
+                        .as_bytes(),
+                    )
+                    .expect("parse"),
+                    None,
+                    &mock.client,
+                )
                 .await
-                .expect("publish cef");
+                .expect("configure");
+                db::sql("DROP TABLE tools")
+                    .expect("sql")
+                    .statement()
+                    .await
+                    .expect("drop tools");
+
+                let report = run_prune(
+                    Some(&mock.client),
+                    &PruneOptions {
+                        local_storage_root: Some(&root),
+                        artifact_keys: Some(vec![ArtifactKey::MacosTechnician]),
+                        now: prune_now,
+                        ..PruneOptions::default()
+                    },
+                )
+                .await;
+                assert!(!report.errors.is_empty(), "expected pin query error");
+                assert!(
+                    report.pruned_local_dirs.is_empty(),
+                    "must not prune local dirs"
+                );
+                assert!(report.artifacts.is_empty(), "must abort before S3 prune");
+                assert_eq!(mock.state.lock().expect("state").objects.len(), 7);
+                assert!(
+                    local_ops
+                        .iter()
+                        .all(|id| root.join(id.to_string()).exists())
+                );
+            })
+            .await;
+        })
+        .await;
+
+    // Case B: `list_active_publications` failure (`DROP TABLE release_publications`) -> skips that
+    // artifact key completely (zero S3 deletes, zero local deletes)!
+    let app_b = test_app_in_memory();
+    app_b
+        .scope(async || {
+            config::allow_loopback_for_test(async {
+                config::configure(
+                    ReleaseStorageUpdate::parse(
+                        json!({
+                            "endpoint": mock.endpoint.as_str(),
+                            "region": REGION,
+                            "bucket": BUCKET,
+                            "access_key_id": ACCESS_KEY,
+                            "secret_access_key": SECRET_KEY,
+                            "max_releases_per_artifact": 2
+                        })
+                        .to_string()
+                        .as_bytes(),
+                    )
+                    .expect("parse"),
+                    None,
+                    &mock.client,
+                )
+                .await
+                .expect("configure");
+                db::sql("DROP TABLE release_publications")
+                    .expect("sql")
+                    .statement()
+                    .await
+                    .expect("drop release_publications");
+
+                let report = run_prune(
+                    Some(&mock.client),
+                    &PruneOptions {
+                        local_storage_root: Some(&root),
+                        artifact_keys: Some(vec![ArtifactKey::MacosTechnician]),
+                        now: prune_now,
+                        ..PruneOptions::default()
+                    },
+                )
+                .await;
+                assert!(
+                    !report.errors.is_empty(),
+                    "expected publication query error"
+                );
+                assert!(
+                    report.pruned_local_dirs.is_empty(),
+                    "must not prune local dirs"
+                );
+                assert_eq!(mock.state.lock().expect("state").objects.len(), 7);
+                assert!(
+                    local_ops
+                        .iter()
+                        .all(|id| root.join(id.to_string()).exists())
+                );
+            })
+            .await;
+        })
+        .await;
+
+    // Case C: `load_config` failure (corrupt ciphertext in `release_artifact_storage`) -> aborts
+    // fail-closed without touching local disk!
+    let app_c = test_app_in_memory();
+    app_c
+        .scope(async || {
+            db::sql(
+                "INSERT INTO release_artifact_storage
+                    (id, endpoint, region, bucket, access_key_id, secret_access_key_ciphertext,
+                     max_releases_per_artifact, updated_at)
+                 VALUES (1, 'https://s3.nl-ams1.upcloudobjects.com', 'nl-ams1', 'orbit-releases',
+                         'not-valid-ciphertext', 'not-valid-ciphertext', 5, '2026-12-17T00:00:00Z')",
+            )
+            .expect("sql")
+            .statement()
+            .await
+            .expect("corrupt config row");
+
+            let report = run_prune(
+                None,
+                &PruneOptions {
+                    local_storage_root: Some(&root),
+                    now: prune_now,
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+            assert!(!report.errors.is_empty(), "expected load_config error");
+            assert!(report.pruned_local_dirs.is_empty(), "must fail closed on local disk");
+            assert!(local_ops.iter().all(|id| root.join(id.to_string()).exists()));
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn scoped_local_prune_for_commander_never_touches_station_directories() {
+    let app = test_app_in_memory();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("macos-signing-retained");
+    let mut b = std::fs::DirBuilder::new();
+    b.mode(0o700);
+    b.create(&root).expect("create root");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    app.scope(async || {
+        let mut commander_ops = Vec::new();
+        let mut station_ops = Vec::new();
+        for idx in 1u8..=7 {
+            let cmd_op = Uuid::new_v4();
+            write_app_retained_dir(
+                &root,
+                cmd_op,
+                "commander",
+                "com.nckrtl.conn",
+                &commit_sha(0x10 + idx),
+                format!("PK\x03\x04commander-{idx}").as_bytes(),
+            );
+            commander_ops.push(cmd_op);
+
+            let sta_op = Uuid::new_v4();
+            write_app_retained_dir(
+                &root,
+                sta_op,
+                "agent-station",
+                "com.nckrtl.conn-server",
+                &commit_sha(0x20 + idx),
+                format!("PK\x03\x04station-{idx}").as_bytes(),
+            );
+            station_ops.push(sta_op);
         }
 
+        let future_now = Utc::now() + TimeDelta::hours(1);
         let report = run_prune(
-            Some(&mock.client),
+            None,
             &PruneOptions {
-                artifact_keys: Some(vec![ArtifactKey::MacosChromium]),
-                max_releases_override: Some(2),
-                now: prune_now,
+                local_storage_root: Some(&root),
+                artifact_keys: Some(vec![ArtifactKey::MacosCommander]),
+                now: future_now,
                 ..PruneOptions::default()
             },
         )
         .await;
 
         assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
-        let summary = &report.artifacts[0];
-        assert_eq!(
-            summary.pruned_s3_revisions,
-            vec!["140.0.1-g0000001/macosarm64".to_owned()]
-        );
-        assert!(summary.pinned_revisions.contains(&revisions[0]));
-        assert!(summary.kept_revisions.contains(&revisions[0]));
-        assert!(summary.kept_revisions.contains(&revisions[2]));
-        assert!(summary.kept_revisions.contains(&revisions[3]));
+        // Exactly 2 old commander dirs pruned (5 remain), and ALL 7 station dirs MUST remain untouched!
+        assert_eq!(report.pruned_local_dirs.len(), 2);
+        let remaining_commander = commander_ops
+            .iter()
+            .filter(|id| root.join(id.to_string()).exists())
+            .count();
+        assert_eq!(remaining_commander, 5);
+        for sta_op in &station_ops {
+            assert!(
+                root.join(sta_op.to_string()).exists(),
+                "station dir {sta_op} must NOT be touched by commander-scoped prune"
+            );
+        }
     })
     .await;
 }

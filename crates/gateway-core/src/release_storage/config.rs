@@ -6,7 +6,7 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
-use url::Url;
+use url::{Host, Url};
 
 use crate::api::constant_time_eq;
 use crate::db::{self, Encrypted, opt_time, time, ts};
@@ -171,12 +171,40 @@ impl ReleaseStorageUpdate {
     }
 }
 
-/// Strict HTTPS origin validator (no userinfo, path, query, fragment, or port 0).
+#[cfg(test)]
+tokio::task_local! {
+    static ALLOW_LOOPBACK_ENDPOINT: bool;
+}
+
+/// Test-only scope permitting `https://127.0.0.1:<port>` for local MockS3 HTTPS fixtures.
+#[cfg(test)]
+pub(crate) async fn allow_loopback_for_test<F: std::future::Future>(fut: F) -> F::Output {
+    ALLOW_LOOPBACK_ENDPOINT.scope(true, fut).await
+}
+
+fn loopback_endpoint_allowed() -> bool {
+    #[cfg(test)]
+    {
+        ALLOW_LOOPBACK_ENDPOINT.try_with(|v| *v).unwrap_or(false)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+/// Strict HTTPS origin validator (no userinfo, path, query, fragment, port 0, IP literals,
+/// single-label hosts, or private/local hostnames such as `localhost`, `.localhost`, `.local`,
+/// `.internal`, and `.home.arpa`).
 pub fn validate_https_origin(value: &str) -> Result<Url, ConfigError> {
+    validate_https_origin_inner(value, false)
+}
+
+fn validate_https_origin_inner(value: &str, allow_loopback: bool) -> Result<Url, ConfigError> {
     let error = || {
         ConfigError::validation(
             "endpoint",
-            "Use an HTTPS origin without userinfo, path, query, or fragment.",
+            "Use a public HTTPS origin without userinfo, path, query, fragment, IP literal, or local/internal hostname.",
         )
     };
     let authority = value.strip_prefix("https://").ok_or_else(error)?;
@@ -192,10 +220,59 @@ pub fn validate_https_origin(value: &str) -> Result<Url, ConfigError> {
         return Err(error());
     }
     let url = Url::parse(value).map_err(|_| error())?;
-    if url.host().is_none() || url.port() == Some(0) {
+    if url.port() == Some(0) {
         return Err(error());
     }
+    match url.host() {
+        Some(Host::Domain(raw_domain)) => {
+            if !is_public_hostname(raw_domain) {
+                return Err(error());
+            }
+        }
+        Some(Host::Ipv4(ip)) if allow_loopback && ip.is_loopback() => {}
+        Some(Host::Ipv6(ip)) if allow_loopback && ip.is_loopback() => {}
+        _ => return Err(error()),
+    }
     Ok(url)
+}
+
+fn is_public_hostname(raw_domain: &str) -> bool {
+    let domain = raw_domain.to_ascii_lowercase();
+    if domain.is_empty()
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || !domain.contains('.')
+    {
+        return false;
+    }
+    if domain == "localhost"
+        || domain.ends_with(".localhost")
+        || domain.ends_with(".local")
+        || domain.ends_with(".internal")
+        || domain.ends_with(".home.arpa")
+    {
+        return false;
+    }
+    let labels: Vec<&str> = domain.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+    }
+    // Reject all-numeric / hex / octal IPv4 shorthands (e.g. `0177.0.0.1`, `127.1`, `0x7f.1`):
+    // every real public DNS TLD contains at least one ASCII letter (or punycode `xn--...`).
+    let tld = labels[labels.len() - 1];
+    tld.bytes().any(|b| b.is_ascii_lowercase())
 }
 
 /// Validates an S3 bucket name against AWS/UpCloud naming rules (rejecting IP literals, uppercase,
@@ -239,9 +316,10 @@ pub async fn load_config() -> Result<Option<ReleaseStorageConfig>, ConfigError> 
     let endpoint_raw: String = row
         .try_get(0)
         .map_err(|_| ConfigError::Database("Invalid release storage endpoint column.".into()))?;
-    let endpoint = validate_https_origin(&endpoint_raw).map_err(|_| {
-        ConfigError::Unavailable("Stored release storage endpoint is invalid.".into())
-    })?;
+    let endpoint = validate_https_origin_inner(&endpoint_raw, loopback_endpoint_allowed())
+        .map_err(|_| {
+            ConfigError::Unavailable("Stored release storage endpoint is invalid.".into())
+        })?;
     let region: String = row
         .try_get(1)
         .map_err(|_| ConfigError::Database("Invalid release storage region column.".into()))?;
@@ -363,7 +441,7 @@ pub async fn configure(
     let region = required_setting(input.region.take(), saved.region.as_deref(), "region")?;
     let bucket = required_setting(input.bucket.take(), saved.bucket.as_deref(), "bucket")?;
 
-    let endpoint = validate_https_origin(&endpoint_str)?;
+    let endpoint = validate_https_origin_inner(&endpoint_str, loopback_endpoint_allowed())?;
     if !(1..=MAX_REGION).contains(&region.len()) || !region.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(ConfigError::validation(
             "region",

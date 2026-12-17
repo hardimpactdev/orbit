@@ -150,6 +150,27 @@ mod tests {
                 "secret_access_key": "s"
             }),
             json!({
+                "endpoint": "https://127.0.0.1",
+                "region": "nl-ams1",
+                "bucket": "orbit-releases",
+                "access_key_id": "k",
+                "secret_access_key": "s"
+            }),
+            json!({
+                "endpoint": "https://169.254.169.254",
+                "region": "nl-ams1",
+                "bucket": "orbit-releases",
+                "access_key_id": "k",
+                "secret_access_key": "s"
+            }),
+            json!({
+                "endpoint": "https://s3.internal",
+                "region": "nl-ams1",
+                "bucket": "orbit-releases",
+                "access_key_id": "k",
+                "secret_access_key": "s"
+            }),
+            json!({
                 "endpoint": "https://s3.nl-ams1.upcloudobjects.com",
                 "region": "nl-ams1",
                 "bucket": "INVALID_BUCKET",

@@ -1103,6 +1103,9 @@ pub struct LocalPrunePolicy {
     pub protected_operation_ids: BTreeSet<Uuid>,
     /// Pre-computed `Keep Set K = P ∪ Top-N` from `release_publications` per `artifact_key`.
     pub keep_revisions_by_artifact: BTreeMap<String, BTreeSet<String>>,
+    /// Optional allowlist of `artifact_key`s permitted to be pruned during this pass. When `Some`,
+    /// retained entries belonging to any other `artifact_key` are kept untouched.
+    pub allowed_artifact_keys: Option<BTreeSet<String>>,
 }
 
 /// Summary of one [`prune_retained`] run on Hub local retained signing storage.
@@ -1249,6 +1252,12 @@ pub fn prune_retained(
             .unwrap_or(policy.now);
 
         let artifact_key = binding.artifact_key().to_owned();
+        if let Some(allowed) = &policy.allowed_artifact_keys
+            && !allowed.contains(&artifact_key)
+        {
+            report.kept_dirs += 1;
+            continue;
+        }
         let revision = binding.retention_revision();
         let archive_sha256 = binding.receipt_sha256().as_str().to_owned();
         by_artifact
@@ -1404,9 +1413,14 @@ fn read_dir_entries(dir_fd: BorrowedFd<'_>) -> io::Result<Vec<String>> {
 
     let mut names = Vec::new();
     loop {
+        clear_errno();
         // SAFETY: `guard.0` is a valid `DIR*` exclusively owned by `guard`.
         let entry = unsafe { libc::readdir(guard.0) };
         if entry.is_null() {
+            let err = current_errno();
+            if err != 0 {
+                return Err(io::Error::from_raw_os_error(err));
+            }
             break;
         }
         // SAFETY: `entry` is non-null and `d_name` is a NUL-terminated C string within `dirent`.
@@ -1416,6 +1430,30 @@ fn read_dir_entries(dir_fd: BorrowedFd<'_>) -> io::Result<Vec<String>> {
         }
     }
     Ok(names)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `__error` returns the thread-local errno pointer and has no preconditions.
+    unsafe { libc::__error() }
+}
+
+#[cfg(target_os = "linux")]
+fn errno_ptr() -> *mut libc::c_int {
+    // SAFETY: `__errno_location` returns the thread-local errno pointer and has no preconditions.
+    unsafe { libc::__errno_location() }
+}
+
+fn clear_errno() {
+    // SAFETY: `errno_ptr()` returns a valid writable thread-local `c_int` pointer.
+    unsafe {
+        *errno_ptr() = 0;
+    }
+}
+
+fn current_errno() -> libc::c_int {
+    // SAFETY: `errno_ptr()` returns a valid readable thread-local `c_int` pointer.
+    unsafe { *errno_ptr() }
 }
 
 fn stat_mtime(st: &libc::stat) -> DateTime<Utc> {
