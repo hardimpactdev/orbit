@@ -11,6 +11,8 @@ use tokio::net::TcpListener;
 
 use crate::live::RT;
 
+mod diagrams;
+
 use super::{
     center_by_label, click_row, kitchen_sink_shell, kitchen_sink_thread, labelled,
     linked_mini_shell, mount_app, mount_app_with_server, press,

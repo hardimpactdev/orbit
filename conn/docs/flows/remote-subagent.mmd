@@ -14,17 +14,12 @@ sequenceDiagram
   %%> Request:
   %%> - Parent agent calls `delegate_task` on its local `/mcp` server with `target.environmentId` naming another machine or Orbit container
   %%> - `conn-mcp` verifies the caller is a live thread (sub-agents inherit narrowed permission caps so a remote child can never exceed parent modes)
-  alt Stored manual link in peer-links.json
-    Note over Local: Reuse stored link token<br/>PeerLinks session pool (max 64)
-    %%> Manual link path:
-    %%> - Environments paired via `conn-server environment link-orbit` or Settings -> Connections reuse their persisted peer bearer in `peer-links.json`
-  else Orbit-linked environment (no manual card)
-    Local->>Orbit: Resolve held session<br/>GET /environments/{id}/session
-    %%> Zero-card handoff:
-    %%> - `orbit_link.rs` calls Orbit Gateway over WireGuard HTTPS (no bearer; OS/Orbit CA via `rustls-platform-verifier`)
-    %%> - Caches the returned `ConnHeldSession` in memory (max 256 held sessions, refreshed 60s before expiry); bearer never touches disk or logs
-    Orbit-->>Local: Target URL & held bearer<br/>ConnHeldSession
-  end
+  Local->>Orbit: Resolve held session<br/>GET /environments/{id}/session
+  %%> Zero-card handoff:
+  %%> - `orbit_link.rs` calls Orbit Gateway over WireGuard HTTPS (no bearer; OS/Orbit CA via `rustls-platform-verifier`)
+  %%> - Caches the returned `ConnHeldSession` in memory (max 256 held sessions, refreshed 60s before expiry); bearer never touches disk or logs
+  %%> - Orbit authorizes the call. Old peer links in `peer-links.json` are ignored (peer-link pairing was retired in 2B-7)
+  Orbit-->>Local: Target URL & held bearer<br/>ConnHeldSession
   Local->>Remote: Launch remote child thread<br/>/mcp · delegate_task_launch (delegatedFrom)
   %%> What it does:
   %%> - Forwards `delegate_task_launch` over the peer MCP session carrying `delegatedFrom` metadata so the remote server marks the thread as this parent's child

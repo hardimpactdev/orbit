@@ -707,6 +707,11 @@ impl Render for ConnApp {
         }) {
             self.close_image_viewer(false, window, cx);
         }
+        if self.diagram_viewer.as_ref().is_some_and(|viewer| {
+            viewer.read(cx).thread_id() != self.layout.selected_thread_id.as_deref()
+        }) {
+            self.close_diagram_viewer(false, window, cx);
+        }
         self.sync_thread_menu_focus(window, cx);
         self.sync_undo_notice_focus(window, cx);
         if self.layout.right_panel_open
@@ -728,6 +733,10 @@ impl Render for ConnApp {
                         return;
                     }
                     if app.handle_image_viewer_key(event, window, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if app.handle_diagram_viewer_key(event, window, cx) {
                         cx.stop_propagation();
                         return;
                     }
@@ -994,6 +1003,9 @@ impl Render for ConnApp {
         }
         if let Some(viewer) = &self.image_viewer {
             overlays.push(crate::chat::image_viewer::render_overlay(viewer).into_any_element());
+        }
+        if let Some(viewer) = &self.diagram_viewer {
+            overlays.push(crate::chat::diagram_viewer::render_overlay(viewer).into_any_element());
         }
         if let Some(modal) = &self.settings_modal {
             overlays.push(crate::settings::render_overlay(modal).into_any_element());

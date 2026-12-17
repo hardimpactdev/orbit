@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod chat_mermaid;
 mod definition;
 mod diagram_annotations;
 pub mod editor_settings;

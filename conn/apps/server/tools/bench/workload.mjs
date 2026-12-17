@@ -1,19 +1,18 @@
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 
-export async function pair(origin, output) {
-  const credential = output.match(/^pairingUrl: .*#token=(\S+)$/m)?.[1];
-  if (!credential) throw new Error("server did not offer a pairing credential");
-  const response = await fetch(origin + "/oauth/token", {
-    method: "POST",
-    body: new URLSearchParams({
-      grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-      subject_token: credential,
-      subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap",
-      requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
-    }),
-  });
-  const token = (await response.json()).access_token;
-  if (!response.ok || typeof token !== "string") throw new Error(`pairing failed (HTTP ${response.status})`);
+/**
+ * A bearer token for a server, issued the supported way: `conn-server auth session issue
+ * --token-only` on the server's own state folder. The server prints no pairing URL at start, so
+ * a fixture never reads one. `env` is the sealed environment the fixture runs the server with.
+ */
+export function sessionToken(binary, stateDir, env, label = "Bench") {
+  const token = execFileSync(
+    binary,
+    ["auth", "session", "issue", "--label", label, "--token-only", "--state-dir", stateDir],
+    { env, encoding: "utf8" },
+  ).trim();
+  if (token.length < 20 || /\s/.test(token)) throw new Error("auth session issue gave no bearer token");
   return token;
 }
 

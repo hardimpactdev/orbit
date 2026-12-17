@@ -192,6 +192,9 @@ impl ConnApp {
         if let Some(viewer) = &self.image_viewer {
             viewer.update(cx, |v, cx| v.set_tokens(tokens.clone(), cx));
         }
+        if let Some(viewer) = &self.diagram_viewer {
+            viewer.update(cx, |v, cx| v.set_tokens(tokens.clone(), cx));
+        }
         self.tokens = tokens;
         cx.notify();
     }
