@@ -246,6 +246,14 @@ pub trait Extension: Send + Sync + 'static {
         Box::pin(async { Ok(()) })
     }
 
+    /// The typed signal that Linux `app-dev` node `node`'s agent is back: the node came online, or its online agent now
+    /// runs another version (it was updated). Sent once per such change, never on a timer. An order the agent refused
+    /// or missed while it was offline, old or restarting may now succeed. The Gateway waits for the hook in a background
+    /// task, so it may wait for the extension's own locks.
+    fn node_agent_returned<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// The typed signal that copy admission for `project`'s default may have reopened, sent after the change
     /// commits: the default's create or deploy ended, its automatic deployment's public tick result changed, or its
     /// automatic deployment policy changed. It is only an invalidation: core clone admission still decides, and keeps

@@ -556,3 +556,82 @@ async fn an_interactive_linux_task_never_parks_also_after_finish_and_publication
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(sleeps(&fake), 0);
 }
+
+#[laravel::test(app = app)]
+async fn a_task_another_step_holds_at_gateway_start_still_parks_once_it_is_let_go(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("awake").await;
+    // A GitHub delivery the Gateway's start catches up on holds the task while the startup pass runs.
+    fake.busy.lock().unwrap().push(group.id.to_string());
+    reconcile(&fake.host()).await.unwrap();
+    fake.busy.lock().unwrap().clear();
+    parked(&fake).await;
+    assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
+}
+
+#[laravel::test(app = app)]
+async fn a_node_whose_agent_comes_back_parks_its_waiting_tasks_once(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("awake").await;
+    // The agent refused the freeze-only sleep while it was old.
+    *fake.sleep_refusal.lock().unwrap() = Some("action.unknown");
+    assert!(!consider(&fake, group.id).await);
+    assert_eq!(fake.power(), "awake");
+
+    // Another node's agent coming back changes nothing here.
+    *fake.sleep_refusal.lock().unwrap() = None;
+    park_on_node(&*fake.host(), "other").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(sleeps(&fake), 1);
+
+    // The task instance's node runs the new agent: the waiting task parks.
+    park_on_node(&*fake.host(), "dev").await.unwrap();
+    parked(&fake).await;
+    assert_eq!(sleeps(&fake), 2);
+}
+
+#[laravel::test(app = app)]
+async fn a_flapping_agent_starts_no_second_sleep_while_one_runs(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let fake = fake("awake").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.sleep_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    park_on_node(&*fake.host(), "dev").await.unwrap();
+    for _ in 0..400 {
+        if sleeps(&fake) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // The agent drops off and comes back while the node still freezes the task instance.
+    park_on_node(&*fake.host(), "dev").await.unwrap();
+    park_on_node(&*fake.host(), "dev").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(sleeps(&fake), 1);
+    gate.notify_one();
+    parked(&fake).await;
+    assert_eq!(sleeps(&fake), 1);
+}
+
+#[laravel::test(app = app)]
+async fn an_agent_coming_back_parks_no_task_that_must_stay_awake(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::AgentQuestion,
+        Some("The agent asked."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("awake").await;
+    park_on_node(&*fake.host(), "dev").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(sleeps(&fake), 0);
+}

@@ -52,6 +52,8 @@ struct Fake {
     /// How many task locks are held now, and whether one was held while a freeze-only sleep ran on the node.
     task_locks: Arc<std::sync::atomic::AtomicUsize>,
     locked_during_sleep: Mutex<bool>,
+    /// Lock keys another request holds now: `try_lock` refuses them, as the Gateway does.
+    busy: Mutex<Vec<String>>,
     calls: Mutex<Vec<&'static str>>,
     /// The prompt of each agent turn sent, in order.
     prompts: Mutex<Vec<String>>,
@@ -671,7 +673,13 @@ impl Host for Fake {
         })
     }
 
-    fn try_lock(&self, _extension: &'static str, _key: &str) -> HostResult<HostLock> {
+    fn try_lock(&self, _extension: &'static str, key: &str) -> HostResult<HostLock> {
+        if self.busy.lock().unwrap().iter().any(|busy| busy == key) {
+            return Err(Refusal::conflict(
+                "extension.busy",
+                "Another request holds this extension resource.",
+            ));
+        }
         Ok(HostLock::new(()))
     }
 

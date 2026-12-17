@@ -642,6 +642,212 @@ async fn linux_task_parked_task_instance_frees_its_slot_for_a_queued_start(app: 
     assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
 }
 
+/// Whether the node agent of [`linux_updating_agent_app`] already runs the release with the freeze-only sleep.
+static AGENT_UPDATED: AtomicBool = AtomicBool::new(false);
+
+/// A Linux node whose agent refuses `instance.sleep_frozen` as an unknown action until [`AGENT_UPDATED`], as an agent
+/// still on the release before it does.
+fn linux_updating_agent_app() -> Application {
+    crate::app::testing_with(|state| {
+        state.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
+        let agent = Agent::new(|kind, params| match kind {
+            action::INSTANCE_SLEEP_FROZEN if !AGENT_UPDATED.load(Ordering::SeqCst) => {
+                Err(ActionError::from(format!("unknown action kind: {kind}"))
+                    .with_code("action.unknown"))
+            }
+            action::INSTANCE_SLEEP_FROZEN => Ok(json!({"sleep": "frozen", "plan": "ready"})),
+            action::INSTANCE_CREATE => {
+                let id = params["instance_id"].as_i64().unwrap();
+                Ok(json!({
+                    "container": format!("instance-{id}"), "address": "10.253.0.41", "branch": params["branch"],
+                    "commit": C1, "conn": {"environment_id": format!("env-{id}")}, "started": [], "phases": {},
+                }))
+            }
+            action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => Ok(json!({"installed": []})),
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Binds a published task that only waits on its pull request to task instance `instance`.
+async fn waiting_task(project: i64, instance: i64) -> i64 {
+    let head = "0123456789abcdef0123456789abcdef01234567";
+    let now = db::ts(Utc::now());
+    let task: i64 = db::sql(
+        "INSERT INTO tasks (project_id, title, brief, status, pr_mode, created_at, updated_at)
+         VALUES (?1, 'waiting', 'waiting', 'waiting_for_review', 'pr_when_done', ?2, ?2) RETURNING id",
+    )
+    .unwrap()
+    .bind(project)
+    .bind(&now)
+    .scalar()
+    .await
+    .unwrap()
+    .unwrap();
+    let name = idb::get(instance).await.unwrap().unwrap().name;
+    db::sql("INSERT INTO task_instances (task_id, name, instance_id) VALUES (?1, ?2, ?3)")
+        .unwrap()
+        .bind(task)
+        .bind(name)
+        .bind(instance)
+        .statement()
+        .await
+        .unwrap();
+    let state = json!({
+        "work": task,
+        "orchestration": {"implementer_agent": "per_subtask", "reviewer_agent": "per_task_group"},
+        "checked_mode": "pr_when_done",
+        "step": {"Approved": head},
+    });
+    db::sql("INSERT INTO task_workflows (task_id, state) VALUES (?1, ?2)")
+        .unwrap()
+        .bind(task)
+        .bind(state.to_string())
+        .statement()
+        .await
+        .unwrap();
+    let pull = json!({"number": 7, "url": "https://github.com/acme/shop/pull/7", "commit": head});
+    db::sql(
+        "INSERT INTO task_publications (task_id, pull_request, published_at) VALUES (?1, ?2, ?3)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(pull.to_string())
+    .bind(&now)
+    .statement()
+    .await
+    .unwrap();
+    task
+}
+
+/// The deploy order of a release: the Gateway restarts first and its startup pass meets the node's old agent, which
+/// refuses the freeze-only sleep; the waiting task stays awake on its slot. When the node's agent comes back on the new
+/// release, the waiting task parks, and the start queued for its slot is admitted.
+#[laravel::test(app = linux_updating_agent_app)]
+async fn linux_task_waiting_task_parks_when_its_nodes_agent_comes_back_and_a_queued_start_is_admitted(
+    app: Application,
+) {
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    let default_id = add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+    let copy = add_active_task_copy(project, default_id, "beast", "waiting-task").await;
+    waiting_task(project, copy).await;
+    let waiter = todo_task(&s, project).await;
+    let op = begin_start(&app, &s, &waiter).await;
+    assert_eq!(
+        op.result.as_ref().unwrap()["waiting"]["code"],
+        INSTANCE_TASK_CAPACITY_REACHED
+    );
+    let agent = s.bus.agent().unwrap();
+    let sleeps = || {
+        agent
+            .runs()
+            .iter()
+            .filter(|run| run.kind == action::INSTANCE_SLEEP_FROZEN)
+            .count()
+    };
+    let settle_sleeps = async |count: usize| {
+        for _ in 0..400 {
+            if sleeps() == count
+                && db::latest_instance_operation(copy, crate::operations::power::SLEEP)
+                    .await
+                    .unwrap()
+                    .is_some_and(|op| op.status != db::Status::Running)
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("expected {count} freeze-only sleeps, saw {}", sleeps());
+    };
+
+    // The Gateway's startup pass: the old agent refuses, and the task stays awake on its slot.
+    crate::extensions::reconcile_runtime("tasks").await;
+    settle_sleeps(1).await;
+    assert_eq!(idb::get(copy).await.unwrap().unwrap().power, "awake");
+    settle_linux_wakeups().await;
+    assert!(task_copy(project, &waiter).await.is_none());
+
+    // The rollout reaches the node: its online agent reports the new release.
+    AGENT_UPDATED.store(true, Ordering::SeqCst);
+    let mut beat = orbit_gateway_core::presence::test_beat("beast");
+    beat.version = "0.2.0".into();
+    beat.seal_key = agent.seal_key("beast");
+    let now = Utc::now();
+    orbit_gateway_core::presence::take_put(
+        &s,
+        "beast",
+        &serde_json::to_vec(&beat).unwrap(),
+        now,
+        now,
+    )
+    .await
+    .expect("the heartbeat is taken");
+    settle_linux_wakeups().await;
+    settle_sleeps(2).await;
+    assert_eq!(idb::get(copy).await.unwrap().unwrap().power, "asleep");
+    settle_linux_wakeups().await;
+    let admitted = wait_task_copy(project, &waiter).await;
+    assert_eq!(admitted.node, "beast");
+    let created = wait_create_for(&s, admitted.id).await;
+    assert_eq!(created["status"], "succeeded", "{created}");
+
+    // The same agent version again is no event: nothing else is tried.
+    orbit_gateway_core::presence::take_put(
+        &s,
+        "beast",
+        &serde_json::to_vec(&beat).unwrap(),
+        now,
+        now,
+    )
+    .await
+    .expect("the heartbeat is taken");
+    settle_linux_wakeups().await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(sleeps(), 2);
+}
+
+/// A node whose agent is offline at the Gateway's start: the startup pass's sleep fails on the offline node, and the
+/// waiting task parks once the node comes online.
+#[laravel::test(app = linux_app)]
+async fn linux_task_waiting_task_parks_when_its_offline_node_comes_online(app: Application) {
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), false).await;
+    let default_id = add_default(project, "beast").await;
+    let copy = add_active_task_copy(project, default_id, "beast", "waiting-task").await;
+    waiting_task(project, copy).await;
+
+    crate::extensions::reconcile_runtime("tasks").await;
+    let failed = loop {
+        if let Some(op) = db::latest_instance_operation(copy, crate::operations::power::SLEEP)
+            .await
+            .unwrap()
+            && op.status != db::Status::Running
+        {
+            break op;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert_eq!(failed.status, db::Status::Failed);
+    assert_eq!(idb::get(copy).await.unwrap().unwrap().power, "awake");
+
+    assert!(
+        crate::presence::test_come_online(&s, "beast", Utc::now())
+            .await
+            .unwrap()
+    );
+    settle_linux_wakeups().await;
+    for _ in 0..400 {
+        if idb::get(copy).await.unwrap().unwrap().power == "asleep" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(idb::get(copy).await.unwrap().unwrap().power, "asleep");
+}
+
 /// Verifies every event-driven Linux FIFO wakeup (zero timers):
 /// 1. Destroy commit (post-`idb::delete`),
 /// 2. Sleep commit (`awake -> asleep`),
