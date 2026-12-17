@@ -3768,7 +3768,10 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
         .expect("lookup succeeds")
         .expect("confirmed retained Darwin Technician found");
     assert_eq!(found.operation_id(), retained.signed.operation.id);
-    assert_eq!(found.policy().id, "darwin-technician");
+    assert_eq!(found.policy_id(), "darwin-technician");
+    assert!(!found.is_app_bundle());
+    assert_eq!(found.release_source(), "orbit-agent");
+    assert_eq!(found.content_type(), "application/gzip");
     assert_eq!(found.repository(), APPROVED_REPOSITORY);
     assert_eq!(found.source_commit(), SAMPLE_COMMIT);
 
@@ -3782,7 +3785,7 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
     assert_ne!(found.archive_sha256(), found.binary_sha256());
 
     // Static policy binds team, identifier, binary name, certificate class, OIDs, and DR.
-    let policy = found.policy();
+    let policy = found.binary_policy().expect("legacy binary policy");
     assert_eq!(policy.binary, ApprovedBinary::DarwinTechnician);
     assert_eq!(policy.binary_name(), "orbit-agent");
     assert_eq!(policy.identifier(), "dev.hardimpact.orbit-agent");

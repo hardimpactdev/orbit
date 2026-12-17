@@ -661,6 +661,28 @@ class SelectionTests(unittest.TestCase):
                 },
             ),
             (
+                "apps/macos/Resources/Orbit.icns",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_sign_orbit": True,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
+                "scripts/package-orbit-agent-app.sh",
+                {
+                    "apple_sign_station": False,
+                    "apple_sign_technician": True,
+                    "apple_sign_commander": False,
+                    "apple_sign_orbit": False,
+                    "apple_deliver_polar": False,
+                    "apple_deliver_chromium": False,
+                },
+            ),
+            (
                 "apps/macos/Tests/OrbitCoreTests/ModelsTests.swift",
                 {
                     "apple_sign_station": False,

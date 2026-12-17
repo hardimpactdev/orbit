@@ -845,8 +845,8 @@ jobs:
 
   # ----------------------------------------------------------------------------
   # Darwin Technician (technician-darwin-arm64) — production signing enabled
-  # Reuses the exact `orbit-agent-<sha>-darwin-arm64.tar.gz` from ci.yml's
-  # `release-agent-darwin` job without rebuilding or altering bytes.
+  # Reuses the exact `orbit-agent-<sha>-darwin-arm64.zip` (unsigned `Orbit Agent.app`)
+  # from ci.yml's `release-agent-darwin` job without rebuilding or altering bytes.
   # ----------------------------------------------------------------------------
   attest-technician:
     name: Attest Darwin Technician provenance
@@ -887,7 +887,7 @@ jobs:
       - name: Isolate and verify Darwin Technician archive
         run: |
           set -euo pipefail
-          archive="orbit-agent-$GITHUB_SHA-darwin-arm64.tar.gz"
+          archive="orbit-agent-$GITHUB_SHA-darwin-arm64.zip"
           if [[ ! -f "stage/$archive" || -L "stage/$archive" ]]; then
             echo "::error::missing $archive"
             exit 1
@@ -899,15 +899,84 @@ jobs:
           (cd stage && sha256sum --check --strict "$archive.sha256")
           mkdir -p unsigned
           cp "stage/$archive" "unsigned/$archive"
-          entries="$(tar -tzf "unsigned/$archive")"
-          [ "$entries" = "orbit-agent" ] || { echo "::error::unexpected tar entries: $entries"; exit 1; }
+          python3 -I - "unsigned/$archive" "$GITHUB_SHA" <<'PY'
+          import plistlib, re, stat, sys, zipfile
+          from pathlib import Path
+
+          archive_path = Path(sys.argv[1])
+          sha = sys.argv[2]
+          if archive_path.read_bytes()[:4] != b"PK\x03\x04":
+              raise SystemExit(f"{archive_path.name}: missing ZIP local header magic")
+          with zipfile.ZipFile(archive_path) as zf:
+              infos = zf.infolist()
+              if not infos:
+                  raise SystemExit(f"{archive_path.name}: empty ZIP archive")
+              seen_folded = set()
+              macos_entries = set()
+              for info in infos:
+                  name = info.filename
+                  if (
+                      not name
+                      or name.startswith("/")
+                      or "\\" in name
+                      or "\x00" in name
+                      or ".." in name.split("/")
+                  ):
+                      raise SystemExit(f"{archive_path.name}: unsafe path {name!r}")
+                  if name != "Orbit Agent.app" and not name.startswith("Orbit Agent.app/"):
+                      raise SystemExit(f"{archive_path.name}: unexpected top-level entry {name!r}")
+                  folded = name.rstrip("/").lower()
+                  if folded in seen_folded:
+                      raise SystemExit(f"{archive_path.name}: duplicate or case-colliding entry {name!r}")
+                  seen_folded.add(folded)
+                  mode = info.external_attr >> 16
+                  kind = stat.S_IFMT(mode)
+                  if kind == stat.S_IFLNK:
+                      raise SystemExit(f"{archive_path.name}: symlink refused {name!r}")
+                  if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+                      raise SystemExit(f"{archive_path.name}: non-regular entry {name!r}")
+                  if "_CodeSignature" in name:
+                      raise SystemExit(f"{archive_path.name}: unsigned archive contains _CodeSignature")
+                  leaf = name.rstrip("/").rsplit("/", 1)[-1]
+                  if leaf.startswith("._"):
+                      raise SystemExit(f"{archive_path.name}: AppleDouble entry refused {name!r}")
+                  if not info.is_dir() and name.startswith("Orbit Agent.app/Contents/MacOS/"):
+                      rel = name[len("Orbit Agent.app/Contents/MacOS/"):]
+                      if not rel or "/" in rel:
+                          raise SystemExit(f"{archive_path.name}: unexpected nested path {name!r}")
+                      macos_entries.add(rel)
+              if macos_entries != {"orbit-agent"}:
+                  raise SystemExit(f"{archive_path.name}: unexpected Contents/MacOS entries {sorted(macos_entries)}")
+              if "Orbit Agent.app/Contents/Resources/Orbit.icns" not in {i.filename for i in infos}:
+                  raise SystemExit(f"{archive_path.name}: missing Orbit Agent.app/Contents/Resources/Orbit.icns")
+              icon = zf.read("Orbit Agent.app/Contents/Resources/Orbit.icns")
+              if not icon or not icon.startswith(b"icns"):
+                  raise SystemExit(f"{archive_path.name}: invalid or empty Orbit.icns")
+              if "Orbit Agent.app/Contents/Info.plist" not in {i.filename for i in infos}:
+                  raise SystemExit(f"{archive_path.name}: missing Orbit Agent.app/Contents/Info.plist")
+              plist = plistlib.loads(zf.read("Orbit Agent.app/Contents/Info.plist"))
+              version = plist.get("CFBundleShortVersionString")
+              if (
+                  plist.get("CFBundleIdentifier") != "dev.hardimpact.orbit-agent"
+                  or plist.get("CFBundleName") != "Orbit Agent"
+                  or plist.get("CFBundleDisplayName") != "Orbit Agent"
+                  or plist.get("CFBundleExecutable") != "orbit-agent"
+                  or plist.get("CFBundlePackageType") != "APPL"
+                  or plist.get("CFBundleIconFile") not in ("Orbit", "Orbit.icns")
+                  or not isinstance(version, str)
+                  or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", version)
+                  or plist.get("OrbitAgentCommit") != sha
+                  or plist.get("LSUIElement") is not True
+              ):
+                  raise SystemExit(f"{archive_path.name}: Info.plist failed Orbit Agent bundle policy")
+          PY
           actual="$(find unsigned -mindepth 1 -maxdepth 1 -type f -printf '%f\n')"
           [ "$actual" = "$archive" ] || { echo "::error::unexpected unsigned files: $actual"; exit 1; }
 
       - name: Attest Darwin Technician archive
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: unsigned/orbit-agent-${{ github.sha }}-darwin-arm64.tar.gz
+          subject-path: unsigned/orbit-agent-${{ github.sha }}-darwin-arm64.zip
 
   verify-technician:
     name: Verify Darwin Technician provenance
@@ -958,7 +1027,7 @@ jobs:
           TARGET: technician-darwin-arm64
         run: |
           set -euo pipefail
-          archive="orbit-agent-$GITHUB_SHA-darwin-arm64.tar.gz"
+          archive="orbit-agent-$GITHUB_SHA-darwin-arm64.zip"
           if [[ ! -f "stage/$archive" || -L "stage/$archive" ]]; then
             echo "::error::missing $archive"
             exit 1
@@ -985,7 +1054,7 @@ jobs:
             --deny-self-hosted-runners \
             --format json > "$RUNNER_TEMP/attestations/$archive.json"
           python3 -I - "$archive" <<'PY'
-          import hashlib, json, os, sys, tarfile
+          import hashlib, json, os, plistlib, re, stat, sys, zipfile
           from pathlib import Path
 
           archive_name = sys.argv[1]
@@ -1001,9 +1070,9 @@ jobs:
           archive_path = Path("verified") / archive_name
           h = hashlib.sha256()
           with archive_path.open("rb") as fh:
-              magic = fh.read(2)
-              if magic != b"\x1f\x8b":
-                  raise SystemExit(f"{archive_name}: missing gzip header")
+              magic = fh.read(4)
+              if magic != b"PK\x03\x04":
+                  raise SystemExit(f"{archive_name}: missing ZIP local header magic")
               h.update(magic)
               for chunk in iter(lambda: fh.read(1024 * 1024), b""):
                   h.update(chunk)
@@ -1048,10 +1117,86 @@ jobs:
                   f"(expected {expected_invocation}; partial reruns fail closed—run a full workflow rerun 'Re-run all jobs')"
               )
 
-          with tarfile.open(archive_path, "r:gz") as tf:
-              members = tf.getmembers()
-              if len(members) != 1 or members[0].name != "orbit-agent" or not members[0].isreg() or members[0].size <= 0:
-                  raise SystemExit(f"{archive_name}: expected single non-empty regular file 'orbit-agent', got {[(m.name, m.type, m.size) for m in members]}")
+          with zipfile.ZipFile(archive_path) as zf:
+              infos = zf.infolist()
+              if not infos:
+                  raise SystemExit(f"{archive_name}: empty unsigned Orbit Agent ZIP")
+              seen_folded = set()
+              macos_entries = set()
+              info_plist_present = False
+              icon_present = False
+              for info in infos:
+                  name = info.filename
+                  if (
+                      not name
+                      or name.startswith("/")
+                      or "\\" in name
+                      or "\x00" in name
+                      or ".." in name.split("/")
+                  ):
+                      raise SystemExit(f"{archive_name}: unsafe path {name!r}")
+                  if name != "Orbit Agent.app" and not name.startswith("Orbit Agent.app/"):
+                      raise SystemExit(f"{archive_name}: unexpected top-level entry {name!r}")
+                  folded = name.rstrip("/").lower()
+                  if folded in seen_folded:
+                      raise SystemExit(f"{archive_name}: duplicate or case-colliding entry {name!r}")
+                  seen_folded.add(folded)
+                  mode = info.external_attr >> 16
+                  kind = stat.S_IFMT(mode)
+                  if kind == stat.S_IFLNK:
+                      raise SystemExit(f"{archive_name}: symlink entry refused {name!r}")
+                  if kind not in (0, stat.S_IFREG, stat.S_IFDIR):
+                      raise SystemExit(f"{archive_name}: non-regular entry refused {name!r}")
+                  if "_CodeSignature" in name:
+                      raise SystemExit(f"{archive_name}: unsigned Orbit Agent archive contains _CodeSignature")
+                  leaf = name.rstrip("/").rsplit("/", 1)[-1]
+                  if leaf.startswith("._"):
+                      raise SystemExit(f"{archive_name}: AppleDouble entry refused {name!r}")
+                  if info.is_dir():
+                      continue
+                  if name.startswith("Orbit Agent.app/Contents/MacOS/"):
+                      rel = name[len("Orbit Agent.app/Contents/MacOS/"):]
+                      if not rel or "/" in rel:
+                          raise SystemExit(f"{archive_name}: unexpected nested path under Contents/MacOS/: {name!r}")
+                      if info.file_size <= 0:
+                          raise SystemExit(f"{archive_name}: empty executable {name!r}")
+                      macos_entries.add(rel)
+                  elif name == "Orbit Agent.app/Contents/Info.plist":
+                      info_plist_present = True
+                  elif name == "Orbit Agent.app/Contents/Resources/Orbit.icns":
+                      icon_present = True
+              if macos_entries != {"orbit-agent"}:
+                  raise SystemExit(
+                      f"{archive_name}: expected exact Contents/MacOS entries ['orbit-agent'], got {sorted(macos_entries)}"
+                  )
+              if not icon_present:
+                  raise SystemExit(f"{archive_name}: missing Orbit Agent.app/Contents/Resources/Orbit.icns")
+              icon_bytes = zf.read("Orbit Agent.app/Contents/Resources/Orbit.icns")
+              if not icon_bytes or not icon_bytes.startswith(b"icns"):
+                  raise SystemExit(f"{archive_name}: invalid or empty Orbit.icns")
+              if not info_plist_present:
+                  raise SystemExit(f"{archive_name}: missing Orbit Agent.app/Contents/Info.plist")
+              plist = plistlib.loads(zf.read("Orbit Agent.app/Contents/Info.plist"))
+              version = plist.get("CFBundleShortVersionString")
+              if (
+                  plist.get("CFBundleIdentifier") != "dev.hardimpact.orbit-agent"
+                  or plist.get("CFBundleName") != "Orbit Agent"
+                  or plist.get("CFBundleDisplayName") != "Orbit Agent"
+                  or plist.get("CFBundleExecutable") != "orbit-agent"
+                  or plist.get("CFBundlePackageType") != "APPL"
+                  or plist.get("CFBundleIconFile") not in ("Orbit", "Orbit.icns")
+                  or not isinstance(version, str)
+                  or not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?", version)
+                  or plist.get("OrbitAgentCommit") != sha
+                  or plist.get("LSUIElement") is not True
+              ):
+                  raise SystemExit(f"{archive_name}: Orbit Agent Info.plist policy mismatch: {plist}")
+              for key in plist:
+                  low = key.lower()
+                  if key != "OrbitAgentCommit" and (
+                      low.startswith("orbit") or "cef" in low or "chromium" in low or "bootstrap" in low
+                  ):
+                      raise SystemExit(f"{archive_name}: disallowed Info.plist key: {key!r}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"archive_name={archive_name}\n")

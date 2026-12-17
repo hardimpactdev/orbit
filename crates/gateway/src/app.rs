@@ -399,6 +399,15 @@ fn with_access_hooks(mut state: AppState) -> AppState {
                 release,
             ))
         }),
+        verify_darwin_app_bundle_capable: Some(|state, node, running_commit| {
+            Box::pin(
+                crate::gateway_release::agent_assets::verify_darwin_app_bundle_capable(
+                    state,
+                    node,
+                    running_commit,
+                ),
+            )
+        }),
         refresh_cluster_routes: Some(|state, members| {
             Box::pin(operations::clusters::refresh_routes(state, members))
         }),

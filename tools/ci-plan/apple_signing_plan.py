@@ -10,8 +10,8 @@ set is copied onto Orbit nodes by `crates/agent/src/executor/instance/fleet/runt
 
 Targets and signing posture:
 - `station-darwin-arm64`: production automatic signing enabled (Agent Station, Conn Server.app).
-- `technician-darwin-arm64`: production automatic signing enabled (Darwin Technician, orbit-agent),
-  reusing the exact `.tar.gz` built by `ci.yml`'s `release-agent-darwin` job (no rebuild).
+- `technician-darwin-arm64`: production automatic signing enabled (Darwin Technician, `Orbit Agent.app`),
+  reusing the exact unsigned `.zip` built by `ci.yml`'s `release-agent-darwin` job (no rebuild).
 - `commander-darwin-arm64`: eligible-only production automatic signing enabled (Commander Desktop,
   Conn GPUI.app). ONLY verified official unsigned builds (`CONN_WEB_OFFICIAL_RELEASE=1`) carrying
   the approved matching signed CEF release tuple (`cef_pin_status == "pinned"`) execute

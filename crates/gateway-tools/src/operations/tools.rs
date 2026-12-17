@@ -29,7 +29,7 @@ use crate::{
     locks::Key,
 };
 use orbit_gateway_core::release_assets::{
-    AssetOrigin, DARWIN_ASSET_NOT_READY, Platform, VerifiedDarwinPin,
+    AssetOrigin, DARWIN_APP_BUNDLE_SOURCE, DARWIN_ASSET_NOT_READY, Platform, VerifiedDarwinPin,
 };
 
 pub use orbit_gateway_core::operations::kinds::tools::APT_REPOSITORY_ADD;
@@ -205,8 +205,10 @@ pub(crate) async fn verify_darwin_pin(
             "macOS agent desired_version must be a 40-character lowercase Git commit SHA",
         ));
     }
-    if release.source != tdb::AGENT_PACKAGE {
-        return Err(invalid("macOS agent release.source must be orbit-agent"));
+    if release.source != tdb::AGENT_PACKAGE && release.source != DARWIN_APP_BUNDLE_SOURCE {
+        return Err(invalid(
+            "macOS agent release.source must be orbit-agent or Orbit Agent.app/Contents/MacOS/orbit-agent",
+        ));
     }
     if release.unit.is_some() {
         return Err(invalid("macOS agent release.unit must be omitted"));
@@ -266,14 +268,42 @@ async fn verify_darwin_dispatch(
     if node.platform != "macos" {
         return Ok(None);
     }
-    verify_darwin_pin(
+    let verified = verify_darwin_pin(
         state,
         tool.desired_version.as_deref(),
         tool.release.as_ref(),
     )
     .await
-    .map(Some)
-    .map_err(|error| JobError::coded(error.code, error.message))
+    .map_err(|error| JobError::coded(error.code, error.message))?;
+    if verified.is_app_bundle() {
+        let running_commit = state
+            .presence
+            .online_heartbeat(&tool.node)
+            .and_then(|hb| hb.runtime_version)
+            .filter(|v| is_lower_hex(v, 40));
+        let Some(running_commit) = running_commit else {
+            return Err(JobError::coded(
+                "tool.darwin_app_bundle_unsupported",
+                format!(
+                    "refusing to deliver Orbit Agent.app (.zip) to macOS node {:?}: node is not reporting a valid 40-character running orbit-agent commit; upgrade to a legacy .tar.gz build at or after 858c68838f4bf2175925e2e641bcad634fed10cd first",
+                    tool.node
+                ),
+            ));
+        };
+        let Some(check_capable) = state.hooks.verify_darwin_app_bundle_capable else {
+            return Err(JobError::coded(
+                "tool.darwin_app_bundle_unsupported",
+                format!(
+                    "refusing to deliver Orbit Agent.app (.zip) to macOS node {:?}: app-bundle capability ancestry verification hook is unavailable",
+                    tool.node
+                ),
+            ));
+        };
+        check_capable(state, &tool.node, &running_commit)
+            .await
+            .map_err(|error| JobError::coded(error.code, error.message))?;
+    }
+    Ok(Some(verified))
 }
 
 /// Runs the normal Tool write while the calling Operation holds the node across multiple phases.

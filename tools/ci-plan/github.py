@@ -65,12 +65,12 @@ TRUSTED_EXCLUDED_TEST_PREFIXES = _trusted_excluded_test_prefixes()
 # Bumped whenever a proof's meaning changes, so proofs from older CI never match.
 PROOF_VERSION = "v3"
 # Only Linux publishes a Gateway. The agent also builds for Apple silicon Macs, whose pre-signing
-# tarball is validated as a release input and consumed by apple-signing-inputs.yml rather than
-# uploaded publicly to builds-main (historical Darwin assets on builds-main stay within retention).
+# `Orbit Agent.app` ZIP is validated as a release input and consumed by apple-signing-inputs.yml
+# rather than uploaded publicly to builds-main (historical Darwin assets on builds-main stay within retention).
 ASSET = re.compile(
     r"(?!orbit-gateway-[0-9a-f]{40}-darwin)"
     r"(?P<binary>orbit-gateway|orbit-agent)-(?P<commit>[0-9a-f]{40})"
-    r"-(?P<platform>linux-x86_64|darwin-arm64)(?:\.tar\.gz)?(?:\.sha256)?"
+    r"-(?P<platform>linux-x86_64|darwin-arm64)(?:\.tar\.gz|\.zip)?(?:\.sha256)?"
 )
 PUBLIC_PLATFORMS = frozenset({"linux-x86_64"})
 KEEP_BUILDS = 20
@@ -507,7 +507,10 @@ def publish(directory, sha, packages):
     expected = set()
     for package in packages:
         if package == "orbit-agent":
-            expected |= {f"{package}-{sha}-{platform}.tar.gz" for platform in ("linux-x86_64", "darwin-arm64")}
+            expected |= {
+                f"{package}-{sha}-linux-x86_64.tar.gz",
+                f"{package}-{sha}-darwin-arm64.zip",
+            }
         else:
             expected.add(f"{package}-{sha}-linux-x86_64")
     if (not binaries or binaries != expected or len(names) != len(files)

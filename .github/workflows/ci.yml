@@ -1580,11 +1580,15 @@ jobs:
           target_dir="${CARGO_TARGET_DIR:-target}"
           # Apple silicon refuses an unsigned binary. The linker signs ad hoc; sign again only if it did not.
           codesign --verify "$target_dir/release/orbit-agent" || codesign --force --sign - "$target_dir/release/orbit-agent"
+          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
           rm -rf assets
           mkdir -p assets
-          asset="orbit-agent-$GITHUB_SHA-darwin-arm64.tar.gz"
-          tar -czf "assets/$asset" -C "$target_dir/release" orbit-agent
-          tar -tzf "assets/$asset" | grep -Fx orbit-agent
+          asset="orbit-agent-$GITHUB_SHA-darwin-arm64.zip"
+          scripts/package-orbit-agent-app.sh \
+            --binary "$target_dir/release/orbit-agent" \
+            --commit "$GITHUB_SHA" \
+            --version "$version" \
+            --zip "assets/$asset"
           (cd assets && shasum -a 256 "$asset" > "$asset.sha256")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

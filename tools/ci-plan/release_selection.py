@@ -980,7 +980,8 @@ def _orbit(root, paths, result, current, base, unknown):
                 and name != ".gitignore"
             ):
                 result.add((ORBIT_MACOS,), f"{path}: Orbit.app source, resource, or packaging input", path)
-            continue
+            if path not in plan.DARWIN_AGENT_PACKAGING:
+                continue
         if path in RELEASE_WORKFLOWS:
             _workflow(root, path, base, result)
         if member is not None and _feature_gated(root, workspace, member, path, result):
