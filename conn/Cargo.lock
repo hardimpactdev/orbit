@@ -451,6 +451,7 @@ version = "0.1.0"
 dependencies = [
  "conn-client",
  "conn-contract",
+ "conn-proto",
  "conn-state",
  "serde",
  "serde_json",
@@ -616,6 +617,7 @@ name = "conn-state"
 version = "0.1.0"
 dependencies = [
  "conn-contract",
+ "conn-proto",
  "serde",
  "serde_json",
 ]

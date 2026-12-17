@@ -145,8 +145,8 @@ pub use crate::thread::{
     BackgroundWorkKind, ChildApproval, EntryTiming, ItemStatus, NoticeLevel, PendingApproval,
     PendingRequest, RunStatus, RunTiming, SecretRequestStatus, SubagentModel, SubagentRecord,
     ThreadContextWindowSnapshot, ThreadState, TimelineEntry, TurnAgents, TurnCheckpointSummary,
-    TurnItemStatus, child_approvals, child_approvals_with, parse_iso8601_epoch_ms,
-    request_kind_label, touches_subagents, turn_item_detail,
+    TurnIdxWindow, TurnItemStatus, child_approvals, child_approvals_with, parse_iso8601_epoch_ms,
+    request_kind_label, touches_subagents, turn_item_detail, turn_to_timeline_entries,
 };
 pub use crate::timeline::{
     LocalDateTime, PLAN_PREVIEW_MAX_LINES, SubagentTone, TurnCheckpointFile, TurnDiffRow,

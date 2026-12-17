@@ -22,6 +22,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::db::{self, Read, Span, ThreadIndex, ThreadWrite, Window};
 use crate::rows::{self, Change, OWN};
+use crate::turns_db::{TurnBlobCache, TurnCachePage, turns_db_path};
 
 /// How long the database task gathers writes before it commits them, unless a read comes.
 const WRITE_WINDOW: std::time::Duration = std::time::Duration::from_millis(200);
@@ -217,6 +218,7 @@ pub struct Engine {
     pool: SqlitePool,
     read_pool: SqlitePool,
     outbox_pool: SqlitePool,
+    turns_cache: TurnBlobCache,
     settings: Settings,
     index: HashMap<String, ThreadIndex>,
     held: HashMap<String, Held>,
@@ -325,6 +327,8 @@ impl Engine {
         let outbox_file = crate::outbox::outbox_path(path);
         let legacy = (path != Path::new(db::IN_MEMORY)).then_some(path);
         let outbox_pool = crate::outbox::open_dedicated_pool(&outbox_file, legacy).await?;
+        let turns_file = turns_db_path(path);
+        let turns_cache = TurnBlobCache::open(&turns_file).await?;
         let index = db::read_index(&read_pool, env).await?;
         let live_subagents = db::read_live_subagents(&read_pool, env).await?;
         let saved_shell = db::read_shell(&read_pool, env)
@@ -353,6 +357,7 @@ impl Engine {
             pool,
             read_pool,
             outbox_pool,
+            turns_cache,
             settings,
             index,
             saved_shell,
@@ -419,6 +424,160 @@ impl Engine {
             self.outbox_pool.clone(),
             crate::OutboxScope::new(account, self.env.clone()),
         )
+    }
+
+    /// Dedicated turn-blob SQLite cache (`turns.sqlite`, M2.4) isolated from `outbox.sqlite3`.
+    #[must_use]
+    pub fn turn_cache(&self) -> &TurnBlobCache {
+        &self.turns_cache
+    }
+
+    /// Cumulative write transactions performed on `turns.sqlite` (must stay `0` while streaming).
+    #[must_use]
+    pub fn turn_cache_write_count(&self) -> u64 {
+        self.turns_cache.write_count()
+    }
+
+    /// Next contiguous upward pagination cursor (`FetchTurns { before_turn_idx }`) for `id`,
+    /// when `id` is backed by `turns.sqlite`.
+    #[must_use]
+    pub fn next_before_turn_idx(&self, id: &str) -> Option<u64> {
+        self.held
+            .get(id)
+            .and_then(|held| held.state.next_before_turn_idx())
+    }
+
+    /// Cold-opens `thread_id` directly from `turns.sqlite` (zero JSON parsing, zero SQLite writes)
+    /// and materializes its newest `limit` settled turns into memory.
+    ///
+    /// # Errors
+    /// Returns the SQLite or decode error.
+    pub async fn open_thread_turns_cold(
+        &mut self,
+        thread_id: &str,
+        limit: u32,
+    ) -> Result<Option<TurnCachePage>, sqlx::Error> {
+        let page = self
+            .turns_cache
+            .read_latest(&self.env, thread_id, limit)
+            .await?;
+        if page.turns.is_empty() {
+            return Ok(None);
+        }
+        let has_more = page.has_more_local || page.has_more_remote;
+        let held = self
+            .held
+            .entry(thread_id.to_owned())
+            .or_insert_with(|| Held {
+                state: ThreadState::new(thread_id),
+                floor: None,
+                source: "device",
+            });
+        held.state
+            .apply_turns_cold_open(&page.turns, page.total_turns, has_more);
+        self.loading.remove(thread_id);
+        if !self.open.iter().any(|open| open == thread_id) {
+            self.open.push(thread_id.to_owned());
+        }
+        Ok(Some(page))
+    }
+
+    /// Loads one contiguous older page (`turn_idx < before_turn_idx`) from `turns.sqlite` and
+    /// merges it into the held [`ThreadState`]. Returns `missing_remote` in [`TurnCachePage`]
+    /// whenever the server needs to supply deeper turns or fill a multi-device hole.
+    ///
+    /// # Errors
+    /// Returns the SQLite or decode error.
+    pub async fn load_earlier_turns(
+        &mut self,
+        thread_id: &str,
+        limit: u32,
+    ) -> Result<Option<TurnCachePage>, sqlx::Error> {
+        let Some(before_turn_idx) = self.next_before_turn_idx(thread_id) else {
+            return Ok(None);
+        };
+        if let Some(held) = self.held.get_mut(thread_id) {
+            held.state.loading_earlier = true;
+        }
+        let page = self
+            .turns_cache
+            .read_before(&self.env, thread_id, before_turn_idx, limit)
+            .await?;
+        let has_more = page.has_more_local || page.has_more_remote;
+        if let Some(held) = self.held.get_mut(thread_id) {
+            held.state.prepend_turns_page(&page.turns, has_more);
+        }
+        Ok(Some(page))
+    }
+
+    /// Starts a non-blocking contiguous `turn_idx` upward page read from `turns.sqlite` for UI
+    /// callers (GPUI / iOS `conn-ffi`). Pair with [`Self::finish_older_turns`].
+    pub fn older_turns_pending(
+        &mut self,
+        id: &str,
+        limit: u32,
+    ) -> Option<oneshot::Receiver<Option<TurnCachePage>>> {
+        let before_turn_idx = self.next_before_turn_idx(id)?;
+        if let Some(held) = self.held.get_mut(id) {
+            held.state.loading_earlier = true;
+        }
+        let cache = self.turns_cache.clone();
+        let env = self.env.clone();
+        let thread_id = id.to_owned();
+        let (tx, rx) = oneshot::channel();
+        self.runtime.spawn(async move {
+            let page = cache
+                .read_before(&env, &thread_id, before_turn_idx, limit)
+                .await
+                .ok();
+            let _ = tx.send(page);
+        });
+        Some(rx)
+    }
+
+    /// Completes a page started with [`Self::older_turns_pending`], returning the number of newly
+    /// prepended entries.
+    pub fn finish_older_turns(&mut self, id: &str, page: Option<TurnCachePage>) -> usize {
+        let Some(held) = self.held.get_mut(id) else {
+            return 0;
+        };
+        match page {
+            Some(page) => {
+                let has_more = page.has_more_local || page.has_more_remote;
+                held.state.prepend_turns_page(&page.turns, has_more)
+            }
+            None => {
+                held.state.loading_earlier = false;
+                0
+            }
+        }
+    }
+
+    /// Persists immutable settled turns into `turns.sqlite` (ignoring any `Running` turn so
+    /// streaming performs 0 DB writes) and updates the held [`ThreadState`] when open.
+    ///
+    /// # Errors
+    /// Returns the encoding or SQLite error.
+    pub async fn record_settled_turns(
+        &mut self,
+        thread_id: &str,
+        turns: &[conn_proto::Turn],
+        has_more_older: Option<bool>,
+    ) -> Result<usize, sqlx::Error> {
+        let written = self
+            .turns_cache
+            .put_settled_turns(&self.env, thread_id, turns, has_more_older)
+            .await?;
+        if written > 0
+            && let Some(held) = self.held.get_mut(thread_id)
+        {
+            for turn in turns {
+                if turn.status != conn_proto::TurnStatus::Running {
+                    held.state.append_settled_turn(turn);
+                }
+            }
+        }
+        Ok(written)
     }
 
     #[must_use]
@@ -1309,16 +1468,65 @@ impl Engine {
     }
 
     /// Requests one older page from the device, then the server on a miss.
+    ///
+    /// When the thread is backed by `turns.sqlite` ([`conn_state::ThreadState::turn_idx_window`]),
+    /// uses contiguous `turn_idx` pagination (`Read::TurnsBefore(before_turn_idx)`) with zero JSON
+    /// parsing instead of opaque sequence cursors.
     pub fn older(&mut self, id: &str) -> Option<Pending> {
         let held = self.held.get(id)?;
         if !held.state.has_more_history {
             return None;
+        }
+        if let Some(before_turn_idx) = held.state.next_before_turn_idx() {
+            return self.start_turn_page(id, before_turn_idx, crate::DEFAULT_TURN_PAGE_LIMIT);
         }
         let read = held.state.older_item_id().map_or_else(
             || Read::Before(held.floor.unwrap_or(f64::MAX)),
             |edge| Read::Older(edge.to_owned()),
         );
         self.start_page(id, read)
+    }
+
+    /// Starts an async contiguous `turn_idx` upward page read from `turns.sqlite`, returning a
+    /// standard [`Pending`] receiver compatible with GPUI and iOS `conn-ffi` `finish_older`.
+    fn start_turn_page(&mut self, id: &str, before_turn_idx: u64, limit: u32) -> Option<Pending> {
+        if self.in_flight.contains_key(id) || self.resetting.contains(id) {
+            return None;
+        }
+        let held = self.held.get_mut(id)?;
+        held.state.loading_earlier = true;
+        held.state.loading_newer = false;
+        let ticket = self.next_generation;
+        self.next_generation += 1;
+        let read = Read::TurnsBefore(before_turn_idx);
+        self.in_flight.insert(
+            id.to_owned(),
+            PageRead {
+                ticket,
+                read,
+                sequence: held.state.sequence,
+                updates: Some(Vec::new()),
+            },
+        );
+        let cache = self.turns_cache.clone();
+        let env = self.env.clone();
+        let thread = id.to_owned();
+        let (reply, rx) = oneshot::channel();
+        self.runtime.spawn(async move {
+            let window = match cache
+                .read_before(&env, &thread, before_turn_idx, limit)
+                .await
+            {
+                Ok(turn_page) => Some(Window {
+                    request: ticket,
+                    turn_page: Some(turn_page),
+                    ..Default::default()
+                }),
+                Err(_) => None,
+            };
+            let _ = reply.send(window);
+        });
+        Some(rx)
     }
 
     /// Requests one page exclusively after the current window.
@@ -1399,7 +1607,7 @@ impl Engine {
     /// Applies a matching older reply. A failed read is retryable at the same edge.
     pub fn finish_older(&mut self, id: &str, window: Option<Window>) -> usize {
         self.finish_page(id, window, |r| {
-            matches!(r, Read::Older(_) | Read::Before(_))
+            matches!(r, Read::Older(_) | Read::Before(_) | Read::TurnsBefore(_))
         })
         .unwrap_or(0)
     }
@@ -1433,6 +1641,19 @@ impl Engine {
             updates,
             ..
         } = self.cancel_page(id)?;
+        // Fast path (M2.4): contiguous `turn_idx` page decoded straight from `turns.sqlite`
+        // with zero JSON parsing.
+        if let Read::TurnsBefore(before) = read {
+            let turn_page = window.and_then(|w| w.turn_page)?;
+            let held = self.held.get_mut(id)?;
+            if held.state.next_before_turn_idx() != Some(before) {
+                return None;
+            }
+            let has_more = turn_page.has_more_local || turn_page.has_more_remote;
+            let added = held.state.prepend_turns_page(&turn_page.turns, has_more);
+            held.floor = None;
+            return Some(added);
+        }
         let mut window = window.filter(|w| w.page.is_some() || !w.record.is_null())?;
         let latest = window.latest;
         let incomplete = window.incomplete;
@@ -2604,7 +2825,7 @@ async fn load_page(
     }
     let boundary = device.as_ref().and_then(|w| w.boundary);
     let page = match read {
-        Read::Open | Read::Latest => return Ok(None),
+        Read::Open | Read::Latest | Read::TurnsBefore(_) => return Ok(None),
         Read::Around(id) => connection.fetch_thread_history_around(thread, id).await?,
         Read::Newer(id) => connection.fetch_thread_history_after(thread, id).await?,
         Read::Older(_) | Read::Before(_) => {

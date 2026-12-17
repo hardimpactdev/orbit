@@ -116,6 +116,7 @@ pub(crate) enum Read {
     Latest,
     Before(f64),
     Older(String),
+    TurnsBefore(u64),
     Newer(String),
     Around(String),
 }
@@ -139,6 +140,8 @@ pub struct Window {
     /// Use the original typed reply for display and queue its rows only on acceptance.
     pub(crate) page: Option<OrchestrationV2ThreadHistoryPage>,
     pub(crate) store: Option<ThreadWrite>,
+    /// Contiguous `turn_idx` page read from `turns.sqlite` (M2.4).
+    pub(crate) turn_page: Option<crate::turns_db::TurnCachePage>,
 }
 
 /// One thread's pending write. Later changes of the same row replace earlier ones.
@@ -923,7 +926,7 @@ pub(crate) async fn read_page(
         return Ok(None);
     };
     let boundary = match read {
-        Read::Open | Read::Latest => None,
+        Read::Open | Read::Latest | Read::TurnsBefore(_) => None,
         Read::Before(ord) => Some(*ord),
         Read::Older(id) | Read::Newer(id) | Read::Around(id) => {
             let ord = sqlx::query_scalar::<_, f64>(
@@ -1020,6 +1023,7 @@ pub(crate) async fn read_page(
         cursor: head.get(2),
         page: None,
         store: None,
+        turn_page: None,
     }))
 }
 

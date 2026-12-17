@@ -122,7 +122,12 @@ impl History {
         window: Option<conn_cache::Window>,
     ) -> bool {
         match self {
-            Self::Older => engine.finish_older(id, window) > 0,
+            Self::Older => {
+                engine.finish_older(id, window) > 0
+                    || engine
+                        .thread(id)
+                        .is_some_and(|state| !state.has_more_history)
+            }
             Self::Newer => {
                 engine.finish_newer(id, window) > 0
                     || engine
@@ -4355,5 +4360,131 @@ mod tests {
         let _ = stop_tx.send(());
         let _ = server_thread.join();
         Ok(())
+    }
+
+    #[test]
+    fn contiguous_turn_idx_pagination_via_turns_sqlite_in_ffi() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build tokio runtime");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("threads.sqlite3");
+
+        let turns: Vec<conn_proto::Turn> = (0..45u64)
+            .map(|idx| conn_proto::Turn {
+                turn_idx: idx,
+                turn_id: format!("turn-{idx:03}"),
+                thread_id: "ffi-turns-thread".to_owned(),
+                status: if idx == 12 {
+                    conn_proto::TurnStatus::Interrupted
+                } else {
+                    conn_proto::TurnStatus::Completed
+                },
+                created_at_ms: 1_700_000_000_000 + (idx as i64) * 1000,
+                completed_at_ms: Some(1_700_000_000_500 + (idx as i64) * 1000),
+                items: vec![
+                    conn_proto::TurnItem {
+                        id: format!("u-{idx:03}"),
+                        turn_id: Some(format!("turn-{idx:03}")),
+                        run_id: Some(format!("turn-{idx:03}")),
+                        ordinal: Some((idx as i64) * 2),
+                        kind: conn_proto::TurnItemKind::UserMessage,
+                        status: conn_proto::TurnItemStatus::Completed,
+                        text: format!("iOS user turn {idx:03}"),
+                        created_at_ms: 1_700_000_000_000 + (idx as i64) * 1000,
+                        updated_at_ms: 1_700_000_000_000 + (idx as i64) * 1000,
+                        metadata_json: None,
+                    },
+                    conn_proto::TurnItem {
+                        id: format!("a-{idx:03}"),
+                        turn_id: Some(format!("turn-{idx:03}")),
+                        run_id: Some(format!("turn-{idx:03}")),
+                        ordinal: Some((idx as i64) * 2 + 1),
+                        kind: conn_proto::TurnItemKind::AssistantMessage,
+                        status: if idx == 12 {
+                            conn_proto::TurnItemStatus::Cancelled
+                        } else {
+                            conn_proto::TurnItemStatus::Completed
+                        },
+                        text: format!("iOS assistant turn {idx:03}"),
+                        created_at_ms: 1_700_000_000_100 + (idx as i64) * 1000,
+                        updated_at_ms: 1_700_000_000_500 + (idx as i64) * 1000,
+                        metadata_json: None,
+                    },
+                ],
+            })
+            .collect();
+
+        rt.block_on(async {
+            let config = conn_client::ServerConfig {
+                http_base_url: url::Url::parse("http://127.0.0.1:9").expect("valid url"),
+                credential: conn_client::Credential::Bearer("test".to_owned()),
+            };
+            let (connection, _events) =
+                conn_client::Connection::start(config, &tokio::runtime::Handle::current());
+            let mut engine = conn_cache::Engine::open(
+                &db_path,
+                "ios-env",
+                connection,
+                conn_cache::Settings::default(),
+            )
+            .await
+            .expect("open conn_cache::Engine");
+
+            engine
+                .record_settled_turns("ffi-turns-thread", &turns, Some(false))
+                .await
+                .expect("seed 45 turns");
+            engine.turn_cache().reset_write_count();
+
+            let cold = engine
+                .open_thread_turns_cold("ffi-turns-thread", 20)
+                .await
+                .expect("cold open")
+                .expect("cold page");
+            assert_eq!(
+                cold.lowest_turn_idx,
+                Some(25),
+                "cold open starts at turn 25"
+            );
+
+            // Paginate upward through the exact FFI `History::Older` helper until turn_idx == 0.
+            let mut steps = 0usize;
+            while let Some(pending) = engine.older("ffi-turns-thread") {
+                let window = pending.await.expect("older window resolves");
+                assert!(
+                    History::Older.finish(&mut engine, "ffi-turns-thread", window),
+                    "FFI History::Older finish must report progress"
+                );
+                steps += 1;
+                assert!(steps <= 5, "pagination must terminate cleanly");
+            }
+            assert_eq!(steps, 2, "45 turns => 20 cold + 20 older + 5 older");
+            assert_eq!(
+                engine.turn_cache_write_count(),
+                0,
+                "cold open + upward pagination must perform 0 writes to turns.sqlite"
+            );
+
+            let state = engine.thread("ffi-turns-thread").expect("thread held");
+            assert!(!state.has_more_history, "reached turn_idx 0");
+            assert_eq!(
+                state.turn_idx_window().map(|w| w.loaded_indices.clone()),
+                Some((0..45u64).collect()),
+                "FFI thread window must contain contiguous turns 0..45"
+            );
+            let snapshot = crate::types::build_thread_snapshot(
+                state,
+                None,
+                &conn_state::providers::ModelCatalog::default(),
+            );
+            assert_eq!(
+                snapshot.entries.len(),
+                90,
+                "FfiThreadSnapshot must project all 45 contiguous turns (90 entries)"
+            );
+            assert!(!snapshot.has_earlier, "snapshot has_earlier=false");
+        });
     }
 }
