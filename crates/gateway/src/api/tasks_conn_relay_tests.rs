@@ -170,7 +170,13 @@ async fn mcp(
         "conn_thread_launch" => {
             assert_eq!(params["arguments"]["projectId"], "p");
             assert!(params["arguments"]["message"].is_null());
-            json!({"threadId":THREAD,"runId":null})
+            let sent = &params["arguments"]["modelSelection"];
+            let mut saved =
+                json!({"instanceId": sent["instanceId"], "model": sent["model"], "options": []});
+            if let Some(effort) = sent["effort"].as_str() {
+                saved["options"] = json!([{"id": "effort", "value": effort}]);
+            }
+            json!({"threadId":THREAD,"runId":null,"modelSelection":saved})
         }
         // The relay's settle wait, on its read-only session: held until the test settles it.
         "conn_thread_wait" => {
@@ -433,7 +439,7 @@ async fn live_nats_tasks_agent_conn_relay_bridges_the_sidecar_and_reconciles_aft
             request_id: uuid::Uuid::new_v4(),
             target: TaskTurnTarget::New {
                 title: "Implementer agent".into(),
-                model: TaskTurnModel { instance_id: "codex".into(), model: "test-model".into(), options: Default::default() },
+                model: TaskTurnModel { instance_id: "codex".into(), model: "test-model".into(), effort: None },
             },
             prompt: "Implement the change".into(),
         }).await.unwrap();

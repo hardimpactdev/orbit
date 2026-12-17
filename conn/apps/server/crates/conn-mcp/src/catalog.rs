@@ -567,6 +567,27 @@ mod tests {
         let live = dump["result"]["tools"].as_array().unwrap();
         for line in lines() {
             let mut ours: Value = serde_json::from_str(line).unwrap();
+            // Two advertised differences from TS, in a launch's and a configure's
+            // `modelSelection`: the neutral `effort`, which the Station maps to the model's
+            // effort option, and the task marker `exact`, which asks it to check the instance
+            // and the model (`threads::resolve_task_selection`). Checked here, then compared
+            // without them.
+            if let Some("conn_thread_launch" | "conn_thread_configure") = ours["name"].as_str() {
+                let name = ours["name"].clone();
+                let properties = ours["inputSchema"]["properties"]["modelSelection"]["properties"]
+                    .as_object_mut()
+                    .unwrap();
+                assert_eq!(
+                    properties.remove("effort"),
+                    Some(json!({"type": "string"})),
+                    "{name}"
+                );
+                assert_eq!(
+                    properties.remove("exact"),
+                    Some(json!({"type": "boolean"})),
+                    "{name}"
+                );
+            }
             if ours["name"] == "conn_thread_launch" {
                 without_existing_folder(&mut ours);
             }

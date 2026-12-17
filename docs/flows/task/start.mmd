@@ -23,6 +23,7 @@ sequenceDiagram
   C->>G: task:start<br/>POST /api/v1/tasks/{task}/start
   %%> Request:
   %%> - `POST /api/v1/tasks/{task}/start` with an optional body `{ "allowed_models": [...], "max_requests": n }`
+  %%> - when `allowed_models` is given, it must include the effective model of each role, which is the task's own choice from `task:model-set`, else the Project's `task_models` default, else the built-in default (`422 validation_failed`, with a message that names the role's effective model; see `task/model-set`)
   %%> - MCP: `tools/call` `task-start` with `{ "task": <id>, ... }`
   Note over G: Authenticate and check the task<br/>switch · top-level · startable · task lock
   %%> Checks:
@@ -165,6 +166,8 @@ sequenceDiagram
               %%> What it does:
               %%> - the Gateway saves the implementer's pending turn with its `request_id` before it asks; `orbit-agent` on the task Instance's node then asks that Instance's Conn Server to launch the implementer's thread with the task's model and effort (`conn_thread_launch`) and queues the first prompt on it (`conn_thread_send`, mode `queue`), both with the turn's `request_id` as `clientRequestId`
               %%> - the same steps start the first turn on a Linux runner below
+              %%> - the launch uses the implementer's effective selection (see `task/model-set`): the task's own choice, else the Project's `task_models` default, else the built-in default; it is frozen when this request is built and recorded as the agent's launch selection and its first turn, so a later `task:model-set` never rewrites it
+              %%> - the Gateway and `orbit-agent` pass the provider instance, the model and a neutral effort and no driver option; the Conn Server maps the effort to the option its driver uses, by the driver of the instance and not by its ID, sends no effort option when none was chosen, and refuses a model or effort it does not advertise
               alt Conn Server refuses the model or effort
                 S--xG: Launch or first send refused<br/>task_refusal · model_refused or effort_refused
                 %%> What it does:
@@ -264,6 +267,8 @@ sequenceDiagram
             %%> What it does:
             %%> - an interactive web task shows `interactive.preview` (`url` `https://{reserved name}.{private suffix}`, `node` the copy runs on) only once the create succeeded and its Route is `active`; the copy is restricted, so the task gets no GitHub credentials
             G->>S: Start the implementer agent<br/>launch the thread · queue the first prompt
+            %%> What it does:
+            %%> - the same effective selection, the same freeze and the same typed effort as on a macOS runner above
             alt Conn Server refuses the model or effort
               S--xG: Launch or first send refused<br/>task_refusal · model_refused or effort_refused
               %%> What it does:
