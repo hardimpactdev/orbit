@@ -26,37 +26,64 @@ use crate::{
 /// The internal Operation that wakes a task's task instance for its waiting steps.
 pub(crate) const KIND: &str = "tasks.wake";
 
-/// How many background wake admission attempts [`start`] launched that have not yet started their
-/// Operation or deferred.
-static PENDING: LazyLock<tokio::sync::watch::Sender<u64>> =
-    LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+/// Per-application wake coordination state: pending background admission count, per-node slot
+/// locks, and in-flight wake instance reservations. Scoped per `Application` so parallel tests
+/// never share wake counters or reservations across isolated Gateway instances.
+pub(crate) struct WakeState {
+    pending: tokio::sync::watch::Sender<u64>,
+    node_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    in_flight: Mutex<HashMap<String, Vec<i64>>>,
+}
 
-/// Serializes the `awake_task_copy_count + in_flight < task_slots` check per Linux node so
-/// concurrent wakes cannot oversubscribe `task_slots`.
-static NODE_WAKE_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    LazyLock::new(Mutex::default);
+impl Default for WakeState {
+    fn default() -> Self {
+        Self {
+            pending: tokio::sync::watch::Sender::new(0),
+            node_locks: Mutex::default(),
+            in_flight: Mutex::default(),
+        }
+    }
+}
 
-/// In-flight Linux wakes per node whose `instance_wake` has not yet finished, keyed by node ->
-/// reserved instance IDs.
-static IN_FLIGHT_WAKES: LazyLock<Mutex<HashMap<String, Vec<i64>>>> = LazyLock::new(Mutex::default);
+static FALLBACK_STATE: LazyLock<Arc<WakeState>> = LazyLock::new(|| Arc::new(WakeState::default()));
 
-struct Pending;
+async fn state() -> Arc<WakeState> {
+    laravel::resolve::<WakeState>()
+        .await
+        .map_or_else(|_| Arc::clone(&FALLBACK_STATE), Into::into)
+}
+
+struct Pending {
+    state: Arc<WakeState>,
+}
+
+impl Pending {
+    /// Increments the pending counter synchronously BEFORE `spawn`, so even if the spawned future
+    /// is dropped before its first poll, `Drop` still runs and decrements the counter.
+    fn enter(state: Arc<WakeState>) -> Self {
+        state.pending.send_modify(|pending| *pending += 1);
+        Self { state }
+    }
+}
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        PENDING.send_modify(|pending| *pending -= 1);
+        self.state.pending.send_modify(|pending| *pending -= 1);
     }
 }
 
 /// Holds one in-flight wake reservation on `node` until `host.instance_wake` settles.
 struct WakeSlotGuard {
+    state: Arc<WakeState>,
     node: String,
     instance_id: i64,
 }
 
 impl Drop for WakeSlotGuard {
     fn drop(&mut self) {
-        let mut by_node = IN_FLIGHT_WAKES
+        let mut by_node = self
+            .state
+            .in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(ids) = by_node.get_mut(&self.node) {
@@ -79,7 +106,12 @@ enum SlotAdmission {
 /// `claim_wake_slot` + `tasks.wake` launch (or deferred due to full `task_slots`), without
 /// waiting for the node wake itself to complete.
 pub(crate) async fn settled_claims() {
-    let _ = PENDING.subscribe().wait_for(|pending| *pending == 0).await;
+    let state = state().await;
+    let _ = state
+        .pending
+        .subscribe()
+        .wait_for(|pending| *pending == 0)
+        .await;
 }
 
 /// Alias used by `Extension::background_settled`.
@@ -91,7 +123,9 @@ pub(crate) async fn settled() {
 /// marked `busy` (i.e. claimed by `wake` before `instance.wake` is recorded in SQLite `operations`,
 /// avoiding both under-counting races and double-counting once `operations` records `instance.wake`).
 pub(crate) async fn unrecorded_in_flight_on(host: &dyn Host, node: &str) -> HostResult<usize> {
-    let ids = IN_FLIGHT_WAKES
+    let state = state().await;
+    let ids = state
+        .in_flight
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(node)
@@ -116,7 +150,7 @@ pub(crate) async fn wake_deferred(host: &Arc<dyn Host>) -> HostResult<()> {
         return Ok(());
     }
     for task in store::requested_wakes().await? {
-        start(task);
+        start(task).await;
     }
     Ok(())
 }
@@ -163,28 +197,32 @@ pub(crate) async fn ready_instance(host: &dyn Host, task: i64, instance: i64) ->
 /// Records that `task` waits for a wake and starts the wake in the background.
 async fn request(task: i64) -> HostResult<()> {
     tasks::transaction(async { Ok(store::request_wake(task, Utc::now()).await?) }).await?;
-    start(task);
+    start(task).await;
     Ok(())
 }
 
 /// Starts the wake of `task`'s requested wake in the background. One wake runs per task at a time; a later start waits
 /// for it and then finds nothing left to wake.
-pub(crate) fn start(task: i64) {
-    PENDING.send_modify(|pending| *pending += 1);
-    laravel::task::spawn(async move {
-        let _pending = Pending;
-        if let Err(error) = run(task).await {
-            tracing::warn!(
-                task,
-                code = error.code,
-                "The task instance wake did not start"
-            );
-        }
-    });
+pub(crate) fn start(task: i64) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let state = state().await;
+        let pending = Pending::enter(Arc::clone(&state));
+        laravel::task::spawn(async move {
+            let _pending = pending;
+            if let Err(error) = run(state, task).await {
+                tracing::warn!(
+                    task,
+                    code = error.code,
+                    "The task instance wake did not start"
+                );
+            }
+        });
+    })
 }
 
-fn node_wake_lock(node: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut locks = NODE_WAKE_LOCKS
+fn node_wake_lock(state: &WakeState, node: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut locks = state
+        .node_locks
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     Arc::clone(
@@ -196,7 +234,11 @@ fn node_wake_lock(node: &str) -> Arc<tokio::sync::Mutex<()>> {
 
 /// Enforces `awake_task_copy_count + in_flight < task_slots` before waking a sleeping Linux task
 /// instance, so waking parked tasks cannot oversubscribe a full node.
-async fn claim_wake_slot(host: &dyn Host, task: i64) -> HostResult<SlotAdmission> {
+async fn claim_wake_slot(
+    state: &Arc<WakeState>,
+    host: &dyn Host,
+    task: i64,
+) -> HostResult<SlotAdmission> {
     let Some(binding) = store::task_instance(task).await? else {
         return Ok(SlotAdmission::Ready(None));
     };
@@ -219,7 +261,7 @@ async fn claim_wake_slot(host: &dyn Host, task: i64) -> HostResult<SlotAdmission
     let Some(cap) = node.task_slots else {
         return Ok(SlotAdmission::Ready(None));
     };
-    let node_lock = node_wake_lock(&facts.node);
+    let node_lock = node_wake_lock(state, &facts.node);
     let _guard = node_lock.lock().await;
     let occupied = host.awake_task_copy_count(&facts.node).await?;
     let unrecorded = unrecorded_in_flight_on(host, &facts.node).await?;
@@ -234,19 +276,21 @@ async fn claim_wake_slot(host: &dyn Host, task: i64) -> HostResult<SlotAdmission
         );
         return Ok(SlotAdmission::Deferred);
     }
-    IN_FLIGHT_WAKES
+    state
+        .in_flight
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .entry(facts.node.clone())
         .or_default()
         .push(instance);
     Ok(SlotAdmission::Ready(Some(WakeSlotGuard {
+        state: Arc::clone(state),
         node: facts.node,
         instance_id: instance,
     })))
 }
 
-async fn run(task: i64) -> HostResult<()> {
+async fn run(state: Arc<WakeState>, task: i64) -> HostResult<()> {
     let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
         .await
         .map_err(|_| Refusal::new(500, "internal", "The Gateway Host is unavailable."))?
@@ -255,7 +299,7 @@ async fn run(task: i64) -> HostResult<()> {
     if !store::wake_requested(task).await? {
         return Ok(());
     }
-    let slot = match claim_wake_slot(&*host, task).await? {
+    let slot = match claim_wake_slot(&state, &*host, task).await? {
         SlotAdmission::Ready(slot) => slot,
         SlotAdmission::Deferred => return Ok(()),
     };

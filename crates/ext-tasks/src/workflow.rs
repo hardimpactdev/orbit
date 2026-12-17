@@ -1214,7 +1214,7 @@ pub(crate) async fn start_merge_round(
                 changed(task).await
             })
             .await?;
-            crate::park::schedule(task);
+            crate::park::schedule(task).await;
             return Ok(Err(error));
         }
         crate::conflict::mark_prepared(task, &round).await?;
@@ -1578,7 +1578,7 @@ fn dispatch_inner<'a>(
                     {
                         publish::schedule(Arc::clone(arc), task);
                     } else if advanced && needs_park_after_attention(task).await? {
-                        crate::park::schedule(task);
+                        crate::park::schedule(task).await;
                     }
                     return Ok(Ok(first_accepted));
                 }
@@ -1710,7 +1710,7 @@ pub(crate) async fn observe(host: Arc<dyn Host>, observation: &Observation) -> H
     {
         publish::schedule(host, task);
     } else if advanced && needs_park_after_attention(task).await? {
-        crate::park::schedule(task);
+        crate::park::schedule(task).await;
     }
     Ok(())
 }
@@ -2441,7 +2441,7 @@ pub(crate) async fn reconcile_on_node(host: &Arc<dyn Host>, node: &str) -> HostR
             continue;
         }
         let _ = reconcile_active_turn(host, task, now).await?;
-        crate::park::schedule(task);
+        crate::park::schedule(task).await;
     }
     Ok(())
 }
@@ -2471,7 +2471,7 @@ pub(crate) async fn reconcile_active_turns(
         }
     }
     for task in to_park {
-        crate::park::schedule(task);
+        crate::park::schedule(task).await;
     }
     Ok(())
 }
@@ -2886,7 +2886,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
     // A wake a restart interrupted starts again in the background; its end resumes the steps that waited for it.
     let waking = tasks_store::requested_wakes().await?;
     for task in &waking {
-        wake::start(*task);
+        wake::start(*task).await;
     }
     // Each open task that only waits parks once the loop let go of its lock; the Gateway's start does not wait for it.
     let mut settled = Vec::new();
@@ -2968,7 +2968,7 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
         }
     }
     for task in settled {
-        crate::park::schedule(task);
+        crate::park::schedule(task).await;
     }
     Ok(())
 }
@@ -3001,7 +3001,7 @@ pub(crate) async fn check_finished(
     .await?;
     dispatch_with_host(host, task).await?;
     if failure.is_some() && needs_park_after_attention(task).await? {
-        crate::park::schedule(task);
+        crate::park::schedule(task).await;
     }
     failure.map_or(Ok(()), Err)
 }

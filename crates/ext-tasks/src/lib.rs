@@ -251,6 +251,8 @@ impl Extension for Tasks {
 
     fn services(&self, services: &mut Registrar) {
         services.instance(queue::Queues::default());
+        services.instance(wake::WakeState::default());
+        services.instance(park::ParkState::default());
         services.instance_as::<dyn orbit_extension::task_groups::TaskGroups>(std::sync::Arc::new(
             groups::Groups,
         ));

@@ -515,7 +515,7 @@ async fn start(
             .await?;
             if duplicate {
                 // The base was already tried: the task only waits again, once the caller lets go of the task lock.
-                crate::park::schedule(task);
+                crate::park::schedule(task).await;
                 return Err(refuse(
                     "tasks.merge_round_unavailable",
                     "This head and base already had a conflict round.",

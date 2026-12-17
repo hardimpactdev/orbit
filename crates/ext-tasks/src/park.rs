@@ -23,52 +23,88 @@ use crate::{
     tasks, workflow,
 };
 
-/// How many parks [`schedule`] started that have not ended yet.
-static PENDING: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> =
-    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+/// Per-application count of pending background park checks started by [`schedule`]. Scoped per
+/// `Application` so parallel tests never wait on each other's park checks.
+pub(crate) struct ParkState {
+    pending: tokio::sync::watch::Sender<u64>,
+}
+
+impl Default for ParkState {
+    fn default() -> Self {
+        Self {
+            pending: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
+
+static FALLBACK_STATE: std::sync::LazyLock<Arc<ParkState>> =
+    std::sync::LazyLock::new(|| Arc::new(ParkState::default()));
+
+async fn state() -> Arc<ParkState> {
+    laravel::resolve::<ParkState>()
+        .await
+        .map_or_else(|_| Arc::clone(&FALLBACK_STATE), Into::into)
+}
 
 /// Waits until every park [`schedule`] started so far has ended. Tests use it; the Gateway never waits for a park.
 pub(crate) async fn settled() {
-    let _ = PENDING.subscribe().wait_for(|pending| *pending == 0).await;
+    let state = state().await;
+    let _ = state
+        .pending
+        .subscribe()
+        .wait_for(|pending| *pending == 0)
+        .await;
 }
 
 /// Looks at parking task `task` in the background, after the caller's task lock is released. [`settled`] waits for
 /// the part that can take the task lock: the checks and the record of the sleep, not the sleep on the node.
-pub(crate) fn schedule(task: i64) {
-    PENDING.send_modify(|pending| *pending += 1);
-    laravel::task::spawn(async move {
-        let mut pending = Some(Pending);
-        let result = match laravel::resolve::<dyn Host>().await {
-            Ok(host) => {
-                let host: Arc<dyn Host> = host.into();
-                match begin(&host, task).await {
-                    Ok(Some((instance, operation))) => {
-                        drop(pending.take());
-                        finish(&host, task, instance, operation).await
+pub(crate) fn schedule(task: i64) -> futures::future::BoxFuture<'static, ()> {
+    Box::pin(async move {
+        let state = state().await;
+        // Construct the RAII guard BEFORE `spawn` so dropping an unpolled future still decrements `pending`.
+        let mut pending = Some(Pending::enter(state));
+        laravel::task::spawn(async move {
+            let result = match laravel::resolve::<dyn Host>().await {
+                Ok(host) => {
+                    let host: Arc<dyn Host> = host.into();
+                    match begin(&host, task).await {
+                        Ok(Some((instance, operation))) => {
+                            drop(pending.take());
+                            finish(&host, task, instance, operation).await
+                        }
+                        Ok(None) => Ok(false),
+                        Err(error) => Err(error),
                     }
-                    Ok(None) => Ok(false),
-                    Err(error) => Err(error),
                 }
+                Err(_) => Ok(false),
+            };
+            drop(pending);
+            if let Err(error) = result {
+                tracing::warn!(
+                    task,
+                    code = error.code,
+                    "Could not look at parking the task"
+                );
             }
-            Err(_) => Ok(false),
-        };
-        drop(pending);
-        if let Err(error) = result {
-            tracing::warn!(
-                task,
-                code = error.code,
-                "Could not look at parking the task"
-            );
-        }
-    });
+        });
+    })
 }
 
 /// One park counted by [`settled`] until it is dropped.
-struct Pending;
+struct Pending {
+    state: Arc<ParkState>,
+}
+
+impl Pending {
+    fn enter(state: Arc<ParkState>) -> Self {
+        state.pending.send_modify(|pending| *pending += 1);
+        Self { state }
+    }
+}
 
 impl Drop for Pending {
     fn drop(&mut self) {
-        PENDING.send_modify(|pending| *pending -= 1);
+        self.state.pending.send_modify(|pending| *pending -= 1);
     }
 }
 

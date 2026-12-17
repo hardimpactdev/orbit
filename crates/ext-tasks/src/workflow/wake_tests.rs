@@ -912,6 +912,8 @@ impl TaskMergeQueue for MergeQueue {
 /// [`MergeQueue`] that starts no round until a test gives it one.
 fn app() -> Application {
     crate::tests::app_with(|services| {
+        services.instance(crate::wake::WakeState::default());
+        services.instance(crate::park::ParkState::default());
         services.singleton(|_| async { Ok(Fake::default()) });
         services.singleton_as(|app| async move {
             let fake: Arc<Fake> = app.resolve::<Fake>().await?;
