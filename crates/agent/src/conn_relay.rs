@@ -2,7 +2,7 @@
 
 mod http;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -510,7 +510,7 @@ impl Publisher {
 
 #[derive(Default)]
 struct State {
-    pending: HashMap<String, Observation>,
+    pending: OpenRequests,
     ids: HashSet<String>,
     order: VecDeque<String>,
     /// End events of followed, non-delegated threads that want a settle wait.
@@ -637,29 +637,9 @@ impl<O: Outbox> Sink<'_, O> {
     }
 
     async fn reconcile(&mut self, snapshot: Vec<Observation>, at: DateTime<Utc>) {
-        let still_waiting: HashSet<_> = snapshot
-            .iter()
-            .filter_map(|o| pending(&o.event).map(|id| (o.thread_id.as_str(), id)))
-            .collect();
         // Conn only reports current waits in the snapshot. Resolve stale requests before
         // forwarding new waits or terminal events, just as the live stream does.
-        let cleared: Vec<_> = self
-            .state
-            .pending
-            .values()
-            .filter_map(|old| {
-                let id = pending(&old.event)?;
-                (!still_waiting.contains(&(old.thread_id.as_str(), id))).then(|| Observation {
-                    event_id: format!("{}:input_resolved:{id}", old.thread_id),
-                    occurred_at: at,
-                    initial: true,
-                    event: Event::Cleared {
-                        request_id: id.to_owned(),
-                    },
-                    ..old.clone()
-                })
-            })
-            .collect();
+        let cleared = self.state.pending.cleared(&snapshot, at);
         for observation in cleared.into_iter().chain(snapshot) {
             self.emit(observation).await;
         }
@@ -691,20 +671,7 @@ impl<O: Outbox> Sink<'_, O> {
             self.state.end_seen(&observation.thread_id, run_id);
         }
         let id = observation.event_id.clone();
-        if pending(&observation.event).is_some() {
-            self.state
-                .pending
-                .insert(observation.thread_id.clone(), observation);
-        } else if let Event::Cleared { request_id } = observation.event
-            && self
-                .state
-                .pending
-                .get(&observation.thread_id)
-                .and_then(|current| pending(&current.event))
-                == Some(&request_id)
-        {
-            self.state.pending.remove(&observation.thread_id);
-        }
+        self.state.pending.observe(observation);
         self.state.ids.insert(id.clone());
         self.state.order.push_back(id);
         if self.state.order.len() > SEEN_EVENTS
@@ -712,6 +679,73 @@ impl<O: Outbox> Sink<'_, O> {
         {
             self.state.ids.remove(&expired);
         }
+    }
+}
+
+/// The requests each thread waits on: every open input and approval, in the order they
+/// opened. A thread can wait on several at once, such as a question and an approval, and
+/// each resolves on its own.
+#[derive(Default)]
+pub struct OpenRequests {
+    threads: BTreeMap<String, Vec<Observation>>,
+}
+
+impl OpenRequests {
+    /// Notes a relayed observation: a wait opens its request, and `input_resolved` closes it.
+    /// Other events change nothing.
+    pub fn observe(&mut self, observation: Observation) {
+        if let Some(id) = pending(&observation.event) {
+            let open = self
+                .threads
+                .entry(observation.thread_id.clone())
+                .or_default();
+            // A replayed wait replaces its earlier copy.
+            open.retain(|old| pending(&old.event) != Some(id));
+            open.push(observation);
+        } else if let Event::Cleared { request_id } = &observation.event
+            && let Some(open) = self.threads.get_mut(&observation.thread_id)
+        {
+            open.retain(|old| pending(&old.event) != Some(request_id.as_str()));
+            if open.is_empty() {
+                self.threads.remove(&observation.thread_id);
+            }
+        }
+    }
+
+    /// The request IDs `thread` waits on, oldest first.
+    pub fn waiting(&self, thread: &str) -> Vec<&str> {
+        self.threads
+            .get(thread)
+            .into_iter()
+            .flatten()
+            .filter_map(|open| pending(&open.event))
+            .collect()
+    }
+
+    /// The `input_resolved` events for every open request that Conn's reconnect `snapshot`
+    /// no longer reports, such as one answered while the relay was disconnected. Each
+    /// request is resolved once: relaying the result through [`Self::observe`] closes it.
+    pub fn cleared(&self, snapshot: &[Observation], at: DateTime<Utc>) -> Vec<Observation> {
+        let still_waiting: HashSet<_> = snapshot
+            .iter()
+            .filter_map(|o| pending(&o.event).map(|id| (o.thread_id.as_str(), id)))
+            .collect();
+        self.threads
+            .values()
+            .flatten()
+            .filter_map(|old| {
+                let id = pending(&old.event)?;
+                (!still_waiting.contains(&(old.thread_id.as_str(), id))).then(|| Observation {
+                    event_id: format!("{}:input_resolved:{id}", old.thread_id),
+                    occurred_at: at,
+                    initial: true,
+                    event: Event::Cleared {
+                        request_id: id.to_owned(),
+                    },
+                    ..old.clone()
+                })
+            })
+            .collect()
     }
 }
 
@@ -1395,6 +1429,69 @@ mod tests {
             .unwrap();
         assert_eq!(settled_run(&next(&mut seen).await), "run:t1:2");
         second.abort();
+    }
+
+    /// `waiting_for_input` of `kind` for `request` on `thread`.
+    fn waits(
+        stream: &tokio::sync::mpsc::UnboundedSender<String>,
+        thread: &str,
+        kind: &str,
+        request: &str,
+    ) {
+        frame(
+            stream,
+            &format!("{thread}:waiting_for_input:{request}"),
+            "waiting_for_input",
+            thread,
+            json!({"kind": kind, "runId": format!("run:{thread}:1"), "requestId": request}),
+        );
+    }
+
+    /// A thread waits on a question and an approval at once. The question is answered while
+    /// the relay is disconnected: the reconnect relays its resolution once, the approval stays
+    /// open, and a later reconnect resolves nothing again.
+    #[tokio::test]
+    async fn a_hidden_question_answered_while_disconnected_resolves_once() {
+        let mut conn = fake_conn::start().await;
+        let (task, mut seen, _relay) = relay(&conn, MAX_WAITS);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        waits(&stream, "t1", "input", "q1");
+        waits(&stream, "t1", "approval", "a1");
+        assert_eq!(next(&mut seen).await.event_id, "t1:waiting_for_input:q1");
+        assert_eq!(next(&mut seen).await.event_id, "t1:waiting_for_input:a1");
+        drop(stream);
+
+        // Conn's snapshot reports only the approval: the question was answered meanwhile.
+        let stream = next(&mut conn.streams).await;
+        waits(&stream, "t1", "approval", "a1");
+        synchronized(&stream);
+        let resolved = next(&mut seen).await;
+        assert_eq!(resolved.event_id, "t1:input_resolved:q1");
+        assert_eq!(
+            resolved.event,
+            Event::Cleared {
+                request_id: "q1".into()
+            }
+        );
+        waits(&stream, "t1", "input", "q2");
+        assert_eq!(next(&mut seen).await.event_id, "t1:waiting_for_input:q2");
+        drop(stream);
+
+        let stream = next(&mut conn.streams).await;
+        waits(&stream, "t1", "approval", "a1");
+        waits(&stream, "t1", "input", "q2");
+        synchronized(&stream);
+        frame(
+            &stream,
+            "t1:input_resolved:a1",
+            "input_resolved",
+            "t1",
+            json!({"requestId": "a1"}),
+        );
+        assert_eq!(next(&mut seen).await.event_id, "t1:input_resolved:a1");
+        assert!(seen.try_recv().is_err());
+        task.abort();
     }
 
     /// Conn evicted the MCP session (HTTP 404) after a wait it answered: a new MCP session
