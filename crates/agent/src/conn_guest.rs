@@ -381,6 +381,21 @@ fn thread_is_active(thread: &Value) -> Result<bool, String> {
         Some(Value::Array(items)) if items.is_empty() => {}
         Some(_) => return Ok(true),
     }
+    match obj.get("pendingBackgroundTasks") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) if items.is_empty() => {}
+        Some(Value::Array(_)) => return Ok(true),
+        Some(_) => {
+            return Err("conn.turn_probe: pendingBackgroundTasks is not an array".to_owned());
+        }
+    }
+    match obj.get("blockedOnThreadWait") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
+        Some(Value::Bool(true)) => return Ok(true),
+        Some(_) => {
+            return Err("conn.turn_probe: blockedOnThreadWait is not a boolean".to_owned());
+        }
+    }
     Ok(false)
 }
 
@@ -1317,8 +1332,8 @@ mod tests {
             parse_shell_turn_activity(
                 200,
                 r#"{"threads":[
-                    {"id":"t1","status":"idle","activeRunId":null,"activityRunStatus":null,"pendingRuntimeRequest":null,"openRequests":[]},
-                    {"id":"t2","status":"completed","activeRunId":null},
+                    {"id":"t1","status":"idle","activeRunId":null,"activityRunStatus":null,"pendingRuntimeRequest":null,"openRequests":[],"pendingBackgroundTasks":[],"blockedOnThreadWait":false},
+                    {"id":"t2","status":"completed","activeRunId":null,"pendingBackgroundTasks":null,"blockedOnThreadWait":null},
                     {"id":"t3","status":"interrupted"},
                     {"id":"t4","status":"failed"},
                     {"id":"t5","status":"cancelled"},
@@ -1328,7 +1343,8 @@ mod tests {
             Ok(TurnActivity::Idle)
         );
 
-        // Running / waiting / queued / activeRunId / pendingRuntimeRequest / openRequests -> Active.
+        // Running / waiting / queued / activeRunId / pendingRuntimeRequest / openRequests /
+        // pendingBackgroundTasks / blockedOnThreadWait -> Active.
         assert_eq!(
             parse_shell_turn_activity(
                 200,
@@ -1338,10 +1354,28 @@ mod tests {
                     {"id":"t3","status":"idle","pendingRuntimeRequest":{"id":"req-1"}},
                     {"id":"t4","status":"completed","openRequests":[{"id":"req-2"}]},
                     {"id":"t5","status":"waiting"},
-                    {"id":"t6","status":"completed"}
+                    {"id":"t6","status":"completed","activeRunId":null,"pendingBackgroundTasks":[{"id":"bg-1","status":"running"}]},
+                    {"id":"t7","status":"idle","activeRunId":null,"blockedOnThreadWait":true},
+                    {"id":"t8","status":"completed"}
                 ]}"#
             ),
-            Ok(TurnActivity::Active(5))
+            Ok(TurnActivity::Active(7))
+        );
+
+        // Malformed pendingBackgroundTasks or blockedOnThreadWait fails closed (Err).
+        assert!(
+            parse_shell_turn_activity(
+                200,
+                r#"{"threads":[{"id":"t1","status":"idle","pendingBackgroundTasks":"not-array"}]}"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_shell_turn_activity(
+                200,
+                r#"{"threads":[{"id":"t1","status":"idle","blockedOnThreadWait":"yes"}]}"#
+            )
+            .is_err()
         );
 
         // Unknown future status fails closed by counting as active.

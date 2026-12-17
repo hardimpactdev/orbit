@@ -234,7 +234,8 @@ pub fn add(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let _lock = lock(&ctx.roles)?;
     let s = resolve_settings(&ctx.roles, requested)?
         .with_runtimes(runtimes)?
-        .with_pki(pki)?;
+        .with_pki(pki)?
+        .effective();
     let plan_settings = match &station {
         Some(pin) => s.with_station_pin(pin),
         None => s.clone(),

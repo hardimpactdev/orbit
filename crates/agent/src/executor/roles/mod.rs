@@ -248,12 +248,7 @@ impl Settings {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
         }
         if out.station.is_none() {
-            out.station = std::fs::read(self.station_path())
-                .ok()
-                .and_then(|bytes| {
-                    serde_json::from_slice::<orbit_proto::station::StationIdentity>(&bytes).ok()
-                })
-                .filter(|identity| identity.validate().is_ok());
+            out.station = self.read_persisted_station();
         }
         if out.role_settings.is_some() {
             return out;
@@ -303,6 +298,26 @@ impl Settings {
     /// (never contains the ephemeral download URL).
     pub fn station_path(&self) -> String {
         format!("{}/station.json", self.state)
+    }
+
+    /// Reads and validates `<state>/station.json` directly from disk, ignoring any in-memory
+    /// `self.station` value.
+    pub fn read_persisted_station(&self) -> Option<orbit_proto::station::StationIdentity> {
+        std::fs::read(self.station_path())
+            .ok()
+            .and_then(|bytes| {
+                serde_json::from_slice::<orbit_proto::station::StationIdentity>(&bytes).ok()
+            })
+            .filter(|identity| identity.validate().is_ok())
+    }
+
+    /// Returns a copy of `self` whose `station` is reloaded fresh from `<state>/station.json` and
+    /// whose ephemeral `station_url` is cleared.
+    pub fn reload_station(&self) -> Self {
+        let mut out = self.clone();
+        out.station = self.read_persisted_station();
+        out.station_url = EphemeralUrl::none();
+        out
     }
 
     /// Returns a copy of `self` with `pin` staged in memory for planning and execution without

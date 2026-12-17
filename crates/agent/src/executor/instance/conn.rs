@@ -561,11 +561,14 @@ pub(crate) fn decide_station_reconcile(
 
 /// Issues a short-lived `orchestration:read` session and probes the running Conn Server for active
 /// turns, immediately logging out the temporary session. Fails closed on any error.
+/// Uses `running_exe` (the live daemon's binary) when available so a newly published Station CLI
+/// never migrates or diverges from an older live daemon's `--base-dir`.
 fn probe_active_turns(
     s: &roles::Settings,
     project: &str,
     name: &str,
     id: u64,
+    running_exe: Option<&str>,
 ) -> Result<TurnActivity, String> {
     let at = published(project, name)?;
     let probe_subject = format!("orbit-turn-probe-{}", uuid::Uuid::new_v4().simple());
@@ -579,7 +582,10 @@ fn probe_active_turns(
         "--scope",
         "orchestration:read",
     ];
-    let session = issue(&|a| cli(s, project, name, id, a), &args)?;
+    let session = issue(
+        &|a| cli_with_exe(s, project, name, id, running_exe, a),
+        &args,
+    )?;
     let outcome = conn_guest::active_turns(at, &session.token);
     if http(at, "POST", "/api/auth/logout", Some(&session.token), None).map(|(st, _)| st) != Ok(200)
     {
@@ -620,7 +626,7 @@ pub(super) fn reconcile_running_station(
     let active_exe = running_service_exe(project, name)?;
     let (decision, probe_error) =
         decide_station_reconcile(active_exe.as_deref(), &expected_exe, || {
-            probe_active_turns(s, project, name, id)
+            probe_active_turns(s, project, name, id, active_exe.as_deref())
         });
     match decision {
         ReconcileDecision::NotRunning => Ok(false),
@@ -699,28 +705,74 @@ fn agent_command(
     Ok(Zeroizing::new(answer.to_owned()))
 }
 
-/// Prefers `<runtime_root>/conn-server/current/conn-server`, falling back to legacy
-/// `/opt/conn-server/current/conn-server` inside pre-migration containers where the runtime path
-/// does not yet exist.
-fn resolve_cli_binary(client: &Local, s: &roles::Settings, project: &str, name: &str) -> String {
-    let preferred = runtime_binary(s);
-    if let Ok(path) = FilePath::new(project, name, &preferred)
-        && let Ok(stat) = client.stat_file(path, Instant::now() + Duration::from_secs(10))
+/// Selects the Conn Server CLI binary to invoke inside a container:
+/// 1. If `conn-server.service` is live and `running_exe` is a non-`(deleted)` `conn-server` path
+///    under `<runtime_root>/conn-server/` or `/opt/conn-server/`, use that exact running binary so
+///    we never run a newer CLI against an older live daemon's `--base-dir`.
+/// 2. Otherwise prefer `<runtime_root>/conn-server/current/conn-server` when present in the
+///    container, falling back to legacy `/opt/conn-server/current/conn-server` on pre-migration
+///    containers.
+pub(crate) fn select_cli_binary(
+    running_exe: Option<&str>,
+    runtime_root: &str,
+    runtime_bin: &str,
+    runtime_bin_exists: impl FnOnce() -> bool,
+) -> String {
+    if let Some(exe) = running_exe
+        && !exe.is_empty()
+        && !exe.ends_with(" (deleted)")
     {
-        return if stat.is_some() {
-            preferred
-        } else {
-            LEGACY_BINARY.to_owned()
-        };
+        let path = Path::new(exe);
+        let safe_path = path
+            .components()
+            .all(|c| !matches!(c, std::path::Component::ParentDir));
+        let trusted_prefix = exe.starts_with(&format!(
+            "{runtime_root}/{}/",
+            roles::runtime::station::DIR_NAME
+        )) || exe.starts_with(&format!("{LEGACY_ROOT}/"));
+        let is_conn_binary =
+            path.file_name().and_then(|n| n.to_str()) == Some(roles::runtime::station::BINARY_NAME);
+        if safe_path && trusted_prefix && is_conn_binary {
+            return exe.to_owned();
+        }
     }
-    if Path::new(&preferred).exists() {
-        preferred
+    if runtime_bin_exists() {
+        runtime_bin.to_owned()
     } else {
         LEGACY_BINARY.to_owned()
     }
 }
 
-/// Runs the server's CLI on the Instance's own state folder.
+fn container_has_runtime_binary(
+    client: &Local,
+    project: &str,
+    name: &str,
+    preferred: &str,
+) -> bool {
+    if let Ok(path) = FilePath::new(project, name, preferred)
+        && let Ok(stat) = client.stat_file(path, Instant::now() + Duration::from_secs(10))
+    {
+        return stat.is_some();
+    }
+    Path::new(preferred).exists()
+}
+
+fn resolve_cli_binary_with_exe(
+    client: &Local,
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    running_exe: Option<&str>,
+) -> String {
+    let runtime_root = roles::runtime::root(s);
+    let preferred = runtime_binary(s);
+    select_cli_binary(running_exe, &runtime_root, &preferred, || {
+        container_has_runtime_binary(client, project, name, &preferred)
+    })
+}
+
+/// Runs the server's CLI on the Instance's own state folder, matching the live daemon's binary
+/// version whenever `conn-server.service` is running.
 fn cli(
     s: &roles::Settings,
     project: &str,
@@ -728,8 +780,20 @@ fn cli(
     id: u64,
     args: &[&str],
 ) -> Result<Zeroizing<String>, String> {
+    let running_exe = running_service_exe(project, name).ok().flatten();
+    cli_with_exe(s, project, name, id, running_exe.as_deref(), args)
+}
+
+fn cli_with_exe(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+    id: u64,
+    running_exe: Option<&str>,
+    args: &[&str],
+) -> Result<Zeroizing<String>, String> {
     let client = Local::default();
-    let binary = resolve_cli_binary(&client, s, project, name);
+    let binary = resolve_cli_binary_with_exe(&client, s, project, name, running_exe);
     let state = state_dir(id);
     let mut argv = vec![binary.as_str()];
     argv.extend_from_slice(args);
@@ -1269,13 +1333,65 @@ mod tests {
     }
 
     #[test]
-    fn resolve_cli_binary_prefers_runtime_and_falls_back_to_legacy_pre_migration() {
+    fn resolve_cli_binary_prefers_live_daemon_exe_then_runtime_then_legacy() {
         let fake = orbit_incus::fake::Fake::new();
         let client = Local::at(&fake.socket());
         let s = roles::tests::settings("orbit");
-        let url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fopt%2Forbit-runtime%2Fconn-server%2Fcurrent%2Fconn-server HTTP/1.0";
+        let runtime_root = "/opt/orbit-runtime";
+        let runtime_bin = "/opt/orbit-runtime/conn-server/current/conn-server";
+        let old_runtime_exe =
+            "/opt/orbit-runtime/conn-server/1111111111111111111111111111111111111111/conn-server";
+        let old_legacy_exe = "/opt/conn-server/0.7.3/conn-server";
 
-        // Present in container -> uses shared runtime path.
+        // 1. Live older runtime daemon exe wins over newer `current` without even statting `current`.
+        assert_eq!(
+            select_cli_binary(Some(old_runtime_exe), runtime_root, runtime_bin, || {
+                panic!("should not stat runtime_bin when live exe is usable")
+            }),
+            old_runtime_exe
+        );
+
+        // 2. Live legacy `/opt/conn-server/<ver>/conn-server` daemon exe wins over runtime `current`.
+        assert_eq!(
+            select_cli_binary(Some(old_legacy_exe), runtime_root, runtime_bin, || {
+                panic!("should not stat runtime_bin when live legacy exe is usable")
+            }),
+            old_legacy_exe
+        );
+
+        // 3. Deleted live exe falls back to runtime_bin when present, else legacy.
+        let deleted = format!("{old_runtime_exe} (deleted)");
+        assert_eq!(
+            select_cli_binary(Some(&deleted), runtime_root, runtime_bin, || true),
+            runtime_bin
+        );
+        assert_eq!(
+            select_cli_binary(Some(&deleted), runtime_root, runtime_bin, || false),
+            LEGACY_BINARY
+        );
+
+        // 4. Untrusted or traversal exe path is rejected and falls back safely.
+        assert_eq!(
+            select_cli_binary(
+                Some("/tmp/evil/conn-server"),
+                runtime_root,
+                runtime_bin,
+                || true
+            ),
+            runtime_bin
+        );
+        assert_eq!(
+            select_cli_binary(
+                Some("/opt/orbit-runtime/conn-server/../../bin/conn-server"),
+                runtime_root,
+                runtime_bin,
+                || true,
+            ),
+            runtime_bin
+        );
+
+        // 5. No live daemon (`None`): probes container via Incus and prefers runtime over legacy.
+        let url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fopt%2Forbit-runtime%2Fconn-server%2Fcurrent%2Fconn-server HTTP/1.0";
         fake.file_exchange(
             &format!("HEAD {url}"),
             &[],
@@ -1283,8 +1399,8 @@ mod tests {
             b"HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0755\r\nContent-Length: 0\r\n\r\n",
         );
         assert_eq!(
-            resolve_cli_binary(&client, &s, "orbit-instances", "instance-7"),
-            "/opt/orbit-runtime/conn-server/current/conn-server"
+            resolve_cli_binary_with_exe(&client, &s, "orbit-instances", "instance-7", None),
+            runtime_bin
         );
 
         // Missing in pre-migration container -> falls back to legacy `/opt/conn-server/current/conn-server`.
@@ -1295,7 +1411,7 @@ mod tests {
             b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n",
         );
         assert_eq!(
-            resolve_cli_binary(&client, &s, "orbit-instances", "instance-7"),
+            resolve_cli_binary_with_exe(&client, &s, "orbit-instances", "instance-7", None),
             LEGACY_BINARY
         );
         fake.assert_file_exchanges_finished();

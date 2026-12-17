@@ -1056,7 +1056,7 @@ fn fetch_station_with(
     if super::runtime::station_installed(root, id) {
         return Ok(false);
     }
-    if fs::metadata(dest).is_ok_and(|meta| meta.is_file() && meta.len() == bytes)
+    if fs::symlink_metadata(dest).is_ok_and(|meta| meta.is_file() && meta.len() == bytes)
         && sha256_file(dest).is_ok_and(|found| found == sha256)
     {
         return Ok(false);
@@ -2079,8 +2079,15 @@ exit 1
             Ok(false)
         );
 
-        // Installed release skips download even when cache is gone and url=None.
+        // A symlinked cache file pointing to a valid payload must NOT count as a cache hit.
+        let outside = dir.path().join("outside-station.tar.gz");
+        fs::rename(&dest, &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, &dest).unwrap();
+        let err = fetch_station(&root, &id, &sha256, bytes, None, &dest).unwrap_err();
+        assert!(err.contains("no download URL"), "{err}");
         fs::remove_file(&dest).unwrap();
+
+        // Installed release skips download even when cache is gone and url=None.
         let installed = root.join("conn-server").join(&id);
         for (rel, exec) in [
             ("conn-server", true),

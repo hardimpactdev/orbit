@@ -8,6 +8,7 @@
 //! [`crate::state::NodeState::station`].
 
 use std::fmt;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,9 +37,9 @@ pub fn is_valid_sha256(sha256: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Validates a Station download URL: strictly `https://` with a non-empty host, no embedded
-/// credentials (`user:pass@`), no ASCII control characters, whitespace, quotes, or backslashes,
-/// and within [`MAX_STATION_URL_BYTES`].
+/// Validates a Station download URL: strictly ASCII `https://` with a non-empty, non-loopback,
+/// non-link-local, non-unspecified host, no embedded credentials (`user:pass@`), no ASCII control
+/// characters, whitespace, quotes, or backslashes, and within [`MAX_STATION_URL_BYTES`].
 ///
 /// # Errors
 ///
@@ -49,7 +50,7 @@ pub fn validate_url(url: &str) -> Result<(), &'static str> {
     }
     if url
         .bytes()
-        .any(|b| b <= b' ' || b == 0x7f || b == b'"' || b == b'\\')
+        .any(|b| !b.is_ascii() || b <= b' ' || b == 0x7f || b == b'"' || b == b'\\')
     {
         return Err("station.url contains invalid characters");
     }
@@ -60,8 +61,8 @@ pub fn validate_url(url: &str) -> Result<(), &'static str> {
     if authority.is_empty() || authority.contains('@') {
         return Err("station.url must have a host without embedded credentials");
     }
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((ipv6, after)) = bracketed.split_once(']') else {
+    let (host, bracketed) = if let Some(inner) = authority.strip_prefix('[') {
+        let Some((ipv6, after)) = inner.split_once(']') else {
             return Err("station.url has an invalid bracketed host");
         };
         if ipv6.is_empty()
@@ -72,19 +73,57 @@ pub fn validate_url(url: &str) -> Result<(), &'static str> {
         {
             return Err("station.url has an invalid host or port");
         }
-        ipv6
+        (ipv6, true)
     } else if let Some((host, port)) = authority.split_once(':') {
         if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
             return Err("station.url has an invalid port");
         }
-        host
+        (host, false)
     } else {
-        authority
+        (authority, false)
     };
     if host.is_empty() {
         return Err("station.url must specify a host");
     }
+    validate_host(host, bracketed)?;
     Ok(())
+}
+
+fn validate_host(host: &str, bracketed: bool) -> Result<(), &'static str> {
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty() || normalized == "localhost" || normalized.ends_with(".localhost") {
+        return Err("station.url host is not allowed");
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            return Err("station.url host is not allowed");
+        }
+        return Ok(());
+    }
+    if bracketed {
+        return Err("station.url has an invalid IPv6 literal");
+    }
+    // Reject non-canonical numeric IPv4 forms (e.g. `127.1`, `0177.0.0.1`, `0x7f000001`,
+    // `2130706433`) where the final label starts with a digit; valid DNS TLDs start with a letter.
+    let last_label = normalized.rsplit('.').next().unwrap_or("");
+    if last_label.starts_with(|c: char| c.is_ascii_digit()) {
+        return Err("station.url host is not allowed");
+    }
+    Ok(())
+}
+
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_loopback() || v4.is_link_local() || v4.is_unspecified())
+        }
+    }
 }
 
 /// Strips query strings, fragments, and any embedded credentials from `url` for safe logging.
@@ -296,6 +335,23 @@ mod tests {
             "https://user:pass@s3.example.test/a.tar.gz",
             "https://s3.example.test/has space.tar.gz",
             "https://s3.example.test/has\nnewline.tar.gz",
+            "https://s3.example.test/caf\u{00e9}.tar.gz",
+            "https://localhost/station.tar.gz",
+            "https://LOCALHOST./station.tar.gz",
+            "https://sub.localhost/station.tar.gz",
+            "https://127.0.0.1/station.tar.gz",
+            "https://127.0.0.2:8443/station.tar.gz",
+            "https://127.1/station.tar.gz",
+            "https://0177.0.0.1/station.tar.gz",
+            "https://2130706433/station.tar.gz",
+            "https://0x7f000001/station.tar.gz",
+            "https://0.0.0.0/station.tar.gz",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[::1]/station.tar.gz",
+            "https://[::]/station.tar.gz",
+            "https://[fe80::1]/station.tar.gz",
+            "https://[::ffff:127.0.0.1]/station.tar.gz",
+            "https://[::ffff:169.254.169.254]/latest",
             &format!(
                 "https://s3.example.test/{}",
                 "a".repeat(MAX_STATION_URL_BYTES)
@@ -305,6 +361,16 @@ mod tests {
             bad.url = bad_url.to_owned();
             let err = bad.validate().unwrap_err();
             assert!(!err.contains("pass"), "must not echo URL: {err}");
+        }
+
+        // Public IPv4 and IPv6 HTTPS URLs remain allowed.
+        for ok_url in [
+            "https://198.51.100.10/station.tar.gz",
+            "https://[2001:db8::1]:443/station.tar.gz",
+        ] {
+            let mut ok = pin.clone();
+            ok.url = ok_url.to_owned();
+            assert_eq!(ok.validate(), Ok(()), "{ok_url}");
         }
     }
 

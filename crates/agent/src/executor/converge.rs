@@ -110,6 +110,38 @@ fn converge_with_post_app_dev(
     configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
     reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, bool, bool),
 ) -> Result<Value, String> {
+    converge_with_hooks(
+        ctx,
+        params,
+        configure_apt,
+        install_fleet_root_ca,
+        configure_firewall,
+        role::apply,
+        observe,
+        reconcile_after_app_dev,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn converge_with_hooks(
+    ctx: &Context,
+    params: &Value,
+    configure_apt: impl FnOnce() -> Result<(), String>,
+    install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
+    configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
+    mut apply_role: impl FnMut(
+        &roles::Settings,
+        &str,
+        &[roles::Step],
+        &mut roles::Run,
+    ) -> Result<Vec<Value>, ActionError>,
+    observe_state: impl Fn(
+        &roles::Settings,
+        &str,
+        &crate::observer::state::SessionKey,
+    ) -> orbit_proto::state::NodeState,
+    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, bool, bool),
+) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
         return Err(format!("unknown role: {bad}"));
@@ -136,9 +168,12 @@ fn converge_with_post_app_dev(
     }
     let s = role::resolve_settings(&ctx.roles, p.settings)?
         .with_runtimes(p.runtimes)?
-        .with_pki(p.pki)?;
+        .with_pki(p.pki)?
+        .effective();
     // Stage any incoming StationPin in memory only; `<state>/station.json` is written only after
     // `app-dev` successfully installs, verifies, and flips `conn-server/current`.
+    // When `p.station` is `None`, `s` keeps the persisted `<state>/station.json` loaded by
+    // `effective()` even when `p.runtimes` is `Some(...)`.
     let plan_settings = match &p.station {
         Some(pin) => s.with_station_pin(pin),
         None => s.clone(),
@@ -155,7 +190,7 @@ fn converge_with_post_app_dev(
             .collect();
         database_server::sync_active(&database_server::active_servers_file(&s.state), &recorded)?;
     }
-    let before = observe(&plan_settings, &ctx.node, &ctx.session_key);
+    let before = observe_state(&plan_settings, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
     let mut app_dev_ready = false;
     let mut runtime_cli_changed = false;
@@ -173,13 +208,18 @@ fn converge_with_post_app_dev(
     for name in &p.roles {
         if !p.full && before.roles.get(name).is_some_and(|r| r.in_sync()) {
             if name == "app-dev" {
+                if let Some(pin) = &p.station
+                    && s.read_persisted_station().as_ref() != Some(&pin.identity)
+                {
+                    s.save_station(&pin.identity)?;
+                }
                 app_dev_ready = true;
             }
             outcomes.insert(name.clone(), json!({"status": "unchanged"}));
             continue;
         }
         let started = Instant::now();
-        let outcome = match role::apply(
+        let outcome = match apply_role(
             &plan_settings,
             name,
             &roles::install(name, &plan_settings),
@@ -233,11 +273,15 @@ fn converge_with_post_app_dev(
             break;
         }
     }
-    configure_firewall(&s, p.transport_ports)?;
-    let state = observe(&s, &ctx.node, &ctx.session_key);
+    // Reload `<state>/station.json` fresh from disk: if `app-dev` upgraded Station A -> B and
+    // saved B, `after.station` sees B; if `app-dev` failed, `after.station` keeps A (never the
+    // failed pin).
+    let after = s.reload_station();
+    configure_firewall(&after, p.transport_ports)?;
+    let state = observe_state(&after, &ctx.node, &ctx.session_key);
     drop(lock);
     if app_dev_ready {
-        reconcile_after_app_dev(ctx, &s.effective(), runtime_cli_changed, station_changed);
+        reconcile_after_app_dev(ctx, &after, runtime_cli_changed, station_changed);
     }
     Ok(json!({"roles": outcomes, "state": state}))
 }
@@ -586,6 +630,167 @@ mod tests {
             &s,
             &["runtime claude 2.1.346"]
         ));
+
+        std::fs::remove_dir_all(&ctx.roles.state).unwrap();
+    }
+
+    #[test]
+    fn station_lifecycle_preserves_pin_across_runtimes_updates_reloads_on_upgrade_and_heals_in_sync()
+     {
+        use orbit_proto::station::StationIdentity;
+
+        let ctx = ctx();
+        let pin_a = StationIdentity {
+            commit: "a".repeat(40),
+            sha256: "1".repeat(64),
+            bytes: 10_000,
+        };
+        let pin_b = StationIdentity {
+            commit: "b".repeat(40),
+            sha256: "2".repeat(64),
+            bytes: 20_000,
+        };
+        let bun = orbit_proto::runtimes::bun().default;
+
+        // Seed `<state>/station.json` with Station A.
+        ctx.roles.save_station(&pin_a).unwrap();
+
+        // (i) params.runtimes = Some(...), params.station = None must preserve persisted Station A
+        // in both plan_settings (app-dev install steps) and post-converge reconcile settings.
+        let planned_station = std::cell::RefCell::new(None);
+        let reconciled_station = std::cell::RefCell::new(None);
+        converge_with_hooks(
+            &ctx,
+            &json!({
+                "roles": ["app-dev"],
+                "runtimes": {"php": ["8.5"], "bun": [bun]},
+            }),
+            || Ok(()),
+            |_, _| unreachable!(),
+            |_, _| Ok(()),
+            |s, role, steps, _| {
+                assert_eq!(role, "app-dev");
+                *planned_station.borrow_mut() = s.station.clone();
+                // Must plan Station A, never silently downgrade to embedded pins::CONN_SERVER_VERSION.
+                assert!(steps.iter().any(|st| matches!(
+                    st,
+                    roles::Step::RuntimeStation { id, .. } if id == &pin_a.commit
+                )));
+                role::record_applied(s, role, &roles::check::plan_digest(steps))?;
+                Ok(vec![])
+            },
+            observe,
+            |_, s, _, _| {
+                *reconciled_station.borrow_mut() = s.station.clone();
+            },
+        )
+        .unwrap();
+        assert_eq!(*planned_station.borrow(), Some(pin_a.clone()));
+        assert_eq!(*reconciled_station.borrow(), Some(pin_a.clone()));
+        assert_eq!(ctx.roles.read_persisted_station(), Some(pin_a.clone()));
+
+        // (ii) Upgrading Station A -> B with params.runtimes = None and params.station = Some(pin_B)
+        // must reload `after.station == Some(pin_B)` for observe, reconcile, and Layout cache retention.
+        let observed_after = std::cell::RefCell::new(None);
+        let reconciled_after = std::cell::RefCell::new(None);
+        converge_with_hooks(
+            &ctx,
+            &json!({
+                "roles": ["app-dev"],
+                "station": {
+                    "commit": pin_b.commit,
+                    "sha256": pin_b.sha256,
+                    "bytes": pin_b.bytes,
+                    "url": "https://s3.example.test/station-b.tar.gz?X-Amz-Signature=sig-b"
+                }
+            }),
+            || Ok(()),
+            |_, _| unreachable!(),
+            |_, _| Ok(()),
+            |s, role, steps, _| {
+                assert_eq!(s.station.as_ref(), Some(&pin_b));
+                assert!(steps.iter().any(|st| matches!(
+                    st,
+                    roles::Step::RuntimeStation { id, .. } if id == &pin_b.commit
+                )));
+                role::record_applied(s, role, &roles::check::plan_digest(steps))?;
+                Ok(vec![json!({
+                    "step": format!("link /opt/orbit-runtime/conn-server/current -> {}", pin_b.commit),
+                    "changed": true
+                })])
+            },
+            |s, node, key| {
+                *observed_after.borrow_mut() = s.station.clone();
+                let mut state = observe(s, node, key);
+                // Simulate disk matching pin_b once installed.
+                state.station = s.station.as_ref().map(StationIdentity::digest);
+                state
+            },
+            |_, s, _, station_changed| {
+                assert!(station_changed);
+                *reconciled_after.borrow_mut() = s.station.clone();
+            },
+        )
+        .unwrap();
+        assert_eq!(*observed_after.borrow(), Some(pin_b.clone()));
+        assert_eq!(*reconciled_after.borrow(), Some(pin_b.clone()));
+        let layout_after = roles::runtime::Layout::of_dev(
+            &ctx.roles.effective().runtimes(),
+            reconciled_after.borrow().as_ref(),
+        );
+        assert!(layout_after.cache_files.contains(&pin_b.sha256));
+        assert!(!layout_after.cache_files.contains(&pin_a.sha256));
+
+        // (iii) `in_sync` fast-path heals missing or stale `<state>/station.json`.
+        std::fs::remove_file(ctx.roles.station_path()).unwrap();
+        assert_eq!(ctx.roles.read_persisted_station(), None);
+        let apply_called = std::cell::Cell::new(false);
+        let reconciled_healed = std::cell::RefCell::new(None);
+        let out = converge_with_hooks(
+            &ctx,
+            &json!({
+                "roles": ["app-dev"],
+                "station": {
+                    "commit": pin_b.commit,
+                    "sha256": pin_b.sha256,
+                    "bytes": pin_b.bytes,
+                    "url": "https://s3.example.test/station-b.tar.gz?X-Amz-Signature=sig-b-2"
+                }
+            }),
+            || Ok(()),
+            |_, _| unreachable!(),
+            |_, _| Ok(()),
+            |_, _, _, _| {
+                apply_called.set(true);
+                Ok(vec![])
+            },
+            |s, node, key| {
+                let mut state = observe(s, node, key);
+                // Simulate app-dev already in sync on disk for pin_b.
+                if let Some(applied) = role::applied(s, "app-dev") {
+                    let planned = roles::check::plan_digest(&roles::install("app-dev", s));
+                    state.roles.insert(
+                        "app-dev".into(),
+                        orbit_proto::state::RoleState {
+                            planned: key.mark(&planned),
+                            applied: Some(key.mark(&applied)),
+                            drift: vec![],
+                        },
+                    );
+                }
+                state.station = s.station.as_ref().map(StationIdentity::digest);
+                state
+            },
+            |_, s, _, _| {
+                *reconciled_healed.borrow_mut() = s.station.clone();
+            },
+        )
+        .unwrap();
+        assert!(!apply_called.get(), "in_sync fast-path must skip apply");
+        assert_eq!(out["roles"]["app-dev"]["status"], "unchanged");
+        assert_eq!(ctx.roles.read_persisted_station(), Some(pin_b.clone()));
+        assert_eq!(*reconciled_healed.borrow(), Some(pin_b.clone()));
+        assert_eq!(out["state"]["station"], pin_b.digest());
 
         std::fs::remove_dir_all(&ctx.roles.state).unwrap();
     }
