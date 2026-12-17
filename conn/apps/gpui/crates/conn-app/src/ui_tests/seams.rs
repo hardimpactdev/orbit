@@ -219,6 +219,9 @@ fn a_wide_sidebar_squeezes_the_right_panel_as_drawn_and_keeps_its_width(cx: &mut
         app.read(cx)
             .right_panel_effective_width_for_test(TEST_WINDOW_WIDTH)
     });
-    // The chat keeps 360: 1440 - 54 - 480 - 360 = 546.
-    assert_eq!(drawn, 546.0);
+    // Without the 54px rail, chat keeps 360: 1440 - 480 - 360 = 600.
+    assert_eq!(drawn, 600.0);
+    // And on a narrower viewport (1380px), the right panel squeezes to 1380 - 480 - 360 = 540.
+    let squeezed = cx.read(|cx| app.read(cx).right_panel_effective_width_for_test(1380.0));
+    assert_eq!(squeezed, 540.0);
 }

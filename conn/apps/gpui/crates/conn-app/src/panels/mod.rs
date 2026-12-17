@@ -3393,6 +3393,7 @@ impl RightPanel {
                 });
             }),
             on_open_sidebar: Rc::new(|_, _| {}),
+            on_open_settings: Rc::new(|_, _| {}),
         };
 
         let active = self.displayed_surface(self.surface(), self.tabs.tabs(), cx);
