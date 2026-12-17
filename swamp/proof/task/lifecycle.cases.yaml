@@ -46,6 +46,7 @@ cases:
       - "POST /tasks/{task}/start refuses a backlog task with 409 tasks.not_ready and /complete refuses with 409 tasks.not_completable"
       - "POST /tasks/{task}/cancel runs Operation tasks.cancel and transitions the task to cancelled"
       - "DELETE /api/v1/tasks/{task} refuses a top-level task and removes a subtask while the parent remains in backlog"
+      - "reads report hub.instance_state unassigned and hub.instance_id null for a backlog task, and unknown and null once it is cancelled, offer no wake action, and repeated reads over HTTP, the list, MCP and task:agent:list start no Operation and leave the task's agent list empty"
     summary: Exercise backlog task create, list, show, update, agent list, lifecycle refusals, cancel, and destroy.
     setup:
       - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
@@ -89,6 +90,8 @@ cases:
                   - {path: data.id, equals: "${task_id}"}
                   - {path: data.todo_readiness.ready, equals: false}
                   - {path: data.hub.station, equals: unknown}
+                  - {path: data.hub.instance_state, equals: unassigned}
+                  - {path: data.hub.instance_id, is_null: true}
                   - {path: data.hub.available_actions, equals: [cancel]}
           - api:
               method: GET
@@ -161,6 +164,60 @@ cases:
                   - {path: data.status, equals: backlog}
                   - {path: data.subtasks, equals: []}
                   - {path: data.hub.available_actions, equals: [cancel]}
+      # Reads are passive: however often a task is read, over HTTP, the list and MCP, it reports the same
+      # hub.instance_state, offers no wake and starts no Operation.
+      - act:
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.hub.instance_state, equals: unassigned}
+                  - {path: data.hub.instance_id, is_null: true}
+                  - {path: data.hub.available_actions, not_contains: wake}
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.hub.instance_state, equals: unassigned}
+                  - {path: data.0.hub.instance_id, is_null: true}
+                  - {path: data.0.hub.available_actions, not_contains: wake}
+          - mcp:
+              tool: task-show
+              arguments: {task: "${task_id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.hub.instance_state, equals: unassigned}
+                  - {path: data.hub.instance_id, is_null: true}
+                  - {path: data.hub.available_actions, not_contains: wake}
+          # A backlog task has no agent, and reading its agents starts nothing.
+          - api:
+              method: GET
+              path: "tasks/${task_id}/agents"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, equals: []}
+          - api:
+              method: GET
+              path: "tasks/${task_id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.hub.instance_state, equals: unassigned}
+                  - {path: data.hub.instance_id, is_null: true}
+        expect:
+          - unchanged: {since: act, what: [operations]}
       - act:
           - api:
               method: POST
@@ -179,6 +236,8 @@ cases:
                 request: none
                 json:
                   - {path: data.status, equals: cancelled}
+                  - {path: data.hub.instance_state, equals: unknown}
+                  - {path: data.hub.instance_id, is_null: true}
                   - {path: data.hub.available_actions, equals: []}
 
   - id: macos-runner-target-is-validated-when-configured
