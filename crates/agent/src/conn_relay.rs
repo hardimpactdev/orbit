@@ -2,7 +2,7 @@
 
 mod http;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -510,7 +510,9 @@ impl Publisher {
 
 #[derive(Default)]
 struct State {
-    pending: HashMap<String, Observation>,
+    /// Every open request the relay has relayed, by thread and request ID: a thread can wait
+    /// on a question and an approval at once. Ordered, so a reconnect resolves them in order.
+    pending: BTreeMap<(String, String), Observation>,
     ids: HashSet<String>,
     order: VecDeque<String>,
     /// End events of followed, non-delegated threads that want a settle wait.
@@ -743,19 +745,13 @@ impl<I: Instances, O: Outbox> Sink<'_, I, O> {
             self.state.end_seen(&observation.thread_id, run_id);
         }
         let id = observation.event_id.clone();
-        if pending(&observation.event).is_some() {
+        if let Some(request) = pending(&observation.event) {
+            let key = (observation.thread_id.clone(), request.to_owned());
+            self.state.pending.insert(key, observation);
+        } else if let Event::Cleared { request_id } = observation.event {
             self.state
                 .pending
-                .insert(observation.thread_id.clone(), observation);
-        } else if let Event::Cleared { request_id } = observation.event
-            && self
-                .state
-                .pending
-                .get(&observation.thread_id)
-                .and_then(|current| pending(&current.event))
-                == Some(&request_id)
-        {
-            self.state.pending.remove(&observation.thread_id);
+                .remove(&(observation.thread_id, request_id));
         }
         self.state.ids.insert(id.clone());
         self.state.order.push_back(id);
@@ -1395,6 +1391,123 @@ mod tests {
             "{refused:?}"
         );
         assert_eq!(refused.thread_id, "t2");
+        drop(stream);
+        task.abort();
+    }
+
+    /// The event IDs the relay emits on `stream` up to a marker: a delegated thread's turn end,
+    /// which opens no wait. Conn's stream is ordered, so the marker closes everything before it.
+    async fn emitted_before_marker(
+        stream: &tokio::sync::mpsc::UnboundedSender<String>,
+        seen: &mut tokio::sync::mpsc::UnboundedReceiver<Observation>,
+        marker: &str,
+    ) -> Vec<String> {
+        ended(stream, "delegated-marker", marker);
+        let mut ids = Vec::new();
+        loop {
+            let observation = next(seen).await;
+            if observation.thread_id == "delegated-marker" {
+                assert_eq!(finished_run(&observation), marker);
+                return ids;
+            }
+            ids.push(observation.event_id);
+        }
+    }
+
+    /// A wait `thread` has open on request `request` of `kind`, from the snapshot when `initial`.
+    fn waiting(
+        stream: &tokio::sync::mpsc::UnboundedSender<String>,
+        thread: &str,
+        request: &str,
+        kind: &str,
+        initial: bool,
+    ) {
+        frame(
+            stream,
+            &format!("{thread}:waiting_for_input:{request}"),
+            "waiting_for_input",
+            thread,
+            json!({"kind": kind, "requestId": request, "runId": format!("run:{thread}:1"),
+                "initial": initial}),
+        );
+    }
+
+    /// A question and an approval are open on one run; the stream drops and the question is
+    /// answered while the relay is away, so the next snapshot names only the approval. The relay
+    /// resolves the question exactly once and keeps the approval, and another thread's request
+    /// with the same ID, open. A repeated resolution or a further replay emits nothing more.
+    #[tokio::test]
+    async fn a_request_answered_while_disconnected_is_resolved_once_beside_another_open_one() {
+        let mut conn = fake_conn::start().await;
+        let (task, mut seen, _, _relay) = relay(&conn, disk(&[]), MAX_WAITS);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        waiting(&stream, "t1", "q1", "input", false);
+        waiting(&stream, "t1", "a2", "approval", false);
+        waiting(&stream, "t2", "q1", "input", false);
+        assert_eq!(
+            emitted_before_marker(&stream, &mut seen, "m1").await,
+            [
+                "t1:waiting_for_input:q1",
+                "t1:waiting_for_input:a2",
+                "t2:waiting_for_input:q1"
+            ]
+        );
+
+        // q1 on t1 is answered while the relay is away: the snapshot names only the others.
+        drop(stream);
+        let stream = next(&mut conn.streams).await;
+        waiting(&stream, "t1", "a2", "approval", true);
+        waiting(&stream, "t2", "q1", "input", true);
+        synchronized(&stream);
+        assert_eq!(
+            emitted_before_marker(&stream, &mut seen, "m2").await,
+            ["t1:input_resolved:q1"]
+        );
+
+        // Conn resolving it again live, and a further replay, emit nothing.
+        frame(
+            &stream,
+            "t1:input_resolved:q1",
+            "input_resolved",
+            "t1",
+            json!({"requestId": "q1"}),
+        );
+        assert!(
+            emitted_before_marker(&stream, &mut seen, "m3")
+                .await
+                .is_empty()
+        );
+        drop(stream);
+        let stream = next(&mut conn.streams).await;
+        waiting(&stream, "t1", "a2", "approval", true);
+        waiting(&stream, "t2", "q1", "input", true);
+        synchronized(&stream);
+        assert!(
+            emitted_before_marker(&stream, &mut seen, "m4")
+                .await
+                .is_empty()
+        );
+
+        // The approval and t2's question stayed open: each resolves on its own, once.
+        frame(
+            &stream,
+            "t1:input_resolved:a2",
+            "input_resolved",
+            "t1",
+            json!({"requestId": "a2"}),
+        );
+        assert_eq!(
+            emitted_before_marker(&stream, &mut seen, "m5").await,
+            ["t1:input_resolved:a2"]
+        );
+        drop(stream);
+        let stream = next(&mut conn.streams).await;
+        synchronized(&stream);
+        assert_eq!(
+            emitted_before_marker(&stream, &mut seen, "m6").await,
+            ["t2:input_resolved:q1"]
+        );
         drop(stream);
         task.abort();
     }
