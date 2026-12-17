@@ -36,6 +36,8 @@ pub enum OrbitRealtimeEvent {
     FleetChanged,
     /// Re-read the bound profile after a notice or a poll without NATS.
     ProfileChanged,
+    /// Orbit Hub updated the fleet-wide pull request projection.
+    PullRequestsInvalidated,
 }
 
 /// Classifies non-task Orbit realtime events into app-wide invalidations.
@@ -52,6 +54,7 @@ pub fn orbit_realtime_event(event: &str) -> Option<OrbitRealtimeEvent> {
         | "conn.environment.registered"
         | "conn.environment.removed" => Some(OrbitRealtimeEvent::FleetChanged),
         "conn.profile.updated" | "profile.updated" => Some(OrbitRealtimeEvent::ProfileChanged),
+        "pull_request.invalidated" => Some(OrbitRealtimeEvent::PullRequestsInvalidated),
         other if other.starts_with("deployment.") => Some(OrbitRealtimeEvent::FleetChanged),
         _ => None,
     }
@@ -477,6 +480,7 @@ struct Pending {
     batch: Option<TasksInvalidation>,
     fleet_dirty: bool,
     profile_dirty: bool,
+    pull_requests_dirty: bool,
     batch_at: Option<Instant>,
 }
 
@@ -496,6 +500,7 @@ impl Pending {
         match event {
             OrbitRealtimeEvent::FleetChanged => self.fleet_dirty = true,
             OrbitRealtimeEvent::ProfileChanged => self.profile_dirty = true,
+            OrbitRealtimeEvent::PullRequestsInvalidated => self.pull_requests_dirty = true,
         }
         if self.batch_at.is_none() {
             self.batch_at = Some(Instant::now() + BATCH);
@@ -513,12 +518,16 @@ impl Pending {
         if std::mem::take(&mut self.profile_dirty) {
             let _ = events.send(OrbitRealtimeEvent::ProfileChanged);
         }
+        if std::mem::take(&mut self.pull_requests_dirty) {
+            let _ = events.send(OrbitRealtimeEvent::PullRequestsInvalidated);
+        }
     }
 
     fn refresh_all(&mut self) {
         self.enqueue(TasksInvalidation::List);
         self.enqueue_orbit_event(OrbitRealtimeEvent::FleetChanged);
         self.enqueue_orbit_event(OrbitRealtimeEvent::ProfileChanged);
+        self.enqueue_orbit_event(OrbitRealtimeEvent::PullRequestsInvalidated);
     }
 }
 
@@ -783,6 +792,10 @@ mod tests {
             (
                 "conn.profile.updated",
                 Some(OrbitRealtimeEvent::ProfileChanged),
+            ),
+            (
+                "pull_request.invalidated",
+                Some(OrbitRealtimeEvent::PullRequestsInvalidated),
             ),
             ("task.updated", None),
         ] {

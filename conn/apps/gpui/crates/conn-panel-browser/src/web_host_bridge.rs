@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use conn_client::{ClientError, Connection, StreamId};
+use conn_desktop::orbit::OrbitRealtimeEvent;
 use conn_desktop::orbit::client::TasksInvalidation;
 use conn_desktop::orbit::realtime::TasksLiveStatus;
 use serde::{Deserialize, Serialize};
@@ -820,6 +821,11 @@ pub async fn handle_conn_events_sse(
         .orbit_tasks
         .as_ref()
         .and_then(|rt| rt.subscribe_task_invalidations());
+    let mut orbit_events_rx = host
+        .runtime
+        .orbit_tasks
+        .as_ref()
+        .and_then(|rt| rt.subscribe_orbit_events());
     let initial_status = orbit_status_rx
         .as_mut()
         .map_or("polling", |rx| live_status_str(*rx.borrow_and_update()));
@@ -952,6 +958,35 @@ pub async fn handle_conn_events_sse(
                 )
                 .await
                 .is_err()
+                {
+                    break;
+                }
+            }
+            orbit_ev = async {
+                match orbit_events_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let invalidate_prs = match orbit_ev {
+                    Ok(OrbitRealtimeEvent::PullRequestsInvalidated)
+                    | Err(broadcast::error::RecvError::Lagged(_)) => true,
+                    Ok(_) => false,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        orbit_events_rx = None;
+                        false
+                    }
+                };
+                if invalidate_prs
+                    && write_sse_with_timeout(
+                        &mut write_half,
+                        &format_sse_event(
+                            "orbit.pull_requests.invalidation",
+                            &json!({ "kind": "list" }),
+                        ),
+                    )
+                    .await
+                    .is_err()
                 {
                     break;
                 }

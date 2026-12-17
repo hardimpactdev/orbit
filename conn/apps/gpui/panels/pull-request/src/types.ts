@@ -117,6 +117,7 @@ export interface IssueReaction {
 
 export interface PullRequestRef {
   projectId: string;
+  projectSlug?: string | null;
   host?: string | null;
   expectedAccountId?: string | null;
   allowStale?: boolean | null;
@@ -310,7 +311,9 @@ export interface PullRequestListEntry {
   provider: string;
   host: string;
   projectId: string;
+  projectSlug?: string | null;
   projectTitle: string;
+  projectCode?: string | null;
   repository: string;
   number: number;
   title: string;
@@ -330,6 +333,51 @@ export interface PullRequestListEntry {
   labels: IssueLabel[];
   reviewDecision?: PullRequestSummaryReviewDecision | null;
   checksState?: PullRequestSummaryChecksState | null;
+}
+
+export interface HubPullRequestsSyncStatus {
+  trackedProjects: number;
+  syncedProjects: number;
+  lastSyncedAt?: string | null;
+  degraded: boolean;
+  notice?: string | null;
+}
+
+export interface HubPullRequestListResponse {
+  entries: Array<
+    Omit<PullRequestListEntry, "provider" | "mergeability"> & {
+      provider?: string;
+      mergeability?: PullRequestMergeability | null;
+    }
+  >;
+  truncated: boolean;
+  nextCursor?: string | null;
+  viewerLogin?: string | null;
+  canWrite: boolean;
+  sync: HubPullRequestsSyncStatus;
+}
+
+export interface HubPullRequestLookupResponse {
+  entry: Omit<PullRequestListEntry, "provider" | "mergeability"> & {
+    provider?: string;
+    mergeability?: PullRequestMergeability | null;
+  };
+}
+
+export interface HubPullRequestViewResponse<T = unknown> {
+  projectSlug: string;
+  projectId: string;
+  host: string;
+  repository: string;
+  number: number;
+  view: string;
+  canWrite: boolean;
+  data: T;
+}
+
+export interface HubPullRequestRefreshResponse {
+  queued: boolean;
+  sync: HubPullRequestsSyncStatus;
 }
 
 export interface PullRequestListResult {

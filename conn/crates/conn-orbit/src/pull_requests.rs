@@ -1,0 +1,420 @@
+//! Orbit Hub Pull Requests client over any [`GatewayTransport`].
+//!
+//! Reads the fleet-wide projected PR inbox (`GET /api/v1/pull-requests`), direct link lookup
+//! (`GET /api/v1/pull-requests/lookup`), detail/activity/diff/file-contents views
+//! (`GET /api/v1/pull-requests/{project}/{number}`), and manual sync triggers
+//! (`POST /api/v1/pull-requests/refresh`).
+
+use std::sync::Arc;
+
+pub use orbit_github_pr::wire::{
+    HubPullRequestEntry, HubPullRequestListResponse, HubPullRequestLookupResponse,
+    HubPullRequestRefreshResponse, HubPullRequestViewResponse, HubPullRequestsSyncStatus,
+    PullRequestActor, PullRequestLabel, PullRequestState,
+};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::client::{TasksError, TasksErrorReason, TasksResult};
+use super::gateway::{GatewayError, GatewayRequest, GatewayTransport, OrbitGateway};
+use super::tasks::decode_error_envelope;
+
+/// Filter parameters for `GET /api/v1/pull-requests`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestsListQuery {
+    /// Optional state filter (`open`, `closed`, `merged`, `all`).
+    pub state: Option<String>,
+    /// Optional Orbit project slug or numeric ID filter.
+    pub project: Option<String>,
+    /// Optional search query matching title, branch, author, repository, or `#number`.
+    pub q: Option<String>,
+    /// Page size limit (Hub clamps to `1..=200`).
+    pub limit: Option<u32>,
+    /// Opaque keyset pagination cursor from a previous response.
+    pub cursor: Option<String>,
+}
+
+/// View selector for `GET /api/v1/pull-requests/{project}/{number}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PullRequestViewKind {
+    #[default]
+    Detail,
+    Activity,
+    Diff,
+    FileContents,
+}
+
+impl PullRequestViewKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Detail => "detail",
+            Self::Activity => "activity",
+            Self::Diff => "diff",
+            Self::FileContents => "file_contents",
+        }
+    }
+}
+
+/// Query parameters for `GET /api/v1/pull-requests/{project}/{number}`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PullRequestViewQuery {
+    pub view: PullRequestViewKind,
+    pub commit: Option<String>,
+    pub cursor: Option<String>,
+    pub old_path: Option<String>,
+    pub new_path: Option<String>,
+    pub change_type: Option<String>,
+}
+
+const ERROR_REASONS: [(u16, &str, TasksErrorReason); 5] = [
+    (403, "peer.identity_unknown", TasksErrorReason::NotANode),
+    (
+        403,
+        "node_access.required",
+        TasksErrorReason::AccessRequired,
+    ),
+    (
+        409,
+        "extension.disabled",
+        TasksErrorReason::ExtensionDisabled,
+    ),
+    (404, "http.404", TasksErrorReason::NotFound),
+    (404, "not_found", TasksErrorReason::NotFound),
+];
+
+/// Client for Orbit Hub's Pull Requests API.
+#[derive(Clone)]
+pub struct OrbitPullRequestsClient {
+    transport: Arc<dyn GatewayTransport>,
+}
+
+impl std::fmt::Debug for OrbitPullRequestsClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrbitPullRequestsClient")
+            .finish_non_exhaustive()
+    }
+}
+
+impl OrbitPullRequestsClient {
+    #[must_use]
+    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
+        Self { transport }
+    }
+
+    /// A client for the live Gateway at `https://gateway.orbit`.
+    pub fn live() -> Result<Self, GatewayError> {
+        Ok(Self::new(Arc::new(OrbitGateway::new()?)))
+    }
+
+    async fn read_data<T: DeserializeOwned>(&self, request: GatewayRequest) -> TasksResult<T> {
+        let path = request.path.clone();
+        let response = self
+            .transport
+            .send(request)
+            .await
+            .map_err(|cause| TasksError {
+                reason: TasksErrorReason::Unreachable,
+                message: format!("The Orbit Gateway did not answer: {cause}"),
+            })?;
+        let body = serde_json::from_str::<Value>(&response.body).unwrap_or(Value::Null);
+        if !(200..300).contains(&response.status) {
+            let envelope = decode_error_envelope(&body);
+            let reason = ERROR_REASONS
+                .iter()
+                .find(|(status, code, _)| {
+                    *status == response.status
+                        && envelope.as_ref().is_some_and(|(found, _)| found == code)
+                })
+                .map_or(TasksErrorReason::Unreachable, |(_, _, reason)| *reason);
+            return Err(TasksError {
+                reason,
+                message: envelope.map_or_else(
+                    || format!("The Orbit Gateway answered {}.", response.status),
+                    |(_, message)| message,
+                ),
+            });
+        }
+        let Some(data) = body.get("data") else {
+            return Err(TasksError {
+                reason: TasksErrorReason::InvalidResponse,
+                message: format!("The Orbit Gateway sent an unexpected {path} response."),
+            });
+        };
+        serde_path_to_error::deserialize(data).map_err(|detail| TasksError {
+            reason: TasksErrorReason::InvalidResponse,
+            message: format!("The Orbit Gateway sent an unexpected {path} response ({detail})."),
+        })
+    }
+
+    /// Lists projected pull requests from `GET /api/v1/pull-requests`.
+    pub async fn list_pull_requests(
+        &self,
+        query: &PullRequestsListQuery,
+    ) -> TasksResult<HubPullRequestListResponse> {
+        let mut request = GatewayRequest::get("/pull-requests").at_root();
+        if let Some(state) = query.state.as_deref().filter(|value| !value.is_empty()) {
+            request = request.with_query("state", state);
+        }
+        if let Some(project) = query.project.as_deref().filter(|value| !value.is_empty()) {
+            request = request.with_query("project", project);
+        }
+        if let Some(q) = query.q.as_deref().filter(|value| !value.trim().is_empty()) {
+            request = request.with_query("q", q.trim());
+        }
+        if let Some(limit) = query.limit {
+            request = request.with_query("limit", limit.to_string());
+        }
+        if let Some(cursor) = query.cursor.as_deref().filter(|value| !value.is_empty()) {
+            request = request.with_query("cursor", cursor);
+        }
+        self.read_data(request).await
+    }
+
+    /// Resolves a pull request by repository + number via `GET /api/v1/pull-requests/lookup`.
+    pub async fn lookup_pull_request(
+        &self,
+        repository: &str,
+        number: i64,
+        host: Option<&str>,
+    ) -> TasksResult<HubPullRequestLookupResponse> {
+        let mut request = GatewayRequest::get("/pull-requests/lookup")
+            .at_root()
+            .with_query("repository", repository)
+            .with_query("number", number.to_string());
+        if let Some(host) = host.filter(|value| !value.trim().is_empty()) {
+            request = request.with_query("host", host.trim());
+        }
+        self.read_data(request).await
+    }
+
+    /// Reads one view (`detail`, `activity`, `diff`, `file_contents`) of a pull request via
+    /// `GET /api/v1/pull-requests/{project}/{number}`.
+    pub async fn show_pull_request_view(
+        &self,
+        project: &str,
+        number: i64,
+        query: &PullRequestViewQuery,
+    ) -> TasksResult<HubPullRequestViewResponse> {
+        let encoded_project = orbit_github_pr::normalize::encode_component(project);
+        let mut request = GatewayRequest::get(format!("/pull-requests/{encoded_project}/{number}"))
+            .at_root()
+            .with_query("view", query.view.as_str());
+        if let Some(commit) = query.commit.as_deref().filter(|value| !value.is_empty()) {
+            request = request.with_query("commit", commit);
+        }
+        if let Some(cursor) = query.cursor.as_deref().filter(|value| !value.is_empty()) {
+            request = request.with_query("cursor", cursor);
+        }
+        if let Some(old_path) = query.old_path.as_deref().filter(|value| !value.is_empty()) {
+            request = request.with_query("old_path", old_path);
+        }
+        if let Some(new_path) = query.new_path.as_deref().filter(|value| !value.is_empty()) {
+            request = request.with_query("new_path", new_path);
+        }
+        if let Some(change_type) = query
+            .change_type
+            .as_deref()
+            .filter(|value| !value.is_empty())
+        {
+            request = request.with_query("change_type", change_type);
+        }
+        self.read_data(request).await
+    }
+
+    /// Requests a background refresh of the Hub pull request projection via
+    /// `POST /api/v1/pull-requests/refresh`.
+    pub async fn refresh_pull_requests(
+        &self,
+        project: Option<&str>,
+    ) -> TasksResult<HubPullRequestRefreshResponse> {
+        let body = match project.filter(|value| !value.trim().is_empty()) {
+            Some(project) => json!({ "project": project.trim() }),
+            None => json!({}),
+        };
+        let request = GatewayRequest::post("/pull-requests/refresh")
+            .at_root()
+            .with_body(body.to_string());
+        self.read_data(request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::gateway::{BoxFuture, GatewayMethod, GatewayResponse};
+
+    struct MockGateway {
+        status: u16,
+        body: Value,
+        seen: Mutex<Vec<GatewayRequest>>,
+    }
+
+    impl MockGateway {
+        fn ok(body: Value) -> Arc<Self> {
+            Arc::new(Self {
+                status: 200,
+                body,
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn seen(&self) -> Vec<GatewayRequest> {
+            self.seen
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    impl GatewayTransport for MockGateway {
+        fn send(
+            &self,
+            request: GatewayRequest,
+        ) -> BoxFuture<'_, Result<GatewayResponse, GatewayError>> {
+            if let Ok(mut guard) = self.seen.lock() {
+                guard.push(request);
+            }
+            let response = GatewayResponse {
+                status: self.status,
+                body: self.body.to_string(),
+            };
+            Box::pin(async move { Ok(response) })
+        }
+    }
+
+    fn sample_entry() -> Value {
+        json!({
+            "projectId": "78",
+            "projectSlug": "orbit",
+            "projectTitle": "Orbit",
+            "projectCode": "OR",
+            "repositoryId": 999,
+            "host": "github.com",
+            "repository": "hardimpactdev/orbit",
+            "number": 388,
+            "title": "Hub-backed Pull Requests",
+            "url": "https://github.com/hardimpactdev/orbit/pull/388",
+            "state": "open",
+            "isDraft": false,
+            "headBranch": "feat/hub-pull-requests",
+            "headSha": "0123456789abcdef0123456789abcdef01234567",
+            "baseBranch": "main",
+            "author": { "login": "nckrtl" },
+            "labels": [],
+            "requestedReviewers": [],
+            "requestedTeams": [],
+            "reviewDecision": "approved",
+            "checksState": "passing",
+            "mergeability": "mergeable",
+            "additions": 42,
+            "deletions": 7,
+            "changedFiles": 3,
+            "commentCount": 1,
+            "viewerReviewRequested": false,
+            "createdAt": "2026-12-17T10:00:00Z",
+            "updatedAt": "2026-12-17T12:00:00Z",
+            "syncedAt": "2026-12-17T12:01:00Z"
+        })
+    }
+
+    #[tokio::test]
+    async fn lists_looks_up_views_and_refreshes_pull_requests() {
+        let list_gw = MockGateway::ok(json!({
+            "data": {
+                "entries": [sample_entry()],
+                "truncated": false,
+                "nextCursor": null,
+                "viewerLogin": null,
+                "canWrite": false,
+                "sync": {
+                    "trackedProjects": 1,
+                    "syncedProjects": 1,
+                    "lastSyncedAt": "2026-12-17T12:01:00Z",
+                    "degraded": false
+                }
+            }
+        }));
+        let list = OrbitPullRequestsClient::new(list_gw.clone())
+            .list_pull_requests(&PullRequestsListQuery {
+                state: Some("open".to_owned()),
+                project: Some("orbit".to_owned()),
+                q: Some("hub".to_owned()),
+                limit: Some(25),
+                cursor: None,
+            })
+            .await
+            .unwrap_or_else(|err| panic!("list failed: {err}"));
+        assert_eq!(list.entries.len(), 1, "expected one entry");
+        assert_eq!(list.entries[0].number, 388, "expected PR #388");
+        let req = &list_gw.seen()[0];
+        assert!(req.root, "must hit /api/v1/pull-requests at root");
+        assert_eq!(req.path, "/pull-requests", "path mismatch");
+        assert_eq!(req.query.get("state").map(String::as_str), Some("open"));
+        assert_eq!(req.query.get("project").map(String::as_str), Some("orbit"));
+        assert_eq!(req.query.get("q").map(String::as_str), Some("hub"));
+        assert_eq!(req.query.get("limit").map(String::as_str), Some("25"));
+
+        let lookup_gw = MockGateway::ok(json!({ "data": { "entry": sample_entry() } }));
+        let lookup = OrbitPullRequestsClient::new(lookup_gw.clone())
+            .lookup_pull_request("hardimpactdev/orbit", 388, Some("github.com"))
+            .await
+            .unwrap_or_else(|err| panic!("lookup failed: {err}"));
+        assert_eq!(lookup.entry.project_slug, "orbit", "project slug mismatch");
+        assert_eq!(lookup_gw.seen()[0].path, "/pull-requests/lookup");
+
+        let view_gw = MockGateway::ok(json!({
+            "data": {
+                "projectSlug": "orbit",
+                "projectId": "78",
+                "host": "github.com",
+                "repository": "hardimpactdev/orbit",
+                "number": 388,
+                "view": "diff",
+                "canWrite": false,
+                "data": { "files": [] }
+            }
+        }));
+        let view = OrbitPullRequestsClient::new(view_gw.clone())
+            .show_pull_request_view(
+                "orbit",
+                388,
+                &PullRequestViewQuery {
+                    view: PullRequestViewKind::Diff,
+                    cursor: Some("10".to_owned()),
+                    ..PullRequestViewQuery::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|err| panic!("view failed: {err}"));
+        assert_eq!(view.view, "diff", "view mismatch");
+        assert_eq!(view_gw.seen()[0].path, "/pull-requests/orbit/388");
+        assert_eq!(
+            view_gw.seen()[0].query.get("view").map(String::as_str),
+            Some("diff")
+        );
+
+        let refresh_gw = MockGateway::ok(json!({
+            "data": {
+                "queued": true,
+                "sync": {
+                    "trackedProjects": 1,
+                    "syncedProjects": 1,
+                    "lastSyncedAt": null,
+                    "degraded": false
+                }
+            }
+        }));
+        let refreshed = OrbitPullRequestsClient::new(refresh_gw.clone())
+            .refresh_pull_requests(Some("orbit"))
+            .await
+            .unwrap_or_else(|err| panic!("refresh failed: {err}"));
+        assert!(refreshed.queued, "expected queued = true");
+        assert_eq!(refresh_gw.seen()[0].method, GatewayMethod::Post);
+        assert_eq!(refresh_gw.seen()[0].path, "/pull-requests/refresh");
+    }
+}

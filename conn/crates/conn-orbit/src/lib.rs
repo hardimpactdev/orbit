@@ -36,6 +36,7 @@ pub mod linked;
 pub mod panels;
 pub mod profile;
 pub mod projects;
+pub mod pull_requests;
 pub mod realtime;
 pub mod tasks;
 pub mod thread_start;
@@ -73,6 +74,12 @@ pub use profile::{
 pub use projects::{
     OrbitInstanceRoute, OrbitProject, OrbitProjectsClient, decode_instance_routes, decode_projects,
     find_project, find_project_by_name, find_project_by_slug,
+};
+pub use pull_requests::{
+    HubPullRequestEntry, HubPullRequestListResponse, HubPullRequestLookupResponse,
+    HubPullRequestRefreshResponse, HubPullRequestViewResponse, HubPullRequestsSyncStatus,
+    OrbitPullRequestsClient, PullRequestActor, PullRequestLabel, PullRequestState,
+    PullRequestViewKind, PullRequestViewQuery, PullRequestsListQuery,
 };
 pub use realtime::{
     OrbitRealtimeEvent, TasksFollower, TasksLiveStatus, follow_orbit_tasks, orbit_realtime_event,

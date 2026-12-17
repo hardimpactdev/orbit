@@ -341,6 +341,13 @@ typedef void (*UniffiCallbackInterfaceOrbitListenerMethod3)(uint64_t, void* _Non
     );
 
 #endif
+#ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_ORBIT_LISTENER_METHOD4
+#define UNIFFI_FFIDEF_CALLBACK_INTERFACE_ORBIT_LISTENER_METHOD4
+typedef void (*UniffiCallbackInterfaceOrbitListenerMethod4)(uint64_t, void* _Nonnull, 
+        RustCallStatus *_Nonnull uniffiCallStatus
+    );
+
+#endif
 #ifndef UNIFFI_FFIDEF_CALLBACK_INTERFACE_FFI_TEXT_FITS_METHOD0
 #define UNIFFI_FFIDEF_CALLBACK_INTERFACE_FFI_TEXT_FITS_METHOD0
 typedef void (*UniffiCallbackInterfaceFfiTextFitsMethod0)(uint64_t, RustBuffer, int8_t, int8_t* _Nonnull, 
@@ -440,6 +447,7 @@ typedef struct UniffiVTableCallbackInterfaceOrbitListener {
     UniffiCallbackInterfaceOrbitListenerMethod1 _Nonnull onRealtimeStatus;
     UniffiCallbackInterfaceOrbitListenerMethod2 _Nonnull onFleetChanged;
     UniffiCallbackInterfaceOrbitListenerMethod3 _Nonnull onProfileChanged;
+    UniffiCallbackInterfaceOrbitListenerMethod4 _Nonnull onPullRequestsChanged;
 } UniffiVTableCallbackInterfaceOrbitListener;
 
 #endif
@@ -957,6 +965,16 @@ uint64_t uniffi_conn_ffi_fn_method_orbitcore_fleet(uint64_t ptr
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_get_reservation(uint64_t ptr, RustBuffer reservation_id
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_LIST_PULL_REQUESTS_JSON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_LIST_PULL_REQUESTS_JSON
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_list_pull_requests_json(uint64_t ptr, RustBuffer state, RustBuffer project, RustBuffer query, RustBuffer limit, RustBuffer cursor
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_LOOKUP_PULL_REQUEST_JSON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_LOOKUP_PULL_REQUEST_JSON
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_lookup_pull_request_json(uint64_t ptr, RustBuffer repository, int64_t number, RustBuffer host
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_ME
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_ME
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_me(uint64_t ptr
@@ -992,6 +1010,11 @@ uint64_t uniffi_conn_ffi_fn_method_orbitcore_projects(uint64_t ptr
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_projects_including_unavailable(uint64_t ptr
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_REFRESH_PULL_REQUESTS_JSON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_REFRESH_PULL_REQUESTS_JSON
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_refresh_pull_requests_json(uint64_t ptr, RustBuffer project
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_RELEASE_RESERVATION
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_RELEASE_RESERVATION
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_release_reservation(uint64_t ptr, RustBuffer reservation_id
@@ -1000,6 +1023,11 @@ uint64_t uniffi_conn_ffi_fn_method_orbitcore_release_reservation(uint64_t ptr, R
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_RESERVE_PROJECT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_RESERVE_PROJECT
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_reserve_project(uint64_t ptr, int64_t project_id
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_SHOW_PULL_REQUEST_VIEW_JSON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_SHOW_PULL_REQUEST_VIEW_JSON
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_show_pull_request_view_json(uint64_t ptr, RustBuffer project, int64_t number, RustBuffer view, RustBuffer commit, RustBuffer cursor, RustBuffer old_path, RustBuffer new_path, RustBuffer change_type
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_START_GENERAL_THREAD
@@ -1075,6 +1103,11 @@ void uniffi_conn_ffi_fn_method_orbitlistener_on_fleet_changed(uint64_t ptr, Rust
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITLISTENER_ON_PROFILE_CHANGED
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITLISTENER_ON_PROFILE_CHANGED
 void uniffi_conn_ffi_fn_method_orbitlistener_on_profile_changed(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITLISTENER_ON_PULL_REQUESTS_CHANGED
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITLISTENER_ON_PULL_REQUESTS_CHANGED
+void uniffi_conn_ffi_fn_method_orbitlistener_on_pull_requests_changed(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_CLONE_FFITEXTFITS
@@ -2242,6 +2275,18 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitcore_get_reservation(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_LIST_PULL_REQUESTS_JSON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_LIST_PULL_REQUESTS_JSON
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_list_pull_requests_json(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_LOOKUP_PULL_REQUEST_JSON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_LOOKUP_PULL_REQUEST_JSON
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_lookup_pull_request_json(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_ME
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_ME
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_me(void
@@ -2284,6 +2329,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitcore_projects_including_unavailabl
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_REFRESH_PULL_REQUESTS_JSON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_REFRESH_PULL_REQUESTS_JSON
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_refresh_pull_requests_json(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_RELEASE_RESERVATION
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_RELEASE_RESERVATION
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_release_reservation(void
@@ -2293,6 +2344,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitcore_release_reservation(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_RESERVE_PROJECT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_RESERVE_PROJECT
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_reserve_project(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_SHOW_PULL_REQUEST_VIEW_JSON
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_SHOW_PULL_REQUEST_VIEW_JSON
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_show_pull_request_view_json(void
     
 );
 #endif
@@ -2365,6 +2422,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitlistener_on_fleet_changed(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITLISTENER_ON_PROFILE_CHANGED
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITLISTENER_ON_PROFILE_CHANGED
 uint16_t uniffi_conn_ffi_checksum_method_orbitlistener_on_profile_changed(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITLISTENER_ON_PULL_REQUESTS_CHANGED
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITLISTENER_ON_PULL_REQUESTS_CHANGED
+uint16_t uniffi_conn_ffi_checksum_method_orbitlistener_on_pull_requests_changed(void
     
 );
 #endif

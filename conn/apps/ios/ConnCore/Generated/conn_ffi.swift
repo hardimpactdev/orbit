@@ -4002,6 +4002,27 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func getReservation(reservationId: String) async throws  -> FfiOrbitReservation
     
     /**
+     * Lists projected pull requests from Orbit Hub (`GET /api/v1/pull-requests`), returning
+     * the serialized `HubPullRequestListResponse` JSON object.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+    func listPullRequestsJson(state: String?, project: String?, query: String?, limit: UInt32?, cursor: String?) async throws  -> String
+    
+    /**
+     * Resolves one pull request by repository + number via Orbit Hub
+     * (`GET /api/v1/pull-requests/lookup`), returning the serialized
+     * `HubPullRequestLookupResponse` JSON object.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+    func lookupPullRequestJson(repository: String, number: Int64, host: String?) async throws  -> String
+    
+    /**
      * Reads the caller's Orbit Node identity (`GET /api/v1/conn/me`), proving WireGuard
      * reachability without credentials.
      *
@@ -4068,6 +4089,16 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func projectsIncludingUnavailable() async throws  -> [FfiOrbitProject]
     
     /**
+     * Requests a background refresh of the Orbit Hub pull requests projection
+     * (`POST /api/v1/pull-requests/refresh`).
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+    func refreshPullRequestsJson(project: String?) async throws  -> String
+    
+    /**
      * Clears a pre-cutover reservation reference.
      *
      * # Errors
@@ -4084,6 +4115,17 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
      * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
      */
     func reserveProject(projectId: Int64) async throws  -> FfiOrbitReservation
+    
+    /**
+     * Fetches one pull request view (`detail`, `activity`, `diff`, `file_contents`) from Orbit
+     * Hub (`GET /api/v1/pull-requests/{project}/{number}`), returning the serialized
+     * `HubPullRequestViewResponse` JSON object.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+    func showPullRequestViewJson(project: String, number: Int64, view: String, commit: String?, cursor: String?, oldPath: String?, newPath: String?, changeType: String?) async throws  -> String
     
     /**
      * Starts a General (unbound) thread on the primary Orbit `agent`-role Node:
@@ -4375,6 +4417,55 @@ open func getReservation(reservationId: String)async throws  -> FfiOrbitReservat
 }
     
     /**
+     * Lists projected pull requests from Orbit Hub (`GET /api/v1/pull-requests`), returning
+     * the serialized `HubPullRequestListResponse` JSON object.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+open func listPullRequestsJson(state: String?, project: String?, query: String?, limit: UInt32?, cursor: String?)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_list_pull_requests_json(
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(state),FfiConverterOptionString.lower(project),FfiConverterOptionString.lower(query),FfiConverterOptionUInt32.lower(limit),FfiConverterOptionString.lower(cursor)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Resolves one pull request by repository + number via Orbit Hub
+     * (`GET /api/v1/pull-requests/lookup`), returning the serialized
+     * `HubPullRequestLookupResponse` JSON object.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+open func lookupPullRequestJson(repository: String, number: Int64, host: String?)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_lookup_pull_request_json(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(repository),FfiConverterInt64.lower(number),FfiConverterOptionString.lower(host)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
      * Reads the caller's Orbit Node identity (`GET /api/v1/conn/me`), proving WireGuard
      * reachability without credentials.
      *
@@ -4539,6 +4630,30 @@ open func projectsIncludingUnavailable()async throws  -> [FfiOrbitProject]  {
 }
     
     /**
+     * Requests a background refresh of the Orbit Hub pull requests projection
+     * (`POST /api/v1/pull-requests/refresh`).
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+open func refreshPullRequestsJson(project: String?)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_refresh_pull_requests_json(
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(project)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
      * Clears a pre-cutover reservation reference.
      *
      * # Errors
@@ -4580,6 +4695,31 @@ open func reserveProject(projectId: Int64)async throws  -> FfiOrbitReservation  
             completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFfiOrbitReservation_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Fetches one pull request view (`detail`, `activity`, `diff`, `file_contents`) from Orbit
+     * Hub (`GET /api/v1/pull-requests/{project}/{number}`), returning the serialized
+     * `HubPullRequestViewResponse` JSON object.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`].
+     */
+open func showPullRequestViewJson(project: String, number: Int64, view: String, commit: String?, cursor: String?, oldPath: String?, newPath: String?, changeType: String?)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_show_pull_request_view_json(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(project),FfiConverterInt64.lower(number),FfiConverterString.lower(view),FfiConverterOptionString.lower(commit),FfiConverterOptionString.lower(cursor),FfiConverterOptionString.lower(oldPath),FfiConverterOptionString.lower(newPath),FfiConverterOptionString.lower(changeType)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
 }
@@ -4838,6 +4978,11 @@ public protocol OrbitListener: AnyObject, Sendable {
      */
     func onProfileChanged() 
     
+    /**
+     * Fired when Orbit Hub updated its fleet-wide pull requests projection.
+     */
+    func onPullRequestsChanged() 
+    
 }
 /**
  * Foreign callback listener implemented in Swift to receive Orbit Gateway realtime invalidations.
@@ -4941,6 +5086,17 @@ open func onFleetChanged()  {try! rustCall() {
 open func onProfileChanged()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_conn_ffi_fn_method_orbitlistener_on_profile_changed(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Fired when Orbit Hub updated its fleet-wide pull requests projection.
+     */
+open func onPullRequestsChanged()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_orbitlistener_on_pull_requests_changed(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
@@ -5055,6 +5211,28 @@ fileprivate struct UniffiCallbackInterfaceOrbitListener {
                     throw UniffiInternalError.unexpectedStaleHandle
                 }
                 return uniffiObj.onProfileChanged(
+                )
+            }
+
+            
+            let writeReturn = { () }
+            uniffiTraitInterfaceCall(
+                callStatus: uniffiCallStatus,
+                makeCall: makeCall,
+                writeReturn: writeReturn
+            )
+        },
+        onPullRequestsChanged: { (
+            uniffiHandle: UInt64,
+            uniffiOutReturn: UnsafeMutableRawPointer,
+            uniffiCallStatus: UnsafeMutablePointer<RustCallStatus>
+        ) in
+            let makeCall = {
+                () throws -> () in
+                guard let uniffiObj = try? FfiConverterTypeOrbitListener.handleMap.get(handle: uniffiHandle) else {
+                    throw UniffiInternalError.unexpectedStaleHandle
+                }
+                return uniffiObj.onPullRequestsChanged(
                 )
             }
 
@@ -22883,6 +23061,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_get_reservation() != 28352) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_list_pull_requests_json() != 6161) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_lookup_pull_request_json() != 61565) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_orbitcore_me() != 57472) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -22904,10 +23088,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_projects_including_unavailable() != 23481) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_refresh_pull_requests_json() != 34474) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_orbitcore_release_reservation() != 52891) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_reserve_project() != 16040) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_show_pull_request_view_json() != 26672) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_start_general_thread() != 18888) {
@@ -22944,6 +23134,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitlistener_on_profile_changed() != 28485) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitlistener_on_pull_requests_changed() != 469) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_ffitextfits_fits() != 56087) {
