@@ -1649,6 +1649,30 @@ mod tests {
     }
 
     #[test]
+    fn a_base_branch_as_long_as_a_branch_name_allows_starts_the_new_branch() {
+        // `refs/remotes/origin/<base>` is longer than 255 bytes: only the base's own name is bounded.
+        let one = "b".repeat(241);
+        let two = format!("{}/{}", "a".repeat(120), "c".repeat(120));
+        for base in [one, two] {
+            assert!(valid_branch(&base));
+            let o = Moved::new();
+            git(
+                &o.dir.path().join("mirror.git"),
+                &["update-ref", &format!("refs/heads/{base}"), &o.main],
+            );
+            let start = Start {
+                from: base.clone(),
+                commit: o.main.clone(),
+            };
+            assert_eq!(
+                o.check_out("task-7", &start).unwrap(),
+                ("task-7".to_owned(), o.main.clone())
+            );
+            assert_eq!(o.rev(&format!("refs/remotes/origin/{base}")), o.main);
+        }
+    }
+
+    #[test]
     fn a_branch_the_origin_has_is_checked_out_at_its_own_head() {
         let o = Moved::new();
         let start = Start {
