@@ -18,8 +18,8 @@ use serde_json::{Map, Value, json};
 use super::{
     ApiError, ApiResult,
     nodes::{
-        check_address_available, claim_node_operation, ensure_no_running_node_operation, find_node,
-        valid_name, view,
+        ViewContext, check_address_available, claim_node_operation,
+        ensure_no_running_node_operation, find_node, valid_name, view,
     },
 };
 use crate::{
@@ -724,15 +724,19 @@ async fn update_node(
     let runtimes = orbit_gateway_core::converge::runtimes_digest(&n).await?;
     let conn = db::conn::node_env_summary(&n.name).await?;
     let fleet_root_ca = crate::db::pki::root_certificate().await?;
+    let task_slots_used = db::instances::awake_task_copy_count(&n.name).await?;
     let mut reply = json!({
         "data": view(
             state,
             n,
-            &tools,
-            runtimes,
-            conn.as_ref(),
-            false,
-            fleet_root_ca.as_deref(),
+            ViewContext {
+                tools: &tools,
+                runtimes,
+                conn: conn.as_ref(),
+                detail: false,
+                fleet_root_ca: fleet_root_ca.as_deref(),
+                task_slots_used,
+            },
         )
     });
     if unchanged {
