@@ -87,16 +87,15 @@ impl Transcript {
                     .unwrap_or_else(|_| panic!("bad id {}", e.id()))
             })
             .collect::<Vec<_>>();
-        assert!(
-            !ids.is_empty() && ids.len() <= 225,
-            "bounded rows: {}",
-            ids.len()
-        );
+        assert!(!ids.is_empty(), "non-empty window");
         assert!(
             ids.windows(2).all(|pair| pair[0] + 1 == pair[1]),
             "gap or overlap: {ids:?}"
         );
-        assert!(state.entry_timings.len() <= 225, "bounded metadata");
+        assert!(
+            state.entry_timings.len() <= state.entries.len(),
+            "metadata bounded by loaded rows"
+        );
         assert_eq!(state.has_more_history, ids[0] != 0, "older edge");
         ids[0]..ids[0] + ids.len()
     }
@@ -136,18 +135,15 @@ async fn offline_reopen_seek_and_scroll_both_ways_without_gaps() {
         assert!(e.finish_older(id, window) > 0, "older page at {old:?}");
         assert!(t.check(&e).start < old.start);
     }
-    assert_eq!(t.check(&e).start, 0);
-    for _ in 0..45 {
-        let old = t.check(&e);
-        if old.end == 3000 {
-            break;
-        }
-        let window = answer(e.newer(id)).await;
-        assert!(e.finish_newer(id, window) > 0, "newer page at {old:?}");
-        assert!(t.check(&e).end > old.end);
-    }
-    assert_eq!(t.check(&e).end, 3000);
-    assert!(e.newer(id).is_none());
+    assert_eq!(
+        t.check(&e),
+        0..3000,
+        "scrolling upward retains all loaded pages"
+    );
+    assert!(
+        e.newer(id).is_none(),
+        "already-loaded newer pages stay in memory with zero refetch on scroll down"
+    );
     let window = answer(e.seek(id, "item-1100")).await;
     assert!(e.finish_seek(id, window));
     let before = t.check(&e);
@@ -157,6 +153,22 @@ async fn offline_reopen_seek_and_scroll_both_ways_without_gaps() {
         t.send(&mut e, n);
     }
     assert_eq!(t.check(&e), before, "live events cannot cross a gap");
+    for _ in 0..45 {
+        let old = t.check(&e);
+        if old.end == 3300 {
+            break;
+        }
+        let window = answer(e.newer(id)).await;
+        assert!(e.finish_newer(id, window) > 0, "newer page at {old:?}");
+        assert!(t.check(&e).end > old.end);
+        assert_eq!(
+            t.check(&e).start,
+            before.start,
+            "scrolling newer after a seek retains loaded older rows"
+        );
+    }
+    assert_eq!(t.check(&e).end, 3300);
+    assert!(e.newer(id).is_none());
     let window = answer(e.latest(id)).await;
     assert!(e.finish_seek(id, window));
     assert_eq!(t.check(&e), 3225..3300);
@@ -165,7 +177,8 @@ async fn offline_reopen_seek_and_scroll_both_ways_without_gaps() {
         t.send(&mut e, n);
     }
     assert!(t.check(&e).contains(&3233));
-    assert!(e.thread(id).is_some_and(|s| s.has_newer_history));
+    assert_eq!(t.check(&e), 3225..3900, "live arrivals retain loaded rows");
+    assert!(e.thread(id).is_some_and(|s| !s.has_newer_history));
     e.flush().await;
 }
 
@@ -462,7 +475,8 @@ async fn reloaded_pages_restore_only_their_runs_checkpoints_and_delegated_result
             while let Some(pending) = e.newer(id) {
                 let reply = answer(Some(pending)).await;
                 assert!(e.finish_newer(id, reply) > 0);
-                assert!(e.thread(id).expect("held").run_timings.len() <= 35);
+                let held = e.thread(id).expect("held");
+                assert!(held.run_timings.len() <= held.entries.len());
             }
         }
         check(&e);

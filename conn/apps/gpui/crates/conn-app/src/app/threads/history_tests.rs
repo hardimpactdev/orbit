@@ -50,10 +50,7 @@ fn arrival(n: usize) -> ThreadStreamItem {
 
 fn span(app: &ConnApp) -> std::ops::Range<usize> {
     let ids = entry_ids(app, THREAD);
-    assert!(
-        !ids.is_empty() && ids.len() <= 3 * 75,
-        "at most three device pages"
-    );
+    assert!(!ids.is_empty(), "non-empty window");
     let start = ids[0][5..].parse::<usize>().expect("first ordinal");
     let range = start..start + ids.len();
     assert_eq!(
@@ -337,11 +334,9 @@ async fn contiguous_turn_idx_pagination_via_turns_sqlite_in_gpui_history(cx: &mu
 
 /// Regression test for upward scrolling across multi-page threads where a page boundary splits a
 /// `WorkGroup` (e.g., consecutive `dynamic_tool` items separated by `MAX_BYTES` / `MAX_ROWS`).
-/// Verifies:
-/// 1. `older_evict_item_ix` protects items strictly inside the tail page even when the page's
-///    first row merged into a preceding `WorkGroup` (`range.start < row`).
-/// 2. `ThreadState::trim_pages` never evicts the page holding `self.history.anchor`.
-/// 3. `timeline_scrolled` never triggers `HistoryAction::Newer` while the reader is scrolling up.
+/// Verifies that continuous upward scrolling across merged WorkGroup page boundaries retains
+/// all loaded messages (no tail eviction, `has_newer_history == false`) and scrolling back down
+/// glides smoothly to the tail with zero `HistoryAction::Newer` refetches or evictions.
 #[gpui_kit::test]
 async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
     cx: &mut TestAppContext,
@@ -425,7 +420,21 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
     cx.run_until_parked();
 
     let chat = cx.read(|cx| app.read(cx).chat_for_test());
-    let mut saw_newer = false;
+    let newer_requests = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let newer_requests_sub = newer_requests.clone();
+    let _chat_sub = cx.update(|cx| {
+        cx.subscribe(&chat, move |_, event: &crate::chat::ChatEvent, _| {
+            if matches!(
+                event,
+                crate::chat::ChatEvent::History {
+                    action: HistoryAction::Newer,
+                    ..
+                }
+            ) {
+                newer_requests_sub.set(newer_requests_sub.get() + 1);
+            }
+        })
+    });
     let mut prev_min_ord = usize::MAX;
     let mut reached_top = false;
 
@@ -446,7 +455,7 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
         .expect("render after async");
         cx.run_until_parked();
 
-        let (has_more, has_newer, min_ord, pos) = cx.read(|cx| {
+        let (has_more, has_newer, min_ord, max_ord, pos) = cx.read(|cx| {
             let a = app.read(cx);
             let t = a.selected_timeline().expect("timeline");
             let first_ord = t
@@ -455,10 +464,17 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
                 .and_then(|e| e.id().strip_prefix("item-"))
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(usize::MAX);
+            let last_ord = t
+                .entries
+                .last()
+                .and_then(|e| e.id().strip_prefix("item-"))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
             (
                 t.has_more_history,
                 t.has_newer_history,
                 first_ord,
+                last_ord,
                 chat.read(cx).reading_position(),
             )
         });
@@ -466,15 +482,18 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
             pos.is_some(),
             "step {step}: must remain unpinned while scrolling upward"
         );
-        // Once scrolling upward evicts a tail page (`has_newer`), continuing to scroll upward
-        // must never ping-pong back to `Newer` (which would raise `min_ord` again!).
-        if saw_newer {
-            assert!(
-                min_ord <= prev_min_ord,
-                "step {step}: upward scroll must never ping-pong newer pages (min_ord jumped {prev_min_ord} -> {min_ord})"
-            );
-        }
-        saw_newer |= has_newer;
+        assert!(
+            !has_newer,
+            "step {step}: upward scroll must never evict loaded newer pages"
+        );
+        assert_eq!(
+            max_ord, 319,
+            "step {step}: tail item-319 must stay loaded in memory"
+        );
+        assert!(
+            min_ord <= prev_min_ord,
+            "step {step}: upward scroll must monotonically load older items (min_ord jumped {prev_min_ord} -> {min_ord})"
+        );
         prev_min_ord = prev_min_ord.min(min_ord);
         if !has_more {
             reached_top = true;
@@ -484,5 +503,45 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
     assert!(
         reached_top,
         "continuous upward scrolling must smoothly paginate all the way to the beginning (item-0)"
+    );
+    let loaded_at_top = cx.read(|cx| {
+        app.read(cx)
+            .selected_timeline()
+            .expect("timeline")
+            .entries
+            .len()
+    });
+    assert_eq!(
+        loaded_at_top, 320,
+        "all 320 items must be loaded at the top"
+    );
+
+    // Scrolling back down must keep every loaded message in memory with zero Newer refetches.
+    for step in 0..80 {
+        cx.update_window(window, |_, window, cx| {
+            window.scroll(
+                "chat-timeline-scroll",
+                ScrollDelta::Pixels(point(px(0.0), px(-160.0))),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .expect("scroll down");
+        cx.run_until_parked();
+
+        let (count, has_more, has_newer) = cx.read(|cx| {
+            let t = app.read(cx).selected_timeline().expect("timeline");
+            (t.entries.len(), t.has_more_history, t.has_newer_history)
+        });
+        assert_eq!(
+            count, 320,
+            "down step {step}: scrolling down must never evict already-loaded messages"
+        );
+        assert!(!has_more && !has_newer);
+    }
+    assert_eq!(
+        newer_requests.get(),
+        0,
+        "scrolling back down through loaded messages must issue zero Newer refetches"
     );
 }

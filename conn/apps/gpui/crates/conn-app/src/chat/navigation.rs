@@ -126,23 +126,6 @@ impl ChatView {
             .position(|item| item.rows().is_some_and(|range| range.contains(&row)))
     }
 
-    fn older_evict_item_ix(&self) -> Option<usize> {
-        let id = self.older_evict_entry_id.as_deref()?;
-        let row = self
-            .cache
-            .rows()
-            .iter()
-            .position(|row| row.entry.id() == id)?;
-        // Find the first virtual item whose rows lie wholly inside the page that would be evicted.
-        // If `id` merged into the tail of a WorkGroup from the previous page (`range.start < row`),
-        // skipping that WorkGroup avoids blocking prefetch inside it while still protecting every
-        // subsequent item strictly inside the evicted page.
-        self.cache
-            .items()
-            .iter()
-            .position(|item| item.rows().is_some_and(|range| range.start >= row))
-    }
-
     /// The top row may be a control, or contain several consecutive work items.
     ///
     /// When the top visible list item is a synthetic row (such as `LoadEarlier`), `offset` is
@@ -388,14 +371,6 @@ impl ChatView {
         let top = self.list_state.logical_scroll_top();
         if top.item_ix == 0 {
             return true;
-        }
-        if let Some(evict_ix) = self.older_evict_item_ix() {
-            if top.item_ix >= evict_ix {
-                return false;
-            }
-            if top.item_ix > 1 && self.list_state.item_is_below_viewport(evict_ix) == Some(false) {
-                return false;
-            }
         }
         // Includes 0 (oversized partial turn whose prompt has not loaded yet).
         if self.cache.turns_above(top.item_ix) <= PREFETCH_TURNS {

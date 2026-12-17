@@ -2071,7 +2071,6 @@ impl ThreadState {
         self.history = History::default();
         self.has_newer_history = false;
         self.loading_newer = false;
-        self.note_first_page();
         self.has_more_history = false;
         self.loading_earlier = false;
         // The caller may still set `has_more_history`: keep the deletes an older page needs.

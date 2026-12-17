@@ -1,26 +1,21 @@
 //! Pagination boundaries belong to the rows, not their current vector indices.
+//!
+//! Loaded history pages stay in memory for the lifetime of the open thread: scrolling up prepends
+//! older pages without evicting already-loaded newer messages, so scrolling back down never
+//! re-fetches or invalidates measured list heights.
 use super::{
     Checkpoint, ConversationMessage, HashSet, Run, ThreadState, TimelineEntry,
     is_tracked_run_working,
 };
 use conn_contract::OrchestrationV2ThreadHistoryPage as Page;
 
-/// Keep the visible page and a neighbor on either side. Live events arrive
-/// individually, so group them by the device cache's maximum page size.
-const PAGES: usize = 3;
+/// How often live events trigger auxiliary metadata housekeeping in [`ThreadState::prune_entries`].
 const LIVE_PAGE: usize = 75;
 /// Largest bounded server snapshot, including a long tool-heavy turn.
 const SNAPSHOT_ROWS: usize = 500;
 
-#[derive(Clone, Debug)]
-struct Boundary {
-    first: String,
-    older: Option<String>,
-}
-
 #[derive(Clone, Debug, Default)]
 pub(super) struct History {
-    starts: Vec<Boundary>,
     anchor: Option<String>,
     events: usize,
     // Checkpoints and unknown wire rows need not produce a timeline entry.
@@ -51,15 +46,6 @@ impl ThreadState {
             .before
             .as_deref()
             .or_else(|| self.entries.first().map(TimelineEntry::id))
-    }
-
-    /// First entry id of the newest loaded page that prepending an older page would evict,
-    /// or `None` while fewer than [`PAGES`] pages are retained in memory.
-    #[must_use]
-    pub fn older_prepend_evict_start(&self) -> Option<&str> {
-        (self.history.starts.len() >= PAGES)
-            .then(|| self.history.starts.last().map(|start| start.first.as_str()))
-            .flatten()
     }
 
     /// The exclusive newer boundary, excluding synthetic queued messages.
@@ -105,12 +91,14 @@ impl ThreadState {
         }
     }
 
-    /// Adds one page before the window, returning the number inserted before eviction.
+    /// Adds one page before the loaded history, returning the number of inserted rows.
+    /// Already-loaded newer messages remain in memory.
     pub fn prepend_history_page(&mut self, page: Page) -> usize {
         self.merge_history(page, Direction::Older)
     }
 
-    /// Adds one page after the window, returning the number inserted before eviction.
+    /// Adds one page after the loaded history (following a disconnected seek), returning the
+    /// number of inserted rows. Already-loaded older messages remain in memory.
     pub fn append_history_page(&mut self, page: Page) -> usize {
         self.merge_history(page, Direction::Newer)
     }
@@ -136,35 +124,21 @@ impl ThreadState {
     }
 
     /// Older servers can ignore the bounded snapshot capability. The device
-    /// keeps the original rows, but the live reducer only retains the tail.
+    /// keeps the original rows, but the live reducer only retains the tail on initial open.
     pub(super) fn bound_snapshot(&mut self, more: bool) {
         self.has_more_history = more;
         if self.entries.len() > SNAPSHOT_ROWS {
             self.entries.drain(..self.entries.len() - SNAPSHOT_ROWS);
             self.history_cursor = None;
             self.has_more_history = true;
-            self.history.starts.clear();
-            self.note_first_page();
             self.prune_entries();
-        }
-    }
-
-    pub(super) fn note_first_page(&mut self) {
-        if let Some(first) = self.entries.first() {
-            self.history.starts.insert(
-                0,
-                Boundary {
-                    first: first.id().to_owned(),
-                    older: self.history_cursor.clone(),
-                },
-            );
         }
     }
 
     pub(super) fn finish_page(
         &mut self,
         direction: Direction,
-        count: usize,
+        _count: usize,
         cursor: Option<String>,
         older: bool,
         newer: bool,
@@ -174,19 +148,9 @@ impl ThreadState {
         if direction != Direction::Older {
             self.has_newer_history = newer;
         }
-        if direction == Direction::Newer {
-            if count > 0 {
-                self.history.starts.push(Boundary {
-                    first: self.entries[self.entries.len() - count].id().to_owned(),
-                    older: cursor,
-                });
-            }
-        } else {
+        if direction != Direction::Newer {
             self.history_cursor = cursor;
             self.has_more_history = older;
-            if count > 0 {
-                self.note_first_page();
-            }
         }
         if self.has_newer_history {
             self.entries
@@ -194,57 +158,11 @@ impl ThreadState {
         } else {
             self.reconcile_queued_runs(true);
         }
-        self.trim_pages(direction);
         self.prune_entries();
     }
 
-    fn trim_pages(&mut self, direction: Direction) {
-        while self.history.starts.len() > PAGES {
-            if direction == Direction::Older {
-                let Some(last) = self.history.starts.last() else {
-                    break;
-                };
-                let Some(index) = self.entries.iter().position(|e| e.id() == last.first) else {
-                    self.history.starts.pop();
-                    continue;
-                };
-                // Never evict the page containing the reader's active viewport anchor (or any item
-                // at/after it), which would yank the reader's scroll position out from under them
-                // and trigger a destructive seek back to the tail.
-                if let Some(anchor) = self.history.anchor.as_deref()
-                    && self.entries[index..].iter().any(|e| e.id() == anchor)
-                {
-                    break;
-                }
-                self.history.starts.pop();
-                self.entries.truncate(index);
-                self.history.after = None;
-                self.has_newer_history = true;
-            } else {
-                let Some(second) = self.history.starts.get(1) else {
-                    break;
-                };
-                let Some(index) = self.entries.iter().position(|e| e.id() == second.first) else {
-                    self.history.starts.remove(0);
-                    continue;
-                };
-                if let Some(anchor) = self.history.anchor.as_deref()
-                    && self.entries[..index].iter().any(|e| e.id() == anchor)
-                {
-                    break;
-                }
-                self.history.starts.remove(0);
-                let first = &self.history.starts[0];
-                self.entries.drain(..index);
-                self.history.before = None;
-                self.history_cursor.clone_from(&first.older);
-                self.has_more_history = true;
-            }
-        }
-    }
-
-    /// Never append a tail event across a gap, or put a late edit to an evicted
-    /// row at the front. The database still receives the event.
+    /// Never append a tail event across a gap, or put a late edit to an unloaded
+    /// older row at the front. The database still receives the event.
     pub(super) fn outside_window(&self, id: &str, ordinal: i64) -> bool {
         if self.ordinals.contains_key(id) {
             return false;
@@ -258,55 +176,18 @@ impl ThreadState {
                     .is_some_and(|first| ordinal < *first))
     }
 
-    pub(super) fn bound_live(&mut self, before: usize) {
+    /// Periodically prunes orphaned metadata maps during live streaming without ever evicting
+    /// loaded timeline rows.
+    pub(super) fn bound_live(&mut self, _before: usize) {
         self.history.events += 1;
         if self.history.events >= LIVE_PAGE {
             self.prune_entries();
         }
-        if self.has_newer_history
-            || self.loading_earlier
-            || self.entries.len() <= before
-            || self.entries.len() <= PAGES * LIVE_PAGE
-        {
-            return;
-        }
-        // A server page can itself exceed 75 rows. Only split off newly
-        // accumulated live rows once the current page is full.
-        let last = self
-            .history
-            .starts
-            .last()
-            .and_then(|start| self.entries.iter().position(|e| e.id() == start.first))
-            .unwrap_or(0);
-        if self.entries.len() <= last + LIVE_PAGE {
-            return;
-        }
-        if let Some(anchor) = self.history.anchor.as_deref()
-            && self.entries[..LIVE_PAGE].iter().any(|e| e.id() == anchor)
-        {
-            self.entries.truncate(before);
-            self.entries
-                .retain(|entry| !matches!(entry, TimelineEntry::QueuedUser { .. }));
-            self.has_newer_history = true;
-        } else {
-            self.entries.drain(..LIVE_PAGE);
-            self.history.before = None;
-            self.history.starts.clear();
-            // The older cursor belonged to the evicted edge. The engine
-            // resolves this new edge by stable id on the device.
-            self.history_cursor = None;
-            self.has_more_history = true;
-            self.note_first_page();
-        }
-        self.prune_entries();
     }
 
     pub(super) fn prune_entries(&mut self) {
         self.history.events = 0;
         let ids: HashSet<_> = self.entries.iter().map(TimelineEntry::id).collect();
-        self.history
-            .starts
-            .retain(|start| ids.contains(start.first.as_str()));
         self.ordinals.retain(|id, _| ids.contains(id.as_str()));
         self.places.retain(|id, _| ids.contains(id.as_str()));
         self.entry_timings.retain(|id, _| ids.contains(id.as_str()));
@@ -365,33 +246,70 @@ impl ThreadState {
 }
 
 #[cfg(test)]
-mod bound_live_tests {
+mod history_retention_tests {
     use super::*;
 
+    fn user_entry(i: usize) -> TimelineEntry {
+        TimelineEntry::User {
+            id: format!("item-{i}"),
+            text: format!("msg {i}"),
+            created_by_agent: false,
+            sender: None,
+            created_at: None,
+            attachments: Vec::new(),
+            is_steer: false,
+            review_comments: Vec::new(),
+            run_id: None,
+        }
+    }
+
     #[test]
-    fn bound_live_preserves_older_edge_while_loading_earlier() {
+    fn bound_live_retains_all_loaded_entries_without_eviction() {
         let mut state = ThreadState::new("t-1".to_owned());
-        for i in 0..(PAGES * LIVE_PAGE + 10) {
-            state.entries.push(TimelineEntry::User {
-                id: format!("item-{i}"),
-                text: format!("msg {i}"),
-                created_by_agent: false,
-                sender: None,
-                created_at: None,
-                attachments: Vec::new(),
-                is_steer: false,
-                review_comments: Vec::new(),
-                run_id: None,
-            });
+        let total = 4 * LIVE_PAGE + 10;
+        for i in 0..total {
+            state.entries.push(user_entry(i));
         }
         let before_edge = state.older_item_id().map(str::to_owned);
-        state.loading_earlier = true;
-        let before_len = state.entries.len() - 1;
-        state.bound_live(before_len);
+        state.set_history_anchor(Some("item-0"));
+        for _ in 0..LIVE_PAGE {
+            let before_len = state.entries.len() - 1;
+            state.bound_live(before_len);
+        }
         assert_eq!(
-            state.older_item_id(),
-            before_edge.as_deref(),
-            "bound_live must not drain oldest entries while Read::Older is in flight"
+            state.entries.len(),
+            total,
+            "live events must never evict loaded rows"
+        );
+        assert!(
+            !state.has_newer_history,
+            "live events must never disconnect the tail"
+        );
+        assert_eq!(state.older_item_id(), before_edge.as_deref());
+    }
+
+    #[test]
+    fn finish_page_never_evicts_older_or_newer_pages() {
+        let mut state = ThreadState::new("t-1".to_owned());
+        // Simulate 6 prepended older pages (way past the old 3-page eviction cap).
+        for page in (0..6usize).rev() {
+            let start = page * 10;
+            let mut batch: Vec<_> = (start..start + 10).map(user_entry).collect();
+            batch.append(&mut state.entries);
+            state.entries = batch;
+            state.finish_page(
+                Direction::Older,
+                10,
+                (page > 0).then(|| format!("cur-{page}")),
+                page > 0,
+                false,
+            );
+        }
+        assert_eq!(state.entries.len(), 60, "all 6 pages must remain loaded");
+        assert!(!state.has_more_history);
+        assert!(
+            !state.has_newer_history,
+            "scrolling upward must never evict newer pages or set has_newer_history"
         );
     }
 }
