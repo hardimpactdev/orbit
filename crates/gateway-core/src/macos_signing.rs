@@ -84,7 +84,7 @@ use crate::operations::{self, JobError, JobResult};
 
 mod retention;
 
-pub use retention::RetainedArtifactPaths;
+pub use retention::{LocalPrunePolicy, LocalPruneReport, RetainedArtifactPaths, prune_retained};
 
 use retention::{BINDING_SCHEMA_VERSION, RetainedBinding, RetainedTarget};
 

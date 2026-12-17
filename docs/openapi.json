@@ -17278,6 +17278,283 @@
         }
       }
     },
+    "/api/v1/release-artifact-storage": {
+      "get": {
+        "operationId": "gateway-release-storage-show",
+        "summary": "Show release artifact S3 storage status",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Shows the Gateway's singleton UpCloud S3 release artifact storage configuration (redacted) and active publication count. Credential values are never returned.",
+        "responses": {
+          "200": {
+            "description": "Redacted release artifact storage configuration and retention settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "configured",
+                        "credentials_configured",
+                        "max_releases_per_artifact",
+                        "active_publications_count"
+                      ],
+                      "properties": {
+                        "configured": {
+                          "type": "boolean"
+                        },
+                        "endpoint": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "region": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "bucket": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "credentials_configured": {
+                          "type": "boolean"
+                        },
+                        "max_releases_per_artifact": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "updated_at": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "updated_by_node": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "active_publications_count": {
+                          "type": "integer",
+                          "minimum": 0
+                        }
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "request_id"
+                      ],
+                      "properties": {
+                        "request_id": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      },
+      "put": {
+        "operationId": "gateway-release-storage-update",
+        "summary": "Configure release artifact S3 storage",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Validates and probes (non-mutating) the singleton S3 release artifact bucket before storing encrypted credentials and max-releases retention settings.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "Supply endpoint, region, bucket, access_key_id, and secret_access_key on initial setup. Later updates may omit unchanged fields and must supply both credentials together when rotating them.",
+                "additionalProperties": false,
+                "dependentRequired": {
+                  "access_key_id": [
+                    "secret_access_key"
+                  ],
+                  "secret_access_key": [
+                    "access_key_id"
+                  ]
+                },
+                "properties": {
+                  "endpoint": {
+                    "type": "string",
+                    "format": "uri",
+                    "maxLength": 255,
+                    "description": "HTTPS origin of the S3 endpoint as reached from the Gateway."
+                  },
+                  "region": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 63,
+                    "description": "S3 signing region."
+                  },
+                  "bucket": {
+                    "type": "string",
+                    "minLength": 3,
+                    "maxLength": 63,
+                    "description": "Valid private S3 bucket name (for example orbit-releases)."
+                  },
+                  "access_key_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "format": "password",
+                    "writeOnly": true,
+                    "description": "S3 access key ID, stored encrypted with APP_KEY."
+                  },
+                  "secret_access_key": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024,
+                    "format": "password",
+                    "writeOnly": true,
+                    "description": "S3 secret access key, stored encrypted with APP_KEY."
+                  },
+                  "max_releases_per_artifact": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "Maximum number of verified releases retained per artifact key (default 5)."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Settings saved after a non-mutating S3 bucket probe succeeded. Credential values are omitted."
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          },
+          "503": {
+            "description": "S3 bucket verification probe failed (`release_storage.unavailable`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/release-artifact-storage/prune": {
+      "post": {
+        "operationId": "gateway-release-storage-prune",
+        "summary": "Prune retained release artifacts",
+        "tags": [
+          "Gateway"
+        ],
+        "description": "Runs max-N retention pruning across S3 (when configured) and Hub local retained signing directories while preserving active, pinned, in-flight, and grace-window revisions.",
+        "responses": {
+          "200": {
+            "description": "Retention prune summary across S3 and Hub local retained storage.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data",
+                    "meta"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "s3_configured",
+                        "max_releases_per_artifact",
+                        "artifacts",
+                        "pruned_local_dirs",
+                        "kept_local_dirs",
+                        "skipped_local_grace_dirs",
+                        "errors"
+                      ],
+                      "properties": {
+                        "s3_configured": {
+                          "type": "boolean"
+                        },
+                        "max_releases_per_artifact": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "artifacts": {
+                          "type": "array",
+                          "items": {
+                            "type": "object"
+                          }
+                        },
+                        "pruned_local_dirs": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "kept_local_dirs": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "skipped_local_grace_dirs": {
+                          "type": "integer",
+                          "minimum": 0
+                        },
+                        "errors": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      }
+                    },
+                    "meta": {
+                      "type": "object",
+                      "required": [
+                        "request_id"
+                      ],
+                      "properties": {
+                        "request_id": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          }
+        }
+      }
+    },
     "/api/v1/instances/{instance}/releases": {
       "get": {
         "operationId": "instance-release-list",

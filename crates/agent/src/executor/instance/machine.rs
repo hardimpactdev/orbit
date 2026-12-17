@@ -1125,13 +1125,10 @@ impl Machine for Container<'_> {
                     super::github::restrict(&self.project, &self.name)?;
                     // A restricted clone serves another user: it keeps none of the default's personal state, as a
                     // replica from another node does not.
-                    copy::scrub_home_state(
-                        &mut copy::Container {
-                            project: &self.project,
-                            name: &self.name,
-                        },
-                        &self.ctx.roles.prefix,
-                    )?;
+                    copy::scrub_home_state(&mut copy::Container {
+                        project: &self.project,
+                        name: &self.name,
+                    })?;
                 }
                 copy::remove_foreign_conn_state(
                     &mut copy::Container {
@@ -1905,15 +1902,9 @@ fi
             snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
             inner.snapshot_create(name)?;
         }
-        // A seed holds neither the default's model credentials nor what its setup steps printed.
-        super::step_command::without_logs(
-            &mut super::step_command::Logs {
-                project: &self.project,
-                name: &self.name,
-            },
-            &self.ctx.roles.prefix,
-            || snapshot_without_secrets(&self.project, &self.name, name),
-        )
+        // A seed holds none of the default's model credentials. Setup step logs live on `/run`, a tmpfs no snapshot
+        // holds.
+        snapshot_without_secrets(&self.project, &self.name, name)
     }
 
     fn snapshot_rename(&mut self, from: &str, to: &str) -> Result<(), ActionError> {
