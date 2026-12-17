@@ -65,13 +65,30 @@ Reviewers highlighted that combining protocol rewrites with immediate latency fi
 
 Because Conn owns all three endpoints in Rust (`conn-server`, GPUI `conn-app`, and iOS `conn-ffi`), keeping a browser-oriented Effect 4 JSON RPC protocol and row-per-token event-sourced SQLite tables leaves major latency, bandwidth, and complexity on the table:
 
-- **Track 2A — Wire & Transport (`M2.1` + `M2.2`):**
+- **Track 2A — Wire & Transport (`M2.1` + `M2.2`, shipped):**
   - **M2.1 (`conn-proto` + Binary WS v3):** A shared pure-Rust crate at `conn/apps/server/crates/conn-proto` (imported by path across all three workspaces, matching `conn-ws` and `conn-contract`) using `postcard` + `lz4_flex` (>4 KiB) with one canonical `Turn` / `TurnItem` / `LiveFrame` model. Served side-by-side at `orchestrationProtocol=3` alongside JSON WS v2.
   - **M2.2 (`quinn` QUIC over WireGuard):** Eliminates TCP head-of-line blocking (a 1 MiB diff or terminal flood never stalls a 20-byte token or `Stop` RPC) via 3 prioritized streams (`0: Urgent RPC`, `1: Realtime LiveFrame`, `2: Bulk`), enables fast reconnect on Mac wake and Wi-Fi ↔ 5G migration on iPhone over WireGuard, and pins self-signed `rcgen` certs through existing paired discovery (`/.well-known/t3/environment`) with automatic fallback to binary WS v3.
   - All Track 2A additions (`postcard`, `lz4_flex`, `quinn`, `rcgen`) are pure Rust (`MIT`/`Apache-2.0`, zero C deps, `cargo-deny` clean across musl + macOS + iOS).
-- **Track 2B — Storage Engine (`M2.3` + `M2.4`):**
+- **Track 2B — Storage Engine (`M2.3` + `M2.4`, shipped):**
   - **M2.3 (`ThreadActor` + 4-table turn-blob SQLite):** Replaces the multi-stage CQRS pipeline with one serialized in-memory `ThreadActor` per active thread and 4 lean tables (`threads`, `turns` storing immutable `postcard`+LZ4 blobs, `active_draft` overwritten every ~3 s mid-turn for crash recovery, and `receipts` for `command_id` idempotency). Reconnecting clients send `{ thread_id, have_turn_idx }` to receive settled turns + in-RAM live snapshot + byte-offset deltas.
   - **M2.4 (Client `turns.sqlite` + contiguous `turn_idx` pagination):** Stores 1 immutable `postcard` blob per `(env_id, thread_id, turn_idx)` with zero SQLite writes during streaming (while keeping `outbox.sqlite3` isolated with `FULL` sync). Contiguous `turn_idx` pagination eliminates cursor-hole pagination bugs permanently across GPUI and iOS.
+
+### Decision E: Tiered 8 KiB cold pack store & 14-day settled retention (`M2.5–M2.7`)
+
+Production profiling on long-running agent nodes showed SQLite growing into hundreds of megabytes mostly from massive tool outputs (command logs, test suites, large file reads) inside older settled threads. Independent reviews from Astra 6.3 High and Fable 5.2 High converged on a hybrid tiered layout rather than dropping SQLite or reparsing provider JSONL files on the hot path:
+
+- **8 KiB cold pack store (`<state-dir>/packs/`):** Payloads over `8 KiB` (large command/tool outputs) are externalized into content-addressed, LZ4-compressed cold pack files keyed by SHA-256 while SQLite keeps lightweight metadata and inline previews so threads still open instantaneously without touching disk packs unless expanded.
+- **14-day retention & stubbing for settled threads:** Settled threads older than 14 days are pruned/stubbed in Conn's database to keep server disk usage and cold snapshots bounded, while leaving native provider JSONL transcripts on disk completely untouched for deep historical inspection.
+- **Online compaction (`conn-server compact-storage`):** Migrates existing databases into the tiered cold-pack format and reclaims space cleanly without downtime or data loss.
+
+### Decision F: Safe QUIC/WS connect race, bounded wake probing, and no-eviction scrolling
+
+Real-world testing over WireGuard, Wi-Fi ↔ 5G handoffs, and TCP-only Incus guests revealed four remaining client UX paper cuts that we fixed from first principles:
+
+1. **250 ms QUIC head-start raced against Binary WS v3 + fail-closed trust:** Instead of blocking for a full 5 s UDP timeout when UDP is unavailable (e.g., Incus guests routed over TCP-only `proxy` devices), `conn-client` gives QUIC a 250 ms head-start and then races a concurrent Binary WS v3 handshake (cancelling the loser before subscribing so duplicate subscriptions never occur). `QuicConnectError::TrustRejected` (cert/pin mismatch) is strictly separated from `Transport` errors and **never** downgrades to WebSocket; 0-RTT early data is disabled; per-endpoint `UdpNegativeHint` caches UDP unreachability for 60 s; and Orbit's Incus guest systemd unit sets `Environment=CONN_QUIC=0`.
+2. **Bounded wake/foreground probing (`Command::Probe { rebind_quic }`):** Returning from macOS sleep (≥10 s wall-clock jump or ≥15 s window idle) or iOS foregrounding no longer tears down live sockets blindly. Instead, `conn-client` runs a bounded 1.5 s health probe (`rebind_quic = true` on iOS to refresh ephemeral UDP sockets after cellular/Wi-Fi changes) and reconnects only if the probe fails.
+3. **Single shared 3-thread iOS Tokio runtime (`conn-ffi-rt`):** `ConnCore` and `OrbitCore` share one `OnceLock<tokio::runtime::Runtime>` (3 worker threads) instead of spinning up separate runtimes on iPhone.
+4. **No-eviction loaded-page scrolling (`conn-state`, GPUI, iOS):** Removing the 3-page sliding-window eviction (`trim_pages` / `bound_live`) keeps pages already loaded in the open thread in memory. Upward prepends preserve GPUI `ListState` measured heights via `common_suffix`, scrolling back down triggers zero `Newer` refetches or scrollbar jumps, and the desktop `"↓ Latest"` pill hides accurately via `viewport_at_end()`.
 
 ## 4. Verified same-clock benchmarks
 
@@ -97,6 +114,15 @@ All measurements were taken on isolated temporary `--state-dir` instances using 
 | **M1.5** Incremental `syntect` highlighter | 500-line Rust fence streaming append (debug build) | `23.842 / 24.698 ms` (p50 / p95) | **`0.119 / 0.174 ms`** (p50 / p95), exact parity | **200.1× faster** |
 | **M1.3** Claude `sdk-host` delta pipe + `cgroup.procs` | 2,000 streaming tokens + Linux `.scope` cleanup | `17.17 ms` Rust decode, `614 KB` pipe, 1 Hz `ps -A` | **`0.87 ms`** decode, **`124 KB`** pipe, **0 Hz** `ps -A` | **19.7×** decode, **5.0×** smaller |
 | **M1.4** Multiplexed UDS `acp-mcp-bridge` | 200 sequential calls + concurrent 120 ms slow/fast calls | `30.02 ms` (`202` TCP conns) | **`24.10 ms`** (**`1`** UDS conn, zero HoL, `0600`) | **1.25×** faster, **202×** fewer conns |
+
+### Track 2A & 2B Rust-native wire, QUIC, and turn-blob storage (`M2.1–M2.4`)
+
+| Milestone | Benchmark | Legacy / Baseline | Rust-native v3 | Improvement |
+| --- | --- | --- | --- | --- |
+| **M2.1** `conn-proto` Binary WS v3 | 10 MiB snapshot decode + 2,000-token streaming vs JSON WS v2 | JSON DOM encode/decode + full text framing | Compact `postcard` + `lz4_flex` (>4 KiB) over `orchestrationProtocol=3` | Lower wire bytes & zero JSON DOM alloc |
+| **M2.2** `quinn` QUIC + safe WS race | 1 MiB bulk flood vs urgent RPC/LiveFrame + UDP-blocked fallback | Single TCP stream (HoL blocked) / 5 s serial UDP timeout | 3 QUIC streams (`0/1/2`) + **250 ms** QUIC head-start WS race + 60 s negative UDP cache | Zero HoL blocking; fast fallback on TCP-only guests |
+| **M2.3** `ThreadActor` + 4-table SQLite | 50-turn write benchmark + `SIGKILL` crash recovery | Event-sourced replay across 15+ tables (`60.5×` larger DB) | **36.6× fewer** SQLite write txns, **60.5× smaller** DB (`7,028 B`), **10.7× faster** (`84.54 ms`), byte-exact `SIGKILL` recovery | Exceeds >10× IOPS/size target |
+| **M2.4** Client `turns.sqlite` | Cold open (20 turns / 200 turns, `dev-daily`) + 400-token stream | JSON SQLite (`0.084 ms` / `0.529 ms`) + mixed stream writes | **`0.075 ms`** p50 (20 turns) / **`0.298 ms`** p50 (200 turns), **0 SQLite writes** while streaming | 13.3× under `<1 ms` / 16.8× under `<5 ms` |
 
 ## Related documentation
 

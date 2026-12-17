@@ -17,10 +17,10 @@ Generated Swift Bindings (apps/ios/ConnCore/Generated/conn_ffi.swift)
        │  UniFFI ABI
        ▼
 ConnCore.xcframework (crates/conn-ffi)
-  ├── Dedicated Tokio runtime & event pump
-  ├── Snapshot coalescing (avoids flooding SwiftUI MainActor)
-  ├── crates/conn-client  (WebSocket /ws + Effect 4 RPC + Ack flow control)
-  ├── crates/conn-state   (Pure Rust shell, thread, and turn reducers)
+  ├── Single shared 3-thread Tokio runtime (conn-ffi-rt) & event pump
+  ├── Bounded foreground probing (ConnCore::probe(rebind_quic)) & snapshot coalescing
+  ├── crates/conn-client  (QUIC/Binary WS v3 race + Effect 4 RPC v2 fallback)
+  ├── crates/conn-state   (Pure Rust shell, thread, no-eviction history, and turn reducers)
   └── crates/conn-orbit   (WireGuard HTTPS + NATS WSS + Profile/Theme/Workspace sync)
 ```
 
