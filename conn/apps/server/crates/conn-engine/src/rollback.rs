@@ -104,6 +104,36 @@ pub(crate) fn restore_isolated(tx: &Tx<'_>, thread: &Value, scope: &Value) -> St
         return Ok(false);
     }
     let own_id = thread["id"].as_str().unwrap_or_default();
+    // Every other thread's own folder, deleted threads included, is never overwritten; a
+    // binding that names no path cannot be placed, so nothing counts as isolated.
+    let bindings = tx
+        .conn()
+        .prepare(
+            "SELECT json_type(thread, '$.folderPath'), json_extract(thread, '$.folderPath')
+             FROM threads WHERE id != ?1 AND json_type(thread, '$.folderPath') IS NOT NULL
+               AND json_type(thread, '$.folderPath') != 'null'",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([own_id], |row| {
+                let kind: String = row.get(0)?;
+                let path = match (kind.as_str(), row.get::<_, rusqlite::types::Value>(1)?) {
+                    ("text", rusqlite::types::Value::Text(path)) => Some(path),
+                    _ => None,
+                };
+                Ok(path)
+            })?
+            .collect::<Result<Vec<Option<String>>, _>>()
+        })
+        .map_err(|e| e.to_string())?;
+    for binding in bindings {
+        let Some(path) = binding else {
+            return Ok(false);
+        };
+        let folder = resolve(&path);
+        if contains(&cwd, &folder) || contains(&folder, &cwd) {
+            return Ok(false);
+        }
+    }
     let others = tx
         .conn()
         .prepare("SELECT id FROM threads WHERE deleted = 0 AND id != ?1")
@@ -132,14 +162,6 @@ pub(crate) fn restore_isolated(tx: &Tx<'_>, thread: &Value, scope: &Value) -> St
             }
         }
         let mut paths: Vec<String> = vec![];
-        // Another thread's own folder inside this worktree is never overwritten; a binding
-        // that names no path cannot be placed, so nothing counts as isolated.
-        if crate::directory::is_bound(&other) {
-            match other[crate::directory::FOLDER_FIELD].as_str() {
-                Some(path) => paths.push(path.to_owned()),
-                None => return Ok(false),
-            }
-        }
         if let Some(path) = other["worktreePath"].as_str() {
             paths.push(path.to_owned());
         }
@@ -250,6 +272,10 @@ pub(crate) fn checkpoint_rollback(tx: &mut Tx<'_>, command: Value) -> Outcome {
             "rollback must return a providerInstanceId thread snapshot",
         ));
     }
+    // Before the checkpoint's status: a bound thread's checkpoints are all `missing`.
+    if restore_files != Some(false) && crate::directory::is_bound(&thread) {
+        return rejected(BOUND_FOLDER_RESTORE_MESSAGE);
+    }
     let Some(checkpoint) = tx.entity(&thread_id, "checkpoints", checkpoint_id)? else {
         return rejected(format!("Checkpoint {checkpoint_id} was not found."));
     };
@@ -267,9 +293,6 @@ pub(crate) fn checkpoint_rollback(tx: &mut Tx<'_>, command: Value) -> Outcome {
         return rejected(format!(
             "Checkpoint {checkpoint_id} belongs to scope {target_scope_id}, not {scope_id}."
         ));
-    }
-    if restore_files != Some(false) && crate::directory::is_bound(&thread) {
-        return rejected(BOUND_FOLDER_RESTORE_MESSAGE);
     }
     if restore_files != Some(false) && !restore_isolated(tx, &thread, &scope)? {
         return rejected(SHARED_WORKSPACE_RESTORE_MESSAGE);

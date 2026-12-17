@@ -418,10 +418,11 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 
 A thread bound to its own folder (`folderPath`) never has a checkpoint taken, files restored or
 a checkout removed around it. The first turn's early baseline and every run capture skip a bound
-thread: no ref is written in the folder or in a Git checkout around it, and the run's checkpoint
-is `missing`. `checkpoint.rollback` that restores files is refused on a bound thread
+thread: no ref is written in the folder or in a Git checkout around it. The thread still gets a
+checkpoint scope, and its checkpoints are `missing`, so its conversation can be rewound. `checkpoint.rollback` that restores files is refused on a bound thread
 (`BOUND_FOLDER_RESTORE_MESSAGE`). Conversation-only rewind still works and deletes no ref. A
-managed worktree that holds another thread's bound folder is no isolated restore. Worktree
+managed worktree that holds another thread's bound folder, deleted threads included, is no
+isolated restore. Worktree
 cleanup reads every stored binding from the thread records, deleted threads included. Any
 binding at or below a worktree keeps it, and so does a binding that names no path. It checks
 before Git, again under the checkout's lease, and once more right before removal. A bound

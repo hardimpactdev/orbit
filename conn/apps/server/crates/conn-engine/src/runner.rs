@@ -1873,13 +1873,13 @@ impl Inner {
         let fork_transfer = context.fork.as_ref().map(|f| f.transfer.clone());
         // The running row, for the handoff delivery after the write below takes its copy.
         let running_json = provider_thread_json.clone();
-        // A bound folder takes no checkpoints yet: a capture would enroll the Git checkout
-        // around a nested folder.
+        // A bound folder gets a scope, so its conversation can be rewound, but no capture: its
+        // checkpoints stay `missing`, as a capture would enroll the Git checkout around it.
         let checkpoint_cwd = self
             .checkpoints
             .as_ref()
             .and(context.cwd.clone())
-            .filter(|_| context.thread["lineage"]["sideChat"] != true && context.folder.is_none());
+            .filter(|_| context.thread["lineage"]["sideChat"] != true);
         let started = self
             .write(move |tx| {
                 let Some(mut run) = tx.entity(&tid, "runs", &rid)? else {
@@ -2015,7 +2015,7 @@ impl Inner {
             None => (provider_thread, running_json),
         };
         // The baseline holds no change of this turn: the provider has not had the message.
-        if let Some((scope_id, cwd)) = scope {
+        if let Some((scope_id, cwd)) = scope.filter(|_| context.folder.is_none()) {
             let run_ordinal = context.run["ordinal"].as_u64().unwrap_or(1);
             match early_baseline.take() {
                 Some(guard) if guard.scope_id == scope_id && guard.cwd == cwd => {

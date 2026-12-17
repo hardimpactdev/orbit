@@ -596,9 +596,19 @@ async fn bound_folder_conversation_rewind_works_and_deletes_no_refs() {
 /// byte and its identity.
 #[tokio::test(flavor = "current_thread")]
 async fn bound_folder_in_a_managed_worktree_blocks_the_owner_s_file_restore() {
-    let db = TempDb::new("bound-cp-neighbour");
-    let root = Repo::new("bound-cp-neighbour");
-    let worktree = Repo::plain("bound-cp-neighbour-wt");
+    neighbour_blocks_restore("bound-cp-neighbour", false).await;
+}
+
+/// The same with the bound neighbour deleted: its retained binding still protects its folder.
+#[tokio::test(flavor = "current_thread")]
+async fn a_deleted_bound_neighbour_still_blocks_the_owner_s_file_restore() {
+    neighbour_blocks_restore("bound-cp-neighbour-del", true).await;
+}
+
+async fn neighbour_blocks_restore(name: &str, delete_neighbour: bool) {
+    let db = TempDb::new(name);
+    let root = Repo::new(name);
+    let worktree = Repo::plain(&format!("{name}-wt"));
     root.git(&["worktree", "add", "-b", "probe", &worktree.root(), "HEAD"]);
     let wt = PathBuf::from(worktree.root());
     let sub = wt.join("sub");
@@ -625,6 +635,13 @@ async fn bound_folder_in_a_managed_worktree_blocks_the_owner_s_file_restore() {
 
     dispatch(&engine, create_in(&root, "t2", "c2")).await;
     engine.seed_thread_fields("t2", bind(&sub)).await.unwrap();
+    if delete_neighbour {
+        dispatch(
+            &engine,
+            json!({"type": "thread.delete", "commandId": "del-t2", "threadId": "t2"}),
+        )
+        .await;
+    }
 
     let watch = Watch {
         dirs: vec![wt.clone(), sub.clone(), PathBuf::from(root.root())],
@@ -652,11 +669,88 @@ async fn bound_folder_in_a_managed_worktree_blocks_the_owner_s_file_restore() {
         p["thread"]
     );
     assert_eq!(run_state(&p), ["completed", "completed"]);
-    assert_eq!(
-        projection(&engine, "t2").await["thread"]["folderPath"],
-        json!(str_of(&sub)),
-        "the neighbour stays bound"
+    if !delete_neighbour {
+        assert_eq!(
+            projection(&engine, "t2").await["thread"]["folderPath"],
+            json!(str_of(&sub)),
+            "the neighbour stays bound"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A thread bound from its first turn
+
+/// A thread bound before its first turn still gets a checkpoint scope, so its conversation
+/// can be rewound. Its checkpoints are all `missing`: no ref anywhere. File restore is
+/// refused, and a conversation-only rewind between its own turns works and changes nothing.
+#[tokio::test(flavor = "current_thread")]
+async fn a_thread_bound_from_the_start_can_rewind_its_conversation() {
+    let case = plain_subfolder("bound-cp-own-rewind");
+    let db = TempDb::new("bound-cp-own-rewind");
+    let (engine, provider) = open_repo(&db, &case.repo);
+    dispatch(&engine, create_in(&case.repo, "t1", "c1")).await;
+    engine
+        .seed_thread_fields("t1", bind(&case.folder))
+        .await
+        .unwrap();
+    let mut stream = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut stream).await;
+    turn(&engine, &mut stream, "turn-1", "write one.txt one").await;
+    turn(&engine, &mut stream, "turn-2", "write two.txt two").await;
+    turn(&engine, &mut stream, "turn-3", "write three.txt three").await;
+    settle().await;
+    let before = case.watch.state();
+    for repo in &case.watch.repos {
+        assert_eq!(
+            checkpoint_refs(repo).trim(),
+            "",
+            "no ref in {}",
+            repo.display()
+        );
+    }
+    let p = projection(&engine, "t1").await;
+    let checkpoints = p["checkpoints"].as_array().unwrap();
+    assert!(!checkpoints.is_empty(), "the bound thread has checkpoints");
+    assert!(
+        checkpoints.iter().all(|c| c["status"] == "missing"),
+        "{checkpoints:?}"
     );
+    let target = checkpoint_at(&p, 1);
+
+    for restore in [None, Some(true)] {
+        let command = rollback(&command_id("rb-own-restore"), &target, restore);
+        let refused = engine.dispatch(from_json(command).unwrap()).await;
+        assert_eq!(
+            refused_message(refused),
+            BOUND_RESTORE,
+            "restoreFiles {restore:?}"
+        );
+        assert_eq!(case.watch.state(), before, "restoreFiles {restore:?}");
+    }
+
+    dispatch(
+        &engine,
+        rollback(&command_id("rb-own-talk"), &target, Some(false)),
+    )
+    .await;
+    let p = until(&engine, |p| p["runs"][2]["status"] == "rolled_back").await;
+    assert!(p["thread"]["rollbackFailure"].is_null(), "{}", p["thread"]);
+    assert_eq!(run_state(&p), ["completed", "rolled_back", "rolled_back"]);
+    assert_eq!(provider.rollbacks.lock().unwrap().len(), 1);
+    settle().await;
+    assert_eq!(case.watch.state(), before, "the rewind touches no file");
+    for repo in &case.watch.repos {
+        assert_eq!(
+            checkpoint_refs(repo).trim(),
+            "",
+            "no ref in {}",
+            repo.display()
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------
