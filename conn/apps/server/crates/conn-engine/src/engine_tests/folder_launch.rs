@@ -664,3 +664,160 @@ async fn root_worktree_and_legacy_threads_are_unchanged_with_the_switch_on() {
         assert!(t["folderPath"].is_null(), "{t}");
     }
 }
+
+/// A delegated request the engine must refuse, with the refusal text.
+async fn refused_dispatch(engine: &SqliteEngine, command: Value) -> String {
+    match engine.dispatch(from_json(command).unwrap()).await {
+        Err(EngineError::Rejected(e)) => to_json(&e).to_string(),
+        Err(EngineError::Internal(e)) => panic!("expected a refusal, got {e}"),
+        Ok(done) => panic!("expected a refusal, got {}", to_json(&done)),
+    }
+}
+
+/// A shared child is a new directory-bound thread: with the switch off, or with the parent's
+/// folder gone during its turn, the request is refused and leaves no child thread or run.
+#[tokio::test(flavor = "current_thread")]
+async fn a_shared_child_needs_the_switch_and_the_parents_folder() {
+    let rig = Rig::new("child-admission");
+    let folder = rig.dir("work");
+
+    // Switch off: a parent bound by a saved record (2G-2) makes no child.
+    let (engine, _provider) = rig.open(false);
+    accepted(&engine, {
+        let mut input = rig.root_launch("t1");
+        input["initialMessage"]["text"] = json!("hang");
+        input
+    })
+    .await;
+    engine
+        .seed_thread_fields("t1", json!({"folderPath": folder}))
+        .await
+        .unwrap();
+    let threads = thread_count(&engine).await;
+    let text = refused_dispatch(&engine, delegate("d-off", "do it", None)).await;
+    assert!(
+        text.contains("Launching a thread in an existing folder is turned off on this server."),
+        "{text}"
+    );
+    assert!(
+        engine
+            .get_thread_projection("thread:delegated-task:d-off".into())
+            .await
+            .is_err()
+    );
+    assert_eq!(thread_count(&engine).await, threads, "no child thread");
+    engine.shutdown().await;
+    drop(engine);
+
+    // Switch on, folder removed during the parent's turn: no child either.
+    let rig = Rig::new("child-admission-gone");
+    let folder = rig.dir("work");
+    let (engine, provider) = rig.open(true);
+    accepted(&engine, rig.launch_with("t1", "hang", &folder)).await;
+    until_running(&engine, &provider, "t1").await;
+    std::fs::remove_dir_all(&folder).unwrap();
+    let threads = thread_count(&engine).await;
+    let text = refused_dispatch(&engine, delegate("d-gone", "do it", None)).await;
+    assert!(text.contains("no longer exists"), "{text}");
+    assert!(
+        engine
+            .get_thread_projection("thread:delegated-task:d-gone".into())
+            .await
+            .is_err()
+    );
+    assert_eq!(thread_count(&engine).await, threads, "no child thread");
+    assert_eq!(cwds(&provider).len(), 1, "no session for the refused child");
+    assert!(
+        !Path::new(&folder).exists(),
+        "the folder was not made again"
+    );
+    engine.shutdown().await;
+}
+
+/// A folder beside any other strategy is refused, never ignored.
+#[tokio::test(flavor = "current_thread")]
+async fn a_folder_beside_another_strategy_is_refused() {
+    let rig = Rig::new("folder-elsewhere");
+    let folder = rig.dir("work");
+    let (engine, provider) = rig.open(true);
+    for (name, strategy) in [
+        ("root", json!({"type": "root", "folderPath": folder})),
+        (
+            "worktree",
+            json!({"type": "worktree", "baseRef": "main", "folderPath": folder}),
+        ),
+        (
+            "existing-worktree",
+            json!({"type": "existing_worktree", "worktreePath": rig.root, "folderPath": folder}),
+        ),
+    ] {
+        let mut input = rig.root_launch(&format!("e-{name}"));
+        input["workspaceStrategy"] = strategy;
+        refused_launch(&engine, &provider, name, input, "folderPath belongs to").await;
+    }
+    assert_eq!(
+        rig.host.branches.lock().unwrap().len(),
+        0,
+        "no worktree made"
+    );
+}
+
+/// A retry replays the thread it made: once its link points elsewhere, the retry is refused
+/// and its first message runs nowhere.
+#[tokio::test(flavor = "current_thread")]
+async fn a_retry_through_a_retargeted_link_is_refused() {
+    let rig = Rig::new("retry-retarget");
+    let (a, b) = (rig.dir("a"), rig.dir("b"));
+    let link = rig.path("link");
+    std::os::unix::fs::symlink(&a, &link).unwrap();
+    let (engine, provider) = rig.open(true);
+    let idle = without_message(rig.launch("l-idle", &link));
+    accepted(&engine, idle).await;
+    assert_bound(&projection(&engine, "l-idle").await, &a, &rig.project);
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&b, &link).unwrap();
+    let text = refusal(&engine, rig.launch("l-idle", &link)).await;
+    assert!(text.contains("is not bound to the folder"), "{text}");
+    let p = projection(&engine, "l-idle").await;
+    assert_bound(&p, &a, &rig.project);
+    assert!(run_statuses(&p).is_empty(), "the retry started no run");
+    assert_eq!(session_count(&provider), 0);
+    assert_eq!(std::fs::read_dir(&b).unwrap().count(), 0);
+}
+
+/// A project registered through a link still owns the folder the link resolves to.
+#[tokio::test(flavor = "current_thread")]
+async fn another_projects_folder_is_found_through_its_link() {
+    let rig = Rig::new("linked-project");
+    let real = rig.dir("real");
+    let link = rig.path("project-link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let provider = Arc::new(FakeProvider::new("claudeAgent"));
+    let mut config = EngineConfig::new(rig.db.path());
+    config.home = Some(rig.base.join("home"));
+    config.projects = vec![
+        ProjectConfig {
+            title: "Project".into(),
+            workspace_root: rig.root.to_string_lossy().into_owned(),
+        },
+        ProjectConfig {
+            title: "Linked".into(),
+            workspace_root: link.clone(),
+        },
+    ];
+    config.providers = vec![provider.clone()];
+    config.host = Some(rig.host.clone());
+    folder_launch_on(&mut config);
+    let engine = SqliteEngine::open(config).unwrap();
+    let projects = world(&engine).await["projects"].as_array().unwrap().len();
+    assert_eq!(projects, 2);
+    refused_launch(
+        &engine,
+        &provider,
+        "linked",
+        rig.launch("l-linked", &real),
+        "is the folder of project",
+    )
+    .await;
+}

@@ -1772,20 +1772,6 @@ async fn invalid_schedules_are_refused() {
     ));
 }
 
-/// A scheduled task cannot launch into an existing folder (Phase 2G-3): the save is refused and
-/// nothing is stored.
-#[tokio::test(start_paused = true)]
-async fn an_existing_folder_workspace_is_refused() {
-    let env = Env::new("existing-folder", "2026-07-01T09:00:00.000Z");
-    let service = env.start(Fake::default(), "UTC", false).await;
-    let folder = json!({"type": "existing_folder", "folderPath": "/srv/work"});
-    assert!(matches!(
-        service.upsert(input(json!({"workspaceStrategy": folder}))).await,
-        Err(Failure::Invalid(message)) if message.contains("existing folder")
-    ));
-    assert!(tasks(&service).await.is_empty());
-}
-
 /// The store survives a restart, and a run's ids follow T3's command and message id form.
 #[tokio::test(start_paused = true)]
 async fn the_store_survives_a_restart_and_runs_use_t3_ids() {

@@ -115,7 +115,7 @@ fn unknown_tag_is_an_error_not_a_guess() {
 
 #[test]
 fn existing_folder_launch_strategy_decodes_and_unknown_tag_fails() {
-    use conn_contract::OrchestrationV2ThreadLaunchWorkspaceStrategy as Strategy;
+    use conn_contract::OrchestrationV2ThreadLaunchInputWorkspaceStrategy as Strategy;
     let value = serde_json::json!({"type": "existing_folder", "folderPath": "/srv/work/a"});
     let decoded: Strategy =
         conn_contract::from_json(value.clone()).expect("existing_folder decodes");
@@ -132,6 +132,27 @@ fn existing_folder_launch_strategy_decodes_and_unknown_tag_fails() {
     assert!(conn_contract::from_json::<Strategy>(unknown).is_err());
     let unknown = serde_json::json!({"type": "scratch_folder", "folderPath": "/srv/work/a"});
     assert!(conn_contract::from_json::<Strategy>(unknown).is_err());
+
+    // Only a launch takes it: the strategy that commands, runs and scheduled tasks share
+    // refuses it, so a folder is never ignored on those paths.
+    assert!(
+        conn_contract::from_json::<conn_contract::OrchestrationV2ThreadLaunchWorkspaceStrategy>(
+            value.clone()
+        )
+        .is_err()
+    );
+    let delegated = serde_json::json!({
+        "type": "delegated_task.request", "createdBy": "agent", "creationSource": "mcp",
+        "commandId": "d1", "parentThreadId": "t1",
+        "parentRunId": "r1", "parentNodeId": "n1", "task": "x",
+        "modelSelection": {"instanceId": "i", "model": "m"},
+        "runtimeMode": "auto", "interactionMode": "default",
+        "workspaceStrategy": value,
+    });
+    let mut shared = delegated.clone();
+    shared["workspaceStrategy"] = serde_json::json!({"type": "root"});
+    conn_contract::from_json::<conn_contract::Command>(shared).expect("a root delegation decodes");
+    assert!(conn_contract::from_json::<conn_contract::Command>(delegated).is_err());
 
     // The launch input carries it through unchanged.
     let input = serde_json::json!({

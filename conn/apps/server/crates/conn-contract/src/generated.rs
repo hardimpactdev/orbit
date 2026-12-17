@@ -9091,6 +9091,20 @@ pub struct OrchestrationV2ThreadLaunchError {
 
 tagged_union! {
     OrchestrationV2ThreadLaunchWorkspaceStrategy, "type",
+    variants { Root(OrchestrationV2RunWorkspacePreparationRoot), ExistingWorktree(OrchestrationV2RunWorkspacePreparationExistingWorktree), Worktree(OrchestrationV2RunWorkspacePreparationWorktree) },
+    dispatch {
+        "root" => [Root(OrchestrationV2RunWorkspacePreparationRoot)],
+        "existing_worktree" => [ExistingWorktree(OrchestrationV2RunWorkspacePreparationExistingWorktree)],
+        "worktree" => [Worktree(OrchestrationV2RunWorkspacePreparationWorktree)],
+    },
+    fallback []
+}
+
+// `orchestration.launchThread` only (Conn Phase 2G-3): the shared strategy above plus
+// `existing_folder`. Commands, runs and scheduled tasks keep the shared strategy, so they never
+// decode a folder launch.
+tagged_union! {
+    OrchestrationV2ThreadLaunchInputWorkspaceStrategy, "type",
     variants { Root(OrchestrationV2RunWorkspacePreparationRoot), ExistingFolder(OrchestrationV2RunWorkspacePreparationExistingFolder), ExistingWorktree(OrchestrationV2RunWorkspacePreparationExistingWorktree), Worktree(OrchestrationV2RunWorkspacePreparationWorktree) },
     dispatch {
         "root" => [Root(OrchestrationV2RunWorkspacePreparationRoot)],
@@ -9129,7 +9143,7 @@ pub struct OrchestrationV2ThreadLaunchInput {
     pub model_selection: ModelSelection,
     pub runtime_mode: RuntimeMode,
     pub interaction_mode: ProviderInteractionMode,
-    pub workspace_strategy: OrchestrationV2ThreadLaunchWorkspaceStrategy,
+    pub workspace_strategy: OrchestrationV2ThreadLaunchInputWorkspaceStrategy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_message: Option<OrchestrationV2ThreadLaunchInputInitialMessage>,
 }

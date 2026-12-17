@@ -1180,8 +1180,6 @@
 {"key":"OrchestrationV2ThreadLaunchWorkspaceStrategy","value":{"type":"existing_worktree","worktreePath":"-1"}}
 {"key":"OrchestrationV2ThreadLaunchWorkspaceStrategy","value":{"type":"existing_worktree","worktreePath":"/"}}
 {"key":"OrchestrationV2ThreadLaunchWorkspaceStrategy","value":{"type":"existing_worktree","worktreePath":"YRgz"}}
-{"key":"OrchestrationV2ThreadLaunchWorkspaceStrategy","value":{"type":"existing_folder","folderPath":"/srv/work/a"}}
-{"key":"OrchestrationV2ThreadLaunchWorkspaceStrategy","value":{"type":"existing_folder","folderPath":"/"}}
 {"key":"OrchestrationV2ThreadLaunchWorkspaceStrategy","value":{"type":"worktree","baseRef":"t<)(","branch":"|"}}
 {"key":"OrchestrationV2ThreadLaunchWorkspaceStrategy","value":{"type":"worktree","baseRef":"-1","branch":"�"}}
 {"key":"OrchestrationV2ThreadLaunchWorkspaceStrategy","value":{"type":"worktree","baseRef":"�"}}

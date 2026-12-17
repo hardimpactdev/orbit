@@ -1282,10 +1282,55 @@ impl Inner {
     /// checkout after the command. Either way the checkout runs no setup script: the child's
     /// run waits in `preparing` while `/mcp` runs it (`prepared-run.release`). A command
     /// already accepted makes nothing: its child keeps the first checkout.
+    /// A shared child of a thread bound to its own folder is a new directory-bound thread
+    /// (Phase 2G-3): the folder-launch switch must be on and the parent's folder must still be
+    /// exactly where its binding says, before the child or its run is written. A retry of an
+    /// accepted request replays without the check.
+    async fn admit_bound_child(&self, command: &Value) -> Result<(), DispatchError> {
+        if command["type"] != "delegated_task.request"
+            || command["workspaceStrategy"]["type"] == "worktree"
+        {
+            return Ok(());
+        }
+        let id = command["commandId"].as_str().unwrap_or_default().to_owned();
+        let parent_id = command["parentThreadId"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let parent = self
+            .db_store(move |store| -> Result<Option<Value>, String> {
+                if store.receipt(&id)?.is_some() {
+                    return Ok(None);
+                }
+                let tx = store.tx()?;
+                let parent = tx.thread(&parent_id);
+                tx.rollback();
+                Ok(parent?.filter(crate::directory::is_bound))
+            })
+            .await?;
+        let Some(parent) = parent else {
+            return Ok(());
+        };
+        if !self.folder_launch {
+            return Err(DispatchError::Rejected(
+                crate::directory::FOLDER_LAUNCH_OFF.to_owned(),
+            ));
+        }
+        let folder = crate::directory::resolve(&parent, None)
+            .map_err(DispatchError::Rejected)?
+            .folder()
+            .map(str::to_owned)
+            .unwrap_or_default();
+        crate::directory::verify_folder_async(folder)
+            .await
+            .map_err(DispatchError::Rejected)
+    }
+
     async fn delegated_worktree(
         &self,
         mut command: Value,
     ) -> Result<(Value, Option<DelegatedWorktree>), DispatchError> {
+        self.admit_bound_child(&command).await?;
         if command["type"] != "delegated_task.request"
             || command["workspaceStrategy"]["type"] != "worktree"
         {
@@ -2100,18 +2145,33 @@ impl Inner {
         let folder = crate::directory::canonical_destination_async(folder_path.to_owned())
             .await
             .map_err(|e| (e, false))?;
-        let (project, wanted) = (project_id.to_owned(), folder.clone());
-        let owner = self
-            .db(move |store| -> Result<Option<String>, String> {
-                let tx = store.tx()?;
-                let owner = tx.project_by_root(&wanted);
-                tx.rollback();
-                Ok(owner?
-                    .filter(|p| p["deletedAt"].is_null() && p["id"] != project.as_str())
-                    .and_then(|p| p["id"].as_str().map(str::to_owned)))
-            })
+        // Every other live project's root, compared as written and as it resolves on disk, so
+        // a project registered through a link still owns its folder.
+        let project = project_id.to_owned();
+        let others = self
+            .read(move |store| store.projects_snapshot())
             .await
-            .map_err(|e| (e, true))?;
+            .map_err(|e| (e, true))?
+            .into_iter()
+            .filter(|p| p["id"] != project.as_str())
+            .filter_map(|p| {
+                Some((
+                    p["id"].as_str()?.to_owned(),
+                    p["workspaceRoot"].as_str()?.to_owned(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let wanted = folder.clone();
+        let owner = tokio::task::spawn_blocking(move || {
+            others.into_iter().find_map(|(id, root)| {
+                let lexical = crate::projects::normalize_workspace_root(&root) == wanted;
+                let resolved = std::fs::canonicalize(&root)
+                    .is_ok_and(|canonical| canonical.to_str() == Some(wanted.as_str()));
+                (lexical || resolved).then_some(id)
+            })
+        })
+        .await
+        .map_err(|_| ("The project folder check stopped.".to_owned(), true))?;
         if let Some(owner) = owner {
             return Err((
                 format!(
@@ -2216,6 +2276,19 @@ impl Inner {
         self.refuse_receipt_for_other_thread(&command_id, &thread_id)
             .await?;
         let strategy = &input["workspaceStrategy"];
+        // A folder belongs only to an `existing_folder` launch: beside any other strategy it
+        // would be ignored, and the thread would run somewhere else.
+        if strategy["type"] != "existing_folder"
+            && strategy.get("folderPath").is_some_and(|v| !v.is_null())
+        {
+            return Err((
+                format!(
+                    "folderPath belongs to an existing_folder launch, not to a `{}` launch.",
+                    strategy["type"].as_str().unwrap_or("unknown")
+                ),
+                false,
+            ));
+        }
         let mut provisioned = None;
         let mut launch_folder = None;
         let (branch, worktree_path) = match strategy["type"].as_str() {
@@ -2256,7 +2329,31 @@ impl Inner {
                     ));
                 };
                 let project = input["projectId"].as_str().unwrap_or_default();
-                launch_folder = Some(self.admit_launch_folder(project, path).await?);
+                let folder = self.admit_launch_folder(project, path).await?;
+                // A retry replays the thread it made: it must still name that thread's folder,
+                // or its first message would run in a folder the caller did not choose now.
+                let id = thread_id.clone();
+                let stored = self
+                    .db(move |store| -> Result<Option<Value>, String> {
+                        let tx = store.tx()?;
+                        let thread = tx.thread(&id);
+                        tx.rollback();
+                        Ok(thread?.map(|t| t[crate::directory::FOLDER_FIELD].clone()))
+                    })
+                    .await
+                    .map_err(|e| (e, true))?;
+                if let Some(stored) = stored
+                    && stored != json!(folder)
+                {
+                    return Err((
+                        format!(
+                            "Thread {thread_id} is not bound to the folder {folder}. A launch \
+                             retry must name the thread's own folder."
+                        ),
+                        false,
+                    ));
+                }
+                launch_folder = Some(folder);
                 (Value::Null, Value::Null)
             }
             // The worktree is made before the thread exists, so the launch answers once it is

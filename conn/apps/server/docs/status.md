@@ -398,6 +398,9 @@ A thread can now start in a folder that already exists. `orchestration.launchThr
 `conn_thread_launch` tool take a new workspace option: `existing_folder` with a `folderPath`
 (`{type, folderPath}`). It is a distinct option, not a flag on another one. An older server
 rejects the unknown option, so a new client cannot start a thread in the wrong place by mistake.
+Only the launch input takes it (`OrchestrationV2ThreadLaunchInputWorkspaceStrategy`): commands,
+runs and scheduled tasks keep the shared strategy and refuse it, and `folderPath` beside any
+other strategy is refused.
 The engine switch `EngineConfig.folder_launch` guards every new directory-bound thread. It is off
 by default and the server leaves it off. Activation is 2G-8. While it is off, a launch or batch
 child that needs a folder is refused with "Launching a thread in an existing folder is turned off
@@ -410,29 +413,36 @@ folder are refused. The engine creates nothing. The thread row keeps the launch'
 `worktreePath` and `branch` empty. The project list and count do not change.
 
 These conflicts are refused: a `worktreePath`, `baseRef` or `branch` beside the option; reuse of an
-existing thread; a folder that is the root of another registered project; and a
+existing thread; a retry whose folder now resolves elsewhere than the thread's binding; a folder
+that is the root of another registered project, as written or as it resolves; and a
 `delegate_task` with `isolation: "worktree"` from a bound thread. A refusal makes no thread, run or
 folder. The engine never registers a project, creates a folder or falls back to scratch.
 
-A shared `delegate_task` child of a bound thread inherits the folder. So does a `create_threads`
-child, through `Engine::create_thread_in_folder`, which the switch guards and which validates like
-a launch. Every turn and every restart check the folder again. A folder that was removed or
+A shared `delegate_task` child of a bound thread inherits the folder, after the engine checks the
+switch and the parent's folder. So does a `create_threads` child, through
+`Engine::create_thread_in_folder`, which the switch guards and which validates like a launch. Every turn and every restart check the folder again. A folder that was removed or
 retargeted keeps its saved binding and refuses the turn before any provider session. A warm
 session must still be in the folder, and a cold resume starts in it. Grok and Antigravity start
 their agent process in the folder. Codex gets it as the thread's `cwd` on its shared app-server,
 and Claude as the SDK host's `cwd`, as the T3 server does.
 
-Proof: `engine_tests::folder_launch` (9: two folders, non-Git, nested Git, an existing worktree,
+Proof: `engine_tests::folder_launch` (13: two folders, non-Git, nested Git, an existing worktree,
 trailing separator and symlink, launch, retry, follow-up on the warm session, cold resume,
 shared and isolated children, a removed folder warm and cold, refusals that leave threads, runs,
-sessions, folders and projects unchanged, the switch off, root/worktree/legacy controls),
+sessions, folders and projects unchanged, the switch off, root/worktree/legacy controls, child
+admission, a folder beside another strategy, a retry through a retargeted link, a project
+registered through a link), conn-server `tests/folder_launch_acp_lifecycle.rs` (6: the real
+engine drives the real Grok ACP adapter, and a stub agent logs its own process cwd for launch in
+two folders, nested Git and an existing worktree, warm follow-up, cold resume, a shared child,
+a missing target and a removed folder),
 conn-mcp `tests::folder_launch` (8, with `create_threads` children), `directory::tests` (11 new),
 the provider `folder_cwd` tests (8: Codex, Claude, Grok and Antigravity, fresh and cold resume,
-through stub executables), and one conn-scheduled and one conn-contract test. On the base
-(6be71f91) with the switch line emptied, 8 of 9 engine tests and 7 of 8 conn-mcp tests fail in
-behavior: the launch is refused with "cannot prepare a `existing_folder` workspace yet"; the
-controls pass. `tools/check.sh`: `cargo test` 3205 passed, 0 failed; `cargo deny` and
-instances-flow skipped here (tool and `npm ci` missing). Left: remote checks (2G-5), terminals
+through stub executables), and one conn-contract test. On the base (6be71f91), with the switch
+line emptied, 12 of 13 engine tests, 7 of 8 conn-mcp tests and 6 of 6 ACP lifecycle tests fail in
+behavior: the launch is refused with "cannot prepare a `existing_folder` workspace yet", a shared
+child of a bound thread is made with the switch off, and a folder beside `root` is ignored; the
+controls pass. `tools/check.sh` passes; `cargo deny` and instances-flow are skipped on this host
+(tool and `npm ci` missing). Left: remote checks (2G-5), terminals
 and Files (2G-6/7), activation (2G-8), and checkpoints and cleanup (2G-10, owned by #227).
 Nothing proves the option on an installed server yet (2Z, 2Z-2).
 
