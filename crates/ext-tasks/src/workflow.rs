@@ -943,6 +943,14 @@ fn interactive_followup_prompt(caller_prompt: &str) -> String {
 }
 
 async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
+    // Evidence goes only to a review a blocked review still holds, never dropped on one already released.
+    if evidence.is_some()
+        && !store::workflow(task)
+            .await?
+            .is_some_and(|workflow| workflow.holds_blocked_review())
+    {
+        return Err(crate::lifecycle::evidence_not_applicable());
+    }
     match store::workflow(task).await? {
         None => {
             let group = tasks::find(task).await?;
@@ -1092,8 +1100,10 @@ async fn resume_review_guard(
             } = &mut active.turn
         {
             match &active.candidate {
-                // The review held after a blocked review: the operator's evidence, for this exact commit.
+                // The review held after a blocked review: the operator's evidence, for this exact commit. Released, it
+                // is no longer blocked, so a later start cannot bring evidence it would not get.
                 Some(candidate) => {
+                    tasks_store::clear(task, Utc::now()).await?;
                     if let Some(evidence) = evidence {
                         let _ = write!(
                             prompt,
@@ -2271,6 +2281,18 @@ impl Workflow {
             round: self.merge_round.is_some() || self.correction.is_some(),
             rejected: self.review.rejected.as_ref(),
         }
+    }
+
+    /// Whether the held turn is the reviewer's, after a blocked review.
+    fn holds_blocked_review(&self) -> bool {
+        self.review.held
+            && matches!(
+                &self.step,
+                Step::Agent(ActiveAgent {
+                    candidate: Some(_),
+                    ..
+                })
+            )
     }
 
     fn is_interactive_editing(&self) -> bool {

@@ -41,8 +41,13 @@ pub(crate) struct Start {
     max_requests: Option<u64>,
     /// What the operator verified for the candidate a blocked review holds. It goes into the released review's
     /// prompt, and is never stored with a waiting start.
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing, deserialize_with = "present")]
     evidence: Option<String>,
+}
+
+/// A field that may be left out but is never `null`.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 /// The longest `evidence` of a start, in characters.
@@ -246,18 +251,16 @@ pub(crate) async fn start(
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = group(id).await?;
-    let instance = store::task_instance(id).await?.and_then(|i| i.instance_id);
-    check_start(&task, instance)?;
     if start.evidence.is_some()
         && task
             .attention
             .as_ref()
             .is_none_or(|attention| attention.reason != AttentionReason::ReviewBlocked)
     {
-        return Err(crate::validation(
-            "evidence: applies only to a task flagged review_blocked",
-        ));
+        return Err(evidence_not_applicable());
     }
+    let instance = store::task_instance(id).await?.and_then(|i| i.instance_id);
+    check_start(&task, instance)?;
     // A task that already has its Instance no longer needs its runner node to take a new one.
     if instance.is_none()
         && let Target::Mac(runner) = target(&*host, &task).await?
@@ -273,6 +276,11 @@ pub(crate) async fn start(
         }),
     )
     .await
+}
+
+/// `evidence` on a task whose review no blocked review holds.
+pub(crate) fn evidence_not_applicable() -> Refusal {
+    crate::validation("evidence: applies only to a task flagged review_blocked")
 }
 
 pub(crate) async fn turn(
@@ -1253,6 +1261,7 @@ mod tests {
         for body in [
             &br#"{"evidence": " \n"}"#[..],
             br#"{"evidence": 7}"#,
+            br#"{"evidence": null}"#,
             long.as_bytes(),
         ] {
             assert_eq!(

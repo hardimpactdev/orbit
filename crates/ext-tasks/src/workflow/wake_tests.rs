@@ -1571,6 +1571,113 @@ async fn a_reviewer_turn_held_by_a_blocked_review_wakes_nothing_until_task_start
     assert!(tasks::find(group.id).await.unwrap().attention.is_none());
 }
 
+/// A start that released a blocked review clears `review_blocked` with it: while the wake it asked for is deferred, a
+/// second start's evidence is refused instead of dropped, a restart sends the released turn, and the first evidence
+/// goes out with it.
+#[laravel::test(app = app)]
+async fn a_second_start_during_a_deferred_wake_refuses_its_evidence_instead_of_dropping_it(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let candidate = Commit::parse(&format!("{:040x}", 7)).unwrap();
+    let mut workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Review again.",
+    )
+    .await
+    .unwrap();
+    workflow.review.held = true;
+    store::save(group.id, &workflow).await.unwrap();
+    tasks_store::flag(
+        group.id,
+        AttentionReason::ReviewBlocked,
+        Some(REVIEW_BLOCKED_RESUME),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.gate.lock().unwrap() = Some(Arc::clone(&gate));
+
+    start(&host, group.id, Some("First proof passed."))
+        .await
+        .unwrap();
+    // Released and no longer blocked, in the same transaction, while the wake waits.
+    assert!(tasks::find(group.id).await.unwrap().attention.is_none());
+    assert!(
+        !store::workflow(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .review
+            .held
+    );
+    let refused = start(&host, group.id, Some("Second proof passed."))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "validation_failed", "{refused:?}");
+    let refused = lifecycle::start(
+        Arc::clone(&host),
+        group.id,
+        lifecycle::Start::parse(br#"{"evidence": "Second proof passed."}"#).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "validation_failed", "{refused:?}");
+    // A restart sends the released turn rather than flagging it blocked again.
+    let group_row = tasks::find(group.id).await.unwrap();
+    let saved = store::workflow(group.id).await.unwrap().unwrap();
+    assert_eq!(
+        recovery(group.id, &saved, &group_row).await.unwrap(),
+        Recovery::Dispatch
+    );
+
+    gate.notify_one();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake", "task_turn"]);
+    let sent = fake.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(sent.contains("First proof passed."), "{sent}");
+    assert!(!sent.contains("Second proof passed."), "{sent}");
+}
+
+/// `evidence` on a task no blocked review holds is refused as invalid before any not-ready answer.
+#[laravel::test(app = app)]
+async fn evidence_on_a_task_that_is_not_blocked_is_refused_before_not_ready(_app: Application) {
+    let group = task_with_instance().await;
+    let fake = fake("awake").await;
+    for status in ["running", "completed"] {
+        tasks_store::sql("UPDATE tasks SET status = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(group.id)
+            .bind(status)
+            .statement()
+            .await
+            .unwrap();
+        let refused = lifecycle::start(
+            fake.host(),
+            group.id,
+            lifecycle::Start::parse(br#"{"evidence": "Proof passed."}"#).unwrap(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (refused.status, refused.code),
+            (422, "validation_failed"),
+            "{status}: {refused:?}"
+        );
+    }
+    let refused = lifecycle::start(fake.host(), group.id, lifecycle::Start::default())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "tasks.not_ready");
+}
+
 /// An interactive task on its task instance with its first turn queued, as `task:start` leaves it.
 async fn interactive_started() -> Row {
     tasks_store::sql(
