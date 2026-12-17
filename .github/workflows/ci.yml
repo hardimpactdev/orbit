@@ -335,7 +335,9 @@ jobs:
         run: |
           set -euo pipefail
           work_root="${ORBIT_RUNNER_WORK_DIR:-}"
-          [[ -n "$work_root" && "$work_root" =~ ^/tmp/ol\.[A-Za-z0-9]{8}$ && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] && rm -rf -- "$work_root" || true
+          if [[ -n "$work_root" && "$work_root" =~ ^/tmp/ol\.[A-Za-z0-9]{8}$ && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then
+            rm -rf -- "$work_root"
+          fi
 
   rust:
     name: Rust tests
@@ -493,7 +495,9 @@ jobs:
         run: |
           set -euo pipefail
           work_root="${ORBIT_RUNNER_WORK_DIR:-}"
-          [[ -n "$work_root" && "$work_root" =~ ^/tmp/ol\.[A-Za-z0-9]{8}$ && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] && rm -rf -- "$work_root" || true
+          if [[ -n "$work_root" && "$work_root" =~ ^/tmp/ol\.[A-Za-z0-9]{8}$ && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then
+            rm -rf -- "$work_root"
+          fi
 
   nats:
     name: NATS integration
@@ -639,7 +643,9 @@ jobs:
         run: |
           set -euo pipefail
           work_root="${ORBIT_RUNNER_WORK_DIR:-}"
-          [[ -n "$work_root" && "$work_root" =~ ^/tmp/ol\.[A-Za-z0-9]{8}$ && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]] && rm -rf -- "$work_root" || true
+          if [[ -n "$work_root" && "$work_root" =~ ^/tmp/ol\.[A-Za-z0-9]{8}$ && ! -L "$work_root" && -d "$work_root" && -O "$work_root" ]]; then
+            rm -rf -- "$work_root"
+          fi
 
   macos-agent:
     name: macOS agent
