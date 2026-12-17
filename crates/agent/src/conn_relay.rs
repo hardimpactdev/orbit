@@ -565,23 +565,35 @@ impl State {
     }
 }
 
-/// The receipt files to read for a settle of `thread`: Conn's runs of this thread
-/// (`run:<thread>:<ordinal>`) newest first, then the others; at most [`SETTLED_RECEIPTS`].
+/// The receipt files to read for a settle of `thread`, at most [`SETTLED_RECEIPTS`]: Conn's runs of this thread
+/// (`run:<thread>:<ordinal>`, named by turns a Gateway before handoff IDs sent) newest first, then the Tasks
+/// extension's handoff IDs (UUIDs, time-ordered, so the newest sorts last) newest first, then the others.
 fn receipt_order(thread: &str, mut runs: Vec<String>) -> Vec<String> {
     let prefix = format!("run:{thread}:");
-    let ordinal = |run: &str| {
-        run.strip_prefix(&prefix)
-            .and_then(|n| n.parse::<u64>().ok())
+    let rank = |run: &str| match run
+        .strip_prefix(&prefix)
+        .and_then(|n| n.parse::<u64>().ok())
+    {
+        Some(ordinal) => (0, ordinal),
+        None if handoff_id(run) => (1, 0),
+        None => (2, 0),
     };
-    runs.sort_by(|a, b| match (ordinal(a), ordinal(b)) {
-        (Some(a), Some(b)) => b.cmp(&a),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => b.cmp(a),
+    runs.sort_by(|a, b| {
+        rank(a)
+            .0
+            .cmp(&rank(b).0)
+            .then_with(|| rank(b).1.cmp(&rank(a).1))
+            .then_with(|| b.cmp(a))
     });
     runs.dedup();
     runs.truncate(SETTLED_RECEIPTS);
     runs
+}
+
+/// A handoff ID the Tasks extension names in a prompt: a hyphenated lowercase UUID.
+fn handoff_id(name: &str) -> bool {
+    name.len() == 36
+        && uuid::Uuid::try_parse(name).is_ok_and(|id| id.hyphenated().to_string() == name)
 }
 
 struct Sink<'a, I, O> {
@@ -1670,6 +1682,40 @@ mod tests {
         let read = receipt_order("t1", many);
         assert_eq!(read.len(), SETTLED_RECEIPTS);
         assert_eq!(read[0], format!("run:t1:{}", SETTLED_RECEIPTS + 3));
+    }
+
+    /// Handoff IDs (time-ordered UUIDs) are read before other threads' runs, newest first, so a folder with
+    /// many old receipts never pushes the current dispatch's receipt past the cap.
+    #[test]
+    fn a_settle_reads_handoff_receipts_newest_first_after_its_threads_runs() {
+        let old = "019b2000-0000-7000-8000-000000000001";
+        let new = "019b2000-0001-7000-8000-000000000001";
+        let files = [
+            "other",
+            "run:t2:9",
+            old,
+            "run:t1:3",
+            new,
+            "019B2000-0002-7000-8000-000000000001",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(
+            receipt_order("t1", files),
+            [
+                "run:t1:3",
+                new,
+                old,
+                "run:t2:9",
+                "other",
+                "019B2000-0002-7000-8000-000000000001"
+            ]
+        );
+        let mut many: Vec<String> = (0..SETTLED_RECEIPTS * 2)
+            .map(|n| format!("run:t2:{n}"))
+            .collect();
+        many.push(new.into());
+        assert_eq!(receipt_order("t1", many)[0], new);
     }
 
     #[test]

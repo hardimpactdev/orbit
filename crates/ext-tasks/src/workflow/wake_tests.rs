@@ -1702,3 +1702,130 @@ mod park_tests;
 
 #[path = "publication_tests.rs"]
 mod publication_tests;
+
+/// The handoff ID a dispatched prompt names, checked against the exact command it prints.
+fn handoff_in(prompt: &str) -> String {
+    let id = prompt
+        .lines()
+        .find_map(|line| line.strip_prefix("Receipt handoff ID: "))
+        .unwrap_or_else(|| panic!("no handoff ID in {prompt}"))
+        .to_owned();
+    assert!(
+        prompt.contains(&format!("~/.orbit/orbit-receipt {id} < receipt.json")),
+        "{prompt}"
+    );
+    assert!(!prompt.contains("conn_thread_read"), "{prompt}");
+    id
+}
+
+/// The active agent's Conn thread now.
+async fn thread_of(task: i64) -> String {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected an active agent")
+    };
+    store::agent(active.id)
+        .await
+        .unwrap()
+        .conversation_id
+        .unwrap()
+}
+
+/// Conn reports `run` ended on `thread` and the work settled with `receipts`.
+async fn end_turn(host: &Arc<dyn Host>, thread: &str, run: &str, receipts: &[(&str, ReceiptFile)]) {
+    let event = |id: String, event: Event| Observation {
+        instance_id: u64::try_from(INSTANCE).unwrap(),
+        event_id: id,
+        thread_id: thread.into(),
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event,
+    };
+    observe(
+        Arc::clone(host),
+        &event(format!("finished-{run}"), super::tests::finished(run)),
+    )
+    .await
+    .unwrap();
+    observe(
+        Arc::clone(host),
+        &event(
+            format!("settled-{run}"),
+            super::tests::settled(run, receipts),
+        ),
+    )
+    .await
+    .unwrap();
+}
+
+/// Each dispatched prompt names its own handoff ID; the nudge says why the receipt under the first one was unusable,
+/// and `missing_receipt` says why the receipt under the nudge's was.
+#[laravel::test(app = app)]
+async fn prompts_name_their_handoff_id_and_unusable_receipts_are_diagnosed(_app: Application) {
+    let group = task_with_instance().await;
+    let workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Go.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("awake").await;
+    let host = fake.host();
+    start(&host, group.id).await.unwrap();
+    let first = handoff_in(&fake.prompts.lock().unwrap()[0]);
+    // The handoff ID is the dispatch's Conn request ID, which the fake names the thread after.
+    assert_eq!(thread_of(group.id).await, format!("thread-{first}"));
+
+    end_turn(
+        &host,
+        &thread_of(group.id).await,
+        "run-1",
+        &[(first.as_str(), ReceiptFile::Present("{broken".into()))],
+    )
+    .await;
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "the nudge went out");
+    let nudge = &prompts[1];
+    assert!(
+        nudge.contains(&format!(
+            "without a valid delivery receipt: receipt {first}: invalid JSON: "
+        )),
+        "{nudge}"
+    );
+    let second = handoff_in(nudge);
+    assert_ne!(first, second);
+
+    let mut incomplete = json!({
+        "candidate_commit": HEAD,
+        "check_results": [],
+    });
+    incomplete["verification_summary"] = json!(" ");
+    end_turn(
+        &host,
+        &thread_of(group.id).await,
+        "run-2",
+        &[(
+            second.as_str(),
+            ReceiptFile::Present(incomplete.to_string()),
+        )],
+    )
+    .await;
+    let task = tasks::find(group.id).await.unwrap();
+    let flagged = task.attention.unwrap();
+    assert_eq!(flagged.reason, AttentionReason::MissingReceipt);
+    let message = flagged.message.unwrap();
+    assert!(
+        message.starts_with(&format!(
+            "The agent ended its turn without a valid receipt after one nudge: receipt {second}: invalid receipt: expected nonblank text"
+        )),
+        "{message}"
+    );
+    assert_eq!(fake.prompts.lock().unwrap().len(), 2, "one nudge only");
+}

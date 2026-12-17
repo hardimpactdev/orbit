@@ -397,12 +397,17 @@ async fn prompt(
     if !super::file_id(&thread_id) {
         return Err(MCP_INVALID.into());
     }
-    // Conn assigns its own run ID. Give the agent its thread ID so it can read the
-    // run ID of this prompt, including on the first turn.
-    let prompt = format!(
-        "{}\n\nFor the receipt, read the runId of this prompt with conn_thread_read on thread {}. Pass that runId to ~/.orbit/orbit-receipt.",
-        call.prompt, thread_id
-    );
+    // The Tasks extension names this dispatch's request ID in the prompt as the receipt's handoff ID. A prompt
+    // from a Gateway before handoff IDs does not: give the agent its thread ID so it can read the run ID Conn
+    // assigns this prompt, including on the first turn.
+    let prompt = if call.prompt.contains(&call.request_id.to_string()) {
+        call.prompt
+    } else {
+        format!(
+            "{}\n\nFor the receipt, read the runId of this prompt with conn_thread_read on thread {}. Pass that runId to ~/.orbit/orbit-receipt.",
+            call.prompt, thread_id
+        )
+    };
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Sent {
