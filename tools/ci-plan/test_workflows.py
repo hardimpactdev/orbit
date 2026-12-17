@@ -2242,7 +2242,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(apple, ["apple-signing-inputs.yml build-station", "apple-signing-inputs.yml build-commander",
                                  "ci.yml macos-agent", "ci.yml release-agent-darwin", "conn-gpui-checks.yml macos",
                                  "conn-ios-checks.yml apple", "conn-server-release.yml macos",
-                                 "conn-server-release.yml verify-signed", "macos-ipc.yml swift"])
+                                 "conn-server-release.yml verify-signed",
+                                 "macos-cache-warmup.yml gpui-cache", "macos-cache-warmup.yml ios-cache",
+                                 "macos-ipc.yml swift"])
         self.assertEqual(yaml.safe_load((ROOT / ".github/actionlint.yaml").read_text())["self-hosted-runner"]["labels"],
                          ["ubuntu-26.04", "xcode-27", "orbit-nick"])
         ios = ROOT / "conn/apps/ios"
