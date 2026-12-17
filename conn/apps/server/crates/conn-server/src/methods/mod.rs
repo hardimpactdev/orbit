@@ -80,6 +80,9 @@ pub struct Deps {
     pub quic: Option<conn_proto::QuicEndpointInfo>,
     /// M2.3 serialized `ThreadActor` + 4-table turn-blob SQLite hub (`turns-v3.sqlite`).
     pub turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
+    /// Graceful shutdown coordinator that signals active WebSockets to send Close `1012`
+    /// (`"service restart"`) and lets `serve.rs` wait briefly for close frames to flush.
+    pub shutdown: Option<crate::session::Shutdown>,
 }
 
 impl std::fmt::Debug for Deps {

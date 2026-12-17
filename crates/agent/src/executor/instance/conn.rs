@@ -44,6 +44,14 @@ pub const PORT: u16 = 3773;
 pub const DEVICE: &str = "conn";
 pub(crate) const UNIT: &str = "conn-server.service";
 pub(super) const UNIT_PATH: &str = "/etc/systemd/system/conn-server.service";
+pub(crate) const SOCKET_UNIT: &str = "conn-server.socket";
+pub(super) const SOCKET_UNIT_PATH: &str = "/etc/systemd/system/conn-server.socket";
+pub(super) const SOCKET_WANTS_PATH: &str =
+    "/etc/systemd/system/sockets.target.wants/conn-server.socket";
+const SOCKETS_WANTS_DIR: &str = "/etc/systemd/system/sockets.target.wants";
+/// Marker printed in `conn-server serve --help` by Station binaries that support systemd
+/// `LISTEN_FDS` socket activation.
+pub(crate) const SOCKET_ACTIVATION_MARKER: &str = "LISTEN_FDS";
 const LEGACY_ROOT: &str = "/opt/conn-server";
 const LEGACY_BINARY: &str = "/opt/conn-server/current/conn-server";
 const USER: &str = "agent";
@@ -148,15 +156,43 @@ fn label(l: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || b".-".contains(&c))
 }
 
+/// Companion systemd socket unit holding `127.0.0.1:3773` open across `conn-server.service`
+/// restarts so reconnecting clients queue in the kernel backlog instead of hitting `ECONNREFUSED`.
+pub fn socket_unit() -> String {
+    format!(
+        "# Managed by Orbit.\n[Unit]\nDescription=Conn Server Socket\n\n\
+         [Socket]\nListenStream=127.0.0.1:{PORT}\nBacklog=128\nReusePort=false\n\n\
+         [Install]\nWantedBy=sockets.target\n"
+    )
+}
+
 /// The unit that runs the server as `agent` from `<runtime_root>/conn-server/current/conn-server`.
 ///
 /// The Incus proxy device (`conn`) only forwards TCP (`tcp:127.0.0.1:3773`), so `CONN_QUIC=0`
 /// stops the guest server from binding or advertising an unreachable loopback UDP listener.
+#[cfg(test)]
 pub fn unit(s: &roles::Settings, id: u64, conn: &Conn) -> String {
+    unit_for_mode(s, id, conn, false)
+}
+
+/// Renders `conn-server.service` either with systemd socket activation (`Requires=`/`After=`
+/// `conn-server.socket`) or without it for legacy Station binaries that bind port 3773 directly.
+pub fn unit_for_mode(s: &roles::Settings, id: u64, conn: &Conn, socket_activation: bool) -> String {
     let binary = runtime_binary(s);
+    let (after, requires) = if socket_activation {
+        (
+            format!("network.target user@{AGENT_UID}.service {SOCKET_UNIT}"),
+            format!("user@{AGENT_UID}.service {SOCKET_UNIT}"),
+        )
+    } else {
+        (
+            format!("network.target user@{AGENT_UID}.service"),
+            format!("user@{AGENT_UID}.service"),
+        )
+    };
     format!(
-        "# Managed by Orbit.\n[Unit]\nDescription=Conn Server\nAfter=network.target user@{AGENT_UID}.service\n\
-         Requires=user@{AGENT_UID}.service\n\n\
+        "# Managed by Orbit.\n[Unit]\nDescription=Conn Server\nAfter={after}\n\
+         Requires={requires}\n\n\
          [Service]\nUser={USER}\nEnvironment=HOME={HOME}\nEnvironment=XDG_RUNTIME_DIR=/run/user/{AGENT_UID}\n\
          Environment=AGY_CLI_DISABLE_AUTO_UPDATE=true\nEnvironment=CARGO_BUILD_JOBS={CARGO_BUILD_JOBS}\n\
          Environment=CONN_QUIC=0\n\
@@ -169,7 +205,50 @@ pub fn unit(s: &roles::Settings, id: u64, conn: &Conn) -> String {
     )
 }
 
-/// Before a copy's first start: its own unit and proxy port in place of its seed's.
+/// Probes `<binary> serve --help` (cached per canonical path + mtime + size) to determine whether
+/// a host Station binary supports systemd `LISTEN_FDS` socket activation.
+/// Fails closed (`false`) on any execution error so older binaries never hit `EADDRINUSE`.
+pub(crate) fn binary_supports_socket_activation(binary: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::SystemTime;
+
+    type CacheKey = (std::path::PathBuf, Option<SystemTime>, u64);
+    static CACHE: OnceLock<Mutex<HashMap<CacheKey, bool>>> = OnceLock::new();
+
+    let canonical = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+    let meta = std::fs::metadata(&canonical).ok();
+    let key = meta
+        .as_ref()
+        .map(|m| (canonical.clone(), m.modified().ok(), m.len()));
+    if let Some(ref k) = key
+        && let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+        && let Some(&cached) = guard.get(k)
+    {
+        return cached;
+    }
+    let supported = probe_binary_socket_activation(&canonical);
+    if let Some(k) = key
+        && let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+    {
+        guard.insert(k, supported);
+    }
+    supported
+}
+
+fn probe_binary_socket_activation(binary: &Path) -> bool {
+    let Ok(output) = std::process::Command::new(binary)
+        .args(["serve", "--help"])
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && String::from_utf8_lossy(&output.stdout).contains(SOCKET_ACTIVATION_MARKER)
+}
+
+/// Before a copy's first start: its own unit, optional socket unit, and proxy port in place of its seed's.
 pub fn prepare_copy(
     s: &roles::Settings,
     project: &str,
@@ -177,7 +256,20 @@ pub fn prepare_copy(
     id: u64,
     conn: &Conn,
 ) -> Result<(), String> {
-    write_unit(&Local::default(), project, name, &unit(s, id, conn))?;
+    let client = Local::default();
+    let socket_activation = roles::runtime::active_station(Path::new(&roles::runtime::root(s)))
+        .is_some_and(|(_, path)| binary_supports_socket_activation(&path));
+    write_unit(
+        &client,
+        project,
+        name,
+        &unit_for_mode(s, id, conn, socket_activation),
+    )?;
+    if socket_activation {
+        write_socket_unit(&client, project, name)?;
+    } else {
+        remove_socket_unit_files(&client, project, name)?;
+    }
     publish(project, name, conn)
 }
 
@@ -195,8 +287,14 @@ pub fn publish(project: &str, name: &str, conn: &Conn) -> Result<(), String> {
     .map_err(incus_error)
 }
 
-fn write_unit(client: &Local, project: &str, name: &str, wanted: &str) -> Result<bool, String> {
-    let path = FilePath::new(project, name, UNIT_PATH).map_err(incus_error)?;
+fn write_file_if_changed(
+    client: &Local,
+    project: &str,
+    name: &str,
+    file_path: &str,
+    wanted: &str,
+) -> Result<bool, String> {
+    let path = FilePath::new(project, name, file_path).map_err(incus_error)?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut existing = Vec::new();
     let owner = client
@@ -214,6 +312,24 @@ fn write_unit(client: &Local, project: &str, name: &str, wanted: &str) -> Result
         30,
     )?;
     Ok(true)
+}
+
+fn write_unit(client: &Local, project: &str, name: &str, wanted: &str) -> Result<bool, String> {
+    write_file_if_changed(client, project, name, UNIT_PATH, wanted)
+}
+
+fn write_socket_unit(client: &Local, project: &str, name: &str) -> Result<bool, String> {
+    write_file_if_changed(client, project, name, SOCKET_UNIT_PATH, &socket_unit())
+}
+
+fn remove_socket_unit_files(client: &Local, project: &str, name: &str) -> Result<bool, String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut removed = false;
+    for target in [SOCKET_WANTS_PATH, SOCKET_UNIT_PATH] {
+        let path = FilePath::new(project, name, target).map_err(incus_error)?;
+        removed |= client.delete_file(path, deadline).map_err(incus_error)?;
+    }
+    Ok(removed)
 }
 
 fn put_file(
@@ -235,36 +351,50 @@ fn put_file(
         .map_err(incus_error)
 }
 
-/// Starts or converges `conn-server.service` in one container exec: enables lingering if needed, reloads systemd only
-/// when the unit changed or is not yet loaded, enables the unit if unlinked, and restarts only when the unit or
-/// running binary changed.
+/// Starts or converges `conn-server.service` (and companion `conn-server.socket` when the host
+/// Station binary supports `LISTEN_FDS` socket activation) in one container exec: enables
+/// lingering if needed, reloads systemd only when a unit changed or is not yet loaded, enables
+/// units if unlinked, transitions cleanly onto or off socket activation without `EADDRINUSE`,
+/// and restarts only when the unit or running binary changed.
 const START_SERVICE_SCRIPT: &str = r#"
 set -eu
 changed=$1 pinned=$2 unit=$3 user=$4 linger_dir=$5 wants_dir=$6
+socket_activation=$7 socket_unit=$8 sockets_wants_dir=$9
 if [ ! -e "$linger_dir/$user" ]; then
     loginctl enable-linger "$user"
 fi
-if [ "$changed" = 1 ]; then
-    systemctl daemon-reload
-else
-    load_state=$(systemctl show --property=LoadState --value -- "$unit" 2>/dev/null || true)
-    if [ "$load_state" != loaded ]; then
+if [ "$socket_activation" = 1 ]; then
+    if [ "$changed" = 1 ]; then
         systemctl daemon-reload
+    else
+        load_state=$(systemctl show --property=LoadState --value -- "$unit" 2>/dev/null || true)
+        socket_load=$(systemctl show --property=LoadState --value -- "$socket_unit" 2>/dev/null || true)
+        if [ "$load_state" != loaded ] || [ "$socket_load" != loaded ]; then
+            systemctl daemon-reload
+        fi
     fi
-fi
-if [ ! -L "$wants_dir/$unit" ]; then
-    systemctl enable --no-reload --quiet -- "$unit"
-fi
-if [ "$changed" = 1 ]; then
-    systemctl restart -- "$unit"
-else
+    if [ ! -L "$sockets_wants_dir/$socket_unit" ]; then
+        systemctl enable --no-reload --quiet -- "$socket_unit"
+    fi
+    if [ ! -L "$wants_dir/$unit" ]; then
+        systemctl enable --no-reload --quiet -- "$unit"
+    fi
+    socket_active=$(systemctl show --property=ActiveState --value -- "$socket_unit" 2>/dev/null || true)
     props=$(systemctl show --property=ActiveState --property=MainPID -- "$unit")
     active=$(printf '%s\n' "$props" | sed -n 's/^ActiveState=//p')
     pid=$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')
     case "$pid" in
         ''|*[!0-9]*) printf 'invalid MainPID\n' >&2; exit 2 ;;
     esac
-    if [ "$pid" -ne 0 ]; then
+    if [ "$socket_active" != active ]; then
+        if [ "$pid" -ne 0 ] || [ "$active" = active ]; then
+            systemctl stop -- "$unit"
+        fi
+        systemctl start -- "$socket_unit"
+        systemctl start -- "$unit"
+    elif [ "$changed" = 1 ]; then
+        systemctl restart -- "$unit"
+    elif [ "$pid" -ne 0 ]; then
         exe=$(readlink -n "/proc/$pid/exe" 2>/dev/null || true)
         if [ "$exe" != "$pinned" ]; then
             systemctl restart -- "$unit"
@@ -274,18 +404,65 @@ else
     else
         systemctl start -- "$unit"
     fi
+else
+    socket_active=$(systemctl show --property=ActiveState --value -- "$socket_unit" 2>/dev/null || true)
+    stopped_for_socket=0
+    if [ "$socket_active" = active ]; then
+        systemctl stop -- "$unit" "$socket_unit"
+        stopped_for_socket=1
+    fi
+    if [ -L "$sockets_wants_dir/$socket_unit" ]; then
+        systemctl disable --no-reload --quiet -- "$socket_unit"
+    fi
+    if [ "$changed" = 1 ] || [ "$stopped_for_socket" = 1 ]; then
+        systemctl daemon-reload
+    else
+        load_state=$(systemctl show --property=LoadState --value -- "$unit" 2>/dev/null || true)
+        if [ "$load_state" != loaded ]; then
+            systemctl daemon-reload
+        fi
+    fi
+    if [ ! -L "$wants_dir/$unit" ]; then
+        systemctl enable --no-reload --quiet -- "$unit"
+    fi
+    if [ "$stopped_for_socket" = 1 ]; then
+        systemctl start -- "$unit"
+    elif [ "$changed" = 1 ]; then
+        systemctl restart -- "$unit"
+    else
+        props=$(systemctl show --property=ActiveState --property=MainPID -- "$unit")
+        active=$(printf '%s\n' "$props" | sed -n 's/^ActiveState=//p')
+        pid=$(printf '%s\n' "$props" | sed -n 's/^MainPID=//p')
+        case "$pid" in
+            ''|*[!0-9]*) printf 'invalid MainPID\n' >&2; exit 2 ;;
+        esac
+        if [ "$pid" -ne 0 ]; then
+            exe=$(readlink -n "/proc/$pid/exe" 2>/dev/null || true)
+            if [ "$exe" != "$pinned" ]; then
+                systemctl restart -- "$unit"
+            elif [ "$active" != active ]; then
+                systemctl start -- "$unit"
+            fi
+        else
+            systemctl start -- "$unit"
+        fi
+    fi
 fi
 "#;
 
 /// Provision the user manager before Conn starts so agents can run in transient scopes.
+#[allow(clippy::too_many_arguments)]
 fn start_service(
     unit_changed: bool,
     pinned_binary: &str,
     linger_dir: &str,
     wants_dir: &str,
+    socket_activation: bool,
+    sockets_wants_dir: &str,
     mut run: impl FnMut(u64, &[&str]) -> Result<String, String>,
 ) -> Result<(), String> {
     let changed = if unit_changed { "1" } else { "0" };
+    let sock_flag = if socket_activation { "1" } else { "0" };
     run(
         65,
         &[
@@ -299,15 +476,19 @@ fn start_service(
             USER,
             linger_dir,
             wants_dir,
+            sock_flag,
+            SOCKET_UNIT,
+            sockets_wants_dir,
         ],
     )?;
     Ok(())
 }
 
 /// The `conn` phase: ensures the host shared Station is installed, writes the unit pointing at
-/// `<runtime_root>/conn-server/current/conn-server`, starts/restarts the service against the
-/// resolved pinned binary, cleans up legacy `/opt/conn-server` once confirmed running from the
-/// host runtime, publishes the proxy, and registers the workspace project.
+/// `<runtime_root>/conn-server/current/conn-server` (plus `conn-server.socket` when supported),
+/// starts/restarts the service against the resolved pinned binary, cleans up legacy
+/// `/opt/conn-server` once confirmed running from the host runtime, publishes the proxy, and
+/// registers the workspace project.
 /// Answers `{environment_id, version}`.
 pub fn start(
     ctx: &Context,
@@ -320,15 +501,32 @@ pub fn start(
     let s = ctx.roles.effective();
     let client = Local::default();
     let (active_id, pinned_binary) = roles::runtime::ensure_host_station(&s)?;
+    let socket_activation = binary_supports_socket_activation(Path::new(&pinned_binary));
     let environment_changed = sync_model_env(ctx, project, name)?;
-    let changed = write_unit(&client, project, name, &unit(&s, id, conn))? || environment_changed;
+    let socket_changed = if socket_activation {
+        write_socket_unit(&client, project, name)?
+    } else {
+        false
+    };
+    let changed = write_unit(
+        &client,
+        project,
+        name,
+        &unit_for_mode(&s, id, conn, socket_activation),
+    )? || socket_changed
+        || environment_changed;
     start_service(
         changed,
         &pinned_binary,
         "/var/lib/systemd/linger",
         "/etc/systemd/system/multi-user.target.wants",
+        socket_activation,
+        SOCKETS_WANTS_DIR,
         |secs, argv| exec(project, name, secs, argv),
     )?;
+    if !socket_activation && remove_socket_unit_files(&client, project, name)? {
+        let _ = exec(project, name, 30, &["systemctl", "daemon-reload"]);
+    }
     // Best-effort one-time cleanup of legacy per-container `/opt/conn-server` only after the
     // service is confirmed running from `<runtime_root>/conn-server/...`.
     cleanup_legacy_guest_install(&client, project, name, &roles::runtime::root(&s));
@@ -423,14 +621,132 @@ pub(crate) fn rewrite_unit_exec_start(unit_text: &str, target_binary: &str) -> O
     changed.then_some(out)
 }
 
+/// Rewrites `[Unit]` `After=` and `Requires=` lines in `conn-server.service` to add or remove
+/// `conn-server.socket`, preserving every other line verbatim.
+/// Returns `Some(updated)` only if the unit changed.
+pub(crate) fn rewrite_unit_socket_activation(unit_text: &str, enable: bool) -> Option<String> {
+    let mut changed = false;
+    let mut in_unit_section = false;
+    let mut saw_unit_section = false;
+    let mut saw_after = false;
+    let mut saw_requires = false;
+    let mut out = String::with_capacity(unit_text.len() + 64);
+
+    let flush_missing =
+        |out: &mut String, changed: &mut bool, saw_after: bool, saw_requires: bool| {
+            if enable {
+                if !saw_after {
+                    out.push_str(&format!("After={SOCKET_UNIT}\n"));
+                    *changed = true;
+                }
+                if !saw_requires {
+                    out.push_str(&format!("Requires={SOCKET_UNIT}\n"));
+                    *changed = true;
+                }
+            }
+        };
+
+    for segment in unit_text.split_inclusive('\n') {
+        let (line, newline) = match segment.strip_suffix('\n') {
+            Some(line) => (line, "\n"),
+            None => (segment, ""),
+        };
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_unit_section {
+                flush_missing(&mut out, &mut changed, saw_after, saw_requires);
+            }
+            in_unit_section = trimmed == "[Unit]";
+            if in_unit_section {
+                saw_unit_section = true;
+            }
+            out.push_str(segment);
+            continue;
+        }
+        if in_unit_section {
+            let directive = if let Some(rest) = line.strip_prefix("After=") {
+                saw_after = true;
+                Some(("After=", rest))
+            } else if let Some(rest) = line.strip_prefix("Requires=") {
+                saw_requires = true;
+                Some(("Requires=", rest))
+            } else {
+                None
+            };
+            if let Some((prefix, rest)) = directive {
+                let mut tokens: Vec<&str> = rest.split_whitespace().collect();
+                let has_socket = tokens.contains(&SOCKET_UNIT);
+                if enable && !has_socket {
+                    tokens.push(SOCKET_UNIT);
+                    out.push_str(prefix);
+                    out.push_str(&tokens.join(" "));
+                    out.push_str(newline);
+                    changed = true;
+                    continue;
+                } else if !enable && has_socket {
+                    tokens.retain(|t| *t != SOCKET_UNIT);
+                    changed = true;
+                    if !tokens.is_empty() {
+                        out.push_str(prefix);
+                        out.push_str(&tokens.join(" "));
+                        out.push_str(newline);
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push_str(segment);
+    }
+
+    if in_unit_section {
+        if !out.is_empty() && !out.ends_with('\n') && enable && (!saw_after || !saw_requires) {
+            out.push('\n');
+        }
+        flush_missing(&mut out, &mut changed, saw_after, saw_requires);
+    } else if enable && !saw_unit_section {
+        let prefix = format!("[Unit]\nAfter={SOCKET_UNIT}\nRequires={SOCKET_UNIT}\n\n");
+        out.insert_str(0, &prefix);
+        changed = true;
+    }
+
+    changed.then_some(out)
+}
+
+/// Whether `unit_text` already configures `conn-server.socket` in both `After=` and `Requires=`
+/// inside `[Unit]`.
+pub(crate) fn unit_has_socket_activation(unit_text: &str) -> bool {
+    let mut in_unit_section = false;
+    let mut has_after = false;
+    let mut has_requires = false;
+    for line in unit_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_unit_section = trimmed == "[Unit]";
+            continue;
+        }
+        if !in_unit_section {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("After=") {
+            has_after |= rest.split_whitespace().any(|t| t == SOCKET_UNIT);
+        } else if let Some(rest) = line.strip_prefix("Requires=") {
+            has_requires |= rest.split_whitespace().any(|t| t == SOCKET_UNIT);
+        }
+    }
+    has_after && has_requires
+}
+
 /// Migrates a container's `conn-server.service` unit in place (without starting or restarting the
 /// container) if its `ExecStart` still points at legacy `/opt/conn-server/current/conn-server`.
-/// Returns `Ok(true)` if the unit file was rewritten.
-pub(super) fn migrate_unit_if_needed(
+/// When `socket_activation` is `Some(enabled)`, also converges `conn-server.socket` and the
+/// service's `[Unit]` dependency lines to match `enabled`.
+/// Returns `Ok(true)` if any unit file was modified.
+pub(super) fn migrate_unit_for_mode(
     client: &Local,
     s: &roles::Settings,
     project: &str,
     name: &str,
+    socket_activation: Option<bool>,
 ) -> Result<bool, String> {
     let path = FilePath::new(project, name, UNIT_PATH).map_err(incus_error)?;
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -441,29 +757,69 @@ pub(super) fn migrate_unit_if_needed(
     else {
         return Ok(false);
     };
-    let text = String::from_utf8_lossy(&existing);
+    let mut text = String::from_utf8_lossy(&existing).into_owned();
+    let mut service_changed = false;
     let target_binary = runtime_binary(s);
-    let Some(updated) = rewrite_unit_exec_start(&text, &target_binary) else {
-        return Ok(false);
-    };
-    put_file(
-        client,
-        path,
-        ROOT_FILE,
-        updated.len() as u64,
-        updated.as_bytes(),
-        30,
-    )?;
-    Ok(true)
+    if let Some(updated) = rewrite_unit_exec_start(&text, &target_binary) {
+        text = updated;
+        service_changed = true;
+    }
+    let mut socket_changed = false;
+    if let Some(enabled) = socket_activation {
+        if let Some(updated) = rewrite_unit_socket_activation(&text, enabled) {
+            text = updated;
+            service_changed = true;
+        }
+        if enabled {
+            socket_changed = write_socket_unit(client, project, name)?;
+        } else {
+            socket_changed = remove_socket_unit_files(client, project, name)?;
+        }
+    }
+    if service_changed {
+        put_file(
+            client,
+            path,
+            ROOT_FILE,
+            text.len() as u64,
+            text.as_bytes(),
+            30,
+        )?;
+    }
+    Ok(service_changed || socket_changed)
 }
 
-/// Migrates a stopped container's `conn-server.service` unit file in place without starting it.
-pub(super) fn migrate_stopped_unit(
+/// Migrates a container's `conn-server.service` `ExecStart=` in place (without altering socket
+/// activation or restarting the container).
+/// Returns `Ok(true)` if the unit file was rewritten.
+pub(super) fn migrate_unit_if_needed(
+    client: &Local,
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+) -> Result<bool, String> {
+    migrate_unit_for_mode(client, s, project, name, None)
+}
+
+/// Non-disruptive `ExecStart=`-only migration for a running container before active-turn probing.
+pub(super) fn migrate_running_exec_start(
     s: &roles::Settings,
     project: &str,
     name: &str,
 ) -> Result<bool, String> {
     migrate_unit_if_needed(&Local::default(), s, project, name)
+}
+
+/// Migrates a stopped container's `conn-server.service` (and companion `conn-server.socket` when
+/// supported by the active host Station) in place without starting it.
+pub(super) fn migrate_stopped_unit(
+    s: &roles::Settings,
+    project: &str,
+    name: &str,
+) -> Result<bool, String> {
+    let socket_activation = roles::runtime::active_station(Path::new(&roles::runtime::root(s)))
+        .map(|(_, path)| binary_supports_socket_activation(&path));
+    migrate_unit_for_mode(&Local::default(), s, project, name, socket_activation)
 }
 
 /// Reads the live executable path (`/proc/$MainPID/exe`) of `conn-server.service` inside a running
@@ -492,6 +848,54 @@ fn running_service_exe(project: &str, name: &str) -> Result<Option<String>, Stri
     let exe = out.trim();
     Ok((!exe.is_empty()).then(|| exe.to_owned()))
 }
+
+fn is_socket_unit_active(project: &str, name: &str) -> bool {
+    exec(
+        project,
+        name,
+        15,
+        &[
+            "systemctl",
+            "show",
+            "--property=ActiveState",
+            "--value",
+            "--",
+            SOCKET_UNIT,
+        ],
+    )
+    .map(|out| out.trim() == "active")
+    .unwrap_or(false)
+}
+
+fn read_unit_file(client: &Local, project: &str, name: &str, file_path: &str) -> Option<String> {
+    let path = FilePath::new(project, name, file_path).ok()?;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut buf = Vec::new();
+    let owner = client.get_file(path, &mut buf, deadline).ok()??;
+    let _ = owner;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// First-time idle cutover of a running container from direct TCP binding to systemd socket
+/// activation: stops `conn-server.service` so port 3773 is released, enables & starts
+/// `conn-server.socket`, and starts `conn-server.service` with `LISTEN_FDS=1`.
+const ENABLE_SOCKET_ACTIVATION_SCRIPT: &str = r#"
+set -eu
+unit=$1 socket_unit=$2
+systemctl daemon-reload
+systemctl stop -- "$unit"
+systemctl enable --now -- "$socket_unit"
+systemctl start -- "$unit"
+"#;
+
+/// Safe rollback of a socket-activated container to a legacy Station binary that does not support
+/// `LISTEN_FDS`: stops both units and disables the socket unit before deleting its file.
+const DISABLE_SOCKET_ACTIVATION_SCRIPT: &str = r#"
+set -eu
+unit=$1 socket_unit=$2
+systemctl stop -- "$unit" "$socket_unit"
+systemctl disable --no-reload --quiet -- "$socket_unit" 2>/dev/null || true
+"#;
 
 /// Whether `exe` (from `/proc/$MainPID/exe`) proves `conn-server.service` is running from the
 /// shared host runtime `<runtime_root>/conn-server/...` rather than legacy `/opt/conn-server`.
@@ -556,15 +960,27 @@ pub(crate) enum ReconcileDecision {
 }
 
 /// Pure decision logic for active-turn-safe restart of a running container's Conn Server.
+#[cfg(test)]
 pub(crate) fn decide_station_reconcile(
     active_exe: Option<&str>,
     expected_exe: &str,
     probe: impl FnOnce() -> Result<TurnActivity, String>,
 ) -> (ReconcileDecision, Option<String>) {
+    decide_station_reconcile_with_socket(active_exe, expected_exe, true, probe)
+}
+
+/// Pure decision logic for active-turn-safe reconciliation of a running container's Conn Server,
+/// accounting for both binary drift and systemd socket-activation cutover/rollback.
+pub(crate) fn decide_station_reconcile_with_socket(
+    active_exe: Option<&str>,
+    expected_exe: &str,
+    socket_converged: bool,
+    probe: impl FnOnce() -> Result<TurnActivity, String>,
+) -> (ReconcileDecision, Option<String>) {
     let Some(exe) = active_exe else {
         return (ReconcileDecision::NotRunning, None);
     };
-    if exe == expected_exe {
+    if exe == expected_exe && socket_converged {
         return (ReconcileDecision::UpToDate, None);
     }
     match probe() {
@@ -615,10 +1031,12 @@ fn probe_active_turns(
 /// Reconciles a running container's `conn-server.service` against the host's active Station:
 /// 1. Rewrites legacy `/opt/conn-server/current/conn-server` `ExecStart=` in place and runs
 ///    non-disruptive `systemctl daemon-reload`.
-/// 2. Compares `/proc/$MainPID/exe` against the host's resolved active Station binary.
-/// 3. If older, probes for active turns (fail-closed): defers restart if busy or probe fails;
-///    restarts only when confirmed idle (`active_turns == 0`), verifies health, and removes legacy
-///    `/opt/conn-server` if present.
+/// 2. Compares `/proc/$MainPID/exe` against the host's resolved active Station binary and checks
+///    whether systemd socket activation (`conn-server.socket`) matches the binary's capability.
+/// 3. If older or socket activation needs cutover/rollback, probes for active turns (fail-closed):
+///    defers restart if busy or probe fails; only when confirmed idle (`active_turns == 0`),
+///    converges `conn-server.socket` if needed and restarts seamlessly (`systemctl restart` once
+///    socket-activated), verifies health, and removes legacy `/opt/conn-server` if present.
 ///
 /// Answers `Ok(true)` if `conn-server.service` was restarted.
 pub(super) fn reconcile_running_station(
@@ -634,15 +1052,29 @@ pub(super) fn reconcile_running_station(
         return Ok(false);
     };
     let expected_exe = expected_path.to_string_lossy();
+    let socket_supported = binary_supports_socket_activation(&expected_path);
     let client = Local::default();
     if migrate_unit_if_needed(&client, s, project, name)? || needs_daemon_reload {
         exec(project, name, 30, &["systemctl", "daemon-reload"])?;
     }
     let active_exe = running_service_exe(project, name)?;
-    let (decision, probe_error) =
-        decide_station_reconcile(active_exe.as_deref(), &expected_exe, || {
-            probe_active_turns(s, project, name, id, active_exe.as_deref())
-        });
+    let socket_active = is_socket_unit_active(project, name);
+    let service_has_socket = read_unit_file(&client, project, name, UNIT_PATH)
+        .is_some_and(|text| unit_has_socket_activation(&text));
+    let socket_file_text = read_unit_file(&client, project, name, SOCKET_UNIT_PATH);
+    let socket_converged = if socket_supported {
+        socket_active
+            && service_has_socket
+            && socket_file_text.as_deref() == Some(socket_unit().as_str())
+    } else {
+        !socket_active && !service_has_socket && socket_file_text.is_none()
+    };
+    let (decision, probe_error) = decide_station_reconcile_with_socket(
+        active_exe.as_deref(),
+        &expected_exe,
+        socket_converged,
+        || probe_active_turns(s, project, name, id, active_exe.as_deref()),
+    );
     match decision {
         ReconcileDecision::NotRunning => Ok(false),
         ReconcileDecision::UpToDate => {
@@ -650,7 +1082,66 @@ pub(super) fn reconcile_running_station(
             Ok(false)
         }
         ReconcileDecision::RestartNow => {
-            exec(project, name, 65, &["systemctl", "restart", "--", UNIT])?;
+            if socket_supported {
+                if socket_converged {
+                    // Already socket-activated: `conn-server.socket` stays open across restart.
+                    exec(project, name, 65, &["systemctl", "restart", "--", UNIT])?;
+                } else {
+                    migrate_unit_for_mode(&client, s, project, name, Some(true))?;
+                    if socket_active {
+                        exec(project, name, 30, &["systemctl", "daemon-reload"])?;
+                        exec(
+                            project,
+                            name,
+                            30,
+                            &[
+                                "systemctl",
+                                "enable",
+                                "--no-reload",
+                                "--quiet",
+                                "--",
+                                SOCKET_UNIT,
+                            ],
+                        )?;
+                        exec(project, name, 65, &["systemctl", "restart", "--", UNIT])?;
+                    } else {
+                        exec(
+                            project,
+                            name,
+                            75,
+                            &[
+                                "sh",
+                                "-c",
+                                ENABLE_SOCKET_ACTIVATION_SCRIPT,
+                                "sh",
+                                UNIT,
+                                SOCKET_UNIT,
+                            ],
+                        )?;
+                    }
+                }
+            } else if socket_converged {
+                exec(project, name, 65, &["systemctl", "restart", "--", UNIT])?;
+            } else {
+                // Roll back socket activation cleanly before starting a legacy binary so it never
+                // collides with `conn-server.socket` on port 3773 (`EADDRINUSE`).
+                exec(
+                    project,
+                    name,
+                    30,
+                    &[
+                        "sh",
+                        "-c",
+                        DISABLE_SOCKET_ACTIVATION_SCRIPT,
+                        "sh",
+                        UNIT,
+                        SOCKET_UNIT,
+                    ],
+                )?;
+                migrate_unit_for_mode(&client, s, project, name, Some(false))?;
+                exec(project, name, 30, &["systemctl", "daemon-reload"])?;
+                exec(project, name, 65, &["systemctl", "start", "--", UNIT])?;
+            }
             if let Ok(at) = published(project, name) {
                 conn_guest::environment(at)?;
             }
@@ -658,6 +1149,7 @@ pub(super) fn reconcile_running_station(
             tracing::info!(
                 instance = id,
                 station = %active_id,
+                socket_activation = socket_supported,
                 "restarted idle Conn Server onto host runtime Station"
             );
             Ok(true)
@@ -933,11 +1425,31 @@ pub(crate) fn relay_session(
 /// reads the server's environment where the node publishes it. `conn.unready` when it does not
 /// answer.
 pub(super) fn ensure_ready(s: &roles::Settings, project: &str, name: &str) -> Result<(), String> {
-    if roles::runtime::active_station(Path::new(&roles::runtime::root(s))).is_some()
+    if let Some((_, expected_path)) =
+        roles::runtime::active_station(Path::new(&roles::runtime::root(s)))
         && running_service_exe(project, name).ok().flatten().is_none()
-        && migrate_unit_if_needed(&Local::default(), s, project, name).unwrap_or(false)
     {
-        let _ = exec(project, name, 30, &["systemctl", "daemon-reload"]);
+        let socket_supported = binary_supports_socket_activation(&expected_path);
+        if migrate_unit_for_mode(&Local::default(), s, project, name, Some(socket_supported))
+            .unwrap_or(false)
+        {
+            let _ = exec(project, name, 30, &["systemctl", "daemon-reload"]);
+        }
+        if socket_supported {
+            let _ = exec(
+                project,
+                name,
+                30,
+                &[
+                    "systemctl",
+                    "enable",
+                    "--no-reload",
+                    "--quiet",
+                    "--",
+                    SOCKET_UNIT,
+                ],
+            );
+        }
     }
     exec(project, name, 75, &["systemctl", "start", "--", UNIT])
         .map_err(|error| format!("conn.unready: conn-server.service did not start: {error}"))?;
@@ -1035,6 +1547,29 @@ mod tests {
         exe_target: &'a str,
         linger_exists: bool,
         wants_exists: bool,
+        socket_activation: bool,
+        socket_load_state: &'a str,
+        socket_active_state: &'a str,
+        socket_wants_exists: bool,
+    }
+
+    impl Default for StartCase<'_> {
+        fn default() -> Self {
+            Self {
+                changed: false,
+                pinned: "",
+                load_state: "loaded",
+                active_state: "inactive",
+                main_pid: "0",
+                exe_target: "",
+                linger_exists: true,
+                wants_exists: true,
+                socket_activation: false,
+                socket_load_state: "not-found",
+                socket_active_state: "inactive",
+                socket_wants_exists: false,
+            }
+        }
     }
 
     fn run_start_script(case: &StartCase<'_>) -> Vec<String> {
@@ -1043,16 +1578,25 @@ mod tests {
         let bin = scratch.path().join("bin");
         let linger = scratch.path().join("linger");
         let wants = scratch.path().join("wants");
+        let sockets_wants = scratch.path().join("sockets_wants");
         let log = scratch.path().join("log");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&linger).unwrap();
         std::fs::create_dir_all(&wants).unwrap();
+        std::fs::create_dir_all(&sockets_wants).unwrap();
         if case.linger_exists {
             std::fs::write(linger.join(USER), "").unwrap();
         }
         if case.wants_exists {
             std::os::unix::fs::symlink("/etc/systemd/system/conn-server.service", wants.join(UNIT))
                 .unwrap();
+        }
+        if case.socket_wants_exists {
+            std::os::unix::fs::symlink(
+                "/etc/systemd/system/conn-server.socket",
+                sockets_wants.join(SOCKET_UNIT),
+            )
+            .unwrap();
         }
         let log_path = log.display();
         for (name, body) in [
@@ -1066,13 +1610,19 @@ mod tests {
                     "#!/bin/sh\n\
                      if [ \"$1\" = show ]; then\n\
                        case \"$*\" in\n\
+                         *LoadState*conn-server.socket*) printf '%s\\n' '{}' ;;\n\
+                         *ActiveState*conn-server.socket*) printf '%s\\n' '{}' ;;\n\
                          *LoadState*) printf '%s\\n' '{}' ;;\n\
                          *) printf 'ActiveState=%s\\nMainPID=%s\\n' '{}' '{}' ;;\n\
                        esac\n\
                        exit 0\n\
                      fi\n\
                      printf 'systemctl %s\\n' \"$*\" >> '{log_path}'\n",
-                    case.load_state, case.active_state, case.main_pid
+                    case.socket_load_state,
+                    case.socket_active_state,
+                    case.load_state,
+                    case.active_state,
+                    case.main_pid
                 ),
             ),
             (
@@ -1089,6 +1639,8 @@ mod tests {
             case.pinned,
             linger.to_str().unwrap(),
             wants.to_str().unwrap(),
+            case.socket_activation,
+            sockets_wants.to_str().unwrap(),
             |_, argv| {
                 let out = std::process::Command::new(argv[0])
                     .args(&argv[1..])
@@ -1114,12 +1666,9 @@ mod tests {
         let changed_cmds = run_start_script(&StartCase {
             changed: true,
             pinned: "/opt/conn-server/pin/conn-server",
-            load_state: "loaded",
-            active_state: "inactive",
-            main_pid: "0",
-            exe_target: "",
             linger_exists: false,
             wants_exists: false,
+            ..StartCase::default()
         });
         assert_eq!(
             changed_cmds,
@@ -1132,26 +1681,17 @@ mod tests {
         );
 
         let loaded_cmds = run_start_script(&StartCase {
-            changed: false,
             pinned: "/opt/conn-server/pin/conn-server",
-            load_state: "loaded",
-            active_state: "inactive",
-            main_pid: "0",
-            exe_target: "",
-            linger_exists: true,
-            wants_exists: true,
+            ..StartCase::default()
         });
         assert_eq!(loaded_cmds, ["systemctl start -- conn-server.service"]);
 
         let already_running = run_start_script(&StartCase {
-            changed: false,
             pinned: "/opt/conn-server/pin/conn-server",
-            load_state: "loaded",
             active_state: "active",
             main_pid: "123",
             exe_target: "/opt/conn-server/pin/conn-server",
-            linger_exists: true,
-            wants_exists: true,
+            ..StartCase::default()
         });
         assert!(
             already_running.is_empty(),
@@ -1163,26 +1703,19 @@ mod tests {
     fn an_unchanged_unit_restarts_if_its_running_binary_differs_from_the_pin() {
         let pinned = "/opt/conn-server/0.7.2/conn-server";
         let old = run_start_script(&StartCase {
-            changed: false,
             pinned,
-            load_state: "loaded",
             active_state: "active",
             main_pid: "123",
             exe_target: "/opt/conn-server/0.7.1/conn-server",
-            linger_exists: true,
-            wants_exists: true,
+            ..StartCase::default()
         });
         assert_eq!(old, ["systemctl restart -- conn-server.service"]);
 
         let not_loaded = run_start_script(&StartCase {
-            changed: false,
             pinned,
             load_state: "not-found",
-            active_state: "inactive",
-            main_pid: "0",
-            exe_target: "",
-            linger_exists: true,
             wants_exists: false,
+            ..StartCase::default()
         });
         assert_eq!(
             not_loaded,
@@ -1448,5 +1981,323 @@ mod tests {
             !u.contains("EnvironmentFile"),
             "the model key stays in the drop-in"
         );
+    }
+
+    #[test]
+    fn socket_unit_and_socket_activated_service_unit_match_spec() {
+        let sock = socket_unit();
+        for line in [
+            "Description=Conn Server Socket",
+            "ListenStream=127.0.0.1:3773",
+            "Backlog=128",
+            "ReusePort=false",
+            "WantedBy=sockets.target",
+        ] {
+            assert!(sock.lines().any(|l| l == line), "missing {line} in {sock}");
+        }
+
+        let s = roles::tests::settings("orbit");
+        let activated = unit_for_mode(&s, 12, &conn(), true);
+        let legacy = unit_for_mode(&s, 12, &conn(), false);
+        assert!(
+            activated.contains("After=network.target user@2750.service conn-server.socket\n"),
+            "{activated}"
+        );
+        assert!(
+            activated.contains("Requires=user@2750.service conn-server.socket\n"),
+            "{activated}"
+        );
+        assert!(
+            !activated.contains("network-online.target"),
+            "must not reintroduce network-online.target: {activated}"
+        );
+        assert!(unit_has_socket_activation(&activated));
+        assert!(!unit_has_socket_activation(&legacy));
+        assert!(!legacy.contains(SOCKET_UNIT));
+    }
+
+    #[test]
+    fn rewrite_unit_socket_activation_round_trips_and_is_idempotent() {
+        let s = roles::tests::settings("orbit");
+        let legacy = unit_for_mode(&s, 12, &conn(), false);
+        let activated = unit_for_mode(&s, 12, &conn(), true);
+
+        let upgraded = rewrite_unit_socket_activation(&legacy, true).expect("legacy -> activated");
+        assert_eq!(upgraded, activated);
+        assert_eq!(rewrite_unit_socket_activation(&upgraded, true), None);
+
+        let rolled_back =
+            rewrite_unit_socket_activation(&activated, false).expect("activated -> legacy");
+        assert_eq!(rolled_back, legacy);
+        assert_eq!(rewrite_unit_socket_activation(&rolled_back, false), None);
+
+        // Handles minimal unit missing After=/Requires= lines cleanly.
+        let minimal = "[Unit]\nDescription=Conn Server\n\n[Service]\nExecStart=/bin/true\n";
+        let added = rewrite_unit_socket_activation(minimal, true).expect("adds missing directives");
+        assert!(unit_has_socket_activation(&added), "{added}");
+        let stripped = rewrite_unit_socket_activation(&added, false).expect("strips directives");
+        assert_eq!(stripped, minimal);
+    }
+
+    #[test]
+    fn binary_capability_probe_distinguishes_socket_activated_and_legacy_binaries() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let new_bin = dir.path().join("conn-server-new");
+        let old_bin = dir.path().join("conn-server-old");
+        let broken_bin = dir.path().join("conn-server-broken");
+
+        std::fs::write(
+            &new_bin,
+            "#!/bin/sh\necho 'Environment: T3CODE_HOME, LISTEN_PID, LISTEN_FDS, LISTEN_FDNAMES.'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &old_bin,
+            "#!/bin/sh\necho 'Environment: T3CODE_HOME, CONN_SERVER_INERT.'\n",
+        )
+        .unwrap();
+        std::fs::write(&broken_bin, "#!/bin/sh\nexit 2\n").unwrap();
+        for p in [&new_bin, &old_bin, &broken_bin] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        assert!(binary_supports_socket_activation(&new_bin));
+        assert!(!binary_supports_socket_activation(&old_bin));
+        assert!(!binary_supports_socket_activation(&broken_bin));
+        assert!(!binary_supports_socket_activation(
+            &dir.path().join("missing-binary")
+        ));
+    }
+
+    #[test]
+    fn start_script_handles_socket_activation_cutover_zero_downtime_restart_and_legacy_rollback() {
+        let pinned = "/opt/orbit-runtime/conn-server/new/conn-server";
+
+        // 1. Fresh container with socket-activation-capable binary.
+        let fresh = run_start_script(&StartCase {
+            changed: true,
+            pinned,
+            load_state: "loaded",
+            active_state: "inactive",
+            main_pid: "0",
+            exe_target: "",
+            linger_exists: false,
+            wants_exists: false,
+            socket_activation: true,
+            socket_load_state: "loaded",
+            socket_active_state: "inactive",
+            socket_wants_exists: false,
+        });
+        assert_eq!(
+            fresh,
+            [
+                "loginctl enable-linger agent",
+                "systemctl daemon-reload",
+                "systemctl enable --no-reload --quiet -- conn-server.socket",
+                "systemctl enable --no-reload --quiet -- conn-server.service",
+                "systemctl start -- conn-server.socket",
+                "systemctl start -- conn-server.service",
+            ]
+        );
+
+        // 2. First-time migration of a running non-socket-activated service stops the service
+        //    first so `conn-server.socket` can bind 127.0.0.1:3773 cleanly without EADDRINUSE.
+        let cutover = run_start_script(&StartCase {
+            changed: true,
+            pinned,
+            load_state: "loaded",
+            active_state: "active",
+            main_pid: "456",
+            exe_target: "/opt/orbit-runtime/conn-server/old/conn-server",
+            linger_exists: true,
+            wants_exists: true,
+            socket_activation: true,
+            socket_load_state: "loaded",
+            socket_active_state: "inactive",
+            socket_wants_exists: false,
+        });
+        assert_eq!(
+            cutover,
+            [
+                "systemctl daemon-reload",
+                "systemctl enable --no-reload --quiet -- conn-server.socket",
+                "systemctl stop -- conn-server.service",
+                "systemctl start -- conn-server.socket",
+                "systemctl start -- conn-server.service",
+            ]
+        );
+
+        // 3. Subsequent upgrade while socket is active performs a pure zero-downtime restart
+        //    without stopping or restarting `conn-server.socket`.
+        let zero_downtime = run_start_script(&StartCase {
+            changed: false,
+            pinned,
+            load_state: "loaded",
+            active_state: "active",
+            main_pid: "456",
+            exe_target: "/opt/orbit-runtime/conn-server/prev/conn-server",
+            linger_exists: true,
+            wants_exists: true,
+            socket_activation: true,
+            socket_load_state: "loaded",
+            socket_active_state: "active",
+            socket_wants_exists: true,
+        });
+        assert_eq!(zero_downtime, ["systemctl restart -- conn-server.service"]);
+
+        // 4. Already socket-activated and on pinned binary -> complete no-op.
+        let noop = run_start_script(&StartCase {
+            changed: false,
+            pinned,
+            load_state: "loaded",
+            active_state: "active",
+            main_pid: "456",
+            exe_target: pinned,
+            linger_exists: true,
+            wants_exists: true,
+            socket_activation: true,
+            socket_load_state: "loaded",
+            socket_active_state: "active",
+            socket_wants_exists: true,
+        });
+        assert!(
+            noop.is_empty(),
+            "converged socket-activated server: {noop:?}"
+        );
+
+        // 5. Rollback to a legacy binary (without LISTEN_FDS) stops & disables
+        //    `conn-server.socket` before starting `conn-server.service` so port 3773 is free.
+        let rollback = run_start_script(&StartCase {
+            changed: true,
+            pinned: "/opt/orbit-runtime/conn-server/0.7.3/conn-server",
+            load_state: "loaded",
+            active_state: "active",
+            main_pid: "456",
+            exe_target: pinned,
+            linger_exists: true,
+            wants_exists: true,
+            socket_activation: false,
+            socket_load_state: "loaded",
+            socket_active_state: "active",
+            socket_wants_exists: true,
+        });
+        assert_eq!(
+            rollback,
+            [
+                "systemctl stop -- conn-server.service conn-server.socket",
+                "systemctl disable --no-reload --quiet -- conn-server.socket",
+                "systemctl daemon-reload",
+                "systemctl start -- conn-server.service",
+            ]
+        );
+    }
+
+    #[test]
+    fn reconcile_defers_first_socket_migration_when_busy_or_probe_fails() {
+        let exe =
+            "/opt/orbit-runtime/conn-server/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/conn-server";
+
+        // Same binary, already socket-converged -> UpToDate, never probes.
+        let (decision, _) = decide_station_reconcile_with_socket(Some(exe), exe, true, || {
+            panic!("must not probe when binary and socket activation are converged")
+        });
+        assert_eq!(decision, ReconcileDecision::UpToDate);
+
+        // Same binary, NOT yet socket-migrated, busy turn -> MUST defer (never migrate mid-turn).
+        let (decision, _) = decide_station_reconcile_with_socket(Some(exe), exe, false, || {
+            Ok(TurnActivity::Active(1))
+        });
+        assert_eq!(decision, ReconcileDecision::DeferBusy(1));
+
+        // Same binary, NOT yet socket-migrated, probe failed -> fail-closed defer.
+        let (decision, err) =
+            decide_station_reconcile_with_socket(Some(exe), exe, false, || Err("timeout".into()));
+        assert_eq!(decision, ReconcileDecision::DeferProbeFailed);
+        assert_eq!(err.as_deref(), Some("timeout"));
+
+        // Same binary, NOT yet socket-migrated, confirmed idle -> safe to migrate now.
+        let (decision, _) =
+            decide_station_reconcile_with_socket(Some(exe), exe, false, || Ok(TurnActivity::Idle));
+        assert_eq!(decision, ReconcileDecision::RestartNow);
+    }
+
+    #[test]
+    fn migrate_unit_for_mode_enables_and_rolls_back_socket_unit_via_incus_file_api() {
+        let fake = orbit_incus::fake::Fake::new();
+        let client = Local::at(&fake.socket());
+        let s = roles::tests::settings("orbit");
+        let legacy = unit_for_mode(&s, 7, &conn(), false);
+        let activated = unit_for_mode(&s, 7, &conn(), true);
+        let sock = socket_unit();
+
+        let svc_url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.service HTTP/1.0";
+        let sock_url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Fconn-server.socket HTTP/1.0";
+        let wants_url = "/1.0/instances/instance-7/files?project=orbit-instances&path=%2Fetc%2Fsystemd%2Fsystem%2Fsockets.target.wants%2Fconn-server.socket HTTP/1.0";
+
+        // 1. Enable socket activation on a stopped container.
+        let legacy_reply = format!(
+            "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0644\r\nContent-Length: {}\r\n\r\n{legacy}",
+            legacy.len()
+        );
+        fake.file_exchange(&format!("GET {svc_url}"), &[], b"", legacy_reply.as_bytes());
+        fake.file_exchange(
+            &format!("GET {sock_url}"),
+            &[],
+            b"",
+            b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+        );
+        fake.file_exchange(
+            &format!("POST {sock_url}"),
+            &["X-Incus-uid: 0", "X-Incus-gid: 0", "X-Incus-mode: 0644"],
+            sock.as_bytes(),
+            b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+        );
+        fake.file_exchange(
+            &format!("POST {svc_url}"),
+            &["X-Incus-uid: 0", "X-Incus-gid: 0", "X-Incus-mode: 0644"],
+            activated.as_bytes(),
+            b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(
+            migrate_unit_for_mode(&client, &s, "orbit-instances", "instance-7", Some(true)),
+            Ok(true)
+        );
+
+        // 2. Roll back socket activation for a legacy binary: strips Requires/After and deletes socket files.
+        let activated_reply = format!(
+            "HTTP/1.0 200 OK\r\nX-Incus-type: file\r\nX-Incus-uid: 0\r\nX-Incus-gid: 0\r\nX-Incus-mode: 0644\r\nContent-Length: {}\r\n\r\n{activated}",
+            activated.len()
+        );
+        fake.file_exchange(
+            &format!("GET {svc_url}"),
+            &[],
+            b"",
+            activated_reply.as_bytes(),
+        );
+        fake.file_exchange(
+            &format!("DELETE {wants_url}"),
+            &[],
+            b"",
+            b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+        );
+        fake.file_exchange(
+            &format!("DELETE {sock_url}"),
+            &[],
+            b"",
+            b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+        );
+        fake.file_exchange(
+            &format!("POST {svc_url}"),
+            &["X-Incus-uid: 0", "X-Incus-gid: 0", "X-Incus-mode: 0644"],
+            legacy.as_bytes(),
+            b"HTTP/1.0 200 OK\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert_eq!(
+            migrate_unit_for_mode(&client, &s, "orbit-instances", "instance-7", Some(false)),
+            Ok(true)
+        );
+        fake.assert_file_exchanges_finished();
     }
 }
