@@ -24,10 +24,11 @@ sequenceDiagram
       %%> A nested destination must also have applied nested_fleet, else 409 instance.nested_fleet_unavailable.
     else Already refreshing or ready
       G-->>C: Replay the current Operation
+      %%> Re-enabling during a fenced transfer restores intent immediately. Wait for that transfer to end before starting a fresh generation.
     else Eligible
       G->>D: Record intent and a new generation for this Project and destination
       G-->>C: 202 Accepted
-      Note over G,D: A successful default deployment starts this flow independently for each enabled destination
+      Note over G,D: A deployment starts one refresh per enabled destination unless a transfer is already open
       G->>N: Check the exact source seed and destination eligibility
       N->>T: Verify a directly connected Ethernet route to the recorded source LAN address
       %%> Use the route-selected private address for this transfer only. A recorded destination address must match. Neither Node changes Cluster settings.
@@ -46,6 +47,7 @@ sequenceDiagram
         G->>S: Await migration and remove any temporary firewall grant
         %%> Each offer binds a free LAN port temporarily, never the Incus daemon. Close admission after the websocket handshakes or timeout. Remove only this grant, including after agent restart.
       end
+      G->>D: Recheck the selected generation and seed before inspecting or verifying
       G->>S: Check source identity again
       G->>T: Verify and snapshot the complete generation
       G->>D: Compare intent, source, Cluster, eligibility and version in one transaction
@@ -59,6 +61,10 @@ sequenceDiagram
           G->>D: Start one new generation for the current seed when no refresh of this destination runs
           %%> At every Gateway start for any failure, including operation.interrupted. When the source or destination comes online, finishes a blocking Node Operation or Gateway release, or the destination's report shows its settings applied when its previous report did not (a converge receipt does not count), only after node.offline, operation.timed_out, operation.interrupted, instance.nested_fleet_unavailable or a missed deployment; a Node-signal retry that timed out again waits for a start or deployment. The next successful deployment also starts one. Skipped while either Node is offline, the destination is ineligible, the seed is in flight, or a Gateway release or Node lifecycle/converge Operation holds either peer. Never for a disabled or ready replica or an older seed, and never on a timer.
         end
+      end
+      opt After an enabled transfer succeeds, fails or is cancelled
+        G->>D: After commit, start one refresh for the latest seed if superseded or re-enabled
+        %%> Skip intermediate revisions. A failure on the current revision waits for a retry signal.
       end
       G->>D: After completion or Gateway restart, recover tracked work for terminal Operations
       G->>S: Revoke access and remove only the owned staging pair

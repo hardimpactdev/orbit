@@ -93,6 +93,32 @@ pub async fn enable(i: &Instance, destination: &str, cluster: i64, operation: Uu
     Ok(())
 }
 
+/// A disable replaces the selected id, but its fenced transfer may still be running.
+pub async fn open_transfer(id: i64, destination: &str) -> Result<Option<super::Operation>> {
+    sql("SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
+         FROM operations WHERE status IN ('queued','running') AND kind=?1 AND node=?2
+         AND json_extract(params,'$.source_instance_id')=?3 AND json_extract(params,'$.enabled')=1
+         LIMIT 1")?
+        .bind(orbit_proto::action::INSTANCE_REPLICA)
+        .bind(destination)
+        .bind(id)
+        .select_one()
+        .await?
+        .as_ref()
+        .map(|r| super::operation_row(r).map(|(_, op)| op))
+        .transpose()
+}
+
+/// Restore intent without lifting the disable's publication fence or advancing the revision.
+pub async fn reenable(id: i64, destination: &str) -> Result<()> {
+    sql("UPDATE instance_replicas SET enabled=1 WHERE source_id=?1 AND destination=?2")?
+        .bind(id)
+        .bind(destination)
+        .update()
+        .await?;
+    Ok(())
+}
+
 pub async fn disable(id: i64, destination: &str, operation: Uuid) -> Result<()> {
     sql("UPDATE instance_replicas SET enabled=0, verified=NULL, previous=NULL, operation_id=?3 WHERE source_id=?1 AND destination=?2")?
         .bind(id).bind(destination).bind(operation.to_string()).update().await?;

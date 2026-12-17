@@ -3,7 +3,7 @@
 use super::{JobError, db_err, require_online, send_action};
 use crate::{
     AppState,
-    api::instances::replicas::current,
+    api::instances::replicas::{current, ineligible},
     db::{self, replicas},
 };
 use orbit_proto::{
@@ -50,16 +50,23 @@ async fn load(
     destination: &str,
     generation: Uuid,
 ) -> Result<Plan, JobError> {
+    let unavailable = || {
+        let e = ineligible();
+        JobError::coded(e.code, e.message)
+    };
     let i = db::instances::get(id)
         .await
         .map_err(db_err)?
-        .ok_or_else(stale)?;
+        .ok_or_else(unavailable)?;
     let row = replicas::list(id, Some(destination))
         .await
         .map_err(db_err)?
         .pop()
-        .filter(|r| r.operation == generation)
-        .ok_or_else(stale)?;
+        .filter(|r| r.enabled)
+        .ok_or_else(unavailable)?;
+    if row.operation != generation {
+        return Err(stale());
+    }
     current(state, &i, &row)
         .await
         .map_err(|e| JobError::coded(e.code, e.message))
@@ -158,6 +165,7 @@ async fn copy(state: &AppState, p: &Plan) -> Result<Verified, JobError> {
         send::<Value>(state, p, Step::Pull { part, offer }).await?;
         send::<Value>(state, p, Step::Finish { part, operation }).await?;
     }
+    check(state, p).await?;
     let after: Identity = send(state, p, Step::Inspect).await?;
     if before != after {
         return Err(stale());
