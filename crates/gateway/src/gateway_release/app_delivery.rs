@@ -64,6 +64,13 @@ pub(crate) const MAX_IMMEDIATE_ATTEMPTS: u32 = 3;
 /// Backoff window after [`MAX_IMMEDIATE_ATTEMPTS`] failures for the same `desired_revision` (15m).
 pub(crate) const FAILURE_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
+/// Minimum coalescing cooldown between consecutive automatic upgrades of the same `(node, app)` (15m).
+///
+/// First-ever installs (`installed_at.is_none()`) bypass this window immediately. Upgrades arriving
+/// within this window defer without burning retry attempts and coalesce onto the latest published
+/// revision once the window expires.
+pub(crate) const APP_DELIVERY_COOLDOWN: Duration = Duration::from_secs(15 * 60);
+
 /// Maximum byte length stored in `macos_app_deliveries.last_error`.
 const MAX_STORED_ERROR_BYTES: usize = 1024;
 
@@ -100,11 +107,12 @@ const fn signing_bundle_wire_for(app: ApprovedMacApp) -> &'static str {
 }
 
 /// Single-flight coalescer ensuring at most one background reconcile loop runs at a time,
-/// concurrent wakes never get dropped at loop exit, and `deferred_busy` waits wake immediately
-/// when a fresh trigger arrives.
+/// concurrent wakes never get dropped at loop exit, and `deferred_busy` / cooldown waits wake
+/// immediately when a fresh trigger or forced flush arrives.
 struct SingleFlightCoalescer {
     in_flight: AtomicBool,
     rerun: AtomicBool,
+    force: AtomicBool,
     notify: Notify,
 }
 
@@ -113,15 +121,28 @@ impl SingleFlightCoalescer {
         Self {
             in_flight: AtomicBool::new(false),
             rerun: AtomicBool::new(false),
+            force: AtomicBool::new(false),
             notify: Notify::const_new(),
         }
     }
 
+    /// Tries to claim the sole in-flight worker slot for a normal (non-forced) pass.
+    #[cfg(test)]
+    fn try_enter(&self) -> bool {
+        self.try_enter_with_force(false)
+    }
+
     /// Tries to claim the sole in-flight worker slot.
     ///
-    /// If another worker is already running, marks `rerun`, wakes any `deferred_busy` wait
-    /// immediately, and re-checks the slot to close the exit race without losing a wake.
-    fn try_enter(&self) -> bool {
+    /// When `force` is `true`, marks the next pass as forced (bypassing cooldown) before waking
+    /// any parked worker or attempting to claim the slot.
+    ///
+    /// If another worker is already running, marks `rerun`, wakes any `deferred_busy` or cooldown
+    /// wait immediately, and re-checks the slot to close the exit race without losing a wake.
+    fn try_enter_with_force(&self, force: bool) -> bool {
+        if force {
+            self.force.store(true, Ordering::Release);
+        }
         if self
             .in_flight
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -136,8 +157,14 @@ impl SingleFlightCoalescer {
             .is_ok()
     }
 
-    fn begin_pass(&self) {
+    /// Clears `rerun` and consumes any pending `force` flag for the pass about to begin.
+    fn begin_pass(&self) -> bool {
         self.rerun.store(false, Ordering::Release);
+        self.force.swap(false, Ordering::AcqRel)
+    }
+
+    fn request_rerun(&self) {
+        self.rerun.store(true, Ordering::Release);
     }
 
     fn rerun_requested(&self) -> bool {
@@ -187,11 +214,22 @@ pub(crate) struct AppReconcileReport {
     pub target_revision: Option<String>,
     pub installed: Vec<String>,
     pub deferred_busy: Vec<String>,
+    pub cooldown_deferred: Vec<String>,
+    pub next_cooldown_wake: Option<Duration>,
     pub failed: Vec<(String, String)>,
     pub skipped_up_to_date: Vec<String>,
     pub skipped_backoff: Vec<String>,
     pub skipped_in_flight: Vec<String>,
     pub errors: Vec<String>,
+}
+
+impl AppReconcileReport {
+    fn record_cooldown_wake(&mut self, remaining: Duration) {
+        self.next_cooldown_wake = Some(match self.next_cooldown_wake {
+            Some(existing) => existing.min(remaining),
+            None => remaining,
+        });
+    }
 }
 
 /// Summary of one `app_delivery::reconcile` pass (used for diagnostics and tests).
@@ -201,6 +239,8 @@ pub(crate) struct ReconcileReport {
     pub target_revision: Option<String>,
     pub installed: Vec<String>,
     pub deferred_busy: Vec<String>,
+    pub cooldown_deferred: Vec<String>,
+    pub next_cooldown_wake: Option<Duration>,
     pub failed: Vec<(String, String)>,
     pub skipped_up_to_date: Vec<String>,
     pub skipped_backoff: Vec<String>,
@@ -217,6 +257,14 @@ impl ReconcileReport {
         self.installed.extend(app_report.installed.iter().cloned());
         self.deferred_busy
             .extend(app_report.deferred_busy.iter().cloned());
+        self.cooldown_deferred
+            .extend(app_report.cooldown_deferred.iter().cloned());
+        if let Some(wake) = app_report.next_cooldown_wake {
+            self.next_cooldown_wake = Some(match self.next_cooldown_wake {
+                Some(existing) => existing.min(wake),
+                None => wake,
+            });
+        }
         self.failed.extend(app_report.failed.iter().cloned());
         self.skipped_up_to_date
             .extend(app_report.skipped_up_to_date.iter().cloned());
@@ -229,7 +277,7 @@ impl ReconcileReport {
     }
 }
 
-/// Internal tuning options for deterministic testing.
+/// Internal tuning options for deterministic testing and explicit flush overrides.
 #[derive(Debug, Clone)]
 pub(crate) struct ReconcileOptions<'a> {
     /// Fixed UTC clock for deterministic tests; `None` samples `Utc::now()` fresh at every step.
@@ -241,6 +289,11 @@ pub(crate) struct ReconcileOptions<'a> {
     /// When `true`, allows fetching S3 `manifest.json` if `release_version` is absent from local
     /// SQLite signing operations.
     pub fetch_manifest_fallback: bool,
+    /// Minimum coalescing cooldown between consecutive upgrades of the same `(node, app)`.
+    /// Defaults to [`APP_DELIVERY_COOLDOWN`] (15m). Ignored for first-ever installs.
+    pub cooldown: Duration,
+    /// When `true`, bypasses [`Self::cooldown`] immediately (e.g. urgent manual hotfix flush).
+    pub force: bool,
 }
 
 impl ReconcileOptions<'_> {
@@ -258,6 +311,8 @@ impl Default for ReconcileOptions<'_> {
             local_storage_root: None,
             prune_on_shift: true,
             fetch_manifest_fallback: true,
+            cooldown: APP_DELIVERY_COOLDOWN,
+            force: false,
         }
     }
 }
@@ -266,10 +321,21 @@ impl Default for ReconcileOptions<'_> {
 /// `automation.rs` is never blocked by long downloads or agent installs.
 ///
 /// Concurrent wakes coalesce into at most one follow-up pass without losing wakes at exit. If any
-/// node was deferred due to `macos_node_busy`, waits (with no locks held) for either a lock
-/// release, an immediate fresh-trigger rerun notification, or a bounded 60s delay.
+/// node was deferred due to `macos_node_busy` or the 15-minute coalescing cooldown, waits (with no
+/// locks held) for either a lock release, cooldown expiry, or an immediate fresh-trigger / forced
+/// rerun notification.
 pub(crate) fn spawn_reconcile(gateway: AppState, local_storage_root: Option<PathBuf>) {
-    if !RECONCILE_COALESCER.try_enter() {
+    spawn_reconcile_with_force(gateway, local_storage_root, false);
+}
+
+/// Spawns (or wakes) the single-flight background macOS app delivery loop with an explicit
+/// `force` flag so manual flush helpers can bypass the 15-minute coalescing cooldown immediately.
+pub(crate) fn spawn_reconcile_with_force(
+    gateway: AppState,
+    local_storage_root: Option<PathBuf>,
+    force: bool,
+) {
+    if !RECONCILE_COALESCER.try_enter_with_force(force) {
         return;
     }
 
@@ -289,20 +355,59 @@ pub(crate) fn spawn_reconcile(gateway: AppState, local_storage_root: Option<Path
         let mut guard = PanicGuard { armed: true };
 
         loop {
-            RECONCILE_COALESCER.begin_pass();
-            let report = reconcile(&gateway, local_storage_root.as_deref()).await;
+            let force_pass = RECONCILE_COALESCER.begin_pass();
+            let report = reconcile_with_options(
+                &gateway,
+                &ReconcileOptions {
+                    local_storage_root: local_storage_root.as_deref(),
+                    force: force_pass,
+                    ..ReconcileOptions::default()
+                },
+            )
+            .await;
 
-            if !report.deferred_busy.is_empty() {
+            let has_busy = !report.deferred_busy.is_empty();
+            let cooldown_wake = report.next_cooldown_wake;
+
+            if has_busy || cooldown_wake.is_some() {
                 let rerun_notified = RECONCILE_COALESCER.notified();
                 tokio::pin!(rerun_notified);
                 rerun_notified.as_mut().enable();
                 if !RECONCILE_COALESCER.rerun_requested() {
-                    let mut releases = gateway.locks.releases(Some(Duration::from_secs(60)));
-                    tokio::select! {
-                        _ = releases.next() => {
-                            super::automation::wake().await;
+                    match (has_busy, cooldown_wake) {
+                        (true, Some(remaining)) => {
+                            let mut releases =
+                                gateway.locks.releases(Some(Duration::from_secs(60)));
+                            tokio::select! {
+                                () = tokio::time::sleep(remaining) => {
+                                    RECONCILE_COALESCER.request_rerun();
+                                }
+                                _ = releases.next() => {
+                                    super::automation::wake().await;
+                                    RECONCILE_COALESCER.request_rerun();
+                                }
+                                () = &mut rerun_notified => {}
+                            }
                         }
-                        () = &mut rerun_notified => {}
+                        (true, None) => {
+                            let mut releases =
+                                gateway.locks.releases(Some(Duration::from_secs(60)));
+                            tokio::select! {
+                                _ = releases.next() => {
+                                    super::automation::wake().await;
+                                }
+                                () = &mut rerun_notified => {}
+                            }
+                        }
+                        (false, Some(remaining)) => {
+                            tokio::select! {
+                                () = tokio::time::sleep(remaining) => {
+                                    RECONCILE_COALESCER.request_rerun();
+                                }
+                                () = &mut rerun_notified => {}
+                            }
+                        }
+                        (false, None) => {}
                     }
                 }
             }
@@ -318,6 +423,7 @@ pub(crate) fn spawn_reconcile(gateway: AppState, local_storage_root: Option<Path
 /// Runs one complete, strictly error-isolated macOS app auto-delivery reconciliation pass.
 ///
 /// Never returns an error or pauses Gateway, Fleet, Signing, or Polar automation.
+#[cfg(test)]
 pub(crate) async fn reconcile(
     gateway: &AppState,
     local_storage_root: Option<&Path>,
@@ -799,6 +905,26 @@ async fn reconcile_node(
         return false;
     }
 
+    // 3b. Per-`(node, app)` 15-minute coalescing cooldown ("Latest-Wins Window"):
+    //     First-ever installs (`installed_at.is_none()`) proceed immediately; upgrades within the
+    //     cooldown window defer cleanly without burning attempts or mutating ledger status.
+    if !options.force
+        && let Some(row) = existing.as_ref()
+        && let Some(remaining) = cooldown_remaining(row, options.cooldown, options.current_time())
+    {
+        tracing::debug!(
+            node = %node_name,
+            app = %app_id,
+            installed_revision = row.installed_revision.as_deref().unwrap_or("none"),
+            desired_revision = %commit,
+            remaining_secs = remaining.as_secs(),
+            "deferring macOS app upgrade inside coalescing cooldown window"
+        );
+        report.cooldown_deferred.push(node_name.to_owned());
+        report.record_cooldown_wake(remaining);
+        return false;
+    }
+
     // 4. Respect node busy guards (`macos_node_busy` / Polar / signing / agent update / Node lock).
     match node_is_busy_for_app_delivery(gateway, node_name, NodeLockCheck::Include).await {
         Ok(true) => {
@@ -1222,6 +1348,26 @@ fn is_in_failure_backoff(
     let backoff_delta =
         TimeDelta::from_std(FAILURE_BACKOFF).unwrap_or_else(|_| TimeDelta::minutes(15));
     now - row.updated_at < backoff_delta
+}
+
+/// Returns the remaining coalescing cooldown before `(node, app)` may auto-upgrade again, or
+/// `None` if this is a first-ever install (`installed_at.is_none()`) or the cooldown has elapsed.
+fn cooldown_remaining(
+    row: &macos_app_deliveries::MacosAppDelivery,
+    cooldown: Duration,
+    now: DateTime<Utc>,
+) -> Option<Duration> {
+    if cooldown.is_zero() {
+        return None;
+    }
+    let installed_at = row.installed_at?;
+    let cooldown_delta = TimeDelta::from_std(cooldown).ok()?;
+    let elapsed = (now - installed_at).max(TimeDelta::zero());
+    if elapsed >= cooldown_delta {
+        return None;
+    }
+    let remaining = (cooldown_delta - elapsed).to_std().ok()?;
+    (!remaining.is_zero()).then_some(remaining)
 }
 
 async fn node_is_busy_for_app_delivery(

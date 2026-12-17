@@ -258,7 +258,7 @@ async fn happy_path_prepare_and_deliver_binds_idempotency_and_replays_without_re
     );
 
     // Reconciling the exact same commit or an older commit does not admit another Operation.
-    let again = reconcile(&gateway, Some(AGENT_FRESH), &inspection, || async {
+    let again = reconcile(&gateway, Some(AGENT_FRESH), &inspection, false, || async {
         Ok(true)
     })
     .await
@@ -269,9 +269,13 @@ async fn happy_path_prepare_and_deliver_binds_idempotency_and_replays_without_re
         &[COMMIT_NEW, COMMIT_OLD],
         verified_candidate(COMMIT_OLD, 899, 1),
     );
-    let older = reconcile(&gateway, Some(AGENT_FRESH), &older_inspection, || async {
-        Ok(true)
-    })
+    let older = reconcile(
+        &gateway,
+        Some(AGENT_FRESH),
+        &older_inspection,
+        false,
+        || async { Ok(true) },
+    )
     .await
     .expect("reconcile older");
     assert_eq!(older, PolarReconcileOutcome::Idle);
@@ -304,7 +308,7 @@ async fn controls_block_disabled_automation_and_outdated_nick_agent(app: Applica
 
     // 2. Closed automation gate refuses admission in reconcile.
     let inspection = inspection_for(&[COMMIT_NEW], verified_candidate(COMMIT_NEW, 901, 1));
-    let out = reconcile(&gateway, Some(AGENT_FRESH), &inspection, || async {
+    let out = reconcile(&gateway, Some(AGENT_FRESH), &inspection, false, || async {
         Ok(false)
     })
     .await
@@ -733,7 +737,7 @@ async fn permanent_failure_never_retries_and_never_pauses_automation(app: Applic
             .is_none()
     );
     // Subsequent reconcile never retries a permanently failed commit.
-    let retry = reconcile(&gateway, Some(AGENT_FRESH), &inspection, || async {
+    let retry = reconcile(&gateway, Some(AGENT_FRESH), &inspection, false, || async {
         Ok(true)
     })
     .await
@@ -1320,4 +1324,451 @@ fn backoff_doubles_and_caps_at_max() {
     assert_eq!(b.delay_for(4), Duration::from_secs(480));
     assert_eq!(b.delay_for(5), Duration::from_secs(900));
     assert_eq!(b.delay_for(20), Duration::from_secs(900));
+}
+
+async fn seed_succeeded_polar_delivery(
+    gateway: &AppState,
+    commit: &str,
+    run_id: u64,
+    delivered_at: chrono::DateTime<Utc>,
+) {
+    let candidate = verified_candidate(commit, run_id, 1);
+    let input =
+        PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into())).expect("input");
+    let op = operations::record(
+        POLAR_HOST,
+        kinds::MACOS_POLAR_RELEASE,
+        serde_json::to_value(&input).expect("json"),
+    )
+    .await
+    .expect("record op");
+    let hub = hub_caller(gateway).await.expect("hub");
+    idb::store(
+        &NewRecord {
+            caller: &hub.idempotency_scope,
+            scope: action::MACOS_POLAR_RELEASE,
+            key: &idempotency_key(commit),
+            fingerprint: &format!("polar:{commit}"),
+            secret_verifier: None,
+            operation_id: op.id,
+        },
+        delivered_at,
+    )
+    .await
+    .expect("store key");
+    let mut finished = op;
+    finished.status = Status::Succeeded;
+    finished.finished_at = Some(delivered_at);
+    db::finish_operation(&finished)
+        .await
+        .expect("finish succeeded polar op");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn burst_debounce_coalesces_commits_caps_max_wait_and_skips_15m_cooldown_on_first_install(
+    app: Application,
+) {
+    record_serving().await;
+    // Leave automation disabled in DB so any spawned background job parks without hitting GitHub;
+    // `reconcile_with_options` uses the injected `gate_open` closure directly.
+    let agent = Agent::new(|_, _| panic!("reconcile admission test must not dispatch to agent"));
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+    setup_nick(
+        &gateway,
+        &agent,
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+    )
+    .await;
+
+    const C1: &str = "111111111111111111111111111111111111111a";
+    const C2: &str = "222222222222222222222222222222222222222b";
+    const C3: &str = "333333333333333333333333333333333333333c";
+    const C4: &str = "444444444444444444444444444444444444444d";
+    const C5: &str = "555555555555555555555555555555555555555e";
+
+    let debounce = Mutex::new(PolarDebounceState::default());
+    let t0_utc = Utc::now();
+    let t0 = tokio::time::Instant::now();
+
+    let opts_at = |elapsed_secs: u64| PolarReconcileOptions {
+        timing: PolarDeliveryTiming::default(), // 15m cooldown + 2m burst debounce + 6m max cap
+        force: false,
+        now_utc: Some(t0_utc + chrono::TimeDelta::seconds(elapsed_secs as i64)),
+        now_instant: Some(t0 + Duration::from_secs(elapsed_secs)),
+        debounce_state: Some(&debounce),
+    };
+
+    // t = 0s: First-ever verified commit C1 -> waits 2m debounce (NOT 15m cooldown!).
+    let insp1 = inspection_for(&[C1], verified_candidate(C1, 1001, 1));
+    let out1 = reconcile_with_options(&gateway, Some(AGENT_FRESH), &insp1, &opts_at(0), || async {
+        Ok(true)
+    })
+    .await
+    .expect("reconcile C1");
+    assert_eq!(
+        out1,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(2 * 60))
+    );
+
+    // t = 60s: Re-observing same C1 keeps original 2m deadline (no extension).
+    let out1_again = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp1,
+        &opts_at(60),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile C1 again");
+    assert_eq!(
+        out1_again,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(2 * 60))
+    );
+
+    // t = 90s: Newer C2 lands during debounce -> resets 2m debounce to t + 210s (3m30s).
+    let insp2 = inspection_for(&[C2, C1], verified_candidate(C2, 1002, 1));
+    let out2 = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp2,
+        &opts_at(90),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile C2");
+    assert_eq!(
+        out2,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(210))
+    );
+
+    // t = 180s (3m): Newer C3 lands -> resets 2m debounce to t + 300s (5m).
+    let insp3 = inspection_for(&[C3, C2, C1], verified_candidate(C3, 1003, 1));
+    let out3 = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp3,
+        &opts_at(180),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile C3");
+    assert_eq!(
+        out3,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(300))
+    );
+
+    // t = 270s (4m30s): Newer C4 lands -> 4m30s + 2m = 6m30s exceeds 6m max cap -> capped at 360s!
+    let insp4 = inspection_for(&[C4, C3, C2, C1], verified_candidate(C4, 1004, 1));
+    let out4 = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp4,
+        &opts_at(270),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile C4");
+    assert_eq!(
+        out4,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(6 * 60))
+    );
+
+    // t = 330s (5m30s): Newer C5 lands -> still capped at 6m (360s), never starving forever!
+    let insp5 = inspection_for(&[C5, C4, C3, C2, C1], verified_candidate(C5, 1005, 1));
+    let out5 = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp5,
+        &opts_at(330),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile C5");
+    assert_eq!(
+        out5,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(6 * 60))
+    );
+    assert!(
+        open_polar_operation().await.expect("open").is_none(),
+        "no Polar build may start during burst debounce"
+    );
+
+    // t = 360s (6m): Max-wait cap reached -> admits ONLY C5 immediately!
+    let out_admit = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp5,
+        &opts_at(360),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("admit C5");
+    let PolarReconcileOutcome::Started(op_id) = out_admit else {
+        panic!("expected Started(op_id) at max-wait cap, got {out_admit:?}");
+    };
+
+    let op = db::get_operation(op_id)
+        .await
+        .expect("get op")
+        .expect("op exists");
+    assert_eq!(op.input["source_commit"], C5);
+    // Cancel the spawned op cleanly so test teardown has no lingering background task.
+    gateway.operation_runs.request(op_id);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn post_delivery_15m_cooldown_defers_and_delivers_latest_commit_after_expiry(
+    app: Application,
+) {
+    record_serving().await;
+    let agent = Agent::new(|_, _| panic!("reconcile admission test must not dispatch to agent"));
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+    setup_nick(
+        &gateway,
+        &agent,
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+    )
+    .await;
+
+    const C0: &str = "000000000000000000000000000000000000000a";
+    const C1: &str = "111111111111111111111111111111111111111b";
+    const C2: &str = "222222222222222222222222222222222222222c";
+    const C3: &str = "333333333333333333333333333333333333333d";
+
+    let t0_utc = Utc::now();
+    let t0 = tokio::time::Instant::now();
+    seed_succeeded_polar_delivery(&gateway, C0, 2000, t0_utc).await;
+
+    let debounce = Mutex::new(PolarDebounceState::default());
+    let opts_at = |elapsed_secs: u64| PolarReconcileOptions {
+        timing: PolarDeliveryTiming::default(), // 15m cooldown + 2m burst debounce + 6m max cap
+        force: false,
+        now_utc: Some(t0_utc + chrono::TimeDelta::seconds(elapsed_secs as i64)),
+        now_instant: Some(t0 + Duration::from_secs(elapsed_secs)),
+        debounce_state: Some(&debounce),
+    };
+
+    // t = 4m: C1 lands inside 15m cooldown -> RetryAfter(t0 + 15m) (11m remaining).
+    let insp1 = inspection_for(&[C1, C0], verified_candidate(C1, 2001, 1));
+    let out1 = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp1,
+        &opts_at(4 * 60),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile C1");
+    assert_eq!(
+        out1,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(15 * 60))
+    );
+
+    // t = 10m: C2 lands inside 15m cooldown -> RetryAfter(t0 + 15m) (5m remaining).
+    let insp2 = inspection_for(&[C2, C1, C0], verified_candidate(C2, 2002, 1));
+    let out2 = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp2,
+        &opts_at(10 * 60),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile C2");
+    assert_eq!(
+        out2,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(15 * 60))
+    );
+
+    // t = 14m59s: C3 lands -> burst started at 4m so 6m max cap (10m) already elapsed, leaving
+    // exactly 1s on the 15m cooldown!
+    let insp3 = inspection_for(&[C3, C2, C1, C0], verified_candidate(C3, 2003, 1));
+    let out3 = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp3,
+        &opts_at(15 * 60 - 1),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile C3");
+    assert_eq!(
+        out3,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(15 * 60))
+    );
+    assert!(open_polar_operation().await.expect("open").is_none());
+
+    // t = 15m: Cooldown expires -> admits ONLY latest green commit C3 immediately!
+    let out_admit = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp3,
+        &opts_at(15 * 60),
+        || async { Ok(true) },
+    )
+    .await
+    .expect("admit C3");
+    let PolarReconcileOutcome::Started(op_id) = out_admit else {
+        panic!("expected Started(op_id) when 15m cooldown expires, got {out_admit:?}");
+    };
+    let op = db::get_operation(op_id)
+        .await
+        .expect("get op")
+        .expect("op exists");
+    assert_eq!(op.input["source_commit"], C3);
+
+    // Intermediate commits C1 and C2 were never admitted.
+    let hub = hub_caller(&gateway).await.expect("hub");
+    assert!(
+        idb::find(
+            &hub.idempotency_scope,
+            action::MACOS_POLAR_RELEASE,
+            &idempotency_key(C1)
+        )
+        .await
+        .expect("idb")
+        .is_none()
+    );
+    assert!(
+        idb::find(
+            &hub.idempotency_scope,
+            action::MACOS_POLAR_RELEASE,
+            &idempotency_key(C2)
+        )
+        .await
+        .expect("idb")
+        .is_none()
+    );
+    gateway.operation_runs.request(op_id);
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn force_override_bypasses_both_burst_debounce_and_post_delivery_cooldown(app: Application) {
+    record_serving().await;
+    let agent = Agent::new(|_, _| panic!("reconcile admission test must not dispatch to agent"));
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+    setup_nick(
+        &gateway,
+        &agent,
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+    )
+    .await;
+
+    const C1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01";
+    const C2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb02";
+
+    let debounce = Mutex::new(PolarDebounceState::default());
+    let t0_utc = Utc::now();
+    let t0 = tokio::time::Instant::now();
+
+    // 1. First-ever commit C1 defers under burst debounce when `force: false`, then admits
+    //    immediately when `force: true`.
+    let insp1 = inspection_for(&[C1], verified_candidate(C1, 3001, 1));
+    let out_debounced = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp1,
+        &PolarReconcileOptions {
+            timing: PolarDeliveryTiming::default(),
+            force: false,
+            now_utc: Some(t0_utc),
+            now_instant: Some(t0),
+            debounce_state: Some(&debounce),
+        },
+        || async { Ok(true) },
+    )
+    .await
+    .expect("debounced C1");
+    assert_eq!(
+        out_debounced,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(2 * 60))
+    );
+
+    let out_forced1 = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp1,
+        &PolarReconcileOptions {
+            timing: PolarDeliveryTiming::default(),
+            force: true,
+            now_utc: Some(t0_utc),
+            now_instant: Some(t0),
+            debounce_state: Some(&debounce),
+        },
+        || async { Ok(true) },
+    )
+    .await
+    .expect("forced C1");
+    let PolarReconcileOutcome::Started(op1_id) = out_forced1 else {
+        panic!("expected Started for forced C1, got {out_forced1:?}");
+    };
+    // Mark C1 as succeeded at t0 first (before cancelling the parked background task) so it
+    // atomically settles as succeeded and activates the 15-minute post-delivery cooldown.
+    let mut op1 = db::get_operation(op1_id)
+        .await
+        .expect("get op1")
+        .expect("op1");
+    op1.status = Status::Succeeded;
+    op1.finished_at = Some(t0_utc);
+    db::finish_operation(&op1).await.expect("finish op1");
+    gateway.operation_runs.request(op1_id);
+
+    // 2. Hotfix C2 lands 1 minute after C1 succeeded: `force: false` waits 14m cooldown,
+    //    while `force: true` bypasses BOTH 15m cooldown AND 2m burst debounce immediately!
+    let t1_utc = t0_utc + chrono::TimeDelta::minutes(1);
+    let t1 = t0 + Duration::from_secs(60);
+    let insp2 = inspection_for(&[C2, C1], verified_candidate(C2, 3002, 1));
+    let out_cooled = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp2,
+        &PolarReconcileOptions {
+            timing: PolarDeliveryTiming::default(),
+            force: false,
+            now_utc: Some(t1_utc),
+            now_instant: Some(t1),
+            debounce_state: Some(&debounce),
+        },
+        || async { Ok(true) },
+    )
+    .await
+    .expect("cooled C2");
+    assert_eq!(
+        out_cooled,
+        PolarReconcileOutcome::RetryAfter(t0 + Duration::from_secs(15 * 60))
+    );
+
+    let out_forced2 = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp2,
+        &PolarReconcileOptions {
+            timing: PolarDeliveryTiming::default(),
+            force: true,
+            now_utc: Some(t1_utc),
+            now_instant: Some(t1),
+            debounce_state: Some(&debounce),
+        },
+        || async { Ok(true) },
+    )
+    .await
+    .expect("forced C2");
+    let PolarReconcileOutcome::Started(op2_id) = out_forced2 else {
+        panic!("expected Started for forced C2, got {out_forced2:?}");
+    };
+    let op2 = db::get_operation(op2_id)
+        .await
+        .expect("get op2")
+        .expect("op2");
+    assert_eq!(op2.input["source_commit"], C2);
+    gateway.operation_runs.request(op2_id);
 }
