@@ -18,7 +18,10 @@
 # (`action.unknown`). Those are proven by crates/ext-tasks/src/workflow/park_tests.rs, the gateway-instances test
 # `a_task_sleep_only_freezes_and_a_refusal_leaves_the_instance_awake`, the agent's dispatch tests and the power crate's
 # freeze-only tests; the slot a park frees is proven by the Gateway test
-# `linux_task_parked_task_instance_frees_its_slot_for_a_queued_start`.
+# `linux_task_parked_task_instance_frees_its_slot_for_a_queued_start`. A park holds no task lock while the node freezes
+# the task instance (`feedback_and_green_ci_during_a_park_are_answered_and_the_round_runs_after_the_sleep`,
+# `task_cancel_during_a_park_is_admitted_at_once`), and a Gateway restart resumes its sleep
+# (`a_restart_during_a_task_sleep_resumes_it_and_keeps_the_instance_held`).
 #
 # The Conn Server's model or effort refusal (`model_refused`, `effort_refused`; see docs/api/task/start.mdx, "When the
 # Conn Server refuses the model") is proven here only as its published contract: `turn_failed` stays the attention
