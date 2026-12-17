@@ -129,6 +129,8 @@ The Gateway orchestrates each active task through `task_orchestration`, reacting
 
 If a gate cannot proceed automatically, the task is flagged `needs_attention` so an operator can inspect it and intervene.
 
+Every implementer and reviewer turn carries a `Task context:` block that the Gateway builds from its own records. It names the platform (macOS on the runner's node, or Linux on Incus), the workspace, the task branch and the app directory. It also names the commits the turn works from or compares: the task's starting commit, the previous subtask's approved commit, and on a review the task, subtask and repair `git diff` commands with the last rejection's blocking findings. It states what the automated check runs: the Project's `task_check`, or, when that is `null`, only a check that `HEAD` is the delivered commit on a clean tree, without running typed `command` deliverables. Finally it states the container's boundaries. A fact the Gateway does not hold is left out. A conflict or correction round names its own pinned commits instead, and lists the completed subtasks with their deliverables and approved commits, so a fresh reviewer still has every acceptance criterion.
+
 ## Interactive tasks
 
 Opt a task into interactive mode by setting `mode: interactive` on [`task:create`](/api/task/create) (or [`task:update`](/api/task/update) while in `backlog`). An interactive task with a macOS runner on the task or its Project always starts on that runner and never falls back to a Linux Instance. Without one, a web-serving Project's interactive task starts on Linux with a private preview. Any other Project is refused (`422 tasks.macos_runner_required`).

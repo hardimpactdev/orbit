@@ -254,6 +254,51 @@ pub(super) async fn review(task: i64, work: i64, commit: &Commit) -> HostResult<
     serde_json::from_str(&text).map_err(invalid_record)
 }
 
+/// The latest approved commit of each piece of work in task `task`, oldest approval first.
+pub(super) async fn approvals(task: i64) -> HostResult<Vec<(i64, Commit)>> {
+    let rows = sql("SELECT work_id, commit_sha FROM task_handoffs
+                    WHERE task_id = ?1 AND kind = 'review' AND json_extract(receipt, '$.verdict') = 'approved'
+                    ORDER BY id")?
+    .bind(task)
+    .select()
+    .await
+    .map_err(crate::database_error)?;
+    let mut approvals: Vec<(i64, Commit)> = Vec::new();
+    for row in &rows {
+        let work: i64 = row.try_get(0).map_err(crate::database_error)?;
+        let sha: String = row.try_get(1).map_err(crate::database_error)?;
+        let commit =
+            Commit::parse(&sha).ok_or_else(|| invalid_record("invalid approved commit"))?;
+        approvals.retain(|(other, _)| *other != work);
+        approvals.push((work, commit));
+    }
+    Ok(approvals)
+}
+
+/// The task Instance's checkout as the Gateway records it: its branch, the commit it started from, and its effective
+/// root (the Instance's, else its Project's). `None` before the task has an Instance.
+pub(super) async fn checkout(task: i64) -> HostResult<Option<super::context::Checkout>> {
+    sql(
+        "SELECT i.branch, i.starting_commit, COALESCE(i.root, p.root)
+         FROM task_instances t JOIN instances i ON i.id = t.instance_id
+         LEFT JOIN projects p ON p.id = i.project_id
+         WHERE t.task_id = ?1",
+    )?
+    .bind(task)
+    .select_one()
+    .await
+    .map_err(crate::database_error)?
+    .map(|row| {
+        let starting: Option<String> = row.try_get(1).map_err(crate::database_error)?;
+        Ok(super::context::Checkout {
+            branch: row.try_get(0).map_err(crate::database_error)?,
+            base: starting.as_deref().and_then(Commit::parse),
+            root: row.try_get(2).map_err(crate::database_error)?,
+        })
+    })
+    .transpose()
+}
+
 pub(super) fn invalid_record(error: impl std::fmt::Display) -> Refusal {
     crate::database_error(laravel::Error::msg(error.to_string()))
 }
