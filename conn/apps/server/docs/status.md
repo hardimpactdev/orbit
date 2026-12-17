@@ -24,6 +24,19 @@ folder before it makes, claims or rebinds a thread. `engine_tests::existing_work
 
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
+**Incoming access requires Hub authorization (2026-12-17, plan 227, 2B-4).** Station refuses
+two kinds of session on `/mcp`, native HTTP, `/ws` by bearer, and ticket issue and use. The
+first is a session an ordinary pairing code granted (`one-time-token`), here or carried over
+from T3. The second is a stored peer link's MCP session, which also can no longer extend itself.
+A refusal changes no access. Hub held sessions are recognised by how they were issued: a host's
+`orbit-held-session` and an instance's `orbit-held-<UUID>`. Both name their sender on `/mcp` and
+wait while Linked environments is off. The desktop's bootstrap session, CLI sessions (the
+Gateway's registration, the agent relay at its scopes), outside MCP OAuth agents and thread
+tokens keep their routes. Logout still takes any session. Pairing codes are still minted and
+exchanged, but the session they grant enters nowhere. Stored sessions are kept. Removing the
+link and pairing commands is 2B-7, and connection recovery is 2B-8. Proof:
+`http::tests::incoming_access_*` fails on the base and passes here.
+
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep
 server-side tools, including headless HTML preview. Their credentials hide Desktop tools
 from both the catalog and tool search, and direct calls return a refusal. Attaching a running
@@ -118,10 +131,10 @@ silent or 401-refused link gives way to Orbit, and a 401 gets one fresh session,
 Linked environments is on by default where Orbit serves the server (`ORBIT_GATEWAY_URL`, the
 `orbit-gateway-url` file, managed provisioning, or a live "Orbit Gateway" session), unless the
 settings turn it off. A session whose pairing Orbit minted with `orbitHeld` (subject
-`orbit-held-session`; only the Gateway's own CLI-issued "Orbit Gateway" session may ask for it)
-names its sender thread and a launch's `delegatedFrom`, waits while
-Linked environments is off on the receiver, and still keeps to `T3-Mode-Limit`; an ordinary
-device session does neither. A held session in memory is reused only after its address answers
+`orbit-held-session`; only the Gateway's own CLI-issued "Orbit Gateway" session may ask for it),
+or an instance's CLI-issued `orbit-held-<UUID>`, names its sender thread and a launch's `delegatedFrom`, waits while
+Linked environments is off on the receiver, and still keeps to `T3-Mode-Limit`. Since 2B-4 an ordinary
+device session no longer enters at all. A held session in memory is reused only after its address answers
 as its environment again; concurrent callers share one Gateway read and its failure; a 401 gets
 one fresh session per call, and one way in, across `conn_*`/`t3_*` names; an ended token is never
 sent; a `link` or `unlink` keeps a Gateway read already running from keeping its session; an
