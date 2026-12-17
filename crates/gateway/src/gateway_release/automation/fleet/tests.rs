@@ -1266,6 +1266,176 @@ async fn active_ci_polar_and_signing_work_defer_macos_swaps_until_clear(app: App
     drop(signing_claim);
 }
 
+/// Regression test for the Polar <-> macOS `orbit-agent` update deadlock:
+/// - An open `macos.polar_release` Operation waiting in backoff (without holding `polar_lock_key`
+///   or `polar_node_lock_key`) must NOT make `macos_node_busy("nick")` return true or block
+///   `tool.update` on `nick` or `mini`.
+/// - The SAME open `macos.polar_release` Operation while holding `polar_lock_key` /
+///   `polar_node_lock_key` (actively dispatching a phase) MUST block `tool.update`.
+/// - Other open operations targeting `nick` (e.g. `macos.app_sign`) STILL block `tool.update`.
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn unlocked_waiting_polar_op_allows_macos_update_while_locked_polar_blocks(app: Application) {
+    use crate::gateway_release::polar::polar_node_lock_key;
+
+    record_serving().await;
+    let gateway = gateway_state(&app).await;
+    change(Change::Enable).await.unwrap();
+    register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
+    register_baseline_mac(&gateway, SIGNING_HOST).await;
+
+    let run_tick = || {
+        tick_with_signing(
+            &gateway,
+            || Some(GATEWAY.to_owned()),
+            async |_, _| {
+                Ok(Inspection {
+                    head: AGENT.into(),
+                    green: None,
+                })
+            },
+            async |_| Ok(Some(AGENT.into())),
+            async |sha, platform| Ok(platform_resolved_pin(&sha, platform)),
+            async |_| Ok(MigrationEligibility::Eligible),
+            async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+            async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+        )
+    };
+
+    // Seed an open `running` macos.polar_release Operation on `nick`, simulating Polar waiting
+    // in backoff between attempts (locks intentionally released so `nick` can update orbit-agent).
+    let polar_op = operations::record(
+        CANARY_MAC_HOST,
+        operations::kinds::MACOS_POLAR_RELEASE,
+        json!({
+            "release_id": format!("polar-{AGENT}"),
+            "source_commit": AGENT,
+            "ci_run_id": 900,
+            "ci_run_attempt": 1,
+            "checks_verdict_job_id": 2001,
+            "required_checks_job_id": 2002,
+            "idempotency_key": format!("auto:commander-ios-arm64:{AGENT}"),
+            "target_agent_sha": AGENT,
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(polar_op.status, db::Status::Running);
+
+    // 1. Actively locked Polar dispatch MUST block `macos_node_busy` and `tool.update`.
+    let active_polar_locks = gateway
+        .locks
+        .try_claim([polar_lock_key(), polar_node_lock_key()])
+        .unwrap();
+    assert!(
+        macos_node_busy(&gateway, CANARY_MAC_HOST, NodeLockCheck::Include)
+            .await
+            .unwrap()
+    );
+    assert!(
+        macos_node_busy(&gateway, CANARY_MAC_HOST, NodeLockCheck::AlreadyHeld)
+            .await
+            .unwrap()
+    );
+    let w = run_tick().await.unwrap();
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 0);
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 0);
+    drop(active_polar_locks);
+
+    // 2. With Polar locks released (op still open/running in DB), `nick` is NOT busy and MUST
+    //    admit `tool.update` without deadlock.
+    assert!(
+        !macos_node_busy(&gateway, CANARY_MAC_HOST, NodeLockCheck::Include)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !macos_node_busy(&gateway, CANARY_MAC_HOST, NodeLockCheck::AlreadyHeld)
+            .await
+            .unwrap()
+    );
+    let w = run_tick().await.unwrap();
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 1);
+
+    // Wait for the spawned `tool.update` on `nick` to settle and release its `Node` lock, then
+    // mark `nick` healthy, confirmed, and migrated while the unlocked Polar op is STILL open in
+    // DB -> `mini` MUST proceed and not be blocked by `nick`'s waiting Polar op.
+    let nick_update = latest_tool_update(CANARY_MAC_HOST, AGENT).await;
+    let _ = operations::wait_settled(&gateway, nick_update.id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let mut releases = gateway.locks.releases(None);
+    while gateway
+        .locks
+        .held(&Key::new(ResourceKind::Node, CANARY_MAC_HOST))
+    {
+        if !releases.next().await {
+            break;
+        }
+    }
+    let now = Utc::now();
+    let nick_tool = tool(CANARY_MAC_HOST).await;
+    let signed_pin = platform_pin(AGENT, Platform::DarwinArm64);
+    tools::set_intent(
+        nick_tool.id,
+        Some(AGENT),
+        None,
+        Some(&signed_pin),
+        "installed",
+        now,
+    )
+    .await
+    .unwrap();
+    tools::set_installed(nick_tool.id, Some(AGENT), Some(DARWIN_BINARY_DIGEST), now)
+        .await
+        .unwrap();
+    let mut nick_hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+    nick_hb.runtime_version = Some(AGENT.into());
+    nick_hb.sha256 = Some(DARWIN_BINARY_DIGEST.into());
+    gateway.presence.test_put(nick_hb, now);
+    let mut nick_mig_op = operations::record(
+        CANARY_MAC_HOST,
+        operations::tools::UPDATE,
+        json!({"manager": tools::AGENT_MANAGER, "package": tools::AGENT_PACKAGE, "desired_version": AGENT}),
+    )
+    .await
+    .unwrap();
+    nick_mig_op.status = db::Status::Succeeded;
+    nick_mig_op.finished_at = Some(now);
+    db::finish_operation(&nick_mig_op).await.unwrap();
+    record_migrated_audit_if_new(
+        CANARY_MAC_HOST,
+        AGENT,
+        nick_mig_op.id,
+        json!({"outcome": "migrated", "node": CANARY_MAC_HOST, "source_commit": AGENT}),
+    )
+    .await
+    .unwrap();
+
+    let w = run_tick().await.unwrap();
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(
+        count_tool_updates(SIGNING_HOST, AGENT).await,
+        1,
+        "mini must not stall behind an unlocked waiting Polar op on nick"
+    );
+
+    // 3. Any other open operation targeting `nick` (e.g. a non-Polar op) STILL marks `nick` busy.
+    let other_op = operations::record(CANARY_MAC_HOST, "action", json!({"kind": "ping"}))
+        .await
+        .unwrap();
+    assert!(
+        macos_node_busy(&gateway, CANARY_MAC_HOST, NodeLockCheck::Include)
+            .await
+            .unwrap()
+    );
+    let mut done_other = other_op;
+    done_other.status = db::Status::Succeeded;
+    done_other.finished_at = Some(Utc::now());
+    db::finish_operation(&done_other).await.unwrap();
+}
+
 #[laravel::test(app = testing_with_darwin_origin)]
 async fn macos_migration_handles_restart_unified_retry_budget_manual_bypass_and_unchanged_live(
     app: Application,
@@ -2614,5 +2784,82 @@ async fn a_held_node_never_retries_without_its_busy_canary(app: Application) {
         .unwrap()
         .is_none(),
         "no retry was admitted"
+    );
+}
+
+/// When an `app-dev` node (e.g. `beast`) is actively streaming as the source of an open
+/// `instance.replica` transfer, `Batch::select` promotes an idle same-tier peer (`sabre`) ahead of
+/// it as the Linux canary (while still keeping `app-dev` ahead of `app-prod`). As a result, all
+/// non-busy Linux nodes converge concurrently on Attempt 1 instead of being held behind `beast`.
+#[laravel::test(app = testing)]
+async fn active_replica_source_is_deprioritized_behind_idle_same_tier_canary(app: Application) {
+    let base = gateway_state(&app).await;
+    let scripts = script(&[(
+        "beast",
+        &[Swap::Busy(Some("replica_transfer")), Swap::Install],
+    )]);
+    let gateway = scripted(&base, &scripts);
+
+    record_serving().await;
+    change(Change::Enable).await.unwrap();
+    db::sql("UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = ?1 WHERE id = 1")
+        .unwrap()
+        .bind(GATEWAY)
+        .update()
+        .await
+        .unwrap();
+    node(&gateway, "beast", &["app-dev"], true).await;
+    node(&gateway, "sabre", &["app-dev"], true).await;
+    node(&gateway, "prod1", &["app-prod"], true).await;
+
+    // Without an active replica transfer, alphabetical order puts `beast` first.
+    let idle_batch = Batch::select(&gateway, Some(AGENT)).await.unwrap();
+    assert_eq!(idle_batch.nodes, vec!["beast", "sabre", "prod1"]);
+
+    // With an open outgoing `instance.replica` transfer from `beast` -> `sabre`, `sabre` moves
+    // ahead of `beast` in the `app-dev` risk tier, while `prod1` stays last.
+    let replica_op = operations::record(
+        "sabre",
+        orbit_proto::action::INSTANCE_REPLICA,
+        json!({
+            "source_instance_id": 106,
+            "source": "beast",
+            "destination": "sabre",
+            "enabled": true,
+            "intended_version": AGENT,
+        }),
+    )
+    .await
+    .unwrap();
+    let busy_batch = Batch::select(&gateway, Some(AGENT)).await.unwrap();
+    assert_eq!(busy_batch.nodes, vec!["sabre", "beast", "prod1"]);
+
+    // Attempt 1 converges `sabre` (canary) AND `prod1` concurrently; only `beast` is busy and
+    // deferred (zero nodes held!).
+    let failed = defer_first(&gateway).await;
+    let result = failed.result.clone().unwrap();
+    assert_eq!(result["nodes"]["sabre"]["status"], "converged", "{result}");
+    assert_eq!(result["nodes"]["prod1"]["status"], "converged", "{result}");
+    assert_eq!(result["nodes"]["beast"]["status"], "failed", "{result}");
+    assert_eq!(result["nodes"]["beast"]["error_code"], BUSY_SWAP);
+    assert_eq!(result["nodes"]["beast"]["busy_reason"], REPLICA_TRANSFER);
+    assert_eq!(latest().await.pending(), vec!["beast".to_owned()]);
+
+    // Finish the replica transfer and verify Attempt 2 converges only `beast`.
+    let mut done_replica = replica_op;
+    done_replica.status = db::Status::Succeeded;
+    done_replica.finished_at = Some(Utc::now());
+    db::finish_operation(&done_replica).await.unwrap();
+
+    make_due().await;
+    let retry = agent_tick(&gateway, AGENT).await;
+    let Work::Fleet(admitted) = &retry else {
+        panic!("expected retry converge for beast, got {retry:?}");
+    };
+    assert_eq!(admitted.operation.input["nodes"], json!(["beast"]));
+    run_fleet(&gateway, retry, db::Status::Succeeded).await;
+    assert_eq!(
+        state().await.unwrap().last_rolled_out_agent_sha.as_deref(),
+        Some(AGENT)
     );
 }

@@ -301,6 +301,16 @@ async fn enable_input(
     Ok(op)
 }
 
+/// Whether an active Gateway self-update or Node lifecycle/converge Operation on `source` or
+/// `destination` should defer an automatic replica refresh so it neither gets killed mid-stream
+/// by a Gateway restart (`operation.interrupted`) nor triggers `tool.agent_update_busy` on the
+/// source node. Deferred refreshes are woken automatically when the blocking Operation finishes.
+async fn rollout_blocks_replica(source: &str, destination: &str) -> db::Result<bool> {
+    Ok(db::has_running_gateway_release().await?
+        || db::has_running_node_operation(source).await?
+        || db::has_running_node_operation(destination).await?)
+}
+
 /// Called only after the deploy commits and releases its locks. Intent is re-read under the
 /// write transaction, so an operator disabling a destination always wins over a late wake.
 pub fn refresh(state: AppState, id: i64) {
@@ -327,6 +337,7 @@ async fn refresh_enabled(state: &AppState, id: i64) -> db::Result<()> {
             if !latest.enabled
                 || latest.source != i.node
                 || latest.revision == records::revision(id).await?
+                || rollout_blocks_replica(&i.node, &latest.destination).await?
             {
                 return Ok(None);
             }
@@ -407,8 +418,12 @@ pub(crate) async fn retry(state: &AppState, node: Option<&str>) -> db::Result<()
                     return Ok(None);
                 }
             }
-            // Wait for the signal instead of recording a refresh that cannot succeed yet.
-            if !state.presence.is_online(&i.node) || !state.presence.is_online(&destination) {
+            // Wait for the signal instead of recording a refresh that cannot succeed yet, or that
+            // would collide with an active Gateway self-update or Node converge.
+            if !state.presence.is_online(&i.node)
+                || !state.presence.is_online(&destination)
+                || rollout_blocks_replica(&i.node, &destination).await?
+            {
                 return Ok(None);
             }
             let cluster = match eligible(state, &i, &destination, Uuid::nil()).await {

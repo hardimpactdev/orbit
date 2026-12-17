@@ -560,6 +560,18 @@ pub async fn has_running_node_operation(node: &str) -> Result<bool> {
     .is_some())
 }
 
+/// Whether a Gateway self-update (`gateway.release`) Operation is currently queued or running.
+pub async fn has_running_gateway_release() -> Result<bool> {
+    Ok(sql("SELECT 1 FROM operations
+         WHERE kind = ?1
+           AND status IN ('queued', 'running')
+         LIMIT 1")?
+    .bind(crate::operations::kinds::GATEWAY_RELEASE)
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
 /// Inserts the role or updates its status. A no-op when the node is gone.
 pub async fn set_role(node: &str, role: &str, status: &str, now: DateTime<Utc>) -> Result<()> {
     crate::db::transaction(async |_| {
@@ -846,7 +858,8 @@ fn node_operation_targets(op: &Operation) -> Vec<&str> {
         | kind::NODE_REMOVE
         | kind::ROLE_ADD
         | kind::ROLE_REMOVE
-        | kind::NODE_CONVERGE => {
+        | kind::NODE_CONVERGE
+        | "node.pool_expand" => {
             vec![op.node.as_str()]
         }
         _ => Vec::new(),
@@ -893,6 +906,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         &op.kind, &op.input,
     ));
     let nodes = node_operation_targets(op);
+    let retry_replica_nodes: Vec<String> = nodes.iter().map(|node| (*node).to_owned()).collect();
     if !nodes.is_empty() {
         let defaults = instances::auto_deploying()
             .await?
@@ -900,6 +914,27 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
             .filter_map(|i| (i.is_default() && nodes.contains(&i.node.as_str())).then_some(i.id));
         instances.extend(defaults);
     }
+    let gateway_release = op.kind == crate::operations::kinds::GATEWAY_RELEASE;
+    let auto_handover_pending = if gateway_release
+        && op.status == Status::Succeeded
+        && op.input["trigger"].as_str() == Some("auto")
+    {
+        sql("SELECT 1
+             FROM gateway_release_automation a
+             JOIN gateway_fleet_rollout f ON f.id = 1
+             WHERE a.id = 1
+               AND a.enabled = 1
+               AND a.pause IS NULL
+               AND COALESCE(f.last_rolled_out_gateway_sha, '') != COALESCE(?1, '')
+             LIMIT 1")?
+        .bind(op.input["commit"].as_str())
+        .scalar::<i64>()
+        .await?
+        .is_some()
+    } else {
+        false
+    };
+    let retry_all_replicas = gateway_release && !auto_handover_pending;
     let wake_reason = if matches!(
         op.kind.as_str(),
         crate::operations::kinds::instances::DEPLOY | crate::operations::kinds::INSTANCE_ROLLBACK
@@ -928,6 +963,16 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
                 && let Some(refresh) = state.hooks.refresh_replicas
             {
                 refresh((*state).clone(), source);
+            }
+            if !retry_replica_nodes.is_empty()
+                && let Some(retry) = state.hooks.retry_replicas
+            {
+                for node in retry_replica_nodes {
+                    retry((*state).clone(), node);
+                }
+            }
+            if retry_all_replicas && let Some(retry_all) = state.hooks.retry_all_replicas {
+                retry_all((*state).clone());
             }
             if let Some(wake) = state.hooks.wake_auto_deploy {
                 for instance in instances {

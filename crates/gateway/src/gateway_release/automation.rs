@@ -1007,10 +1007,22 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 Some(WaitFor::Fleet(id))
             }
             Ok(Work::Recheck) => continue,
-            Ok(Work::Idle) => None,
-            Ok(work) => work_to_wait_for(work),
+            Ok(work) => {
+                // If an automatic Gateway handover tick did not start a Linux fleet converge (e.g.
+                // no eligible Linux nodes or a transient source error), release any replica
+                // refreshes that deferred behind the Gateway release.
+                if !matches!(work, Work::WaitForFleet(_))
+                    && let Some(retry_all) = gateway.hooks.retry_all_replicas
+                {
+                    retry_all(gateway.clone());
+                }
+                work_to_wait_for(work)
+            }
             Err(err) => {
                 tracing::error!(%err, "check automatic Gateway releases");
+                if let Some(retry_all) = gateway.hooks.retry_all_replicas {
+                    retry_all(gateway.clone());
+                }
                 None
             }
         };
