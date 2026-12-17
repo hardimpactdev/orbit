@@ -39,6 +39,9 @@ pub(super) struct CachedRow {
     /// Lazily parsed Markdown blocks for `TimelineEntry::Assistant`; `None` until
     /// that row actually enters the virtualized viewport.
     blocks: RefCell<Option<Arc<[MarkdownBlock]>>>,
+    /// Cached FNV-1a fingerprint for `VirtualItem::Card::stable_key` so unchanged cards do not
+    /// re-run `format!("{entry:?}")` on every streaming token.
+    card_hash: std::cell::Cell<Option<u64>>,
 }
 
 impl CachedRow {
@@ -46,7 +49,17 @@ impl CachedRow {
         Self {
             entry,
             blocks: RefCell::new(blocks),
+            card_hash: std::cell::Cell::new(None),
         }
+    }
+
+    fn card_hash(&self) -> u64 {
+        if let Some(hash) = self.card_hash.get() {
+            return hash;
+        }
+        let hash = fnv1a64(format!("{:?}", self.entry).as_bytes());
+        self.card_hash.set(Some(hash));
+        hash
     }
 
     /// Returns parsed Markdown blocks for an assistant entry, parsing and caching
@@ -185,12 +198,8 @@ impl VirtualItem {
             Self::Approval { row_idx } => format!("ap:{}", rows[*row_idx].entry.id()),
             // Cards change shape with their status, answers, or streamed body.
             Self::Card { row_idx } => {
-                let entry = &rows[*row_idx].entry;
-                format!(
-                    "c:{}:{:016x}",
-                    entry.id(),
-                    fnv1a64(format!("{entry:?}").as_bytes())
-                )
+                let row = &rows[*row_idx];
+                format!("c:{}:{:016x}", row.entry.id(), row.card_hash())
             }
             Self::Notice { row_idx } => format!("n:{}", rows[*row_idx].entry.id()),
             Self::ChangedFiles { run_id, summary } => format!(

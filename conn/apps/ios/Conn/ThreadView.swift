@@ -147,6 +147,8 @@ struct ThreadView: View {
             hasContent: snapshot != nil,
             scrollRequest: store.openThreadId == threadId ? store.feedScroll : nil,
             chrome: chrome,
+            composerKey: composerSignature,
+            floatingKey: floatingSignature,
             composer: AnyView(composerArea),
             floating: AnyView(floatingControl),
             onPage: { store.pageHistory(threadId: threadId, newer: $0) },
@@ -312,8 +314,9 @@ struct ThreadView: View {
             return .handled
         }
         // What a row draws from, beyond its id: the feed re-measures and redraws a row only when
-        // this changes, so updates elsewhere (a clock tick, another row streaming) leave it alone.
-        let shellStamp = feedSignature(store.shell?.threads.count, store.identityEpoch, store.status == .connected)
+        // this changes, so updates elsewhere (a clock tick, another row streaming, inbox churn)
+        // leave it alone.
+        let shellStamp = feedSignature(store.linkDirectoryVersion, store.identityEpoch, store.status == .connected)
         func add(_ id: String, itemIds: [String] = [], extra: CGFloat = 0, key: Int = 0,
                  @ViewBuilder _ content: @escaping @MainActor () -> some View) {
             rows.append(FeedRow(id: id, gap: ThreadFeed.spacing + extra, signature: key, itemIds: itemIds) {
@@ -443,6 +446,24 @@ struct ThreadView: View {
             }
         }
         return rows
+    }
+
+    private var composerSignature: Int {
+        feedSignature(
+            threadId,
+            pendingApprovals,
+            pendingQuestion,
+            isWorking,
+            readingHistory,
+            Int(viewSize.height.rounded()),
+            modelPicker?.selectedDriver,
+            modelPicker?.selectedLabel ?? snapshot?.modelLabel,
+            theme.themeId
+        )
+    }
+
+    private var floatingSignature: Int {
+        feedSignature(floatingStatus, theme.themeId)
     }
 
     private var composerArea: some View {
@@ -640,7 +661,7 @@ private final class FrameLog {
 /// is a separate host from the composer and never changes the feed's inset, so neither a status
 /// nor the jump circle coming and going can move the thread.
 struct FeedFloatingControl: View {
-    enum Status: Equatable {
+    enum Status: Hashable {
         case syncing
         case offline
         case history(String)

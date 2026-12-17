@@ -90,6 +90,8 @@ struct ThreadFeedHost: UIViewControllerRepresentable {
     let hasContent: Bool
     let scrollRequest: FeedScrollRequest?
     let chrome: FeedChrome
+    let composerKey: Int
+    let floatingKey: Int
     let composer: AnyView
     let floating: AnyView
     let onPage: (_ newer: Bool) -> Void
@@ -106,7 +108,12 @@ struct ThreadFeedHost: UIViewControllerRepresentable {
         controller.reset(thread: threadId)
         controller.forceJump = forceJump
         controller.hasContent = hasContent
-        controller.setBars(composer: composer, floating: floating)
+        controller.setBars(
+            composer: composer,
+            composerKey: composerKey,
+            floating: floating,
+            floatingKey: floatingKey
+        )
         controller.update(rows: rows, bottomPadding: bottomPadding)
         controller.perform(scrollRequest)
     }
@@ -123,6 +130,8 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
     /// Each row's height at `measuredWidth`, for the signature it was measured with. Rows are
     /// measured off screen before they show, so scrolling never corrects a guessed height.
     private var measured: [String: (signature: Int, height: CGFloat)] = [:]
+    private var lastComposerKey: Int?
+    private var lastFloatingKey: Int?
     private var measuredWidth: CGFloat = 0
     /// Lays rows out off screen at the feed's width, inside the window so it has its text size.
     private let sizer = UIHostingController(rootView: AnyView(EmptyView()))
@@ -283,17 +292,23 @@ final class ThreadFeedController: UIViewController, UICollectionViewDelegate, UI
         layout.invalidateLayout()
     }
 
-    func setBars(composer: AnyView, floating: AnyView) {
+    func setBars(composer: AnyView, composerKey: Int, floating: AnyView, floatingKey: Int) {
         let theme = theme
-        composerHost.rootView = AnyView(
-            composer
-                .environment(\.connTheme, theme)
-                .environment(\.composerResize) { [weak self] animation in self?.resizeComposer(animation) }
-        )
-        floatingHost.rootView = AnyView(
-            floating
-                .environment(\.connTheme, theme)
-        )
+        if lastComposerKey != composerKey {
+            lastComposerKey = composerKey
+            composerHost.rootView = AnyView(
+                composer
+                    .environment(\.connTheme, theme)
+                    .environment(\.composerResize) { [weak self] animation in self?.resizeComposer(animation) }
+            )
+        }
+        if lastFloatingKey != floatingKey {
+            lastFloatingKey = floatingKey
+            floatingHost.rootView = AnyView(
+                floating
+                    .environment(\.connTheme, theme)
+            )
+        }
     }
 
     func update(rows newRows: [FeedRow], bottomPadding: CGFloat) {

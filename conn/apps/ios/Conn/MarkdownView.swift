@@ -457,6 +457,7 @@ enum MarkdownCache {
     private static var byID: [String: Parsed] = [:]
     private static var bySource: [String: Parsed] = [:]
     private static var inlines: [InlineKey: InlineText] = [:]
+    private static var inlineOrder: [InlineKey] = []
     private static let limit = 2000
 
     static func blocks(_ source: String, id: String?) -> [MarkdownBlock] {
@@ -497,8 +498,16 @@ enum MarkdownCache {
     static func inline(_ key: InlineKey, build: () -> InlineText) -> InlineText {
         if let cached = inlines[key] { return cached }
         let built = build()
-        if inlines.count >= limit { inlines.removeAll(keepingCapacity: true) }
+        if inlines.count >= limit {
+            // Evict only the oldest quarter so streaming tail growth never nukes the whole cache.
+            let dropCount = min(inlineOrder.count, max(1, limit / 4))
+            for old in inlineOrder.prefix(dropCount) {
+                inlines.removeValue(forKey: old)
+            }
+            inlineOrder.removeFirst(dropCount)
+        }
         inlines[key] = built
+        inlineOrder.append(key)
         return built
     }
 }

@@ -13,7 +13,7 @@ sequenceDiagram
   %%> Input:
   %%> - node:update takes at least one of `name`, `platform`, `wireguard_ip`, `wireguard_public_key`, or `settings`
   %%> - node:settings takes the role settings fields directly
-  %%> - `settings` (and node:settings) may carry `max_concurrent_vms`, the most task VMs a macOS node runs at once, and `task_instances` / `task_slots`, which opt a Linux `app-dev` node into Orbit task Instances and set its shared slot ceiling
+  %%> - `settings` (and node:settings) may carry `max_concurrent_vms`, the most task VMs a macOS node runs at once, and `task_instances` / `task_slots`, which opt a Linux `app-dev` node into Orbit task Instances and set its ceiling of awake task Instances (feature Instances never count)
   Note over GW: Validate, lock the node
   %%> Requirements:
   %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`)

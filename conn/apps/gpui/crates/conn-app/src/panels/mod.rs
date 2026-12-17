@@ -405,6 +405,10 @@ pub struct RightPanel {
     environment_id: Option<String>,
     owner: Option<conn_state::PanelOwner>,
     linked_environment: Option<String>,
+    /// Whether any scope updated before [`Self::set_context`] (owner, linked environment,
+    /// environment id, API requests scope, or MCP editor scope) changed since the last
+    /// context sync.
+    context_dirty: bool,
     /// The browser history's project key, and the host its environment runs on. Every browser tab
     /// reads and feeds the history under them.
     history_project: Option<String>,
@@ -620,6 +624,7 @@ impl RightPanel {
             environment_id: None,
             owner: None,
             linked_environment: None,
+            context_dirty: false,
             history_project: None,
             history_hostname: None,
             annotations: None,
@@ -2390,6 +2395,9 @@ impl RightPanel {
     /// The shown thread's panel owner, for what waits per thread (the Database query). Set it
     /// before [`Self::set_context`], so a waiting query never lands in another project.
     pub fn set_owner(&mut self, owner: Option<conn_state::PanelOwner>, cx: &mut Context<'_, Self>) {
+        if self.owner != owner {
+            self.context_dirty = true;
+        }
         self.switch_web_panels(owner.as_ref(), cx);
         self.owner = owner;
         #[cfg(feature = "panel-database")]
@@ -2408,6 +2416,9 @@ impl RightPanel {
         environment: Option<String>,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.linked_environment != environment {
+            self.context_dirty = true;
+        }
         self.linked_environment = environment.clone();
         #[cfg(feature = "panel-database")]
         if let Some(database) = &self.database {
@@ -2425,6 +2436,9 @@ impl RightPanel {
             McpEditorScope::Project(key) | McpEditorScope::Scratch(key) => Some(key.clone()),
             web_bridge::McpEditorScope::General | web_bridge::McpEditorScope::Unresolved => None,
         };
+        if self.mcp_editor_scope != scope || self.mcp_project_key != key {
+            self.context_dirty = true;
+        }
         self.mcp_editor_scope = scope;
         if self.mcp_project_key != key {
             self.mcp_project_key = key;
@@ -2626,6 +2640,9 @@ impl RightPanel {
 
     /// The Conn server (Orbit environment) the thread runs on.
     pub fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
+        if self.environment_id.as_deref() != Some(environment_id.as_str()) {
+            self.context_dirty = true;
+        }
         for host in self.addon_hosts.values() {
             host.update(cx, |host, cx| {
                 host.set_environment(environment_id.clone(), cx);
@@ -2680,7 +2697,10 @@ impl RightPanel {
         scope: Option<conn_api_client::store::ApiProjectScope>,
         _cx: &mut Context<'_, Self>,
     ) {
-        self.requests_scope = scope;
+        if self.requests_scope != scope {
+            self.requests_scope = scope;
+            self.context_dirty = true;
+        }
     }
 
     /// Updates the active project, workspace root, and thread context.
@@ -2697,6 +2717,20 @@ impl RightPanel {
         thread_shell: Option<&conn_state::ThreadShell>,
         cx: &mut Context<'_, Self>,
     ) {
+        let same_connection = match (&self.web_panel_connection, &files_connection) {
+            (Some(a), Some(b)) => a.same_connection(b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !self.context_dirty
+            && self.project_id == project_id
+            && self.workspace_root == workspace_root
+            && self.thread_id == thread_id
+            && same_connection
+        {
+            return;
+        }
+        self.context_dirty = false;
         if self.project_id != project_id || self.workspace_root != workspace_root {
             let key = project_id.clone();
             for_each_project_panel(self, key, workspace_root.clone(), cx);
@@ -4360,5 +4394,202 @@ mod right_panel_bridge_tests {
                 409
             );
         }
+    }
+
+    fn sync_same_thread(panel: &mut RightPanel, cx: &mut gpui_kit::Context<'_, RightPanel>) {
+        panel.set_context(
+            Some("proj-a".to_owned()),
+            Some("/work/a".to_owned()),
+            None,
+            Some("thread-a".to_owned()),
+            None,
+            cx,
+        );
+    }
+
+    #[gpui_kit::test]
+    fn same_thread_late_owner_and_linked_env_propagate_while_identical_stays_fast(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use conn_state::{BrowserTabId, PanelSurface};
+
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("theme"));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+        });
+
+        let tab_id: BrowserTabId = 1;
+        let (panel, _) = cx.add_window_view(|window, cx| {
+            let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+            let browser = panel.ensure_browser(tab_id, window, cx);
+            browser.update(cx, |b, cx| {
+                b.commit_url_for_test("https://example.test", cx);
+            });
+            panel.show_surface(&PanelSurface::Browser(tab_id), true, cx);
+            sync_same_thread(&mut panel, cx);
+            panel
+        });
+        let browser = panel.read_with(cx, |panel, _| panel.browser(tab_id).expect("browser"));
+
+        let panel_notifications = Arc::new(AtomicUsize::new(0));
+        let browser_notifications = Arc::new(AtomicUsize::new(0));
+        let panel_notifs = Arc::clone(&panel_notifications);
+        let browser_notifs = Arc::clone(&browser_notifications);
+        let _observer = cx.update(|cx| {
+            cx.new(|cx| {
+                cx.observe(&panel, move |_, _, _| {
+                    panel_notifs.fetch_add(1, Ordering::SeqCst);
+                })
+                .detach();
+                cx.observe(&browser, move |_, _, _| {
+                    browser_notifs.fetch_add(1, Ordering::SeqCst);
+                })
+                .detach();
+            })
+        });
+        cx.run_until_parked();
+        panel_notifications.store(0, Ordering::SeqCst);
+        browser_notifications.store(0, Ordering::SeqCst);
+
+        // Identical context with unchanged scopes stays on the fast path.
+        panel.update(cx, sync_same_thread);
+        cx.run_until_parked();
+        assert_eq!(
+            panel_notifications.load(Ordering::SeqCst),
+            0,
+            "identical set_context must keep the fast path"
+        );
+        assert_eq!(
+            browser_notifications.load(Ordering::SeqCst),
+            0,
+            "identical set_context must not notify mounted browser"
+        );
+
+        // Late owner arrival on the same thread propagates to the visible browser's annotator.
+        panel.update(cx, |panel, cx| {
+            panel.set_owner(Some(PanelOwner::new("env-a", "thread-a")), cx);
+            sync_same_thread(panel, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            panel_notifications.load(Ordering::SeqCst),
+            1,
+            "late owner change on the same thread must bypass the set_context fast path"
+        );
+        assert_eq!(
+            browser_notifications.load(Ordering::SeqCst),
+            1,
+            "visible browser annotator owner must update when owner arrives late"
+        );
+
+        // A repeat call with the same owner and context returns to the fast path.
+        panel.update(cx, |panel, cx| {
+            panel.set_owner(Some(PanelOwner::new("env-a", "thread-a")), cx);
+            sync_same_thread(panel, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            panel_notifications.load(Ordering::SeqCst),
+            1,
+            "repeat identical update after owner sync must return to the fast path"
+        );
+
+        // A linked environment change on the same thread also propagates.
+        panel.update(cx, |panel, cx| {
+            panel.set_linked_environment(Some("mini".to_owned()), cx);
+            sync_same_thread(panel, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            panel_notifications.load(Ordering::SeqCst),
+            2,
+            "linked environment change on the same thread must propagate through set_context"
+        );
+    }
+
+    #[cfg(feature = "panel-api")]
+    #[gpui_kit::test]
+    fn same_thread_late_requests_scope_propagates_to_mounted_api_panel(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::time::Duration;
+
+        let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("theme"));
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            conn_ui::theme::apply_kit_theme(&tokens, cx);
+        });
+        let store = tempfile::tempdir().expect("tempdir");
+        let _bundle = addons::set_test_bundled_panels_dir(Some(addons::stage_bundled_api_client(
+            store.path(),
+        )));
+        let (panel, _) = cx.add_window_view(|window, cx| {
+            let mut panel = RightPanel::new(tokens.clone(), None, window, cx);
+            panel.set_owner(Some(PanelOwner::new("env-a", "thread-a")), cx);
+            sync_same_thread(&mut panel, cx);
+            let context = panel.web_panel_context_for_addon(addons::API_CLIENT_ADDON_ID);
+            let addon = addons::find_addon(addons::API_CLIENT_ADDON_ID, &panel.addons)
+                .expect("api client addon");
+            let mut config = web_panel::WebPanelConfig::for_addon(addon);
+            config.requests_store = Some(store.path().join("requests.json"));
+            let host = cx.new(|cx| {
+                web_panel::WebPanelHost::new(
+                    config,
+                    tokens.clone(),
+                    context,
+                    panel.card_clip.clone(),
+                    window,
+                    cx,
+                )
+            });
+            panel
+                .addon_hosts
+                .insert(addons::API_CLIENT_ADDON_ID.into(), host);
+            panel
+        });
+        let (bridge_url, bridge_token) = panel.read_with(cx, |panel, cx| {
+            panel.addon_hosts[addons::API_CLIENT_ADDON_ID]
+                .read(cx)
+                .bridge_for_test()
+                .expect("api bridge")
+        });
+
+        let fetch_scope = || -> serde_json::Value {
+            conn_ui::RT.block_on(async {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(2))
+                    .build()
+                    .expect("reqwest client");
+                client
+                    .get(format!("{bridge_url}/api/requests"))
+                    .bearer_auth(&bridge_token)
+                    .send()
+                    .await
+                    .expect("requests get")
+                    .error_for_status()
+                    .expect("requests status")
+                    .json::<serde_json::Value>()
+                    .await
+                    .expect("requests json")
+            })
+        };
+
+        assert!(
+            fetch_scope()["scope"].is_null(),
+            "mounted API bridge should start without a requests scope"
+        );
+
+        let scope = conn_api_client::store::ApiProjectScope::new("env-a", "proj-a", true);
+        panel.update(cx, |panel, cx| {
+            panel.set_api_scope(scope, cx);
+            sync_same_thread(panel, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            fetch_scope()["scope"],
+            json!("proj-a"),
+            "late requests scope must propagate to the mounted API panel on the same thread"
+        );
     }
 }

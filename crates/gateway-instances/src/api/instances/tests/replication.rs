@@ -536,8 +536,33 @@ async fn set_task_settings(node: &str, enabled: Option<bool>, slots: Option<u16>
         .unwrap();
 }
 
+/// An awake, active task Instance (a restricted copy of the default) on `node`, which holds one of its `task_slots`.
+async fn task_holder(project: i64, default_id: i64, node: &str, name: &str) -> i64 {
+    let now = Utc::now();
+    let id = idb::insert(
+        &idb::NewInstance {
+            project_id: project,
+            node: node.into(),
+            worker_node: None,
+            name: name.into(),
+            branch: Some(name.into()),
+            root: None,
+            domain: None,
+            source_instance_id: Some(default_id),
+            environment: serde_json::Map::new(),
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .id;
+    idb::restrict_guest(id).await.unwrap();
+    idb::set_status(id, status::ACTIVE, now).await.unwrap();
+    id
+}
+
 #[laravel::test(app = replica_app)]
-async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replicas_and_enforces_shared_slots_and_over_ceiling(
+async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replicas_and_enforces_task_slots_and_over_ceiling(
     app: Application,
 ) {
     use orbit_proto::instance::{INSTANCE_NO_ELIGIBLE_TASK_NODE, INSTANCE_TASK_CAPACITY_REACHED};
@@ -602,12 +627,17 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
     set_task_settings("dev", Some(true), Some(2)).await;
     set_task_settings("remote", Some(true), Some(2)).await;
     // Also verify broken replica is ignored even though opted in: with `dev` and `remote` full, returns 429.
-    // Fill `dev` with 2 feature copies (2/2), so `remote` (0/2) is chosen first!
+    // Two feature Instances on `dev` never count; two task Instances fill it (2/2), so `remote` (0/2) is chosen first!
     for name in ["feat-a", "feat-b"] {
         let (st, body) = create(&s, json!({"project": "shop", "node": "dev", "name": name})).await;
         assert_eq!(st, StatusCode::ACCEPTED, "{body}");
         assert_eq!(done(&s, &body["data"]).await["status"], "succeeded");
     }
+    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 0);
+    for name in ["held-a", "held-b"] {
+        task_holder(project, default_id, "dev", name).await;
+    }
+    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 2);
     let (task1_id, task1_op) = super::super::clone_restricted(&s, restricted(project, "task-r1"))
         .await
         .unwrap();
@@ -644,19 +674,22 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
     assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
     assert_eq!(err.status(), StatusCode::TOO_MANY_REQUESTS);
 
-    // 4. Shared capacity & over-ceiling guard (`4/3 -> 3/3` still refuses; `3/3 -> 2/3` admits).
+    // 4. Task-slot capacity & over-ceiling guard (`4/3 -> 3/3` still refuses; `3/3 -> 2/3` admits).
     set_task_settings("dev", Some(true), Some(3)).await;
     set_task_settings("broken", Some(false), None).await;
     set_task_settings("remote", Some(false), None).await;
-    // Ordinary feature instances are still allowed even above `task_slots`, and count against `task_slots`.
-    let mut extra_ids = Vec::new();
+    // Feature Instances are still allowed above `task_slots` and never count against it: four on a 3-slot node.
     for name in ["feat-c", "feat-d"] {
         let (st, body) = create(&s, json!({"project": "shop", "node": "dev", "name": name})).await;
         assert_eq!(st, StatusCode::ACCEPTED, "{body}");
         assert_eq!(done(&s, &body["data"]).await["status"], "succeeded");
-        extra_ids.push(body["data"]["input"]["instance_id"].as_i64().unwrap());
     }
-    assert_eq!(idb::awake_dev_copy_count("dev").await.unwrap(), 4);
+    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 2);
+    let mut extra_ids = Vec::new();
+    for name in ["held-c", "held-d"] {
+        extra_ids.push(task_holder(project, default_id, "dev", name).await);
+    }
+    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 4);
     let err = super::super::clone_restricted(&s, restricted(project, "task-over"))
         .await
         .unwrap_err();
@@ -665,7 +698,7 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
     idb::set_power(extra_ids[0], idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
-    assert_eq!(idb::awake_dev_copy_count("dev").await.unwrap(), 3);
+    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 3);
     let err = super::super::clone_restricted(&s, restricted(project, "task-at-cap"))
         .await
         .unwrap_err();
@@ -674,7 +707,7 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
     idb::set_power(extra_ids[1], idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
-    assert_eq!(idb::awake_dev_copy_count("dev").await.unwrap(), 2);
+    assert_eq!(idb::awake_task_copy_count("dev").await.unwrap(), 2);
     let (admitted_id, admitted_op) =
         super::super::clone_restricted(&s, restricted(project, "task-under-cap"))
             .await
