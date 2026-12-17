@@ -1,6 +1,7 @@
 //! The Hub's Actions observer (`ci.actions_observe`, chart `docs/flows/ci/actions-observe.mmd`, step 1.4): one
 //! background worker that keeps the stored job attempts of each source current, at startup, every two minutes and
-//! when asked through [`ActionsObserver::refresh`].
+//! when asked through [`ActionsObserver::refresh`]. A head commit GitHub lists no jobs for yet is read again after
+//! [`HEAD_RETRIES`] and then left to the scheduled pass.
 //!
 //! A pass over a source re-reads its stored active attempts (least recently read first, bounded per pass), then
 //! continues recent discovery of the last 24 hours page by page. Each page's facts and the position reached are
@@ -47,6 +48,14 @@ const FIRST_WAIT: TimeDelta = TimeDelta::minutes(1);
 /// The longest of those waits.
 const LONGEST_WAIT: TimeDelta = TimeDelta::minutes(15);
 
+/// When a head GitHub listed no jobs for is read again, counted from the read that found none. After the last, the
+/// head is left to the scheduled pass.
+pub const HEAD_RETRIES: [TimeDelta; 3] = [
+    TimeDelta::seconds(30),
+    TimeDelta::minutes(2),
+    TimeDelta::minutes(10),
+];
+
 /// How much one pass reads from one source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -83,6 +92,17 @@ impl Wanted {
     }
 }
 
+/// A head commit GitHub listed no jobs for yet, and its next read.
+#[derive(Debug, Clone, Copy)]
+struct HeadRetry {
+    /// The read that first found no jobs.
+    since: DateTime<Utc>,
+    /// The index in [`HEAD_RETRIES`] of the next read.
+    next: usize,
+    /// When that read is due; `None` while it waits for the worker.
+    due: Option<DateTime<Utc>>,
+}
+
 /// The observer: its sources, its per-pass limits and the refreshes waiting for the worker.
 pub struct ActionsObserver {
     sources: Vec<Source>,
@@ -92,6 +112,8 @@ pub struct ActionsObserver {
     pending: Mutex<BTreeMap<i64, Wanted>>,
     /// Rate limits in a row without a time from GitHub, per repository ID.
     unstated: Mutex<HashMap<i64, u32>>,
+    /// Heads GitHub listed no jobs for yet, per repository ID and head SHA. In memory only, like `pending`.
+    retries: Mutex<BTreeMap<(i64, String), HeadRetry>>,
 }
 
 impl std::fmt::Debug for ActionsObserver {
@@ -138,6 +160,7 @@ impl ActionsObserver {
             wake: Notify::new(),
             pending: Mutex::new(BTreeMap::new()),
             unstated: Mutex::new(HashMap::new()),
+            retries: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -202,6 +225,97 @@ impl ActionsObserver {
             .unwrap_or_default()
     }
 
+    /// Whether a refresh of `head_sha` on `repository_id` waits for the worker.
+    pub fn wants(&self, repository_id: i64, head_sha: &str) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&repository_id)
+            .is_some_and(|wanted| wanted.heads.contains(head_sha))
+    }
+
+    /// When the next read of a head GitHub listed no jobs for is due.
+    pub fn next_retry(&self) -> Option<DateTime<Utc>> {
+        self.retries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .filter_map(|retry| retry.due)
+            .min()
+    }
+
+    /// Queues every head retry that is due by `now` as a refresh of its head.
+    fn release_due(&self, now: DateTime<Utc>) {
+        let due: Vec<(i64, String)> = {
+            let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+            retries
+                .iter_mut()
+                .filter(|(_, retry)| retry.due.is_some_and(|at| at <= now))
+                .map(|(key, retry)| {
+                    retry.due = None;
+                    key.clone()
+                })
+                .collect()
+        };
+        for (repository_id, head) in due {
+            self.put_back(
+                repository_id,
+                Wanted {
+                    full: false,
+                    heads: BTreeSet::from([head]),
+                },
+            );
+        }
+    }
+
+    /// Takes note of a complete read of `head`: jobs found end its retries; none found schedules the next read, or
+    /// leaves the head to the scheduled pass after the last. A read while a retry is still due changes nothing.
+    fn head_read(&self, repository_id: i64, head: &str, found: bool, now: DateTime<Utc>) {
+        let mut retries = self.retries.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (repository_id, head.to_owned());
+        if found {
+            retries.remove(&key);
+            return;
+        }
+        match retries.get_mut(&key) {
+            None => {
+                retries.insert(
+                    key,
+                    HeadRetry {
+                        since: now,
+                        next: 0,
+                        due: Some(now + HEAD_RETRIES[0]),
+                    },
+                );
+            }
+            Some(retry) if retry.due.is_none() => {
+                retry.next += 1;
+                match HEAD_RETRIES.get(retry.next) {
+                    Some(after) => retry.due = Some(retry.since + *after),
+                    None => {
+                        retries.remove(&key);
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// A read of `wanted` that failed for good: a head retry it carried counts as used, so retries stay bounded.
+    fn heads_unread(&self, repository_id: i64, wanted: &Wanted, now: DateTime<Utc>) {
+        for head in &wanted.heads {
+            let in_flight = self
+                .retries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&(repository_id, head.clone()))
+                .is_some_and(|retry| retry.due.is_none());
+            if in_flight {
+                self.head_read(repository_id, head, false, now);
+            }
+        }
+    }
+
     fn has_pending(&self, repository_id: i64) -> bool {
         self.pending
             .lock()
@@ -215,7 +329,8 @@ impl ActionsObserver {
         let mut deferred = self.reconcile(api).await;
         let mut tick = Instant::now() + PERIOD;
         loop {
-            let wake_at = deferred.map_or(tick, |at| tick.min(self.instant(at)));
+            let wake_at =
+                earliest(deferred, self.next_retry()).map_or(tick, |at| tick.min(self.instant(at)));
             tokio::select! {
                 () = self.wake.notified() => {}
                 () = tokio::time::sleep_until(wake_at) => {}
@@ -236,6 +351,7 @@ impl ActionsObserver {
     /// A full pass over every source, absorbing the refreshes waiting for each. Returns when the earliest refresh a
     /// rate limit still holds back becomes due.
     pub async fn reconcile(&self, api: &str) -> Option<DateTime<Utc>> {
+        self.release_due((self.clock)());
         let mut deferred = None;
         for source in &self.sources {
             let mut wanted = self.take(source.repository_id);
@@ -260,6 +376,7 @@ impl ActionsObserver {
 
     /// Serves the waiting refreshes of every source that is not rate limited. Returns as [`Self::reconcile`].
     pub async fn serve_requests(&self, api: &str) -> Option<DateTime<Utc>> {
+        self.release_due((self.clock)());
         let mut deferred = None;
         for source in &self.sources {
             if !self.has_pending(source.repository_id) {
@@ -323,6 +440,7 @@ impl ActionsObserver {
                 tracing::warn!(repository_id, %error, "Actions observer: store observations");
             }
         }
+        self.heads_unread(repository_id, &wanted, now);
         None
     }
 
@@ -367,7 +485,8 @@ impl ActionsObserver {
             now,
         };
         for head in &wanted.heads {
-            reader.head(head).await?;
+            let found = reader.head(head).await?;
+            self.head_read(repository_id, head, found, now);
         }
         if wanted.full {
             let covered = reader.active(self.limits.active_attempts).await?;
@@ -473,14 +592,18 @@ impl Reader<'_> {
         }
     }
 
-    /// Every run GitHub lists for one head commit, each attempt not stored as finished with its jobs.
-    async fn head(&self, head_sha: &str) -> Step<()> {
+    /// Every run GitHub lists for one head commit, each attempt not stored as finished with its jobs. Whether GitHub
+    /// listed any job for the head.
+    async fn head(&self, head_sha: &str) -> Step<bool> {
+        let mut found = false;
         for run in self.client.head_runs(head_sha).await? {
             let stored = store::attempt(self.repository_id, run.id, i64::from(run.attempt)).await?;
             if stored.is_some_and(|a| a.status == store::Status::Completed) {
+                found = true;
                 continue;
             }
             let jobs = self.client.jobs(run.id, run.attempt).await?;
+            found |= !jobs.is_empty();
             self.store(
                 vec![observed(&run, jobs, self.now)],
                 Discovery::Unchanged,
@@ -488,7 +611,7 @@ impl Reader<'_> {
             )
             .await?;
         }
-        Ok(())
+        Ok(found)
     }
 
     /// Recent discovery from `cursor`, or from its first page. Lists the jobs of each attempt not stored yet, within

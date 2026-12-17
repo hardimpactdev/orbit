@@ -14,7 +14,18 @@ use orbit_gateway_core::state::GitHubWebhookSignal;
 
 use crate::{AppState, Config, access::WireGuardNetwork, api, mcp, operations, presence};
 use operations::auto_deploy::AutoDeployWake;
+use orbit_extension::task_publication::{TaskPublicationHook, TaskPublished};
 use orbit_gateway_projects::github::actions::observe::ActionsObserver;
+
+/// Hands a committed task publication to the Actions observer as a refresh of the published head. Never blocks.
+struct PublicationHint(Arc<ActionsObserver>);
+
+impl TaskPublicationHook for PublicationHint {
+    fn published(&self, publication: TaskPublished) {
+        self.0
+            .refresh(publication.repository_id, Some(publication.head.as_str()));
+    }
+}
 
 /// The settings passed into Laravel's environment. laravel-rust
 /// also reads Laravel's names (`DB_*`, `LOG_CHANNEL`, `QUEUE_CONNECTION`) with its own allowed
@@ -60,6 +71,11 @@ pub fn configure(listen: &str, env: Env, database: ConnectionConfig) -> Applicat
             services.singleton(|_| async { Ok(AutoDeployWake::default()) });
             // The Actions observer; webhook and publication hints ask it for a refresh.
             services.singleton(|_| async { Ok(ActionsObserver::default()) });
+            // A committed task publication asks the observer to refresh the published head.
+            services.singleton_as(|app| async move {
+                let observer = app.resolve::<ActionsObserver>().await?;
+                Ok(Arc::new(PublicationHint(observer)) as Arc<dyn TaskPublicationHook>)
+            });
             services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
             services.singleton(|_| async {
                 Ok(orbit_gateway_projects::github::scaleset::MacosScaleSetHub::default())
@@ -618,6 +634,61 @@ mod tests {
     use laravel_database::db::migrations::MigrationsInternals as _;
 
     use super::*;
+
+    /// The Gateway connects Tasks' publication hook to the Actions observer: a committed publication asks for exactly
+    /// its repository and head, also while the first full scan is still under way (`state=current` with no complete
+    /// reconciliation yet), and leaves the source's scan state alone. The clock is the database's own; nothing sleeps.
+    #[laravel::test(app = testing)]
+    async fn a_publication_hint_refreshes_its_head_while_the_first_scan_is_incomplete() {
+        use orbit_gateway_core::db::actions::{self as store, Cursor, Discovery, Progress};
+        use orbit_gateway_projects::github::actions::observe::ORBIT;
+        use orbit_proto::instance_check::Commit;
+
+        const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
+        const OTHER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+        let now = chrono::DateTime::from_timestamp(1_797_465_600, 0).unwrap();
+        // Startup: the scan read some pages and has not completed a reconciliation.
+        store::add_source(ORBIT.repository_id, ORBIT.installation_id, now)
+            .await
+            .unwrap();
+        let cursor = Cursor {
+            since: now - chrono::TimeDelta::hours(24),
+            page: 4,
+            total: 900,
+            newest_run: 77,
+        };
+        let progress = Progress {
+            reconciled_at: None,
+            discovery: Discovery::At(cursor),
+        };
+        store::record(ORBIT.repository_id, &[], &progress, now)
+            .await
+            .unwrap();
+        let before = store::source(ORBIT.repository_id).await.unwrap().unwrap();
+        assert_eq!(before.state, store::SourceState::Current);
+        assert_eq!(before.last_reconciled_at, None);
+
+        let hook = laravel::resolve::<dyn TaskPublicationHook>().await.unwrap();
+        let observer = laravel::resolve::<ActionsObserver>().await.unwrap();
+        let published = |repository_id, head: &str| TaskPublished {
+            task: 145,
+            repository_id,
+            pull_request: 312,
+            head: Commit::parse(head).unwrap(),
+        };
+        hook.published(published(ORBIT.repository_id, HEAD));
+
+        assert!(observer.wants(ORBIT.repository_id, HEAD));
+        assert!(!observer.wants(ORBIT.repository_id, OTHER));
+        // A repository the Hub does not observe is ignored.
+        hook.published(published(42, OTHER));
+        assert!(!observer.wants(42, OTHER));
+        // The hint changed nothing the full scan owns.
+        assert_eq!(
+            store::source(ORBIT.repository_id).await.unwrap().unwrap(),
+            before
+        );
+    }
 
     #[test]
     fn gateway_log_channels_exclude_nats_wire_traces() {

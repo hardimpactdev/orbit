@@ -41,6 +41,7 @@ pub mod ci_places;
 pub mod task_groups;
 pub mod task_insights;
 pub mod task_merge;
+pub mod task_publication;
 use serde_json::{Map, Value, json};
 
 pub use host::{
@@ -48,9 +49,9 @@ pub use host::{
     DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort,
     DockerProcess, DockerRestart, DockerVolume, GitHubContentsAccess, GitHubQueueAccess,
     GitHubRunner, Host, HostLock, HostResult, InstanceFacts, MacRunner, NodeFacts, OperationFacts,
-    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, RestrictedClone,
-    ReviewedPullRequest, RouteCreate, RouteFacts, RoutePublication, RouteTarget, Secret,
-    StartProcess, TaskPullRequest, Transactions,
+    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
+    PublishedPullRequest, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
+    RoutePublication, RouteTarget, Secret, StartProcess, TaskPullRequest, Transactions,
 };
 pub use rotation::{EncryptedColumn, EncryptedTable, KeyRotationError};
 #[cfg(feature = "testing")]
