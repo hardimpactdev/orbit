@@ -515,6 +515,46 @@ pub(crate) async fn request_start(task: i64, now: DateTime<Utc>) -> Result<()> {
     Ok(())
 }
 
+/// Records that a step of the task waits for its task instance to be woken, keeping the first request's time.
+pub(crate) async fn request_wake(task: i64, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE task_instances SET wake_requested_at = COALESCE(wake_requested_at, ?2) WHERE task_id = ?1")?
+        .bind(task)
+        .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Whether a step of the task waits for its task instance to be woken.
+pub(crate) async fn wake_requested(task: i64) -> Result<bool> {
+    Ok(
+        sql("SELECT wake_requested_at IS NOT NULL FROM task_instances WHERE task_id = ?1")?
+            .bind(task)
+            .scalar::<bool>()
+            .await?
+            .unwrap_or(false),
+    )
+}
+
+/// The wake ended: its waiting steps resume or are flagged.
+pub(crate) async fn clear_wake(task: i64) -> Result<()> {
+    sql("UPDATE task_instances SET wake_requested_at = NULL WHERE task_id = ?1")?
+        .bind(task)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// The tasks whose steps wait for a wake, for the Gateway's start.
+pub(crate) async fn requested_wakes() -> Result<Vec<i64>> {
+    sql("SELECT task_id FROM task_instances WHERE wake_requested_at IS NOT NULL ORDER BY task_id")?
+        .select()
+        .await?
+        .iter()
+        .map(|r| r.try_get(0).map_err(Error::from))
+        .collect()
+}
+
 /// Records that a requested start waits, keeping the first time it began to wait.
 pub(crate) async fn wait(
     task: i64,

@@ -353,18 +353,22 @@ async fn sleep_rollback(state: &AppState, id: i64, rollback: &Value) -> JobResul
     Err(error)
 }
 
-/// instance.wake: resumes or boots the container, writes its `instance.env`, and waits for the web. The Gateway
-/// records it awake after pending Conn revocations have completed.
-pub async fn wake(state: AppState, id: i64) -> JobResult {
+/// instance.wake: resumes or boots the container, writes its `instance.env`, and waits for the web. With `conn`, for a
+/// task step that talks to the Instance's Conn Server next, the wake also waits until that server answers
+/// (`conn.unready` when it does not). The Gateway records it awake after pending Conn revocations have completed.
+pub async fn wake(state: AppState, id: i64, conn: bool) -> JobResult {
     let i = load(id).await?;
     require_online(&state, &i.node).await?;
-    let params = wake_params(
+    let mut params = wake_params(
         &i,
         &state.domain_suffix,
         READY_SECONDS,
         i.address.as_deref(),
     )
     .await?;
+    if conn {
+        params["conn"] = json!(true);
+    }
     let out = send_action(&state, &i.node, action::INSTANCE_WAKE, params).await?;
     record_awake(&state, &i).await?;
     Ok(json!({"instance_id": id, "power": power::AWAKE, "wake": out}))

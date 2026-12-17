@@ -28,6 +28,7 @@ mod relay;
 mod runner;
 mod store;
 mod tasks;
+mod wake;
 mod workflow;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
@@ -509,6 +510,11 @@ mod tests {
 
     /// An in-memory database with the extension's tables and the Project columns it reads.
     pub(crate) fn app() -> Application {
+        app_with(|_| {})
+    }
+
+    /// [`app`] with the test's own `services` bound too, such as a Host.
+    pub(crate) fn app_with(services: fn(&mut laravel::container::Registrar)) -> Application {
         let mut migrations = test_migrations();
         migrations.add(Tasks.migrations());
         Application::configure()
@@ -521,6 +527,7 @@ mod tests {
             })
             .with_migrations(migrations)
             .with_services(orbit_extension::testing::register)
+            .with_services(services)
             .refresh_database()
             .create()
     }
