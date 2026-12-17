@@ -1,4 +1,4 @@
-//! Dynamic Linux task placement, atomic shared capacity accounting, durable Linux FIFO waiting
+//! Dynamic Linux task placement, atomic task-slot accounting (task Instances only), durable Linux FIFO waiting
 //! queue (no head-of-line blocking), concurrent last-slot races, and all post-commit event-driven
 //! wakeups (zero timers).
 
@@ -162,6 +162,7 @@ async fn add_default(project: i64, node: &str) -> i64 {
     i.id
 }
 
+/// An awake, active feature Instance of the default on `node`: never counted against `task_slots`.
 async fn add_active_feature(project: i64, default_id: i64, node: &str, name: &str) -> i64 {
     let now = Utc::now();
     let i = idb::insert(
@@ -184,6 +185,13 @@ async fn add_active_feature(project: i64, default_id: i64, node: &str, name: &st
         .await
         .unwrap();
     i.id
+}
+
+/// An awake, active task Instance of the default on `node`: a restricted copy, which holds one of its `task_slots`.
+async fn add_active_task_copy(project: i64, default_id: i64, node: &str, name: &str) -> i64 {
+    let id = add_active_feature(project, default_id, node, name).await;
+    idb::restrict_guest(id).await.unwrap();
+    id
 }
 
 async fn enable_replica(s: &TestState, default_id: i64, destination: &str) -> Value {
@@ -299,10 +307,10 @@ async fn linux_task_fail_fast_no_eligible_node_and_remote_replica_placement(app:
     assert_eq!(shown["status"], "todo");
     assert_eq!(shown["start_waiting"], Value::Null, "never queued");
 
-    // Opt in beast (slots=1) and shark (slots=1), fill beast with 1 feature copy -> task places onto shark!
+    // Opt in beast (slots=1) and shark (slots=1), fill beast with 1 task copy -> task places onto shark!
     patch_task_settings(&s, "beast", json!(true), json!(1)).await;
     patch_task_settings(&s, "shark", json!(true), json!(1)).await;
-    add_active_feature(project, default_id, "beast", "feat-1").await;
+    add_active_task_copy(project, default_id, "beast", "held-1").await;
 
     let t_remote = todo_task(&s, project).await;
     let (st, body) = call(&s, Method::POST, &format!("{T}/{t_remote}/start"), None).await;
@@ -361,8 +369,8 @@ async fn linux_task_fifo_no_head_of_line_blocking_and_preserved_queued_at(app: A
 
     patch_task_settings(&s, "beast", json!(true), json!(1)).await;
     patch_task_settings(&s, "shark", json!(true), json!(1)).await;
-    let beast_holder = add_active_feature(proj_a, def_a, "beast", "feat-beast").await;
-    let shark_holder = add_active_feature(proj_b, def_b, "shark", "feat-shark").await;
+    let beast_holder = add_active_task_copy(proj_a, def_a, "beast", "held-beast").await;
+    let shark_holder = add_active_task_copy(proj_b, def_b, "shark", "held-shark").await;
 
     // Queue Task A (Project A), Task B (Project B), and Task C (Project A, to cancel while waiting).
     let task_a = todo_task(&s, proj_a).await;
@@ -432,7 +440,7 @@ async fn linux_task_fifo_no_head_of_line_blocking_and_preserved_queued_at(app: A
 
 /// Concurrent last-slot races: two concurrent `task:start` calls racing for the last slot admit
 /// exactly one and queue the other FIFO; a feature `instance:create` racing `task:start` for the
-/// last slot never overbooks past `task_slots`.
+/// last slot never takes it, because a feature Instance never counts against `task_slots`.
 #[laravel::test(app = linux_app)]
 async fn linux_task_concurrent_race_for_last_slot_admits_one_and_queues_second(app: Application) {
     let (s, project) = ready(&app).await;
@@ -488,7 +496,7 @@ async fn linux_task_concurrent_race_for_last_slot_admits_one_and_queues_second(a
     );
 
     assert_eq!(
-        idb::awake_dev_copy_count("beast").await.unwrap(),
+        idb::awake_task_copy_count("beast").await.unwrap(),
         1,
         "never overbooked past 1 slot"
     );
@@ -515,7 +523,7 @@ async fn linux_task_concurrent_race_for_last_slot_admits_one_and_queues_second(a
     settle_linux_wakeups().await;
 
     // 2. Feature `instance:create` + `task:start` racing for the single slot on `beast` (`task_slots = 1`).
-    // Feature create is never blocked by `task_slots`, while `task:start` never admits if count >= 1.
+    // A feature create is never blocked by `task_slots` and never takes the slot, so the task always admits.
     let t3 = todo_task(&s, project).await;
     let path3 = format!("{T}/{t3}/start");
     let ((fst, fbody), (tst, tbody)) = tokio::join!(
@@ -530,31 +538,75 @@ async fn linux_task_concurrent_race_for_last_slot_admits_one_and_queues_second(a
     assert_eq!(fst, StatusCode::ACCEPTED, "{fbody}");
     assert_eq!(tst, StatusCode::ACCEPTED, "{tbody}");
     finished(&s, fbody["data"]["id"].as_str().unwrap()).await;
-    let mut copy3 = None;
-    for _ in 0..200 {
-        if let Some(copy) = task_copy(project, &t3).await {
-            copy3 = Some(copy);
-            break;
-        }
-        if show(&s, &t3).await["start_waiting"]["code"] == INSTANCE_TASK_CAPACITY_REACHED {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
+    let copy = wait_task_copy(project, &t3).await;
+    let created = wait_create_for(&s, copy.id).await;
+    assert_eq!(created["status"], "succeeded", "{created}");
+    assert_eq!(copy.source_instance_id, Some(default_id));
+    assert_eq!(copy.node, "beast");
+    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+    assert_eq!(show(&s, &t3).await["start_waiting"], Value::Null);
+}
 
-    if let Some(copy) = copy3 {
-        let created = wait_create_for(&s, copy.id).await;
-        assert_eq!(created["status"], "succeeded", "{created}");
-        assert_eq!(idb::awake_dev_copy_count("beast").await.unwrap(), 2);
-        assert_eq!(copy.source_instance_id, Some(default_id));
-    } else {
-        lifecycle_done(&app, &tbody["data"], "tasks.provision").await;
-        assert_eq!(idb::awake_dev_copy_count("beast").await.unwrap(), 1);
-        assert_eq!(
-            show(&s, &t3).await["start_waiting"]["code"],
-            INSTANCE_TASK_CAPACITY_REACHED
-        );
+/// `task_slots` counts awake task Instances only: a node at its limit of task Instances queues the next start with no
+/// feature Instance on it; creating, waking or sleeping feature Instances never unblocks the waiter; sleeping the task
+/// Instance frees its slot and admits the waiter onto the node though feature Instances there outnumber its slots.
+#[laravel::test(app = linux_app)]
+async fn linux_task_slots_count_task_instances_never_feature_instances(app: Application) {
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    let default_id = add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+
+    // 1. One task Instance and no feature Instance fill `beast` (1/1): the next start queues.
+    let held = add_active_task_copy(project, default_id, "beast", "held-only-task").await;
+    let waiter = todo_task(&s, project).await;
+    let op = begin_start(&app, &s, &waiter).await;
+    assert_eq!(
+        op.result.as_ref().unwrap()["waiting"]["code"],
+        INSTANCE_TASK_CAPACITY_REACHED
+    );
+    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+
+    // 2. Feature Instances created, put to sleep and woken never unblock the waiter or change the count.
+    let mut features = Vec::new();
+    for name in ["feat-a", "feat-b"] {
+        features.push(add_active_feature(project, default_id, "beast", name).await);
     }
+    let (st, body) = call(
+        &s,
+        Method::POST,
+        "/api/v1/instances",
+        Some(json!({"project": "shop", "node": "beast", "name": "feat-c"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    idb::set_power(features[0], idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    idb::set_power(features[0], idb::power::AWAKE, Utc::now())
+        .await
+        .unwrap();
+    settle_linux_wakeups().await;
+    assert!(task_copy(project, &waiter).await.is_none());
+    assert_eq!(
+        show(&s, &waiter).await["start_waiting"]["code"],
+        INSTANCE_TASK_CAPACITY_REACHED
+    );
+    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+
+    // 3. Sleeping the task Instance frees its slot: the waiter admits onto `beast`, where three awake feature
+    // Instances outnumber its one slot.
+    idb::set_power(held, idb::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    settle_linux_wakeups().await;
+    let copy = wait_task_copy(project, &waiter).await;
+    assert_eq!(copy.node, "beast");
+    let created = wait_create_for(&s, copy.id).await;
+    assert_eq!(created["status"], "succeeded", "{created}");
+    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
 }
 
 /// Verifies every event-driven Linux FIFO wakeup (zero timers):
@@ -589,9 +641,9 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
     }
     let default_id = add_default(project, "beast").await;
 
-    // Opt in beast with 1 slot and fill it with a feature copy.
+    // Opt in beast with 1 slot and fill it with a task copy.
     patch_task_settings(&s, "beast", json!(true), json!(1)).await;
-    let feat1 = add_active_feature(project, default_id, "beast", "feat-1").await;
+    let held1 = add_active_task_copy(project, default_id, "beast", "held-1").await;
 
     // Wakeup 1: Destroy commit (post-`idb::delete` via `DELETE /instances/{id}`).
     let t_destroy = todo_task(&s, project).await;
@@ -603,7 +655,7 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
     let (st, body) = call(
         &s,
         Method::DELETE,
-        &format!("/api/v1/instances/{feat1}"),
+        &format!("/api/v1/instances/{held1}"),
         None,
     )
     .await;
@@ -789,7 +841,7 @@ async fn linux_task_failed_destroy_keeps_slot_while_destroying_and_wakes_on_fail
     add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
     let default_id = add_default(project, "beast").await;
     patch_task_settings(&s, "beast", json!(true), json!(1)).await;
-    let feat = add_active_feature(project, default_id, "beast", "feat-destroy-fail").await;
+    let held = add_active_task_copy(project, default_id, "beast", "held-destroy-fail").await;
 
     let t_wait = todo_task(&s, project).await;
     let wait_op = begin_start(&app, &s, &t_wait).await;
@@ -804,7 +856,7 @@ async fn linux_task_failed_destroy_keeps_slot_while_destroying_and_wakes_on_fail
     let (st, body) = call(
         &s,
         Method::DELETE,
-        &format!("/api/v1/instances/{feat}"),
+        &format!("/api/v1/instances/{held}"),
         None,
     )
     .await;
@@ -812,11 +864,11 @@ async fn linux_task_failed_destroy_keeps_slot_while_destroying_and_wakes_on_fail
     agent.wait_for_held_receipt().await;
 
     assert_eq!(
-        idb::get(feat).await.unwrap().unwrap().status,
+        idb::get(held).await.unwrap().unwrap().status,
         idb::status::DESTROYING
     );
     assert_eq!(
-        idb::awake_dev_copy_count("beast").await.unwrap(),
+        idb::awake_task_copy_count("beast").await.unwrap(),
         1,
         "destroying copy stays counted until deletion commits or fails"
     );
@@ -832,7 +884,7 @@ async fn linux_task_failed_destroy_keeps_slot_while_destroying_and_wakes_on_fail
     let destroy_done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(destroy_done["status"], "failed", "{destroy_done}");
     assert_eq!(
-        idb::get(feat).await.unwrap().unwrap().status,
+        idb::get(held).await.unwrap().unwrap().status,
         idb::status::FAILED
     );
 
@@ -890,8 +942,8 @@ async fn linux_task_retrying_failed_pinned_copy_enforces_task_slots_and_keeps_pi
 
     // Opt in `shark` with free capacity AND fill `beast`'s 1/1 slot with another copy.
     patch_task_settings(&s, "shark", json!(true), json!(2)).await;
-    let holder = add_active_feature(project, default_id, "beast", "feat-occupy-beast").await;
-    assert_eq!(idb::awake_dev_copy_count("beast").await.unwrap(), 1);
+    let holder = add_active_task_copy(project, default_id, "beast", "held-occupy-beast").await;
+    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
 
     // Retrying `t_pinned` MUST respect `beast`'s 1/1 ceiling (`429 instance.task_capacity_reached`),
     // stay pinned to `beast`, and NOT migrate onto `shark` or transition `pinned_copy` to `creating`.
@@ -904,8 +956,8 @@ async fn linux_task_retrying_failed_pinned_copy_enforces_task_slots_and_keeps_pi
     let still_pinned = idb::get(pinned_copy.id).await.unwrap().unwrap();
     assert_eq!(still_pinned.node, "beast");
     assert_eq!(still_pinned.status, idb::status::FAILED);
-    assert_eq!(idb::awake_dev_copy_count("beast").await.unwrap(), 1);
-    assert_eq!(idb::awake_dev_copy_count("shark").await.unwrap(), 0);
+    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+    assert_eq!(idb::awake_task_copy_count("shark").await.unwrap(), 0);
 
     // Free `beast`'s slot -> `t_pinned` wakes, retries the exact pinned Instance on `beast`, and succeeds.
     idb::set_power(holder, idb::power::ASLEEP, Utc::now())
@@ -918,8 +970,8 @@ async fn linux_task_retrying_failed_pinned_copy_enforces_task_slots_and_keeps_pi
     let active = idb::get(pinned_copy.id).await.unwrap().unwrap();
     assert_eq!(active.node, "beast");
     assert_eq!(active.status, idb::status::ACTIVE);
-    assert_eq!(idb::awake_dev_copy_count("beast").await.unwrap(), 1);
-    assert_eq!(idb::awake_dev_copy_count("shark").await.unwrap(), 0);
+    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+    assert_eq!(idb::awake_task_copy_count("shark").await.unwrap(), 0);
 }
 
 /// Strict FIFO without queue jumping or cross-project HOL blocking: while an older Project A task
@@ -954,7 +1006,7 @@ async fn linux_task_strict_fifo_prevents_queue_jumping_without_hol_blocking(app:
 
     patch_task_settings(&s, "beast", json!(true), json!(1)).await;
     patch_task_settings(&s, "shark", json!(true), json!(1)).await;
-    let beast_holder = add_active_feature(proj_a, def_a, "beast", "feat-beast").await;
+    let beast_holder = add_active_task_copy(proj_a, def_a, "beast", "held-beast").await;
 
     // 1. Queue older waiter `t_a1` for Project A on full Beast.
     let t_a1 = todo_task(&s, proj_a).await;
@@ -1024,7 +1076,7 @@ async fn linux_task_resumed_from_seed_wait_into_capacity_wait_wakes_cleanly(app:
     add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
     let default_id = add_default(project, "beast").await;
     patch_task_settings(&s, "beast", json!(true), json!(1)).await;
-    let holder = add_active_feature(project, default_id, "beast", "feat-seed-hold").await;
+    let holder = add_active_task_copy(project, default_id, "beast", "held-seed-hold").await;
 
     // 1. Default is deploying while Beast is full -> `t_seed` parks on `default_seed_in_flight`.
     let mut deploy1 = crate::operations::record(
@@ -1134,7 +1186,7 @@ async fn linux_task_wakes_on_replica_opt_out_fallback_and_instance_transfer(app:
     // 1. `beast` is unconfigured (`task_instances = None`), `shark` is opted in with 1/1 full:
     //    explicit opt-in mode applies because `shark` is opted in, so `t_fallback` waits.
     patch_task_settings(&s, "shark", json!(true), json!(1)).await;
-    let shark_holder = add_active_feature(project, default_id, "shark", "feat-shark-full").await;
+    let shark_holder = add_active_task_copy(project, default_id, "shark", "held-shark-full").await;
     let t_fallback = todo_task(&s, project).await;
     let op = begin_start(&app, &s, &t_fallback).await;
     assert_eq!(

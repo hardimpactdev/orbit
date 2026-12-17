@@ -63,8 +63,8 @@ pub struct NodeFacts {
     /// Whether this Linux `app-dev` node is opted into running Orbit task Instances (`true` = eligible, `false` =
     /// disabled, `None` = unset).
     pub task_instances: Option<bool>,
-    /// Maximum number of awake or creating non-default development Instances allowed before new Linux task Instances
-    /// stop admitting onto this node (`None` = unset).
+    /// Maximum number of awake or creating task Instances on this node before new Linux task Instances stop admitting
+    /// onto it (`None` = unset). Feature Instances and defaults never count.
     pub task_slots: Option<u16>,
 }
 

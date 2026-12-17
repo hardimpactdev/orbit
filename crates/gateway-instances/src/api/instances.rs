@@ -636,7 +636,7 @@ async fn select_linux_task_placement(
             nested_ready(state, &node)?;
         }
         if let Some(cap) = node.settings.task_slots {
-            let occupied = idb::awake_dev_copy_count(&node.name).await?;
+            let occupied = idb::awake_task_copy_count(&node.name).await?;
             if occupied >= usize::from(cap) {
                 return Err(ApiError::new(
                     axum::http::StatusCode::TOO_MANY_REQUESTS,
@@ -693,7 +693,7 @@ async fn select_linux_task_placement(
             {
                 continue;
             }
-            let occupied = idb::awake_dev_copy_count(&node.name).await?;
+            let occupied = idb::awake_task_copy_count(&node.name).await?;
             if occupied >= usize::from(cap) {
                 continue;
             }
@@ -738,7 +738,7 @@ async fn select_linux_task_placement(
     Ok((placed, selected, seed, nested))
 }
 
-/// Enforces live readiness and shared `task_slots` capacity on the pinned node before retrying a
+/// Enforces live readiness and `task_slots` capacity (awake task Instances) on the pinned node before retrying a
 /// `failed` restricted Linux copy (`status::FAILED -> status::CREATING`). A copy already in
 /// `creating` or `active` already holds its slot and replays without calling this.
 async fn enforce_pinned_linux_task_capacity(
@@ -767,7 +767,7 @@ async fn enforce_pinned_linux_task_capacity(
         ));
     }
     if let Some(cap) = node.settings.task_slots {
-        let occupied = idb::awake_dev_copy_count(&node.name).await?;
+        let occupied = idb::awake_task_copy_count(&node.name).await?;
         if occupied >= usize::from(cap) {
             return Err(ApiError::new(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
