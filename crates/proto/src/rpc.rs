@@ -389,13 +389,6 @@ pub struct TaskTurnModel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ModelOption {
-    Text(String),
-    Enabled(bool),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskTurnReply {
     pub thread_id: String,
     pub run_id: String,

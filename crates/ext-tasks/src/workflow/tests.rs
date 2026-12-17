@@ -1256,7 +1256,7 @@ async fn freeze(task: i64, agent: i64, request: Uuid) -> TaskTurnTarget {
         .0
 }
 
-async fn settle(agent: i64, request: Uuid, state: crate::roles::TurnState) {
+async fn settle_turn(agent: i64, request: Uuid, state: crate::roles::TurnState) {
     crate::roles::settle(agent, request, state).await.unwrap();
 }
 
@@ -1359,7 +1359,7 @@ async fn a_change_after_turn_one_reconfigures_only_the_next_request(_app: Applic
         TaskTurnTarget::New { .. }
     ));
     accept_thread(agent, "thread-1").await;
-    settle(agent, first, Accepted).await;
+    settle_turn(agent, first, Accepted).await;
     // Unchanged: the thread keeps running as it is.
     assert_eq!(
         freeze(id, agent, Uuid::new_v4()).await,
@@ -1381,7 +1381,7 @@ async fn a_change_after_turn_one_reconfigures_only_the_next_request(_app: Applic
     // The Station refuses the attempt; a new choice corrects the same request, which configures again.
     let request = Uuid::new_v4();
     assert_eq!(freeze(id, agent, request).await, sol);
-    settle(agent, request, Refused).await;
+    settle_turn(agent, request, Refused).await;
     set_role(
         id,
         Role::Implementer,
@@ -1393,7 +1393,7 @@ async fn a_change_after_turn_one_reconfigures_only_the_next_request(_app: Applic
         model: turn_model("codex-work", "gpt-6.2-astra", Some("high")),
     };
     assert_eq!(freeze(id, agent, request).await, astra);
-    settle(agent, request, Accepted).await;
+    settle_turn(agent, request, Accepted).await;
 
     // A later change does not rewrite the accepted request: its replay is the identical request.
     set_role(
@@ -1490,7 +1490,7 @@ async fn a_request_id_is_scoped_to_its_agent(_app: Application) {
     assert!(
         matches!(freeze(first, a, shared).await, TaskTurnTarget::New { model, .. } if model.model == "gpt-first")
     );
-    settle(a, shared, crate::roles::TurnState::Accepted).await;
+    settle_turn(a, shared, crate::roles::TurnState::Accepted).await;
     assert_eq!(
         freeze(second, b, shared).await,
         TaskTurnTarget::New {
