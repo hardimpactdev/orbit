@@ -229,3 +229,8 @@ export interface PullRequestListLine {
   chainKey: string;
   stack: StackSummary | null;
 }
+
+export type BreakdownState =
+  | { kind: "loading" }
+  | { kind: "ready"; data: ChangeBreakdown | null }
+  | { kind: "error"; message: string };
