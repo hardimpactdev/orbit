@@ -4,6 +4,7 @@ sequenceDiagram
   %% not built yet: every approved task publishes its ready pull request at once (no `pr_mode`, no `review_before_pr`); today a task in the default `review_before_pr` mode reaches `waiting_for_review` without a pull request, and `task:complete` opens the pull request and destroys the Instance in the same Operation
   %% not built yet: `task:request-changes` (see `task/request-changes`) acts only on today's `review_before_pr` hold, shown below as an optional step before publication; it leaves with `pr_mode` when every approval publishes at once
   %% not built yet: completion on merge and cancellation on a pull request closed without merging; today the merged webhook only records `merged_at` (and only while Factory is on), a closed unmerged pull request is ignored, and the task stays `waiting_for_review` until someone calls `task:complete` or `task:cancel`
+  %% not built yet: a merge found at the end of the merge step and at Gateway start as well as by the webhook, whatever the merged head (see `task/publish-and-merge`), and `task:complete` with `pull_request` for work merged through another pull request (see `task/complete`)
   %% not built yet: removing the unused `failed` status, so `completed` and `cancelled` are a task's only ends; today `failed` is still a stored status in the `Task` schema and the `status` filter of `task:list`, though no step moves a task to it
   %% not built yet: folding the `factory` extension into `tasks`, so the tasks extension owns every reaction to its own open pull request, with `auto_merge` and `maintenance` kept as separate per-Project settings (see `task/publish-and-merge`)
   %% not built yet: `task:cancel` closes an open pull request on GitHub (see `task/cancel`); today it leaves the pull request open
@@ -173,7 +174,9 @@ sequenceDiagram
   %%> - during a round the task shows `running`, then `reviewing`, and returns to `waiting_for_review` once the new commit is pushed; the pull request stays open
   %%> - after three red CI rounds in a row the task needs attention with reason `ci_failed` instead of starting a fourth
   alt pull request merged
-    GH-)G: pull_request closed · merged<br/>merged_at
+    GH-)G: pull_request closed · merged<br/>webhook · end of the merge step · Gateway start
+    %%> What it does:
+    %%> - whoever merged it and whatever its merged head: the merge ends the task without `task:complete`, and nothing is published; a webhook that never arrived is found when Orbit's merge step ends or the Gateway starts (see `task/publish-and-merge`)
     G->>I: Destroy the task Instance and model guard<br/>instance.destroy · a parked Instance is not woken
     %%> What it does:
     %%> - core's destroy wakes a parked Instance only to run the Project's teardown steps (see `task/park-and-wake`)
@@ -184,6 +187,14 @@ sequenceDiagram
     GH-)G: pull_request closed · not merged
     G->>I: Destroy the task Instance and model guard<br/>instance.destroy
     G->>D: Mark cancelled<br/>ended_at · reservation and slot released
+  else work merged through another pull request
+    C->>G: task:complete with pull_request<br/>any open status from running · see task/complete
+    %%> Checks:
+    %%> - the named pull request merged into the default branch and holds the newest commit the task has a receipt for; the task has no open pull request of its own (`409 tasks.merge_unrelated`, `409 tasks.not_merged`, `409 tasks.pull_request_open`)
+    G->>I: Destroy the task Instance and model guard<br/>instance.destroy · no publication
+    G->>D: Mark completed<br/>merged_at · pull_request merged by the operator · completed subtasks kept
+    %%> What it does:
+    %%> - for a task stuck mid-run, such as an agent turn interrupted outside Orbit, whose branch was published and merged by hand; nothing in its history is discarded
   else task:cancel at any status before an end
     C->>G: task:cancel<br/>tasks.cancel · see task/cancel
     G->>GH: Close any open pull request<br/>withdrawn from the merge queue
@@ -192,4 +203,4 @@ sequenceDiagram
   end
   %%> Result:
   %%> - `completed` and `cancelled` are the only ends: the task's history (subtasks, receipts, agents and usage) stays readable with `task:show` and `task:agent:list`
-  %%> - `task:complete` is not how a task ends; after a merge it retries a cleanup that did not finish, and when the merged webhook never arrived it reads the pull request from GitHub (see `task/complete`)
+  %%> - `task:complete` is not how a task ends; after a merge it retries a cleanup that did not finish, and when the merged webhook never arrived it reads the pull request from GitHub (see `task/complete`); it never publishes a task whose pull request merged; with `pull_request` it ends a task whose work merged through another pull request, under the guard above

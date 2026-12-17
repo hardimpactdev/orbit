@@ -2,7 +2,8 @@ sequenceDiagram
   %% command: task:start
   %% kind: tasks.provision
   %% deviation: a start refused only because the Project's default is refreshing its seed waits on the task record and resumes on the default's next successful create or deploy, instead of failing for the caller to retry
-  %% not built yet: `task:start` on a `waiting_for_review` task flagged `needs_attention` `publish_failed` retries the publication; today `task:start` refuses it `409 tasks.not_ready`, and the flag's message points to `task:complete`
+  %% not built yet: `task:start` on a `waiting_for_review` task flagged `needs_attention` `publish_failed` retries the publication; today `task:start` refuses it `409 tasks.not_ready` "Start a task in todo." (`crates/ext-tasks/src/lifecycle.rs:106`, which admits a `waiting_for_review` task only when it is flagged `wake_failed`), and the flag's message points to `task:complete` (`crates/ext-tasks/src/workflow.rs:2052`); `docs/api/task/start.mdx` describes the retry as built since 3c83bb5c (2026-12-12) without marking it as being built
+  %% not built yet: the three cases of the retry below (merged meanwhile, branch already has the commit, branch moved); they follow the publication-only retry of `task:resolve-conflicts` on task #119's branch, and both use one check of the live branch and pull request
   %% not built yet: stage 3 builds the macOS runner code; `docs/flows/instance/create.mmd` (typed `vm_template`, the retryable `instance.vm_limit_reached`), `docs/flows/instance/destroy.mmd` (VMPal delete) and `docs/flows/node/update.mmd` (`max_concurrent_vms` validation and the wake signal) now define the core and agent contracts it implements
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -55,18 +56,38 @@ sequenceDiagram
         %%> Errors:
         %%> - the retry fails with `409 tasks.instance_waking`; the wake's end publishes, or flags `wake_failed`; nothing is exported or pushed before the task instance is awake
       end
-      G->>GH: Retry the publication<br/>tasks.sync · tasks.publish · tasks.pr_ready · see task/publish-and-merge
-      %%> What it does:
-      %%> - the task keeps its Instance and approved commit; the retry exports the same commit, pushes it to the task's branch and opens or updates its pull request, under the task lock, as the first publication does
-      alt pull request ready
-        GH-->>G: Pull request<br/>number · url · head commit
+      G->>GH: Read the task's branch and pull request<br/>live head · state · merged
+      GH-->>G: branch head · pull request state
+      alt the pull request merged meanwhile
+        G->>D: End the task as merged<br/>tasks.complete · no publication · see task/publish-and-merge
+        G-->>C: Operation succeeded<br/>outcome merged
+        %%> What it does:
+        %%> - a merge always ends the task: nothing is pushed, whatever the approval or the recorded publication
+      else the branch already has the approved commit
+        G->>GH: Open or update the ready pull request only<br/>tasks.pr_ready · no export · no push
         G->>D: Record the publication<br/>pull_request · attention cleared
-        G-->>C: Operation succeeded
-      else publication fails again
-        GH--xG: Push or pull request refused
-        G->>D: Flag needs_attention<br/>publish_failed · Instance kept
-        G--xC: Operation failed<br/>tasks.publish_failed
+        G-->>C: Operation succeeded<br/>outcome already_published
+      else the branch is at the recorded publication, or has no pull request yet
+        G->>GH: Retry the publication<br/>tasks.sync · tasks.publish · tasks.pr_ready · see task/publish-and-merge
+        %%> What it does:
+        %%> - the task keeps its Instance and approved commit; the retry exports the same commit, pushes it to the task's branch and opens or updates its pull request, under the task lock, as the first publication does
+        alt pull request ready
+          GH-->>G: Pull request<br/>number · url · head commit
+          G->>D: Record the publication<br/>pull_request · attention cleared
+          G-->>C: Operation succeeded<br/>outcome published
+        else publication fails again
+          GH--xG: Push or pull request refused
+          G->>D: Flag needs_attention<br/>publish_failed · Instance kept
+          G--xC: Operation failed<br/>tasks.publish_failed
+        end
+      else the branch moved in another way
+        G--xC: Operation failed<br/>409 tasks.publication_moved
+        %%> Errors:
+        %%> - someone pushed to the task's branch (a repair by hand) and its head is neither the approved commit nor the recorded publication: Orbit never pushes over it, and the task stays `publish_failed`
+        %%> - the flag's message says so: "The task's branch moved to <sha> outside Orbit. Merge the pull request to complete the task, or cancel it."; the panel offers `cancel`, and `start` again once the branch is back
       end
+      %%> What it does:
+      %%> - while flagged, `task:show` offers `start` (retry the publication) and `cancel`; it offers `complete` only once the pull request has merged, and `task:complete` on an unmerged task is refused `409 tasks.not_merged` (see `task/complete`)
     else todo, or running or reviewing with its Instance
       G->>D: Reserve the task's Instance name and record the request<br/>task_instances · start_requested_at
       %%> What it does:
