@@ -381,6 +381,7 @@ async fn ws(
         context,
         gate: Some(SessionGate(handle)),
         engine: state.app.engine.clone(),
+        turn_hub: state.app.deps.turn_hub.clone(),
     };
     upgrade
         .max_message_size(crate::http::MAX_MESSAGE_BYTES)

@@ -2640,8 +2640,23 @@ async fn the_remote_poll_waits_for_fetching_and_client_activity() {
             .to_owned()
     };
     let head = || git(&fx.work, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert_eq!(hub::TICK, std::time::Duration::from_secs(2));
+    assert_eq!(hub::REMOTE_INTERVAL, std::time::Duration::from_secs(30));
+    assert_eq!(
+        hub::RemotePolicy {
+            fetch_interval: std::time::Duration::ZERO,
+            auto_pull: true,
+            background: true,
+        }
+        .poll_interval(),
+        hub::REMOTE_INTERVAL,
+        "production zero fetch interval keeps the 30s idle poll deadline"
+    );
     let (asks, mut asked) = tokio::sync::mpsc::unbounded_channel();
-    let vcs = VcsHub::new();
+    let vcs = VcsHub::with_poll_timings(
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_millis(20),
+    );
     vcs.set_policy(std::sync::Arc::new(AskedPolicy(asks)));
     let cwd = format!("{}/./", fx.cwd());
     let (sink, mut events) = tokio::sync::mpsc::channel(64);

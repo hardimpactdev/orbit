@@ -75,18 +75,13 @@ jobs:
           debug = false
           TOML
 
-      - name: Restore Cargo
+      - name: Rust cache
         if: ${{ !inputs.cold }}
-        id: cargo-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            conn/target
-          key: conn-native-v3-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('conn/Cargo.lock') }}
-          restore-keys: conn-native-v3-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
+          workspaces: conn -> target
+          shared-key: conn-core-v4
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Format
         run: cargo fmt --all -- --check
@@ -106,17 +101,6 @@ jobs:
           cargo --config "$RUNNER_TEMP/ci-cargo.toml" clippy --locked "${selection[@]}" --all-targets -- -D warnings
           cargo --config "$RUNNER_TEMP/ci-cargo.toml" test --locked "${selection[@]}" --no-run
           cargo --config "$RUNNER_TEMP/ci-cargo.toml" test --locked "${selection[@]}"
-
-      - name: Save Cargo on main
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && !inputs.cold && steps.cargo-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            conn/target
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
 
   macos:
     name: GPUI desktop (macos-arm64)
@@ -408,6 +392,26 @@ jobs:
           key: conn-gpui-macos27-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('conn/apps/gpui/Cargo.lock') }}
           restore-keys: conn-gpui-macos27-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.RUST_TOOLCHAIN }}-
 
+      - name: Reuse warm self-hosted check target
+        if: ${{ !inputs.cold && runner.environment == 'self-hosted' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          slot="$(printf '%s' "${RUNNER_NAME:-local}" | tr -cd 'A-Za-z0-9._-')"
+          [[ -n "$slot" ]] || slot="local"
+          cache_root="${HOME:?}/.cache/orbit-ci-pr-target/${slot}/conn-gpui"
+          mkdir -p "$cache_root"
+          chmod 700 "$cache_root"
+          # Keep runner disks bounded (16 GiB cap per slot).
+          size_kb="$(du -sk "$cache_root" 2>/dev/null | awk '{print $1+0}')"
+          if (( size_kb > 16777216 )); then
+            echo "Pruning oversized self-hosted check target ($((size_kb / 1024)) MiB): $cache_root"
+            rm -rf -- "$cache_root"
+            mkdir -p "$cache_root"
+            chmod 700 "$cache_root"
+          fi
+          echo "CARGO_TARGET_DIR=$cache_root" >> "$GITHUB_ENV"
+
       # Cargo runs from the GPUI workspace so conn/.cargo/config.toml (LIBSQLITE3_FLAGS without
       # Apple zone malloc) and conn/apps/gpui/rust-toolchain.toml apply. From the repository root,
       # --manifest-path would read neither and build with Orbit's toolchain.
@@ -415,10 +419,38 @@ jobs:
         working-directory: conn/apps/gpui
         env:
           CONN_GPUI_CEF_DIR: ${{ runner.environment == 'github-hosted' && format('{0}/conn-gpui-cef', runner.temp) || env.CONN_GPUI_CEF_DIR }}
+          RUNNER_ENV: ${{ runner.environment }}
         run: |
           set -euo pipefail
           [[ -n "${CONN_GPUI_CEF_DIR:-}" ]] || { echo "::error::CONN_GPUI_CEF_DIR must be set"; exit 1; }
+          if [[ "$RUNNER_ENV" != "github-hosted" ]]; then
+            cef_sha="$(awk '/platform: "macosarm64"/{found=1} found && /sha256:/{gsub(/[^0-9a-f]/,"",$2); print $2; exit}' crates/conn-web/src/archive.rs)"
+            if [[ "$cef_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              cef_store="${HOME:?}/.cache/orbit-ci-cef/${cef_sha}"
+              if [[ -f "$cef_store/.verified" && -d "$cef_store/Chromium Embedded Framework.framework" ]]; then
+                echo "Restoring verified pinned CEF runtime ($cef_sha) via APFS clone"
+                mkdir -p "$CONN_GPUI_CEF_DIR"
+                cp -cR "$cef_store"/. "$CONN_GPUI_CEF_DIR"/ 2>/dev/null || cp -R "$cef_store"/. "$CONN_GPUI_CEF_DIR"/
+                rm -f "$CONN_GPUI_CEF_DIR/.verified"
+                exit 0
+              fi
+            fi
+          fi
           cargo run --locked -p conn-web --example ensure_cef
+          if [[ "$RUNNER_ENV" != "github-hosted" && -n "${cef_sha:-}" && "$cef_sha" =~ ^[0-9a-f]{64}$ && -d "$CONN_GPUI_CEF_DIR/Chromium Embedded Framework.framework" ]]; then
+            cef_parent="${HOME:?}/.cache/orbit-ci-cef"
+            cef_store="${cef_parent}/${cef_sha}"
+            mkdir -p "$cef_parent"
+            if [[ ! -f "$cef_store/.verified" ]]; then
+              stage="$(mktemp -d "${cef_parent}/.stage.XXXXXXXX")"
+              if cp -cR "$CONN_GPUI_CEF_DIR"/. "$stage"/ 2>/dev/null || cp -R "$CONN_GPUI_CEF_DIR"/. "$stage"/; then
+                touch "$stage/.verified"
+                mv "$stage" "$cef_store" 2>/dev/null || rm -rf "$stage"
+              else
+                rm -rf "$stage"
+              fi
+            fi
+          fi
 
       - name: Run GPUI checks
         env:

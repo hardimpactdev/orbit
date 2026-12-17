@@ -284,6 +284,30 @@ pub(crate) fn server_frame_to_incoming(frame: ServerFrame) -> IncomingServerFram
             request_id: wire_id_to_ws(request_id),
             items: vec![StreamChunkItem::Turns(batch)],
         },
+        ServerFrame::SyncCatchup {
+            request_id,
+            thread_id,
+            next_turn_idx,
+            settled_turns,
+            live_snapshot,
+        } => {
+            let mut items = Vec::with_capacity(1 + live_snapshot.len());
+            if !settled_turns.is_empty() {
+                items.push(StreamChunkItem::Turns(conn_proto::TurnBatch {
+                    thread_id,
+                    sequence: i64::try_from(next_turn_idx).unwrap_or(i64::MAX),
+                    turns: settled_turns,
+                    has_more: false,
+                }));
+            }
+            for live in live_snapshot {
+                items.push(StreamChunkItem::Live(live));
+            }
+            IncomingServerFrame::V3Chunk {
+                request_id: wire_id_to_ws(request_id),
+                items,
+            }
+        }
         ServerFrame::AuthOk { .. } | ServerFrame::AuthErr { .. } | ServerFrame::BulkAck { .. } => {
             IncomingServerFrame::Other(FromServer::Pong)
         }

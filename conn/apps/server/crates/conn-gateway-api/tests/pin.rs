@@ -8,7 +8,7 @@ use conn_gateway_api::ops::{
     ConnProfileList, ConnProfileSettingsPatch, ConnProfileSettingsShow, OPERATION_IDS,
     OperationCancel, RealtimeAuth, RealtimeShow, UNSUPPORTED_OPERATION_IDS,
 };
-use conn_gateway_api::{AuthKind, DecodeError, GatewayOperation, Method, OPENAPI_SHA256, types};
+use conn_gateway_api::{AuthKind, DecodeError, GatewayOperation, Method, types};
 use orbit_gateway_operations::{
     ErrorCode, OperationStatus, Reply, conn_environment_session as session, conn_me,
     instance_wake as wake, operation_show as show,
@@ -102,7 +102,11 @@ fn digest_matches_orbits_document() {
         "docs/openapi.json changed: review it, pin it and regenerate \
          (dev/regenerate-gateway-api-pins.sh from the repository root)"
     );
-    assert_eq!(digest, OPENAPI_SHA256, "src/ was generated from the pin");
+    assert_eq!(
+        digest,
+        include_str!("openapi.sha256").trim(),
+        "src/ and tests/openapi.sha256 were generated from the pin"
+    );
 }
 
 #[test]

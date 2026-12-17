@@ -3,7 +3,7 @@ import tempfile
 import unittest
 
 import surfaces
-from plan import PROOF, Workspace, changed_paths, inline_test_spans, orbit_jobs, outputs, plan, run
+from plan import PROOF, Workspace, changed_paths, has_rust_doctests, inline_test_spans, orbit_jobs, outputs, plan, run
 
 NAMES = {
     "orbit-gateway": "crates/gateway",
@@ -71,13 +71,13 @@ class PlannerTests(unittest.TestCase):
             with self.subTest(changed=changed):
                 result = plan(workspace, None, changed)
                 self.assertEqual((result.packages, result.releases, result.nightly), ([], [], True))
-                self.assertEqual(orbit_jobs(result), {"rust"})
+                self.assertEqual(orbit_jobs(result), {"rust", "rust-clippy"})
                 self.assertFalse(result.outputs()["rust"])
         library = plan(workspace, None, {"crates/core-yaml/src/lib.rs"})
         self.assertTrue(library.nightly)
         self.assertTrue({"orbit-core-yaml", "orbit-agent"} <= set(library.packages))
         self.assertIn("orbit-agent", library.releases)
-        self.assertEqual(orbit_jobs(library), {"rust", "nats", "macos-agent"})
+        self.assertEqual(orbit_jobs(library), {"rust", "rust-clippy", "nats", "macos-agent"})
         mixed = plan(workspace, None, {"crates/core-yaml/src/bin/nightly/main.rs", "crates/macros/src/lib.rs"})
         self.assertTrue(mixed.nightly)
         self.assertNotIn("orbit-core-yaml", mixed.packages)
@@ -243,11 +243,33 @@ class PlannerTests(unittest.TestCase):
         orbit = plan(self.workspace, None, {"docs/start.mdx"})
         conn = surfaces.Selection(conn_docs=True)
         first = outputs(orbit, conn)
-        self.assertEqual(first["selected"], '["conn-checks","docs"]')
+        self.assertEqual(first["selected"], '["conn-checks","docs","lint"]')
         self.assertRegex(first["plan_digest"], r"^[0-9a-f]{16}$")
         self.assertEqual(first["plan_digest"], outputs(orbit, conn)["plan_digest"])
         conn.overlay = True
         self.assertNotEqual(first["plan_digest"], outputs(orbit, conn)["plan_digest"])
+
+    def test_has_rust_doctests_distinguishes_rust_blocks_from_non_rust_fences(self):
+        crate = self.workspace.root / "crates/shared/src"
+        crate.mkdir(parents=True, exist_ok=True)
+        lib = crate / "lib.rs"
+        # Non-Rust fences (with closing ```) must not trigger doctests.
+        lib.write_text("/// ```sh\n/// echo hi\n/// ```\n//! ```text\n//! note\n//! ```\npub fn f() {}\n")
+        self.assertFalse(has_rust_doctests(self.workspace.root, "crates/shared"))
+        # Plain, rust, and no_run fences all compile under cargo test --doc.
+        for snippet in (
+            "/// ```\n/// assert_eq!(1, 1);\n/// ```\npub fn f() {}\n",
+            "/// ```rust\n/// let x = 1;\n/// ```\npub fn f() {}\n",
+            "/// ```no_run\n/// let x = 1;\n/// ```\npub fn f() {}\n",
+            '#[doc = include_str!("../README.md")]\npub fn f() {}\n',
+            "/// Example:\n///\n///     let x = 1;\npub fn f() {}\n",
+        ):
+            with self.subTest(snippet=snippet[:24]):
+                lib.write_text(snippet)
+                self.assertTrue(has_rust_doctests(self.workspace.root, "crates/shared"))
+        # Ignored fences do not run or compile.
+        lib.write_text("/// ```ignore\n/// nope()\n/// ```\npub fn f() {}\n")
+        self.assertFalse(has_rust_doctests(self.workspace.root, "crates/shared"))
 
     def test_conn_scripts_included_by_orbit_agent_trigger_agent_tests_macos_and_release(self):
         agent_macos = self.workspace.root / "crates/agent/src/macos"

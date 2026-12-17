@@ -333,11 +333,21 @@ def declared_command(path):
     return None
 
 
+_DECLARED_COMMANDS_CACHE = {}
+
+
 def declared_commands(path):
+    st = path.stat()
+    key = (str(path), st.st_mtime_ns, st.st_size)
+    cached = _DECLARED_COMMANDS_CACHE.get(key)
+    if cached is not None:
+        return list(cached)
     data = spec_module.read_yaml(path)
     primary = data.get('command')
     extras = data.get('commands') or []
-    return ([primary] if primary else []) + list(extras)
+    result = tuple(([primary] if primary else []) + list(extras))
+    _DECLARED_COMMANDS_CACHE[key] = result
+    return list(result)
 
 
 def cases_file_of(command, root=PROOF_ROOT):

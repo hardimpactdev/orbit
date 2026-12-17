@@ -45,19 +45,23 @@ def problems(root: Path) -> list[str]:
 class Production(unittest.TestCase):
     """The checked-in tree: real supported callers pass, and the existing gaps are exactly these."""
 
+    @classmethod
+    def setUpClass(cls):
+        cls.doc = callers.document_from(ROOT)
+        cls.calls, cls.other, cls.loose = callers.inventory(ROOT, cls.doc)
+
     def test_the_real_tree_passes_with_a_supported_caller(self):
-        self.assertEqual(problems(ROOT), [])
-        calls, _, _ = callers.inventory(ROOT, callers.document_from(ROOT))
-        resolve = [c for c in calls if (c["method"], c["path"]) == ("GET", "/api/v1/instances/resolve")
+        found = [p for r in self.calls + self.other for p in r["problems"]] + self.loose
+        self.assertEqual(found, [])
+        resolve = [c for c in self.calls if (c["method"], c["path"]) == ("GET", "/api/v1/instances/resolve")
                    and c["kind"] != "allowlist"]
         self.assertEqual([(c["client"], c["status"], c["id"]) for c in resolve],
                          [("Desktop web toolbar", "supported", "instance-resolve")])
 
     def test_the_existing_gaps_and_their_call_sites(self):
-        calls, _, _ = callers.inventory(ROOT, callers.document_from(ROOT))
         gaps = sorted((c["client"], c["method"], callers.shape(c["path"]), c["status"],
                        c["source"].rsplit(":", 1)[0])
-                      for c in calls if c["status"] in callers.GAP_STATUSES)
+                      for c in self.calls if c["status"] in callers.GAP_STATUSES)
         managed = "conn-server managed target"
         self.assertEqual(gaps, sorted([
             (managed, "POST", "/api/v1/conn/managed/authority", "retirement-candidate", MANAGED),
@@ -76,20 +80,23 @@ class Production(unittest.TestCase):
             ("conn-orbit", "GET", "/api/v1/conn/panels", "test-only", "conn/crates/conn-orbit/src/panels.rs"),
         ]))
         # None of them is served, by method and literal path, and GET /instances/resolve is.
-        doc = callers.document_from(ROOT)
         for _, method, path, _, _ in gaps:
-            self.assertIsNone(callers.lookup(doc, method, path)[0], (method, path))
-        self.assertEqual(callers.lookup(doc, "GET", "/api/v1/instances/resolve")[0]["id"],
+            self.assertIsNone(callers.lookup(self.doc, method, path)[0], (method, path))
+        self.assertEqual(callers.lookup(self.doc, "GET", "/api/v1/instances/resolve")[0]["id"],
                          "instance-resolve")
 
 
 class NewUnsupportedCalls(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._input_files = [(rel, (ROOT / rel).read_bytes()) for rel in callers.inputs(ROOT)]
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="production-hub-"))
-        for rel in callers.inputs(ROOT):
+        for rel, content in self._input_files:
             dst = self.tmp / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ROOT / rel, dst)
+            dst.write_bytes(content)
 
     def tearDown(self):
         shutil.rmtree(self.tmp)

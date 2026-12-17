@@ -85,6 +85,28 @@ impl QuicListener {
         engine: Option<Arc<dyn conn_engine::Engine>>,
         environment_id: String,
     ) -> io::Result<Self> {
+        Self::start_with_turn_hub(
+            state_dir,
+            http_addr,
+            table,
+            auth,
+            engine,
+            None,
+            environment_id,
+        )
+    }
+
+    /// Starts the `quinn` QUIC listener with an optional M2.3 [`conn_engine::ThreadActorHub`]
+    /// backing native `FetchTurns` and `SyncThread`.
+    pub fn start_with_turn_hub(
+        state_dir: &Path,
+        http_addr: SocketAddr,
+        table: Arc<MethodTable>,
+        auth: Arc<AuthStore>,
+        engine: Option<Arc<dyn conn_engine::Engine>>,
+        turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
+        environment_id: String,
+    ) -> io::Result<Self> {
         let (cert_der, key_der, cert_sha256) = load_or_create_cert(state_dir)?;
         let server_config = build_server_config(cert_der, key_der)?;
 
@@ -117,12 +139,21 @@ impl QuicListener {
                 let table = table.clone();
                 let auth = auth.clone();
                 let engine = engine.clone();
+                let turn_hub = turn_hub.clone();
                 let environment_id = environment_id.clone();
                 let peer_slot = peer_slot.clone();
                 tokio::spawn(async move {
                     if let Ok(conn) = incoming.await {
-                        handle_connection(conn, table, auth, engine, environment_id, peer_slot)
-                            .await;
+                        handle_connection(
+                            conn,
+                            table,
+                            auth,
+                            engine,
+                            turn_hub,
+                            environment_id,
+                            peer_slot,
+                        )
+                        .await;
                     }
                 });
             }
@@ -463,6 +494,7 @@ async fn handle_connection(
     table: Arc<MethodTable>,
     auth: Arc<AuthStore>,
     engine: Option<Arc<dyn conn_engine::Engine>>,
+    turn_hub: Option<Arc<conn_engine::ThreadActorHub>>,
     environment_id: String,
     peer_slot: Arc<Mutex<Option<SocketAddr>>>,
 ) {
@@ -669,6 +701,7 @@ async fn handle_connection(
         },
         gate: None,
         engine,
+        turn_hub,
     };
 
     tokio::select! {

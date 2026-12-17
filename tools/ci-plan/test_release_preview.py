@@ -77,8 +77,8 @@ class ScenarioTests(unittest.TestCase):
             result = scenario("mac-icon-packaging", target=target)
             self.check_release(result, ["commander-darwin-arm64", "station-darwin-arm64"])
             release = result["preview"]["release"]
-            self.assertEqual(result["preview"]["selection"]["checks"], [])
-            self.assertEqual(release["required"], [])
+            self.assertEqual(result["preview"]["selection"]["checks"], ["lint"])
+            self.assertEqual(release["required"], [{"name": "lint", "platforms": [], "roles": []}])
             self.assertEqual(release["proposed"]["recipe"], result["manifest"]["recipe"])
 
     def test_an_embedded_font_rebuilds_only_the_mac_client_in_both_targets(self):
