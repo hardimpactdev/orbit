@@ -20,14 +20,15 @@ use tracing::{debug, warn};
 use yawc::{Frame, OpCode, WebSocketError};
 
 use crate::auth::{TokenExchangeError, exchange_pairing_code};
+use crate::quic::{QuicConnectError, QuicSender, QuicTransport, quic_env_override};
 use crate::wire::{
     Backoff, IncomingServerFrame, MAX_JOINED_MESSAGE_BYTES, build_ws_url,
     decode_server_message_raw, decode_thread_stream_item, encode_client_frame,
     extract_shell_sequence, extract_thread_sequence,
 };
 use crate::wire_v3::{
-    build_ws_v3_url, decode_server_frame_v3, encode_client_frame_v3, live_frame_to_thread_item,
-    proto_v3_env_override,
+    build_ws_v3_url, decode_server_frame_v3, encode_client_frame_v3, from_client_to_v3,
+    live_frame_to_thread_item, proto_v3_env_override,
 };
 use crate::{
     ClientError, ClientEvent, ConnectionStatus, Credential, ProtocolPreference, ServerConfig,
@@ -602,7 +603,6 @@ pub(crate) const IDENTITY_CHANGED_MESSAGE: &str =
 pub(crate) struct EnvironmentDiscovery {
     pub(crate) environment_id: String,
     pub(crate) binary_protocol_version: Option<u32>,
-    #[expect(dead_code, reason = "consumed by M2.2 QUIC transport discovery")]
     pub(crate) quic: Option<conn_proto::QuicEndpointInfo>,
 }
 
@@ -635,6 +635,22 @@ async fn fetch_environment_discovery(base: &url::Url) -> Option<EnvironmentDisco
         binary_protocol_version,
         quic,
     })
+}
+
+fn should_try_quic(
+    preference: ProtocolPreference,
+    discovery: Option<&EnvironmentDiscovery>,
+) -> bool {
+    if quic_env_override() == Some(false) {
+        return false;
+    }
+    match preference {
+        ProtocolPreference::JsonWsV2 | ProtocolPreference::BinaryWsV3 => false,
+        ProtocolPreference::QuicThenBinaryWsV3 => true,
+        ProtocolPreference::Auto => {
+            quic_env_override() == Some(true) || discovery.and_then(|d| d.quic.as_ref()).is_some()
+        }
+    }
 }
 
 fn should_try_binary_ws_v3(
@@ -670,6 +686,8 @@ pub(crate) async fn run(
     guards: Guards,
 ) {
     let mut state = DriverState::new(config, shared_bearer, http);
+    // Persisted across reconnects so TLS 1.3 session tickets accelerate wake/reconnects.
+    let mut quic_tls_cache: Option<(String, Arc<rustls::ClientConfig>)> = None;
 
     if events_tx
         .send(ClientEvent::Status(ConnectionStatus::Connecting))
@@ -742,6 +760,94 @@ pub(crate) async fn run(
                 continue;
             }
         };
+
+        if discovery.is_none() && should_try_quic(guards.protocol, None) {
+            discovery = fetch_environment_discovery(&state.config.http_base_url).await;
+        }
+
+        if should_try_quic(guards.protocol, discovery.as_ref())
+            && let Some(quic_info) = discovery.as_ref().and_then(|d| d.quic.as_ref())
+        {
+            match QuicTransport::connect(
+                &state.config.http_base_url,
+                quic_info,
+                &token,
+                &mut quic_tls_cache,
+                Duration::from_secs(5),
+            )
+            .await
+            {
+                Ok(quic_transport) => {
+                    state.backoff.reset();
+                    guards
+                        .active_transport
+                        .store(transport_to_u8(TransportKind::QuicV3), Ordering::Release);
+                    if events_tx
+                        .send(ClientEvent::Status(ConnectionStatus::Connected))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    let outcome = Box::pin(run_session_quic(
+                        &mut state,
+                        quic_transport,
+                        &mut cmd_rx,
+                        &events_tx,
+                    ))
+                    .await;
+                    state.requeue_or_fail_in_flight_calls("connection closed");
+                    state.clear_active_streams();
+                    match outcome {
+                        SessionOutcome::Closed => break,
+                        SessionOutcome::ReconnectNow => {
+                            state.backoff.reset();
+                            if events_tx
+                                .send(ClientEvent::Status(ConnectionStatus::Connecting))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                        SessionOutcome::Disconnected(reason) => {
+                            debug!("conn-client quic disconnected: {reason}");
+                        }
+                    }
+                    if state.closed {
+                        break;
+                    }
+                    if !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await {
+                        break;
+                    }
+                    continue;
+                }
+                Err(QuicConnectError::AuthRejected(msg)) => {
+                    debug!("conn-client quic auth rejected: {msg}");
+                    guards.auth_seen.store(true, Ordering::Release);
+                    if guards.stop_on_auth_rejection {
+                        state
+                            .fail_all_calls(|| ClientError::Auth(AUTH_REJECTED_MESSAGE.to_owned()));
+                        let _ = events_tx
+                            .send(ClientEvent::Status(ConnectionStatus::Failed(
+                                AUTH_REJECTED_MESSAGE.to_owned(),
+                            )))
+                            .await;
+                        return;
+                    }
+                    if state.closed || !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await {
+                        break;
+                    }
+                    continue;
+                }
+                Err(QuicConnectError::Transport(err)) => {
+                    debug!(
+                        "conn-client quic unavailable ({err}); falling back automatically to binary WS v3"
+                    );
+                }
+            }
+        }
 
         let try_v3 = should_try_binary_ws_v3(guards.protocol, discovery.as_ref());
         let mut connected: Option<(TransportKind, Result<WsStream, WebSocketError>)> = None;
@@ -1180,6 +1286,109 @@ where
             .send(Frame::binary(bytes))
             .await
             .map_err(|err| format!("ws v3 send failed: {err}"))
+    }
+}
+
+struct QuicV3Sink {
+    sender: QuicSender,
+}
+
+impl FrameSink for QuicV3Sink {
+    async fn send_client_frame(&mut self, frame: &FromClient) -> Result<(), String> {
+        let v3 = from_client_to_v3(frame)
+            .map_err(|err| format!("failed to convert client frame to v3: {err}"))?;
+        self.sender.send_frame(&v3).await
+    }
+}
+
+async fn run_session_quic(
+    state: &mut DriverState,
+    mut quic: QuicTransport,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
+    events_tx: &mpsc::Sender<ClientEvent>,
+) -> SessionOutcome {
+    let mut writer = QuicV3Sink {
+        sender: quic.sender(),
+    };
+
+    if let Err(err) = restore_subscriptions_and_pending(state, &mut writer).await {
+        quic.close();
+        return SessionOutcome::Disconnected(err);
+    }
+
+    let mut ping_interval = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut missed_pongs: u8 = 0;
+
+    loop {
+        tokio::select! {
+            maybe_msg = quic.recv_raw() => {
+                match maybe_msg {
+                    Some((_lane, payload)) => {
+                        missed_pongs = 0;
+                        let started_at = std::time::Instant::now();
+                        let timing = MessageTiming {
+                            started_at,
+                            bytes: payload.len(),
+                        };
+                        let decoded = match decode_server_frame_v3(&payload) {
+                            Ok(frame) => frame,
+                            Err(err) => {
+                                eprintln!("conn-client failed to decode quic v3 frame: {err}");
+                                warn!("conn-client failed to decode quic v3 frame: {err}");
+                                continue;
+                            }
+                        };
+                        if let Err(outcome) = handle_incoming_frame(
+                            state,
+                            decoded,
+                            &mut writer,
+                            events_tx,
+                            &mut missed_pongs,
+                            timing,
+                        ).await {
+                            quic.close();
+                            return outcome;
+                        }
+                    }
+                    None => {
+                        quic.close();
+                        return SessionOutcome::Disconnected("quic connection closed".to_owned());
+                    }
+                }
+            }
+            _ = ping_interval.tick() => {
+                if missed_pongs >= MAX_MISSED_PONGS {
+                    quic.close();
+                    return SessionOutcome::Disconnected("missed 2 keepalive pongs".to_owned());
+                }
+                missed_pongs = missed_pongs.saturating_add(1);
+                if let Err(err) = send_client_frame(&mut writer, &FromClient::Ping).await {
+                    quic.close();
+                    return SessionOutcome::Disconnected(err);
+                }
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                match maybe_cmd {
+                    Some(Command::Close) | None => {
+                        state.closed = true;
+                        let _ = send_client_frame(&mut writer, &FromClient::Eof).await;
+                        quic.close();
+                        return SessionOutcome::Closed;
+                    }
+                    Some(Command::Reconnect) => {
+                        quic.close();
+                        return SessionOutcome::ReconnectNow;
+                    }
+                    Some(cmd) => {
+                        if let Err(err) = handle_online_command(state, cmd, &mut writer).await {
+                            quic.close();
+                            return SessionOutcome::Disconnected(err);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -27,6 +27,7 @@ pub mod orbit_events;
 pub mod orbit_link;
 pub mod peers;
 mod project;
+pub mod quic;
 pub mod reload;
 pub mod restart;
 pub mod routes;
