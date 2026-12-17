@@ -172,7 +172,14 @@ jobs:
           # A change to the CI definitions, the selector or the import record verifies clean:
           # no earlier proof is reused, whatever it claims.
           if [[ "$GITHUB_EVENT_NAME" == push && "$clean" != true ]]; then
-            python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" >> "$GITHUB_OUTPUT"
+            head_p1=$(git rev-parse HEAD^1 2>/dev/null || true)
+            if [[ -n "$head_p1" && "$head_p1" != "$base" ]]; then
+              auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+              echo "::add-mask::$auth"
+              GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+                GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" git fetch --no-tags --depth=10 origin "$GITHUB_SHA" || true
+            fi
+            python3 tools/ci-plan/github.py proof "$tree" "$base_tree" "$digest" --head "$GITHUB_SHA" --base "$base" >> "$GITHUB_OUTPUT"
           else
             echo "proved=false" >> "$GITHUB_OUTPUT"
           fi
