@@ -471,6 +471,7 @@ async fn resolve_artifact_keys(options: &PruneOptions<'_>) -> Result<Vec<Artifac
     let mut keys: Vec<ArtifactKey> = vec![
         ArtifactKey::MacosCommander,
         ArtifactKey::MacosStation,
+        ArtifactKey::MacosOrbit,
         ArtifactKey::MacosTechnician,
         ArtifactKey::MacosChromium,
         ArtifactKey::LinuxStation,
@@ -711,7 +712,8 @@ fn delivery_app_id_artifact_key(app_id: &str) -> Option<ArtifactKey> {
     match app_id {
         "commander" => Some(ArtifactKey::MacosCommander),
         "station" => Some(ArtifactKey::MacosStation),
-        "orbit" | "technician" => Some(ArtifactKey::MacosTechnician),
+        "orbit" => Some(ArtifactKey::MacosOrbit),
+        "technician" => Some(ArtifactKey::MacosTechnician),
         _ => None,
     }
 }

@@ -351,7 +351,7 @@ class RefusalTests(unittest.TestCase):
     def test_a_deleted_recipe_or_an_uncertain_path_refuses(self):
         for spec, pattern in [
             ({"commits": [("drop recipe", {rp.RECIPE: None})]}, "the candidate has no crates/core-yaml/core.yaml"),
-            ({"commits": [("Orbit.app", {"apps/macos/Package.swift": fx.appended("// x\n")})]}, "uncertain"),
+            ({"commits": [("unknown top-level", {"brand-new/thing.txt": fx.appended("x\n")})]}, "uncertain"),
         ]:
             with self.subTest(pattern=pattern):
                 with self.assertRaisesRegex(rp.PreviewError, pattern):

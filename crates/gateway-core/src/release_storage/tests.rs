@@ -729,6 +729,21 @@ fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
             .object_paths(&sha, "a.zip.sha256")
             .is_err()
     );
+    assert_eq!(
+        ArtifactKey::parse("macos/orbit").unwrap(),
+        ArtifactKey::MacosOrbit
+    );
+    let orb = ArtifactKey::MacosOrbit
+        .object_paths(&sha, "orbit-macos-arm64.zip")
+        .expect("orbit paths");
+    assert_eq!(
+        orb.archive_key,
+        format!("macos/orbit/{sha}/orbit-macos-arm64.zip")
+    );
+    assert_eq!(
+        ArtifactKey::MacosOrbit.revision_from_object_key(&orb.archive_key),
+        Some(sha.clone())
+    );
     assert!(
         ArtifactKey::Static("../evil".into())
             .object_paths("v1", "a.bin")

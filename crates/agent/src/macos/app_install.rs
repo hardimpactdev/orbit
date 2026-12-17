@@ -2465,6 +2465,9 @@ mod tests {
                 "Conn Server.app" => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Station.bundle_id().to_owned())
                 }
+                "Orbit.app" => {
+                    override_id.unwrap_or_else(|| ApprovedMacApp::Orbit.bundle_id().to_owned())
+                }
                 _ => {
                     override_id.unwrap_or_else(|| ApprovedMacApp::Commander.bundle_id().to_owned())
                 }
@@ -3979,6 +3982,268 @@ mod tests {
         .expect_err("wrong signed bundle ID must fail verification");
         assert_eq!(err.code(), error_code::VERIFY_FAILED);
         assert!(!live_app.exists());
+
+        server.abort();
+    }
+
+    fn build_orbit_info_plist(
+        bundle_id: &str,
+        version: &str,
+        commit: &str,
+        icon_plist: Option<&str>,
+    ) -> String {
+        let icon_block = icon_plist.map_or_else(String::new, |icon| {
+            format!("  <key>CFBundleIconFile</key>\n  <string>{icon}</string>\n")
+        });
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>{bundle_id}</string>
+  <key>CFBundleName</key>
+  <string>Orbit</string>
+  <key>CFBundleDisplayName</key>
+  <string>Orbit</string>
+  <key>CFBundleExecutable</key>
+  <string>OrbitApp</string>
+{icon_block}  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>{version}</string>
+  <key>CFBundleVersion</key>
+  <string>{version}</string>
+  <key>OrbitAppCommit</key>
+  <string>{commit}</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>LSMultipleInstancesProhibited</key>
+  <true/>
+</dict>
+</plist>
+"#
+        )
+    }
+
+    fn build_orbit_zip(
+        bundle_id: &str,
+        version: &str,
+        commit: &str,
+        icon_plist: Option<&str>,
+        icon_bytes: Option<&[u8]>,
+    ) -> (Vec<u8>, String) {
+        let mut cursor = Cursor::new(Vec::new());
+        {
+            let mut zip = ZipWriter::new(&mut cursor);
+            let dir_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Stored)
+                .unix_permissions(0o755);
+            let file_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o644);
+            let exec_opts = SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .unix_permissions(0o755);
+
+            zip.add_directory("Orbit.app/", dir_opts).unwrap();
+            zip.add_directory("Orbit.app/Contents/", dir_opts).unwrap();
+            zip.add_directory("Orbit.app/Contents/MacOS/", dir_opts)
+                .unwrap();
+            zip.add_directory("Orbit.app/Contents/Resources/", dir_opts)
+                .unwrap();
+
+            zip.start_file("Orbit.app/Contents/Info.plist", file_opts)
+                .unwrap();
+            zip.write_all(
+                build_orbit_info_plist(bundle_id, version, commit, icon_plist).as_bytes(),
+            )
+            .unwrap();
+
+            zip.start_file("Orbit.app/Contents/MacOS/OrbitApp", exec_opts)
+                .unwrap();
+            zip.write_all(format!("#!/bin/sh\necho orbit-{commit}\n").as_bytes())
+                .unwrap();
+
+            if let Some(bytes) = icon_bytes {
+                zip.start_file("Orbit.app/Contents/Resources/Orbit.icns", file_opts)
+                    .unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+
+            zip.finish().unwrap();
+        }
+        let bytes = cursor.into_inner();
+        let sha = hex_digest(&Sha256::digest(&bytes));
+        (bytes, sha)
+    }
+
+    fn make_orbit_order(
+        version: &str,
+        commit: &str,
+        archive_bytes: u64,
+        archive_sha: &str,
+        path_suffix: &str,
+    ) -> AppInstallOrder {
+        AppInstallOrder {
+            app: ApprovedMacApp::Orbit,
+            source_commit: commit.into(),
+            release_version: version.into(),
+            download_url: format!(
+                "https://orbit-releases.eu-central.upcloudobjects.com/{path_suffix}?X-Amz-Signature={PRESIGNED_SECRET}"
+            ),
+            allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
+            expected_archive_sha256: archive_sha.into(),
+            expected_archive_bytes: archive_bytes,
+            expected_bundle_id: "dev.hardimpact.orbit".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: MacAppInstallScope::Applications,
+            restart_if_running: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn orbit_valid_bundle_installs_swaps_with_rollback_and_reports_running_relaunch() {
+        let (v1_zip, v1_sha) = build_orbit_zip(
+            "dev.hardimpact.orbit",
+            "0.1.0",
+            COMMIT_V1,
+            Some("Orbit"),
+            Some(b"icns-orbit-v1"),
+        );
+        let (v2_zip, v2_sha) = build_orbit_zip(
+            "dev.hardimpact.orbit",
+            "0.1.1",
+            COMMIT_V2,
+            Some("Orbit.icns"),
+            Some(b"icns-orbit-v2"),
+        );
+
+        let p_v1 = Arc::new(v1_zip);
+        let p_v2 = Arc::new(v2_zip);
+        let router = Router::new()
+            .route(
+                "/orbit-v1.zip",
+                get({
+                    let p = Arc::clone(&p_v1);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            )
+            .route(
+                "/orbit-v2.zip",
+                get({
+                    let p = Arc::clone(&p_v2);
+                    move || {
+                        let b = (*p).clone();
+                        async move { (StatusCode::OK, b) }
+                    }
+                }),
+            );
+        let (base_url, server) = spawn_archive_server(router).await;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fetcher = LocalHttpTestFetcher {
+            base_url,
+            requests: Arc::clone(&requests),
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let env = test_env(&tmp);
+        let live_app = env.system_applications_dir.join("Orbit.app");
+        let verifier = Arc::new(FakeVerifier::new(live_app.clone()));
+        verifier.running.store(true, Ordering::SeqCst);
+
+        // 1. Fresh install of Orbit.app (v1) reports running_relaunch_needed (pgrep -x OrbitApp).
+        assert_eq!(ApprovedMacApp::Orbit.executable_name(), "OrbitApp");
+        let order_v1 = make_orbit_order(
+            "0.1.0",
+            COMMIT_V1,
+            p_v1.len() as u64,
+            &v1_sha,
+            "orbit-v1.zip",
+        );
+        let out_v1 = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&order_v1).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("Orbit v1 install must succeed");
+        let receipt_v1: AppInstallReceipt = serde_json::from_value(out_v1).unwrap();
+        assert_eq!(receipt_v1.app, ApprovedMacApp::Orbit);
+        assert_eq!(receipt_v1.outcome, AppInstallOutcome::Installed);
+        assert_eq!(receipt_v1.source_commit, COMMIT_V1);
+        assert_eq!(receipt_v1.previous_commit, None);
+        assert!(receipt_v1.running_relaunch_needed);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        assert!(live_app.join("Contents/MacOS/OrbitApp").is_file());
+        assert_eq!(
+            fs::read(live_app.join("Contents/Resources/Orbit.icns")).unwrap(),
+            b"icns-orbit-v1"
+        );
+        let live_plist = fs::read_to_string(live_app.join("Contents/Info.plist")).unwrap();
+        assert!(live_plist.contains(COMMIT_V1));
+
+        // 2. Same revision short-circuits as Unchanged without re-downloading.
+        let out_same = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&order_v1).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("Orbit v1 idempotent check must succeed");
+        let receipt_same: AppInstallReceipt = serde_json::from_value(out_same).unwrap();
+        assert_eq!(receipt_same.outcome, AppInstallOutcome::Unchanged);
+        assert!(receipt_same.running_relaunch_needed);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // 3. Upgrade to v2 atomically swaps Orbit.app and saves v1 in 1-version rollback slot.
+        verifier.running.store(false, Ordering::SeqCst);
+        let order_v2 = make_orbit_order(
+            "0.1.1",
+            COMMIT_V2,
+            p_v2.len() as u64,
+            &v2_sha,
+            "orbit-v2.zip",
+        );
+        let out_v2 = run_with_deps(
+            &env,
+            &fetcher,
+            verifier.clone(),
+            &serde_json::to_value(&order_v2).unwrap(),
+            &RunControls::default(),
+        )
+        .await
+        .expect("Orbit v2 upgrade must succeed");
+        let receipt_v2: AppInstallReceipt = serde_json::from_value(out_v2).unwrap();
+        assert_eq!(receipt_v2.app, ApprovedMacApp::Orbit);
+        assert_eq!(receipt_v2.outcome, AppInstallOutcome::Installed);
+        assert_eq!(receipt_v2.source_commit, COMMIT_V2);
+        assert_eq!(receipt_v2.previous_commit.as_deref(), Some(COMMIT_V1));
+        assert!(!receipt_v2.running_relaunch_needed);
+
+        assert_eq!(
+            fs::read(live_app.join("Contents/Resources/Orbit.icns")).unwrap(),
+            b"icns-orbit-v2"
+        );
+        let rollback_root = env.rollback_app_root(ApprovedMacApp::Orbit);
+        let rollback_slots: Vec<PathBuf> = fs::read_dir(&rollback_root)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(rollback_slots.len(), 1);
+        assert_eq!(
+            fs::read(rollback_slots[0].join("Orbit.app/Contents/Resources/Orbit.icns")).unwrap(),
+            b"icns-orbit-v1"
+        );
 
         server.abort();
     }

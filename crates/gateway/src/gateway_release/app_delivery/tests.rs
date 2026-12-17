@@ -1459,3 +1459,126 @@ async fn future_skewed_installed_at_treats_cooldown_as_expired(app: Application)
     assert!(r2.cooldown_deferred.is_empty());
     assert!(r2.next_cooldown_wake.is_none());
 }
+
+async fn publish_orbit_release(
+    commit: &str,
+    release_version: &str,
+    archive_sha256: &str,
+    archive_bytes: u64,
+    published_at: DateTime<Utc>,
+) -> Uuid {
+    let sign_op = operations::record(
+        SIGNING_HOST,
+        action::MACOS_APP_SIGN,
+        json!({
+            "bundle": "orbit",
+            "release_version": release_version,
+            "source_commit": commit,
+        }),
+    )
+    .await
+    .expect("record orbit signing op");
+    let mut finished_sign = sign_op.clone();
+    finished_sign.status = Status::Succeeded;
+    finished_sign.finished_at = Some(published_at);
+    db::finish_operation(&finished_sign)
+        .await
+        .expect("finish orbit signing op");
+
+    let paths = ArtifactKey::MacosOrbit
+        .object_paths(commit, "orbit-macos-arm64.zip")
+        .expect("orbit paths");
+    let sign_op_id_str = sign_op.id.to_string();
+    storage_config::record_publication(&NewPublication {
+        artifact_key: &ArtifactKey::MacosOrbit.as_str(),
+        revision: commit,
+        s3_prefix: &paths.prefix,
+        archive_filename: "orbit-macos-arm64.zip",
+        archive_sha256,
+        archive_bytes,
+        signing_operation_id: Some(sign_op_id_str.as_str()),
+        published_at,
+    })
+    .await
+    .expect("record orbit publication");
+
+    sign_op.id
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn orbit_app_auto_delivers_to_nick_and_mini_and_respects_cooldown(app: Application) {
+    let seen_orders: Arc<Mutex<Vec<AppInstallOrder>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_orders);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder =
+            serde_json::from_value(params.clone()).expect("valid Orbit AppInstallOrder");
+        order.validate().expect("orbit order passes validation");
+        let prev = if order.source_commit == COMMIT_V2 {
+            Some(COMMIT_V1)
+        } else {
+            None
+        };
+        let receipt = ok_install_receipt(&order, prev);
+        seen_c.lock().expect("lock").push(order);
+        Ok(receipt)
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_orbit_release(COMMIT_V1, "0.1.0", ARCHIVE_SHA_V1, 3_200_000, t0).await;
+
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        SIGNING_HOST,
+        "10.44.0.13",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    let orbit_r1 = r1.apps.get(&ApprovedMacApp::Orbit).expect("orbit report");
+    assert_eq!(orbit_r1.target_revision.as_deref(), Some(COMMIT_V1));
+    assert_eq!(orbit_r1.installed.len(), 2);
+    assert!(orbit_r1.installed.contains(&POLAR_HOST.to_owned()));
+    assert!(orbit_r1.installed.contains(&SIGNING_HOST.to_owned()));
+
+    {
+        let orders = seen_orders.lock().expect("lock");
+        assert_eq!(orders.len(), 2);
+        for order in orders.iter() {
+            assert_eq!(order.app, ApprovedMacApp::Orbit);
+            assert_eq!(order.expected_bundle_id, "dev.hardimpact.orbit");
+            assert_eq!(order.release_version, "0.1.0");
+            assert!(order.expected_cef_runtime.is_none());
+            assert!(!order.restart_if_running);
+            assert!(order.download_url.contains("macos/orbit/"));
+        }
+    }
+
+    // Upgrade within 15m coalescing window defers without burning retry attempts.
+    let t_soon = t0 + TimeDelta::minutes(5);
+    publish_orbit_release(COMMIT_V2, "0.1.1", ARCHIVE_SHA_V2, 3_300_000, t_soon).await;
+    let r2 = reconcile_with_options(&gateway, &test_opts(t_soon)).await;
+    let orbit_r2 = r2.apps.get(&ApprovedMacApp::Orbit).expect("orbit report");
+    assert_eq!(orbit_r2.cooldown_deferred.len(), 2);
+    assert!(orbit_r2.installed.is_empty());
+
+    // After 15m window expires, both nodes upgrade to V2.
+    let t_later = t0 + TimeDelta::minutes(16);
+    let r3 = reconcile_with_options(&gateway, &test_opts(t_later)).await;
+    let orbit_r3 = r3.apps.get(&ApprovedMacApp::Orbit).expect("orbit report");
+    assert_eq!(orbit_r3.installed.len(), 2);
+}

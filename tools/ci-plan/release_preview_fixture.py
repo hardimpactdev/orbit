@@ -35,7 +35,7 @@ LAST_CHANGED = {
     HUB: "0.0.0-fixture.3", "technician-linux-x86_64": "0.0.0-fixture.3",
     "technician-darwin-arm64": "0.0.0-fixture.3", "station-linux-x86_64": "0.0.0-fixture.2",
     "station-darwin-arm64": "0.0.0-fixture.2", "commander-darwin-arm64": "0.0.0-fixture.1",
-    "commander-ios-arm64": "0.0.0-fixture.2",
+    "commander-ios-arm64": "0.0.0-fixture.2", "orbit-darwin-arm64": "0.0.0-fixture.2",
 }
 PREVIOUS = "0.0.0-fixture.3"
 IDENTITY = {

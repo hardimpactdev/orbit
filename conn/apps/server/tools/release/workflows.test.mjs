@@ -103,7 +103,7 @@ test("workflows: the rule refuses a self-hosted pull request job, same-repositor
   // never treated as GitHub-hosted labels or expressions, and are scoped strictly to their exact
   // (workflow, job, runsOn, trigger) tuples.
   const reviewedList = R.REVIEWED_PR_SELF_HOSTED_RUNS_ON;
-  NodeAssert.equal(reviewedList.length, 14);
+  NodeAssert.equal(reviewedList.length, 15);
   NodeAssert.equal(R.hostedRunsOn("orbit-mini-vm"), false);
   NodeAssert.equal(R.hostedRunsOn("[orbit-mini-vm]"), false);
   NodeAssert.equal(R.hostedRunsOn("orbit-nick"), false);
@@ -347,6 +347,7 @@ const SELF_HOSTED_ALLOWED = new Set([
   ".github/workflows/conn-checks.yml contracts",
   ".github/workflows/apple-signing-inputs.yml build-station",
   ".github/workflows/apple-signing-inputs.yml build-commander",
+  ".github/workflows/apple-signing-inputs.yml build-orbit",
   ".github/workflows/conn-server-release.yml macos",
   ".github/workflows/conn-server-release.yml verify-signed",
 ]);
@@ -364,7 +365,7 @@ test("workflows: no self-hosted job outside the reviewed list; attest/draft/inta
     if (NodePath.basename(file) === "conn-server-ci.yml") NodeAssert.deepEqual(selfHosted, ["musl"], path);
     if (NodePath.basename(file) === "conn-checks.yml") NodeAssert.deepEqual(selfHosted, ["api", "contracts"], path);
     if (NodePath.basename(file) === "macos-ipc.yml") NodeAssert.deepEqual(selfHosted, [], path);
-    if (NodePath.basename(file) === "apple-signing-inputs.yml") NodeAssert.deepEqual(selfHosted, ["build-station", "build-commander"], path);
+    if (NodePath.basename(file) === "apple-signing-inputs.yml") NodeAssert.deepEqual(selfHosted, ["build-station", "build-commander", "build-orbit"], path);
     if (NodePath.basename(file) === "conn-server-release.yml") NodeAssert.deepEqual(selfHosted, ["macos", "verify-signed"], path);
     NodeAssert.ok(!/conn-mac-release/.test(text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n")), `${path} names the signing Mac's runner`);
   }

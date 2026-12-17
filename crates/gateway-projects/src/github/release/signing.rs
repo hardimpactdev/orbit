@@ -83,6 +83,8 @@ pub enum SigningProduct {
     DarwinTechnician,
     /// Commander Desktop (`Conn GPUI.app`, `.zip`).
     Commander,
+    /// Orbit macOS menu-bar app (`Orbit.app`, `.zip`).
+    OrbitApp,
 }
 
 /// Static CI workflow correlation contract for one [`SigningProduct`], matching
@@ -196,9 +198,32 @@ const COMMANDER_CONTRACT: ProductContract = ProductContract {
     max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
 };
 
+const ORBIT_APP_CONTRACT: ProductContract = ProductContract {
+    id: "orbit-app",
+    verified_artifact_prefix: "apple-signing-verified-orbit-darwin-arm64",
+    stage_artifact_prefix: Some("apple-signing-stage-orbit-darwin-arm64"),
+    build_job: "Apple signing inputs / Build Orbit unsigned (macos-arm64)",
+    attest_job: "Apple signing inputs / Attest Orbit unsigned provenance",
+    verify_job: "Apple signing inputs / Verify Orbit unsigned provenance",
+    verify_steps: &[
+        "Verify Orbit provenance and bundle",
+        "Upload verified Orbit signing input",
+        "Confirm verified Orbit artifact record",
+    ],
+    build_job_implies_signing_intent: true,
+    build_after_checks_verdict: true,
+    max_outer_zip_bytes: MAX_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
+    max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
+};
+
 impl SigningProduct {
     /// All closed products eligible for production automatic Hub signing, in deterministic order.
-    pub const ALL: [Self; 3] = [Self::AgentStation, Self::DarwinTechnician, Self::Commander];
+    pub const ALL: [Self; 4] = [
+        Self::AgentStation,
+        Self::DarwinTechnician,
+        Self::Commander,
+        Self::OrbitApp,
+    ];
 
     /// Static CI correlation contract for this product.
     #[must_use]
@@ -207,6 +232,7 @@ impl SigningProduct {
             Self::AgentStation => &AGENT_STATION_CONTRACT,
             Self::DarwinTechnician => &DARWIN_TECHNICIAN_CONTRACT,
             Self::Commander => &COMMANDER_CONTRACT,
+            Self::OrbitApp => &ORBIT_APP_CONTRACT,
         }
     }
 
@@ -285,6 +311,7 @@ pub struct SigningInspection {
     pub agent_station: ProductDiscovery,
     pub darwin_technician: ProductDiscovery,
     pub commander: ProductDiscovery,
+    pub orbit_app: ProductDiscovery,
 }
 
 impl SigningInspection {
@@ -295,6 +322,7 @@ impl SigningInspection {
             SigningProduct::AgentStation => &self.agent_station,
             SigningProduct::DarwinTechnician => &self.darwin_technician,
             SigningProduct::Commander => &self.commander,
+            SigningProduct::OrbitApp => &self.orbit_app,
         }
     }
 
@@ -450,6 +478,7 @@ struct RunIntentFlags {
     station: bool,
     technician: bool,
     commander: bool,
+    orbit_app: bool,
 }
 
 #[derive(Default)]
@@ -507,6 +536,7 @@ pub struct SigningSettledWatermarks {
     pub agent_station: Option<SigningWatermark>,
     pub darwin_technician: Option<SigningWatermark>,
     pub commander: Option<SigningWatermark>,
+    pub orbit_app: Option<SigningWatermark>,
 }
 
 impl SigningSettledWatermarks {
@@ -515,6 +545,7 @@ impl SigningSettledWatermarks {
             SigningProduct::AgentStation => self.agent_station.as_ref(),
             SigningProduct::DarwinTechnician => self.darwin_technician.as_ref(),
             SigningProduct::Commander => self.commander.as_ref(),
+            SigningProduct::OrbitApp => self.orbit_app.as_ref(),
         }
     }
 }
@@ -667,15 +698,18 @@ impl SigningSource<'_> {
         let mut station: Option<ProductDiscovery> = None;
         let mut technician: Option<ProductDiscovery> = None;
         let mut commander: Option<ProductDiscovery> = None;
+        let mut orbit_app: Option<ProductDiscovery> = None;
         let mut station_done = false;
         let mut technician_done = false;
         let mut commander_done = false;
+        let mut orbit_app_done = false;
         let repo_path = self.settings.repository.path();
 
         for sha in &commits {
             if (station.is_some() || station_done)
                 && (technician.is_some() || technician_done)
                 && (commander.is_some() || commander_done)
+                && (orbit_app.is_some() || orbit_app_done)
             {
                 break;
             }
@@ -705,8 +739,10 @@ impl SigningSource<'_> {
                 && check_watermark(SigningProduct::DarwinTechnician, &mut technician_done);
             let need_commander = commander.is_none()
                 && check_watermark(SigningProduct::Commander, &mut commander_done);
+            let need_orbit_app = orbit_app.is_none()
+                && check_watermark(SigningProduct::OrbitApp, &mut orbit_app_done);
 
-            if !need_station && !need_technician && !need_commander {
+            if !need_station && !need_technician && !need_commander && !need_orbit_app {
                 continue;
             }
             let Some(listed) = listed_summary else {
@@ -733,7 +769,8 @@ impl SigningSource<'_> {
                     .and_then(|cache| cache.get(&cache_key))
                 && !((need_station && cached.station)
                     || (need_technician && cached.technician)
-                    || (need_commander && cached.commander))
+                    || (need_commander && cached.commander)
+                    || (need_orbit_app && cached.orbit_app))
             {
                 continue;
             }
@@ -751,7 +788,7 @@ impl SigningSource<'_> {
                 Ok(run) => run,
                 Err(err) => {
                     // Fail closed per product if any run for this commit showed signing activity.
-                    let (saw_station, saw_tech, saw_commander) =
+                    let (saw_station, saw_tech, saw_commander, saw_orbit) =
                         self.runs_signing_activity(&valid_runs).await?;
                     if saw_station && need_station {
                         station = Some(ProductDiscovery::Rejected(err.clone()));
@@ -760,7 +797,10 @@ impl SigningSource<'_> {
                         technician = Some(ProductDiscovery::Rejected(err.clone()));
                     }
                     if saw_commander && need_commander {
-                        commander = Some(ProductDiscovery::Rejected(err));
+                        commander = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if saw_orbit && need_orbit_app {
+                        orbit_app = Some(ProductDiscovery::Rejected(err));
                     }
                     continue;
                 }
@@ -775,7 +815,7 @@ impl SigningSource<'_> {
                 Ok(run) => run,
                 Err(AuthoritativeAttemptError::Transport(err)) => return Err(err),
                 Err(AuthoritativeAttemptError::Rejected(err)) => {
-                    let (saw_station, saw_tech, saw_commander) = self
+                    let (saw_station, saw_tech, saw_commander, saw_orbit) = self
                         .run_signing_activity(latest_run.id, latest_run.run_attempt)
                         .await?;
                     if saw_station && need_station {
@@ -785,7 +825,10 @@ impl SigningSource<'_> {
                         technician = Some(ProductDiscovery::Rejected(err.clone()));
                     }
                     if saw_commander && need_commander {
-                        commander = Some(ProductDiscovery::Rejected(err));
+                        commander = Some(ProductDiscovery::Rejected(err.clone()));
+                    }
+                    if saw_orbit && need_orbit_app {
+                        orbit_app = Some(ProductDiscovery::Rejected(err));
                     }
                     continue;
                 }
@@ -802,6 +845,8 @@ impl SigningSource<'_> {
                 has_product_signing_intent(SigningProduct::DarwinTechnician, &jobs, &artifacts);
             let any_commander_intent =
                 has_product_signing_intent(SigningProduct::Commander, &jobs, &artifacts);
+            let any_orbit_app_intent =
+                has_product_signing_intent(SigningProduct::OrbitApp, &jobs, &artifacts);
 
             if valid_runs.len() == 1
                 && latest_attempt.status == "completed"
@@ -819,6 +864,7 @@ impl SigningSource<'_> {
                         station: any_station_intent,
                         technician: any_technician_intent,
                         commander: any_commander_intent,
+                        orbit_app: any_orbit_app_intent,
                     },
                 );
             }
@@ -826,7 +872,8 @@ impl SigningSource<'_> {
             let station_intent = need_station && any_station_intent;
             let technician_intent = need_technician && any_technician_intent;
             let commander_intent = need_commander && any_commander_intent;
-            if !station_intent && !technician_intent && !commander_intent {
+            let orbit_app_intent = need_orbit_app && any_orbit_app_intent;
+            if !station_intent && !technician_intent && !commander_intent && !orbit_app_intent {
                 continue;
             }
 
@@ -877,6 +924,17 @@ impl SigningSource<'_> {
                     now,
                 ));
             }
+            if orbit_app_intent {
+                orbit_app = Some(verify_product_in_run(
+                    SigningProduct::OrbitApp,
+                    &latest_attempt,
+                    sha,
+                    required_check_passed,
+                    &jobs,
+                    &artifacts,
+                    now,
+                ));
+            }
         }
 
         Ok(SigningInspection {
@@ -885,6 +943,7 @@ impl SigningSource<'_> {
             agent_station: station.unwrap_or(ProductDiscovery::None),
             darwin_technician: technician.unwrap_or(ProductDiscovery::None),
             commander: commander.unwrap_or(ProductDiscovery::None),
+            orbit_app: orbit_app.unwrap_or(ProductDiscovery::None),
         })
     }
 
@@ -1161,27 +1220,32 @@ impl SigningSource<'_> {
         Err(GitHubError::Unavailable)
     }
 
-    async fn runs_signing_activity(&self, runs: &[WorkflowRun]) -> Result<(bool, bool, bool)> {
+    async fn runs_signing_activity(
+        &self,
+        runs: &[WorkflowRun],
+    ) -> Result<(bool, bool, bool, bool)> {
         let mut saw_station = false;
         let mut saw_tech = false;
         let mut saw_commander = false;
+        let mut saw_orbit = false;
         for run in runs {
-            let (st, dt, cmd) = self.run_signing_activity(run.id, run.run_attempt).await?;
+            let (st, dt, cmd, orb) = self.run_signing_activity(run.id, run.run_attempt).await?;
             saw_station |= st;
             saw_tech |= dt;
             saw_commander |= cmd;
-            if saw_station && saw_tech && saw_commander {
+            saw_orbit |= orb;
+            if saw_station && saw_tech && saw_commander && saw_orbit {
                 break;
             }
         }
-        Ok((saw_station, saw_tech, saw_commander))
+        Ok((saw_station, saw_tech, saw_commander, saw_orbit))
     }
 
     async fn run_signing_activity(
         &self,
         run_id: i64,
         run_attempt: u32,
-    ) -> Result<(bool, bool, bool)> {
+    ) -> Result<(bool, bool, bool, bool)> {
         let artifacts = self.list_run_artifacts(run_id).await?;
         let jobs = if run_attempt > 0 {
             self.list_attempt_jobs(run_id, run_attempt).await?
@@ -1192,6 +1256,7 @@ impl SigningSource<'_> {
             has_product_signing_intent(SigningProduct::AgentStation, &jobs, &artifacts),
             has_product_signing_intent(SigningProduct::DarwinTechnician, &jobs, &artifacts),
             has_product_signing_intent(SigningProduct::Commander, &jobs, &artifacts),
+            has_product_signing_intent(SigningProduct::OrbitApp, &jobs, &artifacts),
         ))
     }
 }
@@ -3766,11 +3831,13 @@ mod tests {
                 run_attempt: 1,
             }),
             commander: None,
+            orbit_app: None,
         };
         let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
         assert_eq!(steady.agent_station, ProductDiscovery::None);
         assert_eq!(steady.darwin_technician, ProductDiscovery::None);
         assert_eq!(steady.commander, ProductDiscovery::None);
+        assert_eq!(steady.orbit_app, ProductDiscovery::None);
         assert_eq!(
             per_commit_calls.load(Ordering::SeqCst),
             0,
@@ -3785,6 +3852,7 @@ mod tests {
             agent_station: None,
             darwin_technician: watermarks.darwin_technician.clone(),
             commander: None,
+            orbit_app: None,
         };
         let partial = source.inspect(&partial_wm, Utc::now()).await.unwrap();
         assert_eq!(partial.darwin_technician, ProductDiscovery::None);
@@ -4175,11 +4243,13 @@ mod tests {
                 run_id: 9500,
                 run_attempt: 1,
             }),
+            orbit_app: None,
         };
         let steady = source.inspect(&watermarks, Utc::now()).await.unwrap();
         assert_eq!(steady.agent_station, ProductDiscovery::None);
         assert_eq!(steady.darwin_technician, ProductDiscovery::None);
         assert_eq!(steady.commander, ProductDiscovery::None);
+        assert_eq!(steady.orbit_app, ProductDiscovery::None);
         assert_eq!(per_commit_calls.load(Ordering::SeqCst), 0);
 
         // 3. Direct negative verification checks on Commander: missing verify step, untrusted
@@ -4823,9 +4893,14 @@ mod tests {
                     && err.message.contains(DARWIN_TECHNICIAN_CONTRACT.build_job)
         ));
 
-        // 4. AgentStation and Commander STILL REJECT when `build_job` starts before
-        //    `Checks verdict` completes (even if `attest_job` starts after both complete).
-        for product in [SigningProduct::AgentStation, SigningProduct::Commander] {
+        // 4. AgentStation, Commander, and OrbitApp STILL REJECT when `build_job` starts before
+        //    `Checks verdict` completes (even if `attest_job` starts after both complete),
+        //    and OrbitApp accepts the valid ordered DAG.
+        for product in [
+            SigningProduct::AgentStation,
+            SigningProduct::Commander,
+            SigningProduct::OrbitApp,
+        ] {
             let (jobs, artifacts) =
                 build_fixture(product, (0, 20), (19, 25), (25, 35), (35, 45), (45, 55));
             assert!(
@@ -4839,5 +4914,25 @@ mod tests {
                 "{product:?} must reject build_job starting before Checks verdict completed"
             );
         }
+        let (orbit_jobs, orbit_artifacts) = build_fixture(
+            SigningProduct::OrbitApp,
+            (0, 10),
+            (10, 25),
+            (25, 35),
+            (35, 45),
+            (45, 55),
+        );
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::OrbitApp,
+                &run,
+                COMMIT_A,
+                true,
+                &orbit_jobs,
+                &orbit_artifacts,
+                now,
+            ),
+            ProductDiscovery::Candidate(cand) if cand.product == SigningProduct::OrbitApp
+        ));
     }
 }

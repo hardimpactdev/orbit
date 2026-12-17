@@ -106,6 +106,8 @@ pub enum ApprovedMacApp {
     Commander,
     /// Conn Agent Station (`Conn Server.app`, `com.nckrtl.conn-server`, team `9SVJ4SYB9B`).
     Station,
+    /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, team `9SVJ4SYB9B`).
+    Orbit,
 }
 
 impl ApprovedMacApp {
@@ -115,6 +117,7 @@ impl ApprovedMacApp {
         match self {
             Self::Commander => "commander",
             Self::Station => "station",
+            Self::Orbit => "orbit",
         }
     }
 
@@ -130,6 +133,7 @@ impl ApprovedMacApp {
         match self {
             Self::Commander => ApprovedBundle::ConnGpui,
             Self::Station => ApprovedBundle::Station,
+            Self::Orbit => ApprovedBundle::Orbit,
         }
     }
 
@@ -149,7 +153,7 @@ impl ApprovedMacApp {
     #[must_use]
     pub const fn team_id(self) -> &'static str {
         match self {
-            Self::Commander | Self::Station => TRUSTED_TEAM_ID,
+            Self::Commander | Self::Station | Self::Orbit => TRUSTED_TEAM_ID,
         }
     }
 
@@ -207,7 +211,7 @@ impl ApprovedMacApp {
         ];
         match self {
             Self::Commander => COMMANDER_HELPER_PATHS,
-            Self::Station => &[],
+            Self::Station | Self::Orbit => &[],
         }
     }
 
@@ -219,12 +223,13 @@ impl ApprovedMacApp {
 
     /// Whether `restart_if_running = true` is permitted for this app.
     ///
-    /// Always `false` for [`Self::Commander`] and [`Self::Station`] so active desktop sessions and
-    /// running `conn-server` processes are never force-killed during atomic `.app` swaps.
+    /// Always `false` for [`Self::Commander`], [`Self::Station`], and [`Self::Orbit`] so active
+    /// desktop sessions, running `conn-server`, and running menu-bar `OrbitApp` processes are
+    /// never force-killed during atomic `.app` swaps.
     #[must_use]
     pub const fn allows_restart_if_running(self) -> bool {
         match self {
-            Self::Commander | Self::Station => false,
+            Self::Commander | Self::Station | Self::Orbit => false,
         }
     }
 
@@ -990,6 +995,59 @@ mod tests {
         assert!(app.expected_helper_paths().is_empty());
         assert!(!app.allows_cef_runtime());
         assert!(!app.allows_restart_if_running());
+    }
+
+    #[test]
+    fn approved_orbit_metadata_and_order_validation_match_signing_policy() {
+        let app = ApprovedMacApp::Orbit;
+        assert_eq!(app.slug(), "orbit");
+        assert_eq!(app.id(), "orbit");
+        assert_eq!(app.bundle(), ApprovedBundle::Orbit);
+        assert_eq!(app.bundle_id(), "dev.hardimpact.orbit");
+        assert_eq!(app.app_name(), "Orbit.app");
+        assert_eq!(app.team_id(), "9SVJ4SYB9B");
+        assert_eq!(app.executable_name(), "OrbitApp");
+        assert_eq!(app.main_executable_path(), "Contents/MacOS/OrbitApp");
+        assert_eq!(app.icon_name(), "Orbit");
+        assert_eq!(app.icon_relative_path(), "Contents/Resources/Orbit.icns");
+        assert!(app.matches_icon_plist_value("Orbit"));
+        assert!(app.matches_icon_plist_value("Orbit.icns"));
+        assert!(!app.matches_icon_plist_value("AppIcon"));
+        assert_eq!(app.source_commit_plist_key(), "OrbitAppCommit");
+        assert!(app.expected_helpers().is_empty());
+        assert!(app.expected_helper_paths().is_empty());
+        assert!(!app.allows_cef_runtime());
+        assert!(!app.allows_restart_if_running());
+
+        let orbit_order = AppInstallOrder {
+            app: ApprovedMacApp::Orbit,
+            source_commit: SAMPLE_COMMIT.into(),
+            release_version: "0.1.0".into(),
+            download_url: format!(
+                "https://orbit-releases.eu-central.upcloudobjects.com/macos/orbit/{SAMPLE_COMMIT}/orbit-macos-arm64.zip?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature={SECRET_SIG}"
+            ),
+            allowed_download_hosts: vec!["orbit-releases.eu-central.upcloudobjects.com".into()],
+            expected_archive_sha256: SAMPLE_SHA.into(),
+            expected_archive_bytes: 3_500_000,
+            expected_bundle_id: "dev.hardimpact.orbit".into(),
+            expected_team_id: TRUSTED_TEAM_ID.into(),
+            expected_cef_runtime: None,
+            install_scope: MacAppInstallScope::Applications,
+            restart_if_running: false,
+        };
+        orbit_order.validate().expect("valid orbit install order");
+        assert_eq!(
+            serde_json::to_value(ApprovedMacApp::Orbit).unwrap(),
+            serde_json::json!("orbit")
+        );
+
+        let mut with_restart = orbit_order.clone();
+        with_restart.restart_if_running = true;
+        assert!(with_restart.validate().is_err());
+
+        let mut with_cef = orbit_order.clone();
+        with_cef.expected_cef_runtime = sample_order().expected_cef_runtime;
+        assert!(with_cef.validate().is_err());
     }
 
     #[test]

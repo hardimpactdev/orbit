@@ -87,7 +87,11 @@ const AUDIT_COMMAND: &str = "gateway:auto-app-delivery:reconcile";
 const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
 
 /// Approved macOS `.app` bundles reconciled automatically from UpCloud S3 onto enrolled Macs.
-const MANAGED_APPS: &[ApprovedMacApp] = &[ApprovedMacApp::Commander, ApprovedMacApp::Station];
+const MANAGED_APPS: &[ApprovedMacApp] = &[
+    ApprovedMacApp::Commander,
+    ApprovedMacApp::Station,
+    ApprovedMacApp::Orbit,
+];
 
 /// Error code settled when an agent returns a malformed or mismatched `AppInstallReceipt`.
 const ERROR_BAD_RECEIPT: &str = "macos_app_install.bad_receipt";
@@ -96,6 +100,7 @@ const fn artifact_key_for(app: ApprovedMacApp) -> ArtifactKey {
     match app {
         ApprovedMacApp::Commander => ArtifactKey::MacosCommander,
         ApprovedMacApp::Station => ArtifactKey::MacosStation,
+        ApprovedMacApp::Orbit => ArtifactKey::MacosOrbit,
     }
 }
 
@@ -103,6 +108,7 @@ const fn signing_bundle_wire_for(app: ApprovedMacApp) -> &'static str {
     match app {
         ApprovedMacApp::Commander => "conn_gpui",
         ApprovedMacApp::Station => "station",
+        ApprovedMacApp::Orbit => "orbit",
     }
 }
 
