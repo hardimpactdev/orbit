@@ -100,10 +100,6 @@ def unknown(errors, receipt, allowed, where=""):
             errors.append(where + field + ": unknown field; allowed: " + ", ".join(allowed))
 
 
-def blank(value):
-    return value is None or (isinstance(value, str) and not value.strip())
-
-
 def list_of_text(errors, receipt, field):
     """A nonempty list of nonblank text, each entry trimmed."""
     if field not in receipt:
@@ -172,27 +168,24 @@ def validate(receipt):
         if verdict not in VERDICTS:
             errors.append("verdict: must be one of " + ", ".join(VERDICTS))
             return commit, errors
-        allowed = ("verdict", "commit", "blocking_findings")
-        if verdict == "approved":
-            allowed += ("title", "body")
-        elif verdict == "blocked":
-            allowed += ("title", "body") + BLOCKER
+        if verdict == "blocked":
+            allowed = ("verdict", "commit") + BLOCKER
+        elif verdict == "approved":
+            allowed = ("verdict", "commit", "blocking_findings", "title", "body")
+        else:
+            allowed = ("verdict", "commit", "blocking_findings")
         for field in receipt:
-            if field in BLOCKER and verdict != "blocked":
+            if field in allowed:
+                continue
+            if field in BLOCKER:
                 errors.append(field + ": only a blocked receipt has it")
-            elif field in ("title", "body") and verdict == "changes_requested":
+            elif field in ("title", "body"):
                 errors.append(field + ": only an approved receipt has it")
-            elif field not in allowed:
+            elif field == "blocking_findings":
+                errors.append(field + ": a blocked receipt has no blocking findings")
+            else:
                 errors.append(field + ": unknown field; allowed: " + ", ".join(allowed))
         if verdict == "blocked":
-            items = receipt.get("blocking_findings")
-            if "blocking_findings" in receipt and not isinstance(items, list):
-                errors.append("blocking_findings: must be a list")
-            elif items:
-                errors.append("blocking_findings: a blocked receipt has no blocking findings")
-            for field in ("title", "body"):
-                if not blank(receipt.get(field)):
-                    errors.append(field + ": a blocked receipt has no " + field)
             for field in ("capability", "reason"):
                 nonblank(errors, receipt, field)
                 if isinstance(receipt.get(field), str):

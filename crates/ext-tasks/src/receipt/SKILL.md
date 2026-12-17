@@ -55,9 +55,10 @@ and `commit`, the full reviewed SHA; leave `commit` out to use the checkout's
   `capability` (a short name such as `gateway_api`, `swamp_proof_verify`,
   `macos_runtime`, or `network_access`), `reason` (why the commit could not be
   verified), and `required_evidence` (a nonempty list of the checks or evidence
-  that would verify it). Leave out `blocking_findings`, `title`, and `body`.
-  Orbit keeps the commit as the candidate, counts no review round, and pauses
-  the task until an operator resumes the review of the same commit.
+  that would verify it). Leave out `blocking_findings`, `title`, and `body`
+  entirely. Orbit keeps the commit as the candidate, counts no review round,
+  and pauses the task until an operator resumes the review of the same commit,
+  possibly with evidence they verified elsewhere.
 
 ```sh
 ~/.orbit/orbit-receipt <handoff-id> <<'EOF'

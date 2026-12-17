@@ -30,7 +30,8 @@ const FINISH: &str = "tasks.finish";
 /// Core clone admission's refusal while the Project's default is creating, refreshing, failed or catching up.
 const SEED_IN_FLIGHT: &str = "instance.default_seed_in_flight";
 
-/// A requested start's optional task model policy, as its validated request body.
+/// A requested start's optional task model policy, and the evidence for a blocked review, as its validated request
+/// body.
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Start {
@@ -38,7 +39,14 @@ pub(crate) struct Start {
     allowed_models: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_requests: Option<u64>,
+    /// What the operator verified for the candidate a blocked review holds. It goes into the released review's
+    /// prompt, and is never stored with a waiting start.
+    #[serde(default, skip_serializing)]
+    evidence: Option<String>,
 }
+
+/// The longest `evidence` of a start, in characters.
+const EVIDENCE_MAX: usize = 16_000;
 
 impl Start {
     pub(crate) fn parse(body: &[u8]) -> HostResult<Self> {
@@ -46,9 +54,21 @@ impl Start {
             Self::default()
         } else {
             serde_json::from_slice(body).map_err(|_| {
-                crate::validation("Send an optional list of allowed_models and max_requests.")
+                crate::validation(
+                    "Send an optional list of allowed_models, max_requests and evidence.",
+                )
             })?
         };
+        if let Some(evidence) = &start.evidence {
+            if crate::trim_text(evidence).is_empty() {
+                return Err(crate::validation("evidence: must be nonblank text"));
+            }
+            if evidence.chars().count() > EVIDENCE_MAX {
+                return Err(crate::validation(format!(
+                    "evidence: must hold at most {EVIDENCE_MAX} characters"
+                )));
+            }
+        }
         start.policy()?;
         Ok(start)
     }
@@ -228,6 +248,16 @@ pub(crate) async fn start(
     let task = group(id).await?;
     let instance = store::task_instance(id).await?.and_then(|i| i.instance_id);
     check_start(&task, instance)?;
+    if start.evidence.is_some()
+        && task
+            .attention
+            .as_ref()
+            .is_none_or(|attention| attention.reason != AttentionReason::ReviewBlocked)
+    {
+        return Err(crate::validation(
+            "evidence: applies only to a task flagged review_blocked",
+        ));
+    }
     // A task that already has its Instance no longer needs its runner node to take a new one.
     if instance.is_none()
         && let Target::Mac(runner) = target(&*host, &task).await?
@@ -497,10 +527,12 @@ async fn attempt(
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
     let mut admitted = AdmissionSignal(admitted);
+    let mut start = start;
+    let evidence = start.as_mut().and_then(|start| start.evidence.take());
     match provision(host, id, start, trigger, &mut admitted).await {
         Ok(Provisioned::Instance(instance)) => {
             admitted.signal();
-            if let Err(error) = workflow::start(host, id).await {
+            if let Err(error) = workflow::start(host, id, evidence.as_deref()).await {
                 // The copy is ready; the implementer's first turn is what failed.
                 turn_failed(id, trigger, &error).await?;
                 return Err(error);
@@ -1202,6 +1234,34 @@ mod tests {
         let stored = Start::stored(&text).unwrap();
         assert!(stored.requested());
         assert_eq!(stored.max_requests, Some(7));
+    }
+
+    #[test]
+    fn evidence_is_nonblank_bounded_and_never_stored_with_a_waiting_start() {
+        let start =
+            Start::parse(br#"{"evidence": "proof-verify passed", "max_requests": 7}"#).unwrap();
+        assert_eq!(start.evidence.as_deref(), Some("proof-verify passed"));
+        assert_eq!(start.stored_text().unwrap(), r#"{"max_requests":7}"#);
+        assert_eq!(
+            Start::parse(br#"{"evidence": "x"}"#).unwrap().stored_text(),
+            None
+        );
+        let long = format!(
+            r#"{{"evidence": "{}"}}"#,
+            "x".repeat(super::EVIDENCE_MAX + 1)
+        );
+        for body in [
+            &br#"{"evidence": " \n"}"#[..],
+            br#"{"evidence": 7}"#,
+            long.as_bytes(),
+        ] {
+            assert_eq!(
+                Start::parse(body).unwrap_err().code,
+                "validation_failed",
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
     }
 
     #[test]

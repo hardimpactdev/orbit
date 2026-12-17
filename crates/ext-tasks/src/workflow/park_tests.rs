@@ -343,7 +343,7 @@ async fn a_wake_with_nothing_left_to_do_parks_again(_app: Application) {
     .await
     .unwrap();
     let fake = fake("asleep").await;
-    start(&fake.host(), group.id).await.unwrap();
+    start(&fake.host(), group.id, None).await.unwrap();
     woken(&fake).await;
 
     assert_eq!(fake.calls(), ["instance_wake", "instance_sleep_frozen"]);
@@ -786,7 +786,7 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     let agent = store::agents(group.id, None).await.unwrap()[0].id;
     let delivery: Delivery = serde_json::from_value(json!({
         "candidate_commit": HEAD,
@@ -827,7 +827,7 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     assert_eq!(fake.power(), "asleep");
 
     // `task:start` wakes the parked `check_failed` task and re-runs the pending check.
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     woken(&fake).await;
     assert_eq!(fake.power(), "awake");
     assert!(fake.calls().contains(&"instance_wake"));
@@ -839,7 +839,7 @@ async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     edit(group.id, |workflow| {
         let Step::Agent(active) = &mut workflow.step else {
             panic!("expected active agent");
@@ -864,7 +864,7 @@ async fn a_turn_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     assert_eq!(fake.power(), "asleep");
 
     // `task:start` wakes the parked instance and retries the failed turn.
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     woken(&fake).await;
     assert_eq!(
         fake.calls(),
@@ -944,7 +944,7 @@ async fn a_review_limit_task_parks_and_wakes_on_task_start(_app: Application) {
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     let mut workflow = queue(
         &group,
         &group,
@@ -972,7 +972,7 @@ async fn a_review_limit_task_parks_and_wakes_on_task_start(_app: Application) {
     assert_eq!(fake.calls(), ["instance_sleep_frozen"]);
     assert_eq!(fake.power(), "asleep");
 
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     woken(&fake).await;
     assert_eq!(
         fake.calls(),
@@ -1004,7 +1004,7 @@ async fn turn_finished_after_turn_failed_does_not_schedule_spurious_park_before_
     let group = task_with_instance().await;
     let fake = fake("awake").await;
     let host = fake.host();
-    start(&host, group.id).await.unwrap();
+    start(&host, group.id, None).await.unwrap();
     let agent = store::agent(store::agents(group.id, None).await.unwrap()[0].id)
         .await
         .unwrap();
@@ -1074,4 +1074,128 @@ async fn turn_finished_after_turn_failed_does_not_schedule_spurious_park_before_
         "unexpected park scheduled on TurnFinished: {:?}",
         fake.calls()
     );
+}
+
+/// A blocked review parks the task instance as its receipt is applied, frees its slot, and `task:start` with evidence
+/// wakes it and sends the held review of the same commit with that evidence.
+#[laravel::test(app = app)]
+async fn a_blocked_review_parks_and_task_start_with_evidence_reviews_the_same_commit(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    let candidate = Commit::parse(&format!("{:040x}", 7)).unwrap();
+    let workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(candidate.clone()),
+        "Independently review the candidate.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("awake").await;
+    let host = fake.host();
+    dispatch_with_host(&host, group.id).await.unwrap();
+    let Step::Agent(ActiveAgent {
+        id: reviewer,
+        turn: Turn::Accepted { run_id, .. },
+        ..
+    }) = store::workflow(group.id).await.unwrap().unwrap().step
+    else {
+        panic!("expected the accepted review")
+    };
+    let thread_id = store::agent(reviewer)
+        .await
+        .unwrap()
+        .conversation_id
+        .unwrap();
+    let obs = |id: &str, event| orbit_proto::conn::Observation {
+        instance_id: u64::try_from(INSTANCE).unwrap(),
+        event_id: id.into(),
+        thread_id: thread_id.clone(),
+        project_id: "project".into(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event,
+    };
+    let receipt = json!({
+        "verdict": "blocked",
+        "commit": candidate.as_str(),
+        "capability": "swamp_proof_verify",
+        "reason": "Swamp proof-verify runs only on the fan-out hosts.",
+        "required_evidence": ["swamp proof-verify task/start"],
+    });
+    fake.calls.lock().unwrap().clear();
+    observe(
+        Arc::clone(&host),
+        &obs("finished", crate::workflow::tests::finished(&run_id)),
+    )
+    .await
+    .unwrap();
+    observe(
+        Arc::clone(&host),
+        &obs(
+            "settled",
+            crate::workflow::tests::settled(
+                &run_id,
+                &[(&run_id, ReceiptFile::Present(receipt.to_string()))],
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    park::settled().await;
+
+    // The receipt pauses the review and the task instance parks: no turn is sent for the held review.
+    assert_eq!(
+        attention(&tasks::find(group.id).await.unwrap()),
+        Some(AttentionReason::ReviewBlocked)
+    );
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert!(workflow.review.held);
+    assert!(matches!(
+        &workflow.step,
+        Step::Agent(ActiveAgent {
+            candidate: Some(kept),
+            turn: Turn::Pending { event_id: None, .. },
+            ..
+        }) if *kept == candidate
+    ));
+    assert!(!fake.calls().contains(&"task_turn"), "{:?}", fake.calls());
+    assert!(
+        fake.calls().contains(&"instance_sleep_frozen"),
+        "{:?}",
+        fake.calls()
+    );
+    assert_eq!(fake.power(), "asleep");
+
+    start(
+        &host,
+        group.id,
+        Some("swamp proof-verify task/start passed on Beast."),
+    )
+    .await
+    .unwrap();
+    woken(&fake).await;
+    assert!(
+        fake.calls().ends_with(&["instance_wake", "task_turn"]),
+        "{:?}",
+        fake.calls()
+    );
+    let sent = fake.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(sent.contains("swamp_proof_verify"), "{sent}");
+    assert!(
+        sent.contains(&format!(
+            "Evidence the operator supplied for commit {}",
+            candidate.as_str()
+        )),
+        "{sent}"
+    );
+    assert!(sent.contains("passed on Beast."), "{sent}");
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert!(!workflow.review.held);
+    assert!(attention(&tasks::find(group.id).await.unwrap()).is_none());
 }

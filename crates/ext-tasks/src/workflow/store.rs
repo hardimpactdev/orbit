@@ -207,7 +207,7 @@ impl Receipt<'_> {
     fn encoded(&self) -> HostResult<(&str, &Commit, String)> {
         let (kind, commit, json) = match self {
             Self::Delivery(receipt) => ("delivery", &receipt.candidate_commit, encode(receipt)?),
-            Self::Review(receipt) => ("review", &receipt.commit, encode(receipt)?),
+            Self::Review(receipt) => ("review", receipt.commit(), encode(receipt)?),
         };
         Ok((kind, commit, json))
     }

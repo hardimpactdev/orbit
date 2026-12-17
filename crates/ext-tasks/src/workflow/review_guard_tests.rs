@@ -112,7 +112,7 @@ async fn implementer_prompt(task: i64) -> String {
 }
 
 pub(super) async fn start(task: i64) -> bool {
-    tasks::transaction(async { prepare_start(task).await })
+    tasks::transaction(async { prepare_start(task, None).await })
         .await
         .unwrap()
 }
@@ -541,7 +541,7 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
     )
     .await
     .unwrap();
-    assert!(prepare_start(id).await.unwrap());
+    assert!(prepare_start(id, None).await.unwrap());
 
     // Four edit turns, each delivering a commit, as task:turn sends them.
     for n in 1..=4u8 {

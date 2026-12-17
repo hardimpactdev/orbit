@@ -70,8 +70,9 @@ impl TaskReviews for Reviews {
             };
             let review: receipt::Review = serde_json::from_str(&json)
                 .map_err(|error| database_error(laravel::Error::msg(error.to_string())))?;
-            Ok(review.commit == *commit
-                && matches!(review.verdict, receipt::Verdict::Approved { .. }))
+            Ok(
+                matches!(review, receipt::Review::Approved { commit: reviewed, .. } if reviewed == *commit),
+            )
         })
     }
 

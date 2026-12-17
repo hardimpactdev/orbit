@@ -1,6 +1,6 @@
 //! A `blocked` review: the reviewer could not verify the candidate. The task keeps the candidate, counts no review
-//! round, sends nothing to the implementer, and waits with `review_blocked` until `task:start` reviews the same commit
-//! again.
+//! round, sends nothing to the implementer, and holds the reviewer's next turn with `review_blocked` until `task:start`
+//! reviews the same commit again, with the operator's evidence when given.
 
 use laravel::Application;
 use orbit_extension::task_merge::TaskReviews as _;
@@ -10,6 +10,13 @@ use super::review_guard_tests::{
 };
 use super::tests::{accept, app, observe_receipt, recovery_of};
 use super::*;
+
+/// `task:start` with the operator's `evidence`, as its body names it.
+async fn start_with(task: i64, evidence: &str) -> bool {
+    tasks::transaction(async { prepare_start(task, Some(evidence)).await })
+        .await
+        .unwrap()
+}
 
 fn blocked_on(commit: &Commit, capability: &str) -> Value {
     json!({
@@ -102,17 +109,21 @@ async fn a_blocked_review_keeps_the_candidate_and_counts_no_round(_app: Applicat
     );
     assert_eq!(store::agent(agent).await.unwrap().state, "idle");
     let workflow = store::workflow(group.id).await.unwrap().unwrap();
-    assert_eq!(
-        workflow.blocked,
-        Some(BlockedReview {
-            commit: sha(2),
-            capability: "gateway_api".into()
+    // The one held turn of the review round guard, with no event that would send it.
+    assert!(workflow.review.held);
+    assert!(matches!(
+        workflow.step,
+        Step::Agent(ActiveAgent {
+            turn: Turn::Pending { event_id: None, .. },
+            ..
         })
-    );
+    ));
     // No round is counted: the rejected commit and the count are the first change request's.
     assert_eq!(workflow.review.count, 1);
     assert_eq!(workflow.review.rejected, Some(sha(1)));
-    assert!(!workflow.review.held);
+    // Its task instance may park while it waits.
+    assert!(is_parkable_attention_reason(AttentionReason::ReviewBlocked));
+    assert!(needs_park_after_attention(group.id).await.unwrap());
     assert!(pending_check(group.id).await.unwrap().is_none());
     assert_eq!(tasks::find(group.id).await.unwrap().status, "reviewing");
     // A restart sends nothing, and nothing passes an approval gate.
@@ -139,11 +150,18 @@ async fn task_start_reviews_the_blocked_candidate_again(_app: Application) {
     .await;
     assert_review_blocked(flagged(group.id).await, &sha(1), "swamp_proof_verify");
 
-    assert!(start(group.id).await);
+    assert!(start_with(group.id, "proof-verify task/start passed.").await);
     let workflow = store::workflow(group.id).await.unwrap().unwrap();
-    assert_eq!(workflow.blocked, None);
-    let (agent, candidate, _) = reviewer_turn(group.id).await;
+    assert!(!workflow.review.held);
+    let (agent, candidate, prompt) = reviewer_turn(group.id).await;
     assert_eq!(candidate, sha(1));
+    assert!(
+        prompt.ends_with(&format!(
+            "Evidence the operator supplied for commit {}, for what blocked the last review:\nproof-verify task/start passed.",
+            sha(1).as_str()
+        )),
+        "{prompt}"
+    );
     assert_eq!(store::agent(agent).await.unwrap().state, "working");
     // The released turn goes out like any queued turn; no implementer turn and no check come first.
     assert_eq!(recovery_of(group.id).await, Recovery::Dispatch);
@@ -194,8 +212,12 @@ async fn blocked_reviews_never_reach_the_review_limit(_app: Application) {
         assert_review_blocked(flagged(group.id).await, &sha(1), "macos_runtime");
         let workflow = store::workflow(group.id).await.unwrap().unwrap();
         assert_eq!(
-            workflow.review,
-            ReviewRounds::default(),
+            (
+                workflow.review.count,
+                workflow.review.rejected,
+                workflow.review.held
+            ),
+            (0, None, true),
             "blocked review {n}"
         );
         assert!(start(group.id).await);
@@ -264,7 +286,7 @@ async fn a_blocked_review_of_another_commit_is_refused(_app: Application) {
     assert_eq!(blocked_handoffs(group.id, &sha(9)).await, 0);
     assert!(flagged(group.id).await.is_none());
     let workflow = store::workflow(group.id).await.unwrap().unwrap();
-    assert_eq!(workflow.blocked, None);
+    assert!(!workflow.review.held);
     let Step::Agent(ActiveAgent {
         candidate: Some(candidate),
         nudged: true,
@@ -375,42 +397,6 @@ async fn a_correction_round_resumes_its_blocked_review(_app: Application) {
     let held = held_approval(group.id).await.unwrap().unwrap();
     assert_eq!(held.commit, sha(1));
     assert!(held.held);
-}
-
-/// A `review_blocked` workflow without its reviewer turn on the candidate is refused, never sent or panicked on.
-#[laravel::test(app = app)]
-async fn a_blocked_review_without_its_candidate_is_refused(_app: Application) {
-    let group = group_task().await;
-    checked(group.id, "1", &sha(1)).await;
-    review(group.id, "review-1", &blocked_on(&sha(1), "gateway_api")).await;
-    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
-    let Step::Agent(active) = &mut workflow.step else {
-        panic!("expected the reviewer turn")
-    };
-    active.candidate = None;
-    store::save(group.id, &workflow).await.unwrap();
-
-    let refused = tasks::transaction(async { prepare_start(group.id).await })
-        .await
-        .unwrap_err();
-    assert_eq!(
-        refused.code, "tasks.review_blocked_unavailable",
-        "{refused:?}"
-    );
-    assert!(
-        refused
-            .message
-            .contains("no reviewer turn on its candidate"),
-        "{refused:?}"
-    );
-    assert!(
-        store::workflow(group.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .blocked
-            .is_some()
-    );
 }
 
 /// A restart flags a held blocked review again when its flag is gone, and never sends it.
