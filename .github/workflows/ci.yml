@@ -1687,3 +1687,26 @@ jobs:
           if-no-files-found: error
           overwrite: true
           retention-days: 14
+
+  # Orbit requires every matching check on a SHA to pass. Give skipped runs on other events
+  # a different name so a merge group sharing the main commit cannot block deployment.
+  main-deploy-ready:
+    name: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'Main deploy ready' || 'Deployment gate inactive' }}
+    needs: [required, verdict, publish]
+    if: >-
+      always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require successful main checks and publication
+        env:
+          REQUIRED_RESULT: ${{ needs.required.result }}
+          VERDICT_RESULT: ${{ needs.verdict.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+        run: |
+          set -euo pipefail
+          echo "required=$REQUIRED_RESULT verdict=$VERDICT_RESULT publish=$PUBLISH_RESULT"
+          [[ "$REQUIRED_RESULT" == "success" ]]
+          [[ "$VERDICT_RESULT" == "success" ]]
+          [[ "$PUBLISH_RESULT" == "success" || "$PUBLISH_RESULT" == "skipped" ]]
