@@ -1042,6 +1042,9 @@ mod tests {
         fn stop_units(&mut self) -> Result<Vec<String>, ActionError> {
             self.call("stop_units")?;
             self.units_active = false;
+            if self.nested {
+                self.call("stop_guests")?;
+            }
             Ok(vec!["web".into()])
         }
         fn resume_units(&mut self, _units: &[String]) -> Result<(), ActionError> {
@@ -1053,6 +1056,13 @@ mod tests {
             self.call("write_manifest")
         }
         fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError> {
+            if self.nested {
+                let machine = std::cell::RefCell::new(&mut *self);
+                super::super::machine::snapshot_inner(
+                    |argv| machine.borrow_mut().call(&argv.join(" ")),
+                    || machine.borrow_mut().call(&format!("inner_snapshot:{name}")),
+                )?;
+            }
             self.call(&format!("snapshot_create:{name}"))?;
             self.snapshots.push(name.into());
             self.snapshots_attached.push(self.attached);
@@ -1470,7 +1480,11 @@ mod tests {
         let out = create(&mut m, &plan(&steps)).unwrap();
         let at = |m: &Fake, call: &str| m.calls.iter().position(|c| c == call).expect(call);
         assert!(at(&m, "start_units") < at(&m, "check_fleet"));
-        assert!(at(&m, "check_fleet") < at(&m, "snapshot_create:next-c1"));
+        let sync = "sync -f /srv/inner-pool";
+        assert!(at(&m, "check_fleet") < at(&m, "stop_guests"));
+        assert!(at(&m, "stop_guests") < at(&m, sync));
+        assert!(at(&m, sync) < at(&m, "inner_snapshot:next-c1"));
+        assert!(at(&m, "inner_snapshot:next-c1") < at(&m, "snapshot_create:next-c1"));
         assert_eq!(out["phases"]["fleet"]["state"], "done");
         assert_eq!(m.snapshots, ["seed-c1"]);
 
@@ -1486,13 +1500,25 @@ mod tests {
             m.calls
         );
 
+        m.calls.clear();
+        m.fail_at = Some(sync.into());
+        let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
+        assert_eq!(err.code(), "instance.container_seed_failed");
+        assert!(
+            err.message().contains("sync -f /srv/inner-pool broke"),
+            "{err}"
+        );
+        assert!(!m.calls.iter().any(|c| c.starts_with("inner_snapshot:")));
+        assert_eq!(m.snapshots, ["seed-c1"]);
+        assert!(m.units_active);
+
         let deployed = deploy(&mut m, &deploy_plan(&steps)).unwrap();
         assert_eq!(deployed["fleet"]["guests"], json!(["gateway"]));
         assert_eq!(m.snapshots, ["seed-c2"]);
 
         let mut plain = fresh();
         let out = create(&mut plain, &plan(&steps)).unwrap();
-        assert!(!plain.calls.iter().any(|c| c == "check_fleet"));
+        assert!(!plain.calls.iter().any(|c| c == "check_fleet" || c == sync));
         assert!(out["phases"].get("fleet").is_none());
     }
 

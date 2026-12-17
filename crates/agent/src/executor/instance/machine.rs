@@ -998,6 +998,16 @@ fn snapshot_without_secrets(project: &str, container: &str, name: &str) -> Resul
     }
 }
 
+pub(super) fn snapshot_inner(
+    run: impl FnOnce(&[&str]) -> Result<(), ActionError>,
+    create: impl FnOnce() -> Result<(), ActionError>,
+) -> Result<(), ActionError> {
+    // ZFS flushes native roots in-kernel, but with zfs.block_mode=true it sees only a zvol.
+    // Use syncfs on the mounted Btrfs filesystem to flush its dirty pages before the snapshot.
+    run(&["sync", "-f", orbit_proto::nested_fleet::MOUNT])?;
+    create()
+}
+
 impl Machine for Container<'_> {
     fn container_exists(&mut self) -> Result<bool, ActionError> {
         Ok(incus::exists(&self.project, &self.name)?)
@@ -1906,7 +1916,10 @@ fi
         // A nested seed's inner half goes first; a container half an earlier run left under this name goes with it.
         if let Some(inner) = self.inner() {
             snapshot(&self.project, &self.name, name, orbit_incus::State::Absent)?;
-            inner.snapshot_create(name)?;
+            snapshot_inner(
+                |argv| Ok(exec(&self.project, &self.name, 300, argv).map(drop)?),
+                || inner.snapshot_create(name),
+            )?;
         }
         // A seed holds none of the default's model credentials. Setup step logs live on `/run`, a tmpfs no snapshot
         // holds.
