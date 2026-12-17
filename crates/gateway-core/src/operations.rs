@@ -159,7 +159,9 @@ pub fn action_timeout(kind: &str) -> Duration {
         | action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS
         | action::NODE_POOL_EXPAND => PROCESS_ACTION_TIMEOUT,
         action::PROCESS_UPDATE => DOCKER_PROCESS_ACTION_TIMEOUT,
-        action::INSTANCE_SLEEP | action::INSTANCE_WAKE => POWER_ACTION_TIMEOUT,
+        action::INSTANCE_SLEEP | action::INSTANCE_SLEEP_FROZEN | action::INSTANCE_WAKE => {
+            POWER_ACTION_TIMEOUT
+        }
         // Restarting the Instance's units may take up to 2 minutes.
         action::INSTANCE_CONNECTION_ENVIRONMENT
         | action::INSTANCE_SYNC_ENVIRONMENT
@@ -1438,6 +1440,10 @@ mod tests {
         );
         assert_eq!(action_timeout(action::INSTANCE_WAKE), POWER_ACTION_TIMEOUT);
         assert_eq!(action_timeout(action::INSTANCE_SLEEP), POWER_ACTION_TIMEOUT);
+        assert_eq!(
+            action_timeout(action::INSTANCE_SLEEP_FROZEN),
+            POWER_ACTION_TIMEOUT
+        );
         for kind in [
             action::INSTANCE_TRANSFER_EXPORT,
             action::INSTANCE_TRANSFER_IMPORT,

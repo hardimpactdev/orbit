@@ -8,6 +8,15 @@
 # more round or a new implementer turn after the refusal's `check_failed`, the per-subtask and per-fixup counts, an
 # interactive task counting only after `task:finish`, and the count kept across a nudge, a reload and a restart are
 # proven by the Tasks workflow tests in crates/ext-tasks/src/workflow/review_guard_tests.rs.
+#
+# Parking (`task/park-and-wake`) is proven here only where no agent loop is needed: a flagged `running` task never parks,
+# so its task instance is still awake when the operator puts it to sleep. Not proven here, for the same reason as the
+# review loop: a published task parking on its own, re-parking after a round, the freeze-only sleep refusing a container
+# whose memory does not fit in swap (`instance.sleep_would_stop`), and a lagging node agent refusing it
+# (`action.unknown`). Those are proven by crates/ext-tasks/src/workflow/park_tests.rs, the gateway-instances test
+# `a_task_sleep_only_freezes_and_a_refusal_leaves_the_instance_awake`, the agent's dispatch tests and the power crate's
+# freeze-only tests; the slot a park frees is proven by the Gateway test
+# `linux_task_parked_task_instance_frees_its_slot_for_a_queued_start`.
 command: task:start
 chart: task/start
 target: gateway
@@ -628,6 +637,7 @@ cases:
     timeout: 7200
     covers:
       - "once the first turn failed (the model upstream refuses) and the task is flagged, nothing automatic reaches the task instance, so the operator's sleep stays until task:start"
+      - "a flagged running task never parks: its task instance is still awake when the operator puts it to sleep"
       - "a running task whose task instance an operator put to sleep is accepted by task:start, which records a wake request and answers without waiting; the wake runs as its own Operation and resends the turn after it"
       - "the wake is an instance.wake Operation on the task instance, and the task instance is awake afterwards"
       - "the start's Operation succeeds and the task stays running: nothing failed against the sleeping task instance"
@@ -695,6 +705,14 @@ cases:
                 status: 200
                 json:
                   - {path: data.needs_attention, equals: true}
+          # Not parked: the task is flagged and not waiting for review, so Orbit left its task instance awake.
+          - api:
+              method: GET
+              path: "instances/${copy}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.power, equals: awake}
           - api:
               method: POST
               path: "instances/${copy}/sleep"

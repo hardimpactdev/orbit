@@ -206,6 +206,51 @@ fn exactly_32_mib_anonymous_is_allowed_but_more_stops_without_a_plan() {
     }
 }
 #[test]
+fn a_freeze_only_sleep_freezes_what_fits_and_thaws_and_refuses_what_would_stop() {
+    let (_dir, power, api) = fixture();
+    fs::write(
+        api.root.join("memory.stat"),
+        format!("anon {RESIDUAL_ANON}\nfile 0\n"),
+    )
+    .expect("anon");
+    let receipt = power.sleep_frozen_with(&api, "2", "op1").expect("sleep");
+    assert_eq!(receipt.sleep, "frozen");
+
+    let (_dir, power, api) = fixture();
+    fs::write(
+        api.root.join("memory.stat"),
+        format!("anon {}\nfile 0\n", RESIDUAL_ANON + 1),
+    )
+    .expect("anon");
+    let refused = power
+        .sleep_frozen_with(&api, "2", "op1")
+        .expect_err("would stop");
+    assert_eq!(refused.to_string(), SLEEP_WOULD_STOP);
+    // Thawed and never stopped: the container runs with its limits back, and no recovery state is left.
+    assert_eq!(
+        *api.actions.lock().expect("actions"),
+        vec!["freeze", "unfreeze"]
+    );
+    assert_eq!(api.instance.lock().expect("instance").status, "running");
+    assert!(!Power::kernel_frozen(&api.root).expect("frozen"));
+    assert_eq!(read(&api.root.join("memory.swap.max")).expect("limit"), "0");
+    assert!(!power.state.join("2/limits.json").exists());
+    assert!(!power.state.join("2/plan.json").exists());
+}
+#[test]
+fn a_freeze_only_sleep_refuses_a_stopped_container() {
+    let (_dir, power, api) = fixture();
+    api.instance.lock().expect("instance").status = "stopped".to_owned();
+    assert_eq!(
+        power
+            .sleep_frozen_with(&api, "2", "op1")
+            .expect_err("inactive")
+            .to_string(),
+        "instance.container_inactive"
+    );
+    assert!(api.actions.lock().expect("actions").is_empty());
+}
+#[test]
 fn discard_is_idempotent_and_does_not_change_live_limits() {
     let (_dir, power, api) = fixture();
     power.sleep_with(&api, "2", "op1").expect("sleep");

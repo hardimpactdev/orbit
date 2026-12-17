@@ -64,6 +64,7 @@ fn linux_agent(fail_first_create: bool, fail_destroy: bool) -> Arc<Agent> {
                 Ok(json!({}))
             }
             action::INSTANCE_SLEEP => Ok(json!({})),
+            action::INSTANCE_SLEEP_FROZEN => Ok(json!({"sleep": "frozen"})),
             action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS => Ok(json!({"installed": []})),
             _ => Ok(json!({})),
         }
@@ -601,6 +602,33 @@ async fn linux_task_slots_count_task_instances_never_feature_instances(app: Appl
     idb::set_power(held, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
+    settle_linux_wakeups().await;
+    let copy = wait_task_copy(project, &waiter).await;
+    assert_eq!(copy.node, "beast");
+    let created = wait_create_for(&s, copy.id).await;
+    assert_eq!(created["status"], "succeeded", "{created}");
+    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+}
+
+/// Parking a waiting task (`task/park-and-wake`) puts its task instance to sleep through the Host's freeze-only sleep:
+/// the sleep frees its slot, and a start queued for that slot is admitted at once.
+#[laravel::test(app = linux_app)]
+async fn linux_task_parked_task_instance_frees_its_slot_for_a_queued_start(app: Application) {
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    let default_id = add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+    let parked = add_active_task_copy(project, default_id, "beast", "parked-task").await;
+    let waiter = todo_task(&s, project).await;
+    let op = begin_start(&app, &s, &waiter).await;
+    assert_eq!(
+        op.result.as_ref().unwrap()["waiting"]["code"],
+        INSTANCE_TASK_CAPACITY_REACHED
+    );
+
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    host.instance_sleep_frozen(parked).await.unwrap();
+    assert_eq!(idb::get(parked).await.unwrap().unwrap().power, "asleep");
     settle_linux_wakeups().await;
     let copy = wait_task_copy(project, &waiter).await;
     assert_eq!(copy.node, "beast");

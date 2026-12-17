@@ -18,6 +18,7 @@ curl -X POST https://gateway.example/api/v1/instances/12/sleep
 - **Execution**: starts an `instance.sleep` Operation and returns `202 Accepted`. Publishes a sealed `instance.sleep` order (`<operation>.instance.sleep.0`) with the Instance's recorded `address`, which the node reserves on the container's network interface first so a container that sleep stops boots at the same address. The node then points the Instance's Routes at its agent's wake socket, and freezes or stops the container; a freeze that fails while the container still runs points the Routes back. A sleep the node could not finish (`instance.container_sleep_incomplete`) is followed by a wake (`<operation>.instance.wake.0`), so the Instance is not left unavailable.
 - **Result**: on success the Instance's `power` is `asleep` and the result holds the node's report: `sleep` (`frozen` or `stopped`), the memory plan and the bytes reclaimed.
 - **Repeating**: a sleep of a sleeping Instance is safe; the node holds one lock per Instance.
+- **Task instances**: the tasks extension starts the same Operation, with input `freeze_only: true`, to park a task that only waits on its pull request (see [A waiting task gives its room back](/concepts/tasks#a-waiting-task-gives-its-room-back)). Its order is `instance.sleep_frozen`, which never stops the container. When the memory does not fit in swap, the node thaws the container again and the sleep fails with `instance.sleep_would_stop`. A node agent without that action refuses it (`action.unknown`).
 - **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
 
 ## Flow
@@ -47,4 +48,4 @@ curl -X POST https://gateway.example/api/v1/instances/12/sleep
 | `422` | `validation.failed` | `"The request data is invalid."` — `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 | `500` | `internal` | Internal database error. |
 
-A sleep that fails on the node reports one of these codes in the Operation's `error`: `instance.container_sleep_incomplete`, `instance.container_frozen_unmanaged` or `instance.container_freeze_failed`.
+A sleep that fails on the node reports one of these codes in the Operation's `error`: `instance.container_sleep_incomplete`, `instance.container_frozen_unmanaged` or `instance.container_freeze_failed`, and for a task instance's freeze-only sleep also `instance.sleep_would_stop` or `action.unknown`.

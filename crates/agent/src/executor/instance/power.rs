@@ -118,6 +118,37 @@ pub fn sleep(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::Action
     sleep_instance(ctx, &p, false)
 }
 
+/// `instance.sleep_frozen`: the sleep of a development Instance that only ever freezes. A container whose memory does
+/// not fit in swap is thawed again, its sites swapped back, and the sleep refuses with
+/// [`orbit_power::SLEEP_WOULD_STOP`]; a stopped container refuses as `instance.container_inactive`. Params
+/// `{"instance_id", "address"?}`. Answers the sleep receipt, always `sleep: "frozen"`.
+pub fn sleep_frozen(ctx: &Context, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    let p: SleepParams = parse(params)?;
+    if p.production || p.automatic {
+        return Err(orbit_proto::ActionError::coded(
+            "instance.sleep_unsupported",
+            "A freeze-only sleep puts a development Instance to sleep on request only.",
+        ));
+    }
+    let id = checked_id(p.instance_id)?;
+    let power = power(&ctx.roles)?;
+    locked(power, &id, || {
+        if !power.target_exists(&id) {
+            return Err(format!("container {} not found", container_name(p.instance_id)).into());
+        }
+        if let Some(ip) = &p.address {
+            let project = project_of(&ctx.roles, p.instance_id)?;
+            super::pin_address(&project, &container_name(p.instance_id), ip)?;
+        }
+        sleep_with(
+            || swap(&ctx.roles, p.instance_id, true),
+            || power.sleep_frozen(&id, orbit_proto::action::INSTANCE_SLEEP_FROZEN),
+            || power.target_running(&id),
+            || swap(&ctx.roles, p.instance_id, false),
+        )
+    })
+}
+
 fn sleep_instance(
     ctx: &Context,
     p: &SleepParams,
@@ -660,7 +691,9 @@ fn sleep_with(
             }
             if matches!(
                 failure.message(),
-                "instance.container_freeze_failed" | "instance.container_frozen_unmanaged"
+                "instance.container_freeze_failed"
+                    | "instance.container_frozen_unmanaged"
+                    | orbit_power::SLEEP_WOULD_STOP
             ) {
                 let code = failure.message().to_owned();
                 return Err(failure.with_code(code));

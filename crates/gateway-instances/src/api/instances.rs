@@ -15,7 +15,7 @@ mod logs;
 mod mailpit;
 pub mod node_services;
 pub mod power;
-pub use power::wake_for_task;
+pub use power::{sleep_for_task, wake_for_task};
 mod production;
 mod promote;
 mod rename;

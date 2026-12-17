@@ -20,6 +20,7 @@ mod lifecycle;
 mod merge;
 mod metrics;
 mod model;
+mod park;
 mod pricing;
 mod publish;
 mod queue;

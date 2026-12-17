@@ -1,8 +1,9 @@
 sequenceDiagram
   %% kind: tasks.park_and_wake
   %% internal: `tasks.park_and_wake` names the tasks extension's own reactions that put a waiting task's task instance to sleep and wake it before work resumes; it is not a public API command, HTTP endpoint or MCP tool. It uses core's `instance.sleep` and `instance.wake` Operations (see `instance/sleep` and `instance/wake`) and adds no endpoint
-  %% not built yet: the park and the finish below, decided by the owner on 2026-12-16: a task whose agents are finished and that is only waiting must not hold room on its node; today a Linux task instance sleeps only when an operator puts it to sleep, and the wake below is what is built
-  %% not built yet: `parked_at` on `task:show` and `task:list`, and the last usage reading before the sleep
+  %% not built yet: the finish below where `task/complete` and `task/cancel` still list it; the park and the wake are built, decided by the owner on 2026-12-16: a task whose agents are finished and that is only waiting must not hold room on its node
+  %% not built yet: `parked_at` on `task:show` and `task:list`; today they show the task instance's power
+  %% not built yet: a third red CI round flagged `ci_failed` as a point that looks at parking (see `task/publish-and-merge`); today any flag keeps a task awake
   %% not built yet: core's task liveness guard on `instance.sleep` (listed in `instance/sleep`), so the agent's idle sweep and `instance:sleep` refuse a task instance; only this reaction puts it to sleep, under the task lock
   %% not built yet: a task whose approval is held unpublished in today's `review_before_pr` mode parks too, decided on 2026-12-16; `task:complete` and `task:request-changes` wake it before they touch it
   autonumber
@@ -43,10 +44,12 @@ sequenceDiagram
       G->>T: Take a last usage reading<br/>every agent of the task
       %%> What it does:
       %%> - usage is read while the task instance is still awake, so completing or cancelling a parked task needs no wake to read it
-      G->>I: Put the task instance to sleep<br/>instance.sleep · asked for by tasks
-      I->>T: Freeze the container<br/>or stop it when its memory does not fit in swap
+      G->>I: Put the task instance to sleep<br/>instance.sleep · freeze only · asked for by tasks
+      I->>T: Freeze the container<br/>never stop it · instance.sleep_frozen
       %%> What it does:
-      %%> - the checkout, the task branch and `.git/orbit/receipts` stay on disk; a container that is stopped instead of frozen loses its running Conn threads, which the next round handles (see the wake below)
+      %%> - the node agent's `instance.sleep_frozen` freezes the container and reclaims its memory into swap, as `instance.sleep` does; a container whose memory does not fit in swap is thawed again and keeps running, and the sleep refuses `instance.sleep_would_stop`: parking never stops a container, so the agents' Conn threads survive for the next round
+      %%> - parking happens only when the task instance's memory fits in swap; otherwise the task stays awake and keeps its slot
+      %%> - the checkout, the task branch and `.git/orbit/receipts` stay on disk
       alt asleep
         I-->>G: Operation succeeded<br/>power asleep
         G->>D: Record the park<br/>parked_at · status stays waiting_for_review
@@ -55,10 +58,11 @@ sequenceDiagram
         %%> - `task:show` and `task:list` show the task `waiting_for_review` with its task instance asleep since `parked_at`; the node's memory and CPU go back to other Instances
         %%> - the task lock goes once the park is recorded
       else sleep refused or failed
-        I--xG: 409 instance.lifecycle_busy · Operation failed
+        I--xG: 409 instance.lifecycle_busy · instance.sleep_would_stop<br/>action.unknown · node offline · Operation failed
         G->>D: Leave the task instance awake<br/>no needs_attention
         %%> What it does:
         %%> - a sleep that does not happen is not a problem for the task: it waits awake; core already wakes a container it could not fully put to sleep (`instance.container_sleep_incomplete`)
+        %%> - a node agent from before `instance.sleep_frozen` refuses the unknown action (`action.unknown`) and touches nothing, so a lagging node never runs the ordinary sleep that can stop the container
         %%> - the next point where the task only waits, or the next Gateway start, tries again; no retry timer runs
       end
     end

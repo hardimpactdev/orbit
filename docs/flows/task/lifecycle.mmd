@@ -7,7 +7,7 @@ sequenceDiagram
   %% not built yet: removing the unused `failed` status, so `completed` and `cancelled` are a task's only ends; today `failed` is still a stored status in the `Task` schema and the `status` filter of `task:list`, though no step moves a task to it
   %% not built yet: folding the `factory` extension into `tasks`, so the tasks extension owns every reaction to its own open pull request, with `auto_merge` and `maintenance` kept as separate per-Project settings (see `task/publish-and-merge`)
   %% not built yet: `task:cancel` closes an open pull request on GitHub (see `task/cancel`); today it leaves the pull request open
-  %% not built yet: parking a waiting task's task instance (see `task/park-and-wake`), decided by the owner on 2026-12-16; today a Linux task instance sleeps only when an operator puts it to sleep, and every step that needs it wakes it first
+  %% not built yet: parking a task whose approval is held before publication in today's `review_before_pr` mode (see `task/park-and-wake`); today it stays awake
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=intent tone=blue
@@ -162,6 +162,7 @@ sequenceDiagram
     %%> - the pull request is open with the approved commit as its head, no agent turn is pending or still unsettled, no check runs and no publication step is in flight; a waiting `ci_failed` hold parks too
     %%> What it does:
     %%> - the Instance sleeps and gives its room on the node back; its checkout and receipts stay on disk and the task stays `waiting_for_review`
+    %%> - the sleep only freezes: when the Instance's memory does not fit in swap it stays awake and keeps its slot
     %%> Not covered:
     %%> - a macOS task VM cannot sleep and keeps its slot until it is destroyed; a task flagged `needs_attention` before publication stays awake
   end

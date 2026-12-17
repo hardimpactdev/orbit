@@ -2090,3 +2090,98 @@ async fn a_task_wake_during_a_running_sleep_waits_for_it_then_wakes(app: Applica
     );
     assert_eq!(idb::get(id).await.unwrap().unwrap().power, "awake");
 }
+
+/// A node agent for a task instance's freeze-only sleep: Instance 1's container freezes, Instance 2's memory does not
+/// fit in swap, and Instance 3's node runs an agent from before `instance.sleep_frozen`, which refuses a kind it does
+/// not know as every agent's dispatch does. The ordinary sleep would stop a container; this agent fails the test if it
+/// is ever sent.
+fn task_sleep_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(|kind, params| match kind {
+            action::INSTANCE_SLEEP_FROZEN => match params["instance_id"].as_i64() {
+                Some(1) => Ok(json!({"sleep": "frozen", "plan": "ready"})),
+                Some(2) => Err(orbit_proto::ActionError::coded(
+                    "instance.sleep_would_stop",
+                    "instance.sleep_would_stop",
+                )),
+                _ => Err(
+                    orbit_proto::ActionError::from(format!("unknown action kind: {kind}"))
+                        .with_code("action.unknown"),
+                ),
+            },
+            action::INSTANCE_SLEEP => {
+                panic!("a task instance's sleep must never be the ordinary sleep")
+            }
+            _ => Ok(json!({})),
+        });
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+#[laravel::test(app = task_sleep_app)]
+async fn a_task_sleep_only_freezes_and_a_refusal_leaves_the_instance_awake(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    dev_node("dev", "10.9.0.5", true).await;
+    db::record_seal_key("dev", &agent.seal_key("dev"))
+        .await
+        .unwrap();
+    let frozen = instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
+    let full = instance_on("dev", "full", "laravel-app", idb::status::ACTIVE).await;
+    let old = instance_on("dev", "old-agent", "laravel-app", idb::status::ACTIVE).await;
+    assert_eq!((frozen, full, old), (1, 2, 3));
+
+    // The container froze: the Instance sleeps, through an `instance.sleep` Operation that asked for freeze only.
+    super::sleep_for_task(&s, frozen).await.unwrap();
+    assert_eq!(idb::get(frozen).await.unwrap().unwrap().power, "asleep");
+    let op = db::latest_instance_operation(frozen, operations::power::SLEEP)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.input["freeze_only"], true);
+    assert_eq!(op.status, db::Status::Succeeded);
+    // A sleeping Instance needs no sleep.
+    super::sleep_for_task(&s, frozen).await.unwrap();
+
+    // The memory did not fit and the old agent does not know the action: both refuse, and the Instance stays awake.
+    let error = super::sleep_for_task(&s, full).await.unwrap_err();
+    assert_eq!(error.code, "instance.sleep_would_stop");
+    assert_eq!(idb::get(full).await.unwrap().unwrap().power, "awake");
+    let error = super::sleep_for_task(&s, old).await.unwrap_err();
+    assert_eq!(error.code, "instance.sleep_failed");
+    assert!(
+        error.message.contains("unknown action kind"),
+        "{}",
+        error.message
+    );
+    assert_eq!(idb::get(old).await.unwrap().unwrap().power, "awake");
+
+    // Another Operation holds the Instance: refused at once, nothing sent.
+    let deploy = uuid::Uuid::new_v4();
+    s.locks.hold(
+        deploy,
+        operations::instances::DEPLOY,
+        &[operations::instances::instance_key(full)],
+    );
+    let sent = agent.runs().len();
+    let error = super::sleep_for_task(&s, full).await.unwrap_err();
+    assert_eq!(error.code, "instance.lifecycle_busy");
+    assert_eq!(agent.runs().len(), sent);
+    s.locks.release(deploy);
+    assert!(
+        agent
+            .runs()
+            .iter()
+            .all(|run| run.kind == action::INSTANCE_SLEEP_FROZEN)
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_task_sleep_on_an_offline_node_leaves_the_instance_awake(app: Application) {
+    let s = state(&app).await;
+    dev_node("dev", "10.9.0.5", false).await;
+    let id = instance_on("dev", "shop", "laravel-app", idb::status::ACTIVE).await;
+    let error = super::sleep_for_task(&s, id).await.unwrap_err();
+    assert_eq!(error.code, "instance.sleep_failed");
+    assert_eq!(idb::get(id).await.unwrap().unwrap().power, "awake");
+}

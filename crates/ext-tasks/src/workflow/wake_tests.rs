@@ -18,7 +18,7 @@ use orbit_extension::{
     RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts, Secret, StartProcess,
     TaskPullRequest, Transactions,
     live::PendingEvent,
-    task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback},
+    task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback, TaskMergeQueue},
     testing::TestTransactions,
 };
 use orbit_proto::instance_check::{Checked, Commit, MergeRound};
@@ -42,6 +42,8 @@ struct Fake {
     gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The error the next wake fails with; `None` wakes the task instance.
     wake_error: Mutex<Option<String>>,
+    /// The code a freeze-only sleep refuses with; `None` puts the task instance to sleep.
+    sleep_refusal: Mutex<Option<&'static str>>,
     calls: Mutex<Vec<&'static str>>,
     operations: Mutex<Vec<Run>>,
 }
@@ -416,6 +418,17 @@ impl Host for Fake {
         })
     }
 
+    fn instance_sleep_frozen(&self, _id: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            self.called("instance_sleep_frozen");
+            if let Some(code) = *self.sleep_refusal.lock().unwrap() {
+                return Err(Refusal::conflict(code, "The task instance stays awake."));
+            }
+            *self.power.lock().unwrap() = "asleep";
+            Ok(())
+        })
+    }
+
     fn process<'a>(
         &'a self,
         node: &'a str,
@@ -613,7 +626,47 @@ impl Host for Fake {
     }
 }
 
-/// The test database with one [`Fake`] bound as the Gateway's Host, so live events and the steps both reach it.
+/// The merge queue as Factory runs it for a published task: when it looks at the task's pull request it starts the
+/// merge round it was given, if any.
+#[derive(Default)]
+struct MergeQueue {
+    round: Mutex<Option<MergeRound>>,
+}
+
+impl TaskMergeQueue for MergeQueue {
+    fn github_event(
+        &self,
+        _project: i64,
+        _event: orbit_extension::task_merge::MergeEvent,
+    ) -> BoxFuture<'_, HostResult<usize>> {
+        unreachable!("github_event")
+    }
+
+    fn task_published(&self, task: i64) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            let round = self.round.lock().unwrap().clone();
+            if let Some(round) = round {
+                let host = laravel::resolve::<dyn Host>().await.unwrap();
+                start_merge_round(&*host, task, round).await?;
+            }
+            Ok(())
+        })
+    }
+
+    fn start(&self, _task: i64, _pull_request: u64) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("start")
+    }
+
+    fn start_dependency_merge(
+        &self,
+        _tasks: Vec<i64>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        unreachable!("start_dependency_merge")
+    }
+}
+
+/// The test database with one [`Fake`] bound as the Gateway's Host, so live events and the steps both reach it, and a
+/// [`MergeQueue`] that starts no round until a test gives it one.
 fn app() -> Application {
     crate::tests::app_with(|services| {
         services.singleton(|_| async { Ok(Fake::default()) });
@@ -621,6 +674,12 @@ fn app() -> Application {
             let fake: Arc<Fake> = app.resolve::<Fake>().await?;
             let host: Arc<dyn Host> = fake;
             Ok(host)
+        });
+        services.singleton(|_| async { Ok(MergeQueue::default()) });
+        services.singleton_as(|app| async move {
+            let queue: Arc<MergeQueue> = app.resolve::<MergeQueue>().await?;
+            let queue: Arc<dyn TaskMergeQueue> = queue;
+            Ok(queue)
         });
     })
 }
@@ -946,16 +1005,16 @@ async fn a_merge_round_wakes_before_it_fetches_the_base(_app: Application) {
         .await
         .unwrap_err();
     assert_eq!(refused.code, "tasks.instance_waking");
+    let queue = laravel::container::resolve::<MergeQueue>().await.unwrap();
+    *queue.round.lock().unwrap() = Some(round);
     woken(&fake).await;
-    assert_eq!(fake.calls(), ["instance_wake"]);
-    start_merge_round(&*fake.host(), group.id, round)
-        .await
-        .unwrap();
 
+    // The merge queue starts the round before parking is looked at, so the woken task instance stays awake for it.
     assert_eq!(
         fake.calls(),
         ["instance_wake", "prepare_task_merge", "task_turn"]
     );
+    assert_eq!(fake.power(), "awake");
 }
 
 #[laravel::test(app = app)]
@@ -1023,7 +1082,9 @@ async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Applicatio
             "instance_wake",
             "export_task_branch",
             "push_task_branch",
-            "ready_task_pull_request"
+            "ready_task_pull_request",
+            // The republished task only waits again: it parks.
+            "instance_sleep_frozen"
         ]
     );
     assert!(
@@ -1032,6 +1093,7 @@ async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Applicatio
             .unwrap()
     );
     assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert_eq!(fake.power(), "asleep");
 }
 
 #[laravel::test(app = app)]
@@ -1160,3 +1222,6 @@ async fn a_turn_held_at_the_review_limit_wakes_nothing_until_task_start_releases
     assert_eq!(workflow.review.count, REVIEW_LIMIT);
     assert!(turn_accepted(&workflow));
 }
+
+#[path = "park_tests.rs"]
+mod park_tests;

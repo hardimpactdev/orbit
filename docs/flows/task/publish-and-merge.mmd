@@ -9,7 +9,6 @@ sequenceDiagram
   %% not built yet: conflict detection on a `push` to the default branch, with or without `auto_merge`; today GitHub's `push` only wakes automatic deployment, and only Factory's auto-merge admission reads `mergeable: false`
   %% not built yet: the new `needs_attention` reason `cleanup_failed` when the teardown after a merge fails; today a merge only records `merged_at` and nothing is torn down
   %% not built yet: `task:start` on a `waiting_for_review` task flagged `publish_failed` retries the publication (see `task/start`); today the flag's message says "Use task:complete to retry it", and `task:complete` publishes the approved commit before it destroys the Instance
-  %% not built yet: parking the task instance once the task only waits (see `task/park-and-wake`); today it stays awake while the pull request is open unless an operator puts it to sleep, and the wake before a round is built
   autonumber
   %% lane I icon=server pill=instance tone=amber
   %% lane G icon=gateway pill=reacts tone=blue
@@ -54,8 +53,8 @@ sequenceDiagram
     %%> Checks:
     %%> - the pull request is open and ready with the approved commit as its head, no agent turn is pending or still unsettled, no check runs, no publication step is in flight and no round waits to start
     %%> What it does:
-    %%> - the Instance sleeps and gives its room on the node back; the task stays `waiting_for_review` with `parked_at`, and its checkout and receipts stay on disk
-    %%> - a sleep that is refused or fails leaves the Instance awake, as today, without flagging the task
+    %%> - the Instance sleeps and gives its room on the node back; the task stays `waiting_for_review` with its task instance asleep, and its checkout and receipts stay on disk
+    %%> - the sleep only freezes: when the Instance's memory does not fit in swap, or the sleep is refused or fails, the Instance stays awake on its slot without flagging the task
     %%> Not covered:
     %%> - a macOS task VM cannot sleep and keeps its slot (see `task/slot-release`); a task flagged `needs_attention` before publication stays awake
   end
