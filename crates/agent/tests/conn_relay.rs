@@ -96,3 +96,550 @@ async fn an_existing_role_thread_accepts_a_prompt_without_waiting_for_a_turn() {
     assert_eq!(accepted.thread_id, "review-thread");
     mock.abort();
 }
+
+// A fake Station for the first turn of a task: it lists the task checkout's project, launches
+// the thread and accepts the first prompt, or refuses either as the Conn Server does
+// (`conn-mcp` `transport.rs`: an `OrchestratorMcpFailure` in one JSON text item, with an
+// optional `task_refusal`).
+
+/// Fixed Station text for a model refusal (`conn-mcp` `task_refusal.rs`).
+const MODEL_TEXT: &str = "The Conn Server cannot run the task's model on its provider instance. Choose a model the instance lists as available.";
+/// Fixed Station text for an effort refusal.
+const EFFORT_TEXT: &str = "The Conn Server does not accept the task's reasoning effort for its model. Choose an effort the model lists as available.";
+/// A synthetic private marker in the prompt, the model and the Station's legacy message. It
+/// never reaches the task's error.
+const PRIVATE: &str = "orbit-private-5c1e9";
+
+#[derive(Clone)]
+enum Reply {
+    /// A `tools/call` result.
+    Result(Value),
+    /// A whole JSON-RPC reply, such as one with `error`.
+    Rpc(Value),
+    /// An HTTP failure.
+    Status(StatusCode),
+    /// A JSON body of this many bytes.
+    Oversized(usize),
+}
+
+struct Station {
+    sse: bool,
+    launch: std::sync::Mutex<std::collections::VecDeque<Reply>>,
+    send: std::sync::Mutex<std::collections::VecDeque<Reply>>,
+    /// Each tool call as `(name, arguments)`.
+    calls: std::sync::Mutex<Vec<(String, Value)>>,
+    /// The client request IDs of prompts Conn accepted: a retried send with one is answered
+    /// with its earlier run and delivers nothing again.
+    delivered: std::sync::Mutex<Vec<String>>,
+}
+
+impl Station {
+    fn new(sse: bool, launch: Vec<Reply>, send: Vec<Reply>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            sse,
+            launch: std::sync::Mutex::new(launch.into()),
+            send: std::sync::Mutex::new(send.into()),
+            calls: Default::default(),
+            delivered: Default::default(),
+        })
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+}
+
+/// The next reply in `queue`; the last one repeats.
+fn next(queue: &std::sync::Mutex<std::collections::VecDeque<Reply>>) -> Reply {
+    let mut queue = queue.lock().unwrap();
+    if queue.len() > 1 {
+        queue.pop_front().unwrap()
+    } else {
+        queue.front().cloned().expect("a reply")
+    }
+}
+
+async fn station(
+    axum::extract::State(station): axum::extract::State<std::sync::Arc<Station>>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    assert_eq!(headers["authorization"], "Bearer prompt-session");
+    if request["method"] == "initialize" {
+        return Response::builder()
+            .header("mcp-session-id", "test-mcp")
+            .body(Body::empty())
+            .unwrap();
+    }
+    assert_eq!(headers["mcp-session-id"], "test-mcp");
+    if request["method"] == "notifications/initialized" {
+        return StatusCode::ACCEPTED.into_response();
+    }
+    let name = request["params"]["name"].as_str().unwrap().to_owned();
+    let arguments = request["params"]["arguments"].clone();
+    station
+        .calls
+        .lock()
+        .unwrap()
+        .push((name.clone(), arguments.clone()));
+    let reply = match name.as_str() {
+        "conn_project_list" => Reply::Result(success(json!({
+            "projects": [{"id": "project-1", "workspaceRoot": "/srv/workspace"}],
+            "nextCursor": null
+        }))),
+        "conn_thread_launch" => next(&station.launch),
+        "conn_thread_send" => {
+            let reply = next(&station.send);
+            let accepted = match &reply {
+                Reply::Result(result) => result["isError"] == false,
+                // A lost acknowledgement: Conn accepted the prompt, its answer never arrived.
+                Reply::Status(status) => status.is_server_error(),
+                _ => false,
+            };
+            let id = arguments["clientRequestId"].as_str().unwrap().to_owned();
+            let mut delivered = station.delivered.lock().unwrap();
+            if delivered.contains(&id) {
+                Reply::Result(sent())
+            } else {
+                if accepted {
+                    delivered.push(id);
+                }
+                reply
+            }
+        }
+        other => panic!("unexpected tool {other}"),
+    };
+    let body = match reply {
+        Reply::Status(status) => return status.into_response(),
+        Reply::Oversized(bytes) => {
+            let pad = "x".repeat(bytes);
+            return Response::builder()
+                .header("content-type", "application/json")
+                .body(Body::from(format!(
+                    r#"{{"jsonrpc":"2.0","id":1,"pad":"{pad}"}}"#
+                )))
+                .unwrap();
+        }
+        Reply::Result(result) => json!({"jsonrpc": "2.0", "id": 1, "result": result}),
+        Reply::Rpc(reply) => reply,
+    };
+    if station.sse {
+        let changed = json!({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"});
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from(format!(
+                "event: message\ndata: {changed}\n\nevent: message\ndata: {body}\n\n"
+            )))
+            .unwrap()
+    } else {
+        Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+}
+
+fn success(value: Value) -> Value {
+    json!({"content": [{"type": "text", "text": value.to_string()}], "structuredContent": value, "isError": false})
+}
+
+fn launched() -> Reply {
+    Reply::Result(success(
+        json!({"threadId": "task-thread", "title": "Task", "status": "idle"}),
+    ))
+}
+
+fn sent() -> Value {
+    success(json!({"threadId": "task-thread", "runId": "run:task-thread:1", "status": "queued"}))
+}
+
+/// A refused tool call as the Conn Server serializes it: the legacy `code` and `message`, and
+/// `task_refusal` when given.
+fn failure(task_refusal: Option<Value>) -> Value {
+    let mut failure = json!({
+        "_tag": "OrchestratorMcpFailure",
+        "code": "invalid_request",
+        "message": format!("Model {PRIVATE} is not available on instance codex-{PRIVATE}."),
+    });
+    if let Some(marker) = task_refusal {
+        failure["task_refusal"] = marker;
+    }
+    json!({"content": [{"type": "text", "text": failure.to_string()}], "isError": true})
+}
+
+fn refused(code: &str, message: &str) -> Reply {
+    Reply::Result(failure(Some(json!({"code": code, "message": message}))))
+}
+
+fn new_turn(request_id: uuid::Uuid) -> TaskTurn {
+    TaskTurn {
+        instance_id: 7,
+        request_id,
+        target: TaskTurnTarget::New {
+            title: "Task".into(),
+            model: orbit_proto::rpc::TaskTurnModel {
+                instance_id: "codex".into(),
+                model: format!("gpt-{PRIVATE}"),
+                options: [(
+                    "reasoningEffort".to_owned(),
+                    orbit_proto::rpc::ModelOption::Text("ultra".into()),
+                )]
+                .into(),
+            },
+        },
+        prompt: format!("Implement the task. {PRIVATE}"),
+    }
+}
+
+/// Runs `turns` against `station` with one relay.
+async fn turns(
+    station: &std::sync::Arc<Station>,
+    turns: Vec<TaskTurn>,
+) -> Vec<Result<orbit_proto::rpc::TaskTurnReply, String>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = Relay::new(
+        Guest(format!("http://{}", listener.local_addr().unwrap())),
+        "/srv/workspace",
+    )
+    .unwrap();
+    let app = Router::new()
+        .route("/mcp", post(self::station))
+        .with_state(station.clone());
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut results = Vec::new();
+    for turn in turns {
+        let result = relay.task_turn(turn).await;
+        if let Err(error) = &result {
+            assert!(!error.contains(PRIVATE), "{error}");
+        }
+        results.push(result);
+    }
+    mock.abort();
+    results
+}
+
+/// The first turn's error with a launch answered by `launch` and a send by `send`.
+async fn first_turn(sse: bool, launch: Reply, send: Reply) -> (String, Vec<String>) {
+    let station = Station::new(sse, vec![launch], vec![send]);
+    let [result] = turns(&station, vec![new_turn(uuid::Uuid::new_v4())])
+        .await
+        .try_into()
+        .unwrap();
+    (result.unwrap_err(), station.names())
+}
+
+const GENERIC_LAUNCH: &str = "conn.prompt_refused: Conn refused conn_thread_launch";
+const GENERIC_SEND: &str = "conn.prompt_refused: Conn refused conn_thread_send";
+const LAUNCHED: [&str; 2] = ["conn_project_list", "conn_thread_launch"];
+const SENT: [&str; 3] = [
+    "conn_project_list",
+    "conn_thread_launch",
+    "conn_thread_send",
+];
+
+#[tokio::test]
+async fn task_refusal_a_refused_launch_relays_the_station_model_refusal_and_sends_no_prompt() {
+    let (error, calls) = first_turn(
+        false,
+        refused("model_refused", MODEL_TEXT),
+        Reply::Result(sent()),
+    )
+    .await;
+    assert_eq!(error, format!("tasks.model_refused: {MODEL_TEXT}"));
+    assert_eq!(calls, LAUNCHED);
+}
+
+#[tokio::test]
+async fn task_refusal_a_refused_launch_over_sse_relays_the_station_effort_refusal() {
+    let (error, calls) = first_turn(
+        true,
+        refused("effort_refused", EFFORT_TEXT),
+        Reply::Result(sent()),
+    )
+    .await;
+    assert_eq!(error, format!("tasks.effort_refused: {EFFORT_TEXT}"));
+    assert_eq!(calls, LAUNCHED);
+}
+
+#[tokio::test]
+async fn task_refusal_an_idle_launch_then_a_refused_first_send_relays_the_station_effort_refusal() {
+    let (error, calls) =
+        first_turn(false, launched(), refused("effort_refused", EFFORT_TEXT)).await;
+    assert_eq!(error, format!("tasks.effort_refused: {EFFORT_TEXT}"));
+    assert_eq!(calls, SENT);
+}
+
+#[tokio::test]
+async fn task_refusal_an_idle_launch_then_a_refused_first_send_over_sse_relays_the_model_refusal() {
+    let (error, calls) = first_turn(true, launched(), refused("model_refused", MODEL_TEXT)).await;
+    assert_eq!(error, format!("tasks.model_refused: {MODEL_TEXT}"));
+    assert_eq!(calls, SENT);
+}
+
+#[tokio::test]
+async fn task_refusal_a_refused_follow_up_send_keeps_its_prompt_private() {
+    let station = Station::new(
+        true,
+        vec![launched()],
+        vec![refused("model_refused", MODEL_TEXT)],
+    );
+    let [result] = turns(
+        &station,
+        vec![TaskTurn {
+            instance_id: 7,
+            request_id: uuid::Uuid::new_v4(),
+            target: TaskTurnTarget::Existing {
+                thread_id: "task-thread".into(),
+            },
+            prompt: format!("Follow up. {PRIVATE}"),
+        }],
+    )
+    .await
+    .try_into()
+    .unwrap();
+    assert_eq!(
+        result.unwrap_err(),
+        format!("tasks.model_refused: {MODEL_TEXT}")
+    );
+    assert_eq!(station.names(), ["conn_thread_send"]);
+}
+
+#[tokio::test]
+async fn task_refusal_a_512_byte_text_is_relayed_unchanged() {
+    let ascii = "a".repeat(512);
+    let (error, _) = first_turn(false, refused("model_refused", &ascii), launched()).await;
+    assert_eq!(error, format!("tasks.model_refused: {ascii}"));
+}
+
+#[tokio::test]
+async fn task_refusal_a_512_byte_multibyte_text_is_relayed_unchanged() {
+    // 170 three-byte characters and two ASCII bytes make 512 bytes.
+    let multibyte = format!("{}ab", "€".repeat(170));
+    assert_eq!(multibyte.len(), 512);
+    let (error, _) = first_turn(true, launched(), refused("effort_refused", &multibyte)).await;
+    assert_eq!(error, format!("tasks.effort_refused: {multibyte}"));
+}
+
+#[tokio::test]
+async fn task_refusal_over_513_bytes_takes_the_generic_failure_without_truncation() {
+    let over = [
+        "a".repeat(513),
+        format!("{}abc", "€".repeat(170)),
+        // A character that would cross the limit is not cut: the whole text is refused.
+        format!("{}€", "a".repeat(510)),
+        format!("{PRIVATE} {}", "b".repeat(600)),
+    ];
+    for text in over {
+        assert!(text.len() > 512);
+        let (error, calls) = first_turn(false, refused("model_refused", &text), launched()).await;
+        assert_eq!(error, GENERIC_LAUNCH, "{text}");
+        assert_eq!(calls, LAUNCHED);
+        let (error, _) = first_turn(true, launched(), refused("effort_refused", &text)).await;
+        assert_eq!(error, GENERIC_SEND, "{text}");
+    }
+}
+
+#[tokio::test]
+async fn task_refusal_blank_and_control_text_take_the_generic_failure() {
+    for text in [
+        "",
+        " ",
+        "\t \u{3000}",
+        "two\nlines",
+        "carriage\rreturn",
+        "tab\there",
+        "nul\0byte",
+        "escape\u{1b}[31m",
+        "next\u{85}line",
+        "line\u{2028}separator",
+        "para\u{2029}graph",
+        " Leading and trailing space is kept, so it is never trimmed. ",
+    ] {
+        let (error, _) = first_turn(false, refused("model_refused", text), launched()).await;
+        if text.starts_with(' ') && text.trim().len() > 1 {
+            // Printable text with outer spaces qualifies and stays exactly as sent.
+            assert_eq!(error, format!("tasks.model_refused: {text}"));
+        } else {
+            assert_eq!(error, GENERIC_LAUNCH, "{text:?}");
+        }
+        let (error, _) = first_turn(true, launched(), refused("effort_refused", text)).await;
+        if text.starts_with(' ') && text.trim().len() > 1 {
+            assert_eq!(error, format!("tasks.effort_refused: {text}"));
+        } else {
+            assert_eq!(error, GENERIC_SEND, "{text:?}");
+        }
+    }
+}
+
+/// Old Stations, the generic `invalid_request` code, unknown codes, malformed markers and
+/// other failure shapes all take the generic failure, never the Station's legacy text.
+#[tokio::test]
+async fn task_refusal_unmarked_unknown_and_malformed_refusals_take_the_generic_failure() {
+    let text = |value: Value| json!({"content": [{"type": "text", "text": value.to_string()}], "isError": true});
+    let raw = |text: &str| json!({"content": [{"type": "text", "text": text}], "isError": true});
+    let marker = json!({"code": "model_refused", "message": MODEL_TEXT});
+    let replies = [
+        // An old Station: legacy `code` and `message` only, even with the generic code.
+        failure(None),
+        // Unknown or inexact codes.
+        failure(Some(
+            json!({"code": "invalid_request", "message": MODEL_TEXT}),
+        )),
+        failure(Some(
+            json!({"code": "Model_Refused", "message": MODEL_TEXT}),
+        )),
+        failure(Some(
+            json!({"code": "model_refused ", "message": MODEL_TEXT}),
+        )),
+        failure(Some(
+            json!({"code": "tasks.model_refused", "message": MODEL_TEXT}),
+        )),
+        failure(Some(
+            json!({"code": "provider_refused", "message": MODEL_TEXT}),
+        )),
+        // Malformed markers.
+        failure(Some(Value::Null)),
+        failure(Some(json!(MODEL_TEXT))),
+        failure(Some(json!([marker.clone()]))),
+        failure(Some(json!({"code": "model_refused"}))),
+        failure(Some(json!({"message": MODEL_TEXT}))),
+        failure(Some(json!({"code": "model_refused", "message": 7}))),
+        failure(Some(json!({"code": 1, "message": MODEL_TEXT}))),
+        failure(Some(
+            json!({"code": "model_refused", "message": MODEL_TEXT, "detail": PRIVATE}),
+        )),
+        // The marker outside an `OrchestratorMcpFailure` text item.
+        text(
+            json!({"_tag": "WorktreeMcpFailure", "code": "invalid_request", "message": PRIVATE, "task_refusal": marker}),
+        ),
+        text(json!({"code": "invalid_request", "message": PRIVATE, "task_refusal": marker})),
+        json!({"content": [{"type": "image", "text": text(json!({})).to_string()}], "isError": true}),
+        json!({"content": [], "isError": true}),
+        json!({"content": "text", "isError": true}),
+        json!({"isError": true, "structuredContent": {"task_refusal": marker}}),
+        {
+            let mut two = failure(Some(marker.clone()));
+            two["content"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type": "text", "text": PRIVATE}));
+            two
+        },
+        // Raw prose, even naming the code, is never matched.
+        raw(&format!("invalid_request: {MODEL_TEXT} {PRIVATE}")),
+        raw(&format!("model_refused {MODEL_TEXT}")),
+        raw(&format!(
+            "{{\"_tag\":\"OrchestratorMcpFailure\",\"task_refusal\":{marker} {PRIVATE}"
+        )),
+    ];
+    for reply in replies {
+        for sse in [false, true] {
+            let (error, calls) = first_turn(sse, Reply::Result(reply.clone()), launched()).await;
+            assert_eq!(error, GENERIC_LAUNCH, "{reply}");
+            assert_eq!(calls, LAUNCHED);
+            let (error, _) = first_turn(sse, launched(), Reply::Result(reply.clone())).await;
+            assert_eq!(error, GENERIC_SEND, "{reply}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_refusal_transport_and_protocol_failures_keep_their_codes() {
+    let marker = json!({"code": "model_refused", "message": MODEL_TEXT});
+    let (error, _) = first_turn(false, Reply::Status(StatusCode::BAD_GATEWAY), launched()).await;
+    assert_eq!(
+        error,
+        "conn.request_failed: Conn returned HTTP 502 Bad Gateway"
+    );
+    let (error, _) = first_turn(true, launched(), Reply::Status(StatusCode::FORBIDDEN)).await;
+    assert_eq!(
+        error,
+        "conn.request_failed: Conn returned HTTP 403 Forbidden"
+    );
+    // A JSON-RPC error, even one carrying a marker, is no tool refusal.
+    let rpc = json!({"jsonrpc": "2.0", "id": 1, "error": {
+        "code": -32602, "message": PRIVATE, "data": {"task_refusal": marker}
+    }});
+    let (error, _) = first_turn(false, Reply::Rpc(rpc.clone()), launched()).await;
+    assert_eq!(error, GENERIC_LAUNCH);
+    let (error, _) = first_turn(true, launched(), Reply::Rpc(rpc)).await;
+    assert_eq!(
+        error,
+        "conn.response_invalid: Conn returned an unreadable MCP answer"
+    );
+    // An answer over the reply limit is unreadable, marked or not.
+    let (error, _) = first_turn(false, Reply::Oversized(600 * 1024), launched()).await;
+    assert_eq!(
+        error,
+        "conn.response_invalid: Conn returned an unreadable MCP answer"
+    );
+}
+
+/// A first prompt whose acknowledgement was lost is retried with the same request IDs, and the
+/// Station answers with its accepted run without delivering the prompt again. A retried
+/// refused launch gets the same refusal and sends no prompt.
+#[tokio::test]
+async fn task_refusal_retries_are_idempotent_after_a_lost_acknowledgement() {
+    let request = uuid::Uuid::new_v4();
+    let station = Station::new(
+        false,
+        vec![launched()],
+        vec![
+            Reply::Status(StatusCode::BAD_GATEWAY),
+            Reply::Result(sent()),
+        ],
+    );
+    let results = turns(&station, vec![new_turn(request), new_turn(request)]).await;
+    assert_eq!(
+        results[0].as_ref().unwrap_err(),
+        "conn.request_failed: Conn returned HTTP 502 Bad Gateway"
+    );
+    let accepted = results[1].as_ref().unwrap();
+    assert_eq!(
+        (accepted.thread_id.as_str(), accepted.run_id.as_str()),
+        ("task-thread", "run:task-thread:1")
+    );
+    assert_eq!(*station.delivered.lock().unwrap(), [request.to_string()]);
+    let calls = station.calls.lock().unwrap().clone();
+    for (name, arguments) in calls.iter().filter(|(name, _)| name != "conn_project_list") {
+        assert_eq!(arguments["clientRequestId"], request.to_string(), "{name}");
+    }
+
+    let station = Station::new(
+        true,
+        vec![refused("effort_refused", EFFORT_TEXT)],
+        vec![Reply::Result(sent())],
+    );
+    let results = turns(&station, vec![new_turn(request), new_turn(request)]).await;
+    for result in results {
+        assert_eq!(
+            result.unwrap_err(),
+            format!("tasks.effort_refused: {EFFORT_TEXT}")
+        );
+    }
+    assert!(
+        !station
+            .names()
+            .iter()
+            .any(|name| name == "conn_thread_send")
+    );
+}
+
+#[tokio::test]
+async fn task_refusal_an_accepted_first_turn_is_dispatched() {
+    for sse in [false, true] {
+        let station = Station::new(sse, vec![launched()], vec![Reply::Result(sent())]);
+        let [result] = turns(&station, vec![new_turn(uuid::Uuid::new_v4())])
+            .await
+            .try_into()
+            .unwrap();
+        let accepted = result.unwrap();
+        assert_eq!(accepted.run_id, "run:task-thread:1");
+        assert_eq!(station.names(), SENT);
+    }
+}

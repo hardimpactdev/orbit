@@ -395,6 +395,39 @@ class Regressions(Mutations):
         self.assertEqual(len(found), 1, found)
         self.assertRegex(found[0], r"^allowlist is_allowed_conn_method admits Post outside a")
 
+    def test_a_raised_gap_count_needs_the_baseline_too(self):
+        self.edit(THREAD_PUSH, "fn request(base: &str, thread: &NewThread)",
+                  "pub fn other(base: &str) -> String {\n"
+                  "    format!(\"{base}/api/v1/conn/environments/{}/threads\", \"x\")\n}\n\n"
+                  "fn request(base: &str, thread: &NewThread)")
+        self.json_row(THREAD_PUSH, "/api/v1/conn/environments/{}/threads", count=2)
+        found = problems(self.tmp)
+        self.assertEqual(len(found), 1, found)
+        self.assertRegex(found[0], r"^unsupported Hub call conn-server thread_push POST "
+                                   r"/api/v1/conn/environments/\{environment\}/threads \(retirement-candidate\) "
+                                   r"has 2 call sites .* \(lines 120, 125\), its baseline entry names 1$")
+
+    def test_baseline_entries_are_exact_and_unique(self):
+        path = self.tmp / callers.DATA
+        data = json.loads(path.read_text())
+        data["unsupported"].append(dict(data["unsupported"][0]))
+        data["unsupported"].append({**data["unsupported"][0], "method": "FETCH"})
+        path.write_text(json.dumps(data))
+        found = problems(self.tmp)
+        self.assertEqual(len(found), 2, found)
+        self.assertTrue(found[1].startswith("bad unsupported baseline entry: conn-server managed target FETCH"))
+        self.assertTrue(found[0].startswith("two unsupported baseline entries for conn-server managed target "
+                                            "POST /api/v1/conn/managed/authority"))
+
+    def test_the_check_counts_calls_by_client_and_lists_each_gap(self):
+        calls, other, _ = callers.inventory(ROOT, callers.document_from(ROOT))
+        counts = callers.counts(calls, other)
+        self.assertEqual(counts["use_records_by_client"]["iPhone PushRegistration"], 2)
+        self.assertEqual(sum(counts["use_records_by_client"].values()), counts["use_records"])
+        self.assertEqual(len(counts["unsupported_calls"]), len(callers.load(ROOT)["unsupported"]))
+        self.assertIn("iPhone PushRegistration PUT /api/v1/conn/me/push-device (deferred) at "
+                      f"{PUSH}:125", counts["unsupported_calls"])
+
     def test_cfg_test_module_files_are_test_code(self):
         real = ROOT / MANAGED / "mod.rs"
         self.add(f"{MANAGED}/mod.rs", real.read_text() +

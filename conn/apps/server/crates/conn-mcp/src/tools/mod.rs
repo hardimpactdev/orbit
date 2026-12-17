@@ -34,6 +34,8 @@ mod pull_requests;
 mod scheduled;
 mod script_completion;
 mod secrets;
+pub(crate) mod task_refusal;
+pub(crate) use task_refusal::TaskRefusal;
 pub(crate) mod tasks;
 mod test_logins;
 mod themes;
@@ -49,6 +51,14 @@ pub(crate) enum ToolError {
     /// `OrchestratorMcpFailure`: a tool result with `isError: true`.
     #[error("{code}: {message}")]
     Failure { code: &'static str, message: String },
+    /// A `Failure` from a launch's or first queued send's typed model or effort refusal. Its
+    /// serialized error adds `task_refusal` (fixed Station text) beside `code` and `message`.
+    #[error("{code}: {message}")]
+    Refused {
+        code: &'static str,
+        message: String,
+        refusal: TaskRefusal,
+    },
     #[error("{code}: {message}")]
     Worktree { code: &'static str, message: String },
     /// Arguments the schema allows but the call cannot use: JSON-RPC -32602, as TS decoding.
@@ -70,6 +80,20 @@ pub(crate) enum ToolError {
 }
 
 pub(crate) type ToolResult = Result<Value, ToolError>;
+
+impl ToolError {
+    /// Marks a `Failure` as the typed `refusal` a task shows; any other error is unchanged.
+    pub(crate) fn task_refusal(self, refusal: TaskRefusal) -> Self {
+        match self {
+            Self::Failure { code, message } => Self::Refused {
+                code,
+                message,
+                refusal,
+            },
+            other => other,
+        }
+    }
+}
 
 fn trim_non_blank(args: &mut Args, keys: &[&str]) -> Result<(), ToolError> {
     for &key in keys {
