@@ -386,7 +386,7 @@ class WorkflowTests(unittest.TestCase):
         for command in ("python3 -I contracts/gateway-inventory/callers.py check",
                         "python3 -I contracts/gateway_inventory.py check --require-callers",
                         "python3 -I tools/ci-plan/gate_names.py check",
-                        "python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py"):
+                        "python3 -m unittest contracts/test_gateway_inventory.py contracts/gateway-inventory/test_callers.py contracts/gateway-inventory/test_production_hub.py"):
             self.assertIn(command, run)
         self.assertIn("pipefail", run)
         # Static: no build, no catalogue (the API job joins the real one), no network.
@@ -394,7 +394,8 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn(word, run)
         for script in ("contracts/gateway-inventory/callers.py", "contracts/gateway_inventory.py",
                        "tools/ci-plan/gate_names.py", "contracts/test_gateway_inventory.py",
-                       "contracts/gateway-inventory/test_callers.py"):
+                       "contracts/gateway-inventory/test_callers.py",
+                       "contracts/gateway-inventory/test_production_hub.py"):
             self.assertTrue((ROOT / script).exists(), script)
         for output in ("gateway_inventory", "tooling_checks"):
             self.assertEqual(self.ci["jobs"]["plan"]["outputs"][output], f"${{{{ steps.plan.outputs.{output} }}}}")
