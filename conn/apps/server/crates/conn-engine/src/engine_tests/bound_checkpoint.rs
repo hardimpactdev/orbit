@@ -19,36 +19,15 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 
-use super::checkpoint_tests::{Repo, create_in, open_repo, turn};
+use super::checkpoint_tests::{Repo, create_in, git_at, open_repo, turn};
 use super::*;
 
 // ---------------------------------------------------------------------------------------
 // Fixtures
 
-/// Runs `git` in `dir` with fixed author data, as `Repo::git` does for its own folder.
+/// Runs `git` in `dir`, as `Repo::git` does for its own folder.
 fn git_in(dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .args([
-            "-c",
-            "commit.gpgsign=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_AUTHOR_NAME", "test")
-        .env("GIT_AUTHOR_EMAIL", "test@example.com")
-        .env("GIT_COMMITTER_NAME", "test")
-        .env("GIT_COMMITTER_EMAIL", "test@example.com")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {args:?} in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    git_at(dir, args)
 }
 
 fn commit_all(dir: &Path, message: &str) {
