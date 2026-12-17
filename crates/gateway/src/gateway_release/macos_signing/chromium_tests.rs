@@ -972,7 +972,10 @@ async fn non_recoverable_chromium_failure_stays_terminal_without_blocking_statio
             "build": "1",
             "commit": NEWER_COMMIT,
         },
-        "entries": [{"path": "Conn Server.app/Contents/Info.plist", "type": "file", "mode": 420, "size": 10, "sha256": null}],
+        "entries": [
+            {"path": "Conn Server.app/Contents/Info.plist", "type": "file", "mode": 420, "size": 10, "sha256": null},
+            {"path": "Conn Server.app/Contents/Resources/AppIcon.icns", "type": "file", "mode": 420, "size": 64, "sha256": null}
+        ],
     })
     .to_string()
     .into_bytes();

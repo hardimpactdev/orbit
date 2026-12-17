@@ -1,6 +1,7 @@
-import { SmilePlus } from "lucide-react";
-import { useState } from "react";
+import { useCallback, useRef, useState } from "react";
+import { Tool } from "@/components/Icon";
 import { REACTION_OPTIONS, reactionEmoji } from "@/lib/prLogic";
+import { useDismiss } from "@/lib/useDismiss";
 import type { IssueReaction, IssueReactionContent } from "@/types";
 
 interface ReactionsBarProps {
@@ -11,41 +12,39 @@ interface ReactionsBarProps {
 
 export function ReactionsBar({ reactions = [], enabled, onToggle }: ReactionsBarProps) {
   const [pickerOpen, setPickerOpen] = useState(false);
+  const pickerRef = useRef<HTMLDivElement>(null);
+  const closePicker = useCallback(() => setPickerOpen(false), []);
+  useDismiss(pickerOpen, pickerRef, closePicker);
 
   const visible = reactions.filter((r) => r.count > 0);
   if (!enabled && visible.length === 0) return null;
 
   return (
-    <div className="relative mt-1.5 flex flex-wrap items-center gap-1">
+    <div className="pr-reactions">
       {visible.map((reaction) => (
         <button
           key={reaction.content}
           type="button"
+          className="pr-reaction"
           disabled={!enabled}
+          aria-pressed={reaction.viewerHasReacted}
           title={reaction.actors.length > 0 ? reaction.actors.join(", ") : reaction.content}
           onClick={() => onToggle(reaction.content, !reaction.viewerHasReacted)}
-          className={`inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[11px] transition-colors ${
-            reaction.viewerHasReacted
-              ? "border-info/60 bg-info/15 text-foreground"
-              : "border-border bg-secondary/40 text-muted-foreground hover:bg-secondary hover:text-foreground"
-          } disabled:cursor-default`}
         >
           <span>{reactionEmoji(reaction.content)}</span>
-          <span className="tabular-nums">{reaction.count}</span>
+          <span>{reaction.count}</span>
         </button>
       ))}
       {enabled && (
-        <div className="relative">
-          <button
-            type="button"
+        <div className="pr-anchor" ref={pickerRef}>
+          <Tool
+            icon="react"
+            label="Add reaction"
+            aria-expanded={pickerOpen}
             onClick={() => setPickerOpen((open) => !open)}
-            title="Add reaction"
-            className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-border bg-secondary/40 text-muted-foreground hover:bg-secondary hover:text-foreground"
-          >
-            <SmilePlus className="h-3 w-3" />
-          </button>
+          />
           {pickerOpen && (
-            <div className="absolute left-0 top-6 z-20 flex items-center gap-0.5 rounded-md border border-border bg-popover p-1 shadow-lg">
+            <div className="pr-menu pr-reaction-picker" data-align="start" role="menu">
               {REACTION_OPTIONS.map((opt) => {
                 const existing = reactions.find((r) => r.content === opt.content);
                 const next = !(existing?.viewerHasReacted ?? false);
@@ -53,14 +52,14 @@ export function ReactionsBar({ reactions = [], enabled, onToggle }: ReactionsBar
                   <button
                     key={opt.content}
                     type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={existing?.viewerHasReacted ?? false}
+                    aria-pressed={existing?.viewerHasReacted ?? false}
                     title={opt.label}
                     onClick={() => {
                       setPickerOpen(false);
                       onToggle(opt.content, next);
                     }}
-                    className={`rounded p-1 text-xs hover:bg-accent ${
-                      existing?.viewerHasReacted ? "bg-info/20" : ""
-                    }`}
                   >
                     {opt.emoji}
                   </button>

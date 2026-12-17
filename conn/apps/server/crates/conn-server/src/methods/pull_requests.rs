@@ -245,7 +245,6 @@ pub(crate) async fn diff(
 #[cfg(test)]
 mod tests {
     use std::{
-        os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
         sync::{
             Arc,
@@ -332,8 +331,8 @@ mod tests {
 
     fn test_panel(dir: &TestDir, endpoint: &str) -> (Arc<StubShell>, Arc<Panel>) {
         let gh = dir.0.join("gh");
-        std::fs::write(&gh, "#!/bin/sh\nprintf '%s\\n' fake-pr-token\n").expect("stub gh");
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).expect("executable");
+        conn_support::test_util::executable(&gh, "#!/bin/sh\nprintf '%s\\n' fake-pr-token\n")
+            .expect("stub gh");
         let mut path = dir.0.as_os_str().to_os_string();
         path.push(":");
         path.push(std::env::var_os("PATH").unwrap_or_default());

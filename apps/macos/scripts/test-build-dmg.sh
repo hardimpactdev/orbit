@@ -557,6 +557,11 @@ else
         || fail "positive-managed: bundled orbit-agent bytes differ from signed input"
     [[ -f "$c1/out/Orbit.dmg" ]] || fail "positive-managed: Orbit.dmg missing"
     [[ -f "$c1/out/Orbit.app/Contents/Info.plist" ]] || fail "positive-managed: Info.plist missing"
+    [[ ! -L "$c1/out/Orbit.app/Contents/Resources/Orbit.icns" && -s "$c1/out/Orbit.app/Contents/Resources/Orbit.icns" ]] \
+        || fail "positive-managed: Contents/Resources/Orbit.icns missing or empty"
+    icon_file="$(python3 -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb")).get("CFBundleIconFile", ""))' "$c1/out/Orbit.app/Contents/Info.plist")"
+    [[ "$icon_file" == "Orbit" ]] \
+        || fail "positive-managed: Info.plist CFBundleIconFile expected 'Orbit', got '$icon_file'"
     [[ -f "$c1/out/Orbit.app/Contents/Library/LaunchDaemons/dev.hardimpact.orbit-agent.plist" ]] \
         || fail "positive-managed: LaunchDaemon plist missing"
     [[ -f "$c1/out/Orbit.app/Contents/Resources/DesignKit_DesignKit.bundle/icon.svg" ]] \

@@ -749,7 +749,7 @@ fn is_darwin_not_ready_retryable(error: &ApiError) -> Option<bool> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum NodeLockCheck {
+pub(crate) enum NodeLockCheck {
     Include,
     AlreadyHeld,
 }
@@ -760,7 +760,7 @@ enum NodeLockCheck {
 /// Open `macos.polar_release` Operations intentionally release `polar_lock_key()` and
 /// `polar_node_lock_key()` between retries/phases so `nick` can update `orbit-agent` without
 /// deadlock; therefore `macos.polar_release` blocks only while its active dispatch locks are held.
-async fn macos_node_busy(
+pub(crate) async fn macos_node_busy(
     gateway: &AppState,
     node: &str,
     lock_check: NodeLockCheck,
@@ -829,7 +829,7 @@ async fn macos_node_busy(
     Ok(active_ci_set.is_some())
 }
 
-fn macos_node_priority(name: &str) -> (u8, &str) {
+pub(crate) fn macos_node_priority(name: &str) -> (u8, &str) {
     if name == CANARY_MAC_HOST {
         (0, name)
     } else if name == SIGNING_HOST {

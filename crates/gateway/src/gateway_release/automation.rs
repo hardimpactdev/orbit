@@ -12,6 +12,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
+use super::app_delivery;
 use super::macos_signing::auto as macos_auto;
 use super::macos_signing::chromium as chromium_auto;
 use super::polar as polar_auto;
@@ -32,7 +33,7 @@ use orbit_gateway_core::{
 };
 use orbit_proto::macos_signing::{SIGNING_HOST, is_valid_source_commit};
 
-mod fleet;
+pub(super) mod fleet;
 
 const PERIOD: Duration = Duration::from_secs(5 * 60);
 const PATH: &str = "/api/v1/gateway/release-automation";
@@ -970,6 +971,13 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
                 } else {
                     macos_auto::ReconcileOutcome::Idle
                 };
+
+                // Reconcile automatic macOS app delivery (UpCloud S3 + `macos.app_install`) right
+                // after Commander signing + S3 publish and on every normal periodic/wake tick in
+                // its own error-isolated, non-blocking single-flight background pass.
+                let local_storage_root =
+                    macos_auto::retention_storage_root(release.settings.database_path()).ok();
+                app_delivery::spawn_reconcile(gateway.clone(), local_storage_root);
 
                 Ok(merge_reconcile_outcomes(
                     merge_reconcile_outcomes(station_tech_outcome, chromium_outcome),

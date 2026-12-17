@@ -1,36 +1,14 @@
-import {
-  AlertTriangle,
-  Ban,
-  Check,
-  CheckCircle2,
-  CircleDot,
-  Clock,
-  Copy,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  GitMerge,
-  GitPullRequest,
-  GitPullRequestClosed,
-  GitPullRequestDraft,
-  Layers,
-  Link2,
-  MessageSquare,
-  MoreHorizontal,
-  Plus,
-  RefreshCw,
-  Unlink,
-  X,
-  XCircle,
-} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { bootstrapConnPanel, connRpc, dispatchHostAction, subscribeConnEvents } from "@/bridge";
+import { EmptyState, IconButton, LoadingState, Notice, PillButton } from "@/components/chrome";
+import { IssueRow } from "@/components/IssueRow";
+import { LinkPullRequestDialog } from "@/components/LinkPullRequestDialog";
+import { PullRequestRow } from "@/components/PullRequestRow";
+import { SectionLabel } from "@/components/rows";
 import {
   buildChangeRequestUrl,
   findProjectForLink,
-  formatDiffCount,
   formatFooterSummary,
-  formatRelativeTime,
   isSafeHttpUrl,
   parseProjectRepoInfo,
   parseServerCapabilities,
@@ -43,6 +21,7 @@ import {
   visibleThreadPullRequests,
 } from "@/lib/linkedItems";
 import type {
+  BreakdownState,
   ChangeBreakdown,
   ConnPanelBridgeConfig,
   ConnPanelContext,
@@ -58,11 +37,6 @@ import type {
 type LoadState =
   | { kind: "loading" }
   | { kind: "ready"; data: ThreadLinkedData }
-  | { kind: "error"; message: string };
-
-type BreakdownState =
-  | { kind: "loading" }
-  | { kind: "ready"; data: ChangeBreakdown | null }
   | { kind: "error"; message: string };
 
 const DEFAULT_CAPABILITIES: ServerCapabilities = {
@@ -126,95 +100,6 @@ function contextsEqual(a: ConnPanelContext | null, b: ConnPanelContext): boolean
   );
 }
 
-function PullRequestStateIcon({ link }: { link: ThreadPullRequestLink }) {
-  const snap = link.snapshot;
-  if (!snap) return <GitPullRequest className="h-4 w-4 text-muted-foreground shrink-0" />;
-  if (snap.state === "merged") {
-    return <GitMerge className="h-4 w-4 shrink-0" style={{ color: "var(--merged)" }} />;
-  }
-  if (snap.state === "closed") {
-    return <GitPullRequestClosed className="h-4 w-4 text-destructive shrink-0" />;
-  }
-  if (snap.isDraft) {
-    return <GitPullRequestDraft className="h-4 w-4 text-muted-foreground shrink-0" />;
-  }
-  return <GitPullRequest className="h-4 w-4 text-success shrink-0" />;
-}
-
-function IssueStateIcon({ detail }: { detail: IssueDetailSummary | undefined }) {
-  if (!detail) {
-    return <CircleDot className="h-4 w-4 shrink-0 text-muted-foreground" />;
-  }
-  if (detail.state.category === "closed") {
-    const reason = detail.state.closeReason?.trim().toLowerCase();
-    if (reason && reason !== "completed") {
-      return <Ban className="h-4 w-4 shrink-0 text-muted-foreground" />;
-    }
-    return <CheckCircle2 className="h-4 w-4 shrink-0" style={{ color: "var(--merged)" }} />;
-  }
-  return <CircleDot className="h-4 w-4 shrink-0 text-success" />;
-}
-
-function ChecksBadge({
-  state,
-}: {
-  state: NonNullable<ThreadPullRequestLink["snapshot"]>["checksState"];
-}) {
-  if (!state) return null;
-  if (state === "passing") {
-    return (
-      <span title="Checks passed" className="inline-flex items-center text-success">
-        <CheckCircle2 className="h-3.5 w-3.5" />
-      </span>
-    );
-  }
-  if (state === "failing") {
-    return (
-      <span title="Checks failed" className="inline-flex items-center text-destructive">
-        <XCircle className="h-3.5 w-3.5" />
-      </span>
-    );
-  }
-  if (state === "pending") {
-    return (
-      <span title="Checks running" className="inline-flex items-center text-warning">
-        <Clock className="h-3.5 w-3.5" />
-      </span>
-    );
-  }
-  return null;
-}
-
-function ReviewBadge({
-  decision,
-}: {
-  decision: NonNullable<ThreadPullRequestLink["snapshot"]>["reviewDecision"];
-}) {
-  if (!decision) return null;
-  if (decision === "approved") {
-    return (
-      <span className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] bg-success/15 text-success">
-        <Check className="h-3 w-3" /> Approved
-      </span>
-    );
-  }
-  if (decision === "changes-requested") {
-    return (
-      <span className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] bg-destructive/15 text-destructive">
-        Changes requested
-      </span>
-    );
-  }
-  if (decision === "review-required") {
-    return (
-      <span className="inline-flex items-center rounded px-1.5 py-0.5 text-[11px] bg-muted text-muted-foreground">
-        Review required
-      </span>
-    );
-  }
-  return null;
-}
-
 export function App() {
   const [bridge, setBridge] = useState<ConnPanelBridgeConfig | null>(null);
   const [context, setContext] = useState<ConnPanelContext | null>(null);
@@ -250,6 +135,7 @@ export function App() {
   const inFlightIssuesRef = useRef<Set<string>>(new Set());
   const breakdownMetaRef = useRef<Record<string, string>>({});
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const linkReturnFocusRef = useRef<HTMLElement | null>(null);
 
   const stateRef = useRef({
     bridge,
@@ -319,6 +205,9 @@ export function App() {
     commandSeqRef.current += 1;
     return `linked-items-${verb}-${Date.now()}-${commandSeqRef.current}`;
   }, []);
+
+  // Stable, so an open row menu keeps its focus across re-renders.
+  const closeMenu = useCallback(() => setOpenMenuKey(null), []);
 
   const currentProject = useMemo((): ProjectRepoInfo | null => {
     const pid =
@@ -1140,6 +1029,14 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [linkDialogOpen, linkPending, openBreakdownKey, openMenuKey]);
 
+  // Return focus to whatever opened the Link pull request dialog once it closes.
+  useEffect(() => {
+    if (linkDialogOpen) return;
+    const target = linkReturnFocusRef.current;
+    linkReturnFocusRef.current = null;
+    if (target?.isConnected) target.focus({ preventScroll: true });
+  }, [linkDialogOpen]);
+
   const lines = useMemo(() => {
     if (loadState.kind !== "ready") return [];
     return pullRequestListLines(resolveThreadPullRequestChains(loadState.data.pullRequests));
@@ -1195,511 +1092,233 @@ export function App() {
     }
   };
 
+  const openLinkDialog = () => {
+    setOpenMenuKey(null);
+    linkReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setLinkInput("");
+    setLinkDirty(false);
+    setLinkError(null);
+    setLinkDialogOpen(true);
+  };
+
+  const closeLinkDialog = () => {
+    setLinkDialogOpen(false);
+    setLinkError(null);
+  };
+
+  const copyPullRequestUrl = (key: string, url: string) => {
+    setOpenMenuKey(null);
+    const clipboard = navigator.clipboard;
+    if (!clipboard?.writeText) {
+      setActionNotice("Clipboard is unavailable.");
+      return;
+    }
+    void clipboard
+      .writeText(url)
+      .then(() => {
+        setCopiedKey(key);
+        if (copyTimerRef.current !== null) {
+          clearTimeout(copyTimerRef.current);
+        }
+        copyTimerRef.current = setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopiedKey(null);
+        }, 1500);
+      })
+      .catch(() => {
+        setActionNotice("Could not copy URL to clipboard.");
+      });
+  };
+
+  const reportActionError = (err: unknown) => {
+    setActionNotice(err instanceof Error ? err.message : String(err));
+  };
+
   if (!context?.threadId) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-muted-foreground">
-        <Link2 className="h-5 w-5 opacity-60" />
-        <div className="text-[13px] font-medium text-foreground">No thread selected</div>
-        <div className="text-xs">Select a thread to view or link pull requests and issues.</div>
+      <div className="flex h-full flex-col bg-background text-ui text-foreground">
+        <EmptyState
+          icon="link"
+          title="No thread selected"
+          description="Select a thread to view or link pull requests and issues."
+        />
       </div>
     );
   }
 
   if (!connected && loadState.kind !== "ready") {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-muted-foreground">
-        <AlertTriangle className="h-5 w-5 text-warning" />
-        <div className="text-[13px] font-medium text-foreground">Environment disconnected</div>
-        <div className="text-xs">Connect to a Conn server to load linked items.</div>
+      <div className="flex h-full flex-col bg-background text-ui text-foreground">
+        <EmptyState
+          icon="unplug"
+          title="Environment disconnected"
+          description="Connect to a Conn server to load linked items."
+        />
       </div>
     );
   }
 
+  const canLink = capabilities.threadPullRequestLinking;
+  const ready = loadState.kind === "ready";
+  const hasPullRequests = ready && lines.length > 0;
+  const hasIssues = ready && issues.length > 0;
+  const showSectionLabels = hasPullRequests && hasIssues;
+
   return (
     <div
-      className="relative flex h-full flex-col overflow-hidden bg-background text-foreground"
+      className="relative flex h-full flex-col overflow-hidden bg-background text-ui text-foreground"
       onClick={() => {
         if (openMenuKey) setOpenMenuKey(null);
       }}
     >
-      {/* Top action bar */}
-      <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2 shrink-0">
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          {lines.length > 0 ? (
-            <span>{formatFooterSummary(openPrCount, lines.length, lastSyncedIso, nowMs)}</span>
-          ) : (
-            <span>Linked items</span>
-          )}
+      {/* Conn toolbar: 8px padding around 32px controls over a 1px divider, 49px in all. */}
+      <div
+        role="toolbar"
+        aria-label="Linked items"
+        className="flex h-[49px] w-full shrink-0 items-center gap-2 border-b border-shell-divider p-2"
+      >
+        <div className="min-w-0 flex-1 truncate ps-3 text-muted-foreground tabular-nums">
+          {hasPullRequests
+            ? formatFooterSummary(openPrCount, lines.length, lastSyncedIso, nowMs)
+            : "Linked items"}
         </div>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => void reloadThread(false)}
-            title="Refresh linked items"
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:bg-accent hover:text-foreground"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-          </button>
-          {capabilities.threadPullRequestLinking && (
-            <button
-              type="button"
-              onClick={() => {
-                setLinkInput("");
-                setLinkDirty(false);
-                setLinkError(null);
-                setLinkDialogOpen(true);
-              }}
-              className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-shell-control px-2 text-xs font-medium text-foreground hover:bg-accent"
-            >
-              <Plus className="h-3 w-3" />
-              Link PR
-            </button>
-          )}
-        </div>
+        <IconButton
+          toolbar
+          icon="refresh"
+          label="Refresh linked items"
+          onClick={() => void reloadThread(false)}
+        />
+        {canLink ? (
+          <PillButton icon="add" onClick={openLinkDialog}>
+            Link PR
+          </PillButton>
+        ) : null}
       </div>
 
-      {/* Inline error notice */}
-      {actionNotice && (
-        <div className="mx-3 mt-2 flex items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive">
-          <span className="truncate">{actionNotice}</span>
-          <button
-            type="button"
-            onClick={() => setActionNotice(null)}
-            className="text-destructive/80 hover:text-destructive"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
-        </div>
-      )}
+      {actionNotice ? (
+        <Notice onDismiss={() => setActionNotice(null)}>{actionNotice}</Notice>
+      ) : null}
 
-      {/* Main scroll body */}
-      <div className="flex-1 overflow-y-auto px-2 py-2">
-        {loadState.kind === "loading" && (
-          <div className="flex h-32 items-center justify-center text-xs text-muted-foreground">
-            Loading linked items…
-          </div>
-        )}
+      {loadState.kind === "loading" ? <LoadingState label="Loading linked items" /> : null}
 
-        {loadState.kind === "error" && (
-          <div className="flex flex-col items-center justify-center gap-2 py-10 text-center">
-            <AlertTriangle className="h-5 w-5 text-warning" />
-            <div className="text-xs text-muted-foreground max-w-xs">{loadState.message}</div>
-            <button
-              type="button"
-              onClick={() => void reloadThread(false)}
-              className="rounded-md border border-border bg-shell-control px-3 py-1 text-xs font-medium hover:bg-accent"
-            >
-              Retry
-            </button>
-          </div>
-        )}
+      {loadState.kind === "error" ? (
+        <EmptyState
+          icon="error-circle"
+          title="Could not load linked items"
+          description={loadState.message}
+          actions={[{ label: "Retry", icon: "refresh", onClick: () => void reloadThread(false) }]}
+        />
+      ) : null}
 
-        {loadState.kind === "ready" && lines.length === 0 && issues.length === 0 && (
-          <div className="flex flex-col items-center justify-center gap-2.5 py-12 text-center text-muted-foreground">
-            <Link2 className="h-5 w-5 opacity-60" />
-            <div className="text-[13px] font-medium text-foreground">No linked pull requests or issues</div>
-            <div className="text-xs max-w-[260px]">
-              Pull requests created or mentioned by agents appear here automatically.
-            </div>
-            {capabilities.threadPullRequestLinking && (
-              <button
-                type="button"
-                onClick={() => {
-                  setLinkInput("");
-                  setLinkDirty(false);
-                  setLinkError(null);
-                  setLinkDialogOpen(true);
-                }}
-                className="mt-1 inline-flex items-center gap-1.5 rounded-md border border-border bg-shell-control px-3 py-1.5 text-xs font-medium text-foreground hover:bg-accent"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                Link pull request
-              </button>
-            )}
-          </div>
-        )}
+      {ready && !hasPullRequests && !hasIssues ? (
+        <EmptyState
+          icon="link"
+          title="No linked pull requests or issues"
+          description="Pull requests created or mentioned by agents appear here automatically."
+          actions={canLink ? [{ label: "Link pull request", icon: "add", onClick: openLinkDialog }] : []}
+        />
+      ) : null}
 
-        {loadState.kind === "ready" && lines.length > 0 && (
-          <div className="flex flex-col gap-1">
-            {lines.map((line) => {
-              const { link, depth, stack } = line;
-              const key = pullRequestKey(link);
-              const snap = link.snapshot;
-              const isOpen = !snap || snap.state === "open";
-              const watching = Boolean(link.watch);
-              const breakdown = breakdowns[key];
-              const isBreakdownOpen = openBreakdownKey === key;
-              const isMenuOpen = openMenuKey === key;
-              const updatedRel = formatRelativeTime(
-                snap?.updatedAt ?? snap?.syncedAt ?? link.linkedAt,
-                nowMs,
-              );
-              const hasConflict =
-                snap?.state === "open" &&
-                !snap.isDraft &&
-                (snap.mergeability === "conflicting" || Boolean(snap.rebaseRequired));
-              const nonZeroBreakdownSlices =
-                breakdown?.kind === "ready" && breakdown.data
-                  ? (
-                      [
-                        ["Code", breakdown.data.code],
-                        ["Tests", breakdown.data.tests],
-                        ["Mocks", breakdown.data.mocks],
-                        ["Generated", breakdown.data.generated],
-                        ...(breakdown.data.docs ? [["Docs", breakdown.data.docs] as const] : []),
-                      ] as const
-                    ).filter(([, slice]) => slice.additions > 0 || slice.deletions > 0)
-                  : [];
-
-              return (
-                <div
-                  key={key}
-                  style={{ paddingLeft: depth > 0 ? `${Math.min(depth, 4) * 16}px` : undefined }}
-                  className="relative"
-                >
-                  <div
-                    onClick={() => void openPullRequest(link)}
-                    className="group relative flex flex-col gap-1 rounded-lg border border-transparent px-2.5 py-2 cursor-pointer hover:bg-muted/70 hover:border-border/60 transition-colors"
-                  >
-                    {/* Top row: icon, title, quick actions */}
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex items-start gap-2 min-w-0">
-                        <div className="mt-0.5">
-                          <PullRequestStateIcon link={link} />
-                        </div>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="truncate font-medium text-foreground">
-                              {snap?.title || `${link.repository}#${link.number}`}
-                            </span>
-                            <span className="text-xs text-muted-foreground font-mono">
-                              #{link.number}
-                            </span>
-                            {stack && (
-                              <span className="inline-flex items-center gap-1 rounded bg-secondary px-1.5 py-0.5 text-[11px] text-muted-foreground">
-                                <Layers className="h-3 w-3" />
-                                Stack · {stack.size}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-
-                      <div
-                        className="flex items-center gap-1 shrink-0"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {copiedKey === key && (
-                          <span className="inline-flex items-center gap-0.5 rounded bg-success/15 px-1.5 py-0.5 text-[11px] text-success">
-                            <Check className="h-3 w-3" />
-                            Copied
-                          </span>
-                        )}
-
-                        {capabilities.threadPullRequestWatch && isOpen && (
-                          <button
-                            type="button"
-                            title={watching ? "Stop watching pull request" : "Watch pull request"}
-                            onClick={() =>
-                              void setWatching(link, !watching).catch((err) =>
-                                setActionNotice(err instanceof Error ? err.message : String(err)),
-                              )
-                            }
-                            className={`inline-flex h-6 items-center gap-1 rounded px-1.5 text-[11px] ${
-                              watching
-                                ? "bg-info/15 text-info-foreground"
-                                : "text-muted-foreground opacity-0 group-hover:opacity-100 hover:bg-accent hover:text-foreground"
-                            }`}
-                          >
-                            {watching ? (
-                              <>
-                                <Eye className="h-3.5 w-3.5" />
-                                <span>{link.watch?.until === "checks" ? "Checks" : "Watching"}</span>
-                              </>
-                            ) : (
-                              <EyeOff className="h-3.5 w-3.5" />
-                            )}
-                          </button>
-                        )}
-
-                        <div className="relative">
-                          <button
-                            type="button"
-                            title="More actions"
-                            onClick={() => setOpenMenuKey(isMenuOpen ? null : key)}
-                            className="inline-flex h-6 w-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
-                          >
-                            <MoreHorizontal className="h-3.5 w-3.5" />
-                          </button>
-                          {isMenuOpen && (
-                            <div className="absolute right-0 top-7 z-20 w-44 rounded-lg border border-border bg-popover p-1 shadow-lg">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuKey(null);
-                                  void openExternalUrl(link.url);
-                                }}
-                                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-popover-foreground hover:bg-accent"
-                              >
-                                <ExternalLink className="h-3.5 w-3.5" />
-                                Open in browser
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setOpenMenuKey(null);
-                                  const clipboard = navigator.clipboard;
-                                  if (!clipboard?.writeText) {
-                                    setActionNotice("Clipboard is unavailable.");
-                                    return;
-                                  }
-                                  void clipboard
-                                    .writeText(link.url)
-                                    .then(() => {
-                                      setCopiedKey(key);
-                                      if (copyTimerRef.current !== null) {
-                                        clearTimeout(copyTimerRef.current);
-                                      }
-                                      copyTimerRef.current = setTimeout(() => {
-                                        copyTimerRef.current = null;
-                                        setCopiedKey(null);
-                                      }, 1500);
-                                    })
-                                    .catch(() => {
-                                      setActionNotice("Could not copy URL to clipboard.");
-                                    });
-                                }}
-                                className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-popover-foreground hover:bg-accent"
-                              >
-                                <Copy className="h-3.5 w-3.5" />
-                                Copy URL
-                              </button>
-                              {capabilities.threadPullRequestLinking && (
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    void unlinkPullRequest(link).catch((err) =>
-                                      setActionNotice(
-                                        err instanceof Error ? err.message : String(err),
-                                      ),
-                                    )
-                                  }
-                                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-destructive hover:bg-destructive/10"
-                                >
-                                  <Unlink className="h-3.5 w-3.5" />
-                                  {link.source === "stack"
-                                    ? "Dismiss from thread"
-                                    : "Unlink pull request"}
-                                </button>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Metadata row: repo, branches, diff stats, checks, review, time */}
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pl-6 text-xs text-muted-foreground">
-                      <span className="truncate max-w-[160px]">{link.repository}</span>
-                      {snap?.headBranch && (
-                        <span className="font-mono text-[11px] truncate max-w-[200px]">
-                          {snap.headBranch} → {snap.baseBranch}
-                        </span>
-                      )}
-                      {snap && (snap.additions != null || snap.deletions != null) && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void toggleBreakdown(key, link);
-                          }}
-                          title="Show change breakdown"
-                          className="inline-flex items-center gap-1 rounded px-1 font-mono text-[11px] hover:bg-accent"
-                        >
-                          <span className="text-success">+{formatDiffCount(snap.additions ?? 0)}</span>
-                          <span className="text-destructive">-{formatDiffCount(snap.deletions ?? 0)}</span>
-                        </button>
-                      )}
-                      {snap && <ChecksBadge state={snap.checksState} />}
-                      {snap && <ReviewBadge decision={snap.reviewDecision} />}
-                      {hasConflict && (
-                        <span className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] bg-warning/15 text-warning">
-                          <AlertTriangle className="h-3 w-3" />
-                          {snap?.mergeability === "conflicting" ? "Conflicts" : "Rebase"}
-                        </span>
-                      )}
-                      {snap?.author?.login && <span>@{snap.author.login}</span>}
-                      {updatedRel && <span>{updatedRel}</span>}
-                    </div>
-
-                    {/* Expandable Change Breakdown */}
-                    {isBreakdownOpen && (
-                      <div
-                        onClick={(e) => e.stopPropagation()}
-                        className="mt-1 ml-6 rounded-md border border-border bg-card p-2 text-xs"
-                      >
-                        {breakdown?.kind === "loading" && (
-                          <span className="text-muted-foreground">Loading change breakdown…</span>
-                        )}
-                        {breakdown?.kind === "error" && (
-                          <span className="text-destructive">{breakdown.message}</span>
-                        )}
-                        {breakdown?.kind === "ready" && nonZeroBreakdownSlices.length > 0 && (
-                          <div className="grid grid-cols-2 gap-x-4 gap-y-1">
-                            {nonZeroBreakdownSlices.map(([label, slice]) => (
-                              <div key={label} className="flex items-center justify-between">
-                                <span className="text-muted-foreground">{label}</span>
-                                <span className="font-mono text-[11px]">
-                                  <span className="text-success">+{formatDiffCount(slice.additions)}</span>{" "}
-                                  <span className="text-destructive">-{formatDiffCount(slice.deletions)}</span>
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                        {breakdown?.kind === "ready" && nonZeroBreakdownSlices.length === 0 && (
-                          <span className="text-muted-foreground">No breakdown available.</span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Linked Issues Section */}
-        {loadState.kind === "ready" && issues.length > 0 && (
-          <div className="mt-3 pt-3 border-t border-border">
-            <div className="px-2.5 pb-1.5 text-[11px] font-medium text-muted-foreground">
-              Issues ({issues.length})
-            </div>
-            <div className="flex flex-col gap-1">
-              {issues.map((issue) => {
-                const key = threadIssueKey(issue);
-                const detail = issueDetails[key];
-                const updatedRel = formatRelativeTime(detail?.updatedAt ?? issue.linkedAt, nowMs);
-                return (
-                  <div
-                    key={key}
-                    onClick={() => void openIssue(issue)}
-                    className="flex flex-col gap-1 rounded-lg border border-transparent px-2.5 py-2 cursor-pointer hover:bg-muted/70 hover:border-border/60"
-                  >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <IssueStateIcon detail={detail} />
-                      <span className="font-mono text-xs text-muted-foreground shrink-0">
-                        {issue.displayKey}
-                      </span>
-                      <span className="truncate font-medium text-foreground">
-                        {detail?.title || issue.title}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2 pl-6 text-xs text-muted-foreground">
-                      {detail?.state.name && (
-                        <span className="rounded bg-secondary px-1.5 py-0.5 text-[11px]">
-                          {detail.state.name}
-                        </span>
-                      )}
-                      {detail?.author?.login && <span>@{detail.author.login}</span>}
-                      {typeof detail?.commentCount === "number" && detail.commentCount > 0 && (
-                        <span className="inline-flex items-center gap-0.5">
-                          <MessageSquare className="h-3 w-3" />
-                          {detail.commentCount}
-                        </span>
-                      )}
-                      {updatedRel && <span>{updatedRel}</span>}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Link Pull Request Modal */}
-      {linkDialogOpen && (
+      {hasPullRequests || hasIssues ? (
         <div
-          onClick={() => {
-            if (!linkPending) {
-              setLinkDialogOpen(false);
-              setLinkError(null);
-            }
+          className="min-h-0 flex-1 overflow-y-auto p-2"
+          onScroll={() => {
+            if (openMenuKey) setOpenMenuKey(null);
           }}
-          className="absolute inset-0 z-30 flex items-center justify-center bg-black/50 p-4"
         >
-          <form
-            onClick={(e) => e.stopPropagation()}
-            onSubmit={(e) => void handleSubmitLink(e)}
-            className="w-full max-w-sm rounded-xl border border-border bg-popover p-4 shadow-xl"
-          >
-            <div className="flex items-center justify-between mb-2">
-              <h2 className="text-sm font-semibold text-popover-foreground">Link pull request</h2>
-              <button
-                type="button"
-                disabled={linkPending}
-                onClick={() => {
-                  setLinkDialogOpen(false);
-                  setLinkError(null);
-                }}
-                className="text-muted-foreground hover:text-foreground"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <p className="text-xs text-muted-foreground mb-3">
-              Paste a GitHub, GitLab, Bitbucket, Forgejo, or Azure DevOps pull request URL
-              {currentProject?.repository ? `, or enter #number for ${currentProject.repository}.` : "."}
-            </p>
-            <input
-              autoFocus
-              type="text"
-              value={linkInput}
-              disabled={linkPending}
-              onChange={(e) => {
-                setLinkInput(e.target.value);
-                setLinkError(null);
-              }}
-              placeholder={
-                currentProject?.repository
-                  ? "https://… or #123"
-                  : "https://github.com/owner/repo/pull/123"
-              }
-              className="w-full rounded-md border border-border bg-shell-field px-2.5 py-1.5 text-xs text-foreground outline-none focus:border-ring"
-            />
-            {linkResolution.kind === "resolved" && (
-              <div className="mt-2 truncate text-[11px] text-success">
-                Will link {linkResolution.parsed.repository}#{linkResolution.parsed.number}
-              </div>
-            )}
-            {linkDirty && linkResolution.kind === "error" && (
-              <div className="mt-2 text-[11px] text-destructive">{linkResolution.message}</div>
-            )}
-            {linkError && <div className="mt-2 text-[11px] text-destructive">{linkError}</div>}
-            <div className="mt-4 flex justify-end gap-2">
-              <button
-                type="button"
-                disabled={linkPending}
-                onClick={() => {
-                  setLinkDialogOpen(false);
-                  setLinkError(null);
-                }}
-                className="rounded-md border border-border bg-shell-control px-3 py-1.5 text-xs font-medium hover:bg-accent"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={linkPending || linkResolution.kind !== "resolved"}
-                className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground disabled:opacity-50"
-              >
-                {linkPending ? "Linking…" : "Link"}
-              </button>
-            </div>
-          </form>
+          {hasPullRequests ? (
+            <section
+              aria-label={showSectionLabels ? undefined : "Pull requests"}
+              aria-labelledby={showSectionLabels ? "linked-items-pull-requests" : undefined}
+            >
+              {showSectionLabels ? (
+                <SectionLabel id="linked-items-pull-requests" label="Pull requests" count={lines.length} />
+              ) : null}
+              <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                {lines.map((line, index) => {
+                  const { link } = line;
+                  const key = pullRequestKey(link);
+                  const isMenuOpen = openMenuKey === key;
+                  return (
+                    <PullRequestRow
+                      key={key}
+                      line={line}
+                      index={index}
+                      nowMs={nowMs}
+                      projectRepository={currentProject?.repository ?? null}
+                      canWatch={capabilities.threadPullRequestWatch}
+                      canUnlink={canLink}
+                      menuOpen={isMenuOpen}
+                      copied={copiedKey === key}
+                      breakdownOpen={openBreakdownKey === key}
+                      breakdown={breakdowns[key]}
+                      onOpen={() => void openPullRequest(link)}
+                      onToggleWatch={() =>
+                        void setWatching(link, !link.watch).catch(reportActionError)
+                      }
+                      onToggleMenu={() => setOpenMenuKey(isMenuOpen ? null : key)}
+                      onCloseMenu={closeMenu}
+                      onOpenExternal={() => {
+                        setOpenMenuKey(null);
+                        void openExternalUrl(link.url);
+                      }}
+                      onCopyUrl={() => copyPullRequestUrl(key, link.url)}
+                      onUnlink={() => void unlinkPullRequest(link).catch(reportActionError)}
+                      onToggleBreakdown={() => void toggleBreakdown(key, link)}
+                    />
+                  );
+                })}
+              </ul>
+            </section>
+          ) : null}
+
+          {hasIssues ? (
+            <section
+              className={hasPullRequests ? "mt-2" : undefined}
+              aria-label={showSectionLabels ? undefined : "Issues"}
+              aria-labelledby={showSectionLabels ? "linked-items-issues" : undefined}
+            >
+              {showSectionLabels ? (
+                <SectionLabel id="linked-items-issues" label="Issues" count={issues.length} />
+              ) : null}
+              <ul className="m-0 flex list-none flex-col gap-1 p-0">
+                {issues.map((issue, index) => {
+                  const key = threadIssueKey(issue);
+                  return (
+                    <IssueRow
+                      key={key}
+                      issue={issue}
+                      detail={issueDetails[key]}
+                      index={index}
+                      nowMs={nowMs}
+                      onOpen={() => void openIssue(issue)}
+                    />
+                  );
+                })}
+              </ul>
+            </section>
+          ) : null}
         </div>
-      )}
+      ) : null}
+
+      {linkDialogOpen ? (
+        <LinkPullRequestDialog
+          input={linkInput}
+          dirty={linkDirty}
+          pending={linkPending}
+          error={linkError}
+          resolution={linkResolution}
+          repository={currentProject?.repository ?? null}
+          onInputChange={(value) => {
+            setLinkInput(value);
+            setLinkError(null);
+          }}
+          onAttempt={() => setLinkDirty(true)}
+          onCancel={closeLinkDialog}
+          onSubmit={(event) => void handleSubmitLink(event)}
+        />
+      ) : null}
     </div>
   );
 }

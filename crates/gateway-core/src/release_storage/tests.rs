@@ -2092,3 +2092,160 @@ async fn scoped_local_prune_for_commander_never_touches_station_directories() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn max5_pruner_protects_desired_installed_and_previous_revisions_from_macos_app_deliveries() {
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 5
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure S3");
+
+            let dest = mock.destination();
+            let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+            let base_time = Utc
+                .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
+                .single()
+                .expect("base_time");
+            let prune_now = base_time + TimeDelta::hours(2);
+
+            // Publish 9 Commander releases: r1 (oldest) .. r9 (newest), all past grace window.
+            // Top-5 = r5..r9.
+            // r1: unpinned -> MUST BE PRUNED.
+            // r2: referenced by `macos_app_deliveries.previous_revision` -> MUST BE KEPT.
+            // r3: referenced by `macos_app_deliveries.installed_revision` -> MUST BE KEPT.
+            // r4: referenced by `macos_app_deliveries.desired_revision` -> MUST BE KEPT.
+            let mut shas = Vec::new();
+            for idx in 1u8..=9 {
+                let commit = commit_sha(0x50 + idx);
+                let filename = "conn-commander-macos-arm64.zip";
+                let bytes = format!("PK\x03\x04commander-release-{idx}").into_bytes();
+                let digest = sha256_hex(&bytes);
+                let file_path = tmp.path().join(format!("commander-{idx}.zip"));
+                std::fs::write(&file_path, &bytes).expect("write");
+
+                let pub_time = base_time + TimeDelta::minutes(i64::from(idx));
+                mock.state.lock().expect("state").fixed_last_modified = Some(pub_time);
+
+                let req = PublishRequest {
+                    artifact_key: ArtifactKey::MacosCommander,
+                    revision: &commit,
+                    archive_filename: filename,
+                    archive_path: &file_path,
+                    expected_sha256: &digest,
+                    expected_bytes: bytes.len() as u64,
+                    signing_operation_id: None,
+                    metadata: json!({"release_version": format!("0.8.{idx}")}),
+                };
+                publish_artifact_with_options(&s3, &req, 64 * 1024, pub_time)
+                    .await
+                    .expect("publish");
+                shas.push(commit);
+            }
+
+            // Insert enrolled Mac node and record delivery ledger referencing r2 (previous),
+            // r3 (installed), and r4 (desired).
+            db::insert_node("nick", "10.44.0.12", &[], base_time)
+                .await
+                .expect("insert nick");
+            db::sql(
+                "INSERT INTO macos_app_deliveries
+                    (node_id, app_id, desired_revision, installed_revision, previous_revision,
+                     status, attempts, updated_at, installed_at)
+                 VALUES ('nick', 'commander', ?1, ?2, ?3, 'deferred_busy', 0, ?4, ?4)",
+            )
+            .expect("sql")
+            .bind(&shas[3]) // r4: desired_revision
+            .bind(&shas[2]) // r3: installed_revision
+            .bind(&shas[1]) // r2: previous_revision
+            .bind(db::ts(base_time))
+            .update()
+            .await
+            .expect("insert macos_app_deliveries");
+
+            let report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    artifact_keys: Some(vec![ArtifactKey::MacosCommander]),
+                    now: prune_now,
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+
+            assert!(
+                report.errors.is_empty(),
+                "prune errors: {:?}",
+                report.errors
+            );
+            let summary = report
+                .artifacts
+                .iter()
+                .find(|a| a.artifact_key == "macos/commander")
+                .expect("commander summary");
+
+            // ONLY r1 (shas[0]) is pruned! r2, r3, r4 (ledger pins) + r5..r9 (Top-5) stay in S3!
+            assert_eq!(summary.pruned_s3_revisions, vec![shas[0].clone()]);
+            for (idx, sha) in shas.iter().enumerate().skip(1) {
+                assert!(
+                    summary.kept_revisions.contains(sha),
+                    "expected r{} ({}) to remain kept; kept={:?}",
+                    idx + 1,
+                    sha,
+                    summary.kept_revisions
+                );
+            }
+            for pin_idx in [1usize, 2, 3] {
+                assert!(
+                    summary.pinned_revisions.contains(&shas[pin_idx]),
+                    "expected r{} ({}) to be in pinned_revisions; pinned={:?}",
+                    pin_idx + 1,
+                    shas[pin_idx],
+                    summary.pinned_revisions
+                );
+            }
+
+            let remaining_keys: BTreeSet<String> = mock
+                .state
+                .lock()
+                .expect("state")
+                .objects
+                .keys()
+                .cloned()
+                .collect();
+            assert!(
+                !remaining_keys.iter().any(|k| k.contains(&shas[0])),
+                "r1 objects must be deleted from S3"
+            );
+            for pin_idx in [1usize, 2, 3] {
+                assert!(
+                    remaining_keys.iter().any(|k| k.contains(&shas[pin_idx])),
+                    "pinned r{} objects must survive in S3",
+                    pin_idx + 1
+                );
+            }
+        })
+        .await;
+    })
+    .await;
+}
