@@ -17,11 +17,38 @@ pub(super) struct StepCommand<'a> {
     /// True for development instances and production preparation builds; false for live production
     /// release containers and teardown.
     pub pkg_cache: bool,
+    /// The root-only file in the container that takes the step's output ([`log_path`]); none drops it. Output may hold
+    /// secrets, so it never reaches an answer or an error: a failure names only this file.
+    pub log: Option<String>,
 }
+
+/// Where a development Instance's setup step `step` of `prefix` leaves its output: `/var/log/<prefix>-step-<step>.log`,
+/// `root:root 0600`, replaced by each run. Step names are `[a-z0-9-]{1,63}`.
+pub(super) fn log_path(prefix: &str, step: &str) -> String {
+    format!("/var/log/{}{step}.log", log_prefix(prefix))
+}
+
+/// The name every step log of `prefix` starts with in `/var/log`.
+pub(super) fn log_prefix(prefix: &str) -> String {
+    format!("{prefix}-step-")
+}
+
+// Runs as root before `runuser` drops to `agent`: a new file only root can open takes the output, so the step's
+// processes write to it through the inherited descriptors but cannot open, read, or replace it.
+const OUTPUT: &str = r#"
+log=$1
+shift
+if [ "$log" = /dev/null ]; then
+    exec "$@" >/dev/null 2>&1
+fi
+umask 077
+rm -f -- "$log"
+set -C
+exec "$@" >"$log" 2>&1
+"#;
 
 // Read the entire script before starting it so its commands see EOF on stdin.
 const LAUNCH: &str = r#"
-exec >/dev/null 2>&1
 IFS= read -r -d '' script || :
 if [ ! -d /srv/orbit-cache ]; then
     unset COMPOSER_CACHE_DIR NPM_CONFIG_CACHE BUN_INSTALL_CACHE_DIR pnpm_config_store_dir
@@ -37,6 +64,11 @@ exec /bin/bash -eu /dev/fd/3 3< <(printf '%s' "$script")
 impl StepCommand<'_> {
     fn argv(&self, seconds: u64) -> Vec<String> {
         let mut argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            OUTPUT.into(),
+            "orbit-step-output".into(),
+            self.log.clone().unwrap_or_else(|| "/dev/null".into()),
             "/usr/sbin/runuser".into(),
             "-u".into(),
             "agent".into(),
@@ -93,7 +125,7 @@ impl StepCommand<'_> {
         let done = Local::default()
             .exec(project, container, &command, deadline)
             .map_err(|error| StepFailure::Execution(error.code.into()))?;
-        StepFailure::check_status(done.code)
+        StepFailure::check_status(done.code, self.log.as_deref())
     }
 }
 
@@ -103,11 +135,6 @@ mod tests {
 
     #[test]
     fn step_shell_runs_multiline_input_in_the_app_folder_with_stdin_closed() {
-        use std::{
-            io::Write,
-            process::{Command, Stdio},
-        };
-
         let checkout = tempfile::tempdir().unwrap();
         let cwd = checkout.path().join("apps/web");
         std::fs::create_dir_all(&cwd).unwrap();
@@ -117,26 +144,79 @@ mod tests {
             application: cwd.to_str().unwrap(),
             dev_env: None,
             pkg_cache: false,
+            log: None,
         };
+        let output = run_as_root_without_runuser(
+            &step,
+            b"if read unexpected; then exit 6; fi\nprintf '%s:%s' \"$PWD\" \"$#\" > where\necho private-output >&2\nexit 17\n",
+        );
+        assert_eq!(output.status.code(), Some(17));
+        assert!(output.stdout.is_empty() && output.stderr.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("where")).unwrap(),
+            format!("{}:0", cwd.display())
+        );
+    }
+
+    /// Runs the step's argv without `runuser`, `env` and `timeout`, which need root: the output wrapper, then the launch
+    /// shell reading `script` on stdin.
+    fn run_as_root_without_runuser(step: &StepCommand<'_>, script: &[u8]) -> std::process::Output {
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+
         let argv = step.argv(30);
+        assert_eq!(argv[5], "/usr/sbin/runuser");
         let bash = argv.iter().position(|arg| arg == "/bin/bash").unwrap();
-        let mut child = Command::new(&argv[bash])
-            .args(&argv[bash + 1..])
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..5])
+            .args(&argv[bash..])
             .current_dir(step.application)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(
-            b"if read unexpected; then exit 6; fi\nprintf '%s:%s' \"$PWD\" \"$#\" > where\necho private-output >&2\nexit 17\n",
-        ).unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(17));
+        child.stdin.take().unwrap().write_all(script).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[test]
+    fn a_failed_step_leaves_its_output_in_a_replaced_root_only_log_and_names_only_the_log() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("orbit-step-migrate.log");
+        std::fs::write(&log, "earlier run\n").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let step = StepCommand {
+            id: 12,
+            instance_name: None,
+            application: dir.path().to_str().unwrap(),
+            dev_env: None,
+            pkg_cache: false,
+            log: Some(log.to_str().unwrap().into()),
+        };
+        let output =
+            run_as_root_without_runuser(&step, b"echo visible\necho private-output >&2\nexit 3\n");
+        assert_eq!(output.status.code(), Some(3));
         assert!(output.stdout.is_empty() && output.stderr.is_empty());
         assert_eq!(
-            std::fs::read_to_string(cwd.join("where")).unwrap(),
-            format!("{}:0", cwd.display())
+            std::fs::read_to_string(&log).unwrap(),
+            "visible\nprivate-output\n"
+        );
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let failure = super::StepFailure::check_status(3, step.log.as_deref()).unwrap_err();
+        let message = failure.to_string();
+        assert_eq!(failure.exit_code(), Some(3));
+        assert!(message.contains(log.to_str().unwrap()), "{message}");
+        assert!(!message.contains("private-output"), "{message}");
+        assert_eq!(
+            super::log_path("orbit", "migrate"),
+            "/var/log/orbit-step-migrate.log"
         );
     }
 
@@ -148,6 +228,7 @@ mod tests {
             application: "/srv/workspace/apps/web",
             dev_env: Some("orbit"),
             pkg_cache: true,
+            log: None,
         };
         let script = "printf '%s' test-only-secret";
         let argv = step.argv(30);
@@ -215,6 +296,7 @@ mod tests {
             application: checkout.path().to_str().unwrap(),
             dev_env: None,
             pkg_cache: true,
+            log: None,
         };
         let argv = step.argv(30);
         let bash = argv.iter().position(|arg| arg == "/bin/bash").unwrap();

@@ -1276,7 +1276,7 @@ mod tests {
             .content;
         assert!(
             shell.contains(
-                "export PATH=/opt/orbit-alt-runtime/bun/1.4/bin:/opt/orbit-alt-runtime/bin:$PATH"
+                "    *) PATH=\"/opt/orbit-alt-runtime/bun/1.4/bin:/opt/orbit-alt-runtime/bin:$PATH\" ;;"
             ),
             "{shell}"
         );

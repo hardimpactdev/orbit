@@ -381,6 +381,12 @@ fn pkg_cache_shell_guard(pkg_cache: bool) -> String {
     format!("if [ -d {PKG_CACHE_MOUNT} ]; then\n    export {exports}\nfi\n")
 }
 
+/// Puts `dirs` in front of a login shell's `PATH` unless it already holds them in that order, as a shell started from a
+/// systemd unit with [`runtime_env_files`]'s environment or a nested login shell does, so `PATH` names them once.
+fn shell_path_prepend(dirs: &str) -> String {
+    format!("case \":$PATH:\" in\n    *\":{dirs}:\"*) ;;\n    *) PATH=\"{dirs}:$PATH\" ;;\nesac\n")
+}
+
 /// The runtime environment files written for systemd units and login shells inside a container. `dirs` is the runtime
 /// folder's part of its `PATH` ([`runtime_dirs`]).
 fn runtime_env_files(
@@ -394,7 +400,6 @@ fn runtime_env_files(
     let shell_env = environment(vp_home, proxy, false);
     let path = format!("{dirs}:{SYSTEM_PATH}");
     let path = path.as_str();
-    let shell_path = format!("{dirs}:$PATH");
     [
         (
             format!("/etc/systemd/system.conf.d/90-{prefix}-runtime.conf"),
@@ -406,8 +411,9 @@ fn runtime_env_files(
         (
             format!("/etc/profile.d/90-{prefix}-runtime.sh"),
             format!(
-                "# Managed by Orbit.\nexport {}\n{}",
-                assignments(&shell_path, &shell_env),
+                "# Managed by Orbit.\n{}export {}\n{}",
+                shell_path_prepend(dirs),
+                assignments("$PATH", &shell_env),
                 pkg_cache_shell_guard(pkg_cache)
             ),
         ),
@@ -473,6 +479,21 @@ const IMAGE_PACKAGES: [&str; 8] = [
     "binutils",
 ];
 
+/// The small command-line tools a development Instance image adds for the people and agents working in it. `pkgconf`
+/// provides `pkg-config`; `fd-find` names its command `fdfind`, which [`FD_LINK`] also makes `fd`.
+const DEV_PACKAGES: [&str; 6] = ["jq", "ripgrep", "fd-find", "make", "pkgconf", "file"];
+
+/// `fd` for `fd-find`'s `fdfind`, as upstream names it.
+const FD_LINK: (&str, &str) = ("/usr/local/bin/fd", "/usr/bin/fdfind");
+
+/// The units of Ubuntu's automatic package upgrades, masked in a development Instance image: its container is
+/// disposable and rebuilt from a new image, and an upgrade running in it holds apt's lock while setup steps install.
+const UNATTENDED_UNITS: [&str; 3] = [
+    "apt-daily.timer",
+    "apt-daily-upgrade.timer",
+    "unattended-upgrades.service",
+];
+
 /// The `/etc/fstab` line that hides other users' processes in `/proc`.
 const PROC_HIDEPID: &str = "proc /proc proc defaults,hidepid=invisible 0 0";
 
@@ -525,6 +546,8 @@ struct RecipeInputs<'a> {
     proxy: &'a str,
     fleet_root: Option<&'a str>,
     pkg_cache: bool,
+    /// A development image: adds [`DEV_PACKAGES`] and masks [`UNATTENDED_UNITS`].
+    development: bool,
 }
 
 /// The Instance image's guest recipe, as root in the build container in order: packages, the Fleet Root CA in the system
@@ -542,6 +565,7 @@ fn image_recipe(inputs: &RecipeInputs<'_>) -> Vec<GuestStep> {
         proxy,
         fleet_root,
         pkg_cache,
+        development,
     } = *inputs;
     let root_dir = |path: &str| GuestStep::Dir {
         path: path.to_owned(),
@@ -554,7 +578,22 @@ fn image_recipe(inputs: &RecipeInputs<'_>) -> Vec<GuestStep> {
     };
     let mut install = vec!["install", "--yes", "-q", "--no-install-recommends"];
     install.extend(IMAGE_PACKAGES);
+    if development {
+        install.extend(DEV_PACKAGES);
+    }
     let mut steps = vec![apt(&install)];
+    if development {
+        steps.push(GuestStep::Link {
+            path: FD_LINK.0.into(),
+            target: FD_LINK.1.into(),
+        });
+        for unit in UNATTENDED_UNITS {
+            steps.push(GuestStep::Link {
+                path: format!("/etc/systemd/system/{unit}"),
+                target: "/dev/null".into(),
+            });
+        }
+    }
     if let Some(pem) = fleet_root {
         steps.extend([
             root_dir("/usr/local/share/ca-certificates"),
@@ -804,6 +843,7 @@ impl ImageBuild {
             proxy,
             fleet_root: self.fleet_root.as_deref(),
             pkg_cache: self.flavor == Flavor::Development && pkg_cache,
+            development: self.flavor == Flavor::Development,
         })
     }
 }
@@ -3487,6 +3527,46 @@ mod tests {
     }
 
     #[test]
+    fn a_login_shell_names_the_runtime_folders_once() {
+        let s = settings("orbit-alt");
+        let dirs = runtime_dirs(&s, &Runtime::Legacy).join(":");
+        let (_, profile) = &runtime_env_files("orbit-alt", &dirs, "/vp", None, false)[1];
+        // Once from a bare PATH, then again from a shell that already holds them, as a nested login shell does.
+        let script = format!("PATH=/usr/bin:/bin\n{profile}{profile}printf %s \"$PATH\"");
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            format!("{dirs}:/usr/bin:/bin")
+        );
+    }
+
+    #[test]
+    fn only_a_development_image_adds_the_dev_tools_and_masks_automatic_upgrades() {
+        let s = settings("orbit");
+        let dev = recipe_text(&recipe(&s, Flavor::Development));
+        let install = dev.lines().next().unwrap();
+        for package in IMAGE_PACKAGES.iter().chain(&DEV_PACKAGES) {
+            assert!(install.split(' ').any(|word| word == *package), "{install}");
+        }
+        assert!(dev.contains("link /usr/local/bin/fd -> /usr/bin/fdfind\n"));
+        for unit in UNATTENDED_UNITS {
+            assert!(
+                dev.contains(&format!("link /etc/systemd/system/{unit} -> /dev/null\n")),
+                "{unit}"
+            );
+        }
+        let prod = recipe_text(&recipe(&s, Flavor::Production));
+        assert!(
+            !prod.contains("ripgrep") && !prod.contains("/dev/null\n"),
+            "{prod}"
+        );
+    }
+
+    #[test]
     fn containers_find_the_runtime_php_first() {
         let s = settings("orbit-alt");
         // Until a container records its own selection it runs the default PHP minor through `current/...`.
@@ -3499,8 +3579,8 @@ mod tests {
             "DefaultEnvironment=PATH=/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin:"
         ));
         assert!(p.contains(
-            "export PATH=/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin:$PATH"
-        ));
+            "    *) PATH=\"/opt/orbit-alt-runtime/current/php/8.5/bin:/opt/orbit-alt-runtime/current/bin:$PATH\" ;;\nesac\nexport PATH=$PATH VP_HOME="
+        ), "{p}");
         assert!(p.contains("dir /srv/workspace 2750:33 2770\nrun setfacl -m g:www-data:rwX -m d:u::rwX,d:g::rwX,d:g:www-data:rwX,d:o::--- /srv/workspace\n"), "{p}");
         assert!(p.contains(
             "file /etc/sudoers.d/orbit-alt-agent 0:0 440\nagent ALL=(ALL) NOPASSWD:ALL\n"
@@ -6529,12 +6609,27 @@ mod tests {
         );
         let mut query = vec!["dpkg-query", "-W", "-f=${Status}\n"];
         query.extend(IMAGE_PACKAGES);
+        let development = build.flavor == Flavor::Development;
+        if development {
+            query.extend(DEV_PACKAGES);
+        }
         let status = run(&query).1;
+        let packages = IMAGE_PACKAGES.len() + if development { DEV_PACKAGES.len() } else { 0 };
         assert_eq!(
             status,
-            "install ok installed\n".repeat(IMAGE_PACKAGES.len()),
+            "install ok installed\n".repeat(packages),
             "{status}"
         );
+        if development {
+            assert_eq!(
+                run(&["readlink", "-e", FD_LINK.0]).1,
+                format!("{}\n", FD_LINK.1)
+            );
+            for unit in UNATTENDED_UNITS {
+                let path = format!("/etc/systemd/system/{unit}");
+                assert_eq!(run(&["readlink", &path]).1, "/dev/null\n", "{unit}");
+            }
+        }
         assert_eq!(
             run(&[
                 "readlink",

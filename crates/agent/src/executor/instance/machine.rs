@@ -1075,6 +1075,15 @@ impl Machine for Container<'_> {
                 )?;
                 if self.agent_home_files.is_some() {
                     super::github::restrict(&self.project, &self.name)?;
+                    // A restricted clone serves another user: it keeps none of the default's personal state, as a
+                    // replica from another node does not.
+                    copy::scrub_home_state(
+                        &mut copy::Container {
+                            project: &self.project,
+                            name: &self.name,
+                        },
+                        &self.ctx.roles.prefix,
+                    )?;
                 }
                 copy::remove_foreign_conn_state(
                     &mut copy::Container {
@@ -1501,6 +1510,10 @@ impl Machine for Container<'_> {
             application: &self.application,
             dev_env: Some(&self.ctx.roles.prefix),
             pkg_cache,
+            log: Some(super::step_command::log_path(
+                &self.ctx.roles.prefix,
+                &step.name,
+            )),
         }
         .run(
             &self.project,

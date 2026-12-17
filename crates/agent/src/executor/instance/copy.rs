@@ -56,6 +56,60 @@ pub fn remove_foreign_conn_state(fs: &mut impl Stopped, id: u64) -> Result<Vec<S
     Ok(removed)
 }
 
+/// The default's personal state in its home folders: Git and GitHub credentials, SSH keys, Claude Code's account file
+/// and shell histories. A copy for another user or node starts without them. `~/.cargo`, `~/.rustup`, `~/.cache`,
+/// `~/.conn` and `~/.orbit` stay: they hold toolchains, caches, Conn state that has its own rule, and files the create
+/// installs after boot.
+pub const HOME_STATE: [&str; 12] = [
+    "/home/agent/.ssh",
+    "/root/.ssh",
+    "/home/agent/.git-credentials",
+    "/root/.git-credentials",
+    "/home/agent/.config/gh",
+    "/root/.config/gh",
+    "/home/agent/.netrc",
+    "/root/.netrc",
+    "/home/agent/.claude.json",
+    "/home/agent/.bash_history",
+    "/root/.bash_history",
+    "/home/agent/.zsh_history",
+];
+
+/// The agent CLIs' folders, emptied of the default's logins, sessions and logs except the named instruction entries
+/// (links to the Instance's agent guide and skills), which hold no secret.
+pub const AGENT_CLI_DIRS: [(&str, &[&str]); 2] = [
+    ("/home/agent/.claude", &["CLAUDE.md", "skills"]),
+    ("/home/agent/.codex", &["AGENTS.md"]),
+];
+
+/// Removes [`HOME_STATE`], everything in [`AGENT_CLI_DIRS`] but their instruction entries, the copies Claude Code leaves
+/// behind while it rewrites `~/.claude.json` (`~/.claude.json.tmp.<pid>.<time>`), and the setup step logs of `prefix`
+/// ([`super::step_command::log_path`]), whose output may hold the default's secrets. A repeat removes nothing.
+pub fn scrub_home_state(fs: &mut impl Stopped, prefix: &str) -> Result<(), String> {
+    for path in HOME_STATE {
+        fs.remove(path)?;
+    }
+    for (dir, keep) in AGENT_CLI_DIRS {
+        for name in fs.list(dir)? {
+            if !keep.contains(&name.as_str()) {
+                fs.remove(&format!("{dir}/{name}"))?;
+            }
+        }
+    }
+    let log = super::step_command::log_prefix(prefix);
+    for (dir, start, end) in [
+        ("/home/agent", ".claude.json.tmp.", ""),
+        ("/var/log", log.as_str(), ".log"),
+    ] {
+        for name in fs.list(dir)? {
+            if !name.contains('/') && name.starts_with(start) && name.ends_with(end) {
+                fs.remove(&format!("{dir}/{name}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Removes the boot link of every unit of `prefix`; answers the links it removed. A repeat removes nothing.
 pub fn disable_boot_units(fs: &mut impl Stopped, prefix: &str) -> Result<Vec<String>, String> {
     let mut removed = Vec::new();
@@ -469,6 +523,59 @@ mod tests {
             ]
         );
         assert!(!fake.dirs.contains_key("/etc/orbit/processes/7"));
+    }
+
+    #[test]
+    fn a_copy_keeps_none_of_the_defaults_home_credentials_and_keeps_its_toolchains() {
+        let mut fake = Fake::default();
+        let kept = [
+            ".cargo",
+            ".rustup",
+            ".cache",
+            ".conn",
+            ".orbit",
+            ".profile",
+            ".claude.json.backup",
+        ];
+        let mut home: Vec<String> = kept.map(String::from).into();
+        home.extend([".claude.json.tmp.123.456".into(), ".claude.json".into()]);
+        fake.dirs.insert("/home/agent".into(), home);
+        fake.dirs.insert(
+            "/var/log".into(),
+            [
+                "orbit-step-migrate.log",
+                "orbit-step-x.txt",
+                "alt-step-a.log",
+            ]
+            .map(String::from)
+            .into(),
+        );
+        for path in HOME_STATE {
+            fake.files.insert(path.into(), "secret".into());
+        }
+        fake.dirs.insert(
+            "/home/agent/.claude".into(),
+            ["CLAUDE.md", "skills", ".credentials.json", "projects"]
+                .map(String::from)
+                .into(),
+        );
+        fake.dirs.insert(
+            "/home/agent/.codex".into(),
+            ["AGENTS.md", "auth.json", "sessions"]
+                .map(String::from)
+                .into(),
+        );
+
+        scrub_home_state(&mut fake, "orbit").unwrap();
+        scrub_home_state(&mut fake, "orbit").unwrap();
+        assert!(fake.files.is_empty(), "{:?}", fake.files);
+        assert_eq!(fake.dirs["/home/agent"], kept);
+        assert_eq!(fake.dirs["/home/agent/.claude"], ["CLAUDE.md", "skills"]);
+        assert_eq!(fake.dirs["/home/agent/.codex"], ["AGENTS.md"]);
+        assert_eq!(
+            fake.dirs["/var/log"],
+            ["orbit-step-x.txt", "alt-step-a.log"]
+        );
     }
 
     #[test]
