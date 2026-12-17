@@ -60,31 +60,6 @@ fn launch_script() -> String {
     ))
 }
 
-/// Whether the guest's `$3` holds both the prior PR head (`$1`) and the pinned default-branch commit (`$2`): it prints
-/// `merged` or `unmerged` and exits 0. A commit the checkout does not hold is not merged; `merge-base --is-ancestor`
-/// exiting 1 is not merged. Git failing otherwise (no repository, an unreadable object store) exits non-zero.
-const MERGED_BODY: &str = r#"
-held=$(orbit_git rev-list --no-walk=unsorted --ignore-missing --end-of-options "$1" "$2" "$3" --)
-for commit in "$1" "$2" "$3"; do
-  if ! /usr/bin/grep -qxF -e "$commit" <<<"$held"; then
-    echo unmerged
-    exit 0
-  fi
-done
-for parent in "$1" "$2"; do
-  rc=0
-  orbit_git merge-base --is-ancestor "$parent" "$3" || rc=$?
-  if [[ "$rc" == 1 ]]; then
-    echo unmerged
-    exit 0
-  fi
-  if [[ "$rc" != 0 ]]; then
-    exit "$rc"
-  fi
-done
-echo merged
-"#;
-
 fn invalid() -> ActionError {
     ActionError::coded(
         "instance.check_input_invalid",
@@ -111,7 +86,7 @@ fn merged(
     }
     let output = guest
         .bash(
-            MERGED_BODY,
+            task_check::MERGED_BODY,
             &[round.head.as_str(), round.base.as_str(), candidate.as_str()],
             SCRIPT_TIMEOUT,
         )
@@ -119,14 +94,12 @@ fn merged(
             tracing::warn!(error = %e, "vmpal exec did not run");
             exec_failed()
         })?;
-    match (output.success, output.stdout.trim()) {
-        (true, "merged") => Ok(true),
-        (true, "unmerged") => Ok(false),
-        _ => Err(ActionError::coded(
+    task_check::merged_answer(output.success, output.stdout.as_bytes()).ok_or_else(|| {
+        ActionError::coded(
             "git.read_failed",
             "Could not read the merge round's commits in the task checkout.",
-        )),
-    }
+        )
+    })
 }
 
 /// What the launcher's run means: the command ran and the launcher finished (its footer ends the output), the guest was
@@ -136,11 +109,11 @@ fn interpret(output: &CmdOutput) -> Result<Checked, ActionError> {
     match task_check::verdict(output.stdout.as_bytes()) {
         task_check::Verdict::Ran { exit_code, output } => Ok(Checked {
             exit_code,
-            output: String::from_utf8_lossy(output).into_owned(),
+            output: task_check::output_text(output),
         }),
         task_check::Verdict::Refused(drift) => Ok(Checked {
             exit_code: 1,
-            output: String::from_utf8_lossy(drift).into_owned(),
+            output: task_check::output_text(drift),
         }),
         task_check::Verdict::Unreadable => Err(ActionError::coded(
             "instance.check_checkout_unreadable",
@@ -525,7 +498,7 @@ mod tests {
         // A guest command's own 124 arrives in the footer and stays its status.
         let own = interpret(&output(
             Some(124),
-            &format!("\u{1}{NONCE}partial\n\u{2}{NONCE}:ok:124"),
+            &format!("\u{1}{NONCE}partial\n\u{2}{NONCE}:ok:124\u{3}"),
         ))
         .expect("ran");
         assert_eq!((own.exit_code, own.output.as_str()), (124, "partial"));
@@ -632,15 +605,31 @@ mod tests {
             value["merge_round"] = json!({"head": head, "base": base, "base_branch": "main"});
             run(&guest, &value)
         };
-        // A candidate the checkout lacks is not merged.
-        assert_eq!(round(&"0".repeat(40)).expect("answer")["exit_code"], 1);
+        // A candidate the checkout lacks is not merged, all-zero IDs included.
+        for absent in ["1".repeat(40), "0".repeat(40), "0".repeat(64)] {
+            assert_eq!(round(&absent).expect("answer")["exit_code"], 1, "{absent}");
+        }
+        // An alternate object store Git cannot reach is an error: `rev-list --ignore-missing` would answer the
+        // commit missing and exit 0, but the read writes an error.
+        let alternates = guest.workspace.join(".git/objects/info/alternates");
+        std::fs::write(&alternates, "/nonexistent/objects\n").expect("alternates");
+        let error = round(&merged).expect_err("unreachable alternates");
+        assert_eq!(error.code(), "git.read_failed");
+        std::fs::remove_file(&alternates).expect("remove");
+        assert_eq!(round(&merged).expect("answer")["exit_code"], 0);
         // No repository is an error.
         std::fs::rename(guest.workspace.join(".git"), guest.home.join("moved.git")).expect("move");
         let error = round(&merged).expect_err("no repository");
         assert_eq!(error.code(), "git.read_failed");
-        // VMPal failing is an error.
-        let error = interpret_merged(Some(124), "");
-        assert_eq!(error.code(), "git.read_failed");
+        // VMPal failing is an error, and so is any answer but the script's exact word.
+        for (code, stdout) in [
+            (Some(124), ""),
+            (Some(0), "merged"),
+            (Some(0), "merged\nextra\n"),
+        ] {
+            let error = interpret_merged(code, stdout);
+            assert_eq!(error.code(), "git.read_failed", "{stdout:?}");
+        }
     }
 
     /// The merge-round answer for a VMPal run with `code` and `stdout`.

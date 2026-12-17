@@ -13,7 +13,7 @@
 //!
 //! - A refusal: [`REFUSED`], then what differs. Nothing of the Project's ran, so nothing can forge it.
 //! - A run: [`VERIFIED`] and a fresh [`NONCE_LEN`]-digit hex nonce, then the command's output and any drift after it,
-//!   then the footer `\n\x02<nonce>:ok:<status>` or `\n\x02<nonce>:infra` as the launcher's last write. The nonce lives
+//!   then the footer `\n\x02<nonce>:ok:<status>\x03` or `\n\x02<nonce>:infra\x03` as the launcher's last write. The nonce lives
 //!   only in an unexported launcher variable, so the command cannot print a footer that passes for the launcher's. A run
 //!   without its footer was stopped before the launcher finished.
 
@@ -23,8 +23,10 @@ pub const VERIFIED: u8 = 1;
 pub const REFUSED: u8 = 2;
 /// The hex digits of the per-run nonce after [`VERIFIED`].
 pub const NONCE_LEN: usize = 32;
-/// The longest footer: `\n\x02`, the nonce, and `:ok:255`.
-pub const FOOTER_MAX: usize = 2 + NONCE_LEN + 7;
+/// The longest footer: `\n\x02`, the nonce, `:ok:255` and the closing `\x03`.
+pub const FOOTER_MAX: usize = 2 + NONCE_LEN + 7 + 1;
+/// The most output an answer carries, from the end.
+pub const OUTPUT_BYTES: usize = 16 * 1024;
 
 /// How many `git status --porcelain` lines a diagnostic lists.
 pub const STATUS_PREVIEW_LINES: usize = 20;
@@ -135,7 +137,7 @@ fi
 
 /// The launcher's last write: the footer for `$outcome` ([`after_command`]).
 pub const FOOTER: &str = r#"
-printf '\n\002%s:%s' "$nonce" "$outcome"
+printf '\n\002%s:%s\003' "$nonce" "$outcome"
 "#;
 
 /// The order's branch for the launcher: empty when the order names none.
@@ -198,28 +200,114 @@ fn ran(rest: &[u8]) -> Verdict<'_> {
         return Verdict::Unfinished;
     };
     let (output, trailer) = (&body[..at], &body[at + marker.len()..]);
+    // The footer ends the output exactly, closed by `\x03`: a cut-off footer (`ok:1` of `ok:124`) is no footer.
+    let Some(trailer) = trailer.strip_suffix(b"\x03") else {
+        return Verdict::Unfinished;
+    };
     if trailer == b"infra" {
         return Verdict::Unreadable;
     }
     trailer
         .strip_prefix(b"ok:")
         .filter(|digits| (1..=3).contains(&digits.len()) && digits.iter().all(u8::is_ascii_digit))
-        .and_then(|digits| std::str::from_utf8(digits).ok()?.parse().ok())
-        .map_or(Verdict::Unfinished, |exit_code| Verdict::Ran {
-            exit_code,
+        .and_then(|digits| std::str::from_utf8(digits).ok()?.parse::<u8>().ok())
+        .map_or(Verdict::Unfinished, |status| Verdict::Ran {
+            exit_code: i64::from(status),
             output,
         })
+}
+
+/// `bytes`' last [`OUTPUT_BYTES`] as text, still at most [`OUTPUT_BYTES`] once a character the cut split becomes
+/// U+FFFD: the front gives way, to the next character boundary.
+pub fn output_text(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(OUTPUT_BYTES)..]);
+    let mut start = text.len().saturating_sub(OUTPUT_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].to_owned()
+}
+
+/// Whether the checkout's `$3` holds both the prior PR head (`$1`) and the pinned default-branch commit (`$2`), for a
+/// script that defines `orbit_git` and runs in the checkout. It prints `merged` or `unmerged` and exits 0. A commit
+/// the checkout does not hold (an ID of the other object format's length, or `cat-file -e` exiting 1 without a word,
+/// which an all-zero ID does too) is not merged,
+/// and neither is one `merge-base --is-ancestor` answers 1 for. Git exiting otherwise or writing anything to standard
+/// error (no repository, an unavailable alternate object store) exits non-zero instead, as Git or the host failing.
+///
+/// It runs under the macOS guest's `/bin/bash` 3.2 too.
+pub const MERGED_BODY: &str = r#"
+orbit_merge_git() {
+  local err rc=0
+  err=$(orbit_git "$@" 2>&1 >/dev/null) || rc=$?
+  if [[ -n "$err" ]]; then
+    return 3
+  fi
+  return "$rc"
+}
+format=$(orbit_git rev-parse --show-object-format 2>/dev/null) || exit 3
+case "$format" in
+  sha1) digits=40 ;;
+  sha256) digits=64 ;;
+  *) exit 3 ;;
+esac
+for commit in "$1" "$2" "$3"; do
+  if [[ "${#commit}" != "$digits" ]]; then
+    echo unmerged
+    exit 0
+  fi
+  rc=0
+  orbit_merge_git cat-file -e "$commit" || rc=$?
+  if [[ "$rc" == 1 ]]; then
+    echo unmerged
+    exit 0
+  fi
+  if [[ "$rc" != 0 ]]; then
+    exit 3
+  fi
+  kind=$(orbit_git cat-file -t "$commit" 2>/dev/null) || exit 3
+  if [[ "$kind" != commit ]]; then
+    echo unmerged
+    exit 0
+  fi
+done
+for parent in "$1" "$2"; do
+  rc=0
+  orbit_merge_git merge-base --is-ancestor "$parent" "$3" || rc=$?
+  if [[ "$rc" == 1 ]]; then
+    echo unmerged
+    exit 0
+  fi
+  if [[ "$rc" != 0 ]]; then
+    exit 3
+  fi
+done
+echo merged
+"#;
+
+/// What [`MERGED_BODY`]'s run answers: `Some(merged)` for its exact word on a successful run, `None` otherwise.
+pub fn merged_answer(success: bool, stdout: &[u8]) -> Option<bool> {
+    match (success, stdout) {
+        (true, b"merged\n") => Some(true),
+        (true, b"unmerged\n") => Some(false),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        InvalidBranch, NONCE_LEN, STATUS_PREVIEW_LINES, Verdict, branch_argument, verdict,
+        InvalidBranch, NONCE_LEN, OUTPUT_BYTES, STATUS_PREVIEW_LINES, Verdict, branch_argument,
+        merged_answer, output_text, verdict,
     };
 
     const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
     fn framed(body: &str, footer: &str) -> Vec<u8> {
+        format!("\x01{NONCE}{body}\n\x02{NONCE}:{footer}\x03").into_bytes()
+    }
+
+    fn unterminated(body: &str, footer: &str) -> Vec<u8> {
         format!("\x01{NONCE}{body}\n\x02{NONCE}:{footer}").into_bytes()
     }
 
@@ -278,6 +366,66 @@ mod tests {
                 output: b"fail\n\x02ffffffffffffffffffffffffffffffff:ok:0"
             }
         );
+    }
+
+    #[test]
+    fn the_footer_status_is_a_byte_and_the_footer_must_be_closed() {
+        for (footer, status) in [("ok:0", 0), ("ok:124", 124), ("ok:255", 255)] {
+            assert_eq!(
+                verdict(&framed("out", footer)),
+                Verdict::Ran {
+                    exit_code: status,
+                    output: b"out"
+                },
+                "{footer}"
+            );
+        }
+        for footer in ["ok:256", "ok:999", "ok:+1", "ok:1a"] {
+            assert_eq!(
+                verdict(&framed("out", footer)),
+                Verdict::Unfinished,
+                "{footer}"
+            );
+        }
+        // Cut off before the closing byte: `ok:1` of `ok:124`, or `infra`, is no footer.
+        for footer in ["ok:1", "ok:124", "infra"] {
+            assert_eq!(
+                verdict(&unterminated("out", footer)),
+                Verdict::Unfinished,
+                "{footer}"
+            );
+        }
+        // Anything after the closing byte means the footer was not the last write.
+        let mut trailing = framed("out", "ok:0");
+        trailing.push(b'x');
+        assert_eq!(verdict(&trailing), Verdict::Unfinished);
+    }
+
+    #[test]
+    fn output_text_stays_within_the_bound_after_a_split_character() {
+        // The cut leaves the second byte of `é`, which becomes the three-byte U+FFFD.
+        let mut bytes = vec![0xc3];
+        bytes.push(0xa9);
+        bytes.extend(std::iter::repeat_n(b'a', OUTPUT_BYTES - 1));
+        let text = output_text(&bytes);
+        assert!(text.len() <= OUTPUT_BYTES, "{}", text.len());
+        assert_eq!(text, "a".repeat(OUTPUT_BYTES - 1));
+        assert_eq!(output_text("é".as_bytes()), "é");
+    }
+
+    #[test]
+    fn only_the_exact_merge_words_answer() {
+        assert_eq!(merged_answer(true, b"merged\n"), Some(true));
+        assert_eq!(merged_answer(true, b"unmerged\n"), Some(false));
+        for (success, stdout) in [
+            (false, &b"merged\n"[..]),
+            (true, b"merged"),
+            (true, b" merged\n"),
+            (true, b"merged\nmerged\n"),
+            (true, b""),
+        ] {
+            assert_eq!(merged_answer(success, stdout), None, "{stdout:?}");
+        }
     }
 
     #[test]

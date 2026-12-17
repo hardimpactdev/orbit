@@ -2,11 +2,11 @@
 
 use std::{
     io::{self, BufRead},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use orbit_agent::task_check;
-use orbit_git::{Answer, HardenedGit, HistoryInput, HistoryQuery, NodeSystem, history_read};
+use orbit_git::HardenedGit;
 use orbit_incus::{Local, LocalCommand};
 use orbit_proto::{
     ActionError,
@@ -14,10 +14,12 @@ use orbit_proto::{
 };
 use serde_json::{Value, json};
 
-use super::{Context, WORKSPACE, conn, container_name, git_at, in_workspace, parse, project_of};
+use super::{Context, WORKSPACE, conn, container_name, in_workspace, parse, project_of};
 use crate::executor::cancellation;
 
-const OUTPUT_BYTES: usize = 16 * 1024;
+use task_check::OUTPUT_BYTES;
+/// The longest the merge round's ancestry read may take.
+const MERGED_TIMEOUT: Duration = Duration::from_secs(60);
 /// What the reader keeps: [`task_check::VERIFIED`] and the nonce from the start, and the last [`OUTPUT_BYTES`] of the
 /// output with the footer from the end.
 const HEADER_BYTES: usize = 1 + task_check::NONCE_LEN;
@@ -76,6 +78,15 @@ fn runtime_profile(prefix: &str) -> String {
 /// The launcher's argv: `runuser` into `agent` with its groups, then a fresh environment of Conn Server's unit
 /// variables ([`conn::unit_environment`]) and `agent`'s names.
 fn argv(launch: &str, commit: &str, application: &str, branch: &str, prefix: &str) -> Vec<String> {
+    let profile = runtime_profile(prefix);
+    agent_argv(
+        launch,
+        &["orbit-check", commit, application, branch, &profile],
+    )
+}
+
+/// `runuser` into `agent` with its groups and the fresh environment of [`argv`], then `/bin/bash -ec script args`.
+fn agent_argv(script: &str, args: &[&str]) -> Vec<String> {
     let mut argv: Vec<String> = [RUNUSER, "-u", "agent", "--", "/usr/bin/env", "-i"]
         .map(str::to_owned)
         .into();
@@ -89,19 +100,8 @@ fn argv(launch: &str, commit: &str, application: &str, branch: &str, prefix: &st
             ])
             .map(|(key, value)| format!("{key}={value}")),
     );
-    argv.extend(
-        [
-            "/bin/bash",
-            "-ec",
-            launch,
-            "orbit-check",
-            commit,
-            application,
-            branch,
-            &runtime_profile(prefix),
-        ]
-        .map(str::to_owned),
-    );
+    argv.extend(["/bin/bash", "-ec", script].map(str::to_owned));
+    argv.extend(args.iter().map(|arg| (*arg).to_owned()));
     argv
 }
 
@@ -112,37 +112,30 @@ fn merge_round_refused() -> Value {
     })
 }
 
-/// Whether the candidate is a new commit holding both of the round's parents. `read` answers history queries on the
-/// checkout. A parent or candidate the checkout does not hold is not merged, which the task agent fixes; Git or the
-/// Instance failing to answer is an error, which it cannot.
+/// Whether the candidate is a new commit holding both of the round's parents. `run` runs a script ([`HardenedGit`]'s
+/// preamble and [`task_check::MERGED_BODY`]) in the checkout with the round's head, base and candidate, and answers
+/// whether it exited 0 and its standard output. A parent or candidate the checkout does not hold, all-zero IDs
+/// included, is not merged, which the task agent fixes; Git or the Instance failing to answer is an error, which it
+/// cannot.
 fn merged(
-    read: impl Fn(Vec<HistoryQuery>) -> Result<Vec<Answer>, orbit_git::Failure>,
+    run: impl FnOnce(&str, [&str; 3]) -> Result<(bool, Vec<u8>), ActionError>,
     candidate: &Commit,
     round: &MergeRound,
 ) -> Result<bool, ActionError> {
     if *candidate == round.head {
         return Ok(false);
     }
-    let unreadable = |failure: orbit_git::Failure| {
+    let script = HardenedGit::script(task_check::MERGED_BODY);
+    let (success, stdout) = run(
+        &script,
+        [round.head.as_str(), round.base.as_str(), candidate.as_str()],
+    )?;
+    task_check::merged_answer(success, &stdout).ok_or_else(|| {
         ActionError::coded(
-            failure.code,
-            "Could not read the merge round's commits in the task checkout.",
-        )
-    };
-    let commits = [candidate, &round.head, &round.base].map(|c| c.as_str().to_owned());
-    let held = read(vec![HistoryQuery::Holds(commits.to_vec())]).map_err(unreadable)?;
-    if held != [Answer::Commits(commits.to_vec())] {
-        return Ok(false);
-    }
-    let queries = [&round.head, &round.base]
-        .map(|parent| HistoryQuery::IsAncestor([parent.as_str().to_owned(), commits[0].clone()]));
-    match read(Vec::from(queries)).map_err(unreadable)?.as_slice() {
-        [Answer::Bool(head), Answer::Bool(base)] => Ok(*head && *base),
-        _ => Err(ActionError::coded(
             "git.read_failed",
             "Could not read the merge round's commits in the task checkout.",
-        )),
-    }
+        )
+    })
 }
 
 pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
@@ -159,13 +152,27 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
     let project = project_of(&ctx.roles, order.instance_id)?;
     let name = container_name(order.instance_id);
     if let Some(round) = &order.merge_round {
-        let at = git_at(&project, &name)?;
-        let read = |queries| {
-            HistoryInput::new(WORKSPACE, queries)
-                .and_then(|input| history_read(&NodeSystem::new(), &input.at(Some(at.clone()))))
-                .map(|history| history.answers)
+        let run = |script: &str, [head, base, candidate]: [&str; 3]| {
+            let argv = agent_argv(script, &["orbit-merged", head, base, candidate]);
+            let cmd = LocalCommand {
+                argv: &argv,
+                uid: 0,
+                gid: 0,
+                cwd: WORKSPACE,
+                stdin: None,
+                max_output: 4096,
+            };
+            Local::default()
+                .exec(&project, &name, &cmd, Instant::now() + MERGED_TIMEOUT)
+                .map(|ran| (ran.code == 0, ran.stdout))
+                .map_err(|error| {
+                    ActionError::coded(
+                        error.code,
+                        "Could not read the merge round's commits in the task checkout.",
+                    )
+                })
         };
-        if !merged(read, &order.candidate_commit, round)? {
+        if !merged(run, &order.candidate_commit, round)? {
             return Ok(merge_round_refused());
         }
     }
@@ -211,12 +218,11 @@ fn interpret(stdout: &[u8]) -> Result<Checked, ActionError> {
     match task_check::verdict(stdout) {
         task_check::Verdict::Ran { exit_code, output } => Ok(Checked {
             exit_code,
-            output: String::from_utf8_lossy(&output[output.len().saturating_sub(OUTPUT_BYTES)..])
-                .into_owned(),
+            output: task_check::output_text(output),
         }),
         task_check::Verdict::Refused(output) => Ok(Checked {
             exit_code: 1,
-            output: String::from_utf8_lossy(output).into_owned(),
+            output: task_check::output_text(output),
         }),
         task_check::Verdict::Unreadable => Err(ActionError::coded(
             "instance.check_checkout_unreadable",
@@ -374,7 +380,7 @@ mod tests {
         assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()), "{nonce}");
         assert_eq!(
             &stdout[1 + NONCE_LEN..],
-            format!("first\n\x02{nonce}:ok:0").as_bytes()
+            format!("first\n\x02{nonce}:ok:0\x03").as_bytes()
         );
         let again = launch_with(folder, &first, "", "/nonexistent", b"true");
         assert_ne!(
@@ -578,7 +584,7 @@ mod tests {
         );
         // Without the launcher's footer (it was killed after the command printed a fake one), there is no verdict.
         let stdout = launch_with(folder, &first, "", "/nonexistent", b"true");
-        let cut = stdout.len() - (2 + NONCE_LEN + 4);
+        let cut = stdout.len() - (2 + NONCE_LEN + 6);
         let mut killed = stdout[..cut].to_vec();
         killed.extend_from_slice(b"\n\x020123456789abcdef0123456789abcdef:ok:0");
         assert_eq!(
@@ -726,33 +732,49 @@ mod tests {
             base: commit(&base),
             base_branch: "main".into(),
         };
-        let repository = folder.display().to_string();
-        let local = |queries| {
-            orbit_git::HistoryInput::new(&repository, queries)
-                .and_then(|input| orbit_git::history_read(&orbit_git::NodeSystem::new(), &input))
-                .map(|history| history.answers)
+        let merged = |folder: &Path, candidate: &str| {
+            let at = folder.to_path_buf();
+            super::merged(
+                move |script, args| {
+                    let done = Command::new("/bin/bash")
+                        .args(["-ec", script, "orbit-merged"])
+                        .args(args)
+                        .current_dir(&at)
+                        .output()
+                        .unwrap();
+                    Ok((done.status.success(), done.stdout))
+                },
+                &commit(candidate),
+                &round,
+            )
         };
-        assert!(super::merged(local, &commit(&merged_commit), &round).unwrap());
-        // `merge-base --is-ancestor` exiting 1, the prior head itself, or a commit the checkout lacks: not merged.
-        assert!(!super::merged(local, &commit(&without_base), &round).unwrap());
-        assert!(!super::merged(local, &commit(&head), &round).unwrap());
-        assert!(!super::merged(local, &commit(&"1".repeat(40)), &round).unwrap());
-        // No repository, or Git failing to answer, is an error rather than a failed check.
-        let missing = |queries| {
-            orbit_git::HistoryInput::new("/nonexistent/workspace", queries)
-                .and_then(|input| orbit_git::history_read(&orbit_git::NodeSystem::new(), &input))
-                .map(|history| history.answers)
-        };
-        assert!(super::merged(missing, &commit(&merged_commit), &round).is_err());
-        let broken_folder = dir.path().join("broken");
-        std::fs::create_dir_all(broken_folder.join(".git")).unwrap();
-        let broken_folder = broken_folder.display().to_string();
-        let broken = |queries| {
-            orbit_git::HistoryInput::new(&broken_folder, queries)
-                .and_then(|input| orbit_git::history_read(&orbit_git::NodeSystem::new(), &input))
-                .map(|history| history.answers)
-        };
-        assert!(super::merged(broken, &commit(&merged_commit), &round).is_err());
+        assert!(merged(folder, &merged_commit).unwrap());
+        // `merge-base --is-ancestor` exiting 1, the prior head itself, or a commit the checkout lacks (all-zero IDs
+        // included, which `orbit_git` itself refuses as input): not merged, as on a Mac.
+        assert!(!merged(folder, &without_base).unwrap());
+        assert!(!merged(folder, &head).unwrap());
+        for absent in ["1".repeat(40), "0".repeat(40), "0".repeat(64)] {
+            assert!(!merged(folder, &absent).unwrap(), "{absent}");
+        }
+        // No repository is an error rather than a failed check.
+        let empty = tempfile::tempdir().unwrap();
+        assert!(merged(empty.path(), &merged_commit).is_err());
+        // So is an alternate object store Git cannot reach: `rev-list --ignore-missing` would answer the commit missing
+        // and exit 0, but the read writes an error.
+        std::fs::write(
+            folder.join(".git/objects/info/alternates"),
+            "/nonexistent/objects\n",
+        )
+        .unwrap();
+        let error = merged(folder, &merged_commit).expect_err("unreachable alternates");
+        assert_eq!(error.code(), "git.read_failed");
+        // The Instance failing to run the read is its own error.
+        let refused = super::merged(
+            |_, _| Err(ActionError::coded("incus.api_failed", "exec failed")),
+            &commit(&merged_commit),
+            &round,
+        );
+        assert_eq!(refused.expect_err("exec").code(), "incus.api_failed");
     }
 
     #[test]
