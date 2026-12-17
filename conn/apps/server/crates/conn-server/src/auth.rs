@@ -1344,9 +1344,11 @@ impl AuthStore {
         Ok(issued)
     }
 
-    /// Spends a pairing code for an MCP sign-in at `access` (`consumeMcpApprovalCode`). A plain
-    /// one-time code works when it carries the access's scopes; a purpose-bound one only for
-    /// its own purpose (`peer_link`) and level. Returns what the session gets.
+    /// Spends a pairing code for an MCP sign-in at `access` (`consumeMcpApprovalCode`). Only a
+    /// purpose-bound code works, for its own purpose (`peer_link`) and level, and only when it
+    /// carries the access's scopes. Plan 227 ends standalone pairing: an ordinary pairing code
+    /// (or an Orbit held one) signs in no MCP client, and a refused code stays unspent.
+    /// Returns what the session gets.
     pub fn consume_mcp_code(
         &self,
         code: &str,
@@ -1371,7 +1373,7 @@ impl AuthStore {
             if !required.iter().all(|s| grant.scopes.contains(s)) {
                 return (Err(McpCodeError::InsufficientScope), Vec::new());
             }
-            if grant.subject.starts_with(MCP_APPROVAL_SUBJECT_PREFIX) && grant.subject != allowed {
+            if grant.subject != allowed {
                 return (Err(McpCodeError::UnknownOrUsed), Vec::new());
             }
             let Some(grant) = state.pairing.remove(&key) else {
@@ -1380,13 +1382,8 @@ impl AuthStore {
             if grant.t3 {
                 state.spent_t3.insert(grant.id.clone(), grant.expires_at_ms);
             }
-            let level = grant
-                .subject
-                .strip_prefix(MCP_APPROVAL_SUBJECT_PREFIX)
-                .filter(|level| is_mcp_access(level))
-                .unwrap_or(access);
             let outcome = Ok(McpGrant {
-                access: level.to_owned(),
+                access: access.to_owned(),
                 session_ttl_ms: grant.session_ttl_ms.unwrap_or(MCP_CLIENT_SESSION_TTL_MS),
             });
             // `consumeAvailable`: a spent approval or peer-link code is not announced.

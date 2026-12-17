@@ -5213,7 +5213,9 @@ done
             .unwrap()
             .to_owned();
 
-        // 2. Issue a pairing code and approve with `x-forwarded-proto: https`.
+        // 2. Issue an app approval code (as T3 carries one over) and approve with
+        // `x-forwarded-proto: https`. An ordinary pairing code signs in no MCP client since
+        // plan 227 (`incoming_access_refuses_an_ordinary_pairing_code_at_mcp_sign_in`).
         let pairing = auth
             .issue_pairing(auth::PairingRequest {
                 scopes: auth::STANDARD_SCOPES
@@ -5225,6 +5227,13 @@ done
                 session_ttl_ms: None,
             })
             .unwrap();
+        auth.exec_sql_for_test(&format!(
+            "UPDATE pairing_links SET subject = '{}read-only' WHERE id = '{}';
+             UPDATE auth_meta SET int_value = int_value + 1 WHERE key = 'revision'",
+            auth::MCP_APPROVAL_SUBJECT_PREFIX,
+            pairing.id
+        ))
+        .unwrap();
         let decision_body = json!({
             "authorization": {
                 "response_type": "code",
@@ -5269,6 +5278,127 @@ done
             redirect_to.contains("code="),
             "expected authorization code in redirectTo, got: {redirect_to}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An ordinary pairing code signs in no MCP OAuth client (plan 227), even one labelled as
+    /// the Gateway: the decision refuses it at every access, mints no authorization code,
+    /// leaves the code unspent and adds no session.
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_access_refuses_an_ordinary_pairing_code_at_mcp_sign_in() {
+        let dir = std::env::temp_dir().join(format!(
+            "conn-incoming-mcp-sign-in-{}-{}",
+            std::process::id(),
+            conn_support::uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            r#"{"linkedEnvironmentsEnabled":true}"#,
+        )
+        .unwrap();
+        let env = Arc::new(
+            crate::environment::Environment::load(
+                &dir,
+                None,
+                dir.clone(),
+                crate::restart::Restart::default(),
+            )
+            .unwrap(),
+        );
+        let auth = env.auth.clone();
+        let oauth = Arc::new(crate::oauth::McpOAuth::new(&dir));
+        let deps = crate::methods::Deps {
+            oauth: Some(oauth),
+            environment: Some(env),
+            ..crate::methods::Deps::default()
+        };
+        let (_, descriptor) = tokio::sync::watch::channel(json!({}));
+        let state = AppState {
+            table: Arc::new(crate::method_table(&deps)),
+            auth: auth.clone(),
+            descriptor,
+            engine: None,
+            deps,
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router(state)).await });
+
+        let (status, registered) = call(
+            addr,
+            "POST /oauth/mcp/register HTTP/1.1\r\ncontent-type: application/json",
+            &json!({
+                "client_name": "outside agent",
+                "redirect_uris": ["http://127.0.0.1:9999/callback"],
+                "grant_types": ["authorization_code"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, 201, "{registered}");
+        let client_id = serde_json::from_str::<Value>(&registered).unwrap()["client_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        for label in ["Phone", "Orbit Gateway"] {
+            let pairing = auth
+                .issue_pairing_code(Some(label.into()), auth::PAIRING_CODE_TTL_MS)
+                .unwrap();
+            let before = json!({
+                "sessions": serde_json::to_value(auth.client_sessions(None)).unwrap(),
+                "links": serde_json::to_value(auth.pairing_links()).unwrap(),
+            });
+            for access in ["read-only", "full-access"] {
+                let body = json!({
+                    "authorization": {
+                        "response_type": "code",
+                        "client_id": client_id,
+                        "redirect_uri": "http://127.0.0.1:9999/callback",
+                        "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+                        "code_challenge_method": "S256",
+                        "resource": "https://proxy.example.test/mcp",
+                        "state": "st-1",
+                    },
+                    "decision": {"_tag": "pairing-code", "code": pairing.code, "access": access},
+                })
+                .to_string();
+                let request = format!(
+                    "POST /oauth/mcp/decision HTTP/1.1\r\n\
+                     host: proxy.example.test\r\n\
+                     x-forwarded-proto: https\r\n\
+                     content-type: application/json\r\n\
+                     content-length: {}\r\n\
+                     connection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                stream.write_all(request.as_bytes()).await.unwrap();
+                let mut raw = String::new();
+                stream.read_to_string(&mut raw).await.unwrap();
+                // Only the status and the presence of a code: never the body, which may hold one.
+                let status = raw.get(9..12).unwrap_or("");
+                let minted = raw.contains("code=");
+                assert_eq!(
+                    (status, minted),
+                    ("400", false),
+                    "{label} at {access}: an ordinary pairing code signed in an MCP client"
+                );
+                assert_eq!(
+                    json!({
+                        "sessions": serde_json::to_value(auth.client_sessions(None)).unwrap(),
+                        "links": serde_json::to_value(auth.pairing_links()).unwrap(),
+                    }),
+                    before,
+                    "{label} at {access}: the refusal changed access or spent the code"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

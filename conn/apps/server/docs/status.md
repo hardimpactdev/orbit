@@ -36,12 +36,15 @@ A refused call mints, revokes and extends nothing. Hub held sessions are recogni
 wait while Linked environments is off. The desktop's bootstrap session, CLI sessions (the
 Gateway's registration, the agent relay at its scopes), outside MCP OAuth agents and thread
 tokens keep their routes. Logout still takes any session. Pairing codes are still minted and
-exchanged, but the session they grant enters nowhere. Stored sessions are kept. Removing the
+exchanged, but the session they grant enters nowhere, and an MCP OAuth sign-in spends only a
+purpose-bound approval or peer-link code, never an ordinary or held one. Stored sessions are kept. Removing the
 link and pairing commands is 2B-7, and connection recovery is 2B-8. Proof:
 `http::tests::incoming_access_*` fails on the base and passes here. Those tests cover `/mcp`,
-`/ws` by bearer and ticket, ticket issue and the protected HTTP routes. No test opens a QUIC
-connection or a preview, tunnel or device-hub socket: those routes share the gated functions,
-and the code proves that, not a test.
+`/ws` by bearer and ticket, ticket issue, the protected HTTP routes and the MCP OAuth
+sign-in. `quic_refuses_an_ordinary_pairing_session` and
+`binary_ws_v3_refuses_an_ordinary_pairing_session` cover QUIC and the binary v3 socket. No test
+opens a preview, tunnel or device-hub socket: those routes share the gated functions, and the
+code proves that, not a test.
 
 Only main threads can call Desktop-facing MCP tools. Local and linked delegates keep
 server-side tools, including headless HTML preview. Their credentials hide Desktop tools
