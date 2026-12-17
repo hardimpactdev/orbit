@@ -1771,6 +1771,42 @@ async fn live_nats_an_unknown_origin_guard_refuses_a_model_outside_its_live_allo
     .await;
 }
 
+/// A guard of unknown origin whose entry is missing: the Instance is marked guarded and NATS answers, but the store
+/// has no entry for it. The allowlist cannot be known, so the edit is refused as unavailable and nothing is saved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+async fn live_nats_an_unknown_origin_guard_whose_entry_is_missing_refuses_the_edit_and_saves_nothing()
+ {
+    let conn = Arc::new(FakeConn::default());
+    let (_live, app) = live(&conn).await;
+    app.scope(async || {
+        let (s, project) = live_gateway(&app).await;
+        let task = todo(&s, project, "Fix").await;
+        let instance = copy(project, task.as_i64().unwrap()).await;
+        // The guard store is reachable; it simply holds no entry for this Instance.
+        let _kv = guard_store(&s).await;
+        guarded(&task, instance, None).await;
+
+        let (status, reply) = put(
+            &s,
+            &task,
+            "implementer",
+            body("codex-work", "gpt-x", Some("high"), 0),
+        )
+        .await;
+        assert_eq!(
+            (status, code(&reply)),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "ai_router.guards_unavailable"
+            ),
+            "{reply}"
+        );
+        assert_eq!(overrides(&task).await, 0);
+    })
+    .await;
+}
+
 /// An inherited Project `task_models` change (and a task edit) reaches a default-origin guard only at the next
 /// dispatch of that role, as live allowlist ∪ {frozen model}: the ongoing turn's model stays allowed and the quota and
 /// the request count are kept.

@@ -84,7 +84,7 @@ impl TaskPolicy {
     ///
     /// # Errors
     ///
-    /// Refuses when the guard store cannot be read.
+    /// Refuses when the guard store cannot be read, or when the Instance is marked guarded but its entry is missing.
     pub async fn allowed(host: &dyn Host, id: i64) -> HostResult<Option<BTreeSet<String>>> {
         if !marked(host, id).await? {
             return Ok(None);
@@ -92,11 +92,13 @@ impl TaskPolicy {
         let store = GuardStore::open(host.nats()?, host.subject_prefix())
             .await
             .map_err(|_| unavailable())?;
-        Ok(store
+        // A marked Instance whose guard entry is missing has an unknown allowlist, never an open one.
+        store
             .read_task(id)
             .await
             .map_err(|_| unavailable())?
-            .map(|guard| guard.allowed_models))
+            .map(|guard| Some(guard.allowed_models))
+            .ok_or_else(unavailable)
     }
 
     /// Adds `model` to the live guard's allowlist, keeping its request limit and its request count. An Instance without
