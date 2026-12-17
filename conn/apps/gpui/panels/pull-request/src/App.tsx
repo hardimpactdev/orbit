@@ -1,5 +1,5 @@
-import { GitPullRequest, Inbox, Loader2, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { EmptyState, LoadingRow } from "@/components/EmptyState";
 import {
   bootstrapConnPanel,
   connPullRequestDiffPage,
@@ -1309,12 +1309,7 @@ export function App() {
   );
 
   if (!bridge) {
-    return (
-      <div className="flex h-full items-center justify-center gap-2 bg-background text-xs text-muted-foreground">
-        <Loader2 className="h-4 w-4 animate-spin" />
-        <span>Connecting to Conn host…</span>
-      </div>
-    );
+    return <LoadingRow label="Connecting to Conn host…" full />;
   }
 
   if (viewMode === "inbox") {
@@ -1337,10 +1332,7 @@ export function App() {
 
   if (resolving || (loadingDetail && !detail)) {
     return (
-      <div className="flex h-full items-center justify-center gap-2 bg-background text-xs text-muted-foreground">
-        <Loader2 className="h-4 w-4 animate-spin" />
-        <span>{resolving ? "Resolving pull request…" : "Loading pull request…"}</span>
-      </div>
+      <LoadingRow label={resolving ? "Resolving pull request…" : "Loading pull request…"} full />
     );
   }
 
@@ -1395,37 +1387,20 @@ export function App() {
   }
 
   return (
-    <div className="flex h-full flex-col items-center justify-center gap-3 bg-background px-6 text-center">
-      <GitPullRequest className="h-7 w-7 text-muted-foreground/60" />
-      <div className="space-y-1">
-        <div className="text-xs font-semibold text-foreground">
-          {detailError ? "Could not load pull request" : "No pull request linked to this thread"}
-        </div>
-        <div className="max-w-xs text-[11px] text-muted-foreground">
-          {detailError ??
-            "Link a pull request to this thread or browse open pull requests in the inbox."}
-        </div>
-      </div>
-      <div className="flex items-center gap-2">
-        <button
-          type="button"
-          onClick={handleBackToInbox}
-          className="inline-flex items-center gap-1.5 rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:opacity-90"
-        >
-          <Inbox className="h-3.5 w-3.5" />
-          <span>Open inbox</span>
-        </button>
-        {detailError && target && (
-          <button
-            type="button"
-            onClick={() => void loadDetailAndActivity(target)}
-            className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/50 px-3 py-1.5 text-xs text-foreground hover:bg-secondary"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>Retry</span>
-          </button>
-        )}
-      </div>
+    <div className="pr-scroll">
+      <EmptyState
+        icon="pull-request"
+        title={detailError ? "Could not load pull request" : "No pull request linked to this thread"}
+        actions={[
+          { label: "Open inbox", icon: "pull-request", onClick: handleBackToInbox },
+          ...(detailError && target
+            ? [{ label: "Retry", icon: "refresh" as const, onClick: () => void loadDetailAndActivity(target) }]
+            : []),
+        ]}
+      >
+        {detailError ??
+          "Link a pull request to this thread or browse open pull requests in the inbox."}
+      </EmptyState>
     </div>
   );
 }

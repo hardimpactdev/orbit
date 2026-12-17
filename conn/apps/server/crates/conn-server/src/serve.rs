@@ -13,7 +13,7 @@ use conn_provider::Provider;
 
 use crate::{
     AppState,
-    auth::{self, DesktopBootstrap},
+    auth::DesktopBootstrap,
     cli::{self, Command, ServeArgs},
     environment::Environment,
     home::{self, OwnershipError, RuntimeState},
@@ -651,22 +651,8 @@ pub async fn serve_with_instances(
             None
         }
     };
-    if !is_desktop && managed_server.is_none() {
-        // One code, valid 24 hours, spent by the first device that pairs. A managed target
-        // shows none: its native ingress is the restricted fixture path.
-        let auth_for_pairing = auth.clone();
-        match tokio::task::spawn_blocking(move || {
-            auth_for_pairing.issue_pairing_code(None, auth::STARTUP_PAIRING_CODE_TTL_MS)
-        })
-        .await
-        {
-            Ok(Ok(pairing)) => {
-                println!("pairingUrl: {}/pair#token={}", runtime.origin, pairing.code)
-            }
-            Ok(Err(error)) => eprintln!("conn-server: could not issue a pairing code: {error}"),
-            Err(error) => eprintln!("conn-server: could not issue a pairing code: {error}"),
-        }
-    }
+    // The server issues no pairing code at start and prints no pairing URL. Orbit (the Hub)
+    // authorizes connections; `conn-server pair` issues a device code on request.
 
     let mcp = state.deps.mcp.clone();
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);

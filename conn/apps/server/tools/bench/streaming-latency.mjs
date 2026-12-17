@@ -18,7 +18,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { randomUUID } from "node:crypto";
 import { gitEnv, sealedEnv } from "../sealed-env.mjs";
-import { pair } from "./workload.mjs";
+import { sessionToken } from "./workload.mjs";
 
 const here = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const binary = NodePath.resolve(process.argv[2] ?? "");
@@ -206,7 +206,7 @@ try {
 
   const rssIdleBefore = rssMiB(server.pid);
   cli("project", "add", workspace, "--title", "Bench");
-  const token = await pair(origin, serverOutput);
+  const token = sessionToken(binary, state, env, "Bench");
 
   legacySock = await openWs(token);
   fastSock = await openWs(token);

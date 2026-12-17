@@ -736,3 +736,302 @@ async fn reconcile_options_default_samples_fresh_clock_across_elapsed_time() {
         "default ReconcileOptions must sample fresh Utc::now() (t1={t1}, t2={t2})"
     );
 }
+
+async fn publish_station_release(
+    commit: &str,
+    release_version: &str,
+    archive_sha256: &str,
+    archive_bytes: u64,
+    published_at: DateTime<Utc>,
+    link_signing_op: bool,
+) -> Uuid {
+    let sign_op = operations::record(
+        SIGNING_HOST,
+        action::MACOS_APP_SIGN,
+        json!({
+            "bundle": "station",
+            "release_version": release_version,
+            "source_commit": commit,
+        }),
+    )
+    .await
+    .expect("record station signing op");
+    let mut finished_sign = sign_op.clone();
+    finished_sign.status = Status::Succeeded;
+    finished_sign.finished_at = Some(published_at);
+    db::finish_operation(&finished_sign)
+        .await
+        .expect("finish station signing op");
+
+    let paths = ArtifactKey::MacosStation
+        .object_paths(commit, "conn-station-macos-arm64.zip")
+        .expect("station paths");
+    let sign_op_id_str = sign_op.id.to_string();
+    storage_config::record_publication(&NewPublication {
+        artifact_key: &ArtifactKey::MacosStation.as_str(),
+        revision: commit,
+        s3_prefix: &paths.prefix,
+        archive_filename: "conn-station-macos-arm64.zip",
+        archive_sha256,
+        archive_bytes,
+        signing_operation_id: link_signing_op.then_some(sign_op_id_str.as_str()),
+        published_at,
+    })
+    .await
+    .expect("record station publication");
+
+    sign_op.id
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn station_delivers_upgrades_tracks_previous_and_resolves_unlinked_publications(
+    app: Application,
+) {
+    let seen_orders: Arc<Mutex<Vec<AppInstallOrder>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_c = Arc::clone(&seen_orders);
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder =
+            serde_json::from_value(params.clone()).expect("valid Station AppInstallOrder");
+        order.validate().expect("station order passes validation");
+        let prev = if order.source_commit == COMMIT_V2 {
+            Some(COMMIT_V1)
+        } else {
+            None
+        };
+        let receipt = ok_install_receipt(&order, prev);
+        seen_c.lock().expect("lock").push(order);
+        Ok(receipt)
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    // Publish V1 with signing_operation_id = None to verify fallback lookup by bundle='station'.
+    publish_station_release(COMMIT_V1, "0.8.1", ARCHIVE_SHA_V1, 20_000_000, t0, false).await;
+
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        SIGNING_HOST,
+        "10.44.0.11",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    // Pass 1: Station V1 delivers cleanly to both Macs even though Commander has no publication.
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert!(r1.s3_configured);
+    assert!(r1.errors.is_empty(), "errors: {:?}", r1.errors);
+    assert_eq!(r1.target_revision.as_deref(), Some(COMMIT_V1));
+    let sta1 = &r1.apps[&ApprovedMacApp::Station];
+    assert_eq!(sta1.target_revision.as_deref(), Some(COMMIT_V1));
+    assert_eq!(sta1.installed, vec![POLAR_HOST, SIGNING_HOST]);
+    assert!(
+        r1.apps[&ApprovedMacApp::Commander]
+            .target_revision
+            .is_none()
+    );
+
+    {
+        let orders = seen_orders.lock().expect("lock");
+        assert_eq!(orders.len(), 2);
+        for ord in orders.iter() {
+            assert_eq!(ord.app, ApprovedMacApp::Station);
+            assert_eq!(ord.source_commit, COMMIT_V1);
+            assert_eq!(ord.release_version, "0.8.1");
+            assert_eq!(ord.expected_bundle_id, "com.nckrtl.conn-server");
+            assert!(ord.expected_cef_runtime.is_none());
+            assert_eq!(ord.install_scope, MacAppInstallScope::Applications);
+            assert!(!ord.restart_if_running);
+            assert!(ord.download_url.contains("macos/station/"));
+        }
+    }
+
+    for node in [POLAR_HOST, SIGNING_HOST] {
+        let row = macos_app_deliveries::get(node, "station")
+            .await
+            .unwrap()
+            .expect("station ledger row");
+        assert_eq!(row.status, DeliveryStatus::Installed);
+        assert_eq!(row.installed_revision.as_deref(), Some(COMMIT_V1));
+        assert!(row.previous_revision.is_none());
+
+        let op_id = Uuid::parse_str(row.last_operation_id.as_deref().unwrap()).unwrap();
+        let op = db::get_operation(op_id).await.unwrap().unwrap();
+        let params_str = op.input.to_string();
+        assert!(!params_str.contains("X-Amz-Signature"));
+        assert!(!params_str.contains("download_url"));
+        assert!(!params_str.contains(S3_SECRET_KEY));
+
+        let idemp = idb::find(
+            IDEMPOTENCY_CALLER,
+            action::MACOS_APP_INSTALL,
+            &idempotency_key(ApprovedMacApp::Station, node, COMMIT_V1),
+        )
+        .await
+        .unwrap()
+        .expect("station idempotency key");
+        assert_eq!(
+            idemp.key,
+            format!("auto:app-install:station:{node}:{COMMIT_V1}")
+        );
+        assert_eq!(idemp.operation_id, op_id);
+    }
+
+    // Pass 2: Converged nodes skip cleanly.
+    let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(1))).await;
+    assert_eq!(
+        r2.apps[&ApprovedMacApp::Station].skipped_up_to_date,
+        vec![POLAR_HOST, SIGNING_HOST]
+    );
+    assert_eq!(seen_orders.lock().expect("lock").len(), 2);
+
+    // Pass 3: Publish Station V2 -> upgrades both Macs and shifts V1 into previous_revision.
+    let t2 = t0 + TimeDelta::minutes(5);
+    publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 21_000_000, t2, true).await;
+    let r3 = reconcile_with_options(&gateway, &test_opts(t2)).await;
+    assert_eq!(
+        r3.apps[&ApprovedMacApp::Station].installed,
+        vec![POLAR_HOST, SIGNING_HOST]
+    );
+    for node in [POLAR_HOST, SIGNING_HOST] {
+        let row = macos_app_deliveries::get(node, "station")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.installed_revision.as_deref(), Some(COMMIT_V2));
+        assert_eq!(row.previous_revision.as_deref(), Some(COMMIT_V1));
+    }
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn reconciles_commander_and_station_independently_and_backs_off_legacy_agent_rejection(
+    app: Application,
+) {
+    let station_attempts = Arc::new(AtomicUsize::new(0));
+    let station_attempts_c = Arc::clone(&station_attempts);
+    let reject_station = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let reject_station_c = Arc::clone(&reject_station);
+
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("order");
+        order.validate().expect("order valid");
+        if order.app == ApprovedMacApp::Station {
+            station_attempts_c.fetch_add(1, Ordering::SeqCst);
+            if reject_station_c.load(Ordering::SeqCst) {
+                // Simulate an older macOS agent predating ApprovedMacApp::Station failing
+                // deserialization with validation.failed.
+                return Err(ActionError::coded(
+                    orbit_proto::macos_app_install::error_code::VALIDATION_FAILED,
+                    "invalid macos.app_install order parameters",
+                ));
+            }
+        }
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    configure_s3_storage().await;
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    publish_station_release(COMMIT_V2, "0.8.2", ARCHIVE_SHA_V2, 20_000_000, t0, true).await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    // Pass 1: Commander succeeds cleanly even while older agent rejects Station!
+    let r1 = reconcile_with_options(&gateway, &test_opts(t0)).await;
+    assert_eq!(
+        r1.apps[&ApprovedMacApp::Commander].installed,
+        vec![POLAR_HOST]
+    );
+    assert_eq!(r1.apps[&ApprovedMacApp::Station].failed.len(), 1);
+
+    let cmd_row = macos_app_deliveries::get(POLAR_HOST, "commander")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cmd_row.status, DeliveryStatus::Installed);
+    assert_eq!(cmd_row.installed_revision.as_deref(), Some(COMMIT_V1));
+
+    // Passes 2 & 3: Station hits 3 attempts and enters 15-minute backoff (no endless fail-loop).
+    for i in 1..=2 {
+        let r = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(i))).await;
+        assert_eq!(
+            r.apps[&ApprovedMacApp::Commander].skipped_up_to_date,
+            vec![POLAR_HOST]
+        );
+        assert_eq!(r.apps[&ApprovedMacApp::Station].failed.len(), 1);
+    }
+    assert_eq!(station_attempts.load(Ordering::SeqCst), 3);
+
+    // Inside 15m backoff window: Station is skipped cleanly.
+    let r_backoff = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(5))).await;
+    assert_eq!(
+        r_backoff.apps[&ApprovedMacApp::Station].skipped_backoff,
+        vec![POLAR_HOST]
+    );
+    assert_eq!(station_attempts.load(Ordering::SeqCst), 3);
+
+    // Once fleet updates orbit-agent past this PR and backoff expires, Station converges!
+    reject_station.store(false, Ordering::SeqCst);
+    let r_ok = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::minutes(16))).await;
+    assert_eq!(
+        r_ok.apps[&ApprovedMacApp::Station].installed,
+        vec![POLAR_HOST]
+    );
+    assert_eq!(station_attempts.load(Ordering::SeqCst), 4);
+    let sta_row = macos_app_deliveries::get(POLAR_HOST, "station")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(sta_row.status, DeliveryStatus::Installed);
+    assert_eq!(sta_row.installed_revision.as_deref(), Some(COMMIT_V2));
+    assert_eq!(sta_row.attempts, 0);
+}
+
+#[test]
+fn extract_meta_from_json_rejects_cef_binding_on_station() {
+    let cef = SignedCefRuntimeBinding::new(
+        CEF_VERSION,
+        CEF_PLATFORM,
+        Sha256Hex::parse(CEF_SHA).expect("cef sha"),
+        MIN_CEF_SIGNED_ZIP_BYTES,
+    )
+    .expect("cef binding");
+
+    let station_ok = json!({
+        "release_version": "0.8.1",
+    });
+    let meta = extract_meta_from_json(ApprovedMacApp::Station, &station_ok)
+        .expect("station meta without CEF must parse");
+    assert_eq!(meta.release_version, "0.8.1");
+    assert!(meta.expected_cef_runtime.is_none());
+
+    let station_with_cef = json!({
+        "release_version": "0.8.1",
+        "signed_cef_runtime": cef,
+    });
+    assert!(
+        extract_meta_from_json(ApprovedMacApp::Station, &station_with_cef).is_none(),
+        "Station metadata with signed_cef_runtime must be rejected"
+    );
+}

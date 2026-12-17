@@ -19,7 +19,7 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 import { randomUUID } from "node:crypto";
 import { gitEnv, sealedEnv } from "../sealed-env.mjs";
-import { pair } from "./workload.mjs";
+import { sessionToken } from "./workload.mjs";
 
 const here = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const binary = NodePath.resolve(process.argv[2] ?? "");
@@ -435,9 +435,9 @@ try {
     ["project", "add", workspace, "--title", "ACP Bench", "--state-dir", state],
     { env, encoding: "utf8" },
   );
-  debug("project added; pairing");
-  const token = await pair(activeServer.origin, activeServer.getOutput());
-  debug("paired; opening shell ws");
+  debug("project added; issuing a session");
+  const token = sessionToken(binary, state, env, "ACP Bench");
+  debug("session issued; opening shell ws");
 
   const shellSock = await openWs(activeServer.origin, activeServer.port, token);
   openSockets.push(shellSock);

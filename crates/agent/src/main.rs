@@ -72,6 +72,8 @@ use orbit_proto::{
     DEFAULT_AGENT_UNIT, DEFAULT_NAME_PREFIX, DEFAULT_SUBJECT_PREFIX, is_name_prefix,
     is_subject_token, subject,
 };
+#[cfg(target_os = "linux")]
+use std::time::Duration;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -287,12 +289,56 @@ fn init_service_tracing() {
 }
 
 #[cfg(target_os = "linux")]
+fn retryable_nats_error(err: &async_nats::ConnectError) -> bool {
+    use async_nats::ConnectErrorKind;
+    use std::{
+        error::Error,
+        io,
+        io::ErrorKind::{ConnectionRefused, TimedOut},
+    };
+
+    match err.kind() {
+        ConnectErrorKind::TimedOut => true,
+        // async-nats also reports some TLS handshake failures as Io.
+        ConnectErrorKind::Io => std::iter::successors(err.source(), |&e| e.source()).any(|e| {
+            e.downcast_ref::<io::Error>()
+                .is_some_and(|e| matches!(e.kind(), ConnectionRefused | TimedOut))
+        }),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn initial_nats_connect<T, F: Future<Output = Result<T, async_nats::ConnectError>>>(
+    mut connect: impl FnMut() -> F,
+    budget: Duration,
+    mut delay: Duration,
+) -> Result<T, async_nats::ConnectError> {
+    use tokio::time::{Instant, sleep_until, timeout_at};
+
+    let deadline = Instant::now() + budget;
+    let mut last = async_nats::ConnectError::new(async_nats::ConnectErrorKind::TimedOut);
+    while Instant::now() < deadline {
+        match timeout_at(deadline, connect()).await {
+            Ok(Err(err)) if retryable_nats_error(&err) => last = err,
+            Ok(result) => return result,
+            Err(_) => break,
+        }
+        sleep_until(deadline.min(Instant::now() + delay)).await;
+        delay = (delay * 2).min(Duration::from_secs(1));
+    }
+    Err(last)
+}
+
+#[cfg(target_os = "linux")]
 async fn connect_nats(
     config: &Config,
     connection: tokio::sync::watch::Sender<(u64, bool)>,
+    budget: Duration,
 ) -> anyhow::Result<async_nats::Client> {
     // The node's own nkey; its NATS user may receive replies only under its own inbox prefix.
-    async_nats::ConnectOptions::with_nkey(credentials::nats_seed(&config.nats_credentials)?)
+    let seed = credentials::nats_seed(&config.nats_credentials)?;
+    let options = async_nats::ConnectOptions::with_nkey(seed)
         .custom_inbox_prefix(subject::inbox(&config.node))
         .name(format!("orbit-agent {}", config.node))
         .event_callback(move |event| {
@@ -300,10 +346,14 @@ async fn connect_nats(
             async move {
                 orbit_ai_forwarder::track_connection(&connection, &event);
             }
-        })
-        .connect(&config.nats_url)
-        .await
-        .with_context(|| format!("connect to NATS at {}", config.nats_url))
+        });
+    initial_nats_connect(
+        || options.clone().connect(&config.nats_url),
+        budget,
+        Duration::from_millis(100),
+    )
+    .await
+    .with_context(|| format!("connect to NATS at {}", config.nats_url))
 }
 
 #[cfg(target_os = "linux")]
@@ -359,10 +409,21 @@ async fn serve() -> anyhow::Result<()> {
     ))?);
     observer::websocket_apps::withdraw(&config.roles).context("withdraw old Reverb credentials")?;
     let (connection, connected) = tokio::sync::watch::channel((0, false));
-    let client = boot_connect(&config.roles, executor::firewall::restore, || {
-        connect_nats(&config, connection)
-    })
-    .await?;
+    #[cfg(unix)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let shutdown = async {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => (),
+            _ = terminate.recv() => (),
+        }
+    };
+    tokio::pin!(shutdown);
+    let client = tokio::select! {
+        _ = &mut shutdown => return Ok(()),
+        result = boot_connect(&config.roles, executor::firewall::restore, || {
+            connect_nats(&config, connection, Duration::from_secs(10))
+        }) => result?,
+    };
     tracing::info!(
         node = %config.node,
         nats = %config.nats_url,
@@ -534,7 +595,6 @@ async fn serve() -> anyhow::Result<()> {
         std::sync::Arc::clone(&seal),
     ));
     let shutdown_roles = ctx.roles.clone();
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let executor = tokio::spawn(executor::bus::run(
         executor::bus::Bus {
             client: client.clone(),
@@ -557,8 +617,7 @@ async fn serve() -> anyhow::Result<()> {
         res = github => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = reports => res.map_err(anyhow::Error::from).and_then(|res| res),
         res = host_reports => res.map_err(anyhow::Error::from).and_then(|res| res),
-        _ = tokio::signal::ctrl_c() => Ok(()),
-        _ = terminate.recv() => Ok(()),
+        _ = &mut shutdown => Ok(()),
     };
     site_metrics.abort();
     let _ = site_metrics.await;
@@ -572,13 +631,103 @@ async fn serve() -> anyhow::Result<()> {
 #[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::{fs, future::ready, io};
 
+    use async_nats::{ConnectError, ConnectErrorKind};
     use orbit_proto::firewall::PolicyMode;
+    use tokio::time::Instant;
 
     use super::*;
     use crate::executor::firewall::tests::TestKernel;
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_nats_retries_transient_errors_until_connected() {
+        let mut results = [
+            Err(io::Error::from(io::ErrorKind::ConnectionRefused).into()),
+            Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+            Err(ConnectErrorKind::TimedOut.into()),
+            Ok(()),
+        ]
+        .into_iter();
+        let start = Instant::now();
+        initial_nats_connect(
+            || ready(results.next().unwrap()),
+            Duration::from_millis(20),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_millis(7));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_nats_rejects_permanent_errors_immediately() {
+        for error in [
+            ConnectError::from(io::Error::other("TLS handshake failed")),
+            ConnectErrorKind::Authentication.into(),
+            ConnectErrorKind::AuthorizationViolation.into(),
+        ] {
+            let kind = error.kind();
+            let mut once = Some(error);
+            let err = initial_nats_connect(
+                || ready(Err::<(), _>(once.take().unwrap())),
+                Duration::from_millis(20),
+                Duration::from_millis(1),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.kind(), kind);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_nats_returns_last_error_at_deadline() {
+        let start = Instant::now();
+        let mut attempts = 0;
+        let err = initial_nats_connect(
+            || {
+                attempts += 1;
+                let err = io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("attempt {attempts}"),
+                );
+                ready(Err::<(), _>(err.into()))
+            },
+            Duration::from_millis(5),
+            Duration::from_millis(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(attempts, 3);
+        assert!(err.to_string().contains("attempt 3"));
+        assert_eq!(start.elapsed(), Duration::from_millis(5));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_nats_deadline_bounds_a_stalled_attempt() {
+        let start = Instant::now();
+        let budget = Duration::from_millis(5);
+        let err =
+            initial_nats_connect::<(), _>(std::future::pending, budget, Duration::from_millis(1))
+                .await
+                .unwrap_err();
+        assert_eq!(err.kind(), ConnectErrorKind::TimedOut);
+        assert_eq!(start.elapsed(), budget);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_nats_can_be_cancelled_during_backoff() {
+        let mut attempts = 0;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(1)) => (),
+            _ = initial_nats_connect(|| {
+                attempts += 1;
+                ready(Err::<(), _>(ConnectErrorKind::TimedOut.into()))
+            }, Duration::from_millis(20), Duration::from_millis(5)) => panic!("unexpected completion"),
+        }
+        assert_eq!(attempts, 1);
+    }
 
     #[test]
     fn missing_transport_environment_leaves_ports_unconfigured() {
@@ -667,7 +816,7 @@ mod tests {
             |roles| kernel.restore(roles, || Err(std::io::Error::other("ufw status failed"))),
             || {
                 kernel.assert_deny();
-                connect_nats(&config, connection)
+                connect_nats(&config, connection, Duration::from_millis(20))
             },
         )
         .await;

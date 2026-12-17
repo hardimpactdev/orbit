@@ -97,6 +97,24 @@ const ORDERS = [
   ['bundle', 'adapter', 'data'],
 ];
 
+// The remote subagent chart's steps, in order (labels as the SVG escapes them).
+const REMOTE_SUBAGENT_STEPS = [
+  'Call delegate_task',
+  'Resolve held session',
+  'Target URL &amp; held bearer',
+  'Launch remote child thread',
+  'Return remote threadId &amp; runId',
+  'Record remote task &amp; spawn follower',
+  'Return taskId &amp; childThreadId',
+  'Wait on remote run',
+  'Still running or terminal state',
+  'Read final assistant reply',
+  'Final summary text',
+  'Complete task &amp; wake parent',
+  'Deliver child result',
+  'Cancel remote run',
+];
+
 test('the remote subagent chart draws both self-messages on the Local server lane with Conn icons', () => {
   for (const order of ORDERS) {
     const { spots, calls } = page(['remote-subagent'], { order });
@@ -128,13 +146,20 @@ test('the remote subagent chart draws both self-messages on the Local server lan
     assert.ok(iconAt(2, / l6,2\.5 v4 c0,4 -3,6\.5 -6,7\.5/), 'Orbit: gateway');
     assert.ok(iconAt(3, / h14 v6 h-14 z M[\d.]+,57 h14 v6 h-14 z"/), 'Remote: server');
     assert.equal(count(svg, 'class="glyph-f"'), 4, 'two server dots per server lane');
-    // Steps, arrows, line styles, activations and frames.
-    assert.equal(count(svg, '<g class="step"'), 15);
+    // Steps, arrows, line styles, activations and frames. Orbit's held session is the only
+    // route: the stored peer-link branch (retired in 2B-7) has no step and no frame.
+    assert.equal(count(svg, '<g class="step"'), 14);
+    assert.deepEqual(
+      svg.split('<g class="step"').slice(1).map((s) => s.match(/class="elbl"[^>]*>([^<]*)</)?.[1]),
+      REMOTE_SUBAGENT_STEPS,
+      order.join()
+    );
     assert.equal(count(svg, '<line class="edge'), 12);
     assert.equal(count(svg, '<line class="edge ret"'), 6);
     assert.equal(count(svg, 'class="act"'), 5);
-    assert.deepEqual([...svg.matchAll(/class="num"[^>]*>(\d+)</g)].map((m) => Number(m[1])), [...Array(16).keys()].slice(1));
-    assert.deepEqual([...svg.matchAll(/class="ftag"[^>]*>(\w+)</g)].map((m) => m[1]), ['ALT', 'ELSE', 'LOOP', 'ALT', 'ELSE']);
+    assert.deepEqual([...svg.matchAll(/class="num"[^>]*>(\d+)</g)].map((m) => Number(m[1])), [...Array(15).keys()].slice(1));
+    assert.deepEqual([...svg.matchAll(/class="ftag"[^>]*>(\w+)</g)].map((m) => m[1]), ['LOOP', 'ALT', 'ELSE']);
+    assert.doesNotMatch(svg, /Reuse stored link token|Stored manual link|peer-links\.json|link-orbit/);
     assert.match(text(head), /subagent\.remote_delegate.*reviewed/);
   }
 });
@@ -147,13 +172,15 @@ test('mounting is idempotent and the step details work', () => {
   assert.equal(chartOf(spots[1]).chart.children.length, 3);
   assert.match(text(panel), /Click a step in the chart/);
   const step = host.innerHTML.split('<g class="step"').findIndex((s) => s.includes('>Record remote task')) - 1;
+  assert.equal(step, 5, 'Record remote task is the sixth step');
   host.listeners.click({ target: { closest: () => ({ dataset: { step: String(step) } }) } });
-  assert.match(text(panel), /Step 7 of 15 · Local Conn Server → Local Conn Server/);
+  assert.match(text(panel), /Step 6 of 14 · Local Conn Server → Local Conn Server/);
   assert.match(text(panel), /Record remote task & spawn follower/);
   assert.match(text(panel), /delegated_task\.remote\.request/);
   assert.match(text(panel), /MAX_FOLLOWERS = 1024/);
   chart.listeners.keydown({ key: 'ArrowDown', preventDefault() {} });
-  assert.match(text(panel), /Step 8 of 15 · Local Conn Server → Parent Agent/);
+  assert.match(text(panel), /Step 7 of 14 · Local Conn Server → Parent Agent/);
+  assert.match(text(panel), /Return taskId & childThreadId/);
   chart.listeners.keydown({ key: 'Escape', preventDefault() {} });
   assert.match(text(panel), /Click a step in the chart/);
 });

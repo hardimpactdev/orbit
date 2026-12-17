@@ -1,13 +1,10 @@
-//! `conn-server environment link-orbit`: links this environment to a T3 server Orbit lists,
-//! without the pairing code leaving this process, as T3's `OrbitEnvironmentLink.ts` does. As
-//! its own Node, the server asks the Orbit Gateway (`/api/v1/conn`) for a one-time pairing
-//! link, takes the code from it and links with [`PeerLinks`]. The code and the link never
-//! reach the result, an error, a log or storage.
-//!
-//! The same Gateway client serves [`PeerLinks`] on demand: `GET /api/v1/nodes` and
+//! The Hub client: how this server, as its own Node, asks the Orbit Gateway
+//! (`/api/v1/conn`) for the environments it may reach and for its held sessions there. It
+//! serves [`PeerLinks`](crate::peers::PeerLinks) on demand: `GET /api/v1/nodes` and
 //! `GET /api/v1/instances` list the host and container environments this Node may reach, and
 //! `GET /api/v1/conn/environments/{id}/session` hands out this Node's held session there
-//! ([`Gateway::held_session`]). Its bearer stays in memory.
+//! ([`Gateway::held_session`]). Its bearer stays in memory. This client never pairs: it only
+//! reads.
 //!
 //! Orbit knows callers by their WireGuard address, so the request carries no credential. It
 //! goes through `crate::services::http_client` (`laravel::http::client::Client`), which
@@ -21,19 +18,15 @@ use conn_gateway_api::held_session::{
 };
 use conn_source_control::Secret;
 use laravel::http::client::Client;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::{
-    peers::{LinkInput, PeerLinkError, PeerLinks},
+    peers::PeerLinkError,
     services::http_client::{self, HttpRequest, Method},
 };
 
 pub const DEFAULT_GATEWAY_URL: &str = "https://gateway.orbit";
 const REQUEST_TIMEOUT_SECONDS: u64 = 60;
-/// How long a pairing's Operation is followed (`OPERATION_TIMEOUT_MS`).
-const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
-const MIN_POLL: Duration = Duration::from_millis(500);
-const MAX_POLL: Duration = Duration::from_secs(15);
 /// The largest Gateway answer read.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// Rows asked per page of a Gateway list, and the most pages read of one list.
@@ -44,32 +37,16 @@ const MAX_LIST_PAGES: usize = 50;
 /// environment refuses it; then it is read again.
 pub(crate) const NO_EXPIRY_MS: u64 = 8_640_000_000_000_000;
 
-/// `OrbitEnvironmentLinkError`: a code scripts branch on and a message that says what to do.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OrbitLinkError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-fn link_error(code: &'static str, message: impl Into<String>) -> OrbitLinkError {
-    OrbitLinkError {
-        code,
-        message: message.into(),
-    }
-}
-
 /// `OrbitGatewayError`: the Gateway's code, or `gateway.unreachable` /
-/// `gateway.response_invalid`, and its details. Never the Gateway's body.
+/// `gateway.response_invalid`. Never the Gateway's body.
 #[derive(Clone, Debug)]
 pub(crate) struct GatewayError {
     pub(crate) code: String,
-    pub(crate) details: Value,
 }
 
 fn gateway_error(code: &str) -> GatewayError {
     GatewayError {
         code: code.to_owned(),
-        details: json!({}),
     }
 }
 
@@ -220,7 +197,8 @@ pub async fn send_json(
     Ok((response.status, response.text()))
 }
 
-/// The Gateway client, as far as links need it (`createOrbitGatewayClient`).
+/// The Gateway client, as far as environment listing and held sessions need it
+/// (`createOrbitGatewayClient`).
 pub(crate) struct Gateway {
     transport: Transport,
 }
@@ -234,12 +212,6 @@ impl std::fmt::Debug for Gateway {
 impl Gateway {
     pub(crate) fn new(transport: Transport) -> Self {
         Self { transport }
-    }
-
-    /// One call: the envelope's `data`, or the Gateway's error.
-    async fn call(&self, method: &'static str, path: String) -> Result<Value, GatewayError> {
-        let mut envelope = self.call_envelope(method, path).await?;
-        Ok(envelope["data"].take())
     }
 
     /// One call: the whole envelope, which holds `data`, or the Gateway's error.
@@ -259,11 +231,6 @@ impl Gateway {
                     .as_str()
                     .unwrap_or("gateway.request_failed")
                     .to_owned(),
-                details: error
-                    .get("details")
-                    .filter(|d| d.is_object())
-                    .cloned()
-                    .unwrap_or_else(|| json!({})),
             });
         }
         if parsed.is_object() && parsed.get("data").is_some() {
@@ -361,98 +328,6 @@ impl Gateway {
             expires_at_ms,
         })
     }
-
-    /// Mints a one-time pairing link, following the Gateway's Operation. Returns the link and
-    /// the environment it pairs with.
-    async fn pair(&self, environment_id: &str) -> Result<(String, String), GatewayError> {
-        let path = format!(
-            "/api/v1/conn/environments/{}/pairings",
-            conn_support::ids::encode_component(environment_id)
-        );
-        let mut data = self.call("POST", path.clone()).await?;
-        // The Gateway mints the link in an Operation (202). Follow it, then read the link once.
-        if !data["pairing_url"].is_string() {
-            let operation = self.settle(data).await?;
-            let Some(pairing) = operation["result"]["pairing_id"].as_u64() else {
-                return Err(gateway_error("gateway.response_invalid"));
-            };
-            data = self.call("GET", format!("{path}/{pairing}")).await?;
-        }
-        match (
-            data["pairing_url"].as_str(),
-            data["pairing"]["environment_id"].as_str(),
-            data["pairing"]["expires_at"].as_str(),
-        ) {
-            (Some(url), Some(environment), Some(_)) => Ok((url.to_owned(), environment.to_owned())),
-            _ => Err(gateway_error("gateway.response_invalid")),
-        }
-    }
-
-    /// Polls an Operation until it ends; returns it when it succeeded.
-    async fn settle(&self, started: Value) -> Result<Value, GatewayError> {
-        let deadline = tokio::time::Instant::now() + OPERATION_TIMEOUT;
-        let mut operation = started;
-        loop {
-            let (Some(id), Some(status)) = (
-                operation_ref(&operation["id"]),
-                operation["status"].as_str(),
-            ) else {
-                return Err(gateway_error("gateway.response_invalid"));
-            };
-            if status == "succeeded" {
-                return Ok(operation);
-            }
-            if !matches!(status, "queued" | "running" | "waiting") {
-                return Err(GatewayError {
-                    code: operation["error_code"]
-                        .as_str()
-                        .unwrap_or("operation.failed")
-                        .to_owned(),
-                    details: json!({"operation_id": id}),
-                });
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(GatewayError {
-                    code: "operation.timeout".to_owned(),
-                    details: json!({"operation_id": id}),
-                });
-            }
-            let asked = operation["poll_after_seconds"]
-                .as_f64()
-                .filter(|s| s.is_finite() && *s > 0.0)
-                .map_or(Duration::ZERO, |s| {
-                    Duration::from_secs_f64(s.min(MAX_POLL.as_secs_f64()))
-                });
-            let wait = asked.clamp(MIN_POLL, MAX_POLL).min(deadline - now);
-            tokio::time::sleep(wait).await;
-            operation = self
-                .call(
-                    "GET",
-                    format!(
-                        "/api/v1/operations/{}",
-                        conn_support::ids::encode_component(&id)
-                    ),
-                )
-                .await?;
-        }
-    }
-}
-
-/// An Operation's id: a UUID string, or a whole number from an older Gateway. Only digits,
-/// ASCII letters and `-` are kept, so the id is safe in a path and in our own text.
-fn operation_ref(id: &Value) -> Option<String> {
-    match id {
-        Value::Number(n) => n.as_u64().map(|n| n.to_string()),
-        Value::String(s)
-            if !s.is_empty()
-                && s.len() <= 64
-                && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
-        {
-            Some(s.clone())
-        }
-        _ => None,
-    }
 }
 
 /// A host Node's Conn server, from a `GET /api/v1/nodes` row.
@@ -497,44 +372,6 @@ fn instance_environment(row: &Value) -> Option<OrbitEnvironment> {
         power_state: (row["power"] == "asleep").then(|| "stopped".to_owned()),
         admin_session_expires_at: None,
     })
-}
-
-/// A Gateway failure in words an agent can act on: only codes and our own text, never the
-/// Gateway's body (`gatewayFailure`).
-fn gateway_failure(error: &GatewayError, environment_id: &str) -> OrbitLinkError {
-    match error.code.as_str() {
-        "peer.identity_unknown" | "node_access.required" => link_error(
-            "node_access_required",
-            format!(
-                "This machine's Node may not pair with {environment_id}. Give it Node access to the Node that serves it, then try again."
-            ),
-        ),
-        "conn.session_expired" => link_error(
-            "session_expired",
-            format!(
-                "Orbit's session on {environment_id} expired. That server renews it when it registers again (on its next start); try again after that."
-            ),
-        ),
-        "operation.timeout" => {
-            let operation = operation_id(error);
-            link_error(
-                "pairing_pending",
-                format!(
-                    "Orbit is still minting the pairing for {environment_id} (Operation {operation}). No second pairing was started. Try again in a minute; that starts a new pairing."
-                ),
-            )
-        }
-        "gateway.unreachable" => link_error(
-            "gateway_unreachable",
-            "The Orbit Gateway did not answer. Check this machine's WireGuard link to Orbit.",
-        ),
-        _ => link_error(
-            "pairing_failed",
-            format!(
-                "Orbit could not pair with {environment_id}. Check that the server runs and is registered with Orbit, then try again."
-            ),
-        ),
-    }
 }
 
 /// A failed held-session read in words an agent can act on: only codes and our own text, never
@@ -700,19 +537,14 @@ fn coded_failure(code: &str, environment_id: &str) -> Option<PeerLinkError> {
     }
 }
 
-/// The Operation an error names: a UUID or a whole number, else `unknown`. Never other text
-/// from outside.
-fn operation_id(error: &GatewayError) -> String {
-    operation_ref(&error.details["operation_id"]).unwrap_or_else(|| "unknown".to_owned())
-}
-
-/// The Orbit Gateway as this server's [`PeerLinks`] uses it.
+/// The Orbit Gateway as this server's [`PeerLinks`](crate::peers::PeerLinks) uses it.
 #[derive(Debug)]
 pub struct OrbitAccess {
     pub(crate) gateway: Gateway,
-    /// Orbit is known to serve this server from the start: `ORBIT_GATEWAY_URL`, the state
-    /// file `environment link-orbit` writes, managed provisioning, or a test. Otherwise Orbit
-    /// counts once it has registered this server (a live "Orbit Gateway" session).
+    /// Orbit is known to serve this server from the start: `ORBIT_GATEWAY_URL`, the Gateway
+    /// address an earlier link saved in the state folder, managed provisioning, or a test.
+    /// Otherwise Orbit counts once it has registered this server (a live "Orbit Gateway"
+    /// session).
     pub(crate) configured: bool,
 }
 
@@ -727,9 +559,9 @@ impl OrbitAccess {
 
     /// The Gateway of the server in `state_dir`. A managed target keeps its provisioned
     /// address and trusts only its lab CA, whatever else is set; it fails closed when that
-    /// client cannot be built. Otherwise the override, else the address
-    /// `environment link-orbit` saved, else `https://gateway.orbit`. Each must be https (plain
-    /// http only to this machine). Blocking: it reads a state file.
+    /// client cannot be built. Otherwise the override, else the address an earlier link saved
+    /// in the state folder, else `https://gateway.orbit`. Each must be https (plain http only
+    /// to this machine). Blocking: it reads a state file.
     pub fn for_server(
         state_dir: &Path,
         managed: Option<(String, Vec<u8>)>,
@@ -756,214 +588,11 @@ impl OrbitAccess {
     }
 }
 
-/// `linkFailure`: a refusal from the link itself.
-fn peer_failure(error: PeerLinkError) -> OrbitLinkError {
-    match error.reason {
-        "peer_disabled" => link_error(
-            "target_links_off",
-            "Linked environments is off on that server. Turn on linkedEnvironmentsEnabled in its settings (Settings → Labs), then try again.",
-        ),
-        "disabled" => link_error("links_off", error.message),
-        // PeerLinks' own text: it names addresses and reasons, never the code.
-        _ => link_error("link_failed", error.message),
-    }
-}
-
-/// The one-time code in a `…/pair#token=<code>` link.
-fn pairing_code(pairing_url: &str) -> Option<String> {
-    let (before, fragment) = pairing_url.split_once('#')?;
-    if !(before.starts_with("http://") || before.starts_with("https://")) {
-        return None;
-    }
-    fragment
-        .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .find(|(key, _)| *key == "token")
-        .map(|(_, value)| value.trim().to_owned())
-        .filter(|code| !code.is_empty())
-}
-
-/// `OrbitEnvironmentLink.link`: the link's `PeerLink` on success.
-pub async fn link(
-    links: &Arc<PeerLinks>,
-    transport: Transport,
-    environment_id: &str,
-    access: &str,
-) -> Result<Value, OrbitLinkError> {
-    if !links.enabled() {
-        return Err(link_error("links_off", conn_mcp::LINKS_OFF_HERE));
-    }
-    let gateway = Gateway { transport };
-    let environments = gateway
-        .environments()
-        .await
-        .map_err(|e| gateway_failure(&e, environment_id))?;
-    let Some(environment) = environments
-        .into_iter()
-        .find(|e| e.environment_id == environment_id)
-    else {
-        return Err(link_error(
-            "environment_not_found",
-            format!(
-                "Orbit lists no environment {environment_id}. Use an environmentId from conn_environment_links."
-            ),
-        ));
-    };
-    if environment.status == "session_expired" {
-        return Err(gateway_failure(
-            &gateway_error("conn.session_expired"),
-            environment_id,
-        ));
-    }
-    // One pairing per call: `pair` follows the Operation it starts and never starts another.
-    let (pairing_url, paired) = gateway
-        .pair(&environment.environment_id)
-        .await
-        .map_err(|e| gateway_failure(&e, environment_id))?;
-    let code = pairing_code(&pairing_url).filter(|_| paired == environment.environment_id);
-    let Some(code) = code else {
-        return Err(link_error(
-            "pairing_failed",
-            "Orbit returned a pairing link this version cannot use. Update Orbit, then try again.",
-        ));
-    };
-    // Only an address that proves to be this environment receives the code.
-    links
-        .link(LinkInput {
-            url: environment.url,
-            alternate_urls: None,
-            pairing_code: code.clone(),
-            access: access.to_owned(),
-            expected_environment_id: Some(environment.environment_id),
-            expected_label: Some(environment.label),
-        })
-        .await
-        .map_err(|error| {
-            // A peer's refusal may quote what it was sent: the code never leaves this process.
-            let mut failure = peer_failure(error);
-            failure.message = failure.message.replace(&code, "<pairing code>");
-            failure
-        })
-}
-
-/// The engine of a CLI run: links live in files, so the command needs no engine. A link never
-/// records a card from the command line.
-struct NoEngine;
-
-impl conn_engine::Engine for NoEngine {
-    fn dispatch(
-        &self,
-        _command: conn_contract::Command,
-    ) -> conn_engine::BoxFuture<
-        '_,
-        Result<
-            conn_contract::DispatchCommandResult,
-            conn_engine::EngineError<conn_contract::DispatchCommandError>,
-        >,
-    > {
-        Box::pin(std::future::ready(Err(conn_engine::EngineError::Internal(
-            "no engine on the command line".into(),
-        ))))
-    }
-
-    fn subscribe_shell(
-        &self,
-        _input: conn_contract::SubscribeShellInput,
-    ) -> conn_engine::BoxFuture<
-        '_,
-        Result<
-            conn_engine::Subscription<
-                conn_contract::ShellStreamItem,
-                conn_contract::GetShellSnapshotError,
-            >,
-            conn_engine::EngineError<conn_contract::GetShellSnapshotError>,
-        >,
-    > {
-        Box::pin(std::future::ready(Err(conn_engine::EngineError::Internal(
-            "no engine on the command line".into(),
-        ))))
-    }
-
-    fn subscribe_thread(
-        &self,
-        _input: conn_contract::SubscribeThreadInput,
-    ) -> conn_engine::BoxFuture<
-        '_,
-        Result<
-            conn_engine::Subscription<
-                conn_contract::ThreadStreamItem,
-                conn_contract::GetThreadProjectionError,
-            >,
-            conn_engine::EngineError<conn_contract::GetThreadProjectionError>,
-        >,
-    > {
-        Box::pin(std::future::ready(Err(conn_engine::EngineError::Internal(
-            "no engine on the command line".into(),
-        ))))
-    }
-}
-
-/// `t3 environment link-orbit`: links from the state folder, whether or not its server runs.
-/// Runs directly inside the booted Laravel console command context.
-pub async fn link_from_state_dir(
-    state_dir: &std::path::Path,
-    environment_id: &str,
-    access: &str,
-    gateway_url: &str,
-) -> Result<Value, OrbitLinkError> {
-    let environment = crate::environment::Environment::load(
-        state_dir,
-        None,
-        state_dir.to_owned(),
-        crate::restart::Restart::default(),
-    )
-    .map_err(|error| {
-        link_error(
-            "state_unreadable",
-            format!("could not read {}: {error}", state_dir.display()),
-        )
-    })?;
-    let links = PeerLinks::new(Arc::new(environment), Arc::new(NoEngine));
-    link(&links, http_transport(gateway_url), environment_id, access).await
-}
-
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
-
-    #[test]
-    fn the_code_comes_from_the_fragment() {
-        assert_eq!(
-            pairing_code("https://h.test/pair#token=ABC"),
-            Some("ABC".into())
-        );
-        assert_eq!(
-            pairing_code("http://h.test/pair#x=1&token= C "),
-            Some("C".into())
-        );
-        assert_eq!(pairing_code("https://h.test/pair?token=ABC"), None);
-        assert_eq!(pairing_code("https://h.test/pair#token="), None);
-        assert_eq!(pairing_code("pair#token=ABC"), None);
-    }
-
-    #[test]
-    fn gateway_codes_become_link_codes() {
-        let code = |c: &str| gateway_failure(&gateway_error(c), "env").code;
-        assert_eq!(code("node_access.required"), "node_access_required");
-        assert_eq!(code("peer.identity_unknown"), "node_access_required");
-        assert_eq!(code("conn.session_expired"), "session_expired");
-        assert_eq!(code("gateway.unreachable"), "gateway_unreachable");
-        assert_eq!(code("conn.request_refused"), "pairing_failed");
-        let pending = gateway_failure(
-            &GatewayError {
-                code: "operation.timeout".into(),
-                details: json!({"operation_id": 7}),
-            },
-            "env",
-        );
-        assert_eq!(pending.code, "pairing_pending");
-        assert!(pending.message.contains("Operation 7"));
-    }
 
     /// A held session's bearer comes back from the Gateway: only https carries it, or plain
     /// http to this machine (for tests).
@@ -1032,13 +661,11 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn pairing_and_held_session_poll_the_core_operation_after_acceptance() {
+    async fn held_session_polls_the_core_operation_after_acceptance() {
         use laravel::http::client::{fake, response, sequence};
 
         const BASE: &str = "https://gateway.orbit";
-        const PAIRINGS: &str = "https://gateway.orbit/api/v1/conn/environments/env-1/pairings";
         const SESSION: &str = "https://gateway.orbit/api/v1/conn/environments/env-1/session";
-        const OPERATION: &str = "https://gateway.orbit/api/v1/operations/7";
         const HOLD: &str =
             "https://gateway.orbit/api/v1/operations/0193f1c2-7d3a-7c4e-9a51-1f2e3d4c5b6a";
         let app = laravel::Application::configure()
@@ -1047,19 +674,6 @@ mod tests {
         app.scope(async || {
             let expires_at = "2026-12-10T00:00:00Z";
             let http = fake()
-                .with(
-                    PAIRINGS,
-                    response()
-                        .status(202)
-                        .json(json!({"data": {"id": 7, "status": "queued"}})),
-                )
-                .with(
-                    &format!("{PAIRINGS}/9"),
-                    json!({"data": {
-                        "pairing_url": "https://box.orbit/pair#token=test",
-                        "pairing": {"environment_id": "env-1", "expires_at": expires_at}
-                    }}),
-                )
                 .with(
                     SESSION,
                     sequence()
@@ -1073,19 +687,9 @@ mod tests {
                         )))
                         .push(held_answer("env-1", "test", json!(expires_at))),
                 )
-                .with(
-                    OPERATION,
-                    json!({"data": {
-                        "id": 7, "status": "succeeded", "result": {"pairing_id": 9}
-                    }}),
-                )
                 .with(HOLD, succeeded(HOLD_ID))
                 .prevent_stray_requests();
 
-            Gateway::new(http_transport(BASE))
-                .pair("env-1")
-                .await
-                .unwrap();
             Gateway::new(held_transport(BASE, None).unwrap())
                 .held_session("env-1", None)
                 .await
@@ -1095,17 +699,7 @@ mod tests {
                 .iter()
                 .map(|r| (r.method().as_str(), r.url()))
                 .collect();
-            assert_eq!(
-                routes,
-                [
-                    ("POST", PAIRINGS),
-                    ("GET", OPERATION),
-                    ("GET", &format!("{PAIRINGS}/9")),
-                    ("GET", SESSION),
-                    ("GET", HOLD),
-                    ("GET", SESSION),
-                ]
-            );
+            assert_eq!(routes, [("GET", SESSION), ("GET", HOLD), ("GET", SESSION)]);
         })
         .await;
     }
@@ -1970,35 +1564,5 @@ mod tests {
         assert_eq!(asked, 2);
         tokio::time::sleep(Duration::from_secs(30)).await;
         assert_eq!(paths(&seen).len(), asked, "a dropped read kept polling");
-    }
-
-    /// Manual pairing keeps its own Operation follower, unchanged: a UUID or whole-number id,
-    /// nothing else in a path, and the id in the pending message.
-    #[tokio::test(flavor = "current_thread")]
-    async fn pairing_operations_keep_their_checks() {
-        let (gateway, _) = canned(|_| (200, json!({"data": {"id": "a/b", "status": "running"}})));
-        let error = gateway
-            .settle(json!({"id": "a/b", "status": "running"}))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code, "gateway.response_invalid");
-        for id in [json!(HOLD_ID), json!(7)] {
-            let pending = gateway_failure(
-                &GatewayError {
-                    code: "operation.timeout".into(),
-                    details: json!({"operation_id": id}),
-                },
-                "env-1",
-            );
-            assert_eq!(pending.code, "pairing_pending");
-            assert!(
-                pending.message.contains(&format!(
-                    "Operation {}",
-                    id.as_str().map_or(id.to_string(), str::to_owned)
-                )),
-                "{}",
-                pending.message
-            );
-        }
     }
 }

@@ -379,12 +379,17 @@ pub(super) async fn conflict_task(
     (task, instance)
 }
 
-/// [`node_order`], with no bundle store: a publication fails at its export, as one that never reached GitHub does.
+/// [`node_order`], with no bundle store: a publication fails at its export, as one that never reached GitHub does. The
+/// park that follows a failed publication finds no room in swap, so the task instance stays awake.
 pub(super) fn conflict_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {
         action::INSTANCE_TASK_EXPORT => Err(ActionError::coded(
             "tasks.bundle_failed",
             "The fixture has no bundle store.",
+        )),
+        action::INSTANCE_SLEEP_FROZEN => Err(ActionError::coded(
+            "instance.sleep_would_stop",
+            "The fixture's memory does not fit in swap.",
         )),
         _ => node_order(kind, params),
     }
@@ -433,6 +438,38 @@ pub(super) async fn flagged(app: &Application, s: &TestState, task: i64) -> Valu
 pub(super) async fn flagged_publication(app: &Application, s: &TestState, task: i64) {
     let failed = flagged(app, s, task).await;
     assert_eq!(failed["attention"]["reason"], "publish_failed", "{failed}");
+}
+
+/// Waits for the park that follows a failed publication, whose freeze-only sleep the test held with
+/// `hold_kind(action::INSTANCE_SLEEP_FROZEN)` before the approval. The park took the task lock before it sent that sleep.
+/// Then releases the sleep and waits until the park ends without the task lock: [`conflict_node_order`] refuses the
+/// sleep, its Operation fails, the task lock is free, no Operation holds the task instance, and the task instance is
+/// still awake. A request after this never meets the park's task lock.
+pub(super) async fn park_refused(app: &Application, task: i64, instance: i64) {
+    let state = app.resolve::<crate::AppState>().await;
+    state.bus.agent().unwrap().wait_for_held_receipt().await;
+    let [sleep] = <[_; 1]>::try_from(operations("instance.sleep").await).unwrap();
+    state.bus.release_held();
+    let ended = settled(app, sleep.id, task).await;
+    assert_eq!(
+        (ended.status, ended.error_code.as_deref()),
+        (db::Status::Failed, Some("instance.sleep_would_stop"))
+    );
+    let busy = crate::operations::instances::busy_kinds();
+    assert!(
+        crate::operations::instances::wait_until_free(
+            &state,
+            instance,
+            &busy,
+            Duration::from_secs(5)
+        )
+        .await,
+        "the refused sleep still holds the task instance"
+    );
+    assert_eq!(
+        instances::get(instance).await.unwrap().unwrap().power,
+        instances::power::AWAKE
+    );
 }
 
 #[tokio::test]
@@ -600,6 +637,10 @@ async fn factory_webhook_signed_default_branch_push_and_resolve_conflicts_start_
                 .unwrap()
                 .starts_with("Reviewer agent")
         );
+        s.bus
+            .agent()
+            .unwrap()
+            .hold_kind(action::INSTANCE_SLEEP_FROZEN);
         observe(
             &s,
             instance,
@@ -619,6 +660,7 @@ async fn factory_webhook_signed_default_branch_push_and_resolve_conflicts_start_
             message.contains("task:resolve-conflicts") && !message.contains("task:complete"),
             "{message}"
         );
+        park_refused(&app, task, instance).await;
         accepted(&s, "push", &push, "ignored").await;
 
         // The approved commit landed on the same pull request before Orbit recorded it: record it, push nothing.

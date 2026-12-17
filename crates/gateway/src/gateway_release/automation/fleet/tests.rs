@@ -279,19 +279,29 @@ async fn rolls_out_combined_agent_only_and_gateway_only_releases(app: Applicatio
     let agent = gateway.bus.agent().unwrap();
     agent.hold_kind(action::TOOL_CONVERGE);
     rollout.start(&gateway);
-    agent.wait_for_held_receipt().await;
-    let sent: Vec<_> = agent
+    // The current agent checks in parallel with the canary. Only db waits for prod1.
+    while agent.pending_count() < 2 {
+        agent.wait_for_held_receipt().await;
+    }
+    let mut sent: Vec<_> = agent
         .runs()
         .into_iter()
         .filter(|run| run.kind == action::TOOL_CONVERGE)
         .map(|run| run.node)
         .collect();
-    assert_eq!(sent, ["prod1"]);
+    sent.sort_unstable();
+    assert_eq!(sent, ["already-current", "prod1"]);
     assert!(
         matches!(settle(&state().await.unwrap()).await.unwrap(), Some(Work::WaitForFleet(waiting)) if waiting == id)
     );
     gateway.bus.release_held();
     finish(&gateway, id, db::Status::Succeeded).await;
+    assert!(
+        agent
+            .runs()
+            .iter()
+            .any(|run| run.kind == action::TOOL_CONVERGE && run.node == "db")
+    );
     assert_eq!(
         state()
             .await

@@ -83,19 +83,19 @@ Adding an entry is a reviewed change. It never covers a prefix. The `check` summ
 
 ## State at this tree
 
-Of the 104 rows, 74 give 78 call records and 30 make no call. Ten of those 30 track the `api.send` capability in bridge code and panel manifests.
+Of the 100 rows, 71 give 75 call records and 29 make no call. Ten of those 29 track the `api.send` capability in bridge code and panel manifests.
 
 - **Allowlist arms (18)** are permissions, not calls. Each one is a call that conn-orbit may send.
-- **Uses (60)** are the calls that code makes: 59 in shipped code, and 1 that only tests run (`GET /api/v1/conn/panels`, which the allowlist also refuses).
-- **Supported uses (49)** reach 31 distinct served operationIds. Conn reaches 27 of them, the Desktop toolbar's `GET /api/v1/instances/resolve?domain=` (`instance-resolve`) among them. Orbit's own clients reach 4: the macOS app's `node-whoami` and `node-self-enroll`, and the agent's `gateway-status` and `node-show`. The agent's two go to a nested fleet's inner Gateway (`local`).
-- **Retirement candidates (8)**, all under `/api/v1/conn`: POST `managed/{realtime,authority,introspect,ack,attention}`, POST `environments/{env}/pairings`, GET `environments/{env}/pairings/{id}` and POST `environments/{env}/threads`. Seven are release 2214 GAP ids. `managed/attention` has no id.
+- **Uses (57)** are the calls that code makes: 56 in shipped code, and 1 that only tests run (`GET /api/v1/conn/panels`, which the allowlist also refuses).
+- **Supported uses (48)** reach 31 distinct served operationIds. Conn reaches 27 of them, the Desktop toolbar's `GET /api/v1/instances/resolve?domain=` (`instance-resolve`) among them. Orbit's own clients reach 4: the macOS app's `node-whoami` and `node-self-enroll`, and the agent's `gateway-status` and `node-show`. The agent's two go to a nested fleet's inner Gateway (`local`).
+- **Retirement candidates (6)**, all under `/api/v1/conn`: POST `managed/{realtime,authority,introspect,ack,attention}` and POST `environments/{env}/threads`. Five are release 2214 GAP ids. `managed/attention` has no id.
 - **Deferred (2):** the iPhone's PUT `me/push-device` and DELETE `me/push-device/{device_id}`. The DELETE runs only from PushRegistration's sign-out path. No root disconnect UI calls it.
 - **Test-only (1):** `GET /api/v1/conn/panels`.
 - **Classified non-calls:** the native attention sender is inactive (it returns `None`), and `list_panels` is test-only.
 
-The `unsupported` baseline holds these 11 gap calls, one site each. It was checked against `docs/openapi.json` at this tree: none of them is served by method and path, and `GET /api/v1/instances/resolve` is served. The `/conn/projects` and `/conn/tasks` paths, branch and instance-name checks named in older docs are not sent by any shipped client (only doc comments and a fixture name them). The fixtures in `fixtures.rs` are not calls.
+The `unsupported` baseline holds these 9 gap calls, one site each. It was checked against `docs/openapi.json` at this tree: none of them is served by method and path, and `GET /api/v1/instances/resolve` is served. The `/conn/projects` and `/conn/tasks` paths, branch and instance-name checks named in older docs are not sent by any shipped client (only doc comments and a fixture name them). The fixtures in `fixtures.rs` are not calls.
 
-The release 2214 list of 46 ids is history, not coverage. This file uses it to name the seven GAP calls and, below, to list the requests Conn once made that Hub does not serve.
+The release 2214 list of 46 ids is history, not coverage. This file uses it to name the five GAP calls and, below, to list the requests Conn once made that Hub does not serve.
 
 ## Commander decisions
 
@@ -115,9 +115,9 @@ A request is either a live gap call (a status in `GAP_STATUSES`) from a client i
 
 ### Before and after
 
-With `decisions`, `excluded` and `station` emptied in a disposable copy, `commander` exits 1 with 26 unresolved requests. They are the 23 unsupported release 2214 ids that are not GAP ids, plus three live calls: `GET /api/v1/conn/panels` (`panels.rs:201`) and the iPhone's `PUT` and `DELETE` `me/push-device`. The 7 GAP ids are already Station's. `test_callers.py` asserts that exact list.
+With `decisions`, `excluded` and `station` emptied in a disposable copy, `commander` exits 1 with 28 unresolved requests. They are the 25 unsupported release 2214 ids that are not GAP ids, plus three live calls: `GET /api/v1/conn/panels` (`panels.rs:201`) and the iPhone's `PUT` and `DELETE` `me/push-device`. The 5 GAP ids are already Station's. `test_callers.py` asserts that exact list.
 
-At this tree, `commander` lists 33 requests and exits 0: 0 unresolved, 7 replaced (5 with loss), 11 removals, 2 excluded and 13 Station (7 GAP).
+At this tree, `commander` lists 33 requests and exits 0: 0 unresolved, 7 replaced (5 with loss), 11 removals, 2 excluded and 13 Station (5 GAP).
 
 ### Replaced
 
@@ -152,7 +152,7 @@ Doc comments in `conn-orbit`, `conn-ffi` and the generated `conn_ffi.swift` stil
 
 ### Station, 2D-4 and document 245
 
-The 11-entry `unsupported` baseline from the production caller guard (#192) holds 8 Station calls, the 2D-4 push pair and one Commander call, `GET /api/v1/conn/panels`.
+The 9-entry `unsupported` baseline from the production caller guard (#192) holds 6 Station calls, the 2D-4 push pair and one Commander call, `GET /api/v1/conn/panels`.
 
 Orbit document 245 (version 897) lists ten historical `/api/v1/conn` gaps:
 
@@ -162,9 +162,9 @@ Orbit document 245 (version 897) lists ten historical `/api/v1/conn` gaps:
 - `POST managed/attention`;
 - `PUT me/push-device` and `DELETE me/push-device/{device_id}`.
 
-The migration lead read this list from the document and relayed it here. Compared by method and path shape, it equals the 8 Station calls and the 2D-4 push pair. The only baseline entry that is not in 245 is the test-only Commander call `GET /api/v1/conn/panels`. Every request that 245 names has an owner elsewhere. `test_callers.py` pins this comparison.
+The migration lead read this list from the document and relayed it here. Compared by method and path shape, it equals the 6 Station calls, the 2D-4 push pair and the two Station pairing calls, which left the baseline when 2B-7 removed `environment link-orbit`, their only caller. The only baseline entry that is not in 245 is the test-only Commander call `GET /api/v1/conn/panels`. Every request that 245 names has an owner elsewhere. `test_callers.py` pins this comparison.
 
-Of release 2214's 30 unsupported ids, 7 are GAP ids (Station), 6 more are Station's with no caller (environment cleanup and renew, managed broadcasting auth and tokens, pairing list and revoke), and 17 are decided above.
+Of release 2214's 30 unsupported ids, 5 are GAP ids (Station), 8 more are Station's with no caller (environment cleanup and renew, managed broadcasting auth and tokens, pairing create, show, list and revoke; 2B-7 retired create and show with `environment link-orbit`), and 17 are decided above.
 
 ## Limits
 

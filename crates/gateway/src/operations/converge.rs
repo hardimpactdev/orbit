@@ -137,10 +137,13 @@ fn needs_runtime_converge(report: Option<&NodeState>, digest: &str) -> bool {
 }
 
 /// Whether a node's work changes its agent Tool.
-fn changes_agent(work: &Plan) -> bool {
-    work.tools
-        .iter()
-        .any(|t| t.manager == db::tools::AGENT_MANAGER)
+fn changes_agent(p: &Prepared) -> bool {
+    // Full plans also check the agent Tool when the verified binary already matches.
+    !p.agent_already_current
+        && p.work
+            .tools
+            .iter()
+            .any(|t| t.manager == db::tools::AGENT_MANAGER)
 }
 
 /// Converges `targets`. The calling Operation holds their nodes until its outcome is stored
@@ -184,23 +187,28 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool) -> JobResult
             Err(e) => results[i] = Some(Err(e)),
         }
     }
-    let (agent_changes, other_nodes): (Vec<_>, Vec<_>) =
-        ready.into_iter().partition(|(_, p)| changes_agent(&p.work));
     let apply_node = |(i, p): (usize, Prepared)| {
         let target = &targets[i];
         let state = &state;
         let orders = orders[i].clone();
         async move { (i, apply(state, target, p, full, orders).await) }
     };
+    for (i, out) in apply_ready(&targets, ready, apply_node).await {
+        results[i] = Some(out);
+    }
+    finish(&targets, results, started).await
+}
+
+async fn apply_ready<F: Future<Output = (usize, JobResult)>>(
+    targets: &[Target],
+    ready: Vec<(usize, Prepared)>,
+    apply_node: impl Fn((usize, Prepared)) -> F,
+) -> impl Iterator<Item = (usize, JobResult)> {
+    let (agent_changes, other_nodes): (Vec<_>, Vec<_>) =
+        ready.into_iter().partition(|(_, p)| changes_agent(p));
     // Only the other agent changes wait for the first one.
     let agent_rollout = async {
-        let mut changes = agent_changes;
-        // A full converge can also schedule Tool checks for a binary already running.
-        // Prefer a node that actually needs a change before sending the rest.
-        if let Some(index) = changes.iter().position(|(_, p)| !p.agent_already_current) {
-            changes[..=index].rotate_right(1);
-        }
-        let mut changes = changes.into_iter();
+        let mut changes = agent_changes.into_iter();
         let Some(first) = changes.next() else {
             return Vec::new();
         };
@@ -233,9 +241,14 @@ pub async fn run(state: AppState, targets: Vec<Target>, full: bool) -> JobResult
         join_all(other_nodes.into_iter().map(&apply_node)),
         agent_rollout
     );
-    for (i, out) in ordinary.into_iter().chain(agent) {
-        results[i] = Some(out);
-    }
+    ordinary.into_iter().chain(agent)
+}
+
+async fn finish(
+    targets: &[Target],
+    results: Vec<Option<JobResult>>,
+    started: Instant,
+) -> JobResult {
     let mut nodes = Map::new();
     let mut converged = Vec::new();
     let mut failures = Vec::new();
@@ -920,9 +933,82 @@ async fn record_roles(
 
 #[cfg(test)]
 mod tests {
-    use super::needs_runtime_converge;
+    use super::{
+        HELD, JobError, JobResult, Plan, Prepared, Target, apply_ready, db, failed_outcome,
+        needs_runtime_converge,
+    };
+    use orbit_gateway_core::converge::PlannedTool;
     use orbit_proto::state::NodeState;
     use serde_json::json;
+    use std::{collections::HashMap, time::Instant};
+
+    // Full plans include the agent Tool even when the heartbeat matches the pin.
+    async fn full_converge(current: &[bool], failing: usize) -> HashMap<usize, JobResult> {
+        let targets: Vec<_> = (0..current.len())
+            .map(|i| Target {
+                node: format!("n{i}"),
+                roles: vec![],
+                tools: true,
+            })
+            .collect();
+        let mut work = Plan::default();
+        work.tools.push(PlannedTool {
+            id: 1,
+            manager: db::tools::AGENT_MANAGER.into(),
+        });
+        let ready = current
+            .iter()
+            .map(|&agent_already_current| Prepared {
+                started: Instant::now(),
+                work: work.clone(),
+                observed_at: None,
+                agent_already_current,
+            })
+            .enumerate()
+            .collect();
+        let started = &std::cell::Cell::new(0);
+        let rollout = apply_ready(&targets, ready, |(i, _)| async move {
+            started.set(started.get() + 1);
+            tokio::task::yield_now().await;
+            let result = if i == failing {
+                Err(JobError::from("failed"))
+            } else {
+                Ok(json!({}))
+            };
+            (i, result)
+        });
+        tokio::pin!(rollout);
+        assert!(futures::poll!(&mut rollout).is_pending());
+        assert_eq!(
+            started.get(),
+            2,
+            "both independent nodes start before either finishes"
+        );
+        let results: HashMap<_, _> = rollout.await.collect();
+        assert_eq!(results[&failing].as_ref().unwrap_err().message(), "failed");
+        results
+    }
+
+    #[tokio::test]
+    async fn full_converge_runs_current_agents_together_even_if_one_fails() {
+        let results = full_converge(&[true, true], 0).await;
+        assert!(results[&1].is_ok());
+    }
+
+    #[tokio::test]
+    async fn full_converge_holds_only_other_agent_changes() {
+        let results = full_converge(&[true, false, false], 1).await;
+        assert!(results[&0].is_ok());
+        let held = failed_outcome(results[&2].as_ref().unwrap_err());
+        assert_eq!(held["error_code"], HELD);
+        assert_eq!(held["held_by"]["node"], "n1");
+    }
+
+    #[tokio::test]
+    async fn full_converge_single_agent_change_does_not_hold_current_node() {
+        let results = full_converge(&[false, true], 0).await;
+        assert!(results[&1].is_ok());
+    }
 
     fn report(runtimes: Option<&str>, app_dev_in_sync: bool) -> NodeState {
         let applied = if app_dev_in_sync { "p" } else { "q" };
