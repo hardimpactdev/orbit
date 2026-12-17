@@ -19,7 +19,7 @@ use std::{
 
 use chrono::Utc;
 use futures::future::BoxFuture;
-use orbit_extension::{Host, HostResult};
+use orbit_extension::{Host, HostResult, LinuxTaskNode};
 use tokio::sync::{Notify, watch};
 
 use crate::{SLUG, lifecycle, store, tasks};
@@ -214,6 +214,58 @@ fn run_linux(host: Arc<dyn Host>, queue: Arc<HostQueue>) -> BoxFuture<'static, (
     })
 }
 
+/// Whether `node` is an eligible Linux `app-dev` task node under core's `any_opted_in` rule:
+/// once any Linux `app-dev` node sets `task_instances = Some(true)`, only those nodes are
+/// eligible; otherwise (unconfigured legacy fleet) any Linux `app-dev` node with
+/// `task_instances != Some(false)` is eligible.
+pub(crate) fn is_eligible_linux_task_node(nodes: &[LinuxTaskNode], node: &str) -> bool {
+    let any_opted_in = nodes.iter().any(|n| n.task_instances == Some(true));
+    nodes.iter().any(|n| {
+        n.name == node
+            && if any_opted_in {
+                n.task_instances == Some(true)
+            } else {
+                n.task_instances != Some(false)
+            }
+    })
+}
+
+/// Whether any eligible online Linux `app-dev` node currently has a free task slot, accounting for
+/// both SQLite-counted awake/waking task Instances (`occupied_slots`) and in-flight wake
+/// reservations not yet recorded in SQLite `operations`.
+pub(crate) async fn has_free_linux_task_slot(host: &dyn Host) -> HostResult<bool> {
+    let nodes = host.linux_task_nodes().await?;
+    let any_opted_in = nodes.iter().any(|n| n.task_instances == Some(true));
+    for node in nodes {
+        if !node.online {
+            continue;
+        }
+        let cap = if any_opted_in {
+            if node.task_instances != Some(true) {
+                continue;
+            }
+            let Some(cap) = node.task_slots.filter(|&slots| slots >= 1) else {
+                continue;
+            };
+            cap
+        } else {
+            if node.task_instances == Some(false) {
+                continue;
+            }
+            match node.task_slots {
+                None => return Ok(true),
+                Some(0) => continue,
+                Some(cap) => cap,
+            }
+        };
+        let unrecorded = crate::wake::unrecorded_in_flight_on(host, &node.name).await?;
+        if node.occupied_slots.saturating_add(unrecorded) < usize::from(cap) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Drains waiting Linux task starts in strict `(queued_at ASC, task_id ASC)` FIFO order without
 /// head-of-line blocking: each task's core admission completes before the next task is checked,
 /// while a task that still waits keeps its original `queued_at` and lets later tasks for other
@@ -227,12 +279,12 @@ async fn drain_linux(host: &Arc<dyn Host>) -> HostResult<()> {
         return Ok(());
     }
     // Avoid creating doomed `tasks.provision` Operations when every eligible Linux task node is
-    // already at or above `task_slots`.
-    if !host.has_free_linux_task_slot().await? {
+    // already at or above `task_slots` (including in-flight wakes).
+    if !has_free_linux_task_slot(&**host).await? {
         return Ok(());
     }
     for task in queued {
-        if !host.has_free_linux_task_slot().await? {
+        if !has_free_linux_task_slot(&**host).await? {
             break;
         }
         if let Err(error) = lifecycle::start_linux_queued(host, task).await {

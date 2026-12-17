@@ -36,8 +36,9 @@ static PENDING: LazyLock<tokio::sync::watch::Sender<u64>> =
 static NODE_WAKE_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Mutex::default);
 
-/// In-flight Linux wakes per node whose `instance_wake` has not yet committed `power = 'awake'`.
-static IN_FLIGHT_WAKES: LazyLock<Mutex<HashMap<String, usize>>> = LazyLock::new(Mutex::default);
+/// In-flight Linux wakes per node whose `instance_wake` has not yet finished, keyed by node ->
+/// reserved instance IDs.
+static IN_FLIGHT_WAKES: LazyLock<Mutex<HashMap<String, Vec<i64>>>> = LazyLock::new(Mutex::default);
 
 struct Pending;
 
@@ -50,17 +51,20 @@ impl Drop for Pending {
 /// Holds one in-flight wake reservation on `node` until `host.instance_wake` settles.
 struct WakeSlotGuard {
     node: String,
+    instance_id: i64,
 }
 
 impl Drop for WakeSlotGuard {
     fn drop(&mut self) {
-        let mut counts = IN_FLIGHT_WAKES
+        let mut by_node = IN_FLIGHT_WAKES
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(count) = counts.get_mut(&self.node) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                counts.remove(&self.node);
+        if let Some(ids) = by_node.get_mut(&self.node) {
+            if let Some(pos) = ids.iter().position(|id| *id == self.instance_id) {
+                ids.swap_remove(pos);
+            }
+            if ids.is_empty() {
+                by_node.remove(&self.node);
             }
         }
     }
@@ -71,10 +75,39 @@ enum SlotAdmission {
     Deferred,
 }
 
-/// Waits until every background wake admission started so far has either launched its Operation or
-/// deferred due to full `task_slots`.
-pub(crate) async fn settled() {
+/// Waits until every background wake admission started so far has finished its fast
+/// `claim_wake_slot` + `tasks.wake` launch (or deferred due to full `task_slots`), without
+/// waiting for the node wake itself to complete.
+pub(crate) async fn settled_claims() {
     let _ = PENDING.subscribe().wait_for(|pending| *pending == 0).await;
+}
+
+/// Alias used by `Extension::background_settled`.
+pub(crate) async fn settled() {
+    settled_claims().await;
+}
+
+/// Counts in-flight wake reservations on `node` whose instances are still `asleep` and not yet
+/// marked `busy` (i.e. claimed by `wake` before `instance.wake` is recorded in SQLite `operations`,
+/// avoiding both under-counting races and double-counting once `operations` records `instance.wake`).
+pub(crate) async fn unrecorded_in_flight_on(host: &dyn Host, node: &str) -> HostResult<usize> {
+    let ids = IN_FLIGHT_WAKES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(node)
+        .cloned()
+        .unwrap_or_default();
+    let mut unrecorded = 0;
+    for id in ids {
+        if host
+            .instance(id)
+            .await?
+            .is_some_and(|facts| facts.power == "asleep" && !facts.busy)
+        {
+            unrecorded += 1;
+        }
+    }
+    Ok(unrecorded)
 }
 
 /// Retries every deferred task instance wake after Linux task capacity changed.
@@ -189,24 +222,27 @@ async fn claim_wake_slot(host: &dyn Host, task: i64) -> HostResult<SlotAdmission
     let node_lock = node_wake_lock(&facts.node);
     let _guard = node_lock.lock().await;
     let occupied = host.awake_task_copy_count(&facts.node).await?;
-    let mut in_flight_map = IN_FLIGHT_WAKES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let in_flight = in_flight_map.get(&facts.node).copied().unwrap_or(0);
-    if occupied.saturating_add(in_flight) >= usize::from(cap) {
+    let unrecorded = unrecorded_in_flight_on(host, &facts.node).await?;
+    if occupied.saturating_add(unrecorded) >= usize::from(cap) {
         tracing::info!(
             task,
             node = %facts.node,
             occupied,
-            in_flight,
+            unrecorded,
             cap,
             "Deferring task instance wake: node is at task_slots capacity"
         );
         return Ok(SlotAdmission::Deferred);
     }
-    *in_flight_map.entry(facts.node.clone()).or_insert(0) += 1;
+    IN_FLIGHT_WAKES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(facts.node.clone())
+        .or_default()
+        .push(instance);
     Ok(SlotAdmission::Ready(Some(WakeSlotGuard {
         node: facts.node,
+        instance_id: instance,
     })))
 }
 
@@ -255,10 +291,6 @@ async fn wake_and_resume(
     };
     let had_slot = slot.is_some();
     drop(slot);
-    if woken.is_err() && had_slot {
-        // Release the failed wake's reservation and allow another deferred wake on the node to try.
-        let _ = wake_deferred(host).await;
-    }
     let lock = host.lock(SLUG, &task.to_string()).await?;
     // A cancel or completion that ran meanwhile ended the request with the task.
     if !store::wake_requested(task).await? {
@@ -296,6 +328,12 @@ async fn wake_and_resume(
     })
     .await?;
     if let Err(error) = woken {
+        drop(lock);
+        if had_slot {
+            // `store::clear_wake(task)` has already committed and the task lock is released, so
+            // retrying deferred wakes will never self-spawn a duplicate wake for `task`.
+            let _ = wake_deferred(host).await;
+        }
         tracing::warn!(task, code = error.code, "Could not wake the task instance");
         return Err(error);
     }

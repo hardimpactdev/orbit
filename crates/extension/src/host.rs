@@ -245,22 +245,30 @@ pub enum TaskTurnStatus {
         /// Latest thread line diff reported by Conn, if available.
         line_diff: Option<orbit_proto::conn::LineDiff>,
     },
-    /// Conn reports the thread's work is already settled (e.g. a missed `work_settled` across a
-    /// Gateway or node restart), with the result run ID and receipt files read from the checkout.
-    Settled {
-        /// Conn's settled result run ID.
-        run_id: String,
-        /// Receipt files present on disk when settled.
-        receipts: Vec<orbit_proto::conn::RunReceipt>,
-    },
-    /// The run, thread, Conn environment, or task Instance failed or no longer exists.
+    /// The thread (HTTP 404), Conn environment, or task Instance failed or no longer exists.
     Failed {
         /// Safe diagnostic message explaining why the turn cannot finish.
         message: String,
     },
     /// Live status could not be inspected right now (node offline, instance asleep, or transient
-    /// transport error).
+    /// transport/HTTP error). Reconciliation never fails turns on `Unknown`.
     Unknown,
+}
+
+/// Live Linux task-slot capacity snapshot for one managed Linux `app-dev` node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxTaskNode {
+    /// The node's name.
+    pub name: String,
+    /// Whether its presence is current.
+    pub online: bool,
+    /// Whether this Linux `app-dev` node is opted into running Orbit task Instances.
+    pub task_instances: Option<bool>,
+    /// Maximum number of awake or waking task Instances on this node (`None` = uncapped).
+    pub task_slots: Option<u16>,
+    /// Awake Linux task Instances plus sleeping Linux task Instances with an open
+    /// (`queued`/`running`) `instance.wake` Operation.
+    pub occupied_slots: usize,
 }
 
 /// A development Instance cloned from its Project's default seed, with guest GitHub credentials disabled.
@@ -746,11 +754,11 @@ pub trait Host: Transactions {
         thread_id: &'a str,
         run_id: &'a str,
     ) -> BoxFuture<'a, HostResult<TaskTurnStatus>>;
-    /// Number of awake or creating Linux task Instances currently occupying `task_slots` on `node`.
+    /// Number of awake Linux task Instances plus sleeping Linux task Instances with an open
+    /// (`queued`/`running`) `instance.wake` Operation currently occupying `task_slots` on `node`.
     fn awake_task_copy_count<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<usize>>;
-    /// Whether any eligible online Linux `app-dev` node currently has a free task slot
-    /// (`awake_task_copy_count < task_slots`).
-    fn has_free_linux_task_slot(&self) -> BoxFuture<'_, HostResult<bool>>;
+    /// Live slot capacity snapshot of every managed Linux `app-dev` node.
+    fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>>;
     /// Exports a restricted Instance's reviewed branch without GitHub credentials.
     fn export_task_branch(
         &self,

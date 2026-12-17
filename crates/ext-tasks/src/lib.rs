@@ -180,6 +180,8 @@ impl Extension for Tasks {
                 .map_err(database_error)?
                 .into();
             wake::wake_deferred(&host).await?;
+            // Wait for deferred wakes to claim freed slots before draining new queued `todo` starts.
+            wake::settled_claims().await;
             queue::wake_linux(&host).await;
             Ok(())
         })
@@ -191,13 +193,10 @@ impl Extension for Tasks {
                 .await
                 .map_err(database_error)?
                 .into();
-            let eligible_linux_task_node = host.node(node).await?.is_some_and(|facts| {
-                facts.platform == "linux"
-                    && facts.roles.iter().any(|role| role == "app-dev")
-                    && facts.task_instances == Some(true)
-            });
-            if eligible_linux_task_node {
+            let nodes = host.linux_task_nodes().await?;
+            if queue::is_eligible_linux_task_node(&nodes, node) {
                 wake::wake_deferred(&host).await?;
+                wake::settled_claims().await;
                 if store::has_linux_queued_starts().await? {
                     queue::wake_linux(&host).await;
                 }

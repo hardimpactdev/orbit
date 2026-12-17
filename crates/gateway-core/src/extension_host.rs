@@ -11,9 +11,9 @@ use orbit_extension::{
     CaddyMetricsListener, CaddyMetricsTargets, ConnEnvironmentAccess, DatabaseConnection,
     DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerProcess,
     ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess, GitHubRunner,
-    Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts, OperationOutput,
-    OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal, RestrictedClone,
-    RouteCreate, RouteFacts, Secret, StartProcess, TaskTurnStatus, Transactions,
+    Host, HostLock, HostResult, InstanceFacts, LinuxTaskNode, NodeFacts, OperationFacts,
+    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
+    RestrictedClone, RouteCreate, RouteFacts, Secret, StartProcess, TaskTurnStatus, Transactions,
     live::PendingEvent,
 };
 use orbit_proto::instance_check::{Check, Checked, Commit};
@@ -138,6 +138,100 @@ async fn extension_job(
     job.await.map(OperationOutput::into_json).map_err(|error| {
         crate::operations::JobError::from_parts(error.message, Some(error.code.into()), None)
     })
+}
+
+/// Classifies a live `task.metrics` reply for active-turn reconciliation:
+/// - Both HTTP 404 -> `Failed` (thread no longer exists on Conn Server).
+/// - Both non-404 errors (or unreadable/mismatched thread IDs) -> `Unknown` (never fail a healthy
+///   turn on transient 500/502/503 or transport errors).
+/// - At least one valid metric matching `thread_id` -> `Active`.
+fn classify_metrics_reply(
+    thread_id: &str,
+    reply: orbit_proto::rpc::TaskMetricsReply,
+) -> TaskTurnStatus {
+    let missing_usage = reply
+        .usage
+        .as_ref()
+        .err()
+        .is_some_and(|error| error.contains("HTTP 404"));
+    let missing_diff = reply
+        .line_diff
+        .as_ref()
+        .err()
+        .is_some_and(|error| error.contains("HTTP 404"));
+    if missing_usage && missing_diff {
+        return TaskTurnStatus::Failed {
+            message: "The agent's Conn thread no longer exists on the task Instance.".into(),
+        };
+    }
+    if reply.usage.is_err() && reply.line_diff.is_err() {
+        return TaskTurnStatus::Unknown;
+    }
+    let usage = reply
+        .usage
+        .ok()
+        .filter(|usage| usage.thread_id == thread_id);
+    let line_diff = reply
+        .line_diff
+        .ok()
+        .filter(|diff| diff.thread_id == thread_id);
+    if usage.is_none() && line_diff.is_none() {
+        return TaskTurnStatus::Unknown;
+    }
+    TaskTurnStatus::Active { usage, line_diff }
+}
+
+/// Counts awake Linux task copies on `node` plus sleeping Linux restricted task copies that
+/// currently have an open (`queued`/`running`) `instance.wake` Operation, so wakes in flight are
+/// never oversubscribed by concurrent wakes or `queue::drain_linux`.
+async fn occupied_linux_task_slots(node: &str) -> HostResult<usize> {
+    let awake = instances::awake_task_copy_count(node)
+        .await
+        .map_err(db_error)?;
+    let waking: i64 = db::sql(
+        "SELECT COUNT(*) FROM instances AS i
+         WHERE i.node = ?1
+           AND i.kind != ?2
+           AND i.name != ?3
+           AND i.status IN (?4, ?5, ?6)
+           AND i.power = ?7
+           AND NOT EXISTS (
+               SELECT 1 FROM instance_nested AS n
+               WHERE n.instance_id = i.id AND n.candidate = 1
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM project_previous_defaults AS pd
+               WHERE pd.instance_id = i.id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM instance_vm_templates AS v
+               WHERE v.instance_id = i.id
+           )
+           AND EXISTS (
+               SELECT 1 FROM instance_restricted_guests AS r
+               WHERE r.instance_id = i.id
+           )
+           AND EXISTS (
+               SELECT 1 FROM operations AS o
+               WHERE o.kind = ?8
+                 AND o.status IN ('queued', 'running')
+                 AND json_extract(o.params, '$.instance_id') = i.id
+           )",
+    )
+    .map_err(db_error)?
+    .bind(node)
+    .bind(instances::kind::PRODUCTION)
+    .bind(instances::DEFAULT)
+    .bind(instances::status::CREATING)
+    .bind(instances::status::ACTIVE)
+    .bind(instances::status::DESTROYING)
+    .bind(instances::power::ASLEEP)
+    .bind(crate::operations::kinds::INSTANCE_WAKE)
+    .scalar()
+    .await
+    .map_err(db_error)?
+    .unwrap_or(0);
+    Ok(awake.saturating_add(usize::try_from(waking).unwrap_or(0)))
 }
 
 pub fn outside_transaction() -> HostResult<()> {
@@ -786,48 +880,17 @@ impl<S: Resources> Host for GatewayHost<S> {
             )
             .await
             {
-                Ok(reply) => {
-                    let missing_usage = reply
-                        .usage
-                        .as_ref()
-                        .err()
-                        .is_some_and(|error| error.contains("HTTP 404"));
-                    let missing_diff = reply
-                        .line_diff
-                        .as_ref()
-                        .err()
-                        .is_some_and(|error| error.contains("HTTP 404"));
-                    if missing_usage && missing_diff {
-                        return Ok(TaskTurnStatus::Failed {
-                            message:
-                                "The agent's Conn thread no longer exists on the task Instance."
-                                    .into(),
-                        });
-                    }
-                    let usage = reply
-                        .usage
-                        .ok()
-                        .filter(|usage| usage.thread_id == thread_id);
-                    let line_diff = reply
-                        .line_diff
-                        .ok()
-                        .filter(|diff| diff.thread_id == thread_id);
-                    Ok(TaskTurnStatus::Active { usage, line_diff })
-                }
+                Ok(reply) => Ok(classify_metrics_reply(thread_id, reply)),
                 Err(_) => Ok(TaskTurnStatus::Unknown),
             }
         })
     }
 
     fn awake_task_copy_count<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<usize>> {
-        Box::pin(async move {
-            instances::awake_task_copy_count(node)
-                .await
-                .map_err(db_error)
-        })
+        Box::pin(async move { occupied_linux_task_slots(node).await })
     }
 
-    fn has_free_linux_task_slot(&self) -> BoxFuture<'_, HostResult<bool>> {
+    fn linux_task_nodes(&self) -> BoxFuture<'_, HostResult<Vec<LinuxTaskNode>>> {
         Box::pin(async move {
             let mut nodes = Vec::new();
             let mut after: Option<String> = None;
@@ -844,58 +907,28 @@ impl<S: Resources> Host for GatewayHost<S> {
                     break;
                 }
             }
-            let linux_dev: Vec<_> = nodes
-                .into_iter()
-                .filter(|node| {
-                    node.agent
-                        && node.platform == "linux"
-                        && node
-                            .roles
-                            .iter()
-                            .any(|role| role.role == "app-dev" && role.status == "active")
-                })
-                .collect();
-            let any_opted_in = linux_dev
-                .iter()
-                .any(|node| node.settings.task_instances == Some(true));
-            for node in linux_dev {
-                if !self.state.presence.is_online(&node.name) {
+            let mut result = Vec::new();
+            for node in nodes {
+                if !node.agent
+                    || node.platform != "linux"
+                    || !node
+                        .roles
+                        .iter()
+                        .any(|role| role.role == "app-dev" && role.status == "active")
+                {
                     continue;
                 }
-                if any_opted_in {
-                    if node.settings.task_instances != Some(true) {
-                        continue;
-                    }
-                    let Some(cap) = node.settings.task_slots.filter(|&slots| slots >= 1) else {
-                        continue;
-                    };
-                    if instances::awake_task_copy_count(&node.name)
-                        .await
-                        .map_err(db_error)?
-                        < usize::from(cap)
-                    {
-                        return Ok(true);
-                    }
-                } else {
-                    if node.settings.task_instances == Some(false) {
-                        continue;
-                    }
-                    match node.settings.task_slots {
-                        None => return Ok(true),
-                        Some(0) => continue,
-                        Some(cap) => {
-                            if instances::awake_task_copy_count(&node.name)
-                                .await
-                                .map_err(db_error)?
-                                < usize::from(cap)
-                            {
-                                return Ok(true);
-                            }
-                        }
-                    }
-                }
+                let online = self.state.presence.is_online(&node.name);
+                let occupied_slots = occupied_linux_task_slots(&node.name).await?;
+                result.push(LinuxTaskNode {
+                    name: node.name,
+                    online,
+                    task_instances: node.settings.task_instances,
+                    task_slots: node.settings.task_slots,
+                    occupied_slots,
+                });
             }
-            Ok(false)
+            Ok(result)
         })
     }
 
@@ -1363,5 +1396,175 @@ impl<S: Resources> Host for GatewayHost<S> {
 
     fn publish_live(&self, event: PendingEvent) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(realtime::publish_extension(event))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use orbit_proto::{
+        conn::{CostSource, LineDiff, Tokens, Usage},
+        rpc::TaskMetricsReply,
+    };
+
+    use super::*;
+
+    fn sample_usage(thread: &str) -> Usage {
+        Usage {
+            thread_id: thread.into(),
+            totals: Tokens {
+                input_tokens: 100,
+                cached_input_tokens: 0,
+                cache_creation_tokens: 0,
+                output_tokens: 20,
+                reasoning_tokens: 0,
+                other_input_tokens: 0,
+                other_output_tokens: 0,
+                turns: 1,
+            },
+            models: Vec::new(),
+            turns_without_usage: 0,
+            cost_usd: None,
+            cost_source: CostSource::Unreported,
+        }
+    }
+
+    #[test]
+    fn classify_metrics_reply_maps_non_404_errors_to_unknown_and_404_to_failed() {
+        // Both HTTP 404 -> thread is gone -> Failed.
+        assert!(matches!(
+            classify_metrics_reply(
+                "t1",
+                TaskMetricsReply {
+                    usage: Err("conn.request_failed: Conn returned HTTP 404".into()),
+                    line_diff: Err("conn.request_failed: Conn returned HTTP 404".into()),
+                }
+            ),
+            TaskTurnStatus::Failed { .. }
+        ));
+
+        // Non-404 HTTP 500/502/503 or transport errors -> Unknown (never fail healthy turns).
+        for (u_err, d_err) in [
+            (
+                "conn.request_failed: Conn returned HTTP 502",
+                "conn.request_failed: Conn returned HTTP 503",
+            ),
+            (
+                "conn.request_failed: Conn returned HTTP 500",
+                "conn.unavailable: Conn did not answer the metrics request",
+            ),
+            (
+                "conn.request_failed: Conn returned HTTP 404",
+                "conn.request_failed: Conn returned HTTP 503",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    classify_metrics_reply(
+                        "t1",
+                        TaskMetricsReply {
+                            usage: Err(u_err.into()),
+                            line_diff: Err(d_err.into()),
+                        }
+                    ),
+                    TaskTurnStatus::Unknown
+                ),
+                "expected Unknown for ({u_err}, {d_err})"
+            );
+        }
+
+        // Valid metric matching thread_id -> Active.
+        assert!(matches!(
+            classify_metrics_reply(
+                "t1",
+                TaskMetricsReply {
+                    usage: Ok(sample_usage("t1")),
+                    line_diff: Err("conn.request_failed: Conn returned HTTP 404".into()),
+                }
+            ),
+            TaskTurnStatus::Active {
+                usage: Some(_),
+                line_diff: None,
+            }
+        ));
+
+        // Mismatched thread_id on both -> Unknown.
+        assert!(matches!(
+            classify_metrics_reply(
+                "t1",
+                TaskMetricsReply {
+                    usage: Ok(sample_usage("other")),
+                    line_diff: Ok(LineDiff {
+                        thread_id: "other".into(),
+                        turns: 1,
+                        files: 1,
+                        additions: 1,
+                        deletions: 0,
+                    }),
+                }
+            ),
+            TaskTurnStatus::Unknown
+        ));
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn occupied_linux_task_slots_counts_sleeping_copy_with_open_wake_operation(
+        _app: laravel::Application,
+    ) {
+        let now = chrono::Utc::now();
+        db::insert_node("beast", "10.0.0.1", &["app-dev".into()], now)
+            .await
+            .unwrap();
+        let project = instances::tests::project("slots-test").await;
+        let copy = instances::insert(
+            &instances::NewInstance {
+                project_id: project,
+                node: "beast".into(),
+                worker_node: None,
+                name: "task-1".into(),
+                branch: Some("task-1".into()),
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: serde_json::Map::new(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        instances::set_status(copy.id, instances::status::ACTIVE, now)
+            .await
+            .unwrap();
+        instances::restrict_guest(copy.id).await.unwrap();
+        assert_eq!(occupied_linux_task_slots("beast").await.unwrap(), 1);
+
+        // Parked (asleep) with no open wake -> 0 occupied slots.
+        instances::set_power(copy.id, instances::power::ASLEEP, now)
+            .await
+            .unwrap();
+        assert_eq!(occupied_linux_task_slots("beast").await.unwrap(), 0);
+
+        // Sleeping copy with a queued/running `instance.wake` operation -> 1 occupied slot.
+        let mut wake_op = db::Operation {
+            id: uuid::Uuid::new_v4(),
+            node: "beast".into(),
+            kind: crate::operations::kinds::INSTANCE_WAKE.into(),
+            input: serde_json::json!({ "instance_id": copy.id }),
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: now,
+            finished_at: None,
+        };
+        db::insert_operation(&wake_op).await.unwrap();
+        assert_eq!(occupied_linux_task_slots("beast").await.unwrap(), 1);
+
+        // Once the wake fails while still asleep -> back to 0 occupied slots.
+        wake_op.status = db::Status::Failed;
+        wake_op.error = Some("node offline".into());
+        wake_op.error_code = Some("node.offline".into());
+        wake_op.finished_at = Some(now);
+        db::finish_operation(&wake_op).await.unwrap();
+        assert_eq!(occupied_linux_task_slots("beast").await.unwrap(), 0);
     }
 }
