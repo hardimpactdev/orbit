@@ -1,19 +1,10 @@
-import {
-  Check,
-  CheckSquare,
-  Loader2,
-  MessageSquare,
-  Search,
-  Send,
-  Square,
-} from "lucide-react";
-import { useMemo, useState } from "react";
-import { MarkdownBody } from "@/components/MarkdownBody";
-import { ReactionsBar } from "@/components/ReactionsBar";
-import { SuperheroIcon } from "@/components/SuperheroIcon";
-import type { CodeFileEntry, ParsedDiffFile } from "@/lib/diff";
-import { formatRelativeTime } from "@/lib/prLogic";
-import { fileDiffOpticalInsetPx } from "@/lib/prStatus";
+import { type CSSProperties, Fragment, useMemo, useState } from "react";
+import { Counts } from "@/components/Counts";
+import { LoadingRow } from "@/components/EmptyState";
+import { Icon, Tool } from "@/components/Icon";
+import { ReviewThreadBody } from "@/components/ReviewThread";
+import type { CodeFileEntry, DiffHunk, ParsedDiffFile } from "@/lib/diff";
+import { highlightLanguage, highlightLine } from "@/lib/highlight";
 import type {
   IssueReactionContent,
   PullRequestFileViewedState,
@@ -47,6 +38,24 @@ interface CodeTabProps {
   onOpenExternal: (url: string) => void;
 }
 
+/** A file list filter appears once a pull request changes more files than fit at a glance. */
+const FILE_FILTER_THRESHOLD = 6;
+
+/** Whether lines are hidden above `hunk`, so its `@@` header carries information. */
+function hunkHasGap(hunk: DiffHunk, previous: DiffHunk | undefined): boolean {
+  if (!previous) return hunk.oldStart > 1 || hunk.newStart > 1;
+  return hunk.oldStart > previous.oldStart + previous.oldCount;
+}
+
+/** Line-number gutter width: the lab's `3ch`, wider for 3+ digit line numbers. */
+export function lineGutterCh(diff: ParsedDiffFile): number {
+  let max = 0;
+  for (const hunk of diff.hunks) {
+    max = Math.max(max, hunk.oldStart + hunk.oldCount, hunk.newStart + hunk.newCount);
+  }
+  return Math.max(3, String(max).length + 1);
+}
+
 export function CodeTab({
   files,
   loadingFiles,
@@ -67,8 +76,8 @@ export function CodeTab({
   onOpenExternal,
 }: CodeTabProps) {
   const [filter, setFilter] = useState("");
-  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
-  const [busyThread, setBusyThread] = useState<string | null>(null);
+  const [treeOpen, setTreeOpen] = useState(true);
+  const [wrap, setWrap] = useState(false);
 
   const threadsByFile = useMemo(() => {
     const map = new Map<string, PullRequestReviewThread[]>();
@@ -96,362 +105,251 @@ export function CodeTab({
     [files, viewedStates],
   );
 
+  if (loadingFiles && files.length === 0) {
+    return <LoadingRow label="Loading diff…" />;
+  }
+  if (filesError && files.length === 0) {
+    return <p className="pr-detail-unavailable">{filesError}</p>;
+  }
+  if (files.length === 0) {
+    return <p className="pr-detail-unavailable">No changed files.</p>;
+  }
+
   const activeDiffState: FileDiffState | null = activeFile
-    ? diffsByPath[activeFile.path] ??
-      (activeFile.patch ? { status: "loaded", diff: activeFile.patch } : { status: "idle" })
+    ? (diffsByPath[activeFile.path] ??
+      (activeFile.patch ? { status: "loaded", diff: activeFile.patch } : { status: "idle" }))
     : null;
+  const activeThreads = activeFile ? (threadsByFile.get(activeFile.path) ?? []) : [];
+  const activeViewed = activeFile ? viewedStates[activeFile.path] === "viewed" : false;
 
-  const activeThreads = activeFile ? threadsByFile.get(activeFile.path) ?? [] : [];
-
-  const handleReplySubmit = async (threadId: string) => {
-    const body = (replyDrafts[threadId] ?? "").trim();
-    if (!body) return;
-    setBusyThread(threadId);
-    try {
-      await onReplyThread(threadId, body);
-      setReplyDrafts((prev) => ({ ...prev, [threadId]: "" }));
-    } catch {
-      // App.tsx surfaces the error notice; preserve draft text for retry.
-    } finally {
-      setBusyThread(null);
-    }
+  const threadProps = {
+    showPath: false,
+    canReply,
+    canResolve,
+    reactionsEnabled,
+    onReplyThread,
+    onResolveThread,
+    onToggleReaction,
+    onOpenExternal,
   };
 
-  if (loadingFiles && files.length === 0) {
-    return (
-      <div className="flex h-40 items-center justify-center gap-2 text-xs text-muted-foreground">
-        <Loader2 className="h-4 w-4 animate-spin" />
-        <span>Loading diff…</span>
-      </div>
-    );
-  }
-
-  if (filesError && files.length === 0) {
-    return (
-      <div className="px-[var(--pr-gutter)] py-3 text-xs text-destructive-foreground">
-        {filesError}
-      </div>
-    );
-  }
-
-  if (files.length === 0) {
-    return (
-      <div className="flex h-40 items-center justify-center text-xs text-muted-foreground">
-        No changed files available.
-      </div>
-    );
-  }
-
-  const renderInlineThread = (thread: PullRequestReviewThread) => (
-    <div
-      key={thread.id}
-      className="my-1.5 rounded-md border border-border bg-card p-2.5 font-sans text-xs shadow-xs"
-    >
-      <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-        <span className="inline-flex items-center gap-1">
-          <MessageSquare className="h-3 w-3" />
-          <span>
-            {thread.line ? `Line ${thread.line}` : "File comment"}
-            {thread.isOutdated ? " · Outdated" : ""}
-            {thread.isResolved ? " · Resolved" : ""}
-          </span>
-        </span>
-        {canResolve && thread.canResolve !== false && (
-          <button
-            type="button"
-            disabled={busyThread === thread.id}
-            onClick={async () => {
-              setBusyThread(thread.id);
-              try {
-                await onResolveThread(thread.id, !thread.isResolved);
-              } finally {
-                setBusyThread(null);
-              }
-            }}
-            className="inline-flex items-center gap-1 rounded border border-border bg-secondary/40 px-1.5 py-0.5 text-[10.5px] text-foreground hover:bg-secondary disabled:opacity-50"
-          >
-            <Check className="h-3 w-3" />
-            <span>{thread.isResolved ? "Unresolve" : "Resolve"}</span>
-          </button>
-        )}
-      </div>
-      <div className="space-y-2">
-        {thread.comments.map((comment) => (
-          <div key={comment.id} className="rounded bg-muted/40 px-2 py-1.5">
-            <div className="mb-0.5 flex items-center justify-between text-[11px] text-muted-foreground">
-              <span className="font-medium text-foreground">
-                @{comment.author?.login ?? "unknown"}
-              </span>
-              <span>{formatRelativeTime(comment.createdAt)}</span>
-            </div>
-            <MarkdownBody content={comment.body} onOpenExternal={onOpenExternal} />
-            <ReactionsBar
-              reactions={comment.reactions}
-              enabled={reactionsEnabled}
-              onToggle={(content, reacted) => onToggleReaction(comment.id, content, reacted)}
-            />
-          </div>
-        ))}
-      </div>
-      {canReply && (
-        <div className="mt-2 flex items-center gap-1.5">
-          <input
-            type="text"
-            value={replyDrafts[thread.id] ?? ""}
-            onChange={(e) =>
-              setReplyDrafts((prev) => ({ ...prev, [thread.id]: e.target.value }))
-            }
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void handleReplySubmit(thread.id);
-              }
-            }}
-            placeholder="Reply to thread…"
-            className="flex-1 rounded border border-border bg-shell-field px-2 py-1 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
-          />
-          <button
-            type="button"
-            disabled={busyThread === thread.id || !(replyDrafts[thread.id] ?? "").trim()}
-            onClick={() => void handleReplySubmit(thread.id)}
-            className="inline-flex h-6 items-center gap-1 rounded bg-primary px-2 text-[11px] font-medium text-primary-foreground disabled:opacity-40"
-          >
-            <Send className="h-3 w-3" />
-          </button>
+  const renderPatch = () => {
+    if (!activeFile || !activeDiffState) return null;
+    const attached = new Set<string>();
+    const diff = activeDiffState.diff;
+    let content;
+    if (activeDiffState.status === "loading") {
+      content = <LoadingRow label="Loading file diff…" />;
+    } else if (activeDiffState.status === "error") {
+      content = <div className="pr-detail-patch-note">{activeDiffState.error}</div>;
+    } else if (diff?.isBinary) {
+      content = <div className="pr-detail-patch-note">Binary file changed.</div>;
+    } else if (diff && diff.hunks.length > 0) {
+      const language = highlightLanguage(activeFile.path);
+      content = (
+        <div className="pr-detail-patch-inner">
+          {diff.hunks.map((hunk, hunkIdx) => (
+            <Fragment key={`${hunk.header}-${hunkIdx}`}>
+              {hunkHasGap(hunk, diff.hunks[hunkIdx - 1]) && (
+                <div className="pr-detail-hunk">{hunk.header}</div>
+              )}
+              {hunk.lines.map((line, lineIdx) => {
+                const matching = activeThreads.filter((thread) => {
+                  if (thread.line == null) return false;
+                  if (thread.side === "left") return line.oldLine === thread.line;
+                  return line.newLine === thread.line;
+                });
+                for (const t of matching) attached.add(t.id);
+                const sign = line.kind === "added" ? "+" : line.kind === "deleted" ? "-" : " ";
+                return (
+                  <Fragment key={lineIdx}>
+                    <div className="pr-detail-line" data-change={sign}>
+                      <span aria-hidden="true">{line.oldLine ?? ""}</span>
+                      <span aria-hidden="true">{line.newLine ?? ""}</span>
+                      <span aria-hidden="true">{sign}</span>
+                      <code>
+                        {line.text
+                          ? highlightLine(line.text, language).map((token, i) =>
+                              token.kind ? (
+                                <span key={i} className={`hljs-${token.kind}`}>
+                                  {token.text}
+                                </span>
+                              ) : (
+                                <Fragment key={i}>{token.text}</Fragment>
+                              ),
+                            )
+                          : " "}
+                      </code>
+                    </div>
+                    {matching.length > 0 && (
+                      <div className="pr-inline-threads">
+                        {matching.map((thread) => (
+                          <div key={thread.id} className="pr-inline-thread">
+                            <ReviewThreadBody thread={thread} {...threadProps} />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </Fragment>
+          ))}
         </div>
-      )}
-    </div>
-  );
-
-  const attachedThreadIds = new Set<string>();
-  const fileIconSize = 14;
-  const fileIconOpticalLeft = -fileDiffOpticalInsetPx(fileIconSize);
+      );
+    } else {
+      content = (
+        <div className="pr-detail-patch-note">
+          <span>
+            {activeDiffState.fullContentsLoaded
+              ? "No textual changes in this file."
+              : "Patch withheld or empty for this file."}
+          </span>
+          {!activeDiffState.fullContentsLoaded && (
+            <button
+              type="button"
+              className="pr-pill"
+              data-size="small"
+              onClick={() => onSelectFile(activeFile.path, { forceFullContents: true })}
+            >
+              Load full file contents
+            </button>
+          )}
+        </div>
+      );
+    }
+    const unattached = activeThreads.filter((t) => !attached.has(t.id));
+    const gutter = diff ? lineGutterCh(diff) : 3;
+    return (
+      <>
+        <div
+          className="pr-detail-patch"
+          aria-label={`Diff for ${activeFile.path}`}
+          role="region"
+          tabIndex={0}
+          data-wrap={wrap}
+          style={{ "--pr-ln": `${gutter}ch` } as CSSProperties}
+        >
+          {content}
+        </div>
+        {unattached.length > 0 && (
+          <div className="pr-inline-threads">
+            <h4>{attached.size > 0 ? "Other review threads on this file" : "Review threads on this file"}</h4>
+            {unattached.map((thread) => (
+              <div key={thread.id} className="pr-inline-thread">
+                <ReviewThreadBody thread={thread} {...threadProps} />
+              </div>
+            ))}
+          </div>
+        )}
+      </>
+    );
+  };
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col overflow-hidden">
-      {/* File picker bar */}
-      <div className="flex shrink-0 flex-col gap-1.5 border-b border-border bg-card/70 pt-2.5 pb-2">
-        <div className="flex items-center justify-between gap-2 px-[var(--pr-gutter)] text-[11px] text-muted-foreground">
-          <span className="tabular-nums">
-            {files.length} changed {files.length === 1 ? "file" : "files"}
-            {canToggleViewed ? ` · ${viewedCount}/${files.length} viewed` : ""}
+    <section className="pr-detail-code-section" aria-label="Pull request code">
+      <div className="pr-detail-toolbar">
+        <strong>
+          {files.length} changed {files.length === 1 ? "file" : "files"}
+        </strong>
+        {canToggleViewed && (
+          <span>
+            {viewedCount}/{files.length} viewed
           </span>
-          <div className="relative w-44">
-            <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-muted-foreground" />
-            <input
-              type="text"
-              value={filter}
-              onChange={(e) => setFilter(e.target.value)}
-              placeholder="Filter files…"
-              className="w-full rounded border border-border bg-shell-field py-0.5 pl-6 pr-2 text-[11px] text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
-            />
-          </div>
-        </div>
-        <div className="max-h-36 space-y-0.5 overflow-y-auto px-[calc(var(--pr-gutter)-8px)]">
-          {filteredFiles.map((file) => {
-            const isSelected = activeFile?.path === file.path;
-            const isViewed = viewedStates[file.path] === "viewed";
-            const fileThreads = threadsByFile.get(file.path) ?? [];
-            const unresolvedCount = fileThreads.filter((t) => !t.isResolved).length;
-            const loadedDiff = diffsByPath[file.path]?.diff ?? file.patch;
-            const adds = file.hasHostCounts ? file.additions : loadedDiff?.additions ?? 0;
-            const dels = file.hasHostCounts ? file.deletions : loadedDiff?.deletions ?? 0;
-
-            return (
-              <div
-                key={file.path}
-                className={`flex items-center gap-2 rounded-lg px-[8px] py-1 text-[11.5px] transition-colors ${
-                  isSelected
-                    ? "bg-accent text-accent-foreground"
-                    : "text-foreground hover:bg-muted/70"
-                }`}
-              >
-                <button
-                  type="button"
-                  onClick={() => onSelectFile(file.path)}
-                  className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
-                >
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <SuperheroIcon
-                      name="file-diff"
-                      size={fileIconSize}
-                      className="text-muted-foreground"
-                      style={{ marginLeft: fileIconOpticalLeft }}
-                    />
-                    <span
-                      className={`truncate font-mono text-[11px] ${
-                        isViewed ? "text-muted-foreground line-through decoration-border" : ""
-                      }`}
-                    >
-                      {file.path}
-                    </span>
-                  </span>
-                  <span className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
-                    {unresolvedCount > 0 && (
-                      <span className="inline-flex items-center gap-0.5 rounded bg-warning/15 px-1 text-warning-foreground">
-                        <MessageSquare className="h-2.5 w-2.5" />
-                        {unresolvedCount}
-                      </span>
-                    )}
-                    <span className="text-success-foreground">+{adds}</span>
-                    <span className="text-destructive-foreground">-{dels}</span>
-                  </span>
-                </button>
-                {canToggleViewed && (
-                  <button
-                    type="button"
-                    title={isViewed ? "Mark unviewed" : "Mark viewed"}
-                    onClick={() => onToggleViewed(file.path, !isViewed)}
-                    className="shrink-0 text-muted-foreground hover:text-foreground"
-                  >
-                    {isViewed ? (
-                      <CheckSquare className="h-3.5 w-3.5 text-success-foreground" />
-                    ) : (
-                      <Square className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                )}
-              </div>
-            );
-          })}
+        )}
+        <div className="pr-detail-tools">
+          <Tool
+            icon="files"
+            label="Show changed file list"
+            aria-pressed={treeOpen}
+            onClick={() => setTreeOpen(!treeOpen)}
+          />
+          <Tool
+            icon="wrap-lines"
+            label="Wrap diff lines"
+            aria-pressed={wrap}
+            onClick={() => setWrap(!wrap)}
+          />
         </div>
       </div>
-
-      {/* Active file diff */}
-      {activeFile && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-muted/40 px-[var(--pr-gutter)] py-1.5 text-[11px]">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <SuperheroIcon
-                name="file-diff"
-                size={fileIconSize}
-                className="text-muted-foreground"
-                style={{ marginLeft: fileIconOpticalLeft }}
-              />
-              <span className="truncate font-mono text-foreground">{activeFile.path}</span>
-              {activeDiffState?.diff?.approximate && (
-                <span className="shrink-0 rounded bg-warning/15 px-1.5 py-0.2 text-[10px] text-warning-foreground">
-                  Approximate diff
-                </span>
-              )}
-            </div>
-            {canToggleViewed && (
-              <button
-                type="button"
-                onClick={() =>
-                  onToggleViewed(activeFile.path, viewedStates[activeFile.path] !== "viewed")
-                }
-                className="shrink-0 rounded border border-border bg-secondary/40 px-2 py-0.5 text-[10.5px] text-foreground hover:bg-secondary"
-              >
-                {viewedStates[activeFile.path] === "viewed" ? "Viewed" : "Mark viewed"}
-              </button>
+      <div className="pr-detail-code">
+        {treeOpen && (
+          <nav className="pr-detail-files" aria-label="Changed files">
+            {files.length > FILE_FILTER_THRESHOLD && (
+              <label className="search pr-detail-files-filter">
+                <Icon name="search" />
+                <input
+                  type="search"
+                  aria-label="Filter changed files"
+                  placeholder="Filter files"
+                  value={filter}
+                  onChange={(e) => setFilter(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") setFilter("");
+                  }}
+                />
+              </label>
             )}
-          </div>
-
-          <div className="min-h-0 flex-1 overflow-auto bg-code-background font-mono text-[11.5px] leading-relaxed">
-            {activeDiffState?.status === "loading" ? (
-              <div className="flex h-32 items-center justify-center gap-2 font-sans text-xs text-muted-foreground">
-                <Loader2 className="h-4 w-4 animate-spin" />
-                <span>Loading file diff…</span>
-              </div>
-            ) : activeDiffState?.status === "error" ? (
-              <div className="px-[var(--pr-gutter)] py-3 font-sans text-xs text-destructive-foreground">
-                {activeDiffState.error}
-              </div>
-            ) : activeDiffState?.diff?.isBinary ? (
-              <div className="px-[var(--pr-gutter)] py-4 font-sans text-xs text-muted-foreground">
-                Binary file changed.
-              </div>
-            ) : activeDiffState?.diff && activeDiffState.diff.hunks.length > 0 ? (
-              <div className="min-w-fit">
-                {activeDiffState.diff.hunks.map((hunk, hunkIdx) => (
-                  <div key={`${hunk.header}-${hunkIdx}`}>
-                    <div className="border-y border-border/60 bg-info/10 px-[var(--pr-gutter)] py-0.5 text-[11px] text-info-foreground">
-                      {hunk.header}
-                    </div>
-                    {hunk.lines.map((line, lineIdx) => {
-                      const matchingThreads = activeThreads.filter((thread) => {
-                        if (thread.line == null) return false;
-                        if (thread.side === "left") return line.oldLine === thread.line;
-                        return line.newLine === thread.line;
-                      });
-                      for (const t of matchingThreads) attachedThreadIds.add(t.id);
-
-                      const rowBg =
-                        line.kind === "added"
-                          ? "bg-success/12 text-foreground"
-                          : line.kind === "deleted"
-                            ? "bg-destructive/12 text-foreground"
-                            : "text-muted-foreground";
-                      const marker =
-                        line.kind === "added" ? "+" : line.kind === "deleted" ? "-" : " ";
-                      return (
-                        <div key={lineIdx}>
-                          <div className={`flex whitespace-pre px-[var(--pr-gutter)] ${rowBg}`}>
-                            <span className="w-10 shrink-0 select-none pr-2 text-right text-[10.5px] text-muted-foreground/60">
-                              {line.oldLine ?? ""}
-                            </span>
-                            <span className="w-10 shrink-0 select-none pr-2 text-right text-[10.5px] text-muted-foreground/60">
-                              {line.newLine ?? ""}
-                            </span>
-                            <span
-                              className={`w-4 shrink-0 select-none ${
-                                line.kind === "added"
-                                  ? "text-success-foreground"
-                                  : line.kind === "deleted"
-                                    ? "text-destructive-foreground"
-                                    : "text-muted-foreground/50"
-                              }`}
-                            >
-                              {marker}
-                            </span>
-                            <span className="flex-1">{line.text}</span>
-                          </div>
-                          {matchingThreads.length > 0 && (
-                            <div className="border-y border-border/60 bg-background px-[var(--pr-gutter)] py-1">
-                              {matchingThreads.map(renderInlineThread)}
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                ))}
-              </div>
-            ) : (
-              <div className="flex flex-col items-center justify-center gap-2 p-6 font-sans text-xs text-muted-foreground">
-                <span>
-                  {activeDiffState?.fullContentsLoaded
-                    ? "No textual changes in this file."
-                    : "Patch withheld or empty for this file."}
-                </span>
-                {!activeDiffState?.fullContentsLoaded && (
-                  <button
-                    type="button"
-                    onClick={() => onSelectFile(activeFile.path, { forceFullContents: true })}
-                    className="rounded border border-border bg-secondary px-2.5 py-1 text-xs text-foreground hover:bg-accent"
-                  >
-                    Load full file contents
-                  </button>
+            {filteredFiles.map((file) => {
+              const viewed = viewedStates[file.path] === "viewed";
+              const unresolved = (threadsByFile.get(file.path) ?? []).filter(
+                (t) => !t.isResolved,
+              ).length;
+              const loadedDiff = diffsByPath[file.path]?.diff ?? file.patch;
+              const adds = file.hasHostCounts ? file.additions : (loadedDiff?.additions ?? 0);
+              const dels = file.hasHostCounts ? file.deletions : (loadedDiff?.deletions ?? 0);
+              return (
+                <button
+                  key={file.path}
+                  type="button"
+                  aria-label={`View diff for ${file.path}`}
+                  title={file.path}
+                  aria-pressed={file.path === activeFile?.path}
+                  onClick={() => onSelectFile(file.path)}
+                >
+                  <Icon name={viewed ? "check" : "file-diff"} />
+                  <span dir="rtl">
+                    <bdi>{file.path}</bdi>
+                  </span>
+                  {unresolved > 0 && (
+                    <span className="pr-detail-file-threads" title={`${unresolved} unresolved`}>
+                      <Icon name="thread" />
+                      {unresolved}
+                    </span>
+                  )}
+                  <Counts added={adds} removed={dels} />
+                </button>
+              );
+            })}
+            {filteredFiles.length === 0 && (
+              <p className="pr-detail-unavailable">No files match.</p>
+            )}
+          </nav>
+        )}
+        <div className="pr-detail-file">
+          {activeFile ? (
+            <>
+              <div className="pr-detail-file-head">
+                <strong>{activeFile.path}</strong>
+                {activeDiffState?.diff?.approximate && <small>Approximate diff</small>}
+                {canToggleViewed && (
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={activeViewed}
+                      onChange={() => onToggleViewed(activeFile.path, !activeViewed)}
+                    />{" "}
+                    Viewed
+                  </label>
                 )}
               </div>
-            )}
-            {/* Review threads on binary, withheld, empty, or out-of-hunk lines */}
-            {activeThreads.filter((t) => !attachedThreadIds.has(t.id)).length > 0 && (
-              <div className="border-t border-border bg-background px-[var(--pr-gutter)] py-3">
-                <div className="mb-1.5 font-sans text-[11px] font-medium text-muted-foreground">
-                  {attachedThreadIds.size > 0
-                    ? "Other review threads on this file"
-                    : "Review threads on this file"}
-                </div>
-                {activeThreads
-                  .filter((t) => !attachedThreadIds.has(t.id))
-                  .map(renderInlineThread)}
-              </div>
-            )}
-          </div>
+              {renderPatch()}
+            </>
+          ) : (
+            <p className="pr-detail-unavailable">No changed files.</p>
+          )}
         </div>
-      )}
-    </div>
+      </div>
+    </section>
   );
 }

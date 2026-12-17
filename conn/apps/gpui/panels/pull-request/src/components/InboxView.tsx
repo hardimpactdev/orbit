@@ -1,15 +1,23 @@
-import {
-  AlertCircle,
-  Loader2,
-  RefreshCw,
-  Search,
-  XCircle,
-} from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { connRpc } from "@/bridge";
-import { ProjectStatusMark, SuperheroIcon } from "@/components/SuperheroIcon";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { connPullRequestDiffPage, connRpc } from "@/bridge";
+import { EmptyState, LoadingRow } from "@/components/EmptyState";
+import { Icon } from "@/components/Icon";
+import { extractFilesFromDiffPage } from "@/lib/diff";
 import { formatRelativeTime } from "@/lib/prLogic";
-import { resolveInboxStatusBadge } from "@/lib/prStatus";
+import {
+  checksStateLabel,
+  classifyProviderUnavailable,
+  entryProjectName,
+  filterForServerState,
+  INBOX_FILTERS,
+  type InboxFilter,
+  inboxFilterCount,
+  matchesInboxFilter,
+  prProjectMark,
+  resolveInboxStatusBadge,
+  serverStateForFilter,
+} from "@/lib/prStatus";
+import { useDismiss } from "@/lib/useDismiss";
 import type {
   ConnPanelBridgeConfig,
   ConnPanelContext,
@@ -38,18 +46,38 @@ interface InboxViewProps {
   }) => void;
 }
 
-const STATE_TABS: Array<{ id: PullRequestListState; label: string }> = [
-  { id: "open", label: "Open" },
-  { id: "merged", label: "Merged" },
-  { id: "closed", label: "Closed" },
-  { id: "all", label: "All" },
-];
-
-const INVOLVEMENT_TABS: Array<{ id: PullRequestInvolvement; label: string }> = [
+const INVOLVEMENT_OPTIONS: Array<{ id: PullRequestInvolvement; label: string }> = [
   { id: "all", label: "All" },
   { id: "reviewing", label: "Reviewing" },
   { id: "authored", label: "Mine" },
 ];
+
+interface ChangedFilesState {
+  status: "loading" | "loaded" | "error";
+  files?: Array<{ path: string; additions: number; deletions: number }>;
+  more?: boolean;
+  error?: string;
+}
+
+const entryKey = (e: {
+  projectId: string;
+  host?: string | null;
+  repository: string;
+  number: number;
+}) => `${e.projectId}::${(e.host ?? "").toLowerCase()}::${e.repository}#${e.number}`;
+
+const entryKeyNoHost = (e: { projectId: string; repository: string; number: number }) =>
+  `${e.projectId}::::${e.repository}#${e.number}`;
+
+/** The row's review state, folded into its metadata line. */
+function reviewSegment(entry: PullRequestListEntry): string | null {
+  if (entry.state !== "open") return null;
+  if (entry.mergeability === "conflicting") return "Conflicts";
+  if (entry.reviewDecision === "changes-requested") return "Changes requested";
+  if (entry.viewerReviewRequested) return "Review requested";
+  if (entry.reviewDecision === "approved") return "Approved";
+  return null;
+}
 
 export function InboxView({
   bridge,
@@ -62,7 +90,7 @@ export function InboxView({
   onOpenPullRequest,
   onInboxSnapshot,
 }: InboxViewProps) {
-  const [stateFilter, setStateFilter] = useState<PullRequestListState>(initialState);
+  const [filter, setFilter] = useState<InboxFilter>(() => filterForServerState(initialState));
   const [involvement, setInvolvement] = useState<PullRequestInvolvement>(initialInvolvement);
   const [scopeCurrentProject, setScopeCurrentProject] = useState(false);
   const [queryInput, setQueryInput] = useState(initialQuery);
@@ -74,13 +102,23 @@ export function InboxView({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [providerNotice, setProviderNotice] = useState<string | null>(null);
+  const [unconfiguredDetail, setUnconfiguredDetail] = useState<string | null>(null);
+  const [loadedState, setLoadedState] = useState<PullRequestListState | null>(null);
   const [statsByKey, setStatsByKey] = useState<
     Record<string, { additions: number; deletions: number }>
   >({});
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [changedFiles, setChangedFiles] = useState<Record<string, ChangedFilesState>>({});
   const generationRef = useRef(0);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const closeMenu = useCallback(() => setMenuOpen(false), []);
+  useDismiss(menuOpen, menuRef, closeMenu);
+
+  const stateFilter = serverStateForFilter(filter);
 
   useEffect(() => {
-    setStateFilter(initialState);
+    setFilter(filterForServerState(initialState));
   }, [initialState, commandNonce]);
 
   useEffect(() => {
@@ -96,12 +134,6 @@ export function InboxView({
     const timer = setTimeout(() => setQuery(queryInput.trim()), 250);
     return () => clearTimeout(timer);
   }, [queryInput]);
-
-  const entryKey = (e: { projectId: string; host?: string | null; repository: string; number: number }) =>
-    `${e.projectId}::${(e.host ?? "").toLowerCase()}::${e.repository}#${e.number}`;
-
-  const entryKeyNoHost = (e: { projectId: string; repository: string; number: number }) =>
-    `${e.projectId}::::${e.repository}#${e.number}`;
 
   const fetchStats = useCallback(
     async (items: PullRequestListEntry[], generation: number) => {
@@ -181,15 +213,26 @@ export function InboxView({
           const seen = new Set(prev.map(entryKey));
           return [...prev, ...incoming.filter((item) => !seen.has(entryKey(item)))];
         });
+        setLoadedState(stateFilter);
         setNextCursors(res.nextCursors ?? {});
         setTruncated(Boolean(res.truncated));
         const unconfigured = (res.providers ?? []).filter((p) => !p.configured && p.detail);
         if (res.errors?.length) {
-          setProviderNotice(res.errors[0].detail ?? res.errors[0].message ?? "Some projects failed to load.");
+          setProviderNotice(
+            res.errors[0].detail ?? res.errors[0].message ?? "Some projects failed to load.",
+          );
         } else if (unconfigured.length > 0 && incoming.length === 0) {
           setProviderNotice(unconfigured[0].detail ?? null);
         } else {
           setProviderNotice(null);
+        }
+        if (!append) {
+          const configured = (res.providers ?? []).some((p) => p.configured);
+          setUnconfiguredDetail(
+            !configured && unconfigured.length > 0 && incoming.length === 0
+              ? (unconfigured[0].detail ?? null)
+              : null,
+          );
         }
         void fetchStats(incoming, generation);
       } catch (err) {
@@ -209,246 +252,411 @@ export function InboxView({
     void loadList();
   }, [loadList, refreshNonce]);
 
+  // Rows for the active filter. Until the new server state arrives, keep the previous rows only
+  // when they can answer the filter.
+  const rows = useMemo(
+    () =>
+      loadedState === null || loadedState === "all" || loadedState === stateFilter
+        ? entries.filter((entry) => matchesInboxFilter(entry, filter))
+        : [],
+    [entries, filter, loadedState, stateFilter],
+  );
+
   useEffect(() => {
     onInboxSnapshot?.({
       state: stateFilter,
       involvement,
       query,
-      count: entries.length,
+      count: rows.length,
     });
-  }, [entries.length, involvement, onInboxSnapshot, query, stateFilter]);
+  }, [involvement, onInboxSnapshot, query, rows.length, stateFilter]);
+
+  const toggleChangedFiles = useCallback(
+    (entry: PullRequestListEntry) => {
+      const key = entryKey(entry);
+      setExpanded((current) => (current === key ? null : key));
+      if (!bridge || changedFiles[key]?.status === "loaded" || changedFiles[key]?.status === "loading") {
+        return;
+      }
+      setChangedFiles((prev) => ({ ...prev, [key]: { status: "loading" } }));
+      void connPullRequestDiffPage(bridge, {
+        projectId: entry.projectId,
+        host: entry.host,
+        repository: entry.repository,
+        number: entry.number,
+      })
+        .then((page) => {
+          const files = extractFilesFromDiffPage(page).map((file) => ({
+            path: file.path,
+            additions: file.additions,
+            deletions: file.deletions,
+          }));
+          setChangedFiles((prev) => ({
+            ...prev,
+            [key]: { status: "loaded", files, more: Boolean(page.nextCursor) },
+          }));
+        })
+        .catch((err: unknown) => {
+          setChangedFiles((prev) => ({
+            ...prev,
+            [key]: { status: "error", error: err instanceof Error ? err.message : String(err) },
+          }));
+        });
+    },
+    [bridge, changedFiles],
+  );
 
   const hasMore = truncated && Object.keys(nextCursors).length > 0;
+  const countSource = loadedState ?? stateFilter;
+  const optionLabel = (option: InboxFilter) => {
+    const count =
+      loadedState === null ? null : inboxFilterCount(entries, option, countSource);
+    return count === null ? option : `${option} (${count})`;
+  };
+  const refinements = [
+    involvement === "reviewing" ? "Reviewing" : involvement === "authored" ? "Mine" : null,
+    scopeCurrentProject && context?.projectId ? "This project" : null,
+  ].filter(Boolean);
+  const pillLabel = [optionLabel(filter), ...refinements].join(" · ");
+  const filtersActive =
+    Boolean(query) || filter !== "All" || involvement !== "all" || scopeCurrentProject;
 
-  return (
-    <div className="flex h-full flex-col overflow-hidden bg-background text-foreground">
-      {/* Toolbar */}
-      <div className="flex flex-col gap-2 border-b border-border bg-card px-[var(--pr-gutter)] py-2.5">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <SuperheroIcon name="pull-request" size={14} className="text-muted-foreground" />
-            <span className="text-xs font-semibold tracking-tight">Pull requests</span>
-            <span className="rounded bg-secondary px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">
-              {entries.length}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5">
-            {context?.projectId && (
-              <button
-                type="button"
-                onClick={() => setScopeCurrentProject((v) => !v)}
-                className={`rounded border px-2 py-0.5 text-[11px] transition-colors ${
-                  scopeCurrentProject
-                    ? "border-primary/40 bg-primary/15 text-foreground"
-                    : "border-border bg-secondary/40 text-muted-foreground hover:text-foreground"
-                }`}
-              >
-                {scopeCurrentProject ? "This project" : "All projects"}
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => void loadList()}
-              disabled={loading}
-              title="Refresh pull requests"
-              className="inline-flex h-6 w-6 items-center justify-center rounded border border-border bg-secondary/40 text-muted-foreground hover:bg-secondary hover:text-foreground disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
-            </button>
-          </div>
-        </div>
+  const clearFilters = () => {
+    setQueryInput("");
+    setQuery("");
+    setFilter("All");
+    setInvolvement("all");
+    setScopeCurrentProject(false);
+  };
 
-        {/* Search */}
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
-          <input
-            type="text"
-            value={queryInput}
-            onChange={(e) => setQueryInput(e.target.value)}
-            placeholder="Search pull requests..."
-            className="w-full rounded-md border border-border bg-shell-field py-1 pl-7 pr-2.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-ring focus:outline-none"
-          />
-        </div>
-
-        {/* State & Involvement pills */}
-        <div className="flex flex-wrap items-center justify-between gap-1.5">
-          <div className="flex items-center gap-1">
-            {STATE_TABS.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setStateFilter(tab.id)}
-                className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
-                  stateFilter === tab.id
-                    ? "bg-accent font-medium text-accent-foreground"
-                    : "text-muted-foreground hover:bg-secondary/60 hover:text-foreground"
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-          <div className="flex items-center gap-1">
-            {INVOLVEMENT_TABS.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setInvolvement(tab.id)}
-                className={`rounded px-2 py-0.5 text-[11px] transition-colors ${
-                  involvement === tab.id
-                    ? "bg-secondary font-medium text-foreground"
-                    : "text-muted-foreground hover:bg-secondary/50 hover:text-foreground"
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-
-      {providerNotice && (
-        <div className="flex items-center gap-1.5 border-b border-border bg-warning/10 px-[var(--pr-gutter)] py-1.5 text-[11px] text-warning-foreground">
-          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-          <span className="truncate">{providerNotice}</span>
-        </div>
-      )}
-
-      {error && (
-        <div className="flex items-center gap-1.5 border-b border-border bg-destructive/10 px-[var(--pr-gutter)] py-2 text-xs text-destructive-foreground">
-          <XCircle className="h-3.5 w-3.5 shrink-0" />
-          <span className="flex-1 break-words">{error}</span>
-        </div>
-      )}
-
-      {/* List */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        {loading && entries.length === 0 ? (
-          <div className="flex h-40 items-center justify-center gap-2 text-xs text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" />
-            <span>Loading pull requests…</span>
-          </div>
-        ) : entries.length === 0 ? (
-          <div className="flex h-48 flex-col items-center justify-center gap-1.5 px-6 text-center">
-            <SuperheroIcon name="pull-request" size={24} className="text-muted-foreground/60" />
-            <div className="text-xs font-medium text-foreground">No pull requests match</div>
-            <div className="text-[11px] text-muted-foreground">
-              Adjust filters or switch between current project and all projects.
-            </div>
-          </div>
-        ) : (
-          <div className="flex flex-col gap-0.5 p-[8px]">
-            {entries.map((entry) => {
-              const key = entryKey(entry);
-              const hydrated = statsByKey[key];
-              const additions = hydrated ? hydrated.additions : entry.additions;
-              const deletions = hydrated ? hydrated.deletions : entry.deletions;
-              const badge = resolveInboxStatusBadge(entry);
-              return (
-                <button
-                  key={key}
-                  type="button"
-                  onClick={() =>
-                    onOpenPullRequest({
-                      reference: {
-                        projectId: entry.projectId,
-                        host: entry.host,
-                        repository: entry.repository,
-                        number: entry.number,
-                      },
-                      url: entry.url,
-                    })
-                  }
-                  className="pr-inbox-row flex w-full cursor-pointer flex-col overflow-visible px-[12px] py-[10px] text-left transition-colors"
-                >
-                  <div className="flex items-start gap-[12px] overflow-visible">
-                    <ProjectStatusMark
-                      repository={entry.repository}
-                      projectTitle={entry.projectTitle}
-                      badge={badge}
-                    />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-baseline justify-between gap-2">
-                        <span className="truncate text-[12.5px] font-medium leading-[18px] text-foreground">
-                          {entry.title}
-                        </span>
-                        <span className="shrink-0 text-[10.5px] tabular-nums text-muted-foreground">
-                          {formatRelativeTime(entry.updatedAt)}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
-                        <span className="font-mono text-[10.5px]">
-                          {entry.repository}#{entry.number}
-                        </span>
-                        {entry.author?.login && <span>@{entry.author.login}</span>}
-                        {(additions > 0 || deletions > 0) && (
-                          <span className="font-mono text-[10.5px] tabular-nums">
-                            <span className="text-success-foreground">+{additions}</span>{" "}
-                            <span className="text-destructive-foreground">-{deletions}</span>
-                          </span>
-                        )}
-                        {entry.reviewDecision === "approved" && (
-                          <span className="rounded bg-success/15 px-1.5 py-0.2 text-[10px] text-success-foreground">
-                            Approved
-                          </span>
-                        )}
-                        {entry.reviewDecision === "changes-requested" && (
-                          <span className="rounded bg-destructive/15 px-1.5 py-0.2 text-[10px] text-destructive-foreground">
-                            Changes requested
-                          </span>
-                        )}
-                        {entry.viewerReviewRequested && (
-                          <span className="rounded bg-warning/15 px-1.5 py-0.2 text-[10px] text-warning-foreground">
-                            Review requested
-                          </span>
-                        )}
-                        {entry.mergeability === "conflicting" && (
-                          <span className="rounded bg-destructive/15 px-1.5 py-0.2 text-[10px] text-destructive-foreground">
-                            Conflicts
-                          </span>
-                        )}
-                      </div>
-                      {entry.labels.length > 0 && (
-                        <div className="mt-1 flex flex-wrap gap-1">
-                          {entry.labels.slice(0, 4).map((label) => (
-                            <span
-                              key={label.name}
-                              className="rounded-full border border-border px-1.5 py-0.2 text-[10px] text-muted-foreground"
-                              style={
-                                label.color
-                                  ? {
-                                      borderColor: `#${label.color.replace(/^#/, "")}55`,
-                                      backgroundColor: `#${label.color.replace(/^#/, "")}18`,
-                                    }
-                                  : undefined
-                              }
-                            >
-                              {label.name}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
+  let body: ReactNode;
+  let listShown = false;
+  const unavailableShown = Boolean(unconfiguredDetail) && entries.length === 0;
+  // Unavailable, failed and empty inboxes show only the lab's empty state, as the lab does.
+  let bareState = unavailableShown || Boolean(error && entries.length === 0 && !loading);
+  if (loading && entries.length === 0) {
+    body = <LoadingRow label="Loading pull requests…" />;
+  } else if (error && entries.length === 0) {
+    body = (
+      <EmptyState
+        icon="unplug"
+        title="Pull requests unavailable"
+        actions={[{ label: "Retry", icon: "refresh", onClick: () => void loadList() }]}
+      >
+        {error}
+      </EmptyState>
+    );
+  } else if (unavailableShown) {
+    const unavailable = classifyProviderUnavailable(unconfiguredDetail);
+    body = (
+      <EmptyState icon={unavailable.icon} title={unavailable.title}>
+        {unconfiguredDetail}
+      </EmptyState>
+    );
+  } else if (
+    entries.length === 0 &&
+    !query &&
+    involvement === "all" &&
+    !scopeCurrentProject &&
+    (filter === "All" || filter === filterForServerState(initialState))
+  ) {
+    // Nothing to list in the default view: the lab's empty state, without the toolbar. A narrower
+    // default (Open) keeps one way to reach merged and closed pull requests.
+    bareState = true;
+    body = (
+      <EmptyState
+        icon="pull-request"
+        title="No pull requests"
+        actions={
+          filter === "All"
+            ? undefined
+            : [{ label: "Show all", icon: "pull-request", onClick: () => setFilter("All") }]
+        }
+      >
+        Pull requests from this workspace&apos;s repositories show here.
+      </EmptyState>
+    );
+  } else {
+    listShown = true;
+    body = (
+      <>
+        <ul className="pr-list-rows">
+          {rows.map((entry) => {
+            const key = entryKey(entry);
+            const hydrated = statsByKey[key];
+            const additions = hydrated ? hydrated.additions : entry.additions;
+            const deletions = hydrated ? hydrated.deletions : entry.deletions;
+            const badge = resolveInboxStatusBadge(entry);
+            const mark = prProjectMark(entryProjectName(entry));
+            const checks = checksStateLabel(entry.checksState);
+            const review = reviewSegment(entry);
+            const open = expanded === key;
+            const files = changedFiles[key];
+            const age = formatRelativeTime(entry.updatedAt);
+            return (
+              <li key={key}>
+                <div className="pr-list-row">
+                  <button
+                    type="button"
+                    className="pr-list-open"
+                    aria-label={`Open ${entry.repository}#${entry.number}: ${entry.title}`}
+                    title={`${entry.repository}#${entry.number}`}
+                    onClick={() =>
+                      onOpenPullRequest({
+                        reference: {
+                          projectId: entry.projectId,
+                          host: entry.host,
+                          repository: entry.repository,
+                          number: entry.number,
+                        },
+                        url: entry.url,
+                      })
+                    }
+                  >
+                    <span className="pr-list-mark-wrap">
+                      <span
+                        className={mark.known ? "mark" : "mark pr-list-mark-monogram"}
+                        data-known={mark.known}
+                        data-tone={mark.tone}
+                        aria-hidden="true"
+                      >
+                        {mark.monogram}
+                      </span>
+                      <span
+                        className="pr-list-badge"
+                        data-tone={badge.tone}
+                        data-turns={badge.turns || undefined}
+                        data-pr-status={badge.key}
+                        role="img"
+                        aria-label={badge.label}
+                      >
+                        <Icon name={badge.icon} />
+                      </span>
+                    </span>
+                    <span className="pr-list-title">{entry.title}</span>
+                  </button>
+                  {(additions > 0 || deletions > 0) && (
+                    <button
+                      type="button"
+                      className="pr-list-stat"
+                      title="Change breakdown"
+                      aria-label={`Change breakdown for #${entry.number}, ${additions} added, ${deletions} deleted`}
+                      aria-expanded={open}
+                      disabled={!bridge}
+                      onClick={() => toggleChangedFiles(entry)}
+                    >
+                      <span>+{additions}</span>
+                      <span>−{deletions}</span>
+                    </button>
+                  )}
+                  <div className="pr-list-metadata">
+                    <span>#{entry.number}</span>
+                    {entry.author?.login && (
+                      <>
+                        <i aria-hidden="true">·</i>
+                        <span className="pr-list-author">{entry.author.login}</span>
+                      </>
+                    )}
+                    {checks && (
+                      <>
+                        <i aria-hidden="true">·</i>
+                        <span>{checks}</span>
+                      </>
+                    )}
+                    {review && (
+                      <>
+                        <i aria-hidden="true">·</i>
+                        <span className="pr-list-author">{review}</span>
+                      </>
+                    )}
+                    {age && <span className="pr-list-age">{age}</span>}
                   </div>
-                </button>
-              );
-            })}
-            {hasMore && (
-              <div className="flex justify-center py-3">
-                <button
-                  type="button"
-                  disabled={loadingMore}
-                  onClick={() => void loadList(nextCursors)}
-                  className="inline-flex items-center gap-1.5 rounded-md border border-border bg-secondary/50 px-3 py-1 text-xs text-foreground hover:bg-secondary disabled:opacity-50"
-                >
-                  {loadingMore && <Loader2 className="h-3 w-3 animate-spin" />}
-                  <span>Load more</span>
-                </button>
-              </div>
+                </div>
+                {open && (
+                  <ul className="pr-list-changes" aria-label={`Changed files in #${entry.number}`}>
+                    {(!files || files.status === "loading") && (
+                      <li data-note="">Loading changed files…</li>
+                    )}
+                    {files?.status === "error" && <li data-note="">{files.error}</li>}
+                    {files?.status === "loaded" && files.files?.length === 0 && (
+                      <li data-note="">No file changes.</li>
+                    )}
+                    {files?.files?.map((file) => (
+                      <li key={file.path}>
+                        <Icon name="file-code" />
+                        <code title={file.path}>{file.path}</code>
+                        <span>+{file.additions}</span>
+                        <span>−{file.deletions}</span>
+                      </li>
+                    ))}
+                    {files?.more && <li data-note="">More files are listed under Code.</li>}
+                  </ul>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+        {rows.length === 0 && !loading && (
+          <div className="pr-list-empty">
+            No matching pull requests
+            {filtersActive && (
+              <button type="button" onClick={clearFilters}>
+                Clear filters
+              </button>
             )}
           </div>
         )}
-      </div>
+        {hasMore && (
+          <div className="pr-list-more">
+            <button
+              type="button"
+              className="lab-empty-action"
+              disabled={loadingMore}
+              onClick={() => void loadList(nextCursors)}
+            >
+              {loadingMore && <Icon name="spinner" className="pr-spin" />}
+              Load more
+            </button>
+          </div>
+        )}
+      </>
+    );
+  }
+
+  return (
+    <div className="pr-scroll">
+      <section className="pr-list" aria-label="Pull requests">
+        {!bareState && (
+          <div className="pr-list-tools">
+            <label className="search">
+              <Icon name="search" />
+              <input
+                type="search"
+                aria-label="Search pull requests"
+                placeholder="Search pull requests"
+                value={queryInput}
+                onChange={(e) => setQueryInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") setQueryInput("");
+                }}
+              />
+            </label>
+            <div className="pr-list-filter-wrap" ref={menuRef}>
+              <button
+                type="button"
+                className="pr-list-filter"
+                aria-label="Filter pull requests"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                onClick={() => setMenuOpen((v) => !v)}
+              >
+                <Icon name="filter" />
+                <span className="pr-list-filter-value">
+                  <span>{pillLabel}</span>
+                  {INBOX_FILTERS.map((option) => (
+                    <span key={option} aria-hidden="true">
+                      {optionLabel(option)}
+                    </span>
+                  ))}
+                </span>
+                <Icon name="chevron-down" className="pr-list-filter-chevron" />
+              </button>
+              {menuOpen && (
+                <div className="pr-menu" role="menu" aria-label="Filter pull requests">
+                  {INBOX_FILTERS.map((option) => (
+                    <button
+                      key={option}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={option === filter}
+                      onClick={() => {
+                        setFilter(option);
+                        setMenuOpen(false);
+                      }}
+                    >
+                      {optionLabel(option)}
+                      {option === filter && <Icon name="check" />}
+                    </button>
+                  ))}
+                  <div className="pr-menu-sep" role="separator" />
+                  <div className="pr-menu-label">Involvement</div>
+                  {INVOLVEMENT_OPTIONS.map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={option.id === involvement}
+                      onClick={() => {
+                        setInvolvement(option.id);
+                        setMenuOpen(false);
+                      }}
+                    >
+                      {option.label}
+                      {option.id === involvement && <Icon name="check" />}
+                    </button>
+                  ))}
+                  {context?.projectId && (
+                    <>
+                      <div className="pr-menu-sep" role="separator" />
+                      <div className="pr-menu-label">Projects</div>
+                      {[
+                        { scoped: false, label: "All projects" },
+                        { scoped: true, label: "This project" },
+                      ].map((option) => (
+                        <button
+                          key={option.label}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={option.scoped === scopeCurrentProject}
+                          onClick={() => {
+                            setScopeCurrentProject(option.scoped);
+                            setMenuOpen(false);
+                          }}
+                        >
+                          {option.label}
+                          {option.scoped === scopeCurrentProject && <Icon name="check" />}
+                        </button>
+                      ))}
+                    </>
+                  )}
+                  <div className="pr-menu-sep" role="separator" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    disabled={loading}
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void loadList();
+                    }}
+                  >
+                    Refresh
+                    <Icon name="refresh" className={loading ? "pr-spin" : undefined} />
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+        {providerNotice && !bareState && (
+          <div className="pr-notice" role="status">
+            <Icon name="warning" />
+            <span>{providerNotice}</span>
+          </div>
+        )}
+        {error && entries.length > 0 && (
+          <div className="pr-notice" data-tone="error" role="alert">
+            <Icon name="error-circle" />
+            <span>{error}</span>
+          </div>
+        )}
+        {body}
+        {listShown && (
+          <div className="pr-list-footer" role="status">
+            {rows.length} of {entries.length}
+            {hasMore ? "+" : ""} pull requests
+          </div>
+        )}
+      </section>
     </div>
   );
 }
