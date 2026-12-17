@@ -395,18 +395,22 @@ struct ThreadView: View {
                     }
                 case let .entry(entry):
                     let detail = snapshot.feedDetails[entry.entryId]
+                    var rowItemIds: [String] = []
                     switch entry {
                     case .turnCheckpoint:
                         // The checkpoint card belongs to the preceding timeline item.
-                        break
+                        if let lastItem { rowItemIds = [lastItem] }
                     default:
                         lastItem = entry.entryId
+                        rowItemIds = [entry.entryId]
                         if snapshot.delegatedTaskIds[entry.entryId] != nil,
                            let suffix = entry.entryId.range(of: "/result/", options: .backwards) {
-                            lastItem = String(entry.entryId[..<suffix.lowerBound])
+                            let baseId = String(entry.entryId[..<suffix.lowerBound])
+                            lastItem = baseId
+                            rowItemIds.append(baseId)
                         }
                     }
-                    add(item.id, itemIds: lastItem.map { [$0] } ?? [], extra: extra, key: feedSignature(entry, detail, interactive, shellStamp)) {
+                    add(item.id, itemIds: rowItemIds, extra: extra, key: feedSignature(entry, detail, interactive, shellStamp)) {
                         [store, threadId, onOpenThread, onTemplate] in
                         TimelineEntryRow(
                             threadId: threadId,
