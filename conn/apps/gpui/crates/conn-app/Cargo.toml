@@ -33,6 +33,7 @@ conn-panel-web-toolbar = { workspace = true, optional = true }
 conn-preview-driver.workspace = true
 conn-settings-ui.workspace = true
 conn-contract.workspace = true
+conn-proto.workspace = true
 conn-state.workspace = true
 conn-theme = { workspace = true, features = ["highlight"] }
 conn-ui.workspace = true

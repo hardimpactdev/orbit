@@ -21,6 +21,7 @@ conn-text-generation.workspace = true
 conn-pull-requests.workspace = true
 conn-preview.workspace = true
 conn-ws.workspace = true
+conn-proto.workspace = true
 conn-contract.workspace = true
 # The Gateway's typed operations and models (`gen` stays off: no generator crates).
 conn-gateway-api.workspace = true

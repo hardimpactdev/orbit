@@ -34,6 +34,7 @@ pub mod scopes;
 pub mod serve;
 pub mod services;
 pub mod session;
+pub mod session_v3;
 pub mod settings;
 pub mod settlement;
 pub mod t3_carry;

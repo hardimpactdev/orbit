@@ -32,6 +32,7 @@ conn-theme = { path = "crates/conn-theme" }
 
 # The wire and contract crates, still in the conn-server workspace.
 conn-ws = { path = "apps/server/crates/conn-ws" }
+conn-proto = { path = "apps/server/crates/conn-proto" }
 conn-contract = { path = "apps/server/crates/conn-contract" }
 # The typed Gateway operations, a standalone crate beside the server (its own workspace and lock).
 # Without its `gen` feature it builds on serde and serde_json only: no HTTP client, no generator.

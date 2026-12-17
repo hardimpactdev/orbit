@@ -270,6 +270,13 @@ impl Drop for ConnCore {
 }
 
 impl ConnCore {
+    /// Returns the active wire transport (`ws-v2-json`, `ws-v3-binary`, or `quic-v3`)
+    /// negotiated by the underlying `conn-client` connection.
+    #[must_use]
+    pub fn active_transport(&self) -> conn_proto::TransportKind {
+        self.connection.active_transport()
+    }
+
     fn durable(&self) -> Option<crate::outbox::Durable> {
         self.durable
             .read()
@@ -583,6 +590,7 @@ impl ConnCore {
             StartOptions {
                 stop_on_auth_rejection: orbit_server_id.is_some(),
                 expected_environment,
+                ..StartOptions::default()
             },
         );
         connection.subscribe_shell_with_idle_subagents();

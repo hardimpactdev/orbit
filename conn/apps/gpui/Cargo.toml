@@ -43,6 +43,7 @@ conn-web-toolbar = { path = "crates/conn-web-toolbar" }
 
 # Shared wire and contract crates from the sibling conn-server app in this monorepo.
 conn-ws = { path = "../server/crates/conn-ws" }
+conn-proto = { path = "../server/crates/conn-proto" }
 conn-contract = { path = "../server/crates/conn-contract" }
 
 # GPUI + UI component kit (pinned to match .refs/threadbear/desktop/gpui/Cargo.toml)

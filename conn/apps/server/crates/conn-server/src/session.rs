@@ -171,7 +171,7 @@ impl std::fmt::Debug for SessionGate {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionOptions {
     /// Split large messages into parts (`/ws?frameParts`).
     pub frame_parts: bool,
@@ -181,6 +181,20 @@ pub struct SessionOptions {
     pub context: CallContext,
     /// Checked before every dispatch and every frame; its close ends the session.
     pub gate: Option<SessionGate>,
+    /// Engine handle for binary v3 native `FetchTurns` snapshot requests.
+    pub engine: Option<Arc<dyn conn_engine::Engine>>,
+}
+
+impl std::fmt::Debug for SessionOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionOptions")
+            .field("frame_parts", &self.frame_parts)
+            .field("max_message_bytes", &self.max_message_bytes)
+            .field("context", &self.context)
+            .field("gate", &self.gate)
+            .field("has_engine", &self.engine.is_some())
+            .finish()
+    }
 }
 
 impl Default for SessionOptions {
@@ -190,6 +204,7 @@ impl Default for SessionOptions {
             max_message_bytes: 16 * 1024 * 1024,
             context: CallContext::default(),
             gate: None,
+            engine: None,
         }
     }
 }
@@ -328,7 +343,7 @@ impl Drop for Calls {
 }
 
 /// The id of the next connection. Starts at 1 so zero stays "no session".
-fn next_connection_id() -> u64 {
+pub(crate) fn next_connection_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
 }

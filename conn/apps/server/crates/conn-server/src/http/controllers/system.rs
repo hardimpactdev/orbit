@@ -44,5 +44,14 @@ pub async fn descriptor() -> Response {
         Ok(state) => state,
         Err(response) => return response,
     };
-    Json(state.descriptor.borrow().clone()).into_response()
+    let mut desc = state.descriptor.borrow().clone();
+    if crate::session_v3::enabled()
+        && let Some(obj) = desc.as_object_mut()
+    {
+        obj.insert(
+            "binaryProtocolVersion".to_owned(),
+            json!(conn_proto::PROTOCOL_VERSION_V3),
+        );
+    }
+    Json(desc).into_response()
 }

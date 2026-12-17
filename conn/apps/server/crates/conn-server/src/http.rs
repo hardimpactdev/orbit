@@ -21,6 +21,7 @@ use conn_engine::Engine;
 use crate::{
     auth::{self, AccessChange, AuthStore, Principal},
     session::{self, SessionOptions},
+    session_v3,
     table::{CallContext, MethodTable},
 };
 
@@ -230,18 +231,23 @@ async fn ws(
     Query(query): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    if query
+    let protocol = match query
         .get(ORCHESTRATION_PROTOCOL_QUERY_PARAM)
         .map(String::as_str)
-        != Some("2")
     {
-        return Json(json!({
-            "code": "orchestration_protocol_incompatible",
-            "message": format!("Update this client to one that supports orchestration protocol {ORCHESTRATION_PROTOCOL_VERSION}."),
-            "orchestrationProtocolVersion": ORCHESTRATION_PROTOCOL_VERSION,
-        }))
-        .with_status(StatusCode::UPGRADE_REQUIRED);
-    }
+        Some(conn_proto::ORCHESTRATION_PROTOCOL_V2) => conn_proto::PROTOCOL_VERSION_V2,
+        Some(conn_proto::ORCHESTRATION_PROTOCOL_V3) if session_v3::enabled() => {
+            conn_proto::PROTOCOL_VERSION_V3
+        }
+        _ => {
+            return Json(json!({
+                "code": "orchestration_protocol_incompatible",
+                "message": format!("Update this client to one that supports orchestration protocol {ORCHESTRATION_PROTOCOL_VERSION}."),
+                "orchestrationProtocolVersion": ORCHESTRATION_PROTOCOL_VERSION,
+            }))
+            .with_status(StatusCode::UPGRADE_REQUIRED);
+        }
+    };
     let principal = match authenticate_upgrade(&state, &query, &headers, "rpc").await {
         Ok(Some(principal)) => principal,
         Ok(None) => {
@@ -257,7 +263,8 @@ async fn ws(
     };
     let session_id = principal.session_id.clone();
     let options = SessionOptions {
-        frame_parts: query.contains_key(conn_ws::frame_parts::QUERY_PARAM),
+        frame_parts: protocol == conn_proto::PROTOCOL_VERSION_V2
+            && query.contains_key(conn_ws::frame_parts::QUERY_PARAM),
         max_message_bytes: MAX_MESSAGE_BYTES,
         context: CallContext {
             headers: Vec::new(),
@@ -265,20 +272,32 @@ async fn ws(
             ..CallContext::default()
         },
         gate: None,
+        engine: state.engine.clone(),
     };
     let table = state.table.clone();
     let auth = state.auth;
-    let Ok((response, socket)) = upgrade.upgrade(session::deflate_options(MAX_MESSAGE_BYTES))
-    else {
+    let ws_options = if protocol == conn_proto::PROTOCOL_VERSION_V3 {
+        session_v3::binary_ws_options(MAX_MESSAGE_BYTES)
+    } else {
+        session::deflate_options(MAX_MESSAGE_BYTES)
+    };
+    let Ok((response, socket)) = upgrade.upgrade(ws_options) else {
         return error_invalid();
     };
     tokio::spawn(async move {
         let Ok(socket) = socket.await else { return };
         let _connected = auth.connect(&session_id);
         // A revoked session loses its open sockets at once, as with the T3 server.
-        tokio::select! {
-            _ = session::run(socket, table, options) => {}
-            _ = revoked(&auth, &session_id) => {}
+        if protocol == conn_proto::PROTOCOL_VERSION_V3 {
+            tokio::select! {
+                _ = session_v3::run(socket, table, options) => {}
+                _ = revoked(&auth, &session_id) => {}
+            }
+        } else {
+            tokio::select! {
+                _ = session::run(socket, table, options) => {}
+                _ = revoked(&auth, &session_id) => {}
+            }
         }
     });
     response.into_response()
@@ -3520,7 +3539,7 @@ done
     #[tokio::test(flavor = "current_thread")]
     async fn refuses_other_protocol_versions_before_auth() {
         let (addr, _) = serve().await;
-        for query in ["", "orchestrationProtocol=1", "orchestrationProtocol=3"] {
+        for query in ["", "orchestrationProtocol=1", "orchestrationProtocol=4"] {
             let (status, body) =
                 call(addr, &format!("GET /ws?{query} HTTP/1.1\r\n{UPGRADE}"), "").await;
             assert_eq!(status, 426);

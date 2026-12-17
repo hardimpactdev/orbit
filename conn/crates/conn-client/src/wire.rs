@@ -35,6 +35,16 @@ pub(crate) enum IncomingServerFrame {
         request_id: conn_ws::RequestId,
         values: Vec<Box<RawValue>>,
     },
+    /// Native binary `conn-proto` live preview delta (zero JSON parsing on streaming hot path).
+    Live {
+        request_id: conn_ws::RequestId,
+        item: OrchestrationV2ThreadStreamItem,
+    },
+    /// Binary v3 chunk carrying mixed native [`conn_proto::StreamChunkItem`] entries.
+    V3Chunk {
+        request_id: conn_ws::RequestId,
+        items: Vec<conn_proto::StreamChunkItem>,
+    },
     Other(FromServer),
 }
 

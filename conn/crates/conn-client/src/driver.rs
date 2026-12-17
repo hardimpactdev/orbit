@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -24,7 +25,14 @@ use crate::wire::{
     decode_server_message_raw, decode_thread_stream_item, encode_client_frame,
     extract_shell_sequence, extract_thread_sequence,
 };
-use crate::{ClientError, ClientEvent, ConnectionStatus, Credential, ServerConfig, StreamId};
+use crate::wire_v3::{
+    build_ws_v3_url, decode_server_frame_v3, encode_client_frame_v3, live_frame_to_thread_item,
+    proto_v3_env_override,
+};
+use crate::{
+    ClientError, ClientEvent, ConnectionStatus, Credential, ProtocolPreference, ServerConfig,
+    StreamId, TransportKind, transport_to_u8,
+};
 
 const TAG_SUBSCRIBE_SHELL: &str = "orchestration.subscribeShell";
 const TAG_SUBSCRIBE_THREAD: &str = "orchestration.subscribeThread";
@@ -576,6 +584,10 @@ pub(crate) struct Guards {
     /// The environment a server named instead; read through
     /// [`crate::Connection::identity_mismatch`].
     pub(crate) mismatch: Arc<std::sync::Mutex<Option<String>>>,
+    /// Wire protocol / transport preference.
+    pub(crate) protocol: ProtocolPreference,
+    /// Active transport updated on each successful connect.
+    pub(crate) active_transport: Arc<AtomicU8>,
 }
 
 /// The message [`ConnectionStatus::Failed`] carries after an auth rejection.
@@ -585,9 +597,18 @@ pub(crate) const AUTH_REJECTED_MESSAGE: &str = "The server rejected this device'
 pub(crate) const IDENTITY_CHANGED_MESSAGE: &str =
     "Another environment answers at this server's address.";
 
-/// Reads the server's environment id (`/.well-known/t3/environment`), without credentials.
+/// Environment metadata discovered from `/.well-known/t3/environment`.
+#[derive(Debug, Clone)]
+pub(crate) struct EnvironmentDiscovery {
+    pub(crate) environment_id: String,
+    pub(crate) binary_protocol_version: Option<u32>,
+    #[expect(dead_code, reason = "consumed by M2.2 QUIC transport discovery")]
+    pub(crate) quic: Option<conn_proto::QuicEndpointInfo>,
+}
+
+/// Reads the server's environment descriptor (`/.well-known/t3/environment`), without credentials.
 /// `None` when the server can't be reached or doesn't say.
-async fn fetch_environment(base: &url::Url) -> Option<String> {
+async fn fetch_environment_discovery(base: &url::Url) -> Option<EnvironmentDiscovery> {
     let url = base.join(".well-known/t3/environment").ok()?;
     // No redirects: the answer must come from this host, not one it points to.
     let http = reqwest::Client::builder()
@@ -601,7 +622,39 @@ async fn fetch_environment(base: &url::Url) -> Option<String> {
         .await
         .ok()?;
     let body: Value = response.json().await.ok()?;
-    body.get("environmentId")?.as_str().map(str::to_owned)
+    let environment_id = body.get("environmentId")?.as_str()?.to_owned();
+    let binary_protocol_version = body
+        .get("binaryProtocolVersion")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let quic = body
+        .get("quic")
+        .and_then(|v| serde_json::from_value::<conn_proto::QuicEndpointInfo>(v.clone()).ok());
+    Some(EnvironmentDiscovery {
+        environment_id,
+        binary_protocol_version,
+        quic,
+    })
+}
+
+fn should_try_binary_ws_v3(
+    preference: ProtocolPreference,
+    discovery: Option<&EnvironmentDiscovery>,
+) -> bool {
+    match preference {
+        ProtocolPreference::JsonWsV2 => false,
+        ProtocolPreference::BinaryWsV3 | ProtocolPreference::QuicThenBinaryWsV3 => true,
+        ProtocolPreference::Auto => match proto_v3_env_override() {
+            Some(explicit) => explicit,
+            None => discovery
+                .and_then(|d| d.binary_protocol_version)
+                .is_some_and(|v| v >= conn_proto::PROTOCOL_VERSION_V3),
+        },
+    }
+}
+
+fn is_protocol_upgrade_required(err: &WebSocketError) -> bool {
+    matches!(err, WebSocketError::InvalidStatusCode(426))
 }
 
 fn is_auth_rejection(err: &WebSocketError) -> bool {
@@ -637,13 +690,19 @@ pub(crate) async fn run(
             .lock()
             .ok()
             .and_then(|slot| slot.clone());
+        let mut discovery: Option<EnvironmentDiscovery> = None;
         if let Some(expected) = expected.as_deref() {
-            match fetch_environment(&state.config.http_base_url).await {
-                Some(found) if found == expected => {}
+            match fetch_environment_discovery(&state.config.http_base_url).await {
+                Some(found) if found.environment_id == expected => {
+                    discovery = Some(found);
+                }
                 Some(found) => {
-                    warn!("conn-client: {found} answers where {expected} was expected");
+                    warn!(
+                        "conn-client: {} answers where {expected} was expected",
+                        found.environment_id
+                    );
                     if let Ok(mut slot) = guards.mismatch.lock() {
-                        *slot = Some(found);
+                        *slot = Some(found.environment_id);
                     }
                     state.fail_all_calls(|| {
                         ClientError::Connection(IDENTITY_CHANGED_MESSAGE.to_owned())
@@ -684,47 +743,111 @@ pub(crate) async fn run(
             }
         };
 
-        let (ws_url, ws_request) = match build_ws_request(&state.config.http_base_url, &token) {
-            Ok(req) => req,
-            Err(err) => {
-                let msg = err.to_string();
-                state.fail_all_calls(|| ClientError::Connection(msg.clone()));
-                let _ = events_tx
-                    .send(ClientEvent::Status(ConnectionStatus::Failed(msg)))
-                    .await;
-                return;
+        let try_v3 = should_try_binary_ws_v3(guards.protocol, discovery.as_ref());
+        let mut connected: Option<(TransportKind, Result<WsStream, WebSocketError>)> = None;
+
+        if try_v3 {
+            match build_ws_v3_request(&state.config.http_base_url, &token) {
+                Ok((ws_url, ws_request)) => {
+                    let ws_options = yawc::Options::default()
+                        .with_max_payload_read(MAX_JOINED_MESSAGE_BYTES)
+                        .with_no_delay()
+                        .with_compression_level(yawc::CompressionLevel::none());
+                    let handshake = tokio::time::timeout(
+                        HANDSHAKE_TIMEOUT,
+                        yawc::WebSocket::connect(ws_url)
+                            .with_options(ws_options)
+                            .with_request(ws_request),
+                    );
+                    match handshake.await {
+                        Ok(Ok(ws_stream)) => {
+                            connected = Some((TransportKind::WebSocketBinaryV3, Ok(ws_stream)));
+                        }
+                        Ok(Err(err)) if is_protocol_upgrade_required(&err) => {
+                            debug!(
+                                "conn-client server does not support binary WS v3 (426); falling back to JSON WS v2"
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            connected = Some((TransportKind::WebSocketBinaryV3, Err(err)));
+                        }
+                        Err(_) => {
+                            debug!(
+                                "conn-client binary WS v3 handshake timed out after {HANDSHAKE_TIMEOUT:?}"
+                            );
+                            if state.closed
+                                || !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    state.fail_all_calls(|| ClientError::Connection(msg.clone()));
+                    let _ = events_tx
+                        .send(ClientEvent::Status(ConnectionStatus::Failed(msg)))
+                        .await;
+                    return;
+                }
+            }
+        }
+
+        let (active_kind, ws_result) = match connected {
+            Some(pair) => pair,
+            None => {
+                let (ws_url, ws_request) =
+                    match build_ws_request(&state.config.http_base_url, &token) {
+                        Ok(req) => req,
+                        Err(err) => {
+                            let msg = err.to_string();
+                            state.fail_all_calls(|| ClientError::Connection(msg.clone()));
+                            let _ = events_tx
+                                .send(ClientEvent::Status(ConnectionStatus::Failed(msg)))
+                                .await;
+                            return;
+                        }
+                    };
+                // Offers permessage-deflate; the server chooses the context settings.
+                // `with_no_delay` (TCP_NODELAY): every client frame is a small Ack or Request. With
+                // Nagle on, a `subscribeThread` sent right after an Ack waits for the server's delayed
+                // TCP ACK (up to ~200 ms on macOS) before it leaves the socket.
+                let ws_options = yawc::Options::default()
+                    .with_max_payload_read(MAX_JOINED_MESSAGE_BYTES)
+                    .with_utf8()
+                    .with_no_delay()
+                    .with_compression_level(yawc::CompressionLevel::fast())
+                    .with_compression_threshold(256);
+                let handshake = tokio::time::timeout(
+                    HANDSHAKE_TIMEOUT,
+                    yawc::WebSocket::connect(ws_url)
+                        .with_options(ws_options)
+                        .with_request(ws_request),
+                );
+                match handshake.await {
+                    Ok(result) => (TransportKind::WebSocketJsonV2, result),
+                    Err(_) => {
+                        debug!(
+                            "conn-client websocket handshake timed out after {HANDSHAKE_TIMEOUT:?}"
+                        );
+                        if state.closed || !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                }
             }
         };
 
-        // Offers permessage-deflate; the server chooses the context settings.
-        // `with_no_delay` (TCP_NODELAY): every client frame is a small Ack or Request. With
-        // Nagle on, a `subscribeThread` sent right after an Ack waits for the server's delayed
-        // TCP ACK (up to ~200 ms on macOS) before it leaves the socket.
-        let ws_options = yawc::Options::default()
-            .with_max_payload_read(MAX_JOINED_MESSAGE_BYTES)
-            .with_utf8()
-            .with_no_delay()
-            .with_compression_level(yawc::CompressionLevel::fast())
-            .with_compression_threshold(256);
-        let handshake = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
-            yawc::WebSocket::connect(ws_url)
-                .with_options(ws_options)
-                .with_request(ws_request),
-        );
-        let connected = match handshake.await {
-            Ok(result) => result,
-            Err(_) => {
-                debug!("conn-client websocket handshake timed out after {HANDSHAKE_TIMEOUT:?}");
-                if state.closed || !wait_backoff(&mut state, &mut cmd_rx, &events_tx).await {
-                    break;
-                }
-                continue;
-            }
-        };
-        match connected {
+        match ws_result {
             Ok(ws_stream) => {
                 state.backoff.reset();
+                guards
+                    .active_transport
+                    .store(transport_to_u8(active_kind), Ordering::Release);
                 if events_tx
                     .send(ClientEvent::Status(ConnectionStatus::Connected))
                     .await
@@ -733,8 +856,20 @@ pub(crate) async fn run(
                     break;
                 }
 
-                let session_result = run_session(&mut state, ws_stream, &mut cmd_rx, &events_tx);
-                let outcome = Box::pin(session_result).await;
+                let outcome = match active_kind {
+                    TransportKind::WebSocketBinaryV3 => {
+                        Box::pin(run_session_v3(
+                            &mut state,
+                            ws_stream,
+                            &mut cmd_rx,
+                            &events_tx,
+                        ))
+                        .await
+                    }
+                    TransportKind::WebSocketJsonV2 | TransportKind::QuicV3 => {
+                        Box::pin(run_session(&mut state, ws_stream, &mut cmd_rx, &events_tx)).await
+                    }
+                };
                 state.requeue_or_fail_in_flight_calls("connection closed");
                 state.clear_active_streams();
 
@@ -821,6 +956,18 @@ fn build_ws_request(
     bearer_token: &str,
 ) -> Result<(url::Url, yawc::HttpRequestBuilder), ClientError> {
     let ws_url = build_ws_url(http_base_url)?;
+    let auth_header = reqwest::header::HeaderValue::from_str(&format!("Bearer {bearer_token}"))
+        .map_err(|err| ClientError::Auth(format!("invalid bearer token header: {err}")))?;
+    let request =
+        yawc::HttpRequestBuilder::new().header(reqwest::header::AUTHORIZATION, auth_header);
+    Ok((ws_url, request))
+}
+
+fn build_ws_v3_request(
+    http_base_url: &url::Url,
+    bearer_token: &str,
+) -> Result<(url::Url, yawc::HttpRequestBuilder), ClientError> {
+    let ws_url = build_ws_v3_url(http_base_url)?;
     let auth_header = reqwest::header::HeaderValue::from_str(&format!("Bearer {bearer_token}"))
         .map_err(|err| ClientError::Auth(format!("invalid bearer token header: {err}")))?;
     let request =
@@ -1001,12 +1148,136 @@ async fn run_session(
     }
 }
 
+trait FrameSink {
+    fn send_client_frame(&mut self, frame: &FromClient)
+    -> impl Future<Output = Result<(), String>>;
+}
+
+impl<S> FrameSink for S
+where
+    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+{
+    async fn send_client_frame(&mut self, frame: &FromClient) -> Result<(), String> {
+        let text = encode_client_frame(frame)
+            .map_err(|err| format!("failed to serialize client frame: {err}"))?;
+        self.send(Frame::text(text))
+            .await
+            .map_err(|err| format!("ws send failed: {err}"))
+    }
+}
+
+struct WsV3Sink<S> {
+    inner: S,
+}
+
+impl<S> FrameSink for WsV3Sink<S>
+where
+    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+{
+    async fn send_client_frame(&mut self, frame: &FromClient) -> Result<(), String> {
+        let bytes = encode_client_frame_v3(frame)?;
+        self.inner
+            .send(Frame::binary(bytes))
+            .await
+            .map_err(|err| format!("ws v3 send failed: {err}"))
+    }
+}
+
+async fn run_session_v3(
+    state: &mut DriverState,
+    ws_stream: WsStream,
+    cmd_rx: &mut mpsc::UnboundedReceiver<Command>,
+    events_tx: &mpsc::Sender<ClientEvent>,
+) -> SessionOutcome {
+    let (ws_write, mut ws_read) = ws_stream.split();
+    let mut writer = WsV3Sink { inner: ws_write };
+
+    if let Err(err) = restore_subscriptions_and_pending(state, &mut writer).await {
+        return SessionOutcome::Disconnected(err);
+    }
+
+    let mut ping_interval = tokio::time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut missed_pongs: u8 = 0;
+
+    loop {
+        tokio::select! {
+            maybe_msg = ws_read.next() => {
+                match maybe_msg {
+                    Some(frame) if frame.opcode() == OpCode::Binary => {
+                        missed_pongs = 0;
+                        let started_at = std::time::Instant::now();
+                        let payload = frame.payload();
+                        let timing = MessageTiming {
+                            started_at,
+                            bytes: payload.len(),
+                        };
+                        let decoded = match decode_server_frame_v3(payload) {
+                            Ok(frame) => frame,
+                            Err(err) => {
+                                eprintln!("conn-client failed to decode v3 server frame: {err}");
+                                warn!("conn-client failed to decode v3 server frame: {err}");
+                                continue;
+                            }
+                        };
+                        if let Err(outcome) = handle_incoming_frame(
+                            state,
+                            decoded,
+                            &mut writer,
+                            events_tx,
+                            &mut missed_pongs,
+                            timing,
+                        ).await {
+                            return outcome;
+                        }
+                    }
+                    Some(frame) if frame.opcode() == OpCode::Close => {
+                        return SessionOutcome::Disconnected("server closed websocket".to_owned());
+                    }
+                    None => {
+                        return SessionOutcome::Disconnected("websocket closed or failed".to_owned());
+                    }
+                    Some(_) => {}
+                }
+            }
+            _ = ping_interval.tick() => {
+                if missed_pongs >= MAX_MISSED_PONGS {
+                    return SessionOutcome::Disconnected("missed 2 keepalive pongs".to_owned());
+                }
+                missed_pongs = missed_pongs.saturating_add(1);
+                if let Err(err) = send_client_frame(&mut writer, &FromClient::Ping).await {
+                    return SessionOutcome::Disconnected(err);
+                }
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                match maybe_cmd {
+                    Some(Command::Close) | None => {
+                        state.closed = true;
+                        let _ = send_client_frame(&mut writer, &FromClient::Eof).await;
+                        let _ = writer.inner.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
+                        return SessionOutcome::Closed;
+                    }
+                    Some(Command::Reconnect) => {
+                        let _ = writer.inner.send(Frame::close(yawc::close::CloseCode::Normal, "")).await;
+                        return SessionOutcome::ReconnectNow;
+                    }
+                    Some(cmd) => {
+                        if let Err(err) = handle_online_command(state, cmd, &mut writer).await {
+                            return SessionOutcome::Disconnected(err);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn restore_subscriptions_and_pending<S>(
     state: &mut DriverState,
     ws_write: &mut S,
 ) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     // Calls first: the server reads its store one request at a time, so a send queued while the
     // server was away must not wait behind every resubscribed stream's replay.
@@ -1057,7 +1328,7 @@ async fn handle_online_command<S>(
     ws_write: &mut S,
 ) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     match cmd {
         Command::SubscribeShell {
@@ -1217,7 +1488,7 @@ where
 
 async fn send_shell_subscribe<S>(state: &mut DriverState, ws_write: &mut S) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     let input = OrchestrationV2SubscribeShellInput {
         after_sequence: state.shell_after_sequence,
@@ -1245,7 +1516,7 @@ async fn send_server_config_subscribe<S>(
     ws_write: &mut S,
 ) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     let input = SubscribeServerConfigPayload {
         environment_themes: None,
@@ -1270,7 +1541,7 @@ where
 /// recency: the open thread at once, background threads as opening slots free.
 async fn admit_threads<S>(state: &mut DriverState, ws_write: &mut S) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     for thread_id in state.thread_ids_by_recency() {
         let waiting = state
@@ -1290,7 +1561,7 @@ async fn send_thread_subscribe<S>(
     ws_write: &mut S,
 ) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     let store_owned = state
         .thread_subs
@@ -1368,7 +1639,7 @@ async fn send_panel_requests_subscribe<S>(
     ws_write: &mut S,
 ) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     let Some(input) = &state.panel_subscription else {
         return Ok(());
@@ -1389,7 +1660,7 @@ async fn send_annotations_subscribe<S>(
     ws_write: &mut S,
 ) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     let input = AnnotationProjectInput {
         project_id: project_id.to_owned(),
@@ -1413,7 +1684,7 @@ async fn send_unary_call<S>(
     ws_write: &mut S,
 ) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     // The caller stopped waiting: nothing would read the answer.
     if call.reply.is_closed() {
@@ -1440,7 +1711,7 @@ async fn send_generic_stream<S>(
     ws_write: &mut S,
 ) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     let request_id = state.alloc_request_id();
     state
@@ -1459,7 +1730,7 @@ async fn send_request<S>(
     payload: Value,
 ) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     let frame = FromClient::Request(Request {
         id,
@@ -1477,14 +1748,9 @@ where
 
 async fn send_client_frame<S>(ws_write: &mut S, frame: &FromClient) -> Result<(), String>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
-    let text = encode_client_frame(frame)
-        .map_err(|err| format!("failed to serialize client frame: {err}"))?;
-    ws_write
-        .send(Frame::text(text))
-        .await
-        .map_err(|err| format!("ws send failed: {err}"))
+    ws_write.send_client_frame(frame).await
 }
 
 /// When a whole server message started arriving and how big it was (`CONN_GPUI_PERF_LOG`).
@@ -1503,11 +1769,43 @@ async fn handle_incoming_frame<S>(
     timing: MessageTiming,
 ) -> Result<(), SessionOutcome>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     match frame {
         IncomingServerFrame::Chunk { request_id, values } => {
             handle_chunk_raw(state, request_id, values, ws_write, events_tx, timing).await?;
+        }
+        IncomingServerFrame::Live { request_id, item } => {
+            send_client_frame(
+                ws_write,
+                &FromClient::Ack {
+                    request_id: request_id.clone(),
+                },
+            )
+            .await
+            .map_err(SessionOutcome::Disconnected)?;
+            if let Some(ActiveStream::Thread {
+                thread_id,
+                generation,
+            }) = state.in_flight_streams.get(&request_id)
+            {
+                let thread_id = thread_id.clone();
+                let generation = *generation;
+                if events_tx
+                    .send(ClientEvent::Thread {
+                        thread_id,
+                        item,
+                        generation,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return Err(SessionOutcome::Closed);
+                }
+            }
+        }
+        IncomingServerFrame::V3Chunk { request_id, items } => {
+            handle_v3_chunk(state, request_id, items, ws_write, events_tx, timing).await?;
         }
         IncomingServerFrame::Other(FromServer::Pong) => {
             *missed_pongs = 0;
@@ -1559,6 +1857,67 @@ where
     Ok(())
 }
 
+async fn handle_v3_chunk<S>(
+    state: &mut DriverState,
+    request_id: RequestId,
+    items: Vec<conn_proto::StreamChunkItem>,
+    ws_write: &mut S,
+    events_tx: &mpsc::Sender<ClientEvent>,
+    timing: MessageTiming,
+) -> Result<(), SessionOutcome>
+where
+    S: FrameSink,
+{
+    send_client_frame(
+        ws_write,
+        &FromClient::Ack {
+            request_id: request_id.clone(),
+        },
+    )
+    .await
+    .map_err(SessionOutcome::Disconnected)?;
+
+    let mut json_values = Vec::new();
+    for item in items {
+        match item {
+            conn_proto::StreamChunkItem::Live(live) => {
+                if let Some(thread_item) = live_frame_to_thread_item(live)
+                    && let Some(ActiveStream::Thread {
+                        thread_id,
+                        generation,
+                    }) = state.in_flight_streams.get(&request_id)
+                {
+                    let thread_id = thread_id.clone();
+                    let generation = *generation;
+                    if events_tx
+                        .send(ClientEvent::Thread {
+                            thread_id,
+                            item: thread_item,
+                            generation,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return Err(SessionOutcome::Closed);
+                    }
+                }
+            }
+            conn_proto::StreamChunkItem::JsonBytes(bytes) => {
+                if let Ok(text) = String::from_utf8(bytes)
+                    && let Ok(raw) = RawValue::from_string(text)
+                {
+                    json_values.push(raw);
+                }
+            }
+            conn_proto::StreamChunkItem::Snapshot(_) | conn_proto::StreamChunkItem::Turns(_) => {}
+        }
+    }
+    if !json_values.is_empty() {
+        dispatch_chunk_values(state, request_id, json_values, ws_write, events_tx, timing).await?;
+    }
+    Ok(())
+}
+
 async fn handle_chunk_raw<S>(
     state: &mut DriverState,
     request_id: RequestId,
@@ -1568,7 +1927,7 @@ async fn handle_chunk_raw<S>(
     timing: MessageTiming,
 ) -> Result<(), SessionOutcome>
 where
-    S: futures::Sink<Frame, Error = WebSocketError> + Unpin,
+    S: FrameSink,
 {
     // Always acknowledge chunks immediately so server streams never stall.
     send_client_frame(
@@ -1580,6 +1939,20 @@ where
     .await
     .map_err(SessionOutcome::Disconnected)?;
 
+    dispatch_chunk_values(state, request_id, values, ws_write, events_tx, timing).await
+}
+
+async fn dispatch_chunk_values<S>(
+    state: &mut DriverState,
+    request_id: RequestId,
+    values: Vec<Box<RawValue>>,
+    ws_write: &mut S,
+    events_tx: &mpsc::Sender<ClientEvent>,
+    timing: MessageTiming,
+) -> Result<(), SessionOutcome>
+where
+    S: FrameSink,
+{
     let mut drop_generic_stream: Option<StreamId> = None;
 
     match state.in_flight_streams.get(&request_id) {

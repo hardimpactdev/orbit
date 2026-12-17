@@ -203,6 +203,8 @@ export const RUN_KNOBS = [
   "AGENT_SLICE_MAX",
   // Track 1 performance A/B benchmark toggles (WarmPool, DirtyWatch, UDS MCP bridge).
   "CONN_WARM_POOL", "CONN_WARM_POOL_IDLE_MS", "CONN_DIRTY_WATCH", "CONN_MCP_UDS",
+  // Track 2A wire & transport toggles (binary WS v3, QUIC).
+  "CONN_PROTO_V3",
 ];
 
 /** What the cargo runner sets itself, whatever the shell has. */
