@@ -423,11 +423,10 @@ async fn upward_scroll_across_merged_workgroup_page_boundaries_never_thrashes(
             app.select_thread(THREAD, cx);
         });
     });
-    cx.condition(&app, |app, _| {
+    wait_until(cx, &app, "initial thread entries to load", |app, _| {
         app.selected_timeline()
             .is_some_and(|t| !t.entries.is_empty())
-    })
-    .await;
+    });
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.render_frame(cx);
