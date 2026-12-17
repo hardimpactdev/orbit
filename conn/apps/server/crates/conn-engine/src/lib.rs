@@ -230,6 +230,14 @@ pub trait EngineHost: Send + Sync {
         true
     }
 
+    /// The provider listing (`ServerConfig.providers` entries, as `orchestrator_capabilities`
+    /// reads them) that the engine's selection admission checks a new command against. `None`,
+    /// the default, has the engine read its own provider instances'
+    /// (`Provider::server_provider_entry`), the same set the server lists.
+    fn provider_listing(&self) -> Option<Vec<Value>> {
+        None
+    }
+
     /// Whether a queued run may start on `instance_id`, by T3's queue rule
     /// (`startNextQueuedRun`): only an explicit project override or a machine entry disables
     /// it. Default: the dispatch rule.

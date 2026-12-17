@@ -1495,6 +1495,20 @@ impl Inner {
         }
     }
 
+    /// The provider listing the selection admission reads: the host's, else this engine's own
+    /// instances' entries, as the server lists them.
+    fn provider_listing(&self) -> Vec<Value> {
+        if let Some(listing) = self.host.as_ref().and_then(|host| host.provider_listing()) {
+            return listing;
+        }
+        let checked_at = conn_support::time::iso_from_ms(conn_support::time::now_ms());
+        self.providers
+            .snapshot()
+            .iter()
+            .filter_map(|provider| provider.server_provider_entry(&checked_at))
+            .collect()
+    }
+
     /// `ProviderSwitchService.plan` for a model change on the thread's instance: the provider
     /// classifies it (`planSelectionTransition`) against its live session's capabilities.
     /// Without a session row the change applies at the next turn, as in T3. The plan travels
@@ -1773,6 +1787,9 @@ impl Inner {
             ));
         };
         let host = self.host.clone();
+        // The listing the selection admission reads, taken once per command that can carry
+        // a selection.
+        let listing = commands::names_selection(&command).then(|| self.provider_listing());
         self.ensure_effect_worker();
         #[cfg(test)]
         let inner = self.clone();
@@ -1830,6 +1847,15 @@ impl Inner {
                             "Provider instance \"{instance}\" is disabled for project {}.",
                             project.unwrap_or_default()
                         )));
+                    }
+                    // The provider admission hook (Phase 2E-4): the selection this command
+                    // starts work with or saves must be one the listing allows now. Not
+                    // recorded, so a corrected retry under the same id goes through.
+                    if let Some(listing) = &listing
+                        && let Err(error) = commands::admit_selection(&tx, &command, listing)
+                    {
+                        tx.rollback();
+                        return Err(error);
                     }
                     match handler(&mut tx, command) {
                         Ok(effects) => {
@@ -2297,6 +2323,10 @@ impl Inner {
                 .as_str()
                 .map(str::to_owned),
         );
+        // The launch's selection passes the same admission as its `thread.create` will, before
+        // a worktree is made for it.
+        let listing = self.provider_listing();
+        let selection = input["modelSelection"].clone();
         let disabled = self
             .db(move |store| -> Result<Option<String>, String> {
                 let accepted = store.receipt(&ids.0)?.is_some()
@@ -2321,6 +2351,11 @@ impl Inner {
                             "Provider instance \"{instance}\" is disabled for project {project}."
                         ))
                     }
+                    (false, ..) if selection.is_object() => commands::check_selection(
+                        &listing,
+                        &commands::normalize_model_selection(&selection),
+                    )
+                    .err(),
                     _ => None,
                 })
             })

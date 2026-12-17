@@ -429,6 +429,48 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## One provider admission check in the engine (Phase 2E-4, 2026-12-17)
+
+Station checks a command's model selection once, in `conn-engine`'s dispatch, before the
+command writes anything. `commands::admit_selection` runs in the command's own transaction,
+after the receipt check and the instance check (`provider_instance_enabled`) and before the
+handler. It covers thread create (and its first message's selection), `provider.switch`,
+`thread.model-selection.set` with or without a session, a message that carries a selection,
+and an idle thread's first run (a message without a selection on a thread with no run checks
+the thread's saved selection). A worktree launch runs the same check
+(`commands::check_selection`) before it makes the worktree.
+
+Codex's rule lives in the engine now. An explicit `reasoningEffort` must be one that the
+selected model lists in the current provider listing. The listing is `ServerConfig.providers`,
+the same one `orchestrator_capabilities` reads. MCP's object-form options are normalized
+first (`40c09888`). An omitted or blank effort keeps the model's default. An instance, model
+or effort select that the listing does not show is left to the instance check and the
+provider, as before. A refusal is one line of at most 512 bytes. It names the instance, the
+model, the refused value and the allowed choices, and never the prompt. It is not recorded,
+so the same command ID can be retried after a fix. It leaves no thread row, worktree,
+session, message or run, and nothing reaches the provider. An accepted command replays its
+receipt even after the listing changes. A new command is checked against the current listing.
+
+`EngineHost::provider_listing` is new and returns `None` by default. With `None`, the engine
+reads its own provider instances (`Provider::server_provider_entry`). That is the server's
+shared `ProviderSet`, so `conn-server`'s host needs no change, and the `conn-mcp` and
+`conn-server` fixtures compile unchanged. Their fake providers list nothing, so the check
+does nothing there. MCP's own checks in `tools/threads.rs` and `tools/manage.rs` still run
+first. They go in 2E-23. Claude moves here in 2E-21, ACP providers in 2E-22. The
+`folder_launch` switch stays off.
+
+Proof (synthetic, no model): `engine_tests::codex_selection` (11 tests). They cover the six
+paths, explicit, omitted and object-form efforts, a custom instance ID, a capability change
+after the selection, replay of accepted receipts after the change, no provider work and no
+leftover records on refusal, and the bound on the refusal text. They also cover the removed
+instance case. A thread is launched idle on custom instance A. A is then removed and its
+admission revoked. The repeated first queued send is refused, naming A and the project. The
+thread is then set to B, the identical send completes one run on B, and its replay returns
+the same IDs. A control keeps A admitted but unlisted. With `engine.rs` at its base
+revision (hook not wired), 7 of the 11 tests fail with "expected a refusal". The four
+controls pass both ways: the bound, the removed instance, the admitted control and the
+unlisted case. Installed checks stay in 2Z and 2Z-2.
+
 ## Launch in an existing folder (Phase 2G-3, 2026-12-17)
 
 A thread can now start in a folder that already exists. `orchestration.launchThread` and the
