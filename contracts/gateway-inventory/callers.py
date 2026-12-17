@@ -157,6 +157,49 @@ def code_lines(text: str, rel: str, test_file: bool | None = None) -> list[tuple
     return out
 
 
+def strip_block_comments(text: str) -> str:
+    """Rust `/* … */` comments blanked, wherever they start, keeping line breaks and strings.
+
+    A string literal (`"…"`, with `\\` escapes) and a char literal (`'"'`) are copied as they are,
+    so `"a/*b"` stays code. Used where a commented-out call must not count as one.
+    """
+    out: list[str] = []
+    i, n, depth = 0, len(text), 0
+    while i < n:
+        c = text[i]
+        if depth:
+            if text.startswith("*/", i):
+                depth -= 1
+                i += 2
+                out.append("  ")
+            elif text.startswith("/*", i):
+                depth += 1
+                i += 2
+                out.append("  ")
+            else:
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+            continue
+        if text.startswith("/*", i):
+            depth, i = 1, i + 2
+            out.append("  ")
+            continue
+        if c == "'" and i + 2 < n and text[i + 2] == "'":
+            out.append(text[i:i + 3])
+            i += 3
+            continue
+        if c == '"':
+            j = i + 1
+            while j < n and text[j] != '"':
+                j += 2 if text[j] == "\\" else 1
+            out.append(text[i:j + 1])
+            i = j + 1
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def strip_trailing_comment(line: str, shell: bool) -> str:
     marker = " #" if shell else "//"
     cut, pos = len(line), 0
@@ -690,6 +733,7 @@ def inventory(root: Path, document: dict) -> tuple[list[dict], list[dict], list[
             "source": f"{row['file']}:{lines[0]}" if lines else row["file"],
             "kind": site["kind"], "status": row["status"], "scope": row.get("scope", "hub"),
             "contract_owner": row["owner"], "fixture": row.get("fixture"), "note": row.get("note"),
+            "sites": len(matches),
         }
         if row["status"] in CALL_STATUSES and not row.get("calls") and \
                 (site["method"] not in METHODS or any(sites[i].get("dynamic") for i in matches)):
@@ -877,7 +921,7 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
         for number, code, in_test in code_lines(text, site["file"]):
             if not in_test:
                 shipped[number - 1] = code
-        text = "\n".join(shipped)
+        text = strip_block_comments("\n".join(shipped))
         spans: list[tuple[int, int]] = []
         used: list[str] = []
         for name in [site["fn"]] + via:
@@ -1063,9 +1107,11 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
     for key, group in groups.items():
         r = group[0]
         label = call_keys.get(key)
-        if (label or key in excluded) and len(group) > site_limits.get(key, 1):
+        # Count source sites, not records: one row can cover several sites (`count`).
+        found = sum(x.get("sites", 1) for x in group)
+        if (label or key in excluded) and found > site_limits.get(key, 1):
             problems.append(f"Commander call {r['method']} {r['path']} ({r['client']}) has "
-                            f"{len(group)} sites in {key[3]}; its entry names "
+                            f"{found} sites in {key[3]}; its entry names "
                             f"{site_limits.get(key, 1)}: "
                             + ", ".join(x["source"] for x in group))
         row = {"request": None, "call": r["client"], "method": r["method"], "path": r["path"],

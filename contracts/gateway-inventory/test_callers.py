@@ -373,7 +373,10 @@ class Regressions(Mutations):
                   "        let _again = GatewayRequest::get(\"/panels\");")
         self.assertEqual(problems(self.tmp), [
             f"{PANELS} has 2 gateway-request sites GET /api/v1/conn/panels (lines 201, 202), "
-            "its row names 1: document the new one"])
+            "its row names 1: document the new one",
+            # The Commander decision names one site too.
+            "Commander call GET /api/v1/conn/panels (conn-orbit) has 2 sites in "
+            f"{PANELS}; its entry names 1: {PANELS}:201"])
 
     def test_a_swift_component_chain_and_a_late_http_method(self):
         self.edit(PUSH, "    // MARK: - Gateway calls",
@@ -543,6 +546,36 @@ class CommanderReal(unittest.TestCase):
         code, out = run("check")
         self.assertEqual(code, 0, out)
         self.assertEqual(json.loads(out.removeprefix("callers: "))["commander"], COUNTS)
+
+
+# Orbit document 245 (version 897): its ten historical /api/v1/conn gaps, as the migration lead
+# read them from the document.
+DOC_245 = [("POST", "/api/v1/conn/managed/realtime"), ("POST", "/api/v1/conn/managed/authority"),
+           ("POST", "/api/v1/conn/managed/introspect"), ("POST", "/api/v1/conn/managed/ack"),
+           ("POST", "/api/v1/conn/environments/{environment}/pairings"),
+           ("GET", "/api/v1/conn/environments/{environment}/pairings/{pairing}"),
+           ("POST", "/api/v1/conn/environments/{environment}/threads"),
+           ("POST", "/api/v1/conn/managed/attention"), ("PUT", "/api/v1/conn/me/push-device"),
+           ("DELETE", "/api/v1/conn/me/push-device/{device_id}")]
+
+
+class Document245(unittest.TestCase):
+    """The guard's baseline against document 245: its ten gaps are Station's and 2D-4's, and the
+    only baseline entry 245 does not name is the test-only Commander panels call."""
+
+    def test_the_baseline_equals_245_plus_the_panels_call(self):
+        data = callers.load(ROOT)
+        baseline = {(e["method"], callers.shape(e["path"])): e for e in data["unsupported"]}
+        doc = {(m, callers.shape(p)) for m, p in DOC_245}
+        self.assertEqual(len(doc), 10)
+        self.assertEqual(sorted(set(baseline) - doc), [("GET", "/api/v1/conn/panels")])
+        self.assertEqual(sorted(doc - set(baseline)), [])
+        owners = {baseline[k]["caller"] for k in doc}
+        self.assertEqual(owners, {"conn-server managed target", "conn-server orbit_link",
+                                  "conn-server thread_push", "iPhone PushRegistration"})
+        excluded = {(e["method"], callers.shape(e["path"])) for e in data["commander"]["excluded"]}
+        self.assertEqual(excluded, {("PUT", "/api/v1/conn/me/push-device"),
+                                    ("DELETE", "/api/v1/conn/me/push-device/{}")})
 
 
 class Commander(Mutations):
@@ -727,6 +760,37 @@ class Commander(Mutations):
             "commander decision conn-project-list: fn conn_projects_including_unavailable in "
             f"{THREAD_START} makes no shipped supported call GET /api/v1/instances"])
 
+    def test_an_inline_block_commented_via_call_fails(self):
+        path = self.tmp / THREAD_START
+        text = path.read_text()
+        old = "            self.instances(None),\n"
+        self.assertEqual(text.count(old), 1)
+        path.write_text(text.replace(
+            old, "            async { Ok(Vec::new()) }, /* self.instances(None), */\n"))
+        self.assertEqual(problems(self.tmp), [
+            "commander decision conn-project-list: fn conn_projects_including_unavailable does "
+            "not call its via helper instances",
+            "commander decision conn-project-list: fn conn_projects_including_unavailable in "
+            f"{THREAD_START} makes no shipped supported call GET /api/v1/instances"])
+
+    def test_a_comment_marker_inside_a_string_keeps_the_call(self):
+        path = self.tmp / THREAD_START
+        text = path.read_text()
+        old = "            self.instances(None),\n"
+        path.write_text(text.replace(
+            old, '            { let _glob = "src/*/x"; let _q = \'"\'; self.instances(None) },\n'))
+        self.assertEqual(problems(self.tmp), [])
+
+    def test_block_comments_are_blanked_outside_strings_only(self):
+        strip = callers.strip_block_comments
+        comment = "/* self.instances(None), */"
+        self.assertEqual(strip(f"a, {comment}\nb"), "a, " + " " * len(comment) + "\nb")
+        self.assertEqual(strip('let s = "a/*b"; f()'), 'let s = "a/*b"; f()')
+        self.assertEqual(strip('let s = "q\\"/*"; f()'), 'let s = "q\\"/*"; f()')
+        self.assertEqual(strip("x(/* a\nb */ 1)"), "x(    \n     1)")
+        nested = "/* a /* nested */ still */"
+        self.assertEqual(strip(nested + " f()"), " " * len(nested) + " f()")
+
     def test_a_missing_call_site_is_reported_not_raised(self):
         def change(block):
             del self.decision(block, "conn-task-show")["call_site"]
@@ -764,13 +828,40 @@ class Commander(Mutations):
         self.assertEqual(problems(self.tmp), [
             f"unclassified Commander call: GET /api/v1/conn/panels (conn-orbit) at {CLIENT}:{line}"])
 
-    def test_a_second_site_of_a_decided_call_needs_its_count(self):
-        def change(block):
-            next(d for d in block["decisions"] if d.get("call") == "conn-orbit")["sites"] = 0
-        self.block(change)
+    def test_two_real_sites_under_one_row_need_a_decision_for_two(self):
+        # One row (count 2) and a baseline entry (sites 2) admit both sites; a decision for one
+        # site must not cover the second.
+        path = self.tmp / TOOLBAR
+        text = path.read_text()
+        path.write_text(text + '\npub fn widgets() -> (&\'static str, &\'static str) {\n'
+                        '    ("GET", "/api/v1/conn/widgets")\n}\n'
+                        '\npub fn more_widgets() -> (&\'static str, &\'static str) {\n'
+                        '    ("GET", "/api/v1/conn/widgets")\n}\n')
+        first = text.count("\n") + 3
+        data = json.loads((self.tmp / callers.DATA).read_text())
+        data["rows"].append({
+            "consumer": "Desktop web toolbar", "file": TOOLBAR, "owner": "none: not served",
+            "site": {"kind": "literal", "method": "GET", "shape": "/api/v1/conn/widgets",
+                     "count": 2},
+            "status": "retirement-candidate",
+            "retirement": {"owner": "Desktop", "decision": "a reviewer's note",
+                           "reason": "a new call the Gateway does not serve, with an owner"}})
+        data["unsupported"].append({
+            "caller": "Desktop web toolbar", "file": TOOLBAR, "method": "GET",
+            "path": "/api/v1/conn/widgets", "status": "retirement-candidate", "sites": 2,
+            "why": "an invented call for the test"})
+        decision = {"call": "Desktop web toolbar", "method": "GET", "path": "/api/v1/conn/widgets",
+                    "decision": "removal", "file": TOOLBAR, "status": "retirement-candidate",
+                    "sites": 1, "owner": "Desktop", "adopted": False, "decide": "Nick",
+                    "impact": "an invented call for the test"}
+        data["commander"]["decisions"].append(decision)
+        (self.tmp / callers.DATA).write_text(json.dumps(data))
         self.assertEqual(problems(self.tmp), [
-            "Commander call GET /api/v1/conn/panels (conn-orbit) has 1 sites in "
-            f"{PANELS}; its entry names 0: {PANELS}:201"])
+            "Commander call GET /api/v1/conn/widgets (Desktop web toolbar) has 2 sites in "
+            f"{TOOLBAR}; its entry names 1: {TOOLBAR}:{first}"])
+        decision["sites"] = 2
+        (self.tmp / callers.DATA).write_text(json.dumps(data))
+        self.assertEqual(problems(self.tmp), [])
 
     def test_a_via_helper_must_be_named_and_called(self):
         def drop(block):

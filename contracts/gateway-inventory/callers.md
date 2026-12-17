@@ -101,11 +101,11 @@ The release 2214 list of 46 ids is history, not coverage. This file uses it to n
 
 Commander is Conn Desktop, the iPhone app and the shared core they use (`conn-orbit`, `conn-ffi`). Station is Conn Server. The `commander` block in `callers.json` decides each request that Commander makes or made and that `docs/openapi.json` does not serve (Orbit plan 227, Phase 2D-5). It adds no route and changes no client.
 
-A request is either a live gap call (a status in `GAP_STATUSES`) from a client in `commander.clients`, or a release 2214 id that `operations.txt` marks `unsupported`. A live call is matched by client, method, path shape, file and status. A decision or an exclusion for one live call names `file`, `status` and the number of `sites`. A new file, a new status or an extra site is therefore a new, unclassified call. Each request ends in exactly one state:
+A request is either a live gap call (a status in `GAP_STATUSES`) from a client in `commander.clients`, or a release 2214 id that `operations.txt` marks `unsupported`. A live call is matched by client, method, path shape, file and status. A decision or an exclusion for one live call names `file`, `status` and the number of `sites`. The check counts real source sites, so one row whose `count` covers two sites still needs `sites: 2`. A new file, a new status or an extra site is therefore a new, unclassified call. Each request ends in exactly one state:
 
 | State | Meaning | What the check requires |
 | --- | --- | --- |
-| `replaced` | Served operations now do the work | Each `with` operation is served under that operationId, method and path. Each one is a shipped `supported` call inside the `call_site` `fn`, or inside a helper in the same file that `fn` calls and that `via` names. The function and the helper call are looked up in shipped code with comments removed, never in tests. `equivalence` says what the derivation does. The request itself is not served. |
+| `replaced` | Served operations now do the work | Each `with` operation is served under that operationId, method and path. Each one is a shipped `supported` call inside the `call_site` `fn`, or inside a helper in the same file that `fn` calls and that `via` names. The function and the helper call are looked up in shipped code, never in tests, with `//` and `/* … */` comments removed (string and char literals are kept). `equivalence` says what the derivation does. The request itself is not served. |
 | `replaced` with `lost` | As above, but fields or behavior are gone | `lost` names `what`, `owner` and `impact`. It stays `adopted: false` with `decide: "Nick"`, because the lost part is a removal. |
 | `removal` | No served operation does the work | `owner` and `impact`, `adopted: false`, `decide: "Nick"`. `partial` may name served operations that keep part of it. |
 | `excluded` | Another slice owns it | Only the iPhone push-device pair, owner `2D-4`. |
@@ -124,7 +124,7 @@ At this tree, `commander` lists 33 requests and exits 0: 0 unresolved, 7 replace
 | Request | Served replacement | Call site | Lost (Nick decides) |
 | --- | --- | --- | --- |
 | `GET /conn/tasks` (`conn-task-list`) | `task-list` `GET /api/v1/tasks` | `conn-orbit/src/client.rs` `list_page` | `last_activity_at`: the iPhone row's elapsed time falls back to `updated_at`. `pull_request.state`: a merged or closed pull request shows as open on the iPhone and in the Desktop tasks panel. |
-| `GET /conn/tasks/{task}` (`conn-task-show`) | `task-show` `GET /api/v1/tasks/{task}` | `client.rs` `get_task` | `metrics` and linked agents: the iPhone task detail and running timers lose them. `task-agent-list` is served, but no client calls it. `pull_request.state`: a merged or closed pull request shows as open. |
+| `GET /conn/tasks/{task}` (`conn-task-show`) | `task-show` `GET /api/v1/tasks/{task}` | `client.rs` `get_task` | `metrics` and linked agents: the iPhone task detail and running timers lose them. `task-agent-list` is served, but no client calls it. Subtask `attention` (`subtask_view` sends none): with neither it nor a linked agent, a subtask waiting for input can show as In progress instead of Needs input, on the iPhone and in the Desktop tasks panel. `pull_request.state`: a merged or closed pull request shows as open. |
 | `GET /conn/projects` (`conn-project-list`) | `project-list` and `instance-list` | `thread_start.rs` `conn_projects_including_unavailable`, via `instances` | Readiness checks, `node_id`, domain suffix and the reason a Project cannot start |
 | `POST /conn/projects/{project}/instances` (`conn-instance-create`) | `instance-create` `POST /api/v1/instances` | `thread_start.rs` `create_thread_instance` | A new branch from another base (refused with `instance.branch_base_unsupported`) and the result's pairing |
 | `GET /conn/environments` (`conn-environment-list`) | `node-list`, `instance-list` and `project-list` | `fleet.rs` `list_fleet` | `registered_at`, `server_version` and the registered versus `session_expired` status: every target reads as registered. Also registrations that are neither a Node nor an Instance. The one shipped caller, the Desktop toolbar, uses only the Instance link. |
@@ -152,7 +152,17 @@ Doc comments in `conn-orbit`, `conn-ffi` and the generated `conn_ffi.swift` stil
 
 ### Station, 2D-4 and document 245
 
-The 11-entry `unsupported` baseline from the production caller guard (#192) holds 8 Station calls, the 2D-4 push pair and one Commander call, `GET /api/v1/conn/panels`. Orbit document 245 lists ten `/api/v1/conn` gaps: managed access, pairing, title and attention uploads, and phone push. Mapped onto the baseline, they are the 8 Station calls and the push pair. The only Commander gap that is not in 245 is the test-only panels call. Every request that 245 names has its owner elsewhere. This mapping is inferred from the plan's summary of 245: this tree holds only the reference "Orbit decisions 221/245", and the document itself was not read here.
+The 11-entry `unsupported` baseline from the production caller guard (#192) holds 8 Station calls, the 2D-4 push pair and one Commander call, `GET /api/v1/conn/panels`.
+
+Orbit document 245 (version 897) lists ten historical `/api/v1/conn` gaps:
+
+- `POST managed/realtime`, `managed/authority`, `managed/introspect` and `managed/ack`;
+- `POST environments/{environment}/pairings` and `GET environments/{environment}/pairings/{pairing}`;
+- `POST environments/{environment}/threads`;
+- `POST managed/attention`;
+- `PUT me/push-device` and `DELETE me/push-device/{device_id}`.
+
+The migration lead read this list from the document and relayed it here. Compared by method and path shape, it equals the 8 Station calls and the 2D-4 push pair. The only baseline entry that is not in 245 is the test-only Commander call `GET /api/v1/conn/panels`. Every request that 245 names has an owner elsewhere. `test_callers.py` pins this comparison.
 
 Of release 2214's 30 unsupported ids, 7 are GAP ids (Station), 6 more are Station's with no caller (environment cleanup and renew, managed broadcasting auth and tokens, pairing list and revoke), and 17 are decided above.
 
