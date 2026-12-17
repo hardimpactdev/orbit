@@ -1,0 +1,49 @@
+flowchart BT
+  subgraph clients["Clients"]
+    web[Web app] & desktop[Desktop app] & cli[CLI]
+  end
+  subgraph edge["Edge"]
+    cdn[CDN] --> lb[Load balancer]
+    waf[WAF] --> lb
+  end
+  subgraph core["Core services"]
+    subgraph api["API tier"]
+      gw[API gateway] --> authsvc[Auth service]
+      gw --> orders[Orders service]
+      gw --> search[Search service]
+      gw --> notif[Notification service]
+    end
+    subgraph workers["Workers"]
+      subgraph async["Async"]
+        q[[Job queue]] --> w1[Email worker]
+        q --> w2[Thumbnail worker]
+        q --> w3[Billing worker]
+      end
+      cron[Cron scheduler] --> q
+    end
+  end
+  subgraph data["Data"]
+    pg[(Postgres primary)] --> replica[(Read replica)]
+    redis[(Redis)]
+    es[(Elasticsearch)]
+    s3[(Object store)]
+  end
+  web --> cdn
+  desktop --> lb
+  cli --> waf
+  lb --> gw
+  authsvc --> redis
+  authsvc --> pg
+  orders --> pg
+  orders --> q
+  search --> es
+  notif --> q
+  w1 --> notif
+  w2 --> s3
+  w3 --> pg
+  w3 --> orders
+  replica --> search
+  workers --> data
+  api --> redis
+  edge --> core
+  orders --> orders

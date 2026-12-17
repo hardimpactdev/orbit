@@ -16,14 +16,27 @@ const count = (svg, needle) => svg.split(needle).length - 1;
 
 test('committed assets match the sources and checks never repair bad copies', (t) => {
   assert.deepEqual(checkTargets(), []);
+  assert.equal(api.parseFlowchart, undefined);
+  assert.equal(api.renderFlowchartSvg, undefined);
+  assert.equal(api.FLOWCHART_LIMITS, undefined);
   const dir = mkdtempSync(join(tmpdir(), 'sequence-diagram-'));
   t.after(() => rmSync(dir, { recursive: true }));
   mkdirSync(join(dir, 'docs'));
+  mkdirSync(join(dir, 'tools/sequence-diagram/dist'), { recursive: true });
   const css = join(dir, 'docs/flow.css');
+  const distJs = join(dir, 'tools/sequence-diagram/dist/diagram.js');
   writeFileSync(css, 'stale');
-  assert.deepEqual(checkTargets(dir), ['docs/sequence-diagram.js is missing', 'docs/flow.css is stale']);
+  writeFileSync(distJs, 'stale');
+  assert.deepEqual(checkTargets(dir), [
+    'docs/sequence-diagram.js is missing',
+    'docs/flow.css is stale',
+    'tools/sequence-diagram/dist/diagram.js is stale',
+    'tools/sequence-diagram/dist/diagram.css is missing',
+  ]);
   assert.deepEqual(readdirSync(join(dir, 'docs')), ['flow.css']);
+  assert.deepEqual(readdirSync(join(dir, 'tools/sequence-diagram/dist')), ['diagram.js']);
   assert.equal(readFileSync(css, 'utf8'), 'stale');
+  assert.equal(readFileSync(distJs, 'utf8'), 'stale');
 });
 
 for (const site of ['docs', 'conn/docs']) {

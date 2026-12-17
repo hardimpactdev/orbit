@@ -1,0 +1,190 @@
+flowchart LR
+  subgraph sg0["Edge"]
+    n0["Reject user record"]
+    n1["Queue payment"]
+    n2["Store feature flag"]
+    n3["Bill feature flag"]
+    n4["Store feature flag"]
+    n5["Send invoice"]
+    n6["Queue search index"]
+    n7{"Route order?"}
+    n8["Check refund"]
+    n9["Reconcile token"]
+    n10["Bill audit event"]
+    n11["Store cache entry"]
+    n12["Fetch payment"]
+    n13["Log report"]
+    n14["Archive token"]
+    n15["Queue search index"]
+    n16["Approve report"]
+    n17["Send shipment"]
+    n18{"Reconcile refund?"}
+    n19[(payment DB)]
+  end
+  subgraph sg1["Gateway"]
+    n20["Fetch token"]
+    n21[(refund DB)]
+    n22["Store report"]
+    n23["Send report"]
+    n24["Approve feature flag"]
+    n25{"Check user record?"}
+    n26([Score refund])
+    n27{"Reconcile payment?"}
+    n28["Validate request"]
+    n29["Route token"]
+    n30["Reconcile report"]
+    n31["Retry report"]
+    n32["Bill report"]
+    n33{"Fetch cache entry?"}
+    n34{"Queue shipment?"}
+    n35["Store user record"]
+    n36["Log cache entry"]
+    n37["Index user record"]
+    n38["Reconcile audit event"]
+    n39["Bill user record"]
+  end
+  subgraph sg2["Auth"]
+    n40["Reject webhook"]
+    n41{"Reject token?"}
+    n42["Index cache entry"]
+    n43{"Check feature flag?"}
+    n44["Reject report"]
+    n45["Bill job"]
+    n46["Validate request"]
+    n47["Reject user record"]
+    n48([Check job])
+    n49[(feature flag DB)]
+    n50["Enrich user record"]
+    n51{"Archive payment?"}
+    n52["Route session"]
+    n53["Reconcile shipment"]
+    n54["Log invoice"]
+    n55["Reject order"]
+    n56["Store feature flag"]
+    n57{"Archive session?"}
+    n58["Score payment"]
+    n59[(job DB)]
+  end
+  subgraph sg3["Orders"]
+    n60["Approve refund"]
+    n61["Index request"]
+    n62["Validate invoice"]
+    n63["Send request"]
+    n64["Score request"]
+    n65([Check invoice])
+    n66["Log user record"]
+    n67["Log session"]
+    n68["Reject payment"]
+    n69{"Parse user record?"}
+    n70["Queue invoice"]
+    n71["Reject invoice"]
+    n72{"Score request?"}
+    n73["Score user record"]
+    n74["Send search index"]
+    n75["Parse audit event"]
+    n76["Log payment"]
+    n77([Reject job])
+    n78["Score invoice"]
+    n79["Retry order"]
+  end
+  n0 --> n1
+  n1 --> n2
+  n2 --> n3
+  n2 --> n4
+  n3 --> n5
+  n4 --> n6
+  n4 -->|HTTP 200| n7
+  n7 -->|publishes| n8
+  n6 --> n9
+  n8 --> n10
+  n9 -->|publishes| n11
+  n11 --> n12
+  n12 --> n13
+  n12 --> n14
+  n12 --> n15
+  n14 -->|writes| n16
+  n14 --> n17
+  n17 -->|calls| n18
+  n16 -->|retry| n19
+  n20 --> n21
+  n20 --> n22
+  n21 --> n23
+  n21 --> n24
+  n22 -->|async| n25
+  n24 --> n26
+  n26 -->|async| n27
+  n27 --> n28
+  n26 -->|yes| n29
+  n29 --> n30
+  n28 -->|timeout| n31
+  n31 --> n32
+  n31 --> n33
+  n33 --> n34
+  n34 --> n35
+  n33 --> n36
+  n35 --> n37
+  n36 -->|HTTP 200| n38
+  n36 -->|timeout| n39
+  n40 -->|retry| n41
+  n41 --> n42
+  n42 -->|no| n43
+  n43 --> n44
+  n42 -->|timeout| n45
+  n43 -->|async| n46
+  n45 -->|timeout| n47
+  n46 -->|no| n48
+  n47 --> n49
+  n47 --> n50
+  n50 --> n51
+  n50 --> n52
+  n51 --> n53
+  n52 --> n54
+  n52 --> n55
+  n53 --> n56
+  n54 --> n57
+  n56 --> n58
+  n57 -->|on success| n59
+  n60 -->|on success| n61
+  n60 -->|calls| n62
+  n61 --> n63
+  n62 -->|HTTP 200| n64
+  n63 -->|async| n65
+  n64 --> n66
+  n66 -->|calls| n67
+  n67 --> n68
+  n67 --> n69
+  n68 --> n70
+  n70 --> n71
+  n71 --> n72
+  n70 --> n73
+  n72 -->|reads| n74
+  n73 -->|HTTP 200| n75
+  n75 -->|yes| n76
+  n74 -->|on success| n77
+  n76 --> n78
+  n78 -->|publishes| n79
+  n12 --> n27
+  n6 --> n35
+  n33 -->|no| n45
+  n28 --> n46
+  n24 --> n70
+  n33 -->|retry| n6
+  n30 -->|yes| n48
+  n50 --> n16
+  n35 --> n2
+  n13 -->|yes| n46
+  n61 --> n79
+  n15 --> n1
+  n49 --> n51
+  n10 --> n62
+  n23 -->|on success| n53
+  n70 --> n25
+  n39 -->|yes| n75
+  n60 --> n50
+  n48 --> n74
+  n37 --> n20
+  n73 --> n11
+  n0 --> n6
+  n39 -->|writes| n5
+  n74 --> n59
+  n43 --> n21
