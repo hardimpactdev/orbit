@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use std::path::Path;
 
 const STYLE: &str = include_str!("../assets/orbit/flow.css");
-const RENDERER: &str = include_str!("../assets/orbit/flow.js");
+pub(crate) const RENDERER: &str = include_str!("../assets/orbit/flow.js");
 
 const CANVAS_STYLE: &str = include_str!("../assets/mermaid-canvas.css");
 const CANVAS: &str = include_str!("../assets/mermaid-canvas.js");
@@ -90,7 +90,7 @@ fn status(source: &str) -> Option<&'static str> {
 
 /// What the panel's zoom control asks of the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Command {
+pub enum Command {
     ZoomIn,
     ZoomOut,
     Fit,
@@ -99,7 +99,7 @@ pub(super) enum Command {
 impl Command {
     /// The page script for this command. The page may still be loading or may have failed to
     /// draw the chart, so a missing canvas does nothing.
-    pub(super) fn script(self) -> &'static str {
+    pub fn script(self) -> &'static str {
         match self {
             Self::ZoomIn => "window.__connCanvas?.zoomIn()",
             Self::ZoomOut => "window.__connCanvas?.zoomOut()",
@@ -109,7 +109,7 @@ impl Command {
 }
 
 /// The zoom level a page message reports, in whole percent. Messages are untrusted.
-pub(super) fn zoom_percent(message: &Value) -> Option<u16> {
+pub(crate) fn zoom_percent(message: &Value) -> Option<u16> {
     let percent = message.get("zoom")?.as_u64()?;
     u16::try_from(percent)
         .ok()
@@ -496,14 +496,50 @@ fn css(color: Rgba) -> String {
     )
 }
 
+/// How a page frames and moves its chart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Framing {
+    /// Space fit keeps clear above the chart, and at its other edges.
+    pub inset_top: f32,
+    pub inset_edge: f32,
+    /// Pan, zoom, pinch and keys. Off, the page only shows the chart.
+    pub interactive: bool,
+    /// The page reports the height that shows the chart whole at its width (`{"height": n}`).
+    pub report_height: bool,
+}
+
+impl Framing {
+    /// The Files panel's: the native title and zoom controls float over the top edge.
+    const FILES: Self = Self {
+        inset_top: FIT_TOP_PX,
+        inset_edge: FIT_EDGE_PX,
+        interactive: true,
+        report_height: false,
+    };
+}
+
 pub(super) fn page(chart: &Chart, source: &str, tokens: &Tokens, prefix: &str) -> String {
+    page_with(chart, source, tokens, prefix, Framing::FILES)
+}
+
+/// The page for `chart` framed as `framing` says. A chart the renderer cannot draw shows why,
+/// and the page reports it (`{"error": "..."}`).
+pub(crate) fn page_with(
+    chart: &Chart,
+    source: &str,
+    tokens: &Tokens,
+    prefix: &str,
+    framing: Framing,
+) -> String {
     // Escape the JSON payload for an HTML script element. Leave the renderer's JS regexes intact.
     let data = json!({
         "key": chart.key,
         "kind": chart.kind,
         "src": source,
         "prefix": prefix,
-        "inset": {"top": FIT_TOP_PX, "edge": FIT_EDGE_PX},
+        "inset": {"top": framing.inset_top, "edge": framing.inset_edge},
+        "interactive": framing.interactive,
+        "reportHeight": framing.report_height,
     })
     .to_string()
     .replace('<', "\\u003c");
@@ -540,7 +576,7 @@ body {{background:rgb({r} {g} {b})}}
 </style></head><body><main class="flow-at"></main>
 <script nonce="{nonce}">{RENDERER}</script>
 <script nonce="{nonce}">
-const {{key, kind, src, prefix, inset}} = {data};
+const {{key, kind, src, prefix, inset, interactive, reportHeight}} = {data};
 const send = message => console.log(prefix + JSON.stringify(message));
 const host = document.querySelector('.flow-at');
 host.dataset.chart = key;
@@ -550,6 +586,7 @@ try {{
     {CANVAS}
 }} catch (error) {{
     host.textContent = 'Cannot render this diagram. ' + error.message;
+    send({{error: String(error.message)}});
 }}
 </script></body></html>"#
     )
