@@ -310,7 +310,9 @@ fn identity(branch: &str, number: u64, live: &LivePullRequest) -> HostResult<()>
 
 // ---- eligibility ----
 
-/// The task's own active Instance, and room to run its agents on it now.
+/// The task's own active Instance on an online node. A sleeping or busy task instance is accepted: the round is
+/// recorded and its first step asks for the wake (`task/park-and-wake`), so the pinned base is fetched and the turn sent
+/// once the task instance is awake.
 async fn instance(host: &dyn Host, task: &Row) -> HostResult<String> {
     if !correction::own_copy(host, task).await? {
         return Err(refuse(
@@ -330,10 +332,10 @@ async fn instance(host: &dyn Host, task: &Row) -> HostResult<String> {
         .node(&facts.node)
         .await?
         .is_some_and(|node| node.online);
-    if facts.power != "awake" || !online {
+    if !matches!(facts.power.as_str(), "awake" | "asleep") || !online {
         return Err(refuse(
             "tasks.capacity_unavailable",
-            "The task's Instance cannot run its agents now: it is not awake or its node is offline. Call Resolve conflicts again once it is.",
+            "The task's Instance cannot run its agents now: its node is offline. Call Resolve conflicts again once it is online.",
         ));
     }
     Ok(binding.name)

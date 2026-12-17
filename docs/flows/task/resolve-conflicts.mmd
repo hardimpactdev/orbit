@@ -4,7 +4,7 @@ sequenceDiagram
   %% internal: the signed events reach Tasks through Factory's webhook routing (`TaskMergeQueue::github_event`, `TaskReviews::conflict_event`) before queue admission and with or without `auto_merge`; Factory reads the pull request (`TaskMergeQueue::conflict_pull`) but never starts a round itself, and its merge queue refuses a conflicted pull request (`tasks.pr_merge.conflict`)
   %% internal: a conflict round is the existing merge round (`merge_round` on the task's workflow, `prepare_task_merge` on the node, one implementer turn, `tasks.check`, a fresh reviewer, `tasks.sync` · `tasks.publish` · `tasks.pr_ready`); this chart adds its admission, its identity and its recovery. It never sets `feedback_base` and is not a `task:request-changes` correction, which stays the path for an approved task held before publication
   %% internal: a round is keyed by task, pull request number, pinned head and pinned base; the key, the Operation that started it, the implementer turn's client request ID and the round's step are saved with the workflow, so a restart, a replay and a racing caller all find the same round
-  %% not built yet: parking a waiting task instance (see `task/park-and-wake` once it lands); a sleeping task instance is woken with that chart's wake handling before the turn, the saved round resumes when the wake ends, and a wake refused for lack of room is the capacity refusal below
+  %% internal: a task instance that sleeps (parked, or put to sleep with `instance:sleep`) or that another Operation holds does not refuse a round: the round is recorded, its first step requests the wake of `task/park-and-wake`, and the end of the wake fetches the pinned base and sends the turn; a wake that fails flags `wake_failed`, keeps the round, and `task:start` or Resolve conflicts requests the wake again
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane G icon=gateway pill=reacts tone=blue
@@ -56,7 +56,7 @@ sequenceDiagram
       G->>GH: Check the task and pull request again<br/>Instance · capacity · holds · state · head · base
       %%> Checks:
       %%> - the dispatch record shows the saved turn refused, timed out or lost: the task is flagged `turn_failed` and the turn is still pending with its client request ID
-      %%> - the task's own Instance is still active in the task's Project (`409 tasks.instance_unavailable`) and has room to run the turn now (`409 tasks.capacity_unavailable`)
+      %%> - the task's own Instance is still active in the task's Project (`409 tasks.instance_unavailable`) and its node is online (`409 tasks.capacity_unavailable`); a sleeping task instance is woken before the turn is sent again
       %%> - no trusted feedback arrived since (`409 tasks.repair_held`)
       %%> - the pull request is still the task's own, open and not a draft, on the task's branch (`409 tasks.not_published`)
       %%> - its live head is still the round's pinned head and its base is still the expected target branch (`409 tasks.publication_moved`); a base branch that moved past the pinned base is not a refusal, because the round merges the pinned base and a later event or request checks the new one after this round ends
@@ -106,7 +106,7 @@ sequenceDiagram
     %%> Checks:
     %%> - the task is `waiting_for_review` with an approved commit and a recorded publication whose commit is that approved commit (`409 tasks.merge_round_unavailable`)
     %%> - no operator hold: no `needs_attention` flag, no trusted feedback waiting, no red CI, feedback or correction round running (`409 tasks.repair_held`)
-    %%> - the task's own active Instance in the task's Project (`409 tasks.instance_unavailable`), with room to run its agents now (`409 tasks.capacity_unavailable`)
+    %%> - the task's own active Instance in the task's Project (`409 tasks.instance_unavailable`), on an online node (`409 tasks.capacity_unavailable`); a sleeping or busy task instance is accepted and woken once the round is recorded
     G->>GH: Read the pull request and its base branch<br/>state · draft · author · head · base · mergeable
     %%> Checks:
     %%> - the pull request is the one the task published, open, not a draft, opened by the Orbit GitHub App on the task's branch (`409 tasks.not_published`)
@@ -137,6 +137,7 @@ sequenceDiagram
   opt round started or resumed
     G->>I: Fetch the pinned base and send one implementer turn<br/>node fetch · original Instance · same conversation
     %%> What it does:
+    %%> - a sleeping or busy task instance is woken first in its own `tasks.wake` Operation, without the task lock (see `task/park-and-wake`); the round stays recorded with its turn pending, and the end of the wake fetches the base and sends the turn; a wake that fails flags `wake_failed`, and `task:start` or Resolve conflicts requests it again
     %%> - the node fetches the exact base commit into the task's checkout; the implementer, in its existing Conn conversation, merges that commit into the pinned head on the task's branch, resolves the conflicts and writes a delivery receipt
     %%> - the Gateway records the dispatch with its client request ID before Conn sees it, so a retry or restart never sends the turn twice
     alt the turn cannot be delivered

@@ -54,7 +54,7 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
     let app = factory_app_with(Arc::clone(&github), conflict_node_order, None);
     app.scope(async || {
         let s = state(&app).await;
-        let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
         assert_eq!(patch_project(&s, json!({"auto_merge": "off"})).await.0, StatusCode::OK);
         let conflicted = {
             let mut github = github.lock().unwrap();
@@ -92,10 +92,12 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
         refused(&s, task, "tasks.repair_held").await;
         assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
         attention(task, None).await;
-        instances::set_power(instance, instances::power::ASLEEP, Utc::now()).await.unwrap();
+        // An offline node refuses; a sleeping task instance does not (see the wake test below).
+        let presence = &app.resolve::<crate::AppState>().await.presence;
+        presence.forget(BUILD_NODE);
         refused(&s, task, "tasks.capacity_unavailable").await;
         assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
-        instances::set_power(instance, instances::power::AWAKE, Utc::now()).await.unwrap();
+        assert!(crate::presence::test_seen(BUILD_NODE, "0.1.0", Utc::now()).await.unwrap());
         db::sql("UPDATE tasks SET status = 'running' WHERE id = ?1").unwrap().bind(task).statement().await.unwrap();
         refused(&s, task, "tasks.merge_round_unavailable").await;
         db::sql("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1").unwrap().bind(task).statement().await.unwrap();
@@ -121,6 +123,101 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
         assert!(operations(KIND).await.is_empty());
         assert!(s.bus.agent().unwrap().runs().is_empty());
         assert!(github.lock().unwrap().queued.is_empty());
+    })
+    .await;
+}
+
+/// The conflict fixture's node, which also wakes a sleeping task instance.
+fn waking_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_WAKE => {
+            assert_eq!(params["conn"], true);
+            Ok(json!({"wake": "resumed", "restore": "complete", "automatic_sleep": true}))
+        }
+        _ => conflict_node_order(kind, params),
+    }
+}
+
+/// A confirmed conflict on a task instance an operator put to sleep: the request records one round, the round's first
+/// step wakes the task instance in its own `tasks.wake` Operation, and the end of the wake fetches the pinned base and
+/// sends one implementer turn. A racing signed event and a repeat find the same round, and nothing is queued.
+#[tokio::test]
+async fn resolve_conflicts_wakes_a_sleeping_task_instance_then_fetches_the_base_and_sends_one_turn()
+{
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), waking_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        instances::set_power(instance, instances::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let round: uuid::Uuid = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        assert_eq!(
+            settled(&app, round, task).await.result.unwrap()["outcome"],
+            "started"
+        );
+        // A racing signed event finds the recorded round and starts nothing.
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+
+        let turns = || webhook::runs(&s, rpc::kind::TASK_TURN);
+        let fetches = || webhook::runs(&s, action::INSTANCE_TASK_MERGE_BASE);
+        for _ in 0..400 {
+            if !turns().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let kinds: Vec<String> = s
+            .bus
+            .agent()
+            .unwrap()
+            .runs()
+            .into_iter()
+            .map(|run| run.kind)
+            .filter(|kind| {
+                [
+                    action::INSTANCE_WAKE,
+                    action::INSTANCE_TASK_MERGE_BASE,
+                    rpc::kind::TASK_TURN,
+                ]
+                .contains(&kind.as_str())
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                action::INSTANCE_WAKE,
+                action::INSTANCE_TASK_MERGE_BASE,
+                rpc::kind::TASK_TURN
+            ]
+        );
+        assert_eq!(operations("tasks.wake").await.len(), 1);
+        assert_eq!(
+            instances::get(instance).await.unwrap().unwrap().power,
+            instances::power::AWAKE
+        );
+
+        // A repeat returns the saved round; still one fetch, one turn, one round and no queue entry.
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(
+            (status, &body["data"]["id"]),
+            (StatusCode::ACCEPTED, &json!(round)),
+            "{body}"
+        );
+        assert_eq!((fetches().len(), turns().len()), (1, 1));
+        assert_eq!(operations(KIND).await.len(), 1);
+        assert!(github.lock().unwrap().queued.is_empty());
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["needs_attention"], false, "{shown}");
     })
     .await;
 }

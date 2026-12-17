@@ -12,7 +12,8 @@
 # fresh reviewer; replay of the saved round; resume of an undelivered turn with its own client request ID and
 # 409 tasks.dispatch_unacknowledged; the publication-only retry, already_published, and 409 tasks.publication_moved on
 # an unrelated head or a closed pull request; 409 tasks.mergeability_unknown, tasks.no_conflict, tasks.not_published,
-# tasks.repair_held, tasks.capacity_unavailable and tasks.instance_unavailable; no queue entry and no extra task
+# tasks.repair_held, tasks.capacity_unavailable (offline node) and tasks.instance_unavailable; a sleeping task
+# instance woken before the pinned base is fetched and the one turn is sent; no queue entry and no extra task
 # instance. These are proven by the Gateway's isolated tests in crates/gateway/src/api/extensions_tests/factory_merge/
 # (webhook.rs and conflict.rs) with GitHub, node and Conn fixtures.
 command: task:resolve-conflicts
