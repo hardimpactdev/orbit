@@ -11,10 +11,13 @@ name: CI
 # `build-station` and `build-commander`), plus the reviewed Linux self-hosted opt-ins on `orbit-linux`.
 # Short macOS checks (`macos-agent` and `macos-ipc`) run on GitHub-hosted `xcode-27` so the 5
 # `orbit-nick` slots stay free for heavy Apple builds.
-# All require `ORBIT_NICK_CI_ENABLED` on hardimpactdev/orbit for
-# trusted human same-repo PRs, same-repo PRs from `orbit-nckrtl[bot]` (user ID 331678173)
-# including reruns by owner `nckrtl`, human pushes to main, or verified
-# `github-merge-queue[bot]` (user ID 118344674) pushes to main (including reruns by owner `nckrtl`); hosted `xcode-27` otherwise. Only a
+# All require `ORBIT_NICK_CI_ENABLED` (or `ORBIT_LINUX_CI_ENABLED` + an OIDC lease on `orbit-linux`)
+# on hardimpactdev/orbit for trusted human same-repo PRs, same-repo PRs from `orbit-nckrtl[bot]`
+# (user ID 331678173) including reruns by owner `nckrtl`, canonical `main` `merge_group` checks
+# enqueued by owner `nckrtl` or `orbit-nckrtl[bot]`, human pushes to main, or verified
+# `github-merge-queue[bot]` (user ID 118344674) pushes to main (including reruns by owner `nckrtl`);
+# hosted `xcode-27` / `ubuntu-24.04` otherwise (`push` to `main` stays hosted on Linux so Actions
+# caches refresh continuously). Only a
 # main push that changed an Orbit binary publishes, and only Orbit binaries, and only while the
 # reviewed switch tools/ci-plan/publishing.json turns `builds-main` on (on: Orbit's existing main
 # builds). The Linux Agent Station is checked here for pull requests and merge groups
@@ -241,20 +244,13 @@ jobs:
             && github.event.sender.login == 'orbit-nckrtl[bot]'
             && github.event.sender.id == 331678173)))
             || (github.event_name == 'merge_group'
-            && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')
+            && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
             && ((github.actor != ''
             && !endsWith(github.actor, '[bot]')
             && github.triggering_actor != ''
             && !endsWith(github.triggering_actor, '[bot]')
             && github.event.sender.type == 'User'
             && github.actor_id == '18613261')
-            || (github.actor == 'github-merge-queue[bot]'
-            && github.actor_id == '118344674'
-            && (github.triggering_actor == 'github-merge-queue[bot]'
-            || github.triggering_actor == 'nckrtl')
-            && github.event.sender.type == 'Bot'
-            && github.event.sender.login == 'github-merge-queue[bot]'
-            && github.event.sender.id == 118344674)
             || (github.actor == 'orbit-nckrtl[bot]'
             && github.actor_id == '331678173'
             && (github.triggering_actor == 'orbit-nckrtl[bot]'
@@ -318,7 +314,7 @@ jobs:
       && github.event.sender.type == 'User'
       && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
       || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
       && github.actor_id == '18613261')
       || (github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
@@ -343,9 +339,8 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173)
-      || (((github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
+      || (github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
       && (github.triggering_actor == 'github-merge-queue[bot]'
@@ -354,7 +349,7 @@ jobs:
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674)
       || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
       && github.actor == 'orbit-nckrtl[bot]'
       && github.actor_id == '331678173'
       && (github.triggering_actor == 'orbit-nckrtl[bot]'
@@ -491,7 +486,7 @@ jobs:
       && github.event.sender.type == 'User'
       && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
       || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
       && github.actor_id == '18613261')
       || (github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
@@ -516,9 +511,8 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173)
-      || (((github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
+      || (github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
       && (github.triggering_actor == 'github-merge-queue[bot]'
@@ -527,7 +521,7 @@ jobs:
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674)
       || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
       && github.actor == 'orbit-nckrtl[bot]'
       && github.actor_id == '331678173'
       && (github.triggering_actor == 'orbit-nckrtl[bot]'
@@ -665,7 +659,7 @@ jobs:
       && github.event.sender.type == 'User'
       && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
       || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
       && github.actor_id == '18613261')
       || (github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
@@ -690,9 +684,8 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173)
-      || (((github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
+      || (github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
       && (github.triggering_actor == 'github-merge-queue[bot]'
@@ -701,7 +694,7 @@ jobs:
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674)
       || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
       && github.actor == 'orbit-nckrtl[bot]'
       && github.actor_id == '331678173'
       && (github.triggering_actor == 'orbit-nckrtl[bot]'
@@ -1191,7 +1184,7 @@ jobs:
       && github.event.sender.type == 'User'
       && ((github.event_name == 'push' && github.ref == 'refs/heads/main')
       || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
       && github.actor_id == '18613261')
       || (github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == 'hardimpactdev/orbit'
@@ -1216,9 +1209,8 @@ jobs:
       && github.event.sender.type == 'Bot'
       && github.event.sender.login == 'orbit-nckrtl[bot]'
       && github.event.sender.id == 331678173)
-      || (((github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')))
+      || (github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
       && github.actor == 'github-merge-queue[bot]'
       && github.actor_id == '118344674'
       && (github.triggering_actor == 'github-merge-queue[bot]'
@@ -1227,7 +1219,7 @@ jobs:
       && github.event.sender.login == 'github-merge-queue[bot]'
       && github.event.sender.id == 118344674)
       || (github.event_name == 'merge_group'
-      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/')
+      && startsWith(github.ref, 'refs/heads/gh-readonly-queue/main/pr-')
       && github.actor == 'orbit-nckrtl[bot]'
       && github.actor_id == '331678173'
       && (github.triggering_actor == 'orbit-nckrtl[bot]'

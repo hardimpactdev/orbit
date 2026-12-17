@@ -1062,8 +1062,13 @@ async fn bench_m22_1mib_bulk_hol_blocking_quic_vs_single_stream_ws() {
         quic_stop_p50 < ws_stop_p50 && quic_stop_p95 < ws_stop_p95,
         "QUIC Stream 0 Urgent Stop RPC (p50={quic_stop_p50:.2}ms, p95={quic_stop_p95:.2}ms) must beat single-stream WS (p50={ws_stop_p50:.2}ms, p95={ws_stop_p95:.2}ms) under 2 MiB Stream 2 bulk load"
     );
-    // Keep a sanity upper bound tolerant of shared 4-vCPU CI VM scheduler jitter (~75-80ms bursts)
-    // while the strict relative HoL assertion above still enforces QUIC < WS.
+    // Keep a strict median bound (unaffected by single-sample VM jitter) and a wider p95 bound
+    // (at 10 samples p95 is the max, where shared 4-vCPU CI VMs hit ~75-80ms bursts), while the
+    // strict relative HoL assertion above enforces QUIC < WS at both p50 and p95.
+    assert!(
+        quic_stop_p50 < 60.0,
+        "QUIC Stream 0 Urgent Stop RPC p50 ({quic_stop_p50:.2}ms) must stay bounded under 2 MiB Stream 2 bulk load"
+    );
     assert!(
         quic_stop_p95 < 150.0,
         "QUIC Stream 0 Urgent Stop RPC p95 ({quic_stop_p95:.2}ms) must stay bounded under 2 MiB Stream 2 bulk load"
