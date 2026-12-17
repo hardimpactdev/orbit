@@ -1,11 +1,13 @@
 """The workflows agree with the planner and the gate: every check job reads `selected`, Required
-checks needs every job, the Conn workflows are callable with the inputs ci.yml passes, nothing
+checks needs every upstream job, the Conn workflows are callable with the inputs ci.yml passes, nothing
 reads a secret or runs on a self-hosted runner except the reviewed macOS CI/release opt-ins
 (ci.yml macos-agent and release-agent-darwin, macos-ipc.yml swift, conn-gpui-checks.yml macos,
 conn-ios-checks.yml apple, apple-signing-inputs.yml build-station/build-commander, and
 conn-server-release.yml macos/verify-signed on orbit-nick), and the moved Conn workflows read
 their files from conn/."""
 
+from graphlib import TopologicalSorter
+from itertools import product
 import json
 from pathlib import Path
 import math
@@ -332,8 +334,42 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(self.ci["on"]["push"], {"branches": ["main"]})
         self.assertNotIn("paths", str(self.ci["on"]))
 
+    def test_main_deploy_ready_name_and_condition(self):
+        job = self.jobs["main-deploy-ready"]
+        self.assertIn("always()", job["if"])
+        for event, ref in product(("push", "pull_request", "merge_group", "workflow_dispatch"),
+                                  ("refs/heads/main", "refs/heads/topic")):
+            with self.subTest(event=event, ref=ref):
+                context = {"github.event_name": event, "github.ref": ref}
+                active = event == "push" and ref == "refs/heads/main"
+                self.assertEqual(eval_github_expression(job["if"], context), active)
+                self.assertEqual(str(eval_github_expression(job["name"], context)),
+                                 "Main deploy ready" if active else "Deployment gate inactive")
+
+    def test_main_deploy_ready_results(self):
+        job = self.jobs["main-deploy-ready"]
+        self.assertEqual(set(job["needs"]), {"required", "verdict", "publish"})
+        step, = job["steps"]
+        for results in product(("success", "failure", "cancelled", "skipped"), repeat=3):
+            with self.subTest(results=results):
+                required, verdict, publish = results
+                context = {f"needs.{name}.result": result
+                           for name, result in zip(("required", "verdict", "publish"), results)}
+                env = {key: str(eval_github_expression(value, context)) for key, value in step["env"].items()}
+                run = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True)
+                ready = required == verdict == "success" and publish in ("success", "skipped")
+                self.assertEqual(run.returncode == 0, ready, run.stderr)
+
+    def test_main_deploy_ready_is_downstream_only(self):
+        self.assertEqual(self.jobs["main-deploy-ready"]["permissions"], {})
+        graph = TopologicalSorter()
+        for name, job in self.jobs.items():
+            needs = job.get("needs", [])
+            graph.add(name, *([needs] if isinstance(needs, str) else needs))
+        self.assertEqual(list(graph.static_order())[-1], "main-deploy-ready")
+
     def test_every_check_job_runs_exactly_when_selected(self):
-        self.assertEqual(set(self.jobs) - {"plan", "required", gate.VERDICT_JOB},
+        self.assertEqual(set(self.jobs) - {"plan", "required", "main-deploy-ready", gate.VERDICT_JOB},
                          set(surfaces.CHECK_JOBS) | set(gate.RELEASE_JOBS) | set(gate.APPLE_SIGNING_JOBS))
         for job in surfaces.CHECK_JOBS:
             with self.subTest(job):
@@ -341,11 +377,11 @@ class WorkflowTests(unittest.TestCase):
                 self.assertIn(f"contains(fromJSON(needs.plan.outputs.selected || '[]'), '{job}')", condition)
                 self.assertIn("needs.plan.outputs.proved != 'true'", condition)
 
-    def test_required_checks_needs_every_job_and_runs_the_gate(self):
+    def test_required_checks_needs_every_upstream_job_and_runs_the_gate(self):
         required = self.jobs["required"]
         self.assertEqual(required["name"], github.CHECK)
         self.assertEqual(required["if"], "always()")
-        self.assertEqual(set(required["needs"]), set(self.jobs) - {"required"})
+        self.assertEqual(set(required["needs"]), set(self.jobs) - {"required", "main-deploy-ready"})
         steps = {step.get("name"): step for step in required["steps"]}
         verify = steps["Verify every stage"]
         self.assertEqual(verify["run"], "python3 tools/ci-plan/gate.py")
