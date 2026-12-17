@@ -307,10 +307,11 @@ async fn resolve_darwin_pin(
     origin: &AssetOrigin,
 ) -> ApiResult<VerifiedDarwinPin> {
     let retained = load_verified_darwin_technician(state, database_path, commit).await?;
-    let release = origin.pin(
+    let release = origin.pin_with_source(
         commit,
         Platform::DarwinArm64,
         retained.archive_sha256().as_str().to_owned(),
+        retained.release_source(),
     );
     Ok(VerifiedDarwinPin {
         commit: commit.to_owned(),
@@ -350,6 +351,51 @@ pub(crate) async fn verify_darwin_pin(
         ));
     }
     Ok(verified)
+}
+
+/// Proves that `running_commit` on macOS `node` equals
+/// [`super::macos_signing::auto::DARWIN_APP_BUNDLE_CAPABLE_COMMIT`] or is a proven descendant on
+/// protected `refs/heads/main` before delivering an `Orbit Agent.app` `.zip` bundle.
+pub(crate) async fn verify_darwin_app_bundle_capable(
+    state: &AppState,
+    node: &str,
+    running_commit: &str,
+) -> ApiResult<()> {
+    let required = super::macos_signing::auto::DARWIN_APP_BUNDLE_CAPABLE_COMMIT;
+    if !super::is_hex(running_commit, 40)
+        || running_commit == super::macos_signing::auto::TRUSTED_BASELINE_SIGNER_COMMIT
+    {
+        return Err(ApiError::conflict(
+            "tool.darwin_app_bundle_unsupported",
+            format!(
+                "Refusing to deliver Orbit Agent.app (.zip) to macOS node {node:?}: running orbit-agent commit {running_commit:?} predates app-bundle support ({required}). Upgrade {node:?} to a legacy .tar.gz build at or after {required} first."
+            ),
+        ));
+    }
+    if running_commit == required {
+        return Ok(());
+    }
+    let service = super::service().await?;
+    match service
+        .source
+        .is_same_or_descendant_on_main(&state.github_api, running_commit, required)
+        .await
+    {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ApiError::conflict(
+            "tool.darwin_app_bundle_unsupported",
+            format!(
+                "Refusing to deliver Orbit Agent.app (.zip) to macOS node {node:?}: currently running orbit-agent commit {running_commit} predates app-bundle support ({required}) on refs/heads/main. Upgrade {node:?} to a legacy .tar.gz build at or after {required} first."
+            ),
+        )),
+        Err(err) => Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "tool.darwin_app_bundle_check_unavailable",
+            format!(
+                "Could not verify whether macOS node {node:?} running commit {running_commit} descends from {required} on refs/heads/main: {err}"
+            ),
+        )),
+    }
 }
 
 #[derive(Serialize)]
@@ -511,18 +557,35 @@ pub(crate) async fn download(
                 return Err(forbidden());
             }
             let origin = release_origin()?;
-            let expected_pin = origin.pin(&commit, Platform::DarwinArm64, grant.sha256.clone());
+            let expected_legacy_pin =
+                origin.pin(&commit, Platform::DarwinArm64, grant.sha256.clone());
+            let expected_bundle_pin = origin.pin_with_source(
+                &commit,
+                Platform::DarwinArm64,
+                grant.sha256.clone(),
+                orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE,
+            );
             let tool = db::tools::find(&caller.node, AGENT_MANAGER, AGENT_PACKAGE)
                 .await?
                 .ok_or_else(forbidden)?;
             if tool.desired_version.as_deref() != Some(commit.as_str())
-                || tool.release.as_ref() != Some(&expected_pin)
+                || (tool.release.as_ref() != Some(&expected_legacy_pin)
+                    && tool.release.as_ref() != Some(&expected_bundle_pin))
             {
                 return Err(forbidden());
             }
             let retained =
                 load_verified_darwin_technician(&state, service.settings.database_path(), &commit)
                     .await?;
+            let expected_pin = origin.pin_with_source(
+                &commit,
+                Platform::DarwinArm64,
+                grant.sha256.clone(),
+                retained.release_source(),
+            );
+            if tool.release.as_ref() != Some(&expected_pin) {
+                return Err(forbidden());
+            }
             if !constant_time_eq(
                 retained.archive_sha256().as_str().as_bytes(),
                 grant.sha256.as_bytes(),
@@ -533,11 +596,12 @@ pub(crate) async fn download(
                     "The download grant digest does not match the verified retained signed macOS agent archive.",
                 ));
             }
+            let content_type = retained.content_type();
             let size = retained.archive_bytes();
             let bytes = retained.into_archive();
             Ok((
                 [
-                    (header::CONTENT_TYPE, "application/gzip".to_owned()),
+                    (header::CONTENT_TYPE, content_type.to_owned()),
                     (header::CONTENT_LENGTH, size.to_string()),
                     (header::CACHE_CONTROL, "private, no-store".to_owned()),
                 ],
@@ -1624,6 +1688,332 @@ mod tests {
             .await
             .assert_status(StatusCode::UNPROCESSABLE_ENTITY)
             .assert_json_path("error.code", "tool.release_invalid");
+    }
+
+    #[laravel::test(app = testing_with_retained_store)]
+    async fn darwin_app_bundle_zip_pin_download_and_legacy_tar_gz_compat(app: Application) {
+        use std::io::Write as _;
+        use std::sync::{Arc, Mutex};
+
+        use crate::bus::{Bus, fake::Agent};
+        use orbit_gateway_core::macos_signing::{
+            ApprovedArtifact, ApprovedBinaryRelease, ApprovedRelease, BinaryTarget, ReleaseTarget,
+            SignArtifactRequest, sign_artifact_retained_bytes,
+        };
+        use orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE;
+        use orbit_proto::macos_signing::{
+            AppSignReceipt, BinarySignReceipt, OutputObjectRef, SIGNING_HOST, SignOrder,
+            TRUSTED_TEAM_ID,
+        };
+        use orbit_proto::{action, object};
+
+        const COMMIT_ZIP: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const COMMIT_LEGACY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let make_zip = |payload: &[u8], signed: bool| -> Vec<u8> {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default();
+            writer
+                .start_file("Orbit Agent.app/Contents/MacOS/orbit-agent", opts)
+                .unwrap();
+            writer.write_all(payload).unwrap();
+            writer
+                .start_file("Orbit Agent.app/Contents/Resources/Orbit.icns", opts)
+                .unwrap();
+            writer.write_all(b"icns\x00\x00\x00\x08").unwrap();
+            if signed {
+                writer
+                    .start_file(
+                        "Orbit Agent.app/Contents/_CodeSignature/CodeResources",
+                        opts,
+                    )
+                    .unwrap();
+                writer.write_all(b"sig").unwrap();
+            }
+            writer.finish().unwrap().into_inner()
+        };
+
+        let unsigned_zip = make_zip(b"unsigned-orbit-agent-app", false);
+        let signed_zip_bin = b"signed-orbit-agent-app-macho".to_vec();
+        let signed_zip = make_zip(&signed_zip_bin, true);
+        let signed_zip_sha = format!("{:x}", Sha256::digest(&signed_zip));
+        let signed_zip_bin_sha = format!("{:x}", Sha256::digest(&signed_zip_bin));
+
+        let unsigned_tar = gzip_tar("orbit-agent", b"unsigned-legacy-darwin");
+        let signed_tar_bin = b"signed-legacy-darwin-macho".to_vec();
+        let signed_tar = gzip_tar("orbit-agent", &signed_tar_bin);
+        let signed_tar_sha = format!("{:x}", Sha256::digest(&signed_tar));
+        let signed_tar_bin_sha = format!("{:x}", Sha256::digest(&signed_tar_bin));
+
+        let slot: Arc<Mutex<Option<Arc<Agent>>>> = Arc::new(Mutex::new(None));
+        let slot_cb = Arc::clone(&slot);
+        let signed_zip_cb = signed_zip.clone();
+        let signed_tar_cb = signed_tar.clone();
+        let signed_tar_bin_cb = signed_tar_bin.clone();
+        let agent = Agent::new_with_node(move |node, kind, params| {
+            assert_eq!(kind, action::MACOS_APP_SIGN);
+            assert_eq!(node, SIGNING_HOST);
+            let order: SignOrder = serde_json::from_value(params.clone()).unwrap();
+            order.validate().unwrap();
+            let agent = slot_cb.lock().unwrap().clone().unwrap();
+            let out_bucket = object::out_bucket(orbit_proto::DEFAULT_SUBJECT_PREFIX, node);
+            match order {
+                SignOrder::App(app_order) => {
+                    agent.put_object(
+                        &out_bucket,
+                        app_order.output_object.as_str(),
+                        signed_zip_cb.clone(),
+                    );
+                    let receipt = AppSignReceipt {
+                        bundle: app_order.bundle,
+                        bundle_id: app_order.expected_bundle_id,
+                        team_id: TRUSTED_TEAM_ID.into(),
+                        signed_helpers: app_order.helpers,
+                        signed_cef_runtime: app_order.signed_cef_runtime,
+                        sha256: sha256_hex(&signed_zip_cb),
+                        bytes: signed_zip_cb.len() as u64,
+                        output: OutputObjectRef {
+                            bucket: out_bucket,
+                            object: app_order.output_object,
+                        },
+                    };
+                    Ok(serde_json::to_value(receipt).unwrap())
+                }
+                SignOrder::Binary(bin_order) => {
+                    agent.put_object(
+                        &out_bucket,
+                        bin_order.output_object.as_str(),
+                        signed_tar_cb.clone(),
+                    );
+                    let receipt = BinarySignReceipt {
+                        binary: bin_order.binary,
+                        binary_name: bin_order.binary.binary_name().into(),
+                        identifier: bin_order.expected_identifier,
+                        team_id: TRUSTED_TEAM_ID.into(),
+                        source_commit: bin_order.source_commit,
+                        sha256: sha256_hex(&signed_tar_cb),
+                        bytes: signed_tar_cb.len() as u64,
+                        binary_sha256: sha256_hex(&signed_tar_bin_cb),
+                        binary_bytes: signed_tar_bin_cb.len() as u64,
+                        output: OutputObjectRef {
+                            bucket: out_bucket,
+                            object: bin_order.output_object,
+                        },
+                    };
+                    Ok(serde_json::to_value(receipt).unwrap())
+                }
+                other => panic!("unexpected order {other:?}"),
+            }
+        });
+        *slot.lock().unwrap() = Some(Arc::clone(&agent));
+
+        record_serving().await;
+        db::access::insert_operator_node("nick", "10.44.0.31", "macos", chrono::Utc::now())
+            .await
+            .unwrap();
+        db::enable_node_agent("nick", "UNICKKEY").await.unwrap();
+        db::access::insert_operator_node(SIGNING_HOST, "10.44.0.20", "macos", chrono::Utc::now())
+            .await
+            .unwrap();
+        db::enable_node_agent(SIGNING_HOST, "UMINIKEY")
+            .await
+            .unwrap();
+        db::record_seal_key(SIGNING_HOST, &agent.seal_key(SIGNING_HOST))
+            .await
+            .unwrap();
+        let mut signing_state = (*crate::api::tests::state(&app).await).clone();
+        signing_state.bus = Arc::new(
+            Bus::new(signing_state.nats.clone(), &signing_state.subject_prefix)
+                .with_agent(Arc::clone(&agent)),
+        );
+        let mut beat = crate::presence::test_beat(SIGNING_HOST);
+        beat.seal_key = agent.seal_key(SIGNING_HOST);
+        signing_state.presence.test_put(beat, chrono::Utc::now());
+        let service = super::super::service().await.unwrap();
+        let store = super::super::macos_signing::auto::retention_storage_root(
+            service.settings.database_path(),
+        )
+        .unwrap();
+        let caller = hub_caller(&signing_state).await.unwrap();
+
+        // Retain 1) new Orbit Agent.app .zip and 2) legacy standalone .tar.gz.
+        let zip_req = SignArtifactRequest::new(
+            ApprovedArtifact::App(
+                ApprovedRelease::new(
+                    ReleaseTarget::OrbitAgent,
+                    APPROVED_REPOSITORY,
+                    "0.1.0",
+                    COMMIT_ZIP,
+                    sha256_hex(&unsigned_zip),
+                )
+                .unwrap(),
+            ),
+            "retain-orbit-agent-zip",
+        )
+        .unwrap();
+        sign_artifact_retained_bytes(&signing_state, &caller, zip_req, &unsigned_zip, &store)
+            .await
+            .unwrap();
+
+        let tar_req = SignArtifactRequest::new(
+            ApprovedArtifact::Binary(
+                ApprovedBinaryRelease::new(
+                    BinaryTarget::DarwinTechnician,
+                    APPROVED_REPOSITORY,
+                    COMMIT_LEGACY,
+                    sha256_hex(&unsigned_tar),
+                )
+                .unwrap(),
+            ),
+            "retain-legacy-technician-tar",
+        )
+        .unwrap();
+        sign_artifact_retained_bytes(&signing_state, &caller, tar_req, &unsigned_tar, &store)
+            .await
+            .unwrap();
+
+        let origin = AssetOrigin::configured().unwrap();
+        let nick_tool = db::tools::find("nick", AGENT_MANAGER, AGENT_PACKAGE)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 1. New Orbit Agent.app .zip pin & download serve application/zip + DARWIN_APP_BUNDLE_SOURCE.
+        let zip_pin_resp = app
+            .get(format!(
+                "/api/v1/gateway/agent-assets/{COMMIT_ZIP}?platform=darwin-arm64"
+            ))
+            .with_ip(SERVING_IP)
+            .await;
+        zip_pin_resp.assert_ok();
+        let zip_pin_json: serde_json::Value = zip_pin_resp.json();
+        assert_eq!(zip_pin_json["data"]["release"]["sha256"], signed_zip_sha);
+        assert_eq!(
+            zip_pin_json["data"]["release"]["source"],
+            DARWIN_APP_BUNDLE_SOURCE
+        );
+        let zip_release: Release =
+            serde_json::from_value(zip_pin_json["data"]["release"].clone()).unwrap();
+        let verified_zip = verify_darwin_pin(&signing_state, COMMIT_ZIP, &zip_release)
+            .await
+            .unwrap();
+        assert!(verified_zip.is_app_bundle());
+        assert_eq!(verified_zip.binary_sha256, signed_zip_bin_sha);
+
+        db::tools::set_intent(
+            nick_tool.id,
+            Some(COMMIT_ZIP),
+            None,
+            Some(&zip_release),
+            "updating",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let signed_zip_grant = origin.sign(&zip_release, "nick").unwrap();
+        let zip_dl_path = signed_zip_grant
+            .url
+            .strip_prefix("https://gateway.orbit")
+            .unwrap();
+        async fn get_raw(
+            app: &Application,
+            uri: &str,
+            ip: [u8; 4],
+        ) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+            use axum::extract::ConnectInfo;
+            use std::net::{IpAddr, SocketAddr};
+            use tower::ServiceExt as _;
+
+            let mut req = axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri(uri)
+                .header(header::HOST, "gateway.orbit")
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(IpAddr::from(ip), 44321)));
+            let resp = app.clone().into_router().oneshot(req).await.unwrap();
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            let body = axum::body::to_bytes(resp.into_body(), 16 * 1024 * 1024)
+                .await
+                .unwrap()
+                .to_vec();
+            (status, headers, body)
+        }
+
+        let (zip_status, zip_headers, zip_body) = get_raw(&app, zip_dl_path, NICK_IP).await;
+        assert_eq!(zip_status, StatusCode::OK);
+        assert_eq!(
+            zip_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/zip")
+        );
+        assert_eq!(zip_body, signed_zip);
+
+        // 2. Legacy retained .tar.gz stays backward-compatible with application/gzip + "orbit-agent".
+        let tar_pin_resp = app
+            .get(format!(
+                "/api/v1/gateway/agent-assets/{COMMIT_LEGACY}?platform=darwin-arm64"
+            ))
+            .with_ip(SERVING_IP)
+            .await;
+        tar_pin_resp.assert_ok();
+        let tar_pin_json: serde_json::Value = tar_pin_resp.json();
+        assert_eq!(tar_pin_json["data"]["release"]["sha256"], signed_tar_sha);
+        assert_eq!(tar_pin_json["data"]["release"]["source"], AGENT_PACKAGE);
+        let tar_release: Release =
+            serde_json::from_value(tar_pin_json["data"]["release"].clone()).unwrap();
+        let verified_tar = verify_darwin_pin(&signing_state, COMMIT_LEGACY, &tar_release)
+            .await
+            .unwrap();
+        assert!(!verified_tar.is_app_bundle());
+        assert_eq!(verified_tar.binary_sha256, signed_tar_bin_sha);
+
+        db::tools::set_intent(
+            nick_tool.id,
+            Some(COMMIT_LEGACY),
+            None,
+            Some(&tar_release),
+            "updating",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let signed_tar_grant = origin.sign(&tar_release, "nick").unwrap();
+        let tar_dl_path = signed_tar_grant
+            .url
+            .strip_prefix("https://gateway.orbit")
+            .unwrap();
+        let (tar_status, tar_headers, tar_body) = get_raw(&app, tar_dl_path, NICK_IP).await;
+        assert_eq!(tar_status, StatusCode::OK);
+        assert_eq!(
+            tar_headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/gzip")
+        );
+        assert_eq!(tar_body, signed_tar);
+
+        // 3. DARWIN_APP_BUNDLE_CAPABLE_COMMIT gate allows exact PR A1 merge commit and blocks pre-A1 baseline.
+        let capable = super::super::macos_signing::auto::DARWIN_APP_BUNDLE_CAPABLE_COMMIT;
+        verify_darwin_app_bundle_capable(&signing_state, "nick", capable)
+            .await
+            .expect("exact DARWIN_APP_BUNDLE_CAPABLE_COMMIT must be allowed");
+        let err = verify_darwin_app_bundle_capable(
+            &signing_state,
+            "nick",
+            super::super::macos_signing::auto::TRUSTED_BASELINE_SIGNER_COMMIT,
+        )
+        .await
+        .expect_err("pre-A1 baseline must be rejected");
+        assert_eq!(err.code, "tool.darwin_app_bundle_unsupported");
+        assert!(
+            err.message.contains(capable),
+            "error must name required commit {capable}: {}",
+            err.message
+        );
     }
 
     #[laravel::test(app = testing)]

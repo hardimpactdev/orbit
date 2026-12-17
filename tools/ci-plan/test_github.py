@@ -675,6 +675,8 @@ class GitHubTests(unittest.TestCase):
             (f"orbit-agent-{sha}-linux-x86_64.tar.gz", "linux-x86_64"),
             (f"orbit-agent-{sha}-darwin-arm64.tar.gz", "darwin-arm64"),
             (f"orbit-agent-{sha}-darwin-arm64.tar.gz.sha256", "darwin-arm64"),
+            (f"orbit-agent-{sha}-darwin-arm64.zip", "darwin-arm64"),
+            (f"orbit-agent-{sha}-darwin-arm64.zip.sha256", "darwin-arm64"),
         ]:
             with self.subTest(name):
                 self.assertEqual(github.ASSET.fullmatch(name)["platform"], platform)
@@ -728,7 +730,7 @@ class GitHubTests(unittest.TestCase):
         sha = "a" * 40
         gateway = f"orbit-gateway-{sha}-linux-x86_64"
         linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
-        darwin = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+        darwin = f"orbit-agent-{sha}-darwin-arm64.zip"
 
         def pair(name, created_at, asset_id):
             return [
@@ -770,7 +772,7 @@ class GitHubTests(unittest.TestCase):
     def test_agent_publish_retry_pairs_only_linux_checksum_and_never_uploads_darwin(self):
         sha, linux_digest, darwin_digest = "a" * 40, "b" * 64, "d" * 64
         linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
-        darwin = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+        darwin = f"orbit-agent-{sha}-darwin-arm64.zip"
         # Retry with Linux binary already uploaded and a legacy pre-existing Darwin asset without checksum.
         existing = [
             {"id": 1, "state": "uploaded", "digest": f"sha256:{linux_digest}", "name": linux},
@@ -795,7 +797,7 @@ class GitHubTests(unittest.TestCase):
     def test_agent_publish_retry_rejects_missing_or_mismatched_published_linux_digest(self):
         sha, linux_digest = "a" * 40, "b" * 64
         linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
-        darwin = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+        darwin = f"orbit-agent-{sha}-darwin-arm64.zip"
         cases = [
             ("missing published binary digest", [{"state": "uploaded", "digest": "", "name": linux}],
              "GitHub has no SHA-256"),
@@ -819,7 +821,7 @@ class GitHubTests(unittest.TestCase):
     def test_publish_rejects_missing_or_malformed_checksums_before_release_lookup(self):
         sha = "a" * 40
         linux = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
-        darwin = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+        darwin = f"orbit-agent-{sha}-darwin-arm64.zip"
         cases = [
             ("missing darwin checksum", lambda d: (d / f"{darwin}.sha256").unlink(), ValueError),
             ("missing linux checksum", lambda d: (d / f"{linux}.sha256").unlink(), ValueError),

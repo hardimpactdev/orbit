@@ -46,7 +46,7 @@ pub(crate) fn product_artifact(
         ),
         SigningProduct::DarwinTechnician => (
             ArtifactKey::MacosTechnician,
-            format!("orbit-agent-{source_commit}-darwin-arm64.tar.gz"),
+            format!("orbit-agent-{source_commit}-darwin-arm64.zip"),
         ),
         SigningProduct::OrbitApp => (ArtifactKey::MacosOrbit, "orbit-macos-arm64.zip".to_owned()),
     }
