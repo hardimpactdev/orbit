@@ -482,7 +482,7 @@ async fn start(
         queued,
     } = plan;
     let output = Output::new(task, number, &round, "started");
-    let request_id = Uuid::new_v4();
+    let request_id = Uuid::now_v7();
     let text = instruction(&round);
     let admitted = round.clone();
     let admit: orbit_extension::AdmitOperation = Box::new(move |operation: Uuid| {

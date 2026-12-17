@@ -485,6 +485,7 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
                 nudged: false,
                 settled: Vec::new(),
                 runs: Vec::new(),
+                handoffs: Vec::new(),
                 turn: Turn::Pending {
                     request_id: Uuid::new_v4(),
                     prompt: Some("Make the button blue.".into()),
