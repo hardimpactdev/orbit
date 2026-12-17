@@ -421,8 +421,9 @@ class Nats:
         if frame.kind != 'INFO':
             raise Refused('NATS did not start with INFO')
         self.info = json.loads(frame.payload)
-        if self.info.get('tls_required') or self.info.get('tls_available'):
-            raise Refused('refused: the NATS server offers TLS; the proof connects in plain text only')
+        # `tls_available` alone still admits a plain client, as the Gateway connects on the clone.
+        if self.info.get('tls_required'):
+            raise Refused('refused: the NATS server requires TLS; the proof connects in plain text only')
         nonce = self.info.get('nonce')
         if not isinstance(nonce, str) or not nonce:
             raise Refused('refused: the NATS server offers no nkey nonce')

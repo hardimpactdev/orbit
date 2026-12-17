@@ -39,11 +39,12 @@ def hdrs(msg_id):
 class FakeNats:
     """A one-connection-at-a-time NATS server that requires a valid nkey signature."""
 
-    def __init__(self, messages=(), last_seq=None, push=(), tls=False):
+    def __init__(self, messages=(), last_seq=None, push=(), tls=False, tls_available=False):
         self.messages = list(messages)  # (seq, subject, data bytes, header bytes or b'')
         self.last_seq = last_seq if last_seq is not None else max([m[0] for m in self.messages] or [0])
         self.push = list(push)  # (subject, payload, with_headers)
         self.tls = tls
+        self.tls_available = tls_available
         self.connect = None
         self.signature_ok = False
         self.errors = []
@@ -83,6 +84,8 @@ class FakeNats:
         info = {'server_id': 'FAKESERVER', 'nonce': NONCE, 'headers': True, 'jetstream': True}
         if self.tls:
             info['tls_required'] = True
+        if self.tls_available:
+            info['tls_available'] = True
         conn.sendall(b'INFO ' + json.dumps(info).encode() + b'\r\n')
         reader = conn.makefile('rb')
         subs = {}
@@ -283,7 +286,13 @@ class GuardTests(Base):
         err = self.refused(self.env(url='tls://127.0.0.1:4222'), '--allow-host', '127.0.0.1')
         self.assertIn('nats://', err)
 
-    def test_server_offering_tls_is_refused(self):
+    def test_server_that_only_offers_tls_admits_the_plain_proof(self):
+        server = self.server(tls_available=True)
+        code, out, err = self.run_cli('check', '--env', self.env(server), '--allow-host', '127.0.0.1')
+        self.assertEqual(code, 0, err)
+        self.assertTrue(server.signature_ok)
+
+    def test_server_requiring_tls_is_refused(self):
         server = self.server(tls=True)
         err = self.refused(self.env(server), '--allow-host', '127.0.0.1')
         self.assertIn('TLS', err)
