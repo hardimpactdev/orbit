@@ -1324,7 +1324,13 @@ impl ChatView {
                         return;
                     }
                     let _ = wheels.update(cx, |view, _| {
-                        view.last_scroll_up = dy > px(0.0);
+                        if view
+                            .timeline_bounds
+                            .get()
+                            .is_some_and(|bounds| bounds.contains(&event.position))
+                        {
+                            view.last_scroll_up = dy > px(0.0);
+                        }
                     });
                 });
                 let downs = view.clone();

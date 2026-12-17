@@ -449,3 +449,146 @@ fn uds_multiplexed_bridge_concurrent_and_faster_than_http() {
 
     let _ = std::fs::remove_file(&sock_path);
 }
+
+#[cfg(unix)]
+#[test]
+fn uds_disconnect_after_send_returns_error_without_http_replay() {
+    use std::os::unix::net::UnixListener;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sock_path = std::env::temp_dir().join(format!(
+        "conn-m14-drop-{}-{}.sock",
+        std::process::id(),
+        stamp % 1_000_000_000
+    ));
+    let _ = std::fs::remove_file(&sock_path);
+    let uds_listener = UnixListener::bind(&sock_path).unwrap();
+
+    // Mock UDS server: answers initialize/notifications, then drops the socket mid-call as soon
+    // as it reads the first `tools/call` frame (simulating a server crash after receiving a
+    // non-idempotent tool call).
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = uds_listener.accept() else {
+            return;
+        };
+        loop {
+            let mut len_buf = [0u8; 4];
+            if stream.read_exact(&mut len_buf).is_err() {
+                return;
+            }
+            let len = u32::from_be_bytes(len_buf) as usize;
+            let mut buf = vec![0u8; len];
+            if stream.read_exact(&mut buf).is_err() {
+                return;
+            }
+            let req: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+            let seq = req["seq"].as_u64().unwrap();
+            let body = req["body"].as_str().unwrap();
+            let msg: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
+            if msg["method"].as_str() == Some("tools/call") {
+                // Drop connection without replying after receiving the request.
+                drop(stream);
+                return;
+            }
+            let reply = match msg["method"].as_str() {
+                Some("initialize") => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": {"protocolVersion": "2025-06-18", "capabilities": {}}
+                })
+                .to_string(),
+                _ => String::new(),
+            };
+            let status = if reply.is_empty() { 202u16 } else { 200u16 };
+            let resp = serde_json::json!({
+                "seq": seq,
+                "status": status,
+                "sid": "s-uds-drop",
+                "ct": "application/json",
+                "body": reply,
+            });
+            let encoded = serde_json::to_vec(&resp).unwrap();
+            let _ = stream.write_all(&(encoded.len() as u32).to_be_bytes());
+            let _ = stream.write_all(&encoded);
+            let _ = stream.flush();
+        }
+    });
+
+    let http_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_seen = Arc::new(Mutex::new(Vec::new()));
+    serve(http_listener, Arc::clone(&http_seen));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_conn-server"))
+        .arg("acp-mcp-bridge")
+        .env(
+            "T3_ACP_MCP_ENDPOINT",
+            format!("http://127.0.0.1:{http_port}/mcp"),
+        )
+        .env("CONN_ACP_MCP_AUTHORIZATION", "Bearer secret")
+        .env("CONN_ACP_MCP_UDS", &sock_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#
+    )
+    .unwrap();
+    let mut init_line = String::new();
+    stdout.read_line(&mut init_line).unwrap();
+    let init_val: serde_json::Value = serde_json::from_str(&init_line).unwrap();
+    assert_eq!(init_val["id"], 1);
+
+    // First tools/call: received by UDS, then UDS disconnects mid-flight. Must return JSON-RPC
+    // error and MUST NOT replay over HTTP.
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{{"name":"non_idempotent"}}}}"#
+    )
+    .unwrap();
+    let mut dropped_line = String::new();
+    stdout.read_line(&mut dropped_line).unwrap();
+    let dropped_val: serde_json::Value = serde_json::from_str(&dropped_line).unwrap();
+    assert_eq!(dropped_val["id"], 42);
+    assert!(
+        dropped_val["error"].is_object(),
+        "post-send UDS disconnect must surface a JSON-RPC error, got: {dropped_val}"
+    );
+    assert_eq!(
+        http_seen.lock().unwrap().len(),
+        0,
+        "post-send UDS disconnect must NEVER replay the request over HTTP"
+    );
+
+    // Subsequent tools/call: stale uds_path was cleared, so future calls fall back to HTTP.
+    writeln!(
+        stdin,
+        r#"{{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{{"name":"next_call"}}}}"#
+    )
+    .unwrap();
+    let mut next_line = String::new();
+    stdout.read_line(&mut next_line).unwrap();
+    let next_val: serde_json::Value = serde_json::from_str(&next_line).unwrap();
+    assert_eq!(next_val["id"], 43);
+    assert_eq!(next_val["result"]["structuredContent"]["ok"], true);
+    assert!(
+        http_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|req| req.contains(r#""id":43"#)),
+        "subsequent call after clearing uds_path should use HTTP fallback"
+    );
+
+    drop(stdin);
+    let _ = child.wait();
+    let _ = std::fs::remove_file(&sock_path);
+}
