@@ -399,17 +399,18 @@ pub(crate) async fn turn(
 pub(crate) async fn finish_interactive(
     host: Arc<dyn Host>,
     id: i64,
+    input: workflow::InteractiveFinishInput,
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = group(id).await?;
-    workflow::check_interactive_finish(&task).await?;
+    workflow::check_interactive_finish(&*host, &task, &input).await?;
     let worker = Arc::clone(&host);
     host.start_operation_with_output(
         FINISH,
         lock,
-        Box::pin(
-            async move { OperationOutput::new(workflow::interactive_finish(&worker, id).await?) },
-        ),
+        Box::pin(async move {
+            OperationOutput::new(workflow::interactive_finish(&worker, id, input).await?)
+        }),
     )
     .await
 }

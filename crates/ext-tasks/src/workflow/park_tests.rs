@@ -592,6 +592,7 @@ async fn an_interactive_linux_task_never_parks_also_after_finish_and_publication
         last_request: None,
         last_run_id: None,
         finished_commit: Some(commit(HEAD)),
+        recovered_request_id: None,
     });
     workflow.step = Step::Approved(commit(HEAD));
     store::save(group.id, &workflow).await.unwrap();

@@ -22330,12 +22330,43 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Hands the latest verified delivery receipt candidate of an idle interactive task to the normal guarded Project check (`tasks.check`), independent reviewer, and publication flow once. Refuses busy turns (`409 tasks.turn_in_progress`), unanswered questions or approvals (`409 tasks.awaiting_input`), failed turns (`409 tasks.turn_failed`), or idle turns with no valid delivery receipt (`409 tasks.candidate_missing`). Safe to repeat after disconnects or restarts: confirms an in-progress finish or resumes an interrupted check without starting a second check or review. Finish never pushes, opens or merges on its own: publication follows the task's `pr_mode`, and with the Project's `auto_merge` off only a person merges. An interactive Linux task keeps its copy and private preview until `task:complete` or `task:cancel` destroys the Instance.",
+        "description": "Hands the latest verified delivery receipt candidate of an idle interactive task to the normal guarded Project check (`tasks.check`), independent reviewer, and publication flow once. Refuses busy turns (`409 tasks.turn_in_progress`), unanswered questions or approvals (`409 tasks.awaiting_input`), failed turns (`409 tasks.turn_failed`), or idle turns with no valid delivery receipt (`409 tasks.candidate_missing`). Optionally accepts `candidate_commit` and `pending_request_id` together (never null) for explicit operator recovery of an existing clean commit on the reserved task branch after an initial interactive `dispatch_failed` with zero acknowledged turns: verifies branch, clean `HEAD == candidate_commit`, and strict ancestry from `starting_commit` via the existing isolated `instance.check` without running a command, rechecks exact state and pending request under the task lock, commits `Step::Checking` with no synthetic delivery receipt, and starts the normal `tasks.check` -> independent review -> publication path without resending the initial implementation prompt. Safe to repeat after disconnects or restarts: confirms an in-progress finish (matching `candidate_commit` and `pending_request_id` when recovery fields are supplied) or resumes an interrupted check without starting a second check or review. Finish never pushes, opens or merges on its own: publication follows the task's `pr_mode`, and with the Project's `auto_merge` off only a person merges. An interactive Linux task keeps its copy and private preview until `task:complete` or `task:cancel` destroys the Instance.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
           }
         ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "dependentRequired": {
+                  "candidate_commit": [
+                    "pending_request_id"
+                  ],
+                  "pending_request_id": [
+                    "candidate_commit"
+                  ]
+                },
+                "properties": {
+                  "candidate_commit": {
+                    "type": "string",
+                    "pattern": "^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$",
+                    "description": "Optional recovery target: full 40- or 64-character hexadecimal Git commit SHA cleanly checked out on the reserved task branch. Must be supplied with `pending_request_id`."
+                  },
+                  "pending_request_id": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "Optional recovery guard: exact non-nil `interactive.pending_request_id` of the unacknowledged initial interactive dispatch. Must be supplied with `candidate_commit`."
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "202": {
             "description": "Accepted. Returns the `tasks.finish` Operation.",
@@ -22354,7 +22385,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled, the task is not interactive or finishable, has an unacknowledged dispatch (`tasks.dispatch_unacknowledged`), has an active turn (`tasks.turn_in_progress`), is waiting for input/approval (`tasks.awaiting_input`), failed on its latest turn (`tasks.turn_failed`), has no delivery receipt ready (`tasks.candidate_missing`), or has no active Instance.",
+            "description": "Tasks is disabled, the task is not interactive or finishable, has an unacknowledged dispatch (`tasks.dispatch_unacknowledged`), has an active turn or unsettled buffered Conn activity (`tasks.turn_in_progress`), is waiting for input/approval (`tasks.awaiting_input`), failed on its latest turn (`tasks.turn_failed`), has no delivery receipt ready (`tasks.candidate_missing`), is already finishing with a different commit or recovery identity (`tasks.already_finishing`), cannot use explicit recovery (`tasks.recovery_not_applicable`), mismatched `pending_request_id` (`tasks.pending_request_mismatch`), conflicts with a buffered delivery receipt (`tasks.recovery_conflict`), names `starting_commit` (`tasks.recovery_empty_candidate`), failed checkout/baseline verification (`tasks.recovery_checkout_mismatch`), is waking (`tasks.instance_waking`), or has no active awake restricted Instance on an online node.",
             "content": {
               "application/json": {
                 "schema": {
@@ -22364,7 +22395,7 @@
             }
           },
           "422": {
-            "description": "Invalid task ID (`validation_failed`).",
+            "description": "Invalid task ID or invalid optional recovery body (`validation_failed`).",
             "content": {
               "application/json": {
                 "schema": {

@@ -1731,6 +1731,7 @@ async fn pending_observation_buffer_dedups_filters_and_reconciles_promptless_fol
             }),
             last_run_id: Some("run-1".into()),
             finished_commit: None,
+            recovered_request_id: None,
         }),
         step: Step::Agent(ActiveAgent {
             id: agent_id,
