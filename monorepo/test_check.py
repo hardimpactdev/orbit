@@ -434,7 +434,14 @@ class ApiDrift(unittest.TestCase):
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())
         self.assertIn("CONTRACT conn-me: GET /api/v1/conn/me", out.getvalue())
         self.assertNotIn("contract but not", out.getvalue())
-        self.assertIn("inventory: 306 documented operations over 221 paths", out.getvalue())
+        openapi = json.loads((check.ROOT / "docs" / "openapi.json").read_text())
+        expected_paths = len(openapi["paths"])
+        expected_ops = sum(
+            1 for methods in openapi["paths"].values()
+            for method, spec in methods.items()
+            if method in {"get", "post", "put", "patch", "delete", "head", "options"} and isinstance(spec, dict) and spec.get("operationId")
+        )
+        self.assertIn(f"inventory: {expected_ops} documented operations over {expected_paths} paths", out.getvalue())
         self.assertIn("historical (release 2214, not coverage): 46 ids, 30 unsupported, 7 GAP", out.getvalue())
 
 

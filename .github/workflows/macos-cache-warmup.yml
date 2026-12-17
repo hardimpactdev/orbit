@@ -8,22 +8,10 @@ name: Hosted macOS cache warm-up
 # Never publishes artifacts, never signs, holds only `contents: read`, and uses the exact same
 # cache keys that `conn-gpui-checks.yml` and `conn-ios-checks.yml` restore.
 
+# Manual-only (`workflow_dispatch`) fallback warm-up: automatic pushes are disabled so hosted
+# macOS caches do not consume ~2 GB of the repository's 10 GB Actions cache quota while self-hosted
+# `orbit-nick` Macs handle >90% of GPUI/iOS runs.
 on:
-  push:
-    branches: [main]
-    paths:
-      - conn/Cargo.lock
-      - conn/Cargo.toml
-      - conn/rust-toolchain.toml
-      - conn/crates/**
-      - conn/apps/gpui/Cargo.lock
-      - conn/apps/gpui/Cargo.toml
-      - conn/apps/gpui/rust-toolchain.toml
-      - conn/apps/gpui/crates/**
-      - conn/apps/ios/project.yml
-      - conn/apps/ios/scripts/build-core.sh
-      - contracts/**
-      - .github/workflows/macos-cache-warmup.yml
   workflow_dispatch:
 
 permissions:

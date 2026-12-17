@@ -106,6 +106,24 @@ RELEASE_SELF_HOSTED_TRUST_CONDITION = (
 )
 
 
+MAIN_LINUX_RELEASE_TRUST_CONDITION = (
+    "github.repository == 'hardimpactdev/orbit'"
+    " && github.event_name == 'push'"
+    " && github.ref == 'refs/heads/main'"
+    " && ((github.actor != ''"
+    " && !endsWith(github.actor, '[bot]')"
+    " && github.triggering_actor != ''"
+    " && !endsWith(github.triggering_actor, '[bot]')"
+    " && github.event.sender.type == 'User')"
+    " || (github.actor == 'github-merge-queue[bot]'"
+    " && github.actor_id == '118344674'"
+    " && (github.triggering_actor == 'github-merge-queue[bot]' || github.triggering_actor == 'nckrtl')"
+    " && github.event.sender.type == 'Bot'"
+    " && github.event.sender.login == 'github-merge-queue[bot]'"
+    " && github.event.sender.id == 118344674))"
+)
+
+
 def _self_hosted_mac_runs_on(flag_var, runner_label):
     return f"${{{{ vars.{flag_var} == 'true' && {SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'xcode-27' }}}}"
 
@@ -114,12 +132,17 @@ def _self_hosted_linux_runs_on(flag_var, runner_label, lease_condition):
     return f"${{{{ vars.{flag_var} == 'true' && {lease_condition} && {SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'ubuntu-24.04' }}}}"
 
 
+def _self_hosted_main_linux_release_runs_on(flag_var, runner_label):
+    return f"${{{{ vars.{flag_var} == 'true' && {MAIN_LINUX_RELEASE_TRUST_CONDITION} && '{runner_label}' || 'ubuntu-24.04' }}}}"
+
+
 def _self_hosted_release_mac_runs_on(flag_var, runner_label):
     return f"${{{{ vars.{flag_var} == 'true' && {RELEASE_SELF_HOSTED_TRUST_CONDITION} && '{runner_label}' || 'xcode-27' }}}}"
 
 
 ORBIT_NICK_RUNS_ON = _self_hosted_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
 ORBIT_NICK_RELEASE_RUNS_ON = _self_hosted_release_mac_runs_on("ORBIT_NICK_CI_ENABLED", "orbit-nick")
+ORBIT_LINUX_RELEASE_RUNS_ON = _self_hosted_main_linux_release_runs_on("ORBIT_LINUX_RELEASE_CI_ENABLED", "orbit-linux-release")
 REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
     ("ci.yml", "release-agent-darwin"): ORBIT_NICK_RUNS_ON,
     ("conn-gpui-checks.yml", "macos"): ORBIT_NICK_RUNS_ON,
@@ -158,11 +181,18 @@ REVIEWED_PR_SELF_HOSTED_RUNS_ON = {
         "ORBIT_LINUX_CI_ENABLED", "orbit-linux", "inputs.bindings_runner == 'orbit-linux'"
     ),
 }
+REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON = {
+    ("ci.yml", "release-binaries"): ORBIT_LINUX_RELEASE_RUNS_ON,
+}
 REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON = {
     ("conn-server-release.yml", "macos"): ORBIT_NICK_RELEASE_RUNS_ON,
     ("conn-server-release.yml", "verify-signed"): ORBIT_NICK_RELEASE_RUNS_ON,
 }
-REVIEWED_SELF_HOSTED_RUNS_ON = REVIEWED_PR_SELF_HOSTED_RUNS_ON | REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON
+REVIEWED_SELF_HOSTED_RUNS_ON = (
+    REVIEWED_PR_SELF_HOSTED_RUNS_ON
+    | REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON
+    | REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON
+)
 
 
 class _GHValue:
@@ -512,6 +542,7 @@ class WorkflowTests(unittest.TestCase):
             set(REVIEWED_SELF_HOSTED_RUNS_ON),
             {
                 ("ci.yml", "release-agent-darwin"),
+                ("ci.yml", "release-binaries"),
                 ("ci.yml", "rust"),
                 ("ci.yml", "rust-clippy"),
                 ("ci.yml", "nats"),
@@ -535,7 +566,6 @@ class WorkflowTests(unittest.TestCase):
             ("ci.yml", "verdict"),
             ("ci.yml", "required"),
             ("ci.yml", "publish"),
-            ("ci.yml", "release-binaries"),
             ("conn-gpui-checks.yml", "scripts"),
             ("conn-gpui-checks.yml", "checks"),
             ("conn-ios-checks.yml", "checks"),
@@ -729,6 +759,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNotNone(rel_trust_match, "RELEASE_SELF_HOSTED_TRUST_CONDITION not found in release-lib.mjs")
         js_rel_trust = "".join(re.findall(r'"([^"]*)"', rel_trust_match.group(1)))
         self.assertEqual(js_rel_trust, RELEASE_SELF_HOSTED_TRUST_CONDITION)
+        main_rel_trust_match = re.search(
+            r"const MAIN_LINUX_RELEASE_TRUST_CONDITION =\s*((?:\s*\"[^\"]*\"\s*\+?\s*)+);",
+            release_lib,
+        )
+        self.assertIsNotNone(main_rel_trust_match, "MAIN_LINUX_RELEASE_TRUST_CONDITION not found in release-lib.mjs")
+        js_main_rel_trust = "".join(re.findall(r'"([^"]*)"', main_rel_trust_match.group(1)))
+        self.assertEqual(js_main_rel_trust, MAIN_LINUX_RELEASE_TRUST_CONDITION)
         if shutil.which("node"):
             import json
             out = subprocess.check_output(
@@ -737,7 +774,7 @@ class WorkflowTests(unittest.TestCase):
                     "--input-type=module",
                     "-e",
                     "import * as R from './conn/apps/server/tools/release/release-lib.mjs';"
-                    "console.log(JSON.stringify([...R.REVIEWED_PR_SELF_HOSTED_RUNS_ON, ...R.REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON]));",
+                    "console.log(JSON.stringify([...R.REVIEWED_PR_SELF_HOSTED_RUNS_ON, ...R.REVIEWED_MAIN_LINUX_RELEASE_RUNS_ON, ...R.REVIEWED_RELEASE_SELF_HOSTED_RUNS_ON]));",
                 ],
                 cwd=ROOT,
                 text=True,
@@ -747,6 +784,45 @@ class WorkflowTests(unittest.TestCase):
                 for entry in json.loads(out)
             }
             self.assertEqual(js_reviewed, REVIEWED_SELF_HOSTED_RUNS_ON)
+
+        # Main-only Linux release builder (`release-binaries`) runs on `orbit-linux-release` ONLY
+        # for trusted pushes to refs/heads/main on hardimpactdev/orbit; PRs & merge_group fall back.
+        rel_expr = load("ci.yml")["jobs"]["release-binaries"]["runs-on"]
+        self.assertEqual(rel_expr, ORBIT_LINUX_RELEASE_RUNS_ON)
+        rel_human_push = {
+            "vars.ORBIT_LINUX_RELEASE_CI_ENABLED": "true",
+            "github.repository": "hardimpactdev/orbit",
+            "github.event_name": "push",
+            "github.ref": "refs/heads/main",
+            "github.actor": "nckrtl",
+            "github.triggering_actor": "nckrtl",
+            "github.event.sender.type": "User",
+        }
+        rel_mq_push = {
+            "vars.ORBIT_LINUX_RELEASE_CI_ENABLED": "true",
+            "github.repository": "hardimpactdev/orbit",
+            "github.event_name": "push",
+            "github.ref": "refs/heads/main",
+            "github.actor": "github-merge-queue[bot]",
+            "github.actor_id": "118344674",
+            "github.triggering_actor": "github-merge-queue[bot]",
+            "github.event.sender.type": "Bot",
+            "github.event.sender.login": "github-merge-queue[bot]",
+            "github.event.sender.id": 118344674,
+        }
+        self.assertEqual(str(eval_github_expression(rel_expr, rel_human_push)), "orbit-linux-release")
+        self.assertEqual(str(eval_github_expression(rel_expr, rel_mq_push)), "orbit-linux-release")
+        self.assertEqual(str(eval_github_expression(rel_expr, rel_mq_push | {"github.triggering_actor": "nckrtl"})), "orbit-linux-release")
+        for bad_label, bad_ctx in [
+            ("flag off", rel_human_push | {"vars.ORBIT_LINUX_RELEASE_CI_ENABLED": "false"}),
+            ("pull_request", rel_human_push | {"github.event_name": "pull_request"}),
+            ("merge_group", rel_human_push | {"github.event_name": "merge_group", "github.ref": "refs/heads/gh-readonly-queue/main/pr-1"}),
+            ("feature branch push", rel_human_push | {"github.ref": "refs/heads/feature"}),
+            ("other repo", rel_human_push | {"github.repository": "other/orbit"}),
+            ("bot user push", rel_human_push | {"github.actor": "dependabot[bot]", "github.triggering_actor": "dependabot[bot]"}),
+            ("wrong mq id", rel_mq_push | {"github.actor_id": "99999999"}),
+        ]:
+            self.assertEqual(str(eval_github_expression(rel_expr, bad_ctx)), "ubuntu-24.04", bad_label)
 
         job_specs = (
             ("ci.yml", "release-agent-darwin", "ORBIT_NICK_CI_ENABLED", "orbit-nick", "xcode-27", False, {}),
@@ -2356,7 +2432,7 @@ class WorkflowTests(unittest.TestCase):
                         self.assertIn("runner.environment == 'self-hosted'", step["if"])
                 if step.get("uses", "").startswith("Swatinem/rust-cache@"):
                     with self.subTest(job=job_name):
-                        if job_name in {"release-agent-darwin", "rust", "rust-clippy", "nats"}:
+                        if job_name in {"release-binaries", "release-agent-darwin", "rust", "rust-clippy", "nats"}:
                             self.assertEqual(
                                 step.get("if"),
                                 "needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'",
@@ -4277,14 +4353,21 @@ class StationWorkflowTests(unittest.TestCase):
         # The only Station node any Orbit job reaches is ci.yml's own check job, through Checks verdict,
         # which runs always(); the check job runs only when the plan selects it, and a main push plans
         # with plan.py, which never does. So on main it is skipped and nothing waits on station-linux.yml.
+        # Read-only release build jobs (`release-binaries`, `release-agent-darwin`) overlap with checks
+        # via `needs: [plan]` and never reach `station-linux`. Publication and Apple signing-input jobs
+        # still gate on `verdict`, which runs `always()` and skips `station-linux` on main pushes.
         station_nodes = {job for job in ci if "station" in job}
         self.assertEqual(station_nodes, {"station-linux"})
+        parallel_builds = {"release-binaries", "release-agent-darwin"}
         for job in (*gate.RELEASE_JOBS, *gate.APPLE_SIGNING_JOBS):
             reached = closure(job)
-            self.assertEqual(reached & station_nodes, {"station-linux"}, job)
+            if job in parallel_builds:
+                self.assertEqual(reached & station_nodes, set(), job)
+            else:
+                self.assertEqual(reached & station_nodes, {"station-linux"}, job)
+                self.assertTrue(ci[job]["if"].strip().startswith("always()"), job)
             self.assertTrue(all("station-linux" not in as_list(ci[other].get("needs"))
                                 for other in reached | {job} if other not in ("verdict", "required")), job)
-            self.assertTrue(ci[job]["if"].strip().startswith("always()"), job)
         self.assertEqual(ci["verdict"]["if"], "always()")
         self.assertEqual(ci["required"]["if"], "always()")
         self.assertEqual(ci["station-linux"]["if"], "contains(fromJSON(needs.plan.outputs.selected || '[]'), "
