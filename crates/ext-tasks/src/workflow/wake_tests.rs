@@ -1265,6 +1265,9 @@ async fn an_interactive_turn_to_a_sleeping_task_instance_is_refused_waking_and_i
         (refused.status, refused.code),
         (409, "tasks.instance_waking")
     );
+    // The caller must send the turn again: nothing says it runs by itself after the wake.
+    assert!(refused.message.contains("Send the same turn again"));
+    assert!(!refused.message.contains("runs once it is awake"));
     no_turn_recorded(group.id).await;
     // The turn's Operation refuses the same way, should the task instance fall asleep after the check.
     let refused = interactive_turn(&host, group.id, edit(request))

@@ -2569,9 +2569,18 @@ pub(crate) async fn check_interactive_turn(
 /// the same turn again when the task instance is awake. A deduplicated turn sends nothing and needs no task instance.
 async fn ready_for_turn(host: &dyn Host, task: i64, plan: &TurnPlan) -> HostResult<()> {
     if !matches!(plan, TurnPlan::Deduplicated { .. }) && !wake::ready(host, task).await? {
-        return Err(wake::waking());
+        return Err(turn_waking());
     }
     Ok(())
+}
+
+/// [`wake::waking`]'s code for a turn, whose text is dropped and must be sent again: unlike a publication or merge
+/// round, it does not run by itself after the wake.
+fn turn_waking() -> Refusal {
+    Refusal::conflict(
+        "tasks.instance_waking",
+        "The task instance is being woken; nothing was recorded. Send the same turn again once it is awake.",
+    )
 }
 
 /// Executes an interactive follow-up turn under the task lock.
