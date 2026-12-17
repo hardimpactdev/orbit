@@ -12,13 +12,17 @@
 //! directory rename (`renameat2(..., RENAME_NOREPLACE)` on Linux) and refuses to overwrite changed
 //! bytes.
 
-use std::ffi::CString;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, CString};
 use std::fs::{DirBuilder, File};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
 
 use data_encoding::HEXLOWER;
 use orbit_proto::macos_signing::{
@@ -1077,4 +1081,345 @@ fn rename_dir_noreplace(parent_fd: BorrowedFd<'_>, src: &str, dst: &str) -> io::
             Err(io::Error::last_os_error())
         }
     }
+}
+
+/// Retention policy passed to [`prune_retained`] to bound Hub local retained signing directories
+/// without ever removing protected pins, in-flight operations, or SQLite history (ADR 0229).
+#[derive(Debug, Clone)]
+pub struct LocalPrunePolicy {
+    /// Maximum number of most-recent retained revisions kept per artifact key (`>= 1`).
+    pub max_releases_per_artifact: usize,
+    /// Grace window protecting freshly retained directories from immediate removal.
+    pub grace_window: Duration,
+    /// Reference UTC timestamp (injectable for deterministic tests).
+    pub now: DateTime<Utc>,
+    /// Globally protected revisions (e.g., active/desired/rollback 40-hex commits).
+    pub protected_global_revisions: BTreeSet<String>,
+    /// Artifact-scoped protected revisions (`artifact_key -> {revision}`).
+    pub protected_scoped_revisions: BTreeMap<String, BTreeSet<String>>,
+    /// Protected archive SHA-256 digests referenced by nodes/tools/operations.
+    pub protected_sha256s: BTreeSet<String>,
+    /// Open `operations.id` UUIDs that must never be pruned.
+    pub protected_operation_ids: BTreeSet<Uuid>,
+    /// Pre-computed `Keep Set K = P ∪ Top-N` from `release_publications` per `artifact_key`.
+    pub keep_revisions_by_artifact: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Summary of one [`prune_retained`] run on Hub local retained signing storage.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalPruneReport {
+    /// Operation UUID directory names removed from `storage_root`.
+    pub pruned_operation_ids: Vec<String>,
+    /// Count of retained operation directories kept.
+    pub kept_dirs: usize,
+    /// Count of unpinned directories outside `K` skipped due to the grace window.
+    pub skipped_grace_dirs: usize,
+    /// Non-fatal per-entry errors encountered while inspecting or removing directories.
+    pub errors: Vec<String>,
+}
+
+struct LocalCandidate {
+    op_id: Uuid,
+    dir_name: String,
+    artifact_key: String,
+    revision: String,
+    archive_sha256: String,
+    mtime: DateTime<Utc>,
+}
+
+impl RetainedBinding {
+    fn artifact_key(&self) -> &'static str {
+        match self.target {
+            RetainedTarget::Commander => "macos/commander",
+            RetainedTarget::AgentStation => "macos/station",
+            RetainedTarget::DarwinTechnician => "macos/technician",
+            RetainedTarget::ChromiumCefArm64 => "macos/chromium",
+        }
+    }
+
+    fn retention_revision(&self) -> String {
+        match self.target {
+            RetainedTarget::ChromiumCefArm64 => match (&self.cef_version, &self.platform) {
+                (Some(ver), Some(plat)) => format!("{ver}/{plat}"),
+                _ => self.source_commit.clone(),
+            },
+            RetainedTarget::Commander
+            | RetainedTarget::AgentStation
+            | RetainedTarget::DarwinTechnician => self.source_commit.clone(),
+        }
+    }
+}
+
+/// Prunes retained `<storage_root>/<op_id>/` directories outside the keep set `K` using the same
+/// `openat(..., O_NOFOLLOW)` + owner-UID + `0700` hygiene as [`persist_retained`] and
+/// [`load_and_verify_retained`].
+///
+/// Never modifies SQLite `operations` or `operation_idempotency_keys` (ADR 0229), never follows
+/// symlinks, and never touches `.staging-*` directories or foreign-owned entries.
+pub fn prune_retained(
+    storage_root: &Path,
+    policy: &LocalPrunePolicy,
+) -> Result<LocalPruneReport, SignError> {
+    validate_storage_root_path(storage_root)?;
+    let euid = current_euid();
+
+    let root_fd = match open_dir_nofollow(storage_root) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(LocalPruneReport::default());
+        }
+        Err(err) => {
+            return Err(SignError::TransferFailed {
+                code: error_code::OUTPUT_MISMATCH,
+                message: format!("retained signing storage root failed security checks: {err}"),
+            });
+        }
+    };
+    let root_st = fstat_fd(root_fd.as_fd()).map_err(|err| SignError::TransferFailed {
+        code: error_code::OUTPUT_UNAVAILABLE,
+        message: format!("stat retained signing storage root: {err}"),
+    })?;
+    validate_owner_dir_stat(&root_st, euid, "storage_root").map_err(|err| {
+        SignError::TransferFailed {
+            code: error_code::OUTPUT_MISMATCH,
+            message: format!("retained signing storage root failed security checks: {err}"),
+        }
+    })?;
+
+    let mut report = LocalPruneReport::default();
+    let entries = read_dir_entries(root_fd.as_fd()).map_err(|err| SignError::TransferFailed {
+        code: error_code::OUTPUT_UNAVAILABLE,
+        message: format!("read retained signing storage root: {err}"),
+    })?;
+
+    let mut by_artifact: BTreeMap<String, Vec<LocalCandidate>> = BTreeMap::new();
+    for name in entries {
+        if name == "." || name == ".." || name.starts_with(".staging-") {
+            continue;
+        }
+        let Ok(op_id) = Uuid::parse_str(&name) else {
+            continue;
+        };
+
+        let op_fd = match open_child_dir_nofollow(root_fd.as_fd(), &name, euid) {
+            Ok(fd) => fd,
+            Err(err) => {
+                report.errors.push(format!(
+                    "skipping retained entry {name}: security/open check failed: {err}"
+                ));
+                report.kept_dirs += 1;
+                continue;
+            }
+        };
+
+        let binding_raw =
+            match read_owner_only_file_at(op_fd.as_fd(), BINDING_FILENAME, euid, MAX_BINDING_BYTES)
+            {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    report.errors.push(format!(
+                        "skipping retained entry {name}: cannot read {BINDING_FILENAME}: {err}"
+                    ));
+                    report.kept_dirs += 1;
+                    continue;
+                }
+            };
+        let binding: RetainedBinding = match serde_json::from_slice(&binding_raw) {
+            Ok(b) => b,
+            Err(err) => {
+                report.errors.push(format!(
+                    "skipping retained entry {name}: invalid {BINDING_FILENAME}: {err}"
+                ));
+                report.kept_dirs += 1;
+                continue;
+            }
+        };
+        if binding.operation_id != op_id {
+            report.errors.push(format!(
+                "skipping retained entry {name}: binding operation_id {} mismatch",
+                binding.operation_id
+            ));
+            report.kept_dirs += 1;
+            continue;
+        }
+
+        let mtime = open_owner_only_file_at(op_fd.as_fd(), BINDING_FILENAME, euid)
+            .map(|(_, st)| stat_mtime(&st))
+            .or_else(|_| fstat_fd(op_fd.as_fd()).map(|st| stat_mtime(&st)))
+            .unwrap_or(policy.now);
+
+        let artifact_key = binding.artifact_key().to_owned();
+        let revision = binding.retention_revision();
+        let archive_sha256 = binding.receipt_sha256().as_str().to_owned();
+        by_artifact
+            .entry(artifact_key.clone())
+            .or_default()
+            .push(LocalCandidate {
+                op_id,
+                dir_name: name,
+                artifact_key,
+                revision,
+                archive_sha256,
+                mtime,
+            });
+    }
+
+    let max_keep = policy.max_releases_per_artifact.max(1);
+    let grace_delta =
+        TimeDelta::from_std(policy.grace_window).unwrap_or_else(|_| TimeDelta::minutes(10));
+    let cutoff = policy.now - grace_delta;
+
+    let mut removed_any = false;
+    for (artifact_key, mut candidates) in by_artifact {
+        // Order newest-first by `(mtime DESC, op_id DESC)` so local top-N works identically even
+        // when S3 release storage is not configured yet.
+        candidates.sort_by(|a, b| b.mtime.cmp(&a.mtime).then_with(|| b.op_id.cmp(&a.op_id)));
+
+        let mut keep_revisions: BTreeSet<String> = policy
+            .keep_revisions_by_artifact
+            .get(&artifact_key)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(scoped) = policy.protected_scoped_revisions.get(&artifact_key) {
+            keep_revisions.extend(scoped.iter().cloned());
+        }
+
+        // Select top-N distinct revisions present on local disk when the ledger keep set does not
+        // already provide N revisions (e.g., S3 unconfigured or local builds ahead of S3).
+        let mut local_top_revisions: BTreeSet<String> = BTreeSet::new();
+        for cand in &candidates {
+            if local_top_revisions.len() >= max_keep {
+                break;
+            }
+            local_top_revisions.insert(cand.revision.clone());
+        }
+        keep_revisions.extend(local_top_revisions);
+
+        // Keep at most one (newest) local operation directory per kept revision unless another
+        // operation ID is explicitly protected as open.
+        let mut kept_revisions_seen: BTreeSet<String> = BTreeSet::new();
+
+        for cand in candidates {
+            let explicitly_protected = policy.protected_operation_ids.contains(&cand.op_id)
+                || policy.protected_global_revisions.contains(&cand.revision)
+                || policy.protected_sha256s.contains(&cand.archive_sha256);
+
+            if explicitly_protected {
+                kept_revisions_seen.insert(cand.revision);
+                report.kept_dirs += 1;
+                continue;
+            }
+
+            if keep_revisions.contains(&cand.revision)
+                && kept_revisions_seen.insert(cand.revision.clone())
+            {
+                report.kept_dirs += 1;
+                continue;
+            }
+
+            // Outside keep set (or duplicate older op for same revision): enforce grace window.
+            if cand.mtime > cutoff {
+                report.skipped_grace_dirs += 1;
+                report.kept_dirs += 1;
+                continue;
+            }
+
+            match remove_retained_child_dir(root_fd.as_fd(), &cand.dir_name, euid) {
+                Ok(()) => {
+                    removed_any = true;
+                    report.pruned_operation_ids.push(cand.dir_name);
+                }
+                Err(err) => {
+                    report.errors.push(format!(
+                        "prune retained directory {} ({}/{}): {err}",
+                        cand.dir_name, cand.artifact_key, cand.revision
+                    ));
+                    report.kept_dirs += 1;
+                }
+            }
+        }
+    }
+
+    if removed_any && let Err(err) = fsync_fd(root_fd.as_fd()) {
+        report
+            .errors
+            .push(format!("fsync retained storage root after prune: {err}"));
+    }
+
+    report.pruned_operation_ids.sort();
+    Ok(report)
+}
+
+fn remove_retained_child_dir(
+    root_fd: BorrowedFd<'_>,
+    op_dir_name: &str,
+    euid: u32,
+) -> io::Result<()> {
+    let op_fd = open_child_dir_nofollow(root_fd, op_dir_name, euid)?;
+    let files = read_dir_entries(op_fd.as_fd())?;
+    for entry in files {
+        if entry == "." || entry == ".." {
+            continue;
+        }
+        // Only unlink non-directory entries inside `op_fd` (never recurses, never follows symlinks).
+        unlink_at(op_fd.as_fd(), &entry, 0)?;
+    }
+    drop(op_fd);
+    unlink_at(root_fd, op_dir_name, libc::AT_REMOVEDIR)
+}
+
+fn read_dir_entries(dir_fd: BorrowedFd<'_>) -> io::Result<Vec<String>> {
+    // Duplicate `dir_fd` because `fdopendir` takes ownership of the descriptor and `closedir` closes it.
+    // SAFETY: `dir_fd` is a valid open directory file descriptor.
+    let dup_raw = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `dup_raw` is an exclusively owned valid directory descriptor.
+    let dir_ptr = unsafe { libc::fdopendir(dup_raw) };
+    if dir_ptr.is_null() {
+        let err = io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed so `dup_raw` is still open and owned here.
+        unsafe {
+            libc::close(dup_raw);
+        }
+        return Err(err);
+    }
+
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a valid `DIR*` returned by `fdopendir`.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    let guard = DirGuard(dir_ptr);
+
+    // SAFETY: `guard.0` is a valid `DIR*` positioned at an arbitrary offset; rewind to start.
+    unsafe {
+        libc::rewinddir(guard.0);
+    }
+
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: `guard.0` is a valid `DIR*` exclusively owned by `guard`.
+        let entry = unsafe { libc::readdir(guard.0) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `entry` is non-null and `d_name` is a NUL-terminated C string within `dirent`.
+        let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if let Ok(name) = c_name.to_str() {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+fn stat_mtime(st: &libc::stat) -> DateTime<Utc> {
+    let secs = st.st_mtime;
+    let nanos = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
+    DateTime::from_timestamp(secs, nanos).unwrap_or_else(Utc::now)
 }

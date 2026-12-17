@@ -1,0 +1,1588 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io;
+use std::net::SocketAddr;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::{
+    Router,
+    body::{Bytes, to_bytes},
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse as _, Response},
+    serve::Listener,
+};
+use chrono::{DateTime, TimeDelta, TimeZone as _, Utc};
+use data_encoding::HEXLOWER;
+use laravel::config::Env;
+use laravel::crypt::{Cipher, Encrypter};
+use orbit_proto::macos_signing::{
+    ApprovedBinary, BinarySignReceipt, CEF_ASSET_NAME, CEF_PLATFORM, CEF_VERSION, ObjectKey,
+    OutputObjectRef, Sha256Hex, SignReceipt, TRUSTED_TEAM_ID,
+};
+use reqwest::{Client, Method};
+use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{ServerConfig, pki_types::PrivatePkcs8KeyDer},
+    server::TlsStream,
+};
+use url::{Position, Url};
+use uuid::Uuid;
+
+use super::ArtifactKey;
+use super::config::{
+    self, ConfigError, ReleaseStorageUpdate, is_valid_bucket, validate_https_origin,
+};
+use super::prune::{PruneOptions, run_prune};
+use super::publish::{
+    IMMUTABLE_CONFLICT_CODE, PublishError, PublishOutcome, PublishRequest, checksum_sidecar_line,
+    publish_artifact_with_options,
+};
+use super::s3::{
+    S3Client, S3Credentials, S3Destination, authorization_header, canonical_query_string,
+    hmac_sha256, http_client_builder, sign_string_to_sign,
+};
+use crate::db::{self, secrets};
+use crate::macos_signing::{LocalPrunePolicy, prune_retained};
+use crate::testing;
+
+const ACCESS_KEY: &str = "release-test-access-key";
+const SECRET_KEY: &str = "release-test-secret-key";
+const REGION: &str = "nl-ams1";
+const BUCKET: &str = "orbit-releases";
+
+#[derive(Clone)]
+struct StoredObject {
+    bytes: Bytes,
+    content_type: String,
+    etag: String,
+    last_modified: DateTime<Utc>,
+}
+
+struct ActiveMultipart {
+    key: String,
+    content_type: String,
+    parts: BTreeMap<usize, (String, Bytes)>,
+}
+
+#[derive(Default)]
+struct MockState {
+    requests: Vec<(String, String, Option<String>)>,
+    objects: BTreeMap<String, StoredObject>,
+    multiparts: HashMap<String, ActiveMultipart>,
+    aborted_uploads: Vec<String>,
+    next_upload_seq: u64,
+    max_list_keys: Option<usize>,
+    fail_probe: bool,
+    fail_upload_part: Option<usize>,
+    fixed_last_modified: Option<DateTime<Utc>>,
+}
+
+struct MockS3 {
+    endpoint: Url,
+    client: Client,
+    state: Arc<Mutex<MockState>>,
+    server: JoinHandle<()>,
+}
+
+impl MockS3 {
+    async fn start() -> Self {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("test certificate");
+        let client = http_client_builder()
+            .no_proxy()
+            .tls_certs_only([
+                reqwest::Certificate::from_der(cert.der()).expect("trust test certificate")
+            ])
+            .build()
+            .expect("test S3 client");
+        let tls = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )
+            .expect("test TLS server");
+        let tcp = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("mock S3 port");
+        let endpoint = Url::parse(&format!(
+            "https://{}",
+            tcp.local_addr().expect("mock address")
+        ))
+        .expect("mock URL");
+        let state = Arc::<Mutex<MockState>>::default();
+        let app = Router::new()
+            .fallback(mock_s3_handler)
+            .with_state(Arc::clone(&state));
+        let listener = TlsListener(tcp, TlsAcceptor::from(Arc::new(tls)));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("mock S3 server");
+        });
+        Self {
+            endpoint,
+            client,
+            state,
+            server,
+        }
+    }
+
+    fn destination(&self) -> S3Destination {
+        S3Destination {
+            endpoint: self.endpoint.clone(),
+            region: REGION.into(),
+            bucket: BUCKET.into(),
+        }
+    }
+
+    fn credentials(&self) -> S3Credentials<'static> {
+        S3Credentials {
+            access_key_id: ACCESS_KEY,
+            secret_access_key: SECRET_KEY,
+        }
+    }
+}
+
+impl Drop for MockS3 {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+struct TlsListener(TcpListener, TlsAcceptor);
+
+impl Listener for TlsListener {
+    type Io = TlsStream<TcpStream>;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (socket, addr) = self.0.accept().await.expect("test TCP socket");
+            if let Ok(stream) = self.1.accept(socket).await {
+                return (stream, addr);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> io::Result<Self::Addr> {
+        self.0.local_addr()
+    }
+}
+
+fn parse_query_map(raw_query: Option<&str>) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let Some(q) = raw_query else {
+        return map;
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let dk = percent_encoding::percent_decode_str(k)
+            .decode_utf8_lossy()
+            .into_owned();
+        let dv = percent_encoding::percent_decode_str(v)
+            .decode_utf8_lossy()
+            .into_owned();
+        map.insert(dk, dv);
+    }
+    map
+}
+
+fn verify_sigv4_headers(
+    method: &Method,
+    path: &str,
+    raw_query: Option<&str>,
+    headers: &HeaderMap,
+    body: &[u8],
+) {
+    let timestamp = headers["x-amz-date"].to_str().expect("x-amz-date");
+    let host = headers[header::HOST].to_str().expect("host");
+    let payload_hash = HEXLOWER.encode(&Sha256::digest(body));
+    assert_eq!(headers["x-amz-content-sha256"], payload_hash);
+
+    let canonical_query = raw_query.unwrap_or("");
+    let canonical = format!(
+        "{method}\n{path}\n{canonical_query}\nhost:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{timestamp}\n\nhost;x-amz-content-sha256;x-amz-date\n{payload_hash}"
+    );
+    let day = &timestamp[..8];
+    let scope = format!("{day}/{REGION}/s3/aws4_request");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
+        HEXLOWER.encode(&Sha256::digest(canonical.as_bytes()))
+    );
+    let expected_sig = sign_string_to_sign(day, REGION, SECRET_KEY, &string_to_sign);
+    assert_eq!(
+        headers[header::AUTHORIZATION],
+        format!(
+            "AWS4-HMAC-SHA256 Credential={ACCESS_KEY}/{scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={expected_sig}"
+        )
+    );
+}
+
+fn verify_presigned_query(path: &str, raw_query: &str, headers: &HeaderMap) -> bool {
+    let params = parse_query_map(Some(raw_query));
+    if params.get("X-Amz-Algorithm").map(String::as_str) != Some("AWS4-HMAC-SHA256") {
+        return false;
+    }
+    let Some(sig) = params.get("X-Amz-Signature") else {
+        return false;
+    };
+    let Some(timestamp) = params.get("X-Amz-Date") else {
+        return false;
+    };
+    let Some(cred) = params.get("X-Amz-Credential") else {
+        return false;
+    };
+    let Some(expires) = params.get("X-Amz-Expires") else {
+        return false;
+    };
+    let Some(signed_headers) = params.get("X-Amz-SignedHeaders") else {
+        return false;
+    };
+    let host = headers[header::HOST].to_str().expect("host");
+    let day = &timestamp[..8];
+    let scope = format!("{day}/{REGION}/s3/aws4_request");
+    if cred != &format!("{ACCESS_KEY}/{scope}") || signed_headers != "host" {
+        return false;
+    }
+    let canonical_query = canonical_query_string(&[
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+        ("X-Amz-Credential", cred.as_str()),
+        ("X-Amz-Date", timestamp.as_str()),
+        ("X-Amz-Expires", expires.as_str()),
+        ("X-Amz-SignedHeaders", "host"),
+    ]);
+    let canonical =
+        format!("GET\n{path}\n{canonical_query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD");
+    let string_to_sign = format!(
+        "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
+        HEXLOWER.encode(&Sha256::digest(canonical.as_bytes()))
+    );
+    let expected = sign_string_to_sign(day, REGION, SECRET_KEY, &string_to_sign);
+    sig == &expected
+}
+
+async fn mock_s3_handler(State(state): State<Arc<Mutex<MockState>>>, request: Request) -> Response {
+    let (parts, body) = request.into_parts();
+    let body = to_bytes(body, 32 * 1024 * 1024)
+        .await
+        .expect("mock S3 body");
+    let path = parts.uri.path().to_owned();
+    let raw_query = parts.uri.query().map(str::to_owned);
+    let query = parse_query_map(raw_query.as_deref());
+
+    let is_presigned = query.contains_key("X-Amz-Signature");
+    if is_presigned {
+        if parts.method != Method::GET
+            || !verify_presigned_query(&path, raw_query.as_deref().unwrap_or(""), &parts.headers)
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    } else {
+        verify_sigv4_headers(
+            &parts.method,
+            &path,
+            raw_query.as_deref(),
+            &parts.headers,
+            &body,
+        );
+    }
+
+    let mut st = state.lock().expect("mock state");
+    st.requests
+        .push((parts.method.to_string(), path.clone(), raw_query.clone()));
+
+    let bucket_prefix = format!("/{BUCKET}");
+    if path == bucket_prefix
+        && parts.method == Method::GET
+        && query.get("list-type").map(String::as_str) == Some("2")
+    {
+        if st.fail_probe {
+            return (
+                StatusCode::FORBIDDEN,
+                format!("provider echoed {ACCESS_KEY} {SECRET_KEY}"),
+            )
+                .into_response();
+        }
+        let prefix = query.get("prefix").cloned().unwrap_or_default();
+        let req_max: Option<usize> = query.get("max-keys").and_then(|s| s.parse().ok());
+        let page_limit = match (req_max, st.max_list_keys) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => 1_000,
+        };
+        let token = query.get("continuation-token").cloned();
+
+        let matching: Vec<(&String, &StoredObject)> = st
+            .objects
+            .iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .filter(|(k, _)| match &token {
+                Some(after) => k.as_str() > after.as_str(),
+                None => true,
+            })
+            .collect();
+        let truncated = matching.len() > page_limit;
+        let slice = &matching[..matching.len().min(page_limit)];
+        let next_token = if truncated {
+            slice.last().map(|(k, _)| (*k).clone())
+        } else {
+            None
+        };
+
+        let mut xml = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?><ListBucketResult>");
+        xml.push_str(&format!(
+            "<IsTruncated>{}</IsTruncated>",
+            if truncated { "true" } else { "false" }
+        ));
+        if let Some(tok) = next_token {
+            xml.push_str(&format!(
+                "<NextContinuationToken>{tok}</NextContinuationToken>"
+            ));
+        }
+        for (k, obj) in slice {
+            xml.push_str(&format!(
+                "<Contents><Key>{k}</Key><LastModified>{}</LastModified><ETag>{}</ETag><Size>{}</Size></Contents>",
+                obj.last_modified.to_rfc3339(),
+                obj.etag,
+                obj.bytes.len()
+            ));
+        }
+        xml.push_str("</ListBucketResult>");
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/xml")],
+            xml,
+        )
+            .into_response();
+    }
+
+    let Some(object_key) = path.strip_prefix(&format!("/{BUCKET}/")).map(str::to_owned) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let object_key = percent_encoding::percent_decode_str(&object_key)
+        .decode_utf8_lossy()
+        .into_owned();
+
+    match parts.method {
+        Method::POST if query.contains_key("uploads") => {
+            st.next_upload_seq += 1;
+            let upload_id = format!("upload-{}", st.next_upload_seq);
+            let content_type = parts
+                .headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            st.multiparts.insert(
+                upload_id.clone(),
+                ActiveMultipart {
+                    key: object_key,
+                    content_type,
+                    parts: BTreeMap::new(),
+                },
+            );
+            let xml = format!(
+                "<InitiateMultipartUploadResult><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
+            );
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/xml")],
+                xml,
+            )
+                .into_response()
+        }
+        Method::PUT if query.contains_key("uploadId") => {
+            let upload_id = query["uploadId"].clone();
+            let part_number: usize = query["partNumber"].parse().expect("partNumber");
+            if st.fail_upload_part == Some(part_number) {
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+            let Some(mp) = st.multiparts.get_mut(&upload_id) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            assert_eq!(mp.key, object_key);
+            let etag = format!("\"{}\"", &HEXLOWER.encode(&Sha256::digest(&body))[..32]);
+            mp.parts.insert(part_number, (etag.clone(), body));
+            (StatusCode::OK, [(header::ETAG, etag)]).into_response()
+        }
+        Method::POST if query.contains_key("uploadId") => {
+            let upload_id = query["uploadId"].clone();
+            let Some(mp) = st.multiparts.remove(&upload_id) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            assert_eq!(mp.key, object_key);
+            let mut combined = Vec::new();
+            for (_, (_, part_bytes)) in mp.parts {
+                combined.extend_from_slice(&part_bytes);
+            }
+            let etag = format!(
+                "\"{}-mp\"",
+                &HEXLOWER.encode(&Sha256::digest(&combined))[..16]
+            );
+            let ts = st.fixed_last_modified.unwrap_or_else(Utc::now);
+            st.objects.insert(
+                object_key,
+                StoredObject {
+                    bytes: Bytes::from(combined),
+                    content_type: mp.content_type,
+                    etag: etag.clone(),
+                    last_modified: ts,
+                },
+            );
+            let xml = format!(
+                "<CompleteMultipartUploadResult><ETag>{etag}</ETag></CompleteMultipartUploadResult>"
+            );
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/xml"),
+                    (header::ETAG, etag.as_str()),
+                ],
+                xml,
+            )
+                .into_response()
+        }
+        Method::DELETE if query.contains_key("uploadId") => {
+            let upload_id = query["uploadId"].clone();
+            st.multiparts.remove(&upload_id);
+            st.aborted_uploads.push(upload_id);
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Method::PUT => {
+            let content_type = parts
+                .headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let etag = format!("\"{}\"", &HEXLOWER.encode(&Sha256::digest(&body))[..32]);
+            let ts = st.fixed_last_modified.unwrap_or_else(Utc::now);
+            st.objects.insert(
+                object_key,
+                StoredObject {
+                    bytes: body,
+                    content_type,
+                    etag: etag.clone(),
+                    last_modified: ts,
+                },
+            );
+            (StatusCode::OK, [(header::ETAG, etag)]).into_response()
+        }
+        Method::HEAD => match st.objects.get(&object_key) {
+            Some(obj) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_LENGTH, obj.bytes.len().to_string()),
+                    (header::ETAG, obj.etag.clone()),
+                    (header::CONTENT_TYPE, obj.content_type.clone()),
+                ],
+            )
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        Method::GET => match st.objects.get(&object_key) {
+            Some(obj) => (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, obj.content_type.clone()),
+                    (header::ETAG, obj.etag.clone()),
+                ],
+                obj.bytes.clone(),
+            )
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        },
+        Method::DELETE => {
+            if st.objects.remove(&object_key).is_some() {
+                StatusCode::NO_CONTENT.into_response()
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        }
+        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    HEXLOWER.encode(&Sha256::digest(bytes))
+}
+
+fn commit_sha(n: u8) -> String {
+    format!("{n:02x}").repeat(20)
+}
+
+fn test_app_in_memory() -> laravel::Application {
+    testing::testing_with(|_| {})
+}
+
+fn test_app_file(path: &Path, key: &str, previous: Option<&str>) -> laravel::Application {
+    let mut env = vec![("APP_KEY", key.to_owned())];
+    if let Some(prev) = previous {
+        env.push(("APP_PREVIOUS_KEYS", prev.to_owned()));
+    }
+    crate::app::configure(
+        "127.0.0.1:8080",
+        Env::from_iter(env),
+        crate::app::sqlite(path.to_str().expect("utf8 db path")),
+    )
+    .create()
+}
+
+fn gzip_fixture(label: &str) -> Vec<u8> {
+    let mut bytes = vec![0x1f, 0x8b, 0x08, 0x00];
+    bytes.extend_from_slice(label.as_bytes());
+    bytes
+}
+
+#[test]
+fn sigv4_authorization_and_presign_get_are_deterministic() {
+    // Official AWS SigV4 GET vector.
+    let url = Url::parse("https://examplebucket.s3.amazonaws.com/test.txt").expect("fixture URL");
+    let destination = S3Destination {
+        endpoint: url.clone(),
+        region: "us-east-1".into(),
+        bucket: "examplebucket".into(),
+    };
+    let date = Utc
+        .with_ymd_and_hms(2013, 5, 24, 0, 0, 0)
+        .single()
+        .expect("UTC date");
+    let auth = authorization_header(
+        &Method::GET,
+        &url,
+        "",
+        date,
+        &sha256_hex(&[]),
+        &destination,
+        &S3Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE",
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        },
+    )
+    .expect("signed header");
+    assert!(auth.is_sensitive());
+    assert_eq!(
+        auth,
+        "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=df548e2ce037944d03f3e68682813b093763996d597cf890ca3d9037fd231eb4"
+    );
+
+    // Deterministic path-style SigV4 presigned GET URL verification.
+    let http = http_client_builder().build().expect("http client");
+    let presign_dest = S3Destination {
+        endpoint: Url::parse("https://s3.nl-ams1.upcloudobjects.com").expect("endpoint"),
+        region: "nl-ams1".into(),
+        bucket: "orbit-releases".into(),
+    };
+    let creds = S3Credentials {
+        access_key_id: "AKIAIOSFODNN7EXAMPLE",
+        secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    };
+    let s3 = S3Client::new(&http, &presign_dest, creds);
+    let key =
+        "macos/commander/0123456789abcdef0123456789abcdef01234567/conn-commander-macos-arm64.zip";
+    let presigned = s3.presign_get_at(key, 900, date).expect("presigned URL");
+
+    let query_str = presigned.query().expect("query string");
+    let params = parse_query_map(Some(query_str));
+    assert_eq!(params["X-Amz-Algorithm"], "AWS4-HMAC-SHA256");
+    assert_eq!(
+        params["X-Amz-Credential"],
+        "AKIAIOSFODNN7EXAMPLE/20130524/nl-ams1/s3/aws4_request"
+    );
+    assert_eq!(params["X-Amz-Date"], "20130524T000000Z");
+    assert_eq!(params["X-Amz-Expires"], "900");
+    assert_eq!(params["X-Amz-SignedHeaders"], "host");
+
+    // Recompute expected signature independently.
+    let canonical_query = canonical_query_string(&[
+        ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+        (
+            "X-Amz-Credential",
+            "AKIAIOSFODNN7EXAMPLE/20130524/nl-ams1/s3/aws4_request",
+        ),
+        ("X-Amz-Date", "20130524T000000Z"),
+        ("X-Amz-Expires", "900"),
+        ("X-Amz-SignedHeaders", "host"),
+    ]);
+    let host = &presigned[Position::BeforeHost..Position::AfterPort];
+    let canonical_req = format!(
+        "GET\n{}\n{canonical_query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD",
+        presigned.path()
+    );
+    let sts = format!(
+        "AWS4-HMAC-SHA256\n20130524T000000Z\n20130524/nl-ams1/s3/aws4_request\n{}",
+        sha256_hex(canonical_req.as_bytes())
+    );
+    let k_date = hmac_sha256(b"AWS4wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", b"20130524");
+    let k_region = hmac_sha256(&k_date, b"nl-ams1");
+    let k_service = hmac_sha256(&k_region, b"s3");
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let expected_sig = HEXLOWER.encode(&hmac_sha256(&k_signing, sts.as_bytes()));
+    assert_eq!(params["X-Amz-Signature"], expected_sig);
+
+    // Invalid TTLs are refused.
+    assert!(s3.presign_get_at(key, 0, date).is_err());
+    assert!(s3.presign_get_at(key, 604_801, date).is_err());
+}
+
+#[test]
+fn validates_immutable_key_layouts_and_endpoint_bucket_rules() {
+    let sha = commit_sha(0xab);
+    let cmd = ArtifactKey::MacosCommander
+        .object_paths(&sha, "conn-commander-macos-arm64.zip")
+        .expect("commander paths");
+    assert_eq!(cmd.prefix, format!("macos/commander/{sha}/"));
+    assert_eq!(
+        cmd.archive_key,
+        format!("macos/commander/{sha}/conn-commander-macos-arm64.zip")
+    );
+    assert_eq!(
+        cmd.checksum_key,
+        format!("macos/commander/{sha}/conn-commander-macos-arm64.zip.sha256")
+    );
+    assert_eq!(
+        cmd.manifest_key,
+        format!("macos/commander/{sha}/manifest.json")
+    );
+    assert_eq!(
+        ArtifactKey::MacosCommander.revision_from_object_key(&cmd.archive_key),
+        Some(sha.clone())
+    );
+
+    let cef_rev = format!("{CEF_VERSION}/{CEF_PLATFORM}");
+    let cef = ArtifactKey::MacosChromium
+        .object_paths(&cef_rev, CEF_ASSET_NAME)
+        .expect("chromium paths");
+    assert_eq!(
+        cef.prefix,
+        format!("macos/chromium/{CEF_VERSION}/{CEF_PLATFORM}/")
+    );
+    assert_eq!(
+        ArtifactKey::MacosChromium.revision_from_object_key(&cef.manifest_key),
+        Some(cef_rev)
+    );
+
+    let st = ArtifactKey::Static("docs-bundle".into())
+        .object_paths("v1.2.3", "bundle.tar.gz")
+        .expect("static paths");
+    assert_eq!(st.archive_key, "static/docs-bundle/v1.2.3/bundle.tar.gz");
+    assert_eq!(
+        ArtifactKey::Static("docs-bundle".into()).revision_from_object_key(&st.archive_key),
+        Some("v1.2.3".into())
+    );
+
+    // Reject traversal / invalid SHAs / reserved filenames.
+    assert!(
+        ArtifactKey::MacosStation
+            .object_paths("not-a-sha", "a.zip")
+            .is_err()
+    );
+    assert!(
+        ArtifactKey::MacosStation
+            .object_paths(&sha, "manifest.json")
+            .is_err()
+    );
+    assert!(
+        ArtifactKey::MacosStation
+            .object_paths(&sha, "a.zip.sha256")
+            .is_err()
+    );
+    assert!(
+        ArtifactKey::Static("../evil".into())
+            .object_paths("v1", "a.bin")
+            .is_err()
+    );
+
+    // Endpoint and bucket validation.
+    for bad in [
+        "http://example.test",
+        "https://user:pass@example.test",
+        "https://example.test/bucket",
+        "https://example.test/?k=v",
+        "https://example.test/#frag",
+        "https://example.test:0",
+    ] {
+        assert!(matches!(
+            validate_https_origin(bad),
+            Err(ConfigError::Validation { .. })
+        ));
+    }
+    assert!(validate_https_origin("https://s3.nl-ams1.upcloudobjects.com").is_ok());
+    assert!(is_valid_bucket("orbit-releases"));
+    assert!(!is_valid_bucket("192.0.2.1"));
+    assert!(!is_valid_bucket("BAD_BUCKET"));
+}
+
+#[tokio::test]
+async fn streaming_multipart_upload_fallback_abort_pagination_and_presign_roundtrip() {
+    let mock = MockS3::start().await;
+    let dest = mock.destination();
+    let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+
+    // Non-mutating probe creates zero objects.
+    s3.probe().await.expect("probe succeeds");
+    assert!(mock.state.lock().expect("state").objects.is_empty());
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Small file (< part_size): single PUT fallback.
+    let small_path = tmp.path().join("small.bin");
+    let small_bytes = b"small-release-archive";
+    std::fs::write(&small_path, small_bytes).expect("write small");
+    let head = s3
+        .put_multipart_from_file_with_part_size(
+            "static/test/v1/small.bin",
+            &small_path,
+            "application/octet-stream",
+            64,
+        )
+        .await
+        .expect("small PUT");
+    assert_eq!(head.content_length, small_bytes.len() as u64);
+    {
+        let st = mock.state.lock().expect("state");
+        assert!(
+            st.requests
+                .iter()
+                .all(|(m, _, q)| !(m == "POST" && q.as_deref() == Some("uploads=")))
+        );
+    }
+
+    // 2. Multi-part file (>= part_size): streams in 3 parts (64 + 64 + 20 = 148 bytes).
+    let large_path = tmp.path().join("large.zip");
+    let large_bytes: Vec<u8> = (0u8..148).collect();
+    std::fs::write(&large_path, &large_bytes).expect("write large");
+    let mp_head = s3
+        .put_multipart_from_file_with_part_size(
+            "static/test/v2/large.zip",
+            &large_path,
+            "application/zip",
+            64,
+        )
+        .await
+        .expect("multipart upload");
+    assert_eq!(mp_head.content_length, large_bytes.len() as u64);
+    let head_check = s3
+        .head_object("static/test/v2/large.zip")
+        .await
+        .expect("HEAD")
+        .expect("exists");
+    assert_eq!(head_check.content_length, large_bytes.len() as u64);
+
+    // 3. Presigned GET URL downloads the exact uploaded bytes without Authorization header!
+    let presigned = s3
+        .presign_get("static/test/v2/large.zip", 900)
+        .expect("presign");
+    let resp = mock
+        .client
+        .get(presigned)
+        .send()
+        .await
+        .expect("GET presigned");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let downloaded = resp.bytes().await.expect("bytes");
+    assert_eq!(downloaded.as_ref(), large_bytes.as_slice());
+
+    // 4. Chunk error triggers AbortMultipartUpload cleanly.
+    mock.state.lock().expect("state").fail_upload_part = Some(2);
+    let err = s3
+        .put_multipart_from_file_with_part_size(
+            "static/test/v3/aborted.zip",
+            &large_path,
+            "application/zip",
+            64,
+        )
+        .await
+        .expect_err("part 2 should fail");
+    assert!(err.to_string().contains("UploadPart 2 failed"));
+    {
+        let mut st = mock.state.lock().expect("state");
+        assert!(
+            st.multiparts.is_empty(),
+            "multipart must be removed by abort"
+        );
+        assert_eq!(st.aborted_uploads.len(), 1);
+        assert!(!st.objects.contains_key("static/test/v3/aborted.zip"));
+        st.fail_upload_part = None;
+    }
+
+    // 5. Pagination (max_list_keys = 1) + idempotent delete (including 404).
+    s3.put_object_bytes("static/test/v3/extra.txt", b"x".to_vec(), "text/plain")
+        .await
+        .expect("extra PUT");
+    mock.state.lock().expect("state").max_list_keys = Some(1);
+    let listed = s3
+        .list_objects_v2("static/test/")
+        .await
+        .expect("list paginated");
+    let listed_keys: Vec<String> = listed.into_iter().map(|o| o.key).collect();
+    assert_eq!(
+        listed_keys,
+        vec![
+            "static/test/v1/small.bin",
+            "static/test/v2/large.zip",
+            "static/test/v3/extra.txt",
+        ]
+    );
+    s3.delete_object("static/test/v3/extra.txt")
+        .await
+        .expect("delete existing");
+    s3.delete_object("static/test/v3/extra.txt")
+        .await
+        .expect("delete 404 is idempotent");
+}
+
+#[tokio::test]
+async fn encrypted_config_probe_and_app_key_rotation() {
+    let mock = MockS3::start().await;
+    let key1 = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let key2 = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let app = test_app_in_memory();
+
+    app.scope(async || {
+        // Starts unconfigured.
+        let status = config::load_status().await.expect("status");
+        assert!(!status.configured);
+        assert_eq!(status.max_releases_per_artifact, 5);
+        assert!(config::load_config().await.expect("load").is_none());
+
+        // Probe failure preserves unconfigured state and never leaks secrets.
+        mock.state.lock().expect("state").fail_probe = true;
+        let bad = config::configure(
+            ReleaseStorageUpdate::parse(
+                json!({
+                    "endpoint": mock.endpoint.as_str(),
+                    "region": REGION,
+                    "bucket": BUCKET,
+                    "access_key_id": ACCESS_KEY,
+                    "secret_access_key": SECRET_KEY,
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .expect("parse"),
+            None,
+            &mock.client,
+        )
+        .await
+        .expect_err("probe should fail");
+        assert!(matches!(bad, ConfigError::Unavailable(_)));
+        assert!(!bad.to_string().contains(ACCESS_KEY));
+        assert!(!bad.to_string().contains(SECRET_KEY));
+        assert!(!config::load_status().await.expect("still unconfigured").configured);
+
+        // Probe succeeds -> stores encrypted credentials.
+        mock.state.lock().expect("state").fail_probe = false;
+        let saved = config::configure(
+            ReleaseStorageUpdate::parse(
+                json!({
+                    "endpoint": mock.endpoint.as_str(),
+                    "region": REGION,
+                    "bucket": BUCKET,
+                    "access_key_id": ACCESS_KEY,
+                    "secret_access_key": SECRET_KEY,
+                    "max_releases_per_artifact": 7
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .expect("parse"),
+            None,
+            &mock.client,
+        )
+        .await
+        .expect("configure succeeds");
+        assert!(saved.configured);
+        assert!(saved.credentials_configured);
+        assert_eq!(saved.bucket.as_deref(), Some(BUCKET));
+        assert_eq!(saved.max_releases_per_artifact, 7);
+        let saved_json = serde_json::to_string(&saved).expect("serialize");
+        assert!(!saved_json.contains(ACCESS_KEY));
+        assert!(!saved_json.contains(SECRET_KEY));
+
+        // Verify raw SQLite columns are encrypted ciphertexts.
+        let row = db::sql(
+            "SELECT access_key_id, secret_access_key_ciphertext FROM release_artifact_storage WHERE id = 1",
+        )
+        .expect("sql")
+        .select_one()
+        .await
+        .expect("query")
+        .expect("row");
+        let ak_ct: String = row.try_get(0).expect("ak");
+        let sk_ct: String = row.try_get(1).expect("sk");
+        assert!(!ak_ct.contains(ACCESS_KEY));
+        assert!(!sk_ct.contains(SECRET_KEY));
+
+        // Partial update reuses existing encrypted credentials.
+        let updated = config::configure(
+            ReleaseStorageUpdate::parse(
+                json!({ "max_releases_per_artifact": 5 }).to_string().as_bytes(),
+            )
+            .expect("parse"),
+            None,
+            &mock.client,
+        )
+        .await
+        .expect("partial update");
+        assert_eq!(updated.max_releases_per_artifact, 5);
+        assert_eq!(updated.bucket.as_deref(), Some(BUCKET));
+
+        // Verify encrypted column registration assertion passes.
+        secrets::assert_encrypted_columns_registered().await;
+    })
+    .await;
+
+    // Verify APP_KEY rotation re-encrypts both release_artifact_storage columns.
+    let db_dir = tempfile::tempdir().expect("temp db dir");
+    let db_path = db_dir.path().join("gateway.db");
+    let app1 = test_app_file(&db_path, &key1, None);
+    app1.scope(async || {
+        crate::app::migrate().await.expect("migrate");
+        config::configure(
+            ReleaseStorageUpdate::parse(
+                json!({
+                    "endpoint": mock.endpoint.as_str(),
+                    "region": REGION,
+                    "bucket": BUCKET,
+                    "access_key_id": ACCESS_KEY,
+                    "secret_access_key": SECRET_KEY
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .expect("parse"),
+            None,
+            &mock.client,
+        )
+        .await
+        .expect("save under key1");
+    })
+    .await;
+
+    let app2 = test_app_file(&db_path, &key2, Some(&key1));
+    app2.scope(async || {
+        let rotated = secrets::reencrypt().await.expect("reencrypt");
+        assert_eq!(rotated, 2);
+        let cfg = config::load_config()
+            .await
+            .expect("load")
+            .expect("configured");
+        assert_eq!(cfg.credentials().access_key_id, ACCESS_KEY);
+        assert_eq!(cfg.credentials().secret_access_key, SECRET_KEY);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn publish_order_idempotency_and_immutable_conflict_refusal() {
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    app.scope(async || {
+        let dest = mock.destination();
+        let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+
+        let sha = commit_sha(0x11);
+        let filename = format!("orbit-agent-{sha}-darwin-arm64.tar.gz");
+        let payload = b"\x1f\x8b\x08\x00signed-technician-archive-payload-v1";
+        let payload_sha = sha256_hex(payload);
+        let file_path = tmp.path().join(&filename);
+        std::fs::write(&file_path, payload).expect("write archive");
+
+        let now = Utc
+            .with_ymd_and_hms(2026, 12, 17, 12, 0, 0)
+            .single()
+            .expect("ts");
+        let req = PublishRequest {
+            artifact_key: ArtifactKey::MacosTechnician,
+            revision: &sha,
+            archive_filename: &filename,
+            archive_path: &file_path,
+            expected_sha256: &payload_sha,
+            expected_bytes: payload.len() as u64,
+            signing_operation_id: Some("00000000-0000-0000-0000-000000000001"),
+            metadata: json!({"source_commit": sha}),
+        };
+
+        // First publish uploads archive -> .sha256 -> manifest.json LAST.
+        let outcome = publish_artifact_with_options(&s3, &req, 16, now)
+            .await
+            .expect("first publish");
+        assert!(matches!(outcome, PublishOutcome::Published { .. }));
+
+        let put_order: Vec<String> = mock
+            .state
+            .lock()
+            .expect("state")
+            .requests
+            .iter()
+            .filter(|(m, _, q)| {
+                (m == "POST" && q.as_deref().is_some_and(|s| s.starts_with("uploadId=")))
+                    || (m == "PUT" && q.is_none())
+            })
+            .map(|(_, path, _)| path.clone())
+            .collect();
+        assert_eq!(
+            put_order,
+            vec![
+                format!("/{BUCKET}/macos/technician/{sha}/{filename}"),
+                format!("/{BUCKET}/macos/technician/{sha}/{filename}.sha256"),
+                format!("/{BUCKET}/macos/technician/{sha}/manifest.json"),
+            ]
+        );
+
+        // Verify .sha256 content format `<64-hex>  <basename>\n`.
+        let checksum_obj = mock
+            .state
+            .lock()
+            .expect("state")
+            .objects
+            .get(&format!("macos/technician/{sha}/{filename}.sha256"))
+            .expect("checksum")
+            .bytes
+            .clone();
+        assert_eq!(
+            checksum_obj.as_ref(),
+            checksum_sidecar_line(&payload_sha, &filename).as_bytes()
+        );
+
+        // Second identical publish is an idempotent no-op with ZERO writes.
+        let reqs_before = mock.state.lock().expect("state").requests.len();
+        let replay = publish_artifact_with_options(&s3, &req, 16, now)
+            .await
+            .expect("idempotent replay");
+        assert!(matches!(replay, PublishOutcome::AlreadyPublished { .. }));
+        let reqs_after: Vec<_> = mock.state.lock().expect("state").requests[reqs_before..].to_vec();
+        assert!(
+            reqs_after.iter().all(|(m, _, _)| m == "HEAD" || m == "GET"),
+            "idempotent replay must never write to S3: {reqs_after:?}"
+        );
+
+        // Conflicting digest for the same (artifact_key, revision) fails closed without overwriting.
+        let tampered = b"\x1f\x8b\x08\x00DIFFERENT-technician-archive-payload";
+        let tampered_sha = sha256_hex(tampered);
+        let tampered_path = tmp.path().join("tampered.tar.gz");
+        std::fs::write(&tampered_path, tampered).expect("write tampered");
+        let conflict_req = PublishRequest {
+            artifact_key: ArtifactKey::MacosTechnician,
+            revision: &sha,
+            archive_filename: &filename,
+            archive_path: &tampered_path,
+            expected_sha256: &tampered_sha,
+            expected_bytes: tampered.len() as u64,
+            signing_operation_id: None,
+            metadata: Value::Null,
+        };
+        let err = publish_artifact_with_options(&s3, &conflict_req, 16, now)
+            .await
+            .expect_err("conflict must fail closed");
+        assert_eq!(err.code(), IMMUTABLE_CONFLICT_CODE);
+        assert!(matches!(err, PublishError::ImmutableConflict(_)));
+        // Original S3 bytes untouched!
+        assert_eq!(
+            mock.state.lock().expect("state").objects
+                [&format!("macos/technician/{sha}/{filename}")]
+                .bytes
+                .as_ref(),
+            payload
+        );
+    })
+    .await;
+}
+
+/// Helper to create a valid owner-only `0700`/`0600` retained signing directory matching
+/// `macos_signing::retention` on disk.
+fn write_retained_dir(
+    root: &Path,
+    op_id: Uuid,
+    source_commit: &str,
+    archive_bytes: &[u8],
+) -> String {
+    let dir = root.join(op_id.to_string());
+    let mut b = std::fs::DirBuilder::new();
+    b.mode(0o700);
+    b.create(&dir).expect("mkdir op dir");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    let sha = sha256_hex(archive_bytes);
+    let bin_sha = sha256_hex(b"inner-binary");
+    let artifact_path = dir.join("signed.tar.gz");
+    std::fs::write(&artifact_path, archive_bytes).expect("write artifact");
+    std::fs::set_permissions(&artifact_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600");
+
+    let checksum_path = dir.join("signed.tar.gz.sha256");
+    std::fs::write(&checksum_path, format!("{sha}  signed.tar.gz\n")).expect("write checksum");
+    std::fs::set_permissions(&checksum_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600");
+
+    let receipt = SignReceipt::Binary(BinarySignReceipt {
+        binary: ApprovedBinary::DarwinTechnician,
+        binary_name: "orbit-agent".into(),
+        identifier: "dev.hardimpact.orbit-agent".into(),
+        team_id: TRUSTED_TEAM_ID.into(),
+        source_commit: source_commit.into(),
+        binary_sha256: Sha256Hex::parse(&bin_sha).expect("bin sha"),
+        binary_bytes: 12,
+        sha256: Sha256Hex::parse(&sha).expect("sha"),
+        bytes: archive_bytes.len() as u64,
+        output: OutputObjectRef {
+            bucket: "orbit-out-mini".into(),
+            object: ObjectKey::parse("sign-out-00000001").expect("object key"),
+        },
+    });
+    let binding = json!({
+        "schema_version": 1,
+        "operation_id": op_id,
+        "caller_scope": "hub",
+        "idempotency_key": format!("k-{op_id}"),
+        "fingerprint": "fp",
+        "policy": "darwin-technician",
+        "target": "darwin-technician",
+        "repository": "hardimpactdev/orbit",
+        "release_version": null,
+        "source_commit": source_commit,
+        "input_sha256": sha,
+        "input_bytes": archive_bytes.len(),
+        "artifact_filename": "signed.tar.gz",
+        "receipt": receipt,
+    });
+    let binding_path = dir.join("binding.json");
+    std::fs::write(
+        &binding_path,
+        serde_json::to_vec_pretty(&binding).expect("binding json"),
+    )
+    .expect("write binding");
+    std::fs::set_permissions(&binding_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600");
+
+    sha
+}
+
+#[tokio::test]
+async fn max5_pruner_preserves_pins_in_flight_grace_and_deletes_reverse_commit_order() {
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    app.scope(async || {
+        config::configure(
+            ReleaseStorageUpdate::parse(
+                json!({
+                    "endpoint": mock.endpoint.as_str(),
+                    "region": REGION,
+                    "bucket": BUCKET,
+                    "access_key_id": ACCESS_KEY,
+                    "secret_access_key": SECRET_KEY,
+                    "max_releases_per_artifact": 5
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .expect("parse"),
+            None,
+            &mock.client,
+        )
+        .await
+        .expect("configure S3");
+
+        let dest = mock.destination();
+        let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+        let base_time = Utc
+            .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
+            .single()
+            .expect("base_time");
+        let prune_now = base_time + TimeDelta::hours(2);
+
+        // Publish 9 revisions: r1 (oldest) .. r9 (newest).
+        // Top 5 = r5..r9.
+        // r1: unpinned & old -> MUST BE PRUNED (manifest.json -> .sha256 -> archive).
+        // r2: pinned via open running operation -> MUST BE KEPT.
+        // r3: pinned via node tool `release.sha256` -> MUST BE KEPT.
+        // r4: unpinned but inside 10-minute grace window -> MUST BE SKIPPED (grace).
+        let mut shas = Vec::new();
+        let mut digests = Vec::new();
+        for idx in 1u8..=9 {
+            let commit = commit_sha(idx);
+            let filename = format!("orbit-agent-{commit}-darwin-arm64.tar.gz");
+            let bytes = gzip_fixture(&format!("technician-build-{idx}"));
+            let digest = sha256_hex(&bytes);
+            let file_path = tmp.path().join(&filename);
+            std::fs::write(&file_path, &bytes).expect("write");
+
+            let pub_time = if idx == 4 {
+                prune_now - TimeDelta::minutes(3) // inside 10-min grace window!
+            } else {
+                base_time + TimeDelta::minutes(i64::from(idx))
+            };
+            mock.state.lock().expect("state").fixed_last_modified = Some(pub_time);
+
+            let req = PublishRequest {
+                artifact_key: ArtifactKey::MacosTechnician,
+                revision: &commit,
+                archive_filename: &filename,
+                archive_path: &file_path,
+                expected_sha256: &digest,
+                expected_bytes: bytes.len() as u64,
+                signing_operation_id: None,
+                metadata: Value::Null,
+            };
+            publish_artifact_with_options(&s3, &req, 64 * 1024, pub_time)
+                .await
+                .expect("publish");
+            shas.push(commit);
+            digests.push(digest);
+        }
+
+        // Wait: because r4 got pub_time = prune_now - 3m, it would sort into Top-5 by published_at!
+        // Instead let's make r4 an S3-only orphan (not in Top-5) with recent LastModified inside grace,
+        // OR publish r1..r9 with r1..r4 old, and give r4 an S3 LastModified 3 min ago!
+        // Let's adjust r4's ledger published_at back to old (base_time + 4m) while S3 LastModified stays prune_now - 3m!
+        let r4_old = db::ts(base_time + TimeDelta::minutes(4));
+        db::sql("UPDATE release_publications SET published_at = ?1 WHERE revision = ?2")
+            .expect("sql")
+            .bind(&r4_old)
+            .bind(&shas[3])
+            .update()
+            .await
+            .expect("update r4 published_at");
+
+        // Pin r2 via an open `running` operation.
+        let open_op_id = Uuid::new_v4();
+        db::sql(
+            "INSERT INTO operations (id, node, kind, params, status, created_at)
+             VALUES (?1, 'mini', 'macos.app_sign', ?2, 'running', ?3)",
+        )
+        .expect("sql")
+        .bind(open_op_id.to_string())
+        .bind(json!({"source_commit": shas[1]}).to_string())
+        .bind(db::ts(prune_now))
+        .update()
+        .await
+        .expect("insert open op");
+
+        // Pin r3 via a node tool's `release` JSON referencing r3's archive_sha256.
+        db::insert_node("nick", "10.0.0.2", &[], prune_now)
+            .await
+            .expect("node");
+        db::sql("UPDATE tools SET release = ?1 WHERE node = 'nick' AND manager = 'agent'")
+            .expect("sql")
+            .bind(
+                json!({
+                    "url": "https://s3.example/orbit-agent.tar.gz",
+                    "sha256": digests[2],
+                    "source": "orbit-agent"
+                })
+                .to_string(),
+            )
+            .update()
+            .await
+            .expect("update tool release");
+
+        // Clear recorded requests so we can assert exact S3 delete order.
+        let req_start = mock.state.lock().expect("state").requests.len();
+        let report = run_prune(
+            Some(&mock.client),
+            &PruneOptions {
+                local_storage_root: None,
+                artifact_keys: Some(vec![ArtifactKey::MacosTechnician]),
+                newly_published: None,
+                extra_pins: BTreeMap::new(),
+                max_releases_override: Some(5),
+                grace_window: Duration::from_secs(10 * 60),
+                now: prune_now,
+            },
+        )
+        .await;
+
+        assert!(report.s3_configured);
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        assert_eq!(report.artifacts.len(), 1);
+        let summary = &report.artifacts[0];
+        // Only r1 should be pruned!
+        assert_eq!(summary.pruned_s3_revisions, vec![shas[0].clone()]);
+        assert_eq!(summary.pruned_s3_objects, 3);
+        // r4 skipped by grace window!
+        assert_eq!(summary.skipped_grace_revisions, vec![shas[3].clone()]);
+        // r2 and r3 are in pinned_revisions!
+        assert!(summary.pinned_revisions.contains(&shas[1]));
+        assert!(summary.pinned_revisions.contains(&shas[2]));
+
+        // Verify strict reverse-commit delete order: manifest.json -> .sha256 -> archive!
+        let deletes: Vec<String> = mock.state.lock().expect("state").requests[req_start..]
+            .iter()
+            .filter(|(m, _, _)| m == "DELETE")
+            .map(|(_, path, _)| path.clone())
+            .collect();
+        let r1 = &shas[0];
+        assert_eq!(
+            deletes,
+            vec![
+                format!("/{BUCKET}/macos/technician/{r1}/manifest.json"),
+                format!(
+                    "/{BUCKET}/macos/technician/{r1}/orbit-agent-{r1}-darwin-arm64.tar.gz.sha256"
+                ),
+                format!("/{BUCKET}/macos/technician/{r1}/orbit-agent-{r1}-darwin-arm64.tar.gz"),
+            ]
+        );
+
+        // Verify `pruned_at` recorded for r1, and NULL for r2..r9.
+        let r1_row = config::find_publication("macos/technician", r1)
+            .await
+            .expect("find")
+            .expect("r1 row");
+        assert!(r1_row.pruned_at.is_some());
+        for kept in &shas[1..] {
+            let row = config::find_publication("macos/technician", kept)
+                .await
+                .expect("find")
+                .expect("kept row");
+            assert!(row.pruned_at.is_none());
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn local_prune_retained_preserves_adr0229_nofollow_and_runs_when_s3_unconfigured() {
+    let app = test_app_in_memory();
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("macos-signing-retained");
+    let mut b = std::fs::DirBuilder::new();
+    b.mode(0o700);
+    b.create(&root).expect("create root");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+
+    app.scope(async || {
+        // S3 intentionally NOT configured!
+        assert!(config::load_config().await.expect("load").is_none());
+
+        let mut op_ids = Vec::new();
+        let mut commits = Vec::new();
+        for idx in 1u8..=7 {
+            let op_id = Uuid::new_v4();
+            let commit = commit_sha(0x50 + idx);
+            let archive = gzip_fixture(&format!("local-retained-{idx}"));
+            write_retained_dir(&root, op_id, &commit, &archive);
+
+            // Also record matching SQLite `operations` and `operation_idempotency_keys` rows
+            // so we prove ADR 0229: pruning disk NEVER deletes SQLite rows!
+            let now_str = db::ts(Utc::now());
+            db::sql(
+                "INSERT INTO operations (id, node, kind, params, status, created_at, finished_at)
+                 VALUES (?1, 'mini', 'macos.app_sign', ?2, 'succeeded', ?3, ?3)",
+            )
+            .expect("sql")
+            .bind(op_id.to_string())
+            .bind(json!({"source_commit": commit}).to_string())
+            .bind(&now_str)
+            .update()
+            .await
+            .expect("insert op");
+            db::sql(
+                "INSERT INTO operation_idempotency_keys (caller, scope, key, fingerprint, operation_id, created_at)
+                 VALUES ('hub', 'macos.app_sign', ?1, 'fp', ?2, ?3)",
+            )
+            .expect("sql")
+            .bind(format!("k-{op_id}"))
+            .bind(op_id.to_string())
+            .bind(&now_str)
+            .update()
+            .await
+            .expect("insert idem");
+
+            op_ids.push(op_id);
+            commits.push(commit);
+        }
+
+        // Plant a `.staging-` directory and a symlink to a target outside `root` (must NEVER be followed/deleted!).
+        let staging = root.join(".staging-in-progress");
+        std::fs::create_dir(&staging).expect("staging");
+        let outside_dir = tmp.path().join("outside-secret");
+        std::fs::create_dir(&outside_dir).expect("outside");
+        let outside_file = outside_dir.join("keep.txt");
+        std::fs::write(&outside_file, b"must-survive").expect("outside file");
+        let symlink_op_id = Uuid::new_v4();
+        std::os::unix::fs::symlink(&outside_dir, root.join(symlink_op_id.to_string()))
+            .expect("symlink");
+
+        // Pin op_ids[0] explicitly via protected_operation_ids; run prune with `now` 1 hour in the
+        // future so all 7 entries are past the 10-minute grace window.
+        let future_now = Utc::now() + TimeDelta::hours(1);
+        let policy = LocalPrunePolicy {
+            max_releases_per_artifact: 5,
+            grace_window: Duration::from_secs(10 * 60),
+            now: future_now,
+            protected_global_revisions: BTreeSet::new(),
+            protected_scoped_revisions: BTreeMap::new(),
+            protected_sha256s: BTreeSet::new(),
+            protected_operation_ids: BTreeSet::from([op_ids[0]]),
+            keep_revisions_by_artifact: BTreeMap::new(),
+        };
+        let local_report = prune_retained(&root, &policy).expect("prune_retained");
+
+        // 7 dirs total: op_ids[0] pinned + 5 top-N kept => exactly 1 pruned!
+        // Plus symlink error recorded without touching outside_file.
+        assert_eq!(local_report.pruned_operation_ids.len(), 1);
+        assert!(root.join(op_ids[0].to_string()).exists(), "pinned op must remain");
+        assert!(staging.exists(), ".staging dir must never be touched");
+        assert!(outside_file.exists(), "symlink target must never be followed or deleted");
+        assert!(
+            local_report
+                .errors
+                .iter()
+                .any(|e| e.contains(&symlink_op_id.to_string())),
+            "symlink refusal should be logged in errors: {:?}",
+            local_report.errors
+        );
+
+        // ADR 0229 check: ALL 7 operations and idempotency keys remain intact in SQLite!
+        let op_count: i64 = db::sql("SELECT COUNT(*) FROM operations")
+            .expect("sql")
+            .scalar()
+            .await
+            .expect("count")
+            .expect("some");
+        let idem_count: i64 = db::sql("SELECT COUNT(*) FROM operation_idempotency_keys")
+            .expect("sql")
+            .scalar()
+            .await
+            .expect("count")
+            .expect("some");
+        assert_eq!(op_count, 7);
+        assert_eq!(idem_count, 7);
+
+        // Also run full `run_prune` with S3 unconfigured -> graceful no-op on S3 while still
+        // pruning Hub local disk down to max-5 once `op_ids[0]` is no longer explicitly pinned!
+        let full_report = run_prune(
+            None,
+            &PruneOptions {
+                local_storage_root: Some(&root),
+                now: future_now,
+                ..PruneOptions::default()
+            },
+        )
+        .await;
+        assert!(!full_report.s3_configured);
+        assert_eq!(full_report.pruned_local_dirs.len(), 1);
+        assert_eq!(full_report.kept_local_dirs, 6); // 5 retained + 1 skipped symlink entry
+
+        // Second `run_prune` with S3 unconfigured is now an idempotent no-op.
+        let second_report = run_prune(
+            None,
+            &PruneOptions {
+                local_storage_root: Some(&root),
+                now: future_now,
+                ..PruneOptions::default()
+            },
+        )
+        .await;
+        assert!(!second_report.s3_configured);
+        assert!(second_report.pruned_local_dirs.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn chromium_depth2_pruning_always_protects_compiled_cef_pin() {
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    app.scope(async || {
+        config::configure(
+            ReleaseStorageUpdate::parse(
+                json!({
+                    "endpoint": mock.endpoint.as_str(),
+                    "region": REGION,
+                    "bucket": BUCKET,
+                    "access_key_id": ACCESS_KEY,
+                    "secret_access_key": SECRET_KEY,
+                    "max_releases_per_artifact": 2
+                })
+                .to_string()
+                .as_bytes(),
+            )
+            .expect("parse"),
+            None,
+            &mock.client,
+        )
+        .await
+        .expect("configure S3");
+
+        let dest = mock.destination();
+        let s3 = S3Client::new(&mock.client, &dest, mock.credentials());
+        let base_time = Utc
+            .with_ymd_and_hms(2026, 12, 17, 10, 0, 0)
+            .single()
+            .expect("base");
+        let prune_now = base_time + TimeDelta::hours(2);
+
+        // Publish 4 Chromium revisions: oldest is compiled-in CEF_VERSION/CEF_PLATFORM (MUST stay
+        // pinned even outside Top-2!), next is old unpinned (MUST be pruned), newest 2 are Top-2.
+        let revisions = [
+            format!("{CEF_VERSION}/{CEF_PLATFORM}"),
+            "140.0.1-g0000001/macosarm64".to_owned(),
+            "157.0.1-g1111111/macosarm64".to_owned(),
+            "158.0.1-g2222222/macosarm64".to_owned(),
+        ];
+        for (i, rev) in revisions.iter().enumerate() {
+            let bytes = format!("PK\x03\x04cef-runtime-{i}").into_bytes();
+            let digest = sha256_hex(&bytes);
+            let file_path = tmp.path().join(format!("cef-{i}.zip"));
+            std::fs::write(&file_path, &bytes).expect("write cef");
+            let t = base_time + TimeDelta::minutes(i as i64);
+            mock.state.lock().expect("state").fixed_last_modified = Some(t);
+            let req = PublishRequest {
+                artifact_key: ArtifactKey::MacosChromium,
+                revision: rev,
+                archive_filename: CEF_ASSET_NAME,
+                archive_path: &file_path,
+                expected_sha256: &digest,
+                expected_bytes: bytes.len() as u64,
+                signing_operation_id: None,
+                metadata: Value::Null,
+            };
+            publish_artifact_with_options(&s3, &req, 64 * 1024, t)
+                .await
+                .expect("publish cef");
+        }
+
+        let report = run_prune(
+            Some(&mock.client),
+            &PruneOptions {
+                artifact_keys: Some(vec![ArtifactKey::MacosChromium]),
+                max_releases_override: Some(2),
+                now: prune_now,
+                ..PruneOptions::default()
+            },
+        )
+        .await;
+
+        assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+        let summary = &report.artifacts[0];
+        assert_eq!(
+            summary.pruned_s3_revisions,
+            vec!["140.0.1-g0000001/macosarm64".to_owned()]
+        );
+        assert!(summary.pinned_revisions.contains(&revisions[0]));
+        assert!(summary.kept_revisions.contains(&revisions[0]));
+        assert!(summary.kept_revisions.contains(&revisions[2]));
+        assert!(summary.kept_revisions.contains(&revisions[3]));
+    })
+    .await;
+}
