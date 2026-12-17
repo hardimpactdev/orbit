@@ -113,8 +113,7 @@ pub const SUBJECT_CLI_SESSION: &str = "cli-issued-session";
 pub const SUBJECT_DESKTOP_BOOTSTRAP: &str = "desktop-bootstrap";
 /// Sessions the Orbit Gateway holds for another environment's Node (`orbitHeld` on
 /// `POST /api/auth/pairing-token`). Such a session acts for that environment's agents: it may
-/// name its sender thread, and it waits while Linked environments is off here, as a peer link
-/// does.
+/// name its sender thread, and on `/mcp` it does not require Linked environments to be on.
 pub const SUBJECT_ORBIT_HELD: &str = "orbit-held-session";
 /// The subject prefix of a session the Orbit Gateway holds on an Orbit instance's server:
 /// `orbit-held-<UUID, simple form>`, issued by the Node agent with this server's CLI

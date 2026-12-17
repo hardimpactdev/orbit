@@ -779,10 +779,11 @@ mod tests {
     }
 
     /// `orbitHeld` on `POST /api/auth/pairing-token` marks the session its code grants as one
-    /// the Orbit Gateway holds for another environment. Such a session waits while Linked
-    /// environments is off here, as a peer link does; an ordinary device session does not.
+    /// the Orbit Gateway holds for another environment. Such a session enters `/mcp` without
+    /// requiring the legacy Linked environments setting; an ordinary device session is still
+    /// refused with 401.
     #[tokio::test(flavor = "current_thread")]
-    async fn an_orbit_held_session_waits_while_links_are_off() {
+    async fn an_orbit_held_session_enters_mcp_while_links_are_off() {
         let dir =
             std::env::temp_dir().join(format!("conn-http-mcp-off-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -831,8 +832,7 @@ mod tests {
             call(addr, &head, init).await
         };
         let (status, reply) = open(held.token).await;
-        assert_eq!(status, 403, "{reply}");
-        assert!(reply.contains("linked_environments_off"), "{reply}");
+        assert_eq!(status, 200, "Orbit held session entered /mcp: {reply}");
         let (status, reply) = open(device.token).await;
         assert_eq!(
             status, 401,
@@ -933,16 +933,22 @@ mod tests {
 
     impl Incoming {
         async fn start(name: &str, links_on: bool) -> Self {
+            Self::start_with(name, Some(links_on), true).await
+        }
+
+        async fn start_with(name: &str, links_on: Option<bool>, with_peers: bool) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "conn-http-incoming-{name}-{}",
                 conn_support::uuid_v4()
             ));
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join("settings.json"),
-                format!(r#"{{"linkedEnvironmentsEnabled":{links_on}}}"#),
-            )
-            .unwrap();
+            if let Some(links_on) = links_on {
+                std::fs::write(
+                    dir.join("settings.json"),
+                    format!(r#"{{"linkedEnvironmentsEnabled":{links_on}}}"#),
+                )
+                .unwrap();
+            }
             let auth = AuthStore::open(dir.join("auth.json")).unwrap();
             let environment = Arc::new(
                 crate::environment::Environment::load(&dir, None, dir.clone(), Default::default())
@@ -957,10 +963,8 @@ mod tests {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let mut deps = crate::methods::Deps {
-                peers: Some(crate::peers::PeerLinks::new(
-                    environment.clone(),
-                    engine.clone(),
-                )),
+                peers: with_peers
+                    .then(|| crate::peers::PeerLinks::new(environment.clone(), engine.clone())),
                 environment: Some(environment),
                 engine: Some(engine),
                 ..Default::default()
@@ -1123,6 +1127,17 @@ mod tests {
             session: Option<&str>,
             body: &str,
         ) -> (u16, Option<String>, String) {
+            self.mcp_with_headers(token, session, "", body).await
+        }
+
+        /// An `/mcp` request with extra raw `\r\nname: value` headers.
+        async fn mcp_with_headers(
+            &self,
+            token: Option<&str>,
+            session: Option<&str>,
+            extra_headers: &str,
+            body: &str,
+        ) -> (u16, Option<String>, String) {
             let auth = token.map_or(String::new(), |t| format!("\r\nauthorization: Bearer {t}"));
             let session = session.map_or(String::new(), |s| {
                 format!("\r\nmcp-session-id: {s}\r\nmcp-protocol-version: 2025-06-18")
@@ -1130,7 +1145,7 @@ mod tests {
             let (status, head, reply) = call_full(
                 self.addr,
                 &format!(
-                    "POST /mcp HTTP/1.1\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream{auth}{session}"
+                    "POST /mcp HTTP/1.1\r\ncontent-type: application/json\r\naccept: application/json, text/event-stream{auth}{session}{extra_headers}"
                 ),
                 body,
             )
@@ -1140,6 +1155,33 @@ mod tests {
                 .find_map(|l| l.strip_prefix("mcp-session-id:"))
                 .map(|s| s.trim().to_owned());
             (status, id, reply)
+        }
+
+        fn mcp_json(reply: &str) -> Value {
+            let text: String = reply
+                .lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .map(str::trim)
+                .collect();
+            let text = if text.is_empty() { reply } else { &text };
+            serde_json::from_str(text).unwrap()
+        }
+
+        /// Probes whether `/mcp` accepts `T3-Sender-Thread` (i.e. treats the caller as remote-
+        /// thread-naming) via the hidden `conn_thread_accept_attachment` tool.
+        async fn accept_attachment(
+            &self,
+            token: &str,
+            session: &str,
+            sender: Option<&str>,
+        ) -> Value {
+            let extra = sender.map_or(String::new(), |s| format!("\r\nt3-sender-thread: {s}"));
+            let body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"conn_thread_accept_attachment","arguments":{"threadId":"missing"}}}"#;
+            let (status, _, reply) = self
+                .mcp_with_headers(Some(token), Some(session), &extra, body)
+                .await;
+            assert_eq!(status, 200, "accept_attachment status: {reply}");
+            Self::mcp_json(&reply)
         }
 
         /// What the access list shows: every session and pairing link, connection marks
@@ -1418,9 +1460,8 @@ mod tests {
 
     /// Both kinds of session the Orbit Gateway holds enter every route: a host's
     /// (`orbit-held-session`, from a code only the Gateway's admin session mints) and an
-    /// instance's (`orbit-held-<UUID>`, CLI-issued by the Node agent). Each is a held session on
-    /// `/mcp`, so it waits while Linked environments is off. An MCP session stays with the
-    /// principal that opened it.
+    /// instance's (`orbit-held-<UUID>`, CLI-issued by the Node agent). Both enter `/mcp` whether
+    /// Linked environments is on or off. An MCP session stays with the principal that opened it.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_admits_host_and_instance_hub_sessions() {
         let server = Incoming::start("hub-on", true).await;
@@ -1473,31 +1514,34 @@ mod tests {
             "the host session used the instance's MCP session"
         );
 
-        // With Linked environments off, both wait; the Gateway's own session does not.
+        // With Linked environments off, both held sessions and the Gateway's own session still
+        // enter `/mcp`, each isolated to its own MCP session.
         let off = Incoming::start("hub-off", false).await;
         let admin = off.gateway();
         let host = off
             .host_held(&admin, r#"{"orbitHeld":true}"#, "nick via Orbit 1a2b3c4d")
             .await;
         let instance = off.instance_held();
+        let mut off_sessions = Vec::new();
         for (what, token) in [("host", &host), ("instance", &instance)] {
             let (status, session, reply) = off.mcp(Some(token), None, INCOMING_INIT).await;
-            assert_eq!(status, 403, "{what}: {reply}");
-            assert!(reply.contains("linked_environments_off"), "{what}: {reply}");
-            assert!(session.is_none(), "{what}");
-            // Native routes do not depend on the setting.
+            assert_eq!(status, 200, "{what}: {reply}");
+            let session = session.unwrap();
+            let (status, _, reply) = off.mcp(Some(token), Some(&session), INCOMING_LIST).await;
+            assert_eq!(status, 200, "{what}: tools/list: {reply}");
+            off_sessions.push(session);
+            // Native routes also do not depend on the setting.
             assert_eq!(off.ws(None, Some(token)).await, 101, "{what}: /ws");
         }
+        assert_eq!(
+            off.mcp(Some(&instance), Some(&off_sessions[0]), INCOMING_LIST)
+                .await
+                .0,
+            404,
+            "the instance session used the host's MCP session while links were off"
+        );
         let (status, _, reply) = off.mcp(Some(&admin), None, INCOMING_INIT).await;
         assert_eq!(status, 200, "the Gateway's session: {reply}");
-        // A subject that only looks like an instance's is not one.
-        let lookalike = off.cli(
-            Some("orbit-held-not-a-uuid"),
-            "nick via Orbit",
-            Incoming::standard(),
-        );
-        let (status, _, reply) = off.mcp(Some(&lookalike), None, INCOMING_INIT).await;
-        assert_eq!(status, 200, "a CLI session of its own: {reply}");
     }
 
     /// The supported Gateway lifecycle, and the refusals around it: only the Gateway mints a
@@ -1946,8 +1990,9 @@ mod tests {
 
     /// A session is the Hub's by how it was issued, never by its label: a CLI session whose
     /// subject only resembles a Hub subject (wrong length, uppercase hex, the prefix alone, a
-    /// stray character), with any label, is not held and mints no held code. The well-formed
-    /// subject is, so it waits while Linked environments is off.
+    /// stray character), with any label, is not held, cannot claim a remote `T3-Sender-Thread`,
+    /// and mints no held code. The well-formed instance subject is recognized as held and enters
+    /// `/mcp` even while Linked environments is off.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_reads_hub_issuance_from_the_subject_only() {
         let server = Incoming::start("subjects", false).await;
@@ -1960,9 +2005,31 @@ mod tests {
         };
         let valid = format!("orbit-held-{}", hex(32));
         let held = server.cli(Some(&valid), "nick via Orbit", Incoming::standard());
-        let (status, _, reply) = server.mcp(Some(&held), None, INCOMING_INIT).await;
-        assert_eq!(status, 403, "a well-formed instance subject: {reply}");
-        assert!(reply.contains("linked_environments_off"), "{reply}");
+        let (status, held_session, reply) = server.mcp(Some(&held), None, INCOMING_INIT).await;
+        assert_eq!(status, 200, "a well-formed instance subject: {reply}");
+        let held_session = held_session.unwrap();
+        let with_sender = server
+            .accept_attachment(&held, &held_session, Some("env-peer/thread-1/Planner"))
+            .await;
+        assert_eq!(
+            with_sender["result"]["isError"], true,
+            "held session reached accept_attachment handler: {with_sender}"
+        );
+        assert!(
+            with_sender["result"]
+                .to_string()
+                .contains("thread_not_found"),
+            "held session recognized as remote caller: {with_sender}"
+        );
+        let without_sender = server.accept_attachment(&held, &held_session, None).await;
+        assert_eq!(
+            without_sender["error"]["message"], "Tool 'conn_thread_accept_attachment' not found",
+            "held session without T3-Sender-Thread is not offered accept_attachment: {without_sender}"
+        );
+        let before = server.grants();
+        let (status, reply) = server.mint(&held, r#"{"orbitHeld":true}"#).await;
+        assert_eq!(status, 403, "instance held minted held code: {reply}");
+        assert_eq!(server.grants(), before, "refused mint mutated grants");
         let lookalikes = [
             "orbit-held-".to_owned(),
             format!("orbit-held-{}", hex(31)),
@@ -1979,8 +2046,16 @@ mod tests {
         for subject in &lookalikes {
             for label in ["nick via Orbit", "Orbit Gateway"] {
                 let token = server.cli(Some(subject), label, Incoming::standard());
-                let (status, _, reply) = server.mcp(Some(&token), None, INCOMING_INIT).await;
-                assert_ne!(status, 403, "{subject:?} {label:?} waited as held: {reply}");
+                let (status, session, reply) = server.mcp(Some(&token), None, INCOMING_INIT).await;
+                assert_eq!(status, 200, "{subject:?} {label:?} entered as CLI: {reply}");
+                let session = session.unwrap();
+                let probe = server
+                    .accept_attachment(&token, &session, Some("env-peer/thread-1/Planner"))
+                    .await;
+                assert_eq!(
+                    probe["error"]["message"], "Tool 'conn_thread_accept_attachment' not found",
+                    "{subject:?} {label:?} was treated as held: {probe}"
+                );
                 let before = server.grants();
                 let (status, reply) = server.mint(&token, r#"{"orbitHeld":true}"#).await;
                 assert_eq!(status, 403, "{subject:?} {label:?} minted: {reply}");
@@ -1991,6 +2066,253 @@ mod tests {
                     "{subject:?} {label:?}: a code came back"
                 );
                 assert_eq!(server.grants(), before, "{subject:?} {label:?}");
+            }
+        }
+    }
+
+    /// Route-level regression: incoming Orbit-held sessions (host and instance, as used for Linux
+    /// feature/task instances) reach `/mcp` when `linkedEnvironmentsEnabled` is false, unset, or
+    /// `deps.peers` is absent, while all auth, revocation, expiry, scope, subject, mode-limit,
+    /// Origin, and legacy-session denials remain enforced.
+    #[tokio::test(flavor = "current_thread")]
+    async fn incoming_orbit_mcp_ignores_legacy_setting_and_preserves_checks() {
+        let pref_update = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"conn_environment_preferences_update","arguments":{"newWorktreesStartFromOrigin":true}}}"#;
+        let launch_body = r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"conn_thread_launch","arguments":{"projectId":"missing","title":"nope"}}}"#;
+        let sender = Some("env-peer/thread-1/Planner");
+
+        for (mode, links_on, with_peers) in [
+            ("off", Some(false), true),
+            ("unset", None, true),
+            ("no-peers", None, false),
+        ] {
+            let server = Incoming::start_with(&format!("orbit-{mode}"), links_on, with_peers).await;
+            let admin = server.gateway();
+            let host = server
+                .host_held(&admin, r#"{"orbitHeld":true}"#, "nick via Orbit 1a2b3c4d")
+                .await;
+            let instance = server.instance_held();
+
+            // Positive: both host-held and instance-held sessions initialize, list tools (with
+            // outbound `conn_environment_links` still hidden), and keep `orbit_held` provenance.
+            let mut opened = Vec::new();
+            for (kind, token) in [("host", &host), ("instance", &instance)] {
+                let (status, session, reply) = server.mcp(Some(token), None, INCOMING_INIT).await;
+                assert_eq!(status, 200, "{mode}/{kind} init: {reply}");
+                let session = session.unwrap();
+                let (status, _, reply) =
+                    server.mcp(Some(token), Some(&session), INCOMING_LIST).await;
+                assert_eq!(status, 200, "{mode}/{kind} list: {reply}");
+                let tools = Incoming::mcp_json(&reply)["result"]["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|t| t["name"].as_str())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                assert!(
+                    !tools.iter().any(|t| t == "conn_environment_links"),
+                    "{mode}/{kind} exposed outbound conn_environment_links while off"
+                );
+                let attach = server.accept_attachment(token, &session, sender).await;
+                assert!(
+                    attach["result"].to_string().contains("thread_not_found"),
+                    "{mode}/{kind} lost orbit_held sender-thread handling: {attach}"
+                );
+
+                // T3-Mode-Limit narrowing still holds below full-access/default.
+                let (status, _, reply) = server
+                    .mcp_with_headers(
+                        Some(token),
+                        Some(&session),
+                        "\r\nt3-mode-limit: auto/default",
+                        pref_update,
+                    )
+                    .await;
+                assert_eq!(status, 200, "{mode}/{kind} narrowed: {reply}");
+                let narrowed = Incoming::mcp_json(&reply)["result"].clone();
+                assert_eq!(narrowed["isError"], true, "{mode}/{kind}: {narrowed}");
+                assert!(
+                    narrowed.to_string().contains("full-access"),
+                    "{mode}/{kind}: {narrowed}"
+                );
+
+                // Unnarrowed full-access held session succeeds.
+                let (status, _, reply) = server.mcp(Some(token), Some(&session), pref_update).await;
+                assert_eq!(status, 200, "{mode}/{kind} update: {reply}");
+                assert_ne!(
+                    Incoming::mcp_json(&reply)["result"]["isError"],
+                    true,
+                    "{mode}/{kind} update refused: {reply}"
+                );
+
+                // Malformed T3-Mode-Limit -> 400.
+                let (status, _, reply) = server
+                    .mcp_with_headers(
+                        Some(token),
+                        None,
+                        "\r\nt3-mode-limit: everything",
+                        INCOMING_INIT,
+                    )
+                    .await;
+                assert_eq!(status, 400, "{mode}/{kind} malformed limit: {reply}");
+                assert!(
+                    reply.contains("invalid_mode_limit"),
+                    "{mode}/{kind} malformed limit: {reply}"
+                );
+
+                // Browser Origin header -> 403 empty body.
+                let (status, _, reply) = server
+                    .mcp_with_headers(
+                        Some(token),
+                        None,
+                        "\r\norigin: https://evil.example",
+                        INCOMING_INIT,
+                    )
+                    .await;
+                assert_eq!(status, 403, "{mode}/{kind} origin: {reply}");
+                assert!(reply.is_empty(), "{mode}/{kind} origin body: {reply:?}");
+
+                opened.push((kind, token.clone(), session));
+            }
+
+            // Read-only held sessions (host and instance) may initialize but not write.
+            let ro_host = server
+                .host_held(
+                    &admin,
+                    r#"{"orbitHeld":true,"scopes":["orchestration:read"]}"#,
+                    "ro via Orbit",
+                )
+                .await;
+            let ro_subject = format!("orbit-held-{}", conn_support::uuid_v4().replace('-', ""));
+            let ro_instance = server.cli(
+                Some(&ro_subject),
+                "ro via Orbit",
+                vec!["orchestration:read".into()],
+            );
+            for (kind, token) in [("ro-host", &ro_host), ("ro-instance", &ro_instance)] {
+                let (status, session, reply) = server.mcp(Some(token), None, INCOMING_INIT).await;
+                assert_eq!(status, 200, "{mode}/{kind} init: {reply}");
+                let session = session.unwrap();
+                for body in [pref_update, launch_body] {
+                    let (status, _, reply) = server.mcp(Some(token), Some(&session), body).await;
+                    assert_eq!(status, 200, "{mode}/{kind} write: {reply}");
+                    let res = Incoming::mcp_json(&reply)["result"].clone();
+                    assert_eq!(res["isError"], true, "{mode}/{kind} write allowed: {res}");
+                    assert!(
+                        res.to_string().contains("capability_denied"),
+                        "{mode}/{kind} write code: {res}"
+                    );
+                }
+                assert_eq!(
+                    server
+                        .http("GET /api/auth/clients", Some(token), "")
+                        .await
+                        .0,
+                    403,
+                    "{mode}/{kind} clients list"
+                );
+            }
+
+            // Negative 401: missing/invalid/insufficient scope/expired/other session types.
+            let no_orch_subject =
+                format!("orbit-held-{}", conn_support::uuid_v4().replace('-', ""));
+            let no_orch = server.cli(
+                Some(&no_orch_subject),
+                "Orbit Gateway",
+                vec!["access:read".into()],
+            );
+            let expired_instance = server
+                .auth
+                .issue_session(auth::SessionRequest {
+                    scopes: Incoming::standard(),
+                    label: Some("nick via Orbit".into()),
+                    subject: Some(format!(
+                        "orbit-held-{}",
+                        conn_support::uuid_v4().replace('-', "")
+                    )),
+                    ttl_ms: 0,
+                })
+                .unwrap()
+                .token;
+            let expired_host_code = server
+                .auth
+                .issue_orbit_held_pairing(auth::PairingRequest {
+                    scopes: Incoming::standard(),
+                    label: Some("nick via Orbit".into()),
+                    ttl_ms: auth::PAIRING_CODE_TTL_MS,
+                    session_ttl_ms: Some(0),
+                })
+                .unwrap()
+                .code;
+            let expired_host = server
+                .auth
+                .exchange(&expired_host_code, None, ClientInfo::default())
+                .unwrap()
+                .token;
+            let ordinary = server.paired("Orbit Gateway").await;
+            let peer_link = server
+                .auth
+                .issue_mcp_client_session(
+                    "nick via Orbit",
+                    "full-access",
+                    true,
+                    ClientInfo::default(),
+                    60_000,
+                )
+                .unwrap()
+                .token;
+            let unknown = auth::random_hex(32);
+            let managed = format!("conn_mt_{}", auth::random_hex(16));
+            let before = server.grants();
+            for (kind, token) in [
+                ("missing", None),
+                ("unknown", Some(unknown.as_str())),
+                ("managed", Some(managed.as_str())),
+                ("no-orchestration-read", Some(no_orch.as_str())),
+                ("expired-instance", Some(expired_instance.as_str())),
+                ("expired-host", Some(expired_host.as_str())),
+                ("ordinary-pairing", Some(ordinary.as_str())),
+                ("peer-link", Some(peer_link.as_str())),
+            ] {
+                let (status, session, reply) = server.mcp(token, None, INCOMING_INIT).await;
+                assert_eq!(status, 401, "{mode}/{kind}: {reply}");
+                assert!(session.is_none(), "{mode}/{kind} opened MCP session");
+            }
+            assert_eq!(
+                server.grants(),
+                before,
+                "{mode}: refused calls mutated grants"
+            );
+
+            // Revocation: both host-held and instance-held lose /mcp and their open sessions.
+            for (kind, token, session) in opened {
+                let session_id = server
+                    .auth
+                    .authenticate_bearer(&token)
+                    .unwrap()
+                    .unwrap()
+                    .session_id;
+                let (status, reply) = server
+                    .http(
+                        "POST /api/auth/clients/revoke",
+                        Some(&admin),
+                        &json!({"sessionId": session_id}).to_string(),
+                    )
+                    .await;
+                assert_eq!(status, 200, "{mode}/{kind} revoke: {reply}");
+                assert_eq!(
+                    server.mcp(Some(&token), None, INCOMING_INIT).await.0,
+                    401,
+                    "{mode}/{kind} init after revoke"
+                );
+                assert_eq!(
+                    server
+                        .mcp(Some(&token), Some(&session), INCOMING_LIST)
+                        .await
+                        .0,
+                    401,
+                    "{mode}/{kind} reuse after revoke"
+                );
             }
         }
     }

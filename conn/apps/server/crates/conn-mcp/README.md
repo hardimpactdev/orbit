@@ -61,7 +61,7 @@ Measured on a live T3 server at the pinned commit (`tools/mcp-client.mjs` drives
 | Agent in a thread | `Authorization: Bearer <token>` from `McpService::issue_thread_credential`                       | Acts as its thread: default target, modes capped at the thread's |
 | MCP OAuth client  | A session from `/oauth/mcp/*` of an outside agent. A stored peer link's session is refused (plan 227) | Its approved access, narrowed by `T3-Mode-Limit` |
 | Outside client    | An environment bearer session (the desktop's bootstrap session, `t3 auth session issue`) with `orchestration:read`. A session an ordinary pairing code granted is refused (plan 227) | `orchestration:operate`: any runtime mode, narrowed by `T3-Mode-Limit`; else read-only |
-| Orbit held session | An environment bearer session the Orbit Gateway holds: a host's, whose pairing it minted with `orbitHeld` (subject `orbit-held-session`), or an instance's, issued by the Node agent through the CLI (subject `orbit-held-<UUID>`). Never decided by a label | As an outside client. It also names its sender thread and a launch's `delegatedFrom`, and it waits while Linked environments is off |
+| Orbit held session | An environment bearer session the Orbit Gateway holds: a host's, whose pairing it minted with `orbitHeld` (subject `orbit-held-session`), or an instance's, issued by the Node agent through the CLI (subject `orbit-held-<UUID>`). Never decided by a label | As an outside client. It also names its sender thread and a launch's `delegatedFrom`, and does not require Linked environments to be on |
 
 - Agent tokens: 32 random bytes, hex, stored as SHA-256 per provider session; valid while used
   at least once in 24 h (`touch_thread` renews); revoked per thread or provider session; at
