@@ -3627,16 +3627,17 @@ impl InteractiveFinishInput {
                 errors.add("candidate_commit", "is required with pending_request_id");
                 None
             }
-            Some(Value::String(text)) => match Commit::parse(&text) {
-                Some(commit) => Some(commit),
-                None => {
+            Some(Value::String(text)) => {
+                if let Some(commit) = Commit::parse(&text) {
+                    Some(commit)
+                } else {
                     errors.add(
                         "candidate_commit",
                         "must be a full 40- or 64-character hexadecimal Git commit SHA",
                     );
                     None
                 }
-            },
+            }
             Some(_) => {
                 errors.add("candidate_commit", "must be a commit SHA string");
                 None

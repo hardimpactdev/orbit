@@ -35,6 +35,8 @@ pub(super) const INSTANCE: i64 = 41;
 /// GitHub's ID for the task's repository.
 const REPOSITORY_ID: i64 = 1_486_801_149;
 
+pub(super) type InstanceOverride = Box<dyn Fn(&mut InstanceFacts) + Send + Sync>;
+
 /// One `Host::instance_check` invocation recorded by [`Fake`].
 #[derive(Debug, Clone)]
 pub(super) struct CheckCall {
@@ -92,7 +94,7 @@ pub(super) struct Fake {
     turn_status_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(super) turn_status_reads: std::sync::atomic::AtomicUsize,
     pub(super) node_offline: Mutex<bool>,
-    pub(super) instance_override: Mutex<Option<Box<dyn Fn(&mut InstanceFacts) + Send + Sync>>>,
+    pub(super) instance_override: Mutex<Option<InstanceOverride>>,
     pub(super) check_calls: Mutex<Vec<CheckCall>>,
     pub(super) check_results: Mutex<std::collections::VecDeque<HostResult<Checked>>>,
     pub(super) check_entered: Mutex<Option<Arc<tokio::sync::Notify>>>,

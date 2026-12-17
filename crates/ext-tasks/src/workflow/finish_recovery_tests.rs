@@ -62,7 +62,7 @@ fn recovery_input(commit: &str, pending_request_id: Uuid) -> InteractiveFinishIn
 
 fn obs(event_id: &str, thread_id: &str, event: Event) -> Observation {
     Observation {
-        instance_id: INSTANCE as u64,
+        instance_id: u64::try_from(INSTANCE).unwrap(),
         event_id: event_id.into(),
         thread_id: thread_id.into(),
         project_id: "proj-ws".into(),
