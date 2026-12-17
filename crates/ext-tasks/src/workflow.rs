@@ -2554,12 +2554,23 @@ async fn plan_interactive_turn(task: &Row, input: &InteractiveTurnInput) -> Host
     }
 }
 
-/// Validates whether `task` can accept `input` as a follow-up interactive turn.
+/// Validates whether `task` can accept `input` as a follow-up interactive turn now. Called with the task lock.
 pub(crate) async fn check_interactive_turn(
+    host: &dyn Host,
     task: &Row,
     input: &InteractiveTurnInput,
 ) -> HostResult<()> {
-    let _ = plan_interactive_turn(task, input).await?;
+    let plan = plan_interactive_turn(task, input).await?;
+    ready_for_turn(host, task.id, &plan).await
+}
+
+/// A follow-up turn's prompt is never stored, so a turn that would send it to a task instance that is not ready is
+/// refused `tasks.instance_waking` once the wake is requested, before anything is recorded or sent: the caller sends
+/// the same turn again when the task instance is awake. A deduplicated turn sends nothing and needs no task instance.
+async fn ready_for_turn(host: &dyn Host, task: i64, plan: &TurnPlan) -> HostResult<()> {
+    if !matches!(plan, TurnPlan::Deduplicated { .. }) && !wake::ready(host, task).await? {
+        return Err(wake::waking());
+    }
     Ok(())
 }
 
@@ -2571,6 +2582,7 @@ pub(crate) async fn interactive_turn(
 ) -> HostResult<TurnOutcome> {
     let group = tasks::find(task).await?;
     let plan = plan_interactive_turn(&group, &input).await?;
+    ready_for_turn(&**host, task, &plan).await?;
     match plan {
         TurnPlan::Deduplicated {
             agent_id,

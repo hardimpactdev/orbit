@@ -20,6 +20,7 @@ sequenceDiagram
   %%> - the task exists (`404 not_found`), is a top-level task (`409 tasks.subtask_lifecycle`), uses `mode: interactive` (`409 tasks.not_interactive`), is active (`running`) with its Instance (`409 tasks.not_running`), and has not been finished (`409 tasks.already_finishing`)
   %%> - no other start, turn, finish, cancel or complete holds the task (`409 extension.busy`)
   %%> - a matching `request_id` with a different prompt refuses `409 tasks.idempotency_conflict`; an unacknowledged prior dispatch refuses `409 tasks.dispatch_unacknowledged` unless replaying the matching follow-up `request_id` and prompt; an unanswered question or approval refuses `409 tasks.awaiting_input`; another running turn refuses `409 tasks.turn_in_progress`
+  %%> - a turn that would be sent to a task instance that is asleep or held by another Operation requests its wake (see `task/park-and-wake`) and refuses `409 tasks.instance_waking`: its prompt is never stored, so nothing is recorded or sent and the caller sends the same turn again once the task instance is awake; a deduplicated replay sends nothing and is answered without a wake
   alt refused
     G--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted

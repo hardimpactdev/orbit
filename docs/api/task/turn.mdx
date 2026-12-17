@@ -24,6 +24,7 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/turns" \
   - If a follow-up `task:turn` was not acknowledged, replay `task:turn` with the same `request_id` (from your request or `interactive.pending_request_id`) and the original `prompt`; sending a different prompt or `request_id` refuses `409 tasks.dispatch_unacknowledged` (or `409 tasks.idempotency_conflict` when reusing `request_id` with a different prompt). Any Conn completion, failure, or input-wait observations that arrived before the delayed acknowledgement are buffered durably and replayed atomically once Conn confirms `(thread_id, run_id)`.
 - **Same copy and preview**: Every turn edits the same Instance, Conn thread and branch. An interactive Linux task's private preview keeps its URL (`interactive.preview.url`) and serves the copy's working tree as the agent edits it, with no new Route, deploy or publication. Between turns the copy may sleep; the next request to the preview wakes it.
 - **Explicit prompt only**: Send only the explicit edit instruction in `prompt` (1 to 16,000 characters). Never send private conversation history. The Gateway stores only `request_id` and `prompt_sha256` — follow-up prompt text is never written to the database, task views, or Activity records.
+- **Waking task instance**: A turn sent while the task instance is asleep or held by another Operation is refused `409 tasks.instance_waking` after its wake is requested; nothing is recorded or sent. Send the same turn again (with the same `request_id`, if you sent one) once the task instance is awake.
 - **Safe retries**: Pass `Idempotency-Key` or an optional UUID `request_id` in the body. Retrying the same `request_id` with the same `prompt` after a disconnect, lost reply, or Gateway restart reconciles or returns the recorded turn without starting a duplicate turn; reusing a `request_id` with a different `prompt` returns `409 tasks.idempotency_conflict`.
 - **Asynchronous**: Returns HTTP `202 Accepted` with a `tasks.turn` Operation. On success its result names `task_id`, `agent_id`, `request_id`, `thread_id`, `run_id`, and `deduplicated`.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-turn` when `tasks` is enabled.
@@ -42,6 +43,7 @@ curl -s -X POST "$GATEWAY/api/v1/tasks/1/turns" \
 | `409` | `extension.busy` | Another start, turn, finish, cancel, or complete Operation holds the task. |
 | `409` | `tasks.subtask_lifecycle` | The record is a subtask; turns belong to the top-level interactive task. |
 | `409` | `tasks.not_interactive` | The task uses `mode: automated`. |
+| `409` | `tasks.instance_waking` | The task instance is asleep or busy and is being woken; send the same turn again once it is awake. |
 | `409` | `tasks.not_running` | The interactive task has not started or has already ended. |
 | `409` | `tasks.already_finishing` | Explicit `task:finish` already handed the task to check and review. |
 | `409` | `tasks.dispatch_unacknowledged` | The previous turn dispatch was not acknowledged by Conn; reconcile with `task:start` (initial turn) or replay `task:turn` with the original `request_id` and `prompt` (follow-up turn). |

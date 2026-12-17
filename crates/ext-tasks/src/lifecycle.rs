@@ -252,7 +252,7 @@ pub(crate) async fn turn(
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = group(id).await?;
-    workflow::check_interactive_turn(&task, &input).await?;
+    workflow::check_interactive_turn(&*host, &task, &input).await?;
     let worker = Arc::clone(&host);
     host.start_operation_with_output(
         TURN,

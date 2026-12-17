@@ -21091,7 +21091,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Sends a user-directed follow-up edit prompt to an active interactive task, reusing the same Instance (a macOS guest, or a restricted Linux copy whose private preview keeps its URL) and Conn agent thread in `/srv/workspace`. Does not trigger check, review, publication, or cleanup when the turn ends. Refuses active turns (`409 tasks.turn_in_progress`), unanswered input or approval waits (`409 tasks.awaiting_input`), or tasks that are already finishing (`409 tasks.already_finishing`). Pass `request_id` (UUID) or `Idempotency-Key` for safe retries after disconnects or lost replies.",
+        "description": "Sends a user-directed follow-up edit prompt to an active interactive task, reusing the same Instance (a macOS guest, or a restricted Linux copy whose private preview keeps its URL) and Conn agent thread in `/srv/workspace`. Does not trigger check, review, publication, or cleanup when the turn ends. Refuses active turns (`409 tasks.turn_in_progress`), unanswered input or approval waits (`409 tasks.awaiting_input`), or tasks that are already finishing (`409 tasks.already_finishing`). A turn sent while the task instance is asleep or held by another Operation is refused `409 tasks.instance_waking` once its wake is requested, and nothing is recorded or sent: send the same turn again when the task instance is awake. Pass `request_id` (UUID) or `Idempotency-Key` for safe retries after disconnects or lost replies.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -21145,7 +21145,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled, the task is not interactive, is not running, is already finishing, is waiting for input/approval (`tasks.awaiting_input`), has an active turn (`tasks.turn_in_progress`), has an unacknowledged dispatch that must be reconciled first (`tasks.dispatch_unacknowledged`), or reuses a request_id with a different prompt (`tasks.idempotency_conflict`).",
+            "description": "Tasks is disabled, the task is not interactive, is not running, is already finishing, is waiting for input/approval (`tasks.awaiting_input`), has an active turn (`tasks.turn_in_progress`), has an unacknowledged dispatch that must be reconciled first (`tasks.dispatch_unacknowledged`), or reuses a request_id with a different prompt (`tasks.idempotency_conflict`), or its task instance is being woken (`tasks.instance_waking`; send the same turn again).",
             "content": {
               "application/json": {
                 "schema": {
