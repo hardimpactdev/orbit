@@ -20,7 +20,7 @@ curl -X POST -H "Content-Type: application/json" \
 
 ## Behavior
 
-The Gateway checks that the Instance is `active` and no lifecycle Operation holds it, that both nodes are online app-dev nodes, that the Instance stores environment configuration (`409 env.configuration_missing`), that every attached database server and WebSocket app is reachable from the destination node, and that a Project's `default` has no copies left (copies use its seed, which stays behind). It starts an `instance.transfer` Operation and returns `202 Accepted` with `poll_after_seconds` starting at `2` seconds, growing by `1` second every `10` seconds after the first `10` seconds, capping at `15`, and becoming `null` once finished.
+The Gateway checks that the Instance is `active` and no lifecycle Operation holds it, that both nodes are online app-dev nodes, that the Instance stores environment configuration (`409 env.configuration_missing`), that every attached database server and WebSocket app is reachable from the destination node and no attached database server is being moved by [`database:server:transfer`](/api/database/server-transfer) (`409 database.server_busy`), and that a Project's `default` has no copies left (copies use its seed, which stays behind). It starts an `instance.transfer` Operation and returns `202 Accepted` with `poll_after_seconds` starting at `2` seconds, growing by `1` second every `10` seconds after the first `10` seconds, capping at `15`, and becoming `null` once finished.
 
 - **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `instance.transfer` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
 
@@ -62,6 +62,7 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 | `409` | `env.configuration_missing` | The Instance has no stored environment configuration to render on the destination node. |
 | `409` | `websocket.runtime_unavailable` | An attached WebSocket app has no active listener node yet. |
 | `409` | `instance.lifecycle_busy` | Another lifecycle Operation holds the Instance. |
+| `409` | `database.server_busy` | A database server attached to the Instance is `transferring`. |
 | `409` | `instance.lifecycle_conflict` | The Instance is not `active` or has no container. |
 | `409` | `conn.port_unavailable` | The Instance runs a Conn Server and the destination node has no free Conn Server port. |
 | `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `instance.transfer` request. |
