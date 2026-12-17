@@ -754,3 +754,5 @@ impl std::fmt::Debug for VcsHub {
             .finish()
     }
 }
+
+// temporary CI benchmark
