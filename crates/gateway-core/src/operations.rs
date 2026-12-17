@@ -130,6 +130,11 @@ pub fn action_timeout(kind: &str) -> Duration {
                 + orbit_proto::macos_signing::TRANSFER_TIMEOUT * 2
                 + ACTION_TIMEOUT
         }
+        // Managed macOS node streams the signed .app ZIP from presigned S3, verifies deep
+        // codesign + helpers, and swaps atomically, plus Gateway delivery margin.
+        action::MACOS_APP_INSTALL => {
+            orbit_proto::macos_app_install::ACTION_TIMEOUT + ACTION_TIMEOUT
+        }
         // nick builds unsigned Conn.app (prepare: 120m) or signs & installs on Polar (deliver: 15m),
         // plus cleanup margin and Gateway delivery margin.
         action::MACOS_POLAR_RELEASE => {
