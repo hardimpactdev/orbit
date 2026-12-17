@@ -1313,6 +1313,8 @@ impl Inner {
         // For a brand-new thread (no historical native conversation to auto-resume), capture
         // the missing baseline in parallel with read-only session open while holding `lease`,
         // joining strictly before `start_turn` so no tool write can contaminate the baseline.
+        // Declared after `lease` and wrapped in `EarlyBaselineGuard` so any early `?` return
+        // aborts the task before `lease` drops.
         let mut early_baseline = if self.checkpoints.is_some()
             && context.provider_thread.is_none()
             && context.thread["lineage"]["sideChat"] != true
@@ -1323,13 +1325,13 @@ impl Inner {
             let inner = Arc::clone(self);
             let expected_scope = scope_id.clone();
             let expected_cwd = cwd.clone();
-            Some((
-                expected_scope,
-                expected_cwd,
-                tokio::spawn(async move {
+            Some(EarlyBaselineGuard {
+                scope_id: expected_scope,
+                cwd: expected_cwd,
+                handle: Some(tokio::spawn(async move {
                     inner.capture_baseline(&scope_id, &cwd, run_ordinal).await;
-                }),
-            ))
+                })),
+            })
         } else {
             None
         };
@@ -1985,21 +1987,19 @@ impl Inner {
         if let Some((scope_id, cwd)) = scope {
             let run_ordinal = context.run["ordinal"].as_u64().unwrap_or(1);
             match early_baseline.take() {
-                Some((started_scope, started_cwd, handle))
-                    if started_scope == scope_id && started_cwd == cwd =>
-                {
-                    let _ = handle.await;
+                Some(guard) if guard.scope_id == scope_id && guard.cwd == cwd => {
+                    let _ = guard.into_handle().await;
                 }
-                Some((_, _, handle)) => {
-                    handle.abort();
+                Some(guard) => {
+                    drop(guard);
                     self.capture_baseline(&scope_id, &cwd, run_ordinal).await;
                 }
                 None => {
                     self.capture_baseline(&scope_id, &cwd, run_ordinal).await;
                 }
             }
-        } else if let Some((_, _, handle)) = early_baseline.take() {
-            handle.abort();
+        } else {
+            drop(early_baseline.take());
         }
         drop(lease);
         if let Some(observer) = &self.observer {
@@ -2968,6 +2968,9 @@ impl Inner {
                         {
                             *ord
                         } else {
+                            if !pending_drafts.is_empty() {
+                                self.commit(std::mem::take(&mut pending_drafts)).await;
+                            }
                             let ord = self.reserve_position(tid, iid).await;
                             if reserved.len() >= crate::streaming::MAX_TRACKS {
                                 reserved.remove(0);
@@ -5232,5 +5235,50 @@ impl crate::guard::CommitGate for SteerFallbackCommitGate {
             && !self.shutdown_entered.load(Ordering::Acquire)
             && !self.engine_dropped.load(Ordering::Acquire);
         Box::pin(async move { open })
+    }
+}
+
+/// RAII abort guard for the overlapped Turn-1 baseline capture task so any early `?` return
+/// cancels the spawned task before the workspace `lease` drops.
+struct EarlyBaselineGuard {
+    scope_id: String,
+    cwd: String,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl EarlyBaselineGuard {
+    fn into_handle(mut self) -> tokio::task::JoinHandle<()> {
+        self.handle.take().expect("early baseline handle present")
+    }
+}
+
+impl Drop for EarlyBaselineGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod early_baseline_guard_tests {
+    use super::EarlyBaselineGuard;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn aborts_spawned_task_when_dropped_without_await() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let guard = EarlyBaselineGuard {
+            scope_id: "scope:1".to_owned(),
+            cwd: "/tmp".to_owned(),
+            handle: Some(tokio::spawn(async move {
+                let _keep = tx;
+                std::future::pending::<()>().await;
+            })),
+        };
+        drop(guard);
+        assert!(
+            rx.await.is_err(),
+            "dropping EarlyBaselineGuard must abort the task and release its resources"
+        );
     }
 }
