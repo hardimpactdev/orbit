@@ -16,6 +16,7 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use laravel::Application;
+use orbit_gateway_projects::github::actions::observe::{ActionsObserver, ORBIT};
 use orbit_proto::{
     ActionError, action,
     conn::{Event, Observation, ReceiptFile},
@@ -237,7 +238,8 @@ impl GitHub {
             "state": "open", "draft": draft, "user": {"login": "orbit-acme[bot]", "type": "Bot"},
             "head": {"ref": branch, "sha": self.git.remote_head(branch).expect("the branch was pushed first"),
                      "repo": {"full_name": "acme/shop"}},
-            "base": {"ref": "main", "sha": self.git.base, "repo": {"full_name": "acme/shop"}},
+            "base": {"ref": "main", "sha": self.git.base,
+                     "repo": {"full_name": "acme/shop", "id": ORBIT.repository_id}},
         })
     }
 
@@ -606,6 +608,9 @@ async fn live_nats_tasks_publication_uses_exact_reviewed_branch_and_respects_rel
         let published = publication_result(&app, &s, &task).await;
         assert_eq!(published["pull_request"]["number"], 41, "{published}");
         assert_eq!(published["pull_request"]["commit"], git.candidate);
+        // The committed publication asked the Actions observer for the published head.
+        let observer = app.resolve::<ActionsObserver>().await;
+        assert!(observer.wants(ORBIT.repository_id, &git.candidate));
         assert_eq!(
             git.remote_head(&branch).as_deref(),
             Some(git.candidate.as_str())

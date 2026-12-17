@@ -15,9 +15,9 @@ use orbit_extension::{
     ConnEnvironmentAccess, DatabaseConnection, DatabaseCredential, DatabaseCredentialTarget,
     DockerProcess, ExporterConverge, ExporterConverged, GitHubContentsAccess, GitHubQueueAccess,
     GitHubRunner, Host, HostLock, HostResult, InstanceFacts, NodeFacts, OperationFacts,
-    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts, Refusal,
-    RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts, Secret, StartProcess,
-    TaskPullRequest, Transactions,
+    OperationOutput, OperationStatus, PrivateRouteTls, ProcessFacts, ProjectFacts,
+    PublishedPullRequest, Refusal, RestrictedClone, ReviewedPullRequest, RouteCreate, RouteFacts,
+    Secret, StartProcess, TaskPullRequest, Transactions,
     live::PendingEvent,
     task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback, TaskMergeQueue},
     testing::TestTransactions,
@@ -32,6 +32,8 @@ const HEAD: &str = "0123456789abcdef0123456789abcdef01234567";
 const BASE: &str = "0123456789abcdef0123456789abcdef01234568";
 const NAME: &str = "task-1-copy";
 const INSTANCE: i64 = 41;
+/// GitHub's ID for the task's repository.
+const REPOSITORY_ID: i64 = 1_486_801_149;
 
 /// A Host whose one task instance sleeps or is awake. Each step that needs the task instance refuses while it sleeps.
 #[derive(Default)]
@@ -60,6 +62,10 @@ struct Fake {
     /// The `wake:{task}` locks, held as the Gateway holds them: by the wake's Operation until it ends.
     wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     operations: Mutex<Vec<Run>>,
+    /// How GitHub refuses the next pull request publications, while set.
+    publish_refusal: Mutex<Option<Refusal>>,
+    /// While set, a transaction that leaves a task publication recorded rolls back, as a failed commit would.
+    rollback_publication: Mutex<bool>,
 }
 
 /// A task lock the Fake counts while it is held; it does not exclude anyone.
@@ -149,11 +155,29 @@ impl Fake {
 }
 
 impl Transactions for Fake {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "tests without a Gateway have no lock map to mark"
+    )]
     fn transaction<'a>(
         &'a self,
         work: BoxFuture<'a, laravel::Result<()>>,
     ) -> BoxFuture<'a, laravel::Result<()>> {
-        TestTransactions.transaction(work)
+        if !*self.rollback_publication.lock().unwrap() {
+            return TestTransactions.transaction(work);
+        }
+        Box::pin(laravel::db::transaction(async move |_| {
+            work.await?;
+            let recorded = laravel::db::default_connection()?
+                .query("SELECT count(*) FROM task_publications")
+                .scalar::<i64>()
+                .await?
+                .unwrap_or(0);
+            if recorded > 0 {
+                return Err(laravel::Error::msg("the publication did not commit"));
+            }
+            Ok(())
+        }))
     }
 }
 
@@ -167,7 +191,8 @@ impl Host for Fake {
     }
 
     fn nats(&self) -> HostResult<async_nats::Client> {
-        unreachable!("nats")
+        // Only the end of a task asks, to tell the node agents; it logs the refusal and carries on.
+        Err(Refusal::new(503, "nats.unavailable", "No NATS here."))
     }
 
     fn node_http_address(&self) -> Option<std::net::SocketAddr> {
@@ -403,13 +428,19 @@ impl Host for Fake {
         &self,
         _instance: i64,
         review: ReviewedPullRequest,
-    ) -> BoxFuture<'_, HostResult<TaskPullRequest>> {
+    ) -> BoxFuture<'_, HostResult<PublishedPullRequest>> {
         Box::pin(async move {
             self.called("ready_task_pull_request");
-            Ok(TaskPullRequest {
-                number: 7,
-                url: "https://github.com/acme/shop/pull/7".into(),
-                commit: review.commit,
+            if let Some(refusal) = self.publish_refusal.lock().unwrap().clone() {
+                return Err(refusal);
+            }
+            Ok(PublishedPullRequest {
+                pull_request: TaskPullRequest {
+                    number: 7,
+                    url: "https://github.com/acme/shop/pull/7".into(),
+                    commit: review.commit,
+                },
+                repository_id: Some(REPOSITORY_ID),
             })
         })
     }
@@ -430,7 +461,10 @@ impl Host for Fake {
     }
 
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
-        unreachable!("instance_destroy")
+        Box::pin(async move {
+            self.called("instance_destroy");
+            Ok(None)
+        })
     }
 
     fn instance_wake(&self, _id: i64) -> BoxFuture<'_, HostResult<()>> {
@@ -597,7 +631,15 @@ impl Host for Fake {
         lock: HostLock,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
-        unreachable!("start_operation_with_output")
+        // `task:complete` and `task:cancel` run here; their job runs as an internal Operation's would.
+        let job: BoxFuture<'static, HostResult<()>> =
+            Box::pin(async move { job.await.map(|_| ()) });
+        Box::pin(async move {
+            self.start_internal_operation(kind, lock, job).await?;
+            Ok(axum::response::IntoResponse::into_response(
+                axum::http::StatusCode::ACCEPTED,
+            ))
+        })
     }
 
     fn start_admitted_operation(
@@ -717,6 +759,8 @@ impl Host for Fake {
 #[derive(Default)]
 struct MergeQueue {
     round: Mutex<Option<MergeRound>>,
+    /// Each task the queue was told was published, in order.
+    published: Mutex<Vec<i64>>,
 }
 
 impl TaskMergeQueue for MergeQueue {
@@ -730,6 +774,7 @@ impl TaskMergeQueue for MergeQueue {
 
     fn task_published(&self, task: i64) -> BoxFuture<'_, HostResult<()>> {
         Box::pin(async move {
+            self.published.lock().unwrap().push(task);
             let round = self.round.lock().unwrap().clone();
             if let Some(round) = round {
                 let host = laravel::resolve::<dyn Host>().await.unwrap();
@@ -1562,3 +1607,6 @@ async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and
 
 #[path = "park_tests.rs"]
 mod park_tests;
+
+#[path = "publication_tests.rs"]
+mod publication_tests;

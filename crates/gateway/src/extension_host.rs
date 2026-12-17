@@ -242,7 +242,7 @@ impl Resources for GatewayResources {
         &self,
         id: i64,
         review: orbit_extension::ReviewedPullRequest,
-    ) -> BoxFuture<'_, HostResult<orbit_extension::TaskPullRequest>> {
+    ) -> BoxFuture<'_, HostResult<orbit_extension::PublishedPullRequest>> {
         Box::pin(async move {
             outside_transaction()?;
             crate::task_publish::ready(&self.state, id, review).await
