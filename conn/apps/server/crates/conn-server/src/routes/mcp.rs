@@ -3,14 +3,16 @@
 //!
 //! Credentials, in order:
 //! - an agent token `McpService::issue_thread_credential` issued for a thread;
-//! - an MCP OAuth client session (`crate::oauth`): an outside agent or another environment's
-//!   peer link, at the access it was approved with, narrowed by `T3-Mode-Limit`;
-//! - an environment bearer session (a paired device, `t3 auth session issue`) with
-//!   `orchestration:read`. With `orchestration:operate` it may start threads in any runtime
-//!   mode, as it already may over `/ws`; without, it is read-only. The T3 server takes only
-//!   MCP OAuth clients here; see `crates/conn-mcp/README.md`, "Auth". A session the Orbit
-//!   Gateway holds for another environment's Node (`auth::SUBJECT_ORBIT_HELD`) is one too, and
-//!   like a peer link it names its sender thread and waits while Linked environments is off.
+//! - an MCP OAuth client session (`crate::oauth`) of an outside agent, at the access it was
+//!   approved with, narrowed by `T3-Mode-Limit`. A stored peer link's session is refused;
+//! - an environment bearer session (the desktop, `t3 auth session issue`, a session the Orbit
+//!   Gateway holds) with `orchestration:read`. With `orchestration:operate` it may start
+//!   threads in any runtime mode, as it already may over `/ws`; without, it is read-only. A
+//!   session an ordinary pairing code granted is refused (`auth::may_enter`). The T3 server
+//!   takes only MCP OAuth clients here; see `crates/conn-mcp/README.md`, "Auth". A session the
+//!   Orbit Gateway holds for another environment's Node, on a host (`orbit-held-session`) or an
+//!   instance (`orbit-held-<UUID>`, `auth::is_hub_held_subject`), names its sender thread and
+//!   waits while Linked environments is off.
 
 use std::{net::SocketAddr, sync::Arc};
 
@@ -471,7 +473,7 @@ fn client_caller(
                 .has_scope("orchestration:operate")
                 .then_some("full-access"),
             scopes: Some(principal.scopes.clone()),
-            orbit_held: principal.subject == crate::auth::SUBJECT_ORBIT_HELD,
+            orbit_held: principal.hub_held(),
             ..ClientCaller::default()
         })
     }))

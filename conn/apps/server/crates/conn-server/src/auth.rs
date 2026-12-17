@@ -117,6 +117,10 @@ pub const SUBJECT_DESKTOP_BOOTSTRAP: &str = "desktop-bootstrap";
 /// name its sender thread, and it waits while Linked environments is off here, as a peer link
 /// does.
 pub const SUBJECT_ORBIT_HELD: &str = "orbit-held-session";
+/// The subject prefix of a session the Orbit Gateway holds on an Orbit instance's server:
+/// `orbit-held-<UUID, simple form>`, issued by the Node agent with this server's CLI
+/// (`conn.session_issue`), never through pairing.
+pub const ORBIT_HELD_INSTANCE_PREFIX: &str = "orbit-held-";
 /// Sessions MCP OAuth issues to outside agents and peer links (`MCP_CLIENT_SUBJECT`).
 pub const SUBJECT_MCP_CLIENT: &str = "mcp-client";
 /// Pairing links bound to one purpose (`AuthPairingLinks.ts`): only the MCP sign-in they were
@@ -142,6 +146,30 @@ impl Principal {
     pub fn has_scope(&self, scope: &str) -> bool {
         self.scopes.iter().any(|s| s == scope)
     }
+
+    /// Whether the Orbit Gateway holds this session for another environment's Node, on a host
+    /// or an instance ([`is_hub_held_subject`]). Decided by how the session was issued, never
+    /// by its label.
+    pub fn hub_held(&self) -> bool {
+        is_hub_held_subject(&self.subject)
+    }
+}
+
+/// Whether a session's subject says the Orbit Gateway issued it for another environment's
+/// Node. Only trusted issuance sets these subjects: a host's [`SUBJECT_ORBIT_HELD`] comes from
+/// a code only the Gateway's own admin session may mint (`orbitHeld`), and an instance's
+/// `orbit-held-<32 hex>` from the Node agent through this server's CLI. A pairing code a client
+/// spends never carries either, and a label is never read.
+pub fn is_hub_held_subject(subject: &str) -> bool {
+    subject == SUBJECT_ORBIT_HELD
+        || subject
+            .strip_prefix(ORBIT_HELD_INSTANCE_PREFIX)
+            .is_some_and(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
 }
 
 /// `ServerAuthDescriptor` for a server paired by one-time code, then bearer tokens. No browser
@@ -1460,7 +1488,7 @@ impl AuthStore {
         let Some((_, session)) = self.resolve(&state, token, now) else {
             return Ok(None);
         };
-        if session.subject != SUBJECT_MCP_CLIENT {
+        if session.subject != SUBJECT_MCP_CLIENT || !may_enter(&session) {
             return Ok(None);
         }
         let access = if session.scopes.iter().any(|s| s == "orchestration:operate") {
@@ -1491,7 +1519,7 @@ impl AuthStore {
         let state = self.try_refresh_read()?;
         Ok(self
             .resolve(&state, token, now)
-            .filter(|(_, s)| native_audience(s))
+            .filter(|(_, s)| native_audience(s) && may_enter(s))
             .map(|(_, s)| principal_of(&s)))
     }
 
@@ -1515,7 +1543,7 @@ impl AuthStore {
         let state = self.try_refresh_read()?;
         let Some((session, _)) = self
             .resolve(&state, bearer_token, now)
-            .filter(|(_, s)| native_audience(s))
+            .filter(|(_, s)| native_audience(s) && may_enter(s))
         else {
             return Ok(None);
         };
@@ -1553,7 +1581,7 @@ impl AuthStore {
         Ok(state
             .sessions
             .get(&ticket.session)
-            .filter(|s| s.expires_at_ms > now && native_audience(s))
+            .filter(|s| s.expires_at_ms > now && native_audience(s) && may_enter(s))
             .map(principal_of))
     }
 
@@ -2099,6 +2127,21 @@ fn expires_at(now: u64, ttl_ms: u64) -> u64 {
 /// client's (`rejectMcpClientAudience` in `EnvironmentAuth.ts`).
 fn native_audience(session: &StoredSession) -> bool {
     session.subject != SUBJECT_MCP_CLIENT
+}
+
+/// Whether a session may still enter this server on its incoming routes: `/mcp`, the native
+/// HTTP routes, WebSocket tickets and upgrades. Plan 227 ends standalone access, so two kinds
+/// stay out whatever their scopes or label:
+/// - a session an ordinary pairing code granted ([`SUBJECT_ONE_TIME_TOKEN`]), here or carried
+///   over from T3. The Orbit Gateway mints only held codes, so no Hub caller has one;
+/// - a stored peer link's MCP session. Calls between environments go through Orbit's held
+///   sessions instead.
+///
+/// Hub held sessions, the desktop's bootstrap session, sessions this server's CLI issued (the
+/// Gateway's registration, the agent relay's) and MCP clients that are no link keep their access.
+/// `/api/auth/logout` still takes any session, so an old client can end its own.
+fn may_enter(session: &StoredSession) -> bool {
+    !session.peer_link && session.subject != SUBJECT_ONE_TIME_TOKEN
 }
 
 /// T3's session signing secret (`SessionStore.ts`, `SIGNING_SECRET_NAME`).
