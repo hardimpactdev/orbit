@@ -1416,3 +1416,46 @@ async fn single_flight_coalescer_wakes_on_cooldown_expiry_and_preserves_force_ov
     assert!(coalescer.begin_pass());
     assert!(!coalescer.should_continue_or_release());
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn future_skewed_installed_at_treats_cooldown_as_expired(app: Application) {
+    let agent = Agent::new(move |kind, params| {
+        assert_eq!(kind, action::MACOS_APP_INSTALL);
+        let order: AppInstallOrder = serde_json::from_value(params.clone()).expect("valid order");
+        Ok(ok_install_receipt(&order, None))
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+
+    let t0 = Utc::now();
+    let skewed_future = t0 + TimeDelta::hours(2);
+    configure_s3_storage().await;
+    setup_macos_node(
+        &gateway,
+        &agent,
+        POLAR_HOST,
+        "10.44.0.12",
+        true,
+        Some(AGENT_COMMIT),
+    )
+    .await;
+
+    // Install V1 with a future-skewed wall clock (simulating NTP/RTC stepping backward later).
+    publish_commander_release(COMMIT_V1, "0.9.1", ARCHIVE_SHA_V1, 50_000_000, t0).await;
+    let r1 = reconcile_with_options(&gateway, &test_opts(skewed_future)).await;
+    assert_eq!(r1.installed, vec![POLAR_HOST]);
+
+    // Publish V2 and reconcile at `t0` (`now < installed_at`): cooldown MUST be treated as
+    // expired rather than stalling for 2h + 15m!
+    publish_commander_release(
+        COMMIT_V2,
+        "0.9.2",
+        ARCHIVE_SHA_V2,
+        51_000_000,
+        t0 + TimeDelta::seconds(10),
+    )
+    .await;
+    let r2 = reconcile_with_options(&gateway, &test_opts(t0 + TimeDelta::seconds(10))).await;
+    assert_eq!(r2.installed, vec![POLAR_HOST]);
+    assert!(r2.cooldown_deferred.is_empty());
+    assert!(r2.next_cooldown_wake.is_none());
+}

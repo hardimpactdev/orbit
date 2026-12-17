@@ -161,9 +161,15 @@ impl PolarDebounceState {
             self.commit_first_seen_at = Some(now);
             now
         };
-        let commit_deadline = commit_seen + timing.burst_debounce;
-        let max_deadline = burst_start + timing.burst_debounce_max_wait;
-        let deadline = commit_deadline.min(max_deadline);
+        let deadline = match (
+            commit_seen.checked_add(timing.burst_debounce),
+            burst_start.checked_add(timing.burst_debounce_max_wait),
+        ) {
+            (Some(c), Some(m)) => c.min(m),
+            (Some(c), None) => c,
+            (None, Some(m)) => m,
+            (None, None) => return None,
+        };
         (now < deadline).then_some(deadline)
     }
 
@@ -1719,7 +1725,8 @@ async fn last_successful_polar_delivery_at() -> db::Result<Option<DateTime<Utc>>
 }
 
 /// Computes the monotonic deadline until the post-delivery Polar cooldown expires, or `None` when
-/// no prior delivery exists or the cooldown has already elapsed.
+/// no prior delivery exists, the stored `delivered_at` is skewed into the future
+/// (`now_utc < delivered_at`), or the cooldown has already elapsed.
 async fn polar_cooldown_deadline(
     now_utc: DateTime<Utc>,
     now_instant: tokio::time::Instant,
@@ -1731,17 +1738,22 @@ async fn polar_cooldown_deadline(
     let Some(delivered_at) = last_successful_polar_delivery_at().await? else {
         return Ok(None);
     };
+    if now_utc < delivered_at {
+        return Ok(None);
+    }
     let Some(cooldown_delta) = TimeDelta::from_std(cooldown).ok() else {
         return Ok(None);
     };
-    let elapsed = (now_utc - delivered_at).max(TimeDelta::zero());
+    let elapsed = now_utc - delivered_at;
     if elapsed >= cooldown_delta {
         return Ok(None);
     }
     let Some(remaining) = (cooldown_delta - elapsed).to_std().ok() else {
         return Ok(None);
     };
-    Ok((!remaining.is_zero()).then_some(now_instant + remaining))
+    Ok((!remaining.is_zero())
+        .then(|| now_instant.checked_add(remaining))
+        .flatten())
 }
 
 /// Returns a previously succeeded Polar commit if it equals or descends from `candidate_commit` on

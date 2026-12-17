@@ -1772,3 +1772,69 @@ async fn force_override_bypasses_both_burst_debounce_and_post_delivery_cooldown(
     assert_eq!(op2.input["source_commit"], C2);
     gateway.operation_runs.request(op2_id);
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn future_skewed_delivered_at_treats_cooldown_as_expired(app: Application) {
+    record_serving().await;
+    let agent = Agent::new(|_, _| panic!("reconcile admission test must not dispatch to agent"));
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+    setup_nick(
+        &gateway,
+        &agent,
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+    )
+    .await;
+
+    const C0: &str = "00000000000000000000000000000000000000aa";
+    const C1: &str = "11111111111111111111111111111111111111bb";
+
+    let t0_utc = Utc::now();
+    let skewed_future = t0_utc + chrono::TimeDelta::hours(2);
+    let t0 = tokio::time::Instant::now();
+    // Seed prior succeeded Polar delivery with a future-skewed `finished_at` (`delivered_at > now_utc`).
+    seed_succeeded_polar_delivery(&gateway, C0, 4000, skewed_future).await;
+
+    let debounce = Mutex::new(PolarDebounceState::default());
+    let insp1 = inspection_for(&[C1, C0], verified_candidate(C1, 4001, 1));
+    let out = reconcile_with_options(
+        &gateway,
+        Some(AGENT_FRESH),
+        &insp1,
+        &PolarReconcileOptions {
+            timing: PolarDeliveryTiming {
+                cooldown: POLAR_DELIVERY_COOLDOWN,
+                burst_debounce: Duration::ZERO,
+                burst_debounce_max_wait: Duration::ZERO,
+            },
+            force: false,
+            now_utc: Some(t0_utc),
+            now_instant: Some(t0),
+            debounce_state: Some(&debounce),
+        },
+        || async { Ok(true) },
+    )
+    .await
+    .expect("reconcile skewed");
+
+    let PolarReconcileOutcome::Started(op_id) = out else {
+        panic!("future-skewed delivered_at must not stall cooldown, got {out:?}");
+    };
+    let op = db::get_operation(op_id)
+        .await
+        .expect("get op")
+        .expect("op exists");
+    assert_eq!(op.input["source_commit"], C1);
+    gateway.operation_runs.request(op_id);
+
+    // Also verify `PolarDebounceState::observe` never panics on extreme `Duration::MAX`.
+    let mut state = PolarDebounceState::default();
+    let extreme = PolarDeliveryTiming {
+        cooldown: Duration::MAX,
+        burst_debounce: Duration::MAX,
+        burst_debounce_max_wait: Duration::MAX,
+    };
+    assert!(state.observe(C1, t0, extreme).is_none());
+}

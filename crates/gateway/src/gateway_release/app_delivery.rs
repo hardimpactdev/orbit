@@ -395,6 +395,7 @@ pub(crate) fn spawn_reconcile_with_force(
                             tokio::select! {
                                 _ = releases.next() => {
                                     super::automation::wake().await;
+                                    RECONCILE_COALESCER.request_rerun();
                                 }
                                 () = &mut rerun_notified => {}
                             }
@@ -1351,7 +1352,8 @@ fn is_in_failure_backoff(
 }
 
 /// Returns the remaining coalescing cooldown before `(node, app)` may auto-upgrade again, or
-/// `None` if this is a first-ever install (`installed_at.is_none()`) or the cooldown has elapsed.
+/// `None` if this is a first-ever install (`installed_at.is_none()`), the stored `installed_at`
+/// is skewed into the future (`now < installed_at`), or the cooldown has elapsed.
 fn cooldown_remaining(
     row: &macos_app_deliveries::MacosAppDelivery,
     cooldown: Duration,
@@ -1361,8 +1363,11 @@ fn cooldown_remaining(
         return None;
     }
     let installed_at = row.installed_at?;
+    if now < installed_at {
+        return None;
+    }
     let cooldown_delta = TimeDelta::from_std(cooldown).ok()?;
-    let elapsed = (now - installed_at).max(TimeDelta::zero());
+    let elapsed = now - installed_at;
     if elapsed >= cooldown_delta {
         return None;
     }
