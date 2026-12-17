@@ -19,6 +19,10 @@ name: Conn iOS checks
 on:
   workflow_call:
     inputs:
+      bindings_runner:
+        description: Leased Linux runner for bindings job (orbit-linux or ubuntu-24.04)
+        type: string
+        default: ubuntu-24.04
       cold:
         description: Skip cache restore
         type: boolean
@@ -43,10 +47,11 @@ jobs:
   bindings:
     name: iOS bindings and project (Linux)
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit for trusted runs (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
+    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_LINUX_CI_ENABLED == 'true'
+      && inputs.bindings_runner == 'orbit-linux'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')

@@ -45,12 +45,13 @@ jobs:
   plan:
     name: Plan
     runs-on: ubuntu-24.04
-    # Read only. A main push's proof lookup (github.py proof) reads runs and artifacts, commits and
-    # trees, and the pull request a run tested with its base changes.
+    # Read only on GitHub resources; `id-token: write` mints a short-lived OIDC JWT solely for
+    # Orbit Gateway's atomic runner lease endpoint (`tools/ci-plan/lease_runners.py`).
     permissions:
       contents: read
       actions: read
       pull-requests: read
+      id-token: write
     outputs:
       selected: ${{ steps.plan.outputs.selected }}
       clean: ${{ steps.plan.outputs.clean }}
@@ -97,6 +98,17 @@ jobs:
       proved: ${{ steps.plan.outputs.proved }}
       tree: ${{ steps.plan.outputs.tree }}
       base_tree: ${{ steps.plan.outputs.base_tree }}
+      runner_rust: ${{ steps.linux_lease.outputs.runner_rust }}
+      runner_rust_clippy: ${{ steps.linux_lease.outputs.runner_rust_clippy }}
+      runner_nats: ${{ steps.linux_lease.outputs.runner_nats }}
+      runner_conn_server_lint: ${{ steps.linux_lease.outputs.runner_conn_server_lint }}
+      runner_conn_server_test: ${{ steps.linux_lease.outputs.runner_conn_server_test }}
+      runner_conn_server_flows: ${{ steps.linux_lease.outputs.runner_conn_server_flows }}
+      runner_conn_server_musl: ${{ steps.linux_lease.outputs.runner_conn_server_musl }}
+      runner_conn_checks_api: ${{ steps.linux_lease.outputs.runner_conn_checks_api }}
+      runner_conn_checks_contracts: ${{ steps.linux_lease.outputs.runner_conn_checks_contracts }}
+      runner_conn_gpui_core: ${{ steps.linux_lease.outputs.runner_conn_gpui_core }}
+      runner_conn_ios_bindings: ${{ steps.linux_lease.outputs.runner_conn_ios_bindings }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -167,6 +179,31 @@ jobs:
           else
             printf 'apple_sign_station=false\napple_sign_technician=false\napple_sign_commander=false\napple_deliver_polar=false\napple_deliver_chromium=false\n' >> "$GITHUB_OUTPUT"
           fi
+      - name: Lease Linux runners
+        id: linux_lease
+        env:
+          SELECTED_JSON: ${{ steps.plan.outputs.selected }}
+          CONN_GPUI_CORE: ${{ steps.plan.outputs.conn_core }}
+          CONN_GATEWAY_API: ${{ steps.plan.outputs.conn_gateway_api }}
+          CONN_DECODE_CHECK: ${{ steps.plan.outputs.conn_decode_check }}
+          CONN_CONTRACTS: ${{ steps.plan.outputs.conn_contracts }}
+          CONN_IOS: ${{ steps.plan.outputs.conn_ios }}
+          PROVED: ${{ steps.plan.outputs.proved }}
+          ORBIT_LINUX_CI_ENABLED: ${{ vars.ORBIT_LINUX_CI_ENABLED }}
+          ORBIT_CI_LEASE_URL: ${{ vars.ORBIT_CI_LEASE_URL }}
+        run: |
+          set -euo pipefail
+          python3 tools/ci-plan/lease_runners.py \
+            --selected-json "${SELECTED_JSON:-[]}" \
+            --conn-gpui-core "${CONN_GPUI_CORE:-false}" \
+            --conn-gateway-api "${CONN_GATEWAY_API:-false}" \
+            --conn-decode-check "${CONN_DECODE_CHECK:-false}" \
+            --conn-contracts "${CONN_CONTRACTS:-false}" \
+            --conn-ios "${CONN_IOS:-false}" \
+            --proved "${PROVED:-false}" \
+            --enabled "${ORBIT_LINUX_CI_ENABLED:-false}" \
+            --lease-url "${ORBIT_CI_LEASE_URL:-}" \
+            >> "$GITHUB_OUTPUT"
 
   lint:
     name: Format and planner tests
@@ -186,10 +223,11 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'rust-clippy') && needs.plan.outputs.proved != 'true'
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit for trusted runs (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
+    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_LINUX_CI_ENABLED == 'true'
+      && needs.plan.outputs.runner_rust_clippy == 'orbit-linux'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
@@ -345,10 +383,11 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'rust') && needs.plan.outputs.proved != 'true'
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit for trusted runs (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
+    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_LINUX_CI_ENABLED == 'true'
+      && needs.plan.outputs.runner_rust == 'orbit-linux'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
@@ -505,10 +544,11 @@ jobs:
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'nats') && needs.plan.outputs.proved != 'true'
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit for trusted runs (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
+    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_LINUX_CI_ENABLED == 'true'
+      && needs.plan.outputs.runner_nats == 'orbit-linux'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
@@ -855,6 +895,7 @@ jobs:
     with:
       core: ${{ needs.plan.outputs.conn_core == 'true' }}
       core_packages: ${{ needs.plan.outputs.conn_core_packages }}
+      core_runner: ${{ needs.plan.outputs.runner_conn_gpui_core }}
       macos: ${{ needs.plan.outputs.conn_gpui_macos == 'true' }}
       scripts: ${{ needs.plan.outputs.conn_gpui_scripts == 'true' }}
       cold: ${{ needs.plan.outputs.clean == 'true' }}
@@ -866,6 +907,9 @@ jobs:
     uses: ./.github/workflows/conn-server-checks.yml
     with:
       packages: ${{ needs.plan.outputs.conn_server_packages }}
+      runner_lint: ${{ needs.plan.outputs.runner_conn_server_lint }}
+      runner_test: ${{ needs.plan.outputs.runner_conn_server_test }}
+      runner_flows: ${{ needs.plan.outputs.runner_conn_server_flows }}
       cold: ${{ needs.plan.outputs.clean == 'true' }}
 
   conn-server-ci:
@@ -874,6 +918,7 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'conn-server-ci') && needs.plan.outputs.proved != 'true'
     uses: ./.github/workflows/conn-server-ci.yml
     with:
+      runner: ${{ needs.plan.outputs.runner_conn_server_musl }}
       cold: ${{ needs.plan.outputs.clean == 'true' }}
 
   conn-checks:
@@ -891,6 +936,8 @@ jobs:
       contracts: ${{ needs.plan.outputs.conn_contracts == 'true' }}
       decode_check: ${{ needs.plan.outputs.conn_decode_check == 'true' }}
       docs: ${{ needs.plan.outputs.conn_docs == 'true' }}
+      api_runner: ${{ needs.plan.outputs.runner_conn_checks_api }}
+      contracts_runner: ${{ needs.plan.outputs.runner_conn_checks_contracts }}
       cold: ${{ needs.plan.outputs.clean == 'true' }}
 
   conn-ios:
@@ -899,6 +946,7 @@ jobs:
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'conn-ios') && needs.plan.outputs.proved != 'true'
     uses: ./.github/workflows/conn-ios-checks.yml
     with:
+      bindings_runner: ${{ needs.plan.outputs.runner_conn_ios_bindings }}
       cold: ${{ needs.plan.outputs.clean == 'true' }}
       rust_changed: ${{ needs.plan.outputs.conn_ios_rust == 'true' }}
 

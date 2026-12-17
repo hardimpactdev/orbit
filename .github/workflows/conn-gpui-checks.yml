@@ -21,6 +21,10 @@ on:
         description: Core packages to check, space-separated, or --workspace
         type: string
         default: --workspace
+      core_runner:
+        description: Leased Linux runner for core job (orbit-linux or ubuntu-24.04)
+        type: string
+        default: ubuntu-24.04
       macos:
         description: Check the GPUI desktop workspace on macOS
         type: boolean
@@ -51,10 +55,11 @@ jobs:
     # A dispatch has no inputs and checks everything.
     if: github.event_name == 'workflow_dispatch' || inputs.core
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit for trusted runs (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
+    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_LINUX_CI_ENABLED == 'true'
+      && inputs.core_runner == 'orbit-linux'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')

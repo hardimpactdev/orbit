@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use super::{Encrypted, Result, encrypt, opt_time, sql, time, ts};
 
-/// The only public path on a managed GitHub webhook Route.
+/// The public paths on a managed GitHub webhook Route.
 pub const WEBHOOK_PATH: &str = "/api/v1/github/webhook";
+pub const CI_RUNNER_LEASE_PATH: &str = "/api/v1/ci/runner-lease";
 
 /// Subscriptions needed by each worker and by the App readiness view. The workers check only their own list; the
 /// view also requires `pull_request`, without which no task merge is recorded.

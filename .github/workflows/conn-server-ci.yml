@@ -10,6 +10,10 @@ name: Conn Server CI
 on:
   workflow_call:
     inputs:
+      runner:
+        description: Leased Linux runner for musl build (orbit-linux or ubuntu-24.04)
+        type: string
+        default: ubuntu-24.04
       cold:
         description: Skip Rust cache restore
         type: boolean
@@ -32,10 +36,11 @@ jobs:
   musl:
     name: Linux musl release build
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit for trusted runs (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
+    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_LINUX_CI_ENABLED == 'true'
+      && inputs.runner == 'orbit-linux'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')

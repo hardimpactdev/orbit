@@ -14,6 +14,18 @@ on:
         description: Server packages to check, space-separated, or --workspace
         type: string
         default: --workspace
+      runner_lint:
+        description: Leased Linux runner for lint group (orbit-linux or ubuntu-24.04)
+        type: string
+        default: ubuntu-24.04
+      runner_test:
+        description: Leased Linux runner for test group (orbit-linux or ubuntu-24.04)
+        type: string
+        default: ubuntu-24.04
+      runner_flows:
+        description: Leased Linux runner for flows group (orbit-linux or ubuntu-24.04)
+        type: string
+        default: ubuntu-24.04
       cold:
         description: Skip Rust cache restore
         type: boolean
@@ -40,10 +52,13 @@ jobs:
   check:
     name: ${{ matrix.group }}
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit for trusted runs (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
+    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_LINUX_CI_ENABLED == 'true'
+      && ((matrix.group == 'lint' && inputs.runner_lint == 'orbit-linux')
+      || (matrix.group == 'test' && inputs.runner_test == 'orbit-linux')
+      || (matrix.group == 'flows' && inputs.runner_flows == 'orbit-linux'))
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')

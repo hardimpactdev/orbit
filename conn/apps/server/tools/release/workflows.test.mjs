@@ -273,7 +273,7 @@ test("workflows: only the owner can rerun a verified app PR on a self-hosted run
       NodeAssert.equal(triggers.slice(1).includes(actor) ? labels[1] : labels[2], expected, `${job} ${actor}`);
     }
   }
-  NodeAssert.equal(expressions.size, 2);
+  NodeAssert.equal(expressions.size, 10);
 });
 
 /** Every workflow file above this folder, by its path from the repository that holds it. */

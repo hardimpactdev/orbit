@@ -41,6 +41,14 @@ on:
       docs:
         type: boolean
         default: false
+      api_runner:
+        description: Leased Linux runner for api job (orbit-linux or ubuntu-24.04)
+        type: string
+        default: ubuntu-24.04
+      contracts_runner:
+        description: Leased Linux runner for contracts job (orbit-linux or ubuntu-24.04)
+        type: string
+        default: ubuntu-24.04
       cold:
         description: Skip Rust cache restore
         type: boolean
@@ -106,10 +114,11 @@ jobs:
     name: Gateway API contract and decode-check
     if: inputs.gateway_api || inputs.decode_check
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit for trusted runs (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
+    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_LINUX_CI_ENABLED == 'true'
+      && inputs.api_runner == 'orbit-linux'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
@@ -349,10 +358,11 @@ jobs:
     name: Contracts workspace and Cargo boundaries
     if: inputs.contracts
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
-    # hardimpactdev/orbit for trusted runs (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
+    # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
       ${{
       vars.ORBIT_LINUX_CI_ENABLED == 'true'
+      && inputs.contracts_runner == 'orbit-linux'
       && github.repository == 'hardimpactdev/orbit'
       && ((github.actor != ''
       && !endsWith(github.actor, '[bot]')
