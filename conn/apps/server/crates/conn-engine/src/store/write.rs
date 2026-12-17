@@ -15,14 +15,32 @@ use super::{StoreResult, Tx, err, parse};
 /// Claude's driver: its background commands can first appear during a later run.
 const CLAUDE: &str = "claudeAgent";
 
-/// Legacy inline byte-cap constant kept for test compatibility (`tool_tiering` enforces 8 KiB).
-#[cfg(test)]
+/// Inline byte cap for a tool output that has no cold copy (`tool_tiering` tiers at 8 KiB).
 pub(super) const MAX_INLINE_TOOL_OUTPUT_BYTES: usize = 128 * 1024;
 
 pub(crate) fn cap_inline_tool_output(
     payload: &mut Value,
 ) -> Vec<crate::tool_tiering::ColdFieldPayload> {
     crate::tool_tiering::tier_turn_item_payload(payload)
+}
+
+/// Keeps the head and tail of a string tool output, up to 128 KiB, when no cold copy holds it.
+pub(crate) fn cap_inline_tool_output_without_cold(payload: &mut Value) {
+    let field = match payload.get("type").and_then(Value::as_str) {
+        Some("command_execution" | "dynamic_tool") => "output",
+        Some("file_change") => "diffStr",
+        _ => return,
+    };
+    let Some(truncated) = payload
+        .get(field)
+        .and_then(Value::as_str)
+        .and_then(|s| crate::tool_tiering::truncate_head_tail(s, MAX_INLINE_TOOL_OUTPUT_BYTES))
+    else {
+        return;
+    };
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(field.to_owned(), Value::String(truncated));
+    }
 }
 
 // The next queued run can reserve a provider row before it owns a native conversation.

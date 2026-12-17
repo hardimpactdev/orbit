@@ -2866,8 +2866,16 @@ impl Inner {
             let mut translated = translate(&thread_id, active.as_ref(), event);
             if let Translated::Event(draft) = &mut translated
                 && draft.event_type == "turn-item.updated"
+                && matches!(
+                    draft.payload["type"].as_str(),
+                    Some("command_execution" | "dynamic_tool" | "file_change")
+                )
             {
+                let original = draft.payload.clone();
                 let extracted = crate::store::cap_inline_tool_output(&mut draft.payload);
+                // The cold copy is written before the event is stored, in event order, so a
+                // newer copy of the same item is never overwritten by an older one.
+                let mut stored_cold = extracted.is_empty();
                 if !extracted.is_empty()
                     && let Some(hub) = self.turn_hub.get()
                     && let Some(item_id) = draft.payload["id"].as_str()
@@ -2880,12 +2888,19 @@ impl Inner {
                     let store = Arc::clone(hub.store());
                     let tid = thread_id.clone();
                     let iid = item_id.to_owned();
-                    tokio::spawn(async move {
-                        let _ = tokio::task::spawn_blocking(move || {
+                    let fields = extracted.len();
+                    stored_cold = matches!(
+                        tokio::task::spawn_blocking(move || {
                             store.store_cold_fields(&tid, &iid, &pack_day, now_ms, &extracted)
                         })
-                        .await;
-                    });
+                        .await,
+                        Ok(Ok(written)) if written == fields
+                    );
+                }
+                // Without a cold copy, keep the 128 KiB inline output rather than a preview.
+                if !stored_cold {
+                    draft.payload = original;
+                    crate::store::cap_inline_tool_output_without_cold(&mut draft.payload);
                 }
             }
             // T3's `ProviderEventIngestor` names the session's instance on every event it

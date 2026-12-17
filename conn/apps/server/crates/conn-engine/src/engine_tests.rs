@@ -19,6 +19,9 @@ mod bounded_snapshots;
 #[path = "engine_tests/claude_control.rs"]
 mod claude_control;
 
+#[path = "engine_tests/cold_output.rs"]
+mod cold_output;
+
 #[path = "engine_tests/codex_wake.rs"]
 mod codex_wake;
 

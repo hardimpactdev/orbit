@@ -373,6 +373,26 @@ fn configure_connection(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `item` still holds the tiered preview of `field` that its cold copy replaces. A newer
+/// inline value (a small update, or the 128 KiB output kept after a failed cold write) is read as
+/// it is, never replaced by an older cold copy of the same item.
+fn holds_tiered_preview(item: &Value, field: &str) -> bool {
+    let preview = match item.get(field) {
+        Some(Value::String(text)) => text.contains("...[truncated "),
+        Some(Value::Object(map)) => map.get("_connTiered").and_then(Value::as_bool) == Some(true),
+        Some(Value::Array(entries)) => {
+            field == "changes"
+                && !entries.is_empty()
+                && entries
+                    .iter()
+                    .all(|entry| entry.get("diffOmitted").and_then(Value::as_bool) == Some(true))
+        }
+        _ => false,
+    };
+    preview
+        && (field == "input" || item.get("outputOmitted").and_then(Value::as_bool) == Some(true))
+}
+
 fn open_read_pool(path: &Path) -> Vec<Mutex<Connection>> {
     let mut readers = Vec::with_capacity(READ_POOL_SIZE);
     for _ in 0..READ_POOL_SIZE {
@@ -581,6 +601,9 @@ impl TurnStore {
         let mut hydrated = 0usize;
         let mut expired = 0usize;
         for (field, loc) in refs {
+            if !holds_tiered_preview(item, &field) {
+                continue;
+            }
             match cold.read(&loc)? {
                 ColdReadOutcome::Found(raw_json_bytes) => {
                     if hydrate_turn_item_field(item, &field, &raw_json_bytes) {
@@ -599,6 +622,8 @@ impl TurnStore {
                 obj.insert("outputExpired".to_owned(), Value::Bool(true));
             }
             Ok(HydrateStatus::Expired { hydrated, expired })
+        } else if hydrated == 0 {
+            Ok(HydrateStatus::InlineOnly)
         } else {
             Ok(HydrateStatus::Hydrated { fields: hydrated })
         }
