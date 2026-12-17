@@ -121,12 +121,10 @@ pub(crate) type MacRelay = Relay<GuestInstances<vmpal::SystemGuest>>;
 
 /// The relay for the clones of `ctx`'s node.
 pub(crate) fn conn_relay(ctx: &MacContext) -> Result<MacRelay, reqwest::Error> {
-    // The receipt handoff IDs the relay prompted with stay in the agent's own state folder, never in a clone.
-    Ok(Relay::new(
+    Relay::new(
         GuestInstances::new(conn_guest(ctx)),
         vmpal::GUEST_CONN_WORKSPACE_ROOT,
-    )?
-    .with_handoffs(Path::new(&ctx.state_dir).join("conn-handoffs.json")))
+    )
 }
 
 /// The clones as the Conn relay reaches them: through the host's forwards and `vmpal exec` as the `primary_user`.
@@ -286,6 +284,13 @@ impl rpc::Handler for MacRpcHandler {
 
     async fn task_metrics(&self, call: rpc::TaskMetrics) -> Result<rpc::TaskMetricsReply, String> {
         self.relay.task_metrics(call).await
+    }
+
+    async fn task_receipt(
+        &self,
+        call: rpc::TaskReceipt,
+    ) -> Result<orbit_proto::conn::ReceiptFile, String> {
+        self.relay.task_receipt(call).await
     }
 
     fn cancel_order(&self, call: rpc::CancelOrder) -> Result<rpc::CancelOrderReply, String> {
@@ -1909,10 +1914,6 @@ mod tests {
 
         async fn receipt(&self, _: u64, _: &str) -> orbit_proto::conn::ReceiptFile {
             orbit_proto::conn::ReceiptFile::Missing
-        }
-
-        async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
-            Ok(Vec::new())
         }
     }
 

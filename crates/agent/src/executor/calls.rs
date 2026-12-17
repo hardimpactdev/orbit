@@ -7,8 +7,8 @@ use orbit_proto::rpc::{
     CaddyMetricsDiscovery, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema,
     DatabaseTables, DependencyScan, DockerProcessState, FirewallList, Handler, NodeDoctor,
     ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply, SchemaTables,
-    TableNames, TaskMetrics, TaskMetricsReply, TaskTurn, TaskTurnReply, ToolScan, ToolScanReply,
-    WebsocketHealth,
+    TableNames, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, ToolScan,
+    ToolScanReply, WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
@@ -32,6 +32,13 @@ impl Handler for Calls {
 
     async fn task_metrics(&self, call: TaskMetrics) -> Result<TaskMetricsReply, String> {
         self.3.task_metrics(call).await
+    }
+
+    async fn task_receipt(
+        &self,
+        call: TaskReceipt,
+    ) -> Result<orbit_proto::conn::ReceiptFile, String> {
+        self.3.task_receipt(call).await
     }
 
     fn docker_process_state(&self, call: DockerProcessState) -> Result<Option<String>, String> {

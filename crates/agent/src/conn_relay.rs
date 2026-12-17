@@ -1,6 +1,5 @@
 //! Follows Conn's sidecar stream and forwards its observations to the Gateway.
 
-mod handoffs;
 mod http;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -12,13 +11,12 @@ use anyhow::Context as _;
 use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
-use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile, RunReceipt};
-use orbit_proto::rpc::{TaskMetrics, TaskMetricsReply, TaskTurn, TaskTurnReply};
+use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile};
+use orbit_proto::rpc::{TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply};
 use serde::Deserialize;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-pub use handoffs::Handoffs;
 pub use http::Session;
 use http::WaitEnd;
 
@@ -37,17 +35,14 @@ pub fn set_connected(state: &watch::Sender<(u64, bool)>, connected: bool) {
 
 const RETRY: Duration = Duration::from_secs(2);
 const SEEN_EVENTS: usize = 4096;
-/// Receipt files read when one thread's work settles, at most: its newest runs first.
-const SETTLED_RECEIPTS: usize = 16;
-/// Receipt bytes one settle carries, at most, as JSON-encoded on the wire (escapes included), so the observation fits
-/// one NATS message (1 MiB by default) with room for its envelope.
-const SETTLED_BYTES: usize = 768 * 1024;
+/// Ended runs remembered per thread, at most.
+const ENDED_RUNS: usize = 16;
 /// Settle waits one Instance's stream holds open at once, at most: one per thread.
 const MAX_WAITS: usize = 64;
 /// Threads whose answered end event is remembered, at most.
 const ANSWERED: usize = 1024;
 const MAX_SNAPSHOT_EVENTS: usize = 16_384;
-pub const MAX_RECEIPT_BYTES: usize = 128 * 1024;
+pub use orbit_proto::conn::MAX_RECEIPT_BYTES;
 
 /// Agent-local access to a task Instance.
 pub trait Instances: Send + Sync + 'static {
@@ -56,12 +51,8 @@ pub trait Instances: Send + Sync + 'static {
         instance: u64,
         access: Access,
     ) -> impl Future<Output = Result<Session, String>> + Send;
-    fn receipt(&self, instance: u64, run_id: &str) -> impl Future<Output = ReceiptFile> + Send;
-    /// The run IDs that have a receipt file in the task checkout's receipts folder.
-    fn receipt_names(
-        &self,
-        instance: u64,
-    ) -> impl Future<Output = Result<Vec<String>, String>> + Send;
+    /// Reads the receipt file named `handoff` in the task checkout's receipts folder.
+    fn receipt(&self, instance: u64, handoff: &str) -> impl Future<Output = ReceiptFile> + Send;
 }
 
 #[derive(Clone, Copy)]
@@ -76,8 +67,6 @@ pub struct Relay<I> {
     workspace: &'static str,
     /// Settle waits one Instance's stream holds open at once.
     wait_slots: usize,
-    /// The receipt handoff IDs of the prompts this relay sent, read first when their thread settles.
-    handoffs: Handoffs,
 }
 
 impl<I: Instances> Relay<I> {
@@ -86,32 +75,20 @@ impl<I: Instances> Relay<I> {
             instances,
             workspace,
             wait_slots: MAX_WAITS,
-            handoffs: Handoffs::memory(),
             http: orbit_http::hardened_client(Duration::from_secs(5), Duration::from_secs(45))
                 .build()?,
         })
     }
 
-    /// Keeps the handoff IDs in `path`, in the agent's own state folder, so a restart still reads them first.
-    #[must_use]
-    pub fn with_handoffs(mut self, path: std::path::PathBuf) -> Self {
-        self.handoffs = Handoffs::open(path);
-        self
-    }
-
-    /// Sends the prompt and returns when Conn accepts it. The prompt's handoff ID, its request ID, is recorded for its
-    /// thread once the thread is known (an existing one, or the one just launched) and before the prompt is sent, so a
-    /// relay that stops, or loses Conn's answer, right after Conn accepts the prompt still reads that receipt first.
+    /// Sends the prompt and returns when Conn accepts it.
     pub async fn task_turn(&self, call: TaskTurn) -> Result<TaskTurnReply, String> {
-        let instance = call.instance_id;
-        let handoff = call.request_id.to_string();
-        let record = |thread: &str| self.handoffs.record(instance, thread, &handoff);
         // The Gateway call expires before the NATS reply permission does.
         tokio::time::timeout(Duration::from_secs(45), async {
-            let session = self.instances.session(instance, Access::Prompt).await?;
-            session
-                .turn(&self.http, self.workspace, call, &record)
-                .await
+            let session = self
+                .instances
+                .session(call.instance_id, Access::Prompt)
+                .await?;
+            session.turn(&self.http, self.workspace, call).await
         })
         .await
         .map_err(|_| "conn.timed_out: Conn did not acknowledge the prompt")?
@@ -136,6 +113,13 @@ impl<I: Instances> Relay<I> {
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
             )
             .await)
+    }
+
+    /// Reads the receipt the agent wrote under one handoff ID. The ID is a UUID, so its canonical form names one file
+    /// in the checkout's receipts folder and never a path.
+    pub async fn task_receipt(&self, call: TaskReceipt) -> Result<ReceiptFile, String> {
+        let handoff = call.handoff.hyphenated().to_string();
+        Ok(self.instances.receipt(call.instance_id, &handoff).await)
     }
 
     /// Reconcile the Gateway's complete inventory on startup, invalidation and NATS reconnect.
@@ -221,8 +205,6 @@ impl<I: Instances> Relay<I> {
             if let Some(current) = &session {
                 let mut sink = Sink {
                     id,
-                    instances: &self.instances,
-                    handoffs: &self.handoffs,
                     publisher,
                     state: &mut state,
                 };
@@ -259,7 +241,7 @@ impl<I: Instances> Relay<I> {
     async fn stream<O: Outbox>(
         &self,
         observe: &Observe,
-        sink: &mut Sink<'_, I, O>,
+        sink: &mut Sink<'_, O>,
     ) -> (bool, http::EventError) {
         let mut lines = match observe.session.events(&self.http).await {
             Ok(lines) => lines,
@@ -567,7 +549,7 @@ impl State {
         }
         let ends = self.ends.entry(thread.to_owned()).or_default();
         if !ends.iter().any(|end| end == run) {
-            if ends.len() == SETTLED_RECEIPTS {
+            if ends.len() == ENDED_RUNS {
                 ends.remove(0);
             }
             ends.push(run.to_owned());
@@ -583,118 +565,13 @@ impl State {
     }
 }
 
-/// The receipt files to read for a settle of `thread`, at most [`SETTLED_RECEIPTS`]:
-/// 1. the handoff IDs this relay prompted on the thread (`priority`), newest first;
-/// 2. Conn's runs of this thread (`run:<thread>:<ordinal>`, named by turns a Gateway before handoff IDs sent), newest
-///    first, the first half of the cap only;
-/// 3. time-ordered (v7) UUIDs, the Tasks extension's handoff IDs, newest first;
-/// 4. the thread's further runs, then other UUIDs, then the rest.
-fn receipt_order(thread: &str, priority: &[String], mut runs: Vec<String>) -> Vec<String> {
-    runs.sort();
-    runs.dedup();
-    let mut order: Vec<String> = priority
-        .iter()
-        .filter(|id| runs.binary_search(id).is_ok())
-        .cloned()
-        .collect();
-    order.dedup();
-    runs.retain(|run| !order.contains(run));
-    let prefix = format!("run:{thread}:");
-    let ordinal = |run: &str| {
-        run.strip_prefix(&prefix)
-            .and_then(|n| n.parse::<u64>().ok())
-    };
-    let mut own: Vec<(u64, String)> = Vec::new();
-    let mut rest: Vec<(u8, String)> = Vec::new();
-    for run in runs {
-        match ordinal(&run) {
-            Some(n) => own.push((n, run)),
-            None => rest.push((handoff_rank(&run), run)),
-        }
-    }
-    own.sort_by_key(|own| std::cmp::Reverse(own.0));
-    let later = own.split_off(own.len().min(SETTLED_RECEIPTS / 2));
-    rest.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    order.extend(own.into_iter().map(|(_, run)| run));
-    let (handoffs, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|(rank, _)| *rank == 0);
-    order.extend(handoffs.into_iter().map(|(_, run)| run));
-    order.extend(later.into_iter().map(|(_, run)| run));
-    order.extend(others.into_iter().map(|(_, run)| run));
-    order.truncate(SETTLED_RECEIPTS);
-    order
-}
-
-/// How a receipt name that is not one of the thread's runs ranks: 0 for a time-ordered (v7) UUID, as the Tasks
-/// extension generates for its handoff IDs; 1 for another UUID (a caller's); 2 for anything else.
-fn handoff_rank(name: &str) -> u8 {
-    match uuid::Uuid::try_parse(name) {
-        Ok(id) if id.hyphenated().to_string() == name => {
-            if id.get_version_num() == 7 {
-                0
-            } else {
-                1
-            }
-        }
-        _ => 2,
-    }
-}
-
-/// Reads the receipts of a settle of `thread` in [`receipt_order`], within [`SETTLED_BYTES`] as encoded on the wire:
-/// a receipt of text with many escaped characters can take six times its size there. The handoff IDs in `priority`
-/// come first. Another receipt past the budget is left out; one of the priority handoff IDs that cannot fit even so is
-/// relayed as [`ReceiptFile::Invalid`], so the Tasks extension says why instead of finding no receipt.
-async fn read_receipts<I: Instances>(
-    instances: &I,
+struct Sink<'a, O> {
     id: u64,
-    thread: &str,
-    priority: &[String],
-    names: Vec<String>,
-) -> Vec<RunReceipt> {
-    let mut receipts = Vec::new();
-    let mut bytes = 0;
-    for name in receipt_order(thread, priority, names) {
-        let receipt = instances.receipt(id, &name).await;
-        let mut entry = RunReceipt {
-            run_id: name,
-            receipt,
-        };
-        let mut size = wire_size(&entry);
-        if bytes + size > SETTLED_BYTES {
-            if !priority.contains(&entry.run_id) {
-                continue;
-            }
-            tracing::warn!(
-                instance = id,
-                receipt = %entry.run_id,
-                size,
-                "receipt too large to relay once encoded; relayed as invalid"
-            );
-            entry.receipt = ReceiptFile::Invalid;
-            size = wire_size(&entry);
-            if bytes + size > SETTLED_BYTES {
-                continue;
-            }
-        }
-        bytes += size;
-        receipts.push(entry);
-    }
-    receipts
-}
-
-/// The bytes `receipt` takes in the settle's JSON, with the comma before it.
-fn wire_size(receipt: &RunReceipt) -> usize {
-    serde_json::to_vec(receipt).map_or(usize::MAX / 2, |json| json.len() + 1)
-}
-
-struct Sink<'a, I, O> {
-    id: u64,
-    instances: &'a I,
-    handoffs: &'a Handoffs,
     publisher: &'a O,
     state: &'a mut State,
 }
 
-impl<I: Instances, O: Outbox> Sink<'_, I, O> {
+impl<O: Outbox> Sink<'_, O> {
     fn answer(&mut self, open: &Open) {
         if self.state.answered.len() >= ANSWERED {
             self.state.answered.clear();
@@ -705,7 +582,7 @@ impl<I: Instances, O: Outbox> Sink<'_, I, O> {
     }
 
     /// The thread's work is settled with `run` as Conn's result: relay it once, after `run`'s
-    /// end event, with the receipt files on disk then. Its event ID names the result run, so a
+    /// end event. Its event ID names the result run, so a
     /// replayed or repeated wait relays nothing new.
     async fn settled(&mut self, open: Open, run: String) {
         self.answer(&open);
@@ -727,37 +604,17 @@ impl<I: Instances, O: Outbox> Sink<'_, I, O> {
         self.publish_settle(&open, run).await;
     }
 
-    /// Relays the settle with the receipt files on disk now. A listing that fails is tried
-    /// once more; failing again, it is reported on the task as a refusal, with its error.
+    /// Relays the settle. The Tasks extension then reads the receipt it named.
     async fn publish_settle(&mut self, open: &Open, run: String) {
         let event_id = format!("{}:work_settled:{run}", open.end.thread_id);
         if self.state.ids.contains(&event_id) {
             return;
         }
-        let names = match self.instances.receipt_names(self.id).await {
-            Ok(names) => names,
-            Err(_) => match self.instances.receipt_names(self.id).await {
-                Ok(names) => names,
-                Err(error) => {
-                    let message = format!(
-                        "Orbit could not read the agent's receipts in the task Instance: {error}"
-                    );
-                    self.refused(open, message).await;
-                    return;
-                }
-            },
-        };
-        let thread = &open.end.thread_id;
-        let priority = self.handoffs.of(self.id, thread);
-        let receipts = read_receipts(self.instances, self.id, thread, &priority, names).await;
         self.emit(Observation {
             event_id,
             occurred_at: Utc::now(),
             initial: false,
-            event: Event::WorkSettled {
-                run_id: run,
-                receipts,
-            },
+            event: Event::WorkSettled { run_id: run },
             ..open.end.clone()
         })
         .await;
@@ -1157,16 +1014,11 @@ mod tests {
             }
         }
 
-        /// The guest: sessions numbered by issue, the receipt files on its disk, and the
-        /// receipts read.
+        /// The guest: sessions numbered by issue.
         #[derive(Default)]
         pub struct Guest {
             pub origin: String,
             pub sessions: Mutex<u32>,
-            pub disk: Arc<Mutex<Vec<String>>>,
-            pub receipts: Arc<Mutex<Vec<String>>>,
-            /// Listings to fail before one succeeds.
-            pub list_failures: Mutex<usize>,
         }
 
         impl Instances for Guest {
@@ -1180,24 +1032,8 @@ mod tests {
                 ))
             }
 
-            async fn receipt(&self, _: u64, run: &str) -> ReceiptFile {
-                self.receipts.lock().unwrap().push(run.to_owned());
-                if self.disk.lock().unwrap().iter().any(|file| file == run) {
-                    ReceiptFile::Present(format!("receipt of {run}"))
-                } else {
-                    ReceiptFile::Missing
-                }
-            }
-
-            async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
-                {
-                    let mut failures = self.list_failures.lock().unwrap();
-                    if *failures > 0 {
-                        *failures -= 1;
-                        return Err("ls: cannot open directory: Permission denied".into());
-                    }
-                }
-                Ok(self.disk.lock().unwrap().clone())
+            async fn receipt(&self, _: u64, _: &str) -> ReceiptFile {
+                unreachable!("following events reads no receipt")
             }
         }
 
@@ -1296,38 +1132,26 @@ mod tests {
         assert_eq!(count.load(Ordering::SeqCst), value);
     }
 
-    type Disk = Arc<std::sync::Mutex<Vec<String>>>;
-
-    /// A running relay, its observations, its receipt reads and the relay itself.
+    /// A running relay, its observations and the relay itself.
     type Running = (
         tokio::task::JoinHandle<()>,
         tokio::sync::mpsc::UnboundedReceiver<Observation>,
-        Disk,
         Arc<Relay<Guest>>,
     );
 
-    fn disk(files: &[&str]) -> Disk {
-        Arc::new(std::sync::Mutex::new(
-            files.iter().map(|file| (*file).to_owned()).collect(),
-        ))
-    }
-
-    /// A relay for Instance 7 of a fake Conn Server whose guest has the receipt files `disk`,
-    /// with `slots` settle waits at most.
-    fn relay(conn: &fake_conn::Conn, disk: Disk, slots: usize) -> Running {
+    /// A relay for Instance 7 of a fake Conn Server, with `slots` settle waits at most.
+    fn relay(conn: &fake_conn::Conn, slots: usize) -> Running {
         let guest = Guest {
             origin: conn.origin.clone(),
-            disk,
             ..Guest::default()
         };
-        let receipts = guest.receipts.clone();
         let mut relay = Relay::new(guest, "/srv/workspace").unwrap();
         relay.wait_slots = slots;
         let relay = Arc::new(relay);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let running = relay.clone();
         let task = tokio::spawn(async move { running.relay_instance(7, &Collect(tx)).await });
-        (task, rx, receipts, relay)
+        (task, rx, relay)
     }
 
     fn finished_run(observation: &Observation) -> &str {
@@ -1337,28 +1161,22 @@ mod tests {
         }
     }
 
-    fn settled_run(observation: &Observation) -> (&str, Vec<(&str, &ReceiptFile)>) {
+    fn settled_run(observation: &Observation) -> &str {
         match &observation.event {
-            Event::WorkSettled { run_id, receipts } => (
-                run_id,
-                receipts
-                    .iter()
-                    .map(|r| (r.run_id.as_str(), &r.receipt))
-                    .collect(),
-            ),
+            Event::WorkSettled { run_id } => run_id,
             other => panic!("expected a settle, got {other:?}"),
         }
     }
 
-    /// After `turn_finished`, one held wait; nothing settles or reads a receipt while it is
-    /// held, a second `turn_finished` opens no second wait, a timed-out wait is asked again,
-    /// and the settled answer relays exactly one settle with the receipts on disk then. A
+    /// After `turn_finished`, one held wait; nothing settles while it is held, a second
+    /// `turn_finished` opens no second wait, a timed-out wait is asked again, and the settled
+    /// answer relays exactly one settle. A
     /// reconnect that replays the end event relays no second settle, and the abandoned wait
     /// closes its MCP session.
     #[tokio::test]
     async fn a_held_wait_relays_one_settle_after_the_work_settles() {
         let mut conn = fake_conn::start().await;
-        let (task, mut seen, reads, _relay) = relay(&conn, disk(&["r1", "r2"]), MAX_WAITS);
+        let (task, mut seen, _relay) = relay(&conn, MAX_WAITS);
         let stream = next(&mut conn.streams).await;
         synchronized(&stream);
         ended(&stream, "t1", "r1");
@@ -1379,10 +1197,6 @@ mod tests {
         }
         let other = next(&mut conn.waits).await;
         assert_eq!(other.arguments["threadId"], "t2");
-        assert!(
-            reads.lock().unwrap().is_empty(),
-            "no receipt while the work goes on"
-        );
 
         // Conn's limit: asked again on the same MCP session, nothing relayed.
         wait.reply.send(timed_out()).unwrap();
@@ -1394,10 +1208,7 @@ mod tests {
         let settle = next(&mut seen).await;
         assert_eq!(settle.event_id, "t1:work_settled:r2");
         assert_eq!(settle.thread_id, "t1");
-        let present = |run: &str| ReceiptFile::Present(format!("receipt of {run}"));
-        let (r2, r1) = (present("r2"), present("r1"));
-        assert_eq!(settled_run(&settle), ("r2", vec![("r2", &r2), ("r1", &r1)]));
-        assert_eq!(*reads.lock().unwrap(), ["r2", "r1"]);
+        assert_eq!(settled_run(&settle), "r2");
 
         // The stream drops, abandoning t2's held wait: its MCP session is closed. The replay
         // of t1's end opens no wait and relays nothing again.
@@ -1424,7 +1235,7 @@ mod tests {
     #[tokio::test]
     async fn a_refused_wait_is_relayed_and_a_dropped_one_is_asked_again() {
         let mut conn = fake_conn::start().await;
-        let (task, mut seen, _, relay) = relay(&conn, disk(&[]), MAX_WAITS);
+        let (task, mut seen, relay) = relay(&conn, MAX_WAITS);
         let stream = next(&mut conn.streams).await;
         synchronized(&stream);
         ended(&stream, "t1", "r1");
@@ -1495,7 +1306,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_session_is_renewed_each_time_it_expires() {
         let mut conn = fake_conn::start().await;
-        let (task, mut seen, _, relay) = relay(&conn, disk(&[]), MAX_WAITS);
+        let (task, mut seen, relay) = relay(&conn, MAX_WAITS);
         let sessions = || *relay.instances.sessions.lock().unwrap();
         let stream = next(&mut conn.streams).await;
         synchronized(&stream);
@@ -1513,7 +1324,7 @@ mod tests {
         let renewed = next(&mut conn.waits).await;
         assert_eq!(renewed.arguments["threadId"], "t1");
         renewed.reply.send(settled("r1")).unwrap();
-        assert_eq!(settled_run(&next(&mut seen).await).0, "r1");
+        assert_eq!(settled_run(&next(&mut seen).await), "r1");
 
         // (2) A reconnect for another reason keeps the session.
         ended(&stream, "t2", "x1");
@@ -1544,19 +1355,18 @@ mod tests {
         asked.reply.send(settled("z1")).unwrap();
         let settle = next(&mut seen).await;
         assert_eq!(settle.thread_id, "t3");
-        assert_eq!(settled_run(&settle).0, "z1");
+        assert_eq!(settled_run(&settle), "z1");
 
         drop(stream);
         task.abort();
     }
 
     /// The relay restarts while the accepted run's wake runs: Conn's replay shows only the
-    /// wake, but the settle still carries the accepted run's receipt, read from disk.
+    /// wake, and the settle after it is still relayed.
     #[tokio::test]
-    async fn a_relay_restart_keeps_the_accepted_runs_receipt() {
+    async fn a_relay_restart_still_relays_the_wakes_settle() {
         let mut conn = fake_conn::start().await;
-        let files = disk(&["run:t1:1"]);
-        let (first, mut seen, _, _relay) = relay(&conn, files.clone(), MAX_WAITS);
+        let (first, mut seen, _relay) = relay(&conn, MAX_WAITS);
         let stream = next(&mut conn.streams).await;
         synchronized(&stream);
         ended(&stream, "t1", "run:t1:1");
@@ -1565,7 +1375,7 @@ mod tests {
         first.abort();
         drop((held, stream));
 
-        let (second, mut seen, _, _relay) = relay(&conn, files, MAX_WAITS);
+        let (second, mut seen, _relay) = relay(&conn, MAX_WAITS);
         let stream = next(&mut conn.streams).await;
         // The replay: the wake runs, so no end event of the accepted run.
         frame(
@@ -1583,12 +1393,7 @@ mod tests {
             .reply
             .send(settled("run:t1:2"))
             .unwrap();
-        let settle = next(&mut seen).await;
-        let receipt = ReceiptFile::Present("receipt of run:t1:1".into());
-        assert_eq!(
-            settled_run(&settle),
-            ("run:t1:2", vec![("run:t1:1", &receipt)])
-        );
+        assert_eq!(settled_run(&next(&mut seen).await), "run:t1:2");
         second.abort();
     }
 
@@ -1597,7 +1402,7 @@ mod tests {
     #[tokio::test]
     async fn an_evicted_mcp_session_is_opened_again() {
         let mut conn = fake_conn::start().await;
-        let (task, mut seen, _, _relay) = relay(&conn, disk(&[]), MAX_WAITS);
+        let (task, mut seen, _relay) = relay(&conn, MAX_WAITS);
         let stream = next(&mut conn.streams).await;
         synchronized(&stream);
         ended(&stream, "t1", "r1");
@@ -1616,7 +1421,7 @@ mod tests {
             "a new MCP session"
         );
         again.reply.send(settled("r1")).unwrap();
-        assert_eq!(settled_run(&next(&mut seen).await).0, "r1");
+        assert_eq!(settled_run(&next(&mut seen).await), "r1");
 
         ended(&stream, "t2", "x1");
         next(&mut seen).await;
@@ -1638,7 +1443,7 @@ mod tests {
     #[tokio::test]
     async fn a_turn_end_past_the_wait_limit_waits_for_a_slot() {
         let mut conn = fake_conn::start().await;
-        let (task, mut seen, _, _relay) = relay(&conn, disk(&[]), 1);
+        let (task, mut seen, _relay) = relay(&conn, 1);
         let stream = next(&mut conn.streams).await;
         synchronized(&stream);
         ended(&stream, "t1", "r1");
@@ -1649,13 +1454,13 @@ mod tests {
         assert_eq!(first.arguments["threadId"], "t1");
         assert!(conn.waits.try_recv().is_err(), "no slot for t2 yet");
         first.reply.send(settled("r1")).unwrap();
-        assert_eq!(settled_run(&next(&mut seen).await).0, "r1");
+        assert_eq!(settled_run(&next(&mut seen).await), "r1");
         let second = next(&mut conn.waits).await;
         assert_eq!(second.arguments["threadId"], "t2");
         second.reply.send(settled("x1")).unwrap();
         let settle = next(&mut seen).await;
         assert_eq!(
-            (settle.thread_id.as_str(), settled_run(&settle).0),
+            (settle.thread_id.as_str(), settled_run(&settle)),
             ("t2", "x1")
         );
         task.abort();
@@ -1667,7 +1472,7 @@ mod tests {
     #[tokio::test]
     async fn a_settle_answered_before_its_runs_end_follows_the_end() {
         let mut conn = fake_conn::start().await;
-        let (task, mut seen, _, _relay) = relay(&conn, disk(&["run:t1:2"]), MAX_WAITS);
+        let (task, mut seen, _relay) = relay(&conn, MAX_WAITS);
         let stream = next(&mut conn.streams).await;
         synchronized(&stream);
         frame(
@@ -1690,11 +1495,7 @@ mod tests {
         assert_eq!(finished_run(&next(&mut seen).await), "run:t1:2");
         let settle = next(&mut seen).await;
         assert_eq!(settle.event_id, "t1:work_settled:run:t1:2");
-        let receipt = ReceiptFile::Present("receipt of run:t1:2".into());
-        assert_eq!(
-            settled_run(&settle),
-            ("run:t1:2", vec![("run:t1:2", &receipt)])
-        );
+        assert_eq!(settled_run(&settle), "run:t1:2");
         // R2's end opens a wait too; Conn answers R2 again; nothing more goes out.
         next(&mut conn.waits)
             .await
@@ -1707,382 +1508,44 @@ mod tests {
         task.abort();
     }
 
-    /// Receipts that cannot be listed are tried once more; failing again, the task shows the
-    /// failure with its error, and the relay stops asking for that settle. Failing once, the
-    /// settle goes out as usual.
-    #[tokio::test]
-    async fn receipts_that_cannot_be_listed_show_on_the_task() {
-        for (failures, settles) in [(2, false), (1, true)] {
-            let mut conn = fake_conn::start().await;
-            let (task, mut seen, _, relay) = relay(&conn, disk(&["r1"]), MAX_WAITS);
-            *relay.instances.list_failures.lock().unwrap() = failures;
-            let stream = next(&mut conn.streams).await;
-            synchronized(&stream);
-            ended(&stream, "t1", "r1");
-            next(&mut seen).await;
-            next(&mut conn.waits)
-                .await
-                .reply
-                .send(settled("r1"))
-                .unwrap();
-            let answer = next(&mut seen).await;
-            if settles {
-                assert_eq!(settled_run(&answer).0, "r1");
-            } else {
-                assert!(
-                    matches!(&answer.event, Event::WaitRefused { run_id, message }
-                        if run_id == "r1" && message.ends_with("ls: cannot open directory: Permission denied")),
-                    "{answer:?}"
-                );
-            }
-            // No reconnect and no further listing for that settle.
-            ended(&stream, "t2", "x1");
-            assert_eq!(finished_run(&next(&mut seen).await), "x1");
-            assert!(seen.try_recv().is_err());
-            assert_eq!(*relay.instances.sessions.lock().unwrap(), 1);
-            drop(stream);
-            task.abort();
-        }
-    }
+    /// A guest that holds one receipt file, `<handoff>.json`.
+    struct OneReceipt(&'static str);
 
-    /// The receipts a settle reads: this thread's runs newest first, then the rest.
-    #[test]
-    fn a_settle_reads_its_threads_newest_receipts_first() {
-        let files = ["run:t1:2", "run:t2:9", "other", "run:t1:10", "run:t1:1"]
-            .map(str::to_owned)
-            .to_vec();
-        assert_eq!(
-            receipt_order("t1", &[], files),
-            ["run:t1:10", "run:t1:2", "run:t1:1", "run:t2:9", "other"]
-        );
-        let many = (0..SETTLED_RECEIPTS + 4)
-            .map(|n| format!("run:t1:{n}"))
-            .collect();
-        let read = receipt_order("t1", &[], many);
-        assert_eq!(read.len(), SETTLED_RECEIPTS);
-        assert_eq!(read[0], format!("run:t1:{}", SETTLED_RECEIPTS + 3));
-    }
-
-    /// Handoff IDs (time-ordered UUIDs) are read before other threads' runs, newest first, so a folder with
-    /// many old receipts never pushes the current dispatch's receipt past the cap.
-    #[test]
-    fn a_settle_reads_handoff_receipts_newest_first_after_its_threads_runs() {
-        let old = "019b2000-0000-7000-8000-000000000001";
-        let new = "019b2000-0001-7000-8000-000000000001";
-        let files = [
-            "other",
-            "run:t2:9",
-            old,
-            "run:t1:3",
-            new,
-            "019B2000-0002-7000-8000-000000000001",
-        ]
-        .map(str::to_owned)
-        .to_vec();
-        assert_eq!(
-            receipt_order("t1", &[], files),
-            [
-                "run:t1:3",
-                new,
-                old,
-                "run:t2:9",
-                "other",
-                "019B2000-0002-7000-8000-000000000001"
-            ]
-        );
-        let mut many: Vec<String> = (0..SETTLED_RECEIPTS * 2)
-            .map(|n| format!("run:t2:{n}"))
-            .collect();
-        many.push(new.into());
-        assert_eq!(receipt_order("t1", &[], many)[0], new);
-    }
-
-    /// A guest whose receipts folder holds `files`: name and content.
-    struct Files(Vec<(String, String)>);
-
-    impl Instances for Files {
+    impl Instances for OneReceipt {
         async fn session(&self, _: u64, _: Access) -> Result<Session, String> {
-            Err("no session".into())
+            unreachable!("reading a receipt opens no Conn session")
         }
 
-        async fn receipt(&self, _: u64, run: &str) -> ReceiptFile {
-            self.0
-                .iter()
-                .find(|(name, _)| name == run)
-                .map_or(ReceiptFile::Missing, |(_, text)| {
-                    ReceiptFile::Present(text.clone())
-                })
-        }
-
-        async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
-            Ok(self.0.iter().map(|(name, _)| name.clone()).collect())
-        }
-    }
-
-    fn v4(n: usize) -> String {
-        format!("ffffffff-ffff-4fff-bfff-{n:012}")
-    }
-
-    const ACTIVE_V7: &str = "019b2000-0009-7000-8000-000000000001";
-    /// A handoff ID a `task:turn` caller supplied: a v4 UUID that sorts before every other.
-    const CALLER_V4: &str = "00000000-0000-4000-8000-000000000001";
-
-    /// A thread with more of its own legacy run receipts than the cap still reads the current handoff receipt: first
-    /// when this relay recorded it, and within the cap when it did not.
-    #[test]
-    fn many_legacy_runs_of_the_thread_never_push_out_its_handoff_receipt() {
-        let mut files: Vec<String> = (0..SETTLED_RECEIPTS * 2)
-            .map(|n| format!("run:t1:{n}"))
-            .collect();
-        files.push(ACTIVE_V7.into());
-        files.push(CALLER_V4.into());
-        let order = receipt_order("t1", &[CALLER_V4.into(), ACTIVE_V7.into()], files.clone());
-        assert_eq!(order[..2], [CALLER_V4, ACTIVE_V7]);
-        assert_eq!(order.len(), SETTLED_RECEIPTS);
-
-        let unrecorded = receipt_order("t1", &[], files);
-        assert_eq!(unrecorded.len(), SETTLED_RECEIPTS);
-        assert_eq!(unrecorded[SETTLED_RECEIPTS / 2], ACTIVE_V7);
-        assert_eq!(
-            unrecorded[0],
-            format!("run:t1:{}", SETTLED_RECEIPTS * 2 - 1)
-        );
-    }
-
-    /// Lexicographically larger v4 UUIDs (a caller's `task:turn` IDs) never push out a newer v7 handoff receipt, and a
-    /// caller's v4 ID this relay prompted with comes first.
-    #[test]
-    fn larger_v4_uuids_never_push_out_a_v7_or_a_recorded_caller_handoff() {
-        let mut files: Vec<String> = (0..SETTLED_RECEIPTS * 2).map(v4).collect();
-        files.push(ACTIVE_V7.into());
-        files.push(CALLER_V4.into());
-        let order = receipt_order("t1", &[CALLER_V4.into()], files.clone());
-        assert_eq!(order[..2], [CALLER_V4, ACTIVE_V7]);
-        assert_eq!(order[2], v4(SETTLED_RECEIPTS * 2 - 1));
-        assert_eq!(receipt_order("t1", &[], files)[0], ACTIVE_V7);
-    }
-
-    /// Old large receipts fill the 768 KiB a settle carries; the active handoff receipt is still read, and a small
-    /// receipt after a skipped large one still fits.
-    #[tokio::test]
-    async fn the_byte_cap_never_drops_the_active_handoff_receipt() {
-        let large = "x".repeat(MAX_RECEIPT_BYTES);
-        let mut files: Vec<(String, String)> = (0..8)
-            .map(|n| (format!("run:t1:{n}"), large.clone()))
-            .collect();
-        files.push((CALLER_V4.into(), "{\"active\": true}".into()));
-        files.push(("small".into(), "{}".into()));
-        let guest = Files(files);
-        let names = guest.receipt_names(7).await.unwrap();
-        let read = read_receipts(&guest, 7, "t1", &[CALLER_V4.into()], names).await;
-
-        assert_eq!(read[0].run_id, CALLER_V4);
-        assert_eq!(
-            read[0].receipt,
-            ReceiptFile::Present("{\"active\": true}".into())
-        );
-        let bytes: usize = read
-            .iter()
-            .map(|r| match &r.receipt {
-                ReceiptFile::Present(text) => text.len(),
-                _ => 0,
-            })
-            .sum();
-        assert!(bytes <= SETTLED_BYTES, "{bytes}");
-        assert_eq!(
-            read.iter()
-                .filter(|r| r.run_id.starts_with("run:t1:"))
-                .count(),
-            SETTLED_BYTES / MAX_RECEIPT_BYTES - 1
-        );
-        assert!(read.iter().any(|r| r.run_id == "small"));
-    }
-
-    /// The handoff IDs a relay prompted with outlive it: the next relay on the same state file reads that receipt
-    /// first.
-    #[tokio::test]
-    async fn a_restarted_relay_still_reads_the_active_handoff_receipt_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("conn-handoffs.json");
-        let mut files: Vec<(String, String)> = (0..SETTLED_RECEIPTS * 2)
-            .map(|n| (v4(n), "{}".into()))
-            .collect();
-        files.push((CALLER_V4.into(), "{\"active\": true}".into()));
-        let before = Relay::new(Files(files.clone()), "/srv/workspace")
-            .unwrap()
-            .with_handoffs(path.clone());
-        before.handoffs.record(7, "t1", CALLER_V4);
-        drop(before);
-
-        let after = Relay::new(Files(files), "/srv/workspace")
-            .unwrap()
-            .with_handoffs(path);
-        let priority = after.handoffs.of(7, "t1");
-        assert_eq!(priority, [CALLER_V4]);
-        let names = after.instances.receipt_names(7).await.unwrap();
-        let read = read_receipts(&after.instances, 7, "t1", &priority, names).await;
-        assert_eq!(read[0].run_id, CALLER_V4);
-        assert_eq!(read.len(), SETTLED_RECEIPTS);
-    }
-
-    /// The JSON of a settle of thread `t1` carrying `receipts`, as the publisher sends it.
-    fn settle_payload(receipts: Vec<RunReceipt>) -> Vec<u8> {
-        serde_json::to_vec(&Observation {
-            instance_id: 7,
-            event_id: "t1:work_settled:run:t1:9".into(),
-            thread_id: "t1".into(),
-            project_id: "project".into(),
-            delegated: false,
-            occurred_at: Utc::now(),
-            initial: false,
-            event: Event::WorkSettled {
-                run_id: "run:t1:9".into(),
-                receipts,
-            },
-        })
-        .unwrap()
-    }
-
-    /// NUL-filled text takes six times its size as JSON: the budget counts the encoded bytes, so a settle with the
-    /// active receipt and two such files still fits one NATS message, the active receipt first.
-    #[tokio::test]
-    async fn escaped_receipts_are_budgeted_as_encoded_and_the_active_one_is_kept() {
-        let nul = "\0".repeat(100 * 1024);
-        let active = "{\"active\": true}".to_owned();
-        let guest = Files(vec![
-            ("run:t1:1".into(), nul.clone()),
-            ("run:t1:2".into(), nul),
-            (CALLER_V4.into(), active.clone()),
-        ]);
-        let names = guest.receipt_names(7).await.unwrap();
-        let read = read_receipts(&guest, 7, "t1", &[CALLER_V4.into()], names).await;
-        assert_eq!(read[0].run_id, CALLER_V4);
-        assert_eq!(read[0].receipt, ReceiptFile::Present(active));
-        assert_eq!(
-            read.len(),
-            2,
-            "one NUL-filled file fits, the second does not"
-        );
-        let payload = settle_payload(read);
-        assert!(payload.len() < 1024 * 1024 - 64 * 1024, "{}", payload.len());
-    }
-
-    /// An active receipt that alone cannot fit once encoded (128 KiB of NUL) is relayed as invalid, never as a
-    /// message over 1 MiB, and never silently dropped.
-    #[tokio::test]
-    async fn an_active_receipt_too_large_once_encoded_is_relayed_as_invalid() {
-        let guest = Files(vec![
-            (CALLER_V4.into(), "\0".repeat(MAX_RECEIPT_BYTES)),
-            ("run:t1:1".into(), "{}".into()),
-        ]);
-        let names = guest.receipt_names(7).await.unwrap();
-        let read = read_receipts(&guest, 7, "t1", &[CALLER_V4.into()], names).await;
-        assert_eq!(read[0].run_id, CALLER_V4);
-        assert_eq!(read[0].receipt, ReceiptFile::Invalid);
-        assert_eq!(read[1].receipt, ReceiptFile::Present("{}".into()));
-        assert!(settle_payload(read).len() < 1024 * 1024 - 64 * 1024);
-    }
-
-    /// A Conn Server that launches the thread and then fails the prompt's send, as one whose answer is lost after it
-    /// accepted the prompt.
-    struct Launching {
-        origin: String,
-    }
-
-    impl Instances for Launching {
-        async fn session(&self, _: u64, access: Access) -> Result<Session, String> {
-            assert!(matches!(access, Access::Prompt));
-            Ok(Session::new(
-                self.origin.clone(),
-                zeroize::Zeroizing::new("prompt-token".into()),
-            ))
-        }
-
-        async fn receipt(&self, _: u64, _: &str) -> ReceiptFile {
-            ReceiptFile::Missing
-        }
-
-        async fn receipt_names(&self, _: u64) -> Result<Vec<String>, String> {
-            Ok(Vec::new())
-        }
-    }
-
-    async fn launching_conn() -> String {
-        use axum::{Json, Router, body::Body, response::IntoResponse as _};
-
-        async fn mcp(Json(request): Json<serde_json::Value>) -> axum::response::Response {
-            let tool = |content: serde_json::Value| {
-                Json(json!({"jsonrpc": "2.0", "id": 1, "result": {"isError": false, "structuredContent": content}}))
-                    .into_response()
-            };
-            match (
-                request["method"].as_str(),
-                request["params"]["name"].as_str(),
-            ) {
-                (Some("initialize"), _) => axum::response::Response::builder()
-                    .header("mcp-session-id", "prompt-mcp")
-                    .body(Body::empty())
-                    .unwrap(),
-                (Some("notifications/initialized"), _) => StatusCode::ACCEPTED.into_response(),
-                (_, Some("conn_project_list")) => tool(json!({
-                    "projects": [{"id": "project-1", "workspaceRoot": "/srv/workspace"}],
-                    "nextCursor": null
-                })),
-                // A current Conn Server: it checked the selection and saved it without `exact`.
-                (_, Some("conn_thread_launch")) => tool(json!({
-                    "threadId": "thread-new",
-                    "modelSelection": {"instanceId": "codex", "model": "gpt", "options": []}
-                })),
-                _ => StatusCode::BAD_GATEWAY.into_response(),
+        async fn receipt(&self, instance: u64, handoff: &str) -> ReceiptFile {
+            assert_eq!(instance, 7);
+            if handoff == self.0 {
+                ReceiptFile::Present("{}".into())
+            } else {
+                ReceiptFile::Missing
             }
         }
-
-        let router = Router::new().route(
-            "/mcp",
-            axum::routing::post(mcp).delete(|| async { StatusCode::NO_CONTENT }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-        origin
     }
 
-    /// The handoff ID of a prompt on a new thread is kept as soon as the launch names the thread, before the send: a
-    /// send whose answer is lost leaves it on disk and first for that thread's settle.
+    /// A receipt call reads the one file its handoff ID names, in the UUID's canonical form.
     #[tokio::test]
-    async fn a_new_threads_handoff_is_kept_before_the_send() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("conn-handoffs.json");
-        let origin = launching_conn().await;
-        let relay = Relay::new(Launching { origin }, "/srv/workspace")
-            .unwrap()
-            .with_handoffs(path.clone());
-        let request_id = uuid::Uuid::now_v7();
-        let refused = relay
-            .task_turn(TaskTurn {
+    async fn a_receipt_call_reads_the_file_its_handoff_id_names() {
+        const HANDOFF: &str = "019b2000-0009-7000-8000-000000000001";
+        let relay = Relay::new(OneReceipt(HANDOFF), "/srv/workspace").unwrap();
+        let read = |handoff: &str| {
+            relay.task_receipt(TaskReceipt {
                 instance_id: 7,
-                request_id,
-                target: orbit_proto::rpc::TaskTurnTarget::New {
-                    title: "Work".into(),
-                    model: orbit_proto::rpc::TaskTurnModel {
-                        instance_id: "codex".into(),
-                        model: "gpt".into(),
-                        effort: None,
-                    },
-                },
-                prompt: format!("Go.\n~/.orbit/orbit-receipt {request_id} <<'EOF'"),
+                handoff: uuid::Uuid::parse_str(handoff).unwrap(),
             })
-            .await
-            .unwrap_err();
-        assert!(refused.starts_with("conn.request_failed"), "{refused}");
-
-        let handoff = request_id.to_string();
-        assert_eq!(relay.handoffs.of(7, "thread-new"), [handoff.as_str()]);
-        let kept = Handoffs::open(path).of(7, "thread-new");
-        assert_eq!(kept, [handoff.as_str()]);
-        let mut files: Vec<String> = (0..SETTLED_RECEIPTS * 2).map(v4).collect();
-        files.push(handoff.clone());
-        assert_eq!(receipt_order("thread-new", &kept, files)[0], handoff);
+        };
+        assert_eq!(read(HANDOFF).await, Ok(ReceiptFile::Present("{}".into())));
+        assert_eq!(
+            read(&HANDOFF.to_uppercase().replace('-', "")).await,
+            Ok(ReceiptFile::Present("{}".into()))
+        );
+        assert_eq!(
+            read("00000000-0000-4000-8000-000000000001").await,
+            Ok(ReceiptFile::Missing)
+        );
     }
 
     #[test]

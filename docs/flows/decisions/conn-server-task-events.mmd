@@ -46,14 +46,20 @@ sequenceDiagram
   %%> - settled means no active or queued run, no pending request, no working or owing subagent, and no awaited background command or monitor
   Conn-->>Agent: Work settled<br/>result run
   %%> Result:
-  %%> - `orbit-agent` reads the receipt files in `.git/orbit/receipts/` as they are then (this thread's newest first, bounded), with no memory of its own
+  %%> - `orbit-agent` relays the settle; it reads no receipt and keeps no receipt state
   %%> - a permanent refusal is relayed instead, and the Gateway flags `turn_failed` with Conn's text
-  Agent->>NATS: Publish settled observation<br/>result run + receipts
+  Agent->>NATS: Publish settled observation<br/>result run
   NATS->>GW: Consume observation<br/>Gateway task driver
+  GW->>Agent: task.receipt call<br/>Instance + handoff ID · newest first
+  Agent-->>GW: Receipt file<br/>present · missing · invalid · unreadable
+  %%> What it does:
+  %%> - one exact file per call in `<git-common-dir>/orbit/receipts/`, named by the UUID handoff ID; stops at the first usable receipt
+  %%> - runs outside the Gateway's database transaction; a workflow that moved on meanwhile keeps its state
+  %%> - a node that does not answer fails the observation, which comes back later, never a missing receipt
   alt work settled with valid receipt
     Note over GW: Advance task flow<br/>check · review · publish
     %%> Result:
-    %%> - counts on the agent's own thread after `turn_finished` for the turn's run, once per result run; the receipt is the turn's run's
+    %%> - counts on the agent's own thread after `turn_finished` for the turn's run, once per result run; the receipt is the one under a handoff ID of the step's dispatches
     %%> - delivery receipt triggers `tasks.check` (then reviewer turn on pass)
     %%> - `changes_requested` review receipt triggers the next implementer turn
     %%> - `approved` review receipt triggers `tasks.sync`, `tasks.publish`, and `tasks.pr_ready`

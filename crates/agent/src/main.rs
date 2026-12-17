@@ -543,14 +543,10 @@ async fn serve() -> anyhow::Result<()> {
         Err(err) => tracing::warn!(%err, "journal prune failed"),
     }
     let ctx = std::sync::Arc::new(ctx);
-    // The receipt handoff IDs the relay prompted with stay in the agent's own state folder, never in a guest.
-    let conn_relay = std::sync::Arc::new(
-        orbit_agent::conn_relay::Relay::new(
-            observer::conn::Guests(ctx.roles.clone()),
-            executor::roles::instances::WORKSPACE,
-        )?
-        .with_handoffs(std::path::Path::new(&ctx.roles.state).join("conn-handoffs.json")),
-    );
+    let conn_relay = std::sync::Arc::new(orbit_agent::conn_relay::Relay::new(
+        observer::conn::Guests(ctx.roles.clone()),
+        executor::roles::instances::WORKSPACE,
+    )?);
     let conn_events = {
         let relay = conn_relay.clone();
         let client = client.clone();
