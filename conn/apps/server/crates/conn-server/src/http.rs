@@ -598,9 +598,8 @@ mod tests {
         let head: &'static str = Box::leak(
             format!("POST /api/auth/pairing-token HTTP/1.1\r\nauthorization: Bearer {token}\r\ncontent-type: application/json").into_boxed_str(),
         );
-        let request = tokio::spawn(async move {
-            call(addr, head, r#"{"access":"auto","purpose":"peer-link"}"#).await
-        });
+        // A plain device code: it writes `auth.json` under the same lock.
+        let request = tokio::spawn(async move { call(addr, head, "{}").await });
         let started = std::time::Instant::now();
         tokio::time::sleep(Duration::from_millis(100)).await;
         let slept = started.elapsed();
@@ -1365,6 +1364,52 @@ mod tests {
             .unwrap();
         let (status, _, reply) = server.mcp(Some(&agent.token), None, INCOMING_INIT).await;
         assert_eq!(status, 200, "outside agent: {reply}");
+    }
+
+    /// Station issues no peer-link pairing code. `purpose: "peer-link"` gets the answer any other
+    /// unknown purpose gets, in every form: with each access level, a label, a `sessionTtl`
+    /// and scopes. The Gateway's own device code still mints, so the route works.
+    #[tokio::test(flavor = "current_thread")]
+    async fn peer_link_purpose_cannot_issue_a_code() {
+        let server = Incoming::start("peer-link-purpose", true).await;
+        let admin = server.gateway();
+        let answer = |reply: &str| {
+            let reply: Value = serde_json::from_str(reply).unwrap();
+            (
+                reply["_tag"].clone(),
+                reply["code"].clone(),
+                reply["reason"].clone(),
+            )
+        };
+        let (status, other) = server
+            .mint(&admin, r#"{"access":"auto","purpose":"startup"}"#)
+            .await;
+        assert_eq!(status, 400, "{other}");
+        let standard = answer(&other);
+        assert_eq!(standard.1, "invalid_request", "{other}");
+        let mut bodies: Vec<String> = ["read-only", "approval-required", "auto", "full-access"]
+            .iter()
+            .map(|access| format!(r#"{{"access":"{access}","purpose":"peer-link"}}"#))
+            .collect();
+        bodies.extend(
+            [
+                r#"{"purpose":"peer-link"}"#,
+                r#"{"purpose":"peer-link","scopes":["access:read"]}"#,
+                r#"{"access":"auto","purpose":"peer-link","label":"nick via Orbit"}"#,
+                r#"{"access":"auto","purpose":"peer-link","sessionTtl":"until-revoked"}"#,
+                r#"{"access":"auto","purpose":"peer-link","orbitHeld":true}"#,
+            ]
+            .map(str::to_owned),
+        );
+        for body in &bodies {
+            let (status, reply) = server.mint(&admin, body).await;
+            assert_eq!(status, 400, "{body}: {reply}");
+            assert!(!reply.contains("credential"), "{body}: {reply}");
+            assert_eq!(answer(&reply), standard, "{body}: {reply}");
+        }
+        // The route still mints the Gateway's ordinary device code.
+        let (status, reply) = server.mint(&admin, "{}").await;
+        assert_eq!(status, 200, "{reply}");
     }
 
     /// Both kinds of session the Orbit Gateway holds enter every route: a host's
@@ -3928,12 +3973,16 @@ done
         )
         .await;
         assert_eq!(status, 400);
-        // `purpose: "peer-link"` needs its `access`; alone, or with any other purpose, it is
-        // refused and no code is issued (`AuthCreatePairingCredentialInput`).
+        // Station issues no peer-link code: `purpose: "peer-link"`, alone, with its `access`, or
+        // with any other purpose, is refused and no code is issued
+        // (`AuthCreatePairingCredentialInput`). Another purpose gets the same answer.
         let links_before = auth.pairing_links().len();
         for body in [
             r#"{"purpose":"peer-link"}"#,
             r#"{"purpose":"peer-link","scopes":["access:read"]}"#,
+            r#"{"access":"auto","purpose":"peer-link"}"#,
+            r#"{"access":"read-only","purpose":"peer-link","label":"x"}"#,
+            r#"{"access":"auto","purpose":"peer-link","sessionTtl":"until-revoked"}"#,
             r#"{"purpose":"startup"}"#,
         ] {
             let (status, reply) = post("/api/auth/pairing-token", body).await;
@@ -3941,8 +3990,9 @@ done
             assert!(!reply.contains(r#""credential""#), "{body}: {reply}");
         }
         assert_eq!(auth.pairing_links().len(), links_before);
-        // `sessionTtl` takes only `until-revoked`, on plain and peer-link codes. Any other
-        // explicit value, `null` and numbers too, is 400; only an omitted field keeps the default.
+        // `sessionTtl` takes only `until-revoked`. Any other explicit value, `null` and
+        // numbers too, is 400, whatever else the request holds; only an omitted field keeps
+        // the default.
         for body in [
             r#"{"sessionTtl":"30d"}"#,
             r#"{"sessionTtl":null}"#,
@@ -5077,8 +5127,11 @@ done
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Station offers no peer-link sign-in: registering with the peer-link software id is
+    /// refused whether Linked environments is unset, off or on, and never asks Orbit for a
+    /// session. An ordinary registration still works in each case.
     #[tokio::test]
-    async fn oauth_peer_registration_uses_orbit_link_defaults() {
+    async fn oauth_peer_registration_is_always_refused() {
         for enabled in [None, Some(false), Some(true)] {
             let dir =
                 std::env::temp_dir().join(format!("conn-oauth-orbit-{}", conn_support::uuid_v4()));
@@ -5139,15 +5192,31 @@ done
             )
             .await;
 
-            assert_eq!(
-                status,
-                if enabled == Some(false) { 400 } else { 201 },
-                "{response}"
-            );
+            assert_eq!(status, 400, "links {enabled:?}: {response}");
             let response: Value = serde_json::from_str(&response).unwrap();
-            if enabled != Some(false) {
-                assert!(response["client_id"].as_str().is_some());
-            }
+            assert_eq!(response["error"], "invalid_client_metadata");
+            assert_eq!(
+                response["error_description"],
+                crate::oauth::PEER_LINKS_OFF_DESCRIPTION,
+                "links {enabled:?}"
+            );
+            assert!(response.get("client_id").is_none(), "{response}");
+
+            // An outside agent's registration is served as before.
+            let agent = json!({
+                "client_name": "agent-test",
+                "redirect_uris": ["http://127.0.0.1:9999/callback"],
+            })
+            .to_string();
+            let (status, response) = call(
+                addr,
+                "POST /oauth/mcp/register HTTP/1.1\r\ncontent-type: application/json",
+                &agent,
+            )
+            .await;
+            assert_eq!(status, 201, "links {enabled:?}: {response}");
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert!(response["client_id"].as_str().is_some());
         }
     }
 

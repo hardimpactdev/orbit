@@ -53,16 +53,6 @@ pub(crate) fn parse_ttl_arg(raw: &str) -> Result<u64, String> {
     auth::parse_ttl_ms(raw).ok_or_else(|| format!("invalid --ttl `{raw}`"))
 }
 
-pub(crate) fn parse_access_arg(raw: &str) -> Result<String, String> {
-    if auth::is_mcp_access(raw) {
-        Ok(raw.to_owned())
-    } else {
-        Err(format!(
-            "--access must be one of read-only, approval-required, auto-accept-edits, auto, full-access, not `{raw}`"
-        ))
-    }
-}
-
 pub(crate) fn resolve_scopes(
     repeated_scope: &[String],
     scopes_list: Option<&str>,
@@ -238,7 +228,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thread_and_environment_commands_return_expected_exit_codes() {
+    async fn thread_command_returns_expected_exit_code() {
         let state = TempDir::new("thread-env");
         let app = build_cli_application(&state.0).expect("build cli app");
         let sd = state.0.display().to_string();
@@ -250,17 +240,42 @@ mod tests {
             1,
             "thread list without running server should exit 1"
         );
+    }
 
-        // environment link-orbit with linked environments disabled exits 1 and prints `links_off:` to stderr.
-        let env_res = app
-            .command(&format!("environment link-orbit env-123 --state-dir {sd}"))
-            .await;
-        assert_eq!(
-            env_res.exit_code(),
-            1,
-            "environment link-orbit when links are off should exit 1"
+    #[tokio::test]
+    async fn retired_environment_link_orbit_is_unknown() {
+        let state = TempDir::new("retired-link-orbit");
+        let app = build_cli_application(&state.0).expect("build cli app");
+        let sd = state.0.display().to_string();
+
+        for line in [
+            format!("environment link-orbit env-123 --state-dir {sd}"),
+            format!("environment link-orbit env-1 --state-dir {sd} --access superuser"),
+            format!("environment --state-dir {sd}"),
+        ] {
+            let result = app.command(&line).await;
+            assert_ne!(
+                result.exit_code(),
+                0,
+                "`{line}` must exit nonzero, got {}",
+                result.exit_code()
+            );
+            let printed = format!("{}{}", result.output(), result.error_output());
+            assert!(
+                !printed.contains("links_off") && !printed.contains("Linked "),
+                "`{line}` must not reach the retired link flow, got {printed:?}"
+            );
+        }
+
+        // The retired command contacts nothing and writes no state.
+        assert!(
+            !state.0.join("peer-links.json").exists(),
+            "the retired command must not write peer-links.json"
         );
-        env_res.assert_error_output_contains("links_off:");
+        assert!(
+            !state.0.join("orbit-gateway-url").exists(),
+            "the retired command must not save a Gateway address"
+        );
     }
 
     #[tokio::test]
@@ -291,19 +306,6 @@ mod tests {
             2,
             "invalid --ttl must exit 2, got {}",
             bad_ttl.exit_code()
-        );
-
-        // Invalid --access on environment link-orbit exits 2 (usage error).
-        let bad_access = app
-            .command(&format!(
-                "environment link-orbit env-1 --state-dir {sd} --access superuser"
-            ))
-            .await;
-        assert_eq!(
-            bad_access.exit_code(),
-            2,
-            "invalid --access must exit 2, got {}",
-            bad_access.exit_code()
         );
 
         // Repeated --scopes uses the last list (last-wins).

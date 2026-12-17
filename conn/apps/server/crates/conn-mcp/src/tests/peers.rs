@@ -54,11 +54,6 @@ impl Peers for StandIn {
         })
     }
 
-    fn unlink(&self, environment_id: &str) -> BoxFuture<'_, Result<bool, String>> {
-        let known = environment_id == "env-peer";
-        Box::pin(async move { Ok(known) })
-    }
-
     fn call(&self, call: PeerCall) -> BoxFuture<'_, Result<Value, PeerFailure>> {
         if self.gone {
             // The follower's read of what the thread waits on fails at once and is not counted.
@@ -252,16 +247,44 @@ async fn forwards_with_the_callers_limits_and_a_scoped_retry_key() {
     let links = swamp.ok("conn_environment_links", json!({})).await;
     assert_eq!(links["environmentId"], "env-test");
     assert_eq!(links["links"][0]["status"], "reachable");
-    let unlinked = swamp
-        .ok(
-            "conn_environment_unlink",
-            json!({"environmentId": "env-peer"}),
-        )
-        .await;
-    assert_eq!(
-        unlinked,
-        json!({"environmentId": "env-peer", "removed": true})
-    );
+}
+
+/// Station forgets no link for an agent: `conn_environment_unlink` is not listed, is not
+/// searchable, and a call finds no such tool, with links on or off. Nothing leaves for a peer.
+#[tokio::test(flavor = "current_thread")]
+async fn retired_environment_unlink_tool_is_unknown() {
+    for enabled in [false, true] {
+        let peers = Arc::new(StandIn {
+            enabled,
+            ..StandIn::default()
+        });
+        let f = fixture_full(
+            "peers-retired-unlink",
+            None,
+            FakeProvider::new("claudeAgent"),
+            Some(peers.clone()),
+        );
+        let mut client = Client::open(&f.service, client(true)).await;
+        let list = client.request("tools/list", json!({})).await;
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(names.contains(&"conn_environment_links"), enabled);
+        assert!(!names.contains(&"conn_environment_unlink"), "{names:?}");
+        for arguments in [json!({}), json!({"environmentId": "env-peer"})] {
+            let reply = client
+                .request(
+                    "tools/call",
+                    json!({"name": "conn_environment_unlink", "arguments": arguments}),
+                )
+                .await;
+            assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        }
+        assert!(crate::lock(&peers.calls).is_empty());
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -436,13 +459,6 @@ async fn a_peer_links_work_stays_within_its_link() {
         message.contains("it cannot use this environment's links"),
         "{message}"
     );
-    let (code, _) = link
-        .failure(
-            "conn_environment_unlink",
-            json!({"environmentId": "env-peer"}),
-        )
-        .await;
-    assert_eq!(code, "capability_denied");
     // A full-access link is not fenced.
     let mut full = Client::open(&f.service, linked("full-access")).await;
     full.ok(
@@ -1099,11 +1115,6 @@ async fn a_native_session_needs_the_scopes_settings_and_links_need() {
             json!({"newWorktreesStartFromOrigin": false}),
             "settings:write",
         ),
-        (
-            "conn_environment_unlink",
-            json!({"environmentId": "env-peer"}),
-            "access:write",
-        ),
         ("conn_environment_links", json!({}), "access:read"),
     ] {
         let (code, message) = device.failure(tool, args).await;
@@ -1126,12 +1137,6 @@ async fn a_native_session_needs_the_scopes_settings_and_links_need() {
         ..ClientCaller::default()
     });
     let mut admin = Client::open(&f.service, granted).await;
-    admin
-        .ok(
-            "conn_environment_unlink",
-            json!({"environmentId": "env-peer"}),
-        )
-        .await;
     admin.ok("conn_environment_links", json!({})).await;
 }
 

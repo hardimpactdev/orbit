@@ -134,10 +134,11 @@ Orbit's container and instance flows on the fake provider and stubs. CI runs the
 
 ## Server inputs
 
-Orbit handles node grants and environment sessions. MCP agents can list or remove existing peer
-links, but cannot create connection cards. `peerLinks.list` shows stored access and expiry;
+Orbit handles node grants and environment sessions, and authorizes every call. MCP agents can
+only list peer links. The server cannot create, answer or remove them, and it has no
+`environment link-orbit` command. `peerLinks.list` shows stored access and expiry;
 `conn_environment_links` reports cached Orbit sessions even when the Gateway listing fails.
-OAuth peer registration uses the same Linked environments setting as `PeerLinks::enabled()`.
+Old `peer-links.json` records stay on disk and never authorize a call.
 Keep provider instructions and composer context in sync.
 
 - Steer fallback commits use separate admission and execution locks. Shutdown closes admission

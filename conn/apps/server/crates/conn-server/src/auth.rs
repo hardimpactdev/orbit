@@ -96,7 +96,6 @@ pub const PAIRING_CODE_LENGTH: usize = 12;
 
 const MINUTE_MS: u64 = 60_000;
 pub const PAIRING_CODE_TTL_MS: u64 = 5 * MINUTE_MS;
-pub const STARTUP_PAIRING_CODE_TTL_MS: u64 = 24 * 60 * MINUTE_MS;
 pub const SESSION_TTL_MS: u64 = 30 * 24 * 60 * MINUTE_MS;
 pub const TICKET_TTL_MS: u64 = 5 * MINUTE_MS;
 /// The longest life a session or pairing link can get: ten years.
@@ -126,6 +125,9 @@ pub const SUBJECT_MCP_CLIENT: &str = "mcp-client";
 /// Pairing links bound to one purpose (`AuthPairingLinks.ts`): only the MCP sign-in they were
 /// made for may spend them, never a plain pairing.
 pub const MCP_APPROVAL_SUBJECT_PREFIX: &str = "mcp-approval:";
+/// The subject of a historical peer-link pairing code (an old `auth.json`, or one a T3 carry
+/// brought over). This server no longer issues such codes, and none can be spent: they stay
+/// stored and inert.
 pub const PEER_LINK_PAIRING_SUBJECT_PREFIX: &str = "mcp-approval:peer-link:";
 /// `MCP_CLIENT_SESSION_TTL`: 30 days.
 pub const MCP_CLIENT_SESSION_TTL_MS: u64 = 30 * 24 * 60 * MINUTE_MS;
@@ -1306,10 +1308,15 @@ impl AuthStore {
         Ok(issued)
     }
 
-    /// A one-time code that links another environment at `access` (`purpose: "peer-link"`):
-    /// it carries exactly the scopes that access needs, and only a peer link may spend it.
-    pub fn issue_peer_link_pairing(
+    /// Stores a purpose-bound one-time code the way an old `auth.json` or a T3 carry holds it,
+    /// for tests only: `subject_prefix` is [`PEER_LINK_PAIRING_SUBJECT_PREFIX`] (a historical
+    /// peer-link code, which this server no longer issues or accepts) or
+    /// [`MCP_APPROVAL_SUBJECT_PREFIX`] (an app approval code). The code carries exactly the
+    /// scopes `access` needs.
+    #[cfg(test)]
+    pub(crate) fn seed_pairing_for_test(
         &self,
+        subject_prefix: &str,
         access: &str,
         label: Option<String>,
         session_ttl_ms: Option<u64>,
@@ -1320,7 +1327,7 @@ impl AuthStore {
             id: uuid_v4(),
             code_hash: hex(&hash(&code)),
             scopes: mcp_client_scopes(access),
-            subject: format!("{PEER_LINK_PAIRING_SUBJECT_PREFIX}{access}"),
+            subject: format!("{subject_prefix}{access}"),
             label,
             created_at_ms: now,
             expires_at_ms: expires_at(now, PAIRING_CODE_TTL_MS),
@@ -1344,31 +1351,24 @@ impl AuthStore {
         Ok(issued)
     }
 
-    /// Spends a pairing code for an MCP sign-in at `access` (`consumeMcpApprovalCode`). Only a
-    /// purpose-bound code works, for its own purpose (`peer_link`) and level, and only when it
-    /// carries the access's scopes. Plan 227 ends standalone pairing: an ordinary pairing code
-    /// (or an Orbit held one) signs in no MCP client, and a refused code stays unspent.
-    /// Returns what the session gets.
-    pub fn consume_mcp_code(
-        &self,
-        code: &str,
-        access: &str,
-        peer_link: bool,
-    ) -> Result<McpGrant, McpCodeError> {
+    /// Spends an app approval code for an MCP sign-in at `access` (`consumeMcpApprovalCode`).
+    /// Only an approval code for that level works, and only when it carries the access's
+    /// scopes. Plan 227 ends standalone pairing: an ordinary pairing code (or an Orbit held
+    /// one) signs in no MCP client. A historical peer-link code is inert too. A refused code
+    /// stays unspent. Returns what the session gets.
+    pub fn consume_mcp_code(&self, code: &str, access: &str) -> Result<McpGrant, McpCodeError> {
         let key = hash(&code.trim().to_ascii_uppercase());
-        let allowed = format!(
-            "{}{access}",
-            if peer_link {
-                PEER_LINK_PAIRING_SUBJECT_PREFIX
-            } else {
-                MCP_APPROVAL_SUBJECT_PREFIX
-            }
-        );
+        let allowed = format!("{MCP_APPROVAL_SUBJECT_PREFIX}{access}");
         let required = mcp_client_scopes(access);
         let written = self.write(|state| {
             let Some(grant) = state.pairing.get(&key) else {
                 return (Err(McpCodeError::UnknownOrUsed), Vec::new());
             };
+            // A stored peer-link code (an old file, a T3 carry) is refused before anything
+            // else is said about it, and stays unspent.
+            if grant.subject.starts_with(PEER_LINK_PAIRING_SUBJECT_PREFIX) {
+                return (Err(McpCodeError::UnknownOrUsed), Vec::new());
+            }
             // T3 names a missing scope before a purpose that does not match.
             if !required.iter().all(|s| grant.scopes.contains(s)) {
                 return (Err(McpCodeError::InsufficientScope), Vec::new());
@@ -3276,7 +3276,7 @@ mod tests {
         };
 
         let code = fresh_code(PAIRING_CODE_TTL_MS);
-        let startup_code = fresh_code(STARTUP_PAIRING_CODE_TTL_MS);
+        let startup_code = fresh_code(24 * 60 * MINUTE_MS);
         let rpc_ticket = ticket();
         assert!(
             pairing(&fresh_code(PAIRING_CODE_TTL_MS)),
@@ -3364,9 +3364,10 @@ mod tests {
         assert!(parse_scopes("").is_err());
     }
 
-    /// A peer-link code is purpose-bound: it is never announced as a pairing link nor listed,
-    /// here or in another process that reads the file (`PairingGrantStore.issue`,
-    /// `EnvironmentAuth.listPairingLinks`).
+    /// A stored peer-link code is purpose-bound: it is never announced as a pairing link nor
+    /// listed, here or in another process that reads the file (`PairingGrantStore.issue`,
+    /// `EnvironmentAuth.listPairingLinks`). It can be spent nowhere: every spend is refused
+    /// and the code stays stored and unspent, announcing nothing.
     #[test]
     fn peer_link_codes_stay_out_of_pairing_links_and_events() {
         let dir = temp_dir("auth-peer-link-hidden");
@@ -3375,7 +3376,9 @@ mod tests {
         let other = AuthStore::open(file).unwrap();
         let mut events = store.subscribe();
         let mut other_events = other.subscribe();
-        let issued = store.issue_peer_link_pairing("auto", None, None).unwrap();
+        let issued = store
+            .seed_pairing_for_test(PEER_LINK_PAIRING_SUBJECT_PREFIX, "auto", None, None)
+            .unwrap();
         assert!(events.try_recv().is_err(), "an upsert was announced");
         assert!(store.pairing_links().is_empty());
         assert!(store.pairing_link(&issued.id).is_none());
@@ -3392,31 +3395,36 @@ mod tests {
             Ok(AccessChange::PairingLinkUpserted(id)) if id == plain.id
         ));
         assert_eq!(store.pairing_links().len(), 1);
-        // Spending the peer-link code announces nothing either, here or on a reload
-        // (`consumeAvailable` skips approval subjects; Codex finding 4 of #151).
+        // Spending the peer-link code is refused as an unknown code, at its own access and
+        // at another: nothing is announced, here or on a reload, and the code is not spent.
         let _ = other_events.try_recv();
-        assert_eq!(
+        for access in ["auto", "read-only"] {
+            assert_eq!(
+                store
+                    .consume_mcp_code(&issued.code, access)
+                    .map(|g| g.access),
+                Err(McpCodeError::UnknownOrUsed),
+                "a stored peer-link code signed in at {access}"
+            );
+        }
+        assert!(
             store
-                .consume_mcp_code(&issued.code, "auto", true)
-                .ok()
-                .map(|grant| grant.access)
-                .as_deref(),
-            Some("auto")
+                .exchange(&issued.code, None, ClientInfo::default())
+                .is_err(),
+            "a stored peer-link code is not a device pairing code"
         );
-        assert!(events.try_recv().is_err(), "the spent code was announced");
-        // Spent means spent in a process that opens the file afresh too.
+        assert!(events.try_recv().is_err(), "a refusal was announced");
+        // Still stored for a process that opens the file afresh (nothing was rewritten).
         let reopened = AuthStore::open(dir.join("auth.json")).unwrap();
         assert!(
-            reopened
-                .consume_mcp_code(&issued.code, "auto", true)
-                .is_err(),
-            "a spent peer-link code came back from the file"
+            reopened.consume_mcp_code(&issued.code, "auto").is_err(),
+            "a stored peer-link code signed in after a reload"
         );
         assert_eq!(other.pairing_links().len(), 1);
         while let Ok(change) = other_events.try_recv() {
             assert!(
                 !matches!(&change, AccessChange::PairingLinkRemoved(id) if *id == issued.id),
-                "a reload announced the spent code"
+                "a reload announced the refused code"
             );
         }
         fs::remove_dir_all(dir).unwrap();
@@ -3572,10 +3580,12 @@ mod tests {
             })
             .unwrap();
         assert!(long.expires_at_ms <= now_ms() + PAIRING_CODE_TTL_MS);
-        let peer = store
-            .issue_peer_link_pairing("auto", None, Some(MAX_TTL_MS))
+        let long_approval = store
+            .seed_pairing_for_test(MCP_APPROVAL_SUBJECT_PREFIX, "auto", None, Some(MAX_TTL_MS))
             .unwrap();
-        let plain = store.issue_peer_link_pairing("auto", None, None).unwrap();
+        let plain = store
+            .seed_pairing_for_test(MCP_APPROVAL_SUBJECT_PREFIX, "auto", None, None)
+            .unwrap();
         let store = AuthStore::open(file).unwrap();
         let before = now_ms();
         let issued = store
@@ -3583,7 +3593,7 @@ mod tests {
             .unwrap();
         assert!(issued.principal.expires_at_ms >= before + MAX_TTL_MS);
         assert_eq!(
-            store.consume_mcp_code(&peer.code, "auto", true).unwrap(),
+            store.consume_mcp_code(&long_approval.code, "auto").unwrap(),
             McpGrant {
                 access: "auto".into(),
                 session_ttl_ms: MAX_TTL_MS
@@ -3591,7 +3601,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .consume_mcp_code(&plain.code, "auto", true)
+                .consume_mcp_code(&plain.code, "auto")
                 .unwrap()
                 .session_ttl_ms,
             MCP_CLIENT_SESSION_TTL_MS
