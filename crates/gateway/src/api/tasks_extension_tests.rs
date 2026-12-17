@@ -875,11 +875,17 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
             .collect();
         assert_eq!(orders.len(), 1);
         assert_eq!(orders[0].node, node);
+        let branch = db::instances::get(i64::try_from(instance).unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .branch
+            .expect("a task instance follows its task branch");
         assert_eq!(
             orders[0].params,
             json!({
                 "instance_id": instance, "candidate_commit": CANDIDATE,
-                "application": "/srv/workspace", "command": command,
+                "application": "/srv/workspace", "command": command, "branch": branch,
             })
         );
         assert_eq!(turns().len(), 1);
