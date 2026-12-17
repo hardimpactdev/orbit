@@ -41,6 +41,7 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use orbit_proto::ActionError;
 use serde_json::Value;
@@ -102,6 +103,12 @@ fn exclusive() -> MutexGuard<'static, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+// Match the Linux executor's phase receipts, rounded to tenths of a second.
+fn done(elapsed: Duration) -> Value {
+    let seconds = (elapsed.as_secs_f64() * 10.0).round() / 10.0;
+    serde_json::json!({"state": "done", "seconds": seconds})
+}
+
 /// Runs a macOS `instance.create` order. `run_as` is the `primary_user`'s uid under the root daemon. `model` admits the
 /// clone's AI forwarder identity and answers its model files; the caller revokes that identity when the create fails.
 ///
@@ -117,7 +124,9 @@ pub(crate) fn create(
     model: &dyn Fn(u64) -> Result<ModelFiles, String>,
     params: &Value,
 ) -> Result<Value, ActionError> {
+    let wait = Instant::now();
     let _exclusive = exclusive();
+    let lock_wait = wait.elapsed();
     let origin = git::MirrorOrigin::new(state_dir);
     let environment = |port: u16| {
         orbit_agent::conn_guest::environment(std::net::SocketAddrV4::new(
@@ -131,13 +140,15 @@ pub(crate) fn create(
         origin: &origin,
         owner: run_as,
     };
-    reserving(
+    let mut receipt = reserving(
         &SystemHost::new(run_as),
         &Ports::new(state_dir),
         routes,
         &services,
         params,
-    )
+    )?;
+    receipt["phases"]["lock_wait"] = done(lock_wait);
+    Ok(receipt)
 }
 
 /// The Instance IDs of the Orbit clones VMPal holds. A read-only list, so it does not wait for a running create.
@@ -157,14 +168,18 @@ pub(crate) fn destroy(
     routes: &Routes,
     params: &Value,
 ) -> Result<Value, ActionError> {
+    let wait = Instant::now();
     let _exclusive = exclusive();
-    releasing(
+    let lock_wait = wait.elapsed();
+    let mut receipt = releasing(
         &SystemHost::new(run_as),
         &Ports::new(state_dir),
         routes,
         &git::MirrorOrigin::new(state_dir),
         params,
-    )
+    )?;
+    receipt["phases"]["lock_wait"] = done(lock_wait);
+    Ok(receipt)
 }
 
 /// Rechecks every active private Conn route against live tunnel evidence and closes affected listeners and streams.
@@ -224,21 +239,26 @@ fn reserving(
             ),
         }
     };
+    let hold = Instant::now();
     let at = match endpoint(params).and_then(|at| hold_route(routes, instance, at).map(|()| at)) {
         Ok(at) => at,
         Err(error) => return Err(abandon(error)),
     };
+    let held = hold.elapsed();
     // The create checks that the forward answers the id the clone's server names inside the guest.
-    let created = lifecycle::create(host, services, params).map_err(abandon)?;
+    let mut created = lifecycle::create(host, services, params).map_err(abandon)?;
     let environment = created["conn"]["environment_id"]
         .as_str()
         .unwrap_or_default()
         .to_owned();
+    let route = Instant::now();
     let ready = routes
         .activate(instance)
         .and_then(|()| route::same_environment(at, &environment))
         .map_err(|e| format!("the advertised Conn endpoint {at} is not usable: {e}"))
         .and_then(|()| {
+            created["phases"]["route"] = done(held + route.elapsed());
+            let reserve = Instant::now();
             let reservation = Reservation {
                 port: at.port(),
                 listen: *at.ip(),
@@ -246,7 +266,9 @@ fn reserving(
             };
             ports
                 .reserve(instance, &reservation)
-                .map_err(|e| format!("cannot record the Conn forward port: {e}"))
+                .map_err(|e| format!("cannot record the Conn forward port: {e}"))?;
+            created["phases"]["reserve"] = done(reserve.elapsed());
+            Ok(())
         });
     match ready {
         Ok(()) => Ok(created),
@@ -306,6 +328,7 @@ fn releasing(
     origin: &dyn Origin,
     params: &Value,
 ) -> Result<Value, ActionError> {
+    let teardown = Instant::now();
     let instance = params["instance_id"].as_u64();
     if let Some(instance) = instance {
         // The mark comes first: once the route closes, nothing may publish the clone again.
@@ -318,9 +341,13 @@ fn releasing(
         })?;
         routes.close(instance);
     }
-    let removed = lifecycle::destroy(host, origin, params)?;
+    let teardown = teardown.elapsed();
+    let mut removed = lifecycle::destroy(host, origin, params)?;
     if let Some(instance) = instance {
+        removed["phases"]["teardown"] = done(teardown);
+        let release_start = Instant::now();
         release(ports, instance)?;
+        removed["phases"]["release"] = done(release_start.elapsed());
     }
     Ok(removed)
 }
@@ -460,6 +487,14 @@ mod tests {
 
     const HELD: &str = "34b47148-e42d-4eb9-ba80-136a207be51f";
 
+    #[test]
+    fn phases_match_linux_receipts_to_the_nearest_tenth() {
+        assert_eq!(
+            done(Duration::from_millis(1260)),
+            json!({"state": "done", "seconds": 1.3})
+        );
+    }
+
     fn order(listen: Ipv4Addr, port: u16) -> Value {
         order_for(7, listen, port)
     }
@@ -559,6 +594,9 @@ mod tests {
             "the endpoint forwards nothing while the clone is unverified"
         );
         assert_eq!(created["conn"]["environment_id"], "env-1");
+        for phase in ["clone", "route", "reserve"] {
+            assert_eq!(created["phases"][phase]["state"], "done");
+        }
         assert_eq!(
             mac.ports.reservation(7),
             Some(Reservation {
@@ -575,7 +613,10 @@ mod tests {
         assert_eq!(echo(&mut stream, b"turn one"), b"turn one");
         assert_eq!(echo(&mut stream, b"turn two"), b"turn two");
 
-        mac.destroy(7).unwrap();
+        let removed = mac.destroy(7).unwrap();
+        for phase in ["teardown", "delete", "mirror", "release"] {
+            assert_eq!(removed["phases"][phase]["state"], "done");
+        }
         assert!(ended(&mut stream), "teardown ends retained connections");
         assert!(refused(at), "teardown removes the listener");
         assert_eq!(mac.ports.get(7), None);
