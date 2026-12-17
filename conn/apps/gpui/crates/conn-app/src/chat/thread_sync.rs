@@ -225,7 +225,8 @@ impl ChatView {
         self.sync_question_panel(thread);
         self.sync_working_timer(cx);
         let sync_start = std::time::Instant::now();
-        let stats = self.sync_cache_entries(&thread.entries);
+        let displayed = thread.displayed_entries();
+        let stats = self.sync_cache_entries(&displayed);
         self.reconcile_queue_state(cx);
         if let Some((perf_thread, opened_at)) = &self.perf_open
             && perf_thread == &thread.thread_id
@@ -281,7 +282,8 @@ impl ChatView {
         {
             let position = self.reading_position();
             let prev_scroll = self.list_state.logical_scroll_top();
-            let stats = self.sync_cache_entries(&thread.entries);
+            let displayed = thread.displayed_entries();
+            let stats = self.sync_cache_entries(&displayed);
             self.apply_list_sync(false, grew, position, prev_scroll, &stats);
             cx.notify();
         }

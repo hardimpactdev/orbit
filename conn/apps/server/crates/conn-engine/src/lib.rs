@@ -54,6 +54,7 @@ mod html_cleanup;
 mod js_date;
 mod limit_recovery;
 mod link_requests;
+mod live_preview;
 mod membership;
 mod outbox;
 mod outline;

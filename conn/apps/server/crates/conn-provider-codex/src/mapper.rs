@@ -120,6 +120,7 @@ struct Buf {
     item: String,
     text: String,
     dirty: bool,
+    emitted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1261,6 +1262,7 @@ impl<E: Env> Mapper<E> {
                 item: item.to_owned(),
                 text: delta.to_owned(),
                 dirty: true,
+                emitted: false,
             }),
         }
     }
@@ -1309,6 +1311,7 @@ impl<E: Env> Mapper<E> {
             .filter(|b| b.dirty && (plans || b.kind != BufKind::Plan))
             .map(|b| {
                 b.dirty = false;
+                b.emitted = true;
                 (b.kind, b.turn.clone(), b.item.clone(), b.text.clone())
             })
             .collect();
@@ -1322,6 +1325,14 @@ impl<E: Env> Mapper<E> {
         self.bufs
             .iter()
             .any(|b| b.dirty && (plans || b.kind != BufKind::Plan))
+    }
+
+    /// True when any non-plan buffer has received its first delta and has never been flushed yet,
+    /// so token #1 emits immediately without waiting `FLUSH_INTERVAL`.
+    pub fn has_first_chunk(&self) -> bool {
+        self.bufs
+            .iter()
+            .any(|b| b.dirty && !b.emitted && b.kind != BufKind::Plan)
     }
 
     /// The coalescer's `complete`: the final text wins over buffered text.

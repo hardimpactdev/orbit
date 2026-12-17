@@ -1343,7 +1343,8 @@ pub(crate) fn build_thread_snapshot(
     meta: Option<&ThreadSnapshotMeta>,
     catalog: &conn_state::providers::ModelCatalog,
 ) -> FfiThreadSnapshot {
-    let window = &thread.entries;
+    let displayed = thread.displayed_entries();
+    let window = displayed.as_ref();
     let mut entries = Vec::with_capacity(window.len() + thread.turn_checkpoints.len());
     let mut emitted_checkpoints: HashSet<&str> = HashSet::new();
     let mut queued_count: u32 = 0;
@@ -1379,8 +1380,7 @@ pub(crate) fn build_thread_snapshot(
             TimelineEntry::User { .. } | TimelineEntry::QueuedUser { .. }
         ) && let Some(run_id) = effective_entry_run_id(thread, entry)
         {
-            let next_same_run = thread
-                .entries
+            let next_same_run = window
                 .get(idx + 1)
                 .filter(|next| !matches!(next, TimelineEntry::QueuedUser { .. }))
                 .and_then(|next| effective_entry_run_id(thread, next))

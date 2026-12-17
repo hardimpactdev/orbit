@@ -28,7 +28,7 @@ use crate::protocol::{RequestId, RpcError};
 
 pub(crate) const EVENT_CAPACITY: usize = 256;
 /// `ACP_TEXT_FLUSH_INTERVAL`.
-pub(crate) const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+pub(crate) const FLUSH_INTERVAL: Duration = Duration::from_millis(20);
 /// `ACP_SUBAGENT_TEXT_FLUSH_INTERVAL`: the server's paragraph throttle cadence.
 const SUBAGENT_FLUSH_INTERVAL: Duration = Duration::from_millis(400);
 /// `ACP_DEFERRED_FINALIZE_DEBOUNCE`.
@@ -62,8 +62,12 @@ const ECHO_SEPARATORS: [&str; 3] = ["", "\n", "\n\n"];
 
 /// The cap on the first prompt's wait for the profile's MCP servers (T3: 10 seconds).
 const PROFILE_MCP_WAIT: Duration = Duration::from_secs(10);
-/// How often that wait asks agy (T3: `Schedule.spaced("250 millis")`).
-const PROFILE_MCP_POLL: Duration = Duration::from_millis(250);
+/// How often that wait asks agy (tightened from 250 ms to 40 ms so ready servers unblock promptly).
+const PROFILE_MCP_POLL: Duration = Duration::from_millis(40);
+/// How long to retry finding the language-server port line in agy's log file when the
+/// lazy open reaches `start_turn` before agy flushes its startup log line.
+const PROFILE_MCP_PORT_WAIT: Duration = Duration::from_millis(500);
+const PROFILE_MCP_PORT_POLL: Duration = Duration::from_millis(25);
 
 /// A started agent: its stdin, its stdout events, and what stops it.
 pub(crate) struct Spawned {
@@ -184,6 +188,10 @@ pub(crate) struct Config {
     pub observer: Option<Observer>,
     /// What `/mcp` kept of each Conn MCP call, for results the agent drops.
     pub tool_results: Option<conn_provider::McpToolResults>,
+    /// When true, `open_with` runs `initialize` + `authenticate` only and defers `session/new`
+    /// to `ensure_thread`, so `resume_thread` activates the saved session directly without a
+    /// wasted `session/new` + model switch.
+    pub lazy_session_new: bool,
 }
 
 /// What the agent reported about the session's catalog (T3's `ConfigOptionsUpdated` and
@@ -1823,44 +1831,59 @@ impl Inner {
         let (Some(log), Some(profile)) = (log, self.config.profile.clone()) else {
             return Ok(());
         };
-        let (names, port) = tokio::task::spawn_blocking({
-            let log = log.clone();
-            move || {
-                let names = crate::antigravity::profile_mcp_servers(&profile);
-                let port = if names.is_empty() {
-                    None
-                } else {
-                    std::fs::read_to_string(&log)
-                        .ok()
-                        .and_then(|text| crate::antigravity::language_server_port(&text))
-                };
-                (names, port)
-            }
-        })
-        .await
-        .unwrap_or_default();
-        if let Some(port) = port {
-            let deadline = tokio::time::Instant::now() + PROFILE_MCP_WAIT;
-            let poll = async {
+        let names =
+            tokio::task::spawn_blocking(move || crate::antigravity::profile_mcp_servers(&profile))
+                .await
+                .unwrap_or_default();
+        if !names.is_empty() {
+            let port_deadline = tokio::time::Instant::now() + PROFILE_MCP_PORT_WAIT;
+            let find_port = async {
                 loop {
-                    let ready = tokio::time::timeout_at(
-                        deadline,
-                        crate::antigravity::profile_mcp_servers_ready(port, &names),
-                    )
+                    let log_path = log.clone();
+                    let found = tokio::task::spawn_blocking(move || {
+                        std::fs::read_to_string(&log_path)
+                            .ok()
+                            .and_then(|text| crate::antigravity::language_server_port(&text))
+                    })
                     .await
-                    .unwrap_or(true);
-                    if ready || tokio::time::Instant::now() >= deadline {
-                        return;
+                    .ok()
+                    .flatten();
+                    if found.is_some() || tokio::time::Instant::now() >= port_deadline {
+                        return found;
                     }
                     tokio::time::sleep_until(
-                        deadline.min(tokio::time::Instant::now() + PROFILE_MCP_POLL),
+                        port_deadline.min(tokio::time::Instant::now() + PROFILE_MCP_PORT_POLL),
                     )
                     .await;
                 }
             };
-            tokio::select! {
-                () = poll => {}
+            let port = tokio::select! {
+                port = find_port => port,
                 error = self.stopped(run_id) => return Err(error),
+            };
+            if let Some(port) = port {
+                let deadline = tokio::time::Instant::now() + PROFILE_MCP_WAIT;
+                let poll = async {
+                    loop {
+                        let ready = tokio::time::timeout_at(
+                            deadline,
+                            crate::antigravity::profile_mcp_servers_ready(port, &names),
+                        )
+                        .await
+                        .unwrap_or(true);
+                        if ready || tokio::time::Instant::now() >= deadline {
+                            return;
+                        }
+                        tokio::time::sleep_until(
+                            deadline.min(tokio::time::Instant::now() + PROFILE_MCP_POLL),
+                        )
+                        .await;
+                    }
+                };
+                tokio::select! {
+                    () = poll => {}
+                    error = self.stopped(run_id) => return Err(error),
+                }
             }
         }
         // Checked for this process; a newer process keeps its own pending check.
@@ -1969,6 +1992,17 @@ impl Inner {
         let initialize = self.send_initialize(connection).await?;
         step(conn_provider::CheckStep::Initialized);
         self.authenticate(connection, &initialize).await?;
+        if self.config.lazy_session_new {
+            {
+                let mut state = self.state.lock().await;
+                state.snapshot_enabled = supports_snapshots(&initialize);
+                state.initialize = initialize;
+            }
+            if let Some(failure) = connection.failure() {
+                return Err(failure.into());
+            }
+            return Ok(String::new());
+        }
         record(SessionNew::Sent);
         let setup = setup_call_authenticating(
             connection,
@@ -2382,6 +2416,18 @@ impl Inner {
             state.snapshot = Default::default();
             state.snapshot_needs_load = false;
             state.app_thread = Some(thread_id.to_owned());
+            let buffered = std::mem::take(&mut state.startup_updates);
+            for params in buffered
+                .iter()
+                .filter(|p| p["sessionId"] == session_id.as_str())
+            {
+                self.root_update(&mut state, params);
+            }
+            if let Some(observer) = &self.config.observer
+                && state.setup["configOptions"].is_array()
+            {
+                observer(CatalogUpdate::ConfigOptions(&state.setup["configOptions"]));
+            }
             std::mem::take(&mut state.detached_requests)
         };
         for (id, _) in cancelled_requests {
@@ -2390,6 +2436,10 @@ impl Inner {
                 .await;
         }
         self.drain_events(false).await;
+        let model = self.config.model.clone();
+        let effort = self.config.effort.clone();
+        self.configure(connection, &model, effort.as_deref(), &[])
+            .await?;
         Ok(session_id)
     }
 
@@ -5026,11 +5076,42 @@ impl Session for AcpSession {
     ) -> BoxFuture<'_, ProviderResult<ProviderThread>> {
         Box::pin(async move {
             let _transition = self.inner.activation.lock().await;
-            let mut state = self.inner.state.lock().await;
-            state.app_thread = Some(input.thread_id.as_str().to_owned());
-            let Some(session_id) = state.session_id.clone() else {
-                return Err(protocol_error("ACP runtime did not produce a session id"));
+            let (existing_id, lazy_ctx) = {
+                let mut state = self.inner.state.lock().await;
+                state.app_thread = Some(input.thread_id.as_str().to_owned());
+                if let Some(session_id) = state.session_id.clone() {
+                    (Some(session_id), None)
+                } else if self.inner.config.lazy_session_new {
+                    let connection = state
+                        .runtime
+                        .as_ref()
+                        .ok_or(ProviderError::SessionStopped)?
+                        .connection
+                        .clone();
+                    let initialize = state.initialize.clone();
+                    let generation = state.generation;
+                    (None, Some((connection, initialize, generation)))
+                } else {
+                    (None, None)
+                }
             };
+            let session_id = match (existing_id, lazy_ctx) {
+                (Some(id), _) => id,
+                (None, Some((connection, initialize, generation))) => {
+                    self.inner
+                        .create_session_on_connection(
+                            &connection,
+                            &initialize,
+                            generation,
+                            input.thread_id.as_str(),
+                        )
+                        .await?
+                }
+                (None, None) => {
+                    return Err(protocol_error("ACP runtime did not produce a session id"));
+                }
+            };
+            let mut state = self.inner.state.lock().await;
             let thread = state
                 .mapper
                 .make_provider_thread(input.thread_id.as_str(), &session_id);
@@ -5894,7 +5975,7 @@ mod spawn_tests {
 
     use super::*;
 
-    fn config() -> Config {
+    pub(super) fn config() -> Config {
         Config {
             flush_interval: None,
             finalize_debounce: FINALIZE_DEBOUNCE,
@@ -5919,6 +6000,7 @@ mod spawn_tests {
             skill_cli: None,
             observer: None,
             tool_results: None,
+            lazy_session_new: false,
         }
     }
 
@@ -7238,6 +7320,7 @@ mod drain_tests {
             default_model: None,
             observer: None,
             tool_results: None,
+            lazy_session_new: false,
         };
         let spawner: Spawner = Arc::new(|| unreachable!("spawner not called"));
         let mapper = Mapper::new(
@@ -7365,5 +7448,171 @@ mod drain_tests {
             inner.state.lock().await.events.is_none(),
             "drain_events(true) must clear state.events atomically when empty"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn lazy_open_resumes_directly_without_wasted_session_new() {
+        let mut cfg = super::spawn_tests::config();
+        cfg.flavor = &crate::antigravity::ANTIGRAVITY;
+        cfg.instance_id = "antigravity".into();
+        cfg.auth_method = Some("google".into());
+        cfg.lazy_session_new = true;
+
+        let script = crate::replay_agent::Script::new(
+            vec![
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                "result": {
+                    "protocolVersion": 2,
+                    "agentInfo": { "name": "antigravity", "version": "1.5.26" },
+                    "agentCapabilities": {
+                        "loadSession": true,
+                        "sessionCapabilities": { "resume": {} }
+                    },
+                    "authMethods": [{ "id": "google", "name": "Google", "type": "agent" }]
+                }}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/resume", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/resume",
+                    "result": { "sessionId": "saved-native-1", "configOptions": [] }}}),
+            ],
+            "/tmp",
+        );
+        let spawner: Spawner = Arc::new(move || {
+            let (writer, events) = crate::replay_agent::spawn(script.clone());
+            Ok(Spawned {
+                profile_mcp_log: None,
+                writer: writer.into(),
+                events,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+
+        let (tx, _rx) = mpsc::channel(32);
+        let (session, _) =
+            AcpSession::open_with(cfg, spawner, system_env(), tx, OpenControl::default())
+                .await
+                .expect("lazy open should succeed after initialize + authenticate");
+        assert!(
+            session.inner.state.lock().await.session_id.is_none(),
+            "lazy open must not eagerly create a throwaway session/new"
+        );
+
+        let provider_thread: ProviderThread = from_json(json!({
+            "id": "pt-1",
+            "appThreadId": "app-1",
+            "driver": "antigravity",
+            "providerInstanceId": "antigravity",
+            "providerSessionId": "s",
+            "ownerNodeId": null,
+            "status": "active",
+            "nativeThreadRef": { "driver": "antigravity", "nativeId": "saved-native-1", "strength": "strong" },
+            "nativeConversationHeadRef": null,
+            "firstRunOrdinal": 1,
+            "lastRunOrdinal": 1,
+            "handoffIds": [],
+            "forkedFrom": null,
+            "contextUsage": null,
+            "nativeMetadata": {},
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+        }))
+        .unwrap();
+
+        session
+            .resume_thread(ResumeThreadInput {
+                thread_id: Some("app-1".into()),
+                provider_thread,
+                model_selection: from_json(json!({
+                    "instanceId": "antigravity",
+                    "model": "gemini-4-neon"
+                }))
+                .unwrap(),
+                runtime_policy: from_json(json!({
+                    "runtimeMode": "full-access",
+                    "interactionMode": "default",
+                    "cwd": "/tmp"
+                }))
+                .unwrap(),
+            })
+            .await
+            .expect("resume_thread should invoke session/resume directly");
+
+        assert_eq!(
+            session.inner.state.lock().await.session_id.as_deref(),
+            Some("saved-native-1")
+        );
+        session.close().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn lazy_open_ensure_thread_creates_session_once() {
+        let mut cfg = super::spawn_tests::config();
+        cfg.flavor = &crate::antigravity::ANTIGRAVITY;
+        cfg.instance_id = "antigravity".into();
+        cfg.auth_method = Some("google".into());
+        cfg.lazy_session_new = true;
+
+        let script = crate::replay_agent::Script::new(
+            vec![
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "initialize", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "initialize",
+                "result": {
+                    "protocolVersion": 2,
+                    "agentInfo": { "name": "antigravity", "version": "1.5.26" },
+                    "authMethods": [{ "id": "google", "name": "Google", "type": "agent" }]
+                }}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "authenticate", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "authenticate", "result": {}}}),
+                json!({"type": "expect_outbound", "frame": {"kind": "request", "method": "session/new", "params": "<any>"}}),
+                json!({"type": "emit_inbound", "frame": {"kind": "response", "method": "session/new",
+                    "result": { "sessionId": "fresh-native-1", "configOptions": [] }}}),
+            ],
+            "/tmp",
+        );
+        let spawner: Spawner = Arc::new(move || {
+            let (writer, events) = crate::replay_agent::spawn(script.clone());
+            Ok(Spawned {
+                profile_mcp_log: None,
+                writer: writer.into(),
+                events,
+                stop: Box::new(|_| Box::pin(async {})),
+            })
+        });
+
+        let (tx, _rx) = mpsc::channel(32);
+        let (session, _) =
+            AcpSession::open_with(cfg, spawner, system_env(), tx, OpenControl::default())
+                .await
+                .expect("lazy open succeeds");
+
+        let pt = session
+            .ensure_thread(EnsureThreadInput {
+                thread_id: "app-2".into(),
+                existing_provider_thread: None,
+                model_selection: from_json(json!({
+                    "instanceId": "antigravity",
+                    "model": "gemini-4-neon"
+                }))
+                .unwrap(),
+                runtime_policy: from_json(json!({
+                    "runtimeMode": "full-access",
+                    "interactionMode": "default",
+                    "cwd": "/tmp"
+                }))
+                .unwrap(),
+                title: None,
+            })
+            .await
+            .expect("ensure_thread should create session/new lazily");
+
+        assert_eq!(
+            pt.native_thread_ref
+                .as_ref()
+                .and_then(|r| r.native_id.as_deref()),
+            Some("fresh-native-1")
+        );
+        session.close().await;
     }
 }

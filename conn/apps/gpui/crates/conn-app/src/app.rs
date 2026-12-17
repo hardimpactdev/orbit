@@ -1287,6 +1287,7 @@ fn thread_stream_item_kind(item: &conn_state::ThreadStreamItem) -> &'static str 
     match item {
         conn_state::ThreadStreamItem::Snapshot(_) => "snapshot",
         conn_state::ThreadStreamItem::Synchronized(_) => "synchronized",
+        conn_state::ThreadStreamItem::LivePreview(_) => "livePreview",
         conn_state::ThreadStreamItem::Event(_) | conn_state::ThreadStreamItem::Event2(_) => "event",
     }
 }

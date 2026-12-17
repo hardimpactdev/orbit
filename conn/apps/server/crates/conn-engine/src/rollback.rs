@@ -900,6 +900,7 @@ impl Inner {
         })
         .await
         .map_err(RollbackFailure::Failed)?;
+        self.live_preview.retire_thread(&request.thread_id);
         #[cfg(test)]
         {
             let pause = crate::lock(&self.worker_hooks).rollback_committed.take();
