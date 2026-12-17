@@ -10,12 +10,14 @@ sequenceDiagram
   %% lane D icon=database pill=records tone=purple
   %% lane I icon=server pill=core tone=amber
   %% lane H icon=workflow pill=macos tone=green
+  %% lane S icon=server pill=agent tone=indigo
   %% lane GH icon=cloud pill=external tone=teal
   participant C as HTTP / MCP<br/>API · MCP tools
   participant G as Gateway<br/>tasks extension
   participant D as Database<br/>task records
   participant I as Instance family<br/>clone admission · default deploy
   participant H as macOS host<br/>orbit-agent · VMPal
+  participant S as Task Instance<br/>orbit-agent relay · Conn Server
   participant GH as GitHub<br/>task pull request
   C->>G: task:start<br/>POST /api/v1/tasks/{task}/start
   %%> Request:
@@ -119,10 +121,37 @@ sequenceDiagram
               H-->>I: VM running · Conn Server reachable
               I-->>G: Operation succeeded
               G->>D: Apply the task model guard and mark running<br/>instance_id · running · started_at · slot kept
-              G->>G: Start the implementer agent<br/>Conn Server turn
-              G-->>C: Operation succeeded<br/>result.instance_id
-              %%> Result:
-              %%> - the slot stays held for the whole task, through its open pull request (see `task/publish-and-merge`); it returns only when the VM is destroyed
+              G->>S: Start the implementer agent<br/>launch the thread · queue the first prompt
+              %%> What it does:
+              %%> - the Gateway saves the implementer's pending turn with its `request_id` before it asks; `orbit-agent` on the task Instance's node then asks that Instance's Conn Server to launch the implementer's thread with the task's model and effort (`conn_thread_launch`) and queues the first prompt on it (`conn_thread_send`, mode `queue`), both with the turn's `request_id` as `clientRequestId`
+              %%> - the same steps start the first turn on a Linux runner below
+              alt Conn Server refuses the model or effort
+                S--xG: Launch or first send refused<br/>task_refusal · model_refused or effort_refused
+                %%> What it does:
+                %%> - the Conn Server alone decides which models and efforts it admits and writes the refusal text, fixed public wording with no user or provider content in it; its serialized MCP error keeps `code` and `message` for every client and adds an optional `task_refusal` object `{ "code", "message" }` that only a typed model or effort refusal sets, with `code` `model_refused` or `effort_refused`
+                %%> - a refused launch creates no thread and sends no prompt; a refused first send accepts no run, and its new thread can stay idle
+                %%> - `orbit-agent` relays the refusal as the coded error `tasks.model_refused` or `tasks.effort_refused` with the message unchanged, and the Gateway maps that exact code back to `model_refused` or `effort_refused`; each of them first checks that the code is exactly one of the two and that the message is one nonempty line of printable text of at most 512 UTF-8 bytes
+                G->>D: Mark the agent failed and flag turn_failed<br/>message: short code · space · refusal text · Instance and pending turn kept
+                %%> What it does:
+                %%> - the attention reason stays `turn_failed`; its message is the short code, one space and the refusal text unchanged, such as `model_refused ` followed by the text; the 512-byte bound applies to the text before the code is added
+                %%> - `task:show`, `task:list` and the `task.updated` live event return that same message in the existing attention fields; the task response gains no field
+                %%> - the task keeps its Instance, its VM slot, its reservation and its pending turn; `task:start` resends the same turn with the same `request_id`, as after any `turn_failed`
+                G--xC: Operation failed<br/>refusal code and message
+              else any other failure, or a refusal that fails a check
+                S--xG: Refused, unreadable or unanswered
+                %%> Errors:
+                %%> - the existing generic path: a refusal without `task_refusal` (the generic `invalid_request` code alone is not enough), an unknown `task_refusal` code, a missing, malformed, blank, multi-line, control-character or 513-byte message, any other Conn Server error, a Conn Server or `orbit-agent` that predates `task_refusal`, or an acknowledgement that never arrived
+                %%> - such a refusal is never truncated, never matched on its English text and never replaced by the original error; attention, live events and logs carry no prompt, credential, raw Conn Server answer or provider diagnostic
+                G->>D: Mark the agent failed and flag turn_failed<br/>generic message · Instance and pending turn kept
+                %%> What it does:
+                %%> - `task:start` resends the same turn with the same `request_id`; when the Conn Server had already accepted a prompt whose acknowledgement was lost, it answers with the recorded run and never delivers the prompt twice
+                G--xC: Operation failed<br/>refusal code and message
+              else Conn Server accepts the first prompt
+                S-->>G: Accepted<br/>thread_id · run_id
+                G-->>C: Operation succeeded<br/>result.instance_id
+                %%> Result:
+                %%> - the slot stays held for the whole task, through its open pull request (see `task/publish-and-merge`); it returns only when the VM is destroyed
+              end
             end
           end
         end
@@ -157,7 +186,7 @@ sequenceDiagram
             %%> What it does:
             %%> - a refusal of `instance.default_seed_in_flight` or `instance.task_capacity_reached` records the wait again; any other refusal or failure clears the request, flags `needs_attention` with reason `start_failed` and is not retried
             %%> - the resumed `tasks.provision` records the same result as a requested start: `waiting` when it parks again, `task_id` and `instance_id` once the copy is ready
-            %%> - when the copy is ready but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed`, not `start_failed`
+            %%> - when the copy is ready but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed`, not `start_failed`; a model or effort refusal from the Conn Server shows its code and text there as in a requested start
           end
         else every opted-in Linux node is full, offline or waiting on a ready replica
           I--xG: 429 instance.task_capacity_reached
@@ -184,8 +213,21 @@ sequenceDiagram
             G--xC: Operation failed<br/>tasks.instance_operation_failed
           else copy succeeds
             G->>D: Apply the task model guard and mark running<br/>instance_id · running · started_at · wait cleared
-            G->>G: Start the implementer agent<br/>Conn Server turn
-            G-->>C: Operation succeeded<br/>result.instance_id
+            G->>S: Start the implementer agent<br/>launch the thread · queue the first prompt
+            alt Conn Server refuses the model or effort
+              S--xG: Launch or first send refused<br/>task_refusal · model_refused or effort_refused
+              %%> What it does:
+              %%> - the same checks and relay as on a macOS runner above
+              G->>D: Mark the agent failed and flag turn_failed<br/>message: short code · space · refusal text · Instance and pending turn kept
+              G--xC: Operation failed<br/>refusal code and message
+            else any other failure, or a refusal that fails a check
+              S--xG: Refused, unreadable or unanswered
+              G->>D: Mark the agent failed and flag turn_failed<br/>generic message · Instance and pending turn kept
+              G--xC: Operation failed<br/>refusal code and message
+            else Conn Server accepts the first prompt
+              S-->>G: Accepted<br/>thread_id · run_id
+              G-->>C: Operation succeeded<br/>result.instance_id
+            end
           end
         else other refusal
           I--xG: 409 · 422 · 500
