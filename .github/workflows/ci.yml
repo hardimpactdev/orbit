@@ -1082,6 +1082,9 @@ jobs:
     name: Linux Station archive
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'station-linux') && needs.plan.outputs.proved != 'true'
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/station-linux-build.yml
     with:
       reproduce: true
