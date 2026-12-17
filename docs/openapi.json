@@ -30553,6 +30553,7 @@
               "check_failed",
               "publish_failed",
               "start_failed",
+              "wake_failed",
               "review_limit"
             ]
           },

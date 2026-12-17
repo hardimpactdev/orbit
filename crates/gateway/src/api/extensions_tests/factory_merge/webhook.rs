@@ -442,6 +442,10 @@ async fn factory_webhook_withdraws_queued_pr_and_waits_for_a_new_checked_reviewe
         accepted(&s, "issue_comment", &feedback, "scheduled").await;
         assert!(github.lock().unwrap().queued.is_empty());
         accepted(&s, "issue_comment", &feedback, "ignored").await;
+        // The round's turn goes out in its own Operation, after the delivery answered.
+        for op in operations("tasks.feedback_dispatch").await {
+            assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
+        }
         let work = subtasks(&s, task).await;
         assert_eq!(work.len(), 1);
         assert_eq!(work[0]["status"], "running");
@@ -527,4 +531,185 @@ async fn factory_webhook_accepts_only_actionable_feedback_from_trusted_accounts_
         assert!(work[1]["brief"].as_str().unwrap().contains("src/git.rs:12"));
         assert!(operations("tasks.pr_merge").await.is_empty());
     }).await;
+}
+
+/// [`feedback_node_order`], with a node that wakes a sleeping task instance.
+fn waking_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_WAKE => {
+            assert_eq!(params["conn"], true);
+            Ok(json!({"wake": "resumed", "restore": "complete", "automatic_sleep": true}))
+        }
+        _ => feedback_node_order(kind, params),
+    }
+}
+
+/// A node whose wake fails.
+fn failing_wake_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_WAKE => Err(ActionError::coded(
+            "conn.unready",
+            "conn-server.service did not start",
+        )),
+        _ => feedback_node_order(kind, params),
+    }
+}
+
+/// Delivers trusted feedback while the task instance sleeps and the node holds its wake, then drops the delivery, as
+/// GitHub does when a webhook outlasts its timeout. Answers once the held wake is released.
+async fn feedback_dropped_during_the_wake(
+    app: &Application,
+    github: &MockGitHub,
+) -> (TestState, i64) {
+    let s = state(app).await;
+    let (task, instance) = feedback_task(&s, github).await;
+    instances::set_power(instance, instances::power::ASLEEP, Utc::now())
+        .await
+        .unwrap();
+    let agent = s.bus.agent().unwrap();
+    agent.hold_kind(action::INSTANCE_WAKE);
+    let delivery = {
+        let s = s.clone();
+        tokio::spawn(async move {
+            let feedback = conversation(61, 91, &format!("/fix {REQUEST}"));
+            deliver(&s, "issue_comment", &feedback, true).await
+        })
+    };
+    agent.wait_for_held_receipt().await;
+    delivery.abort();
+    let _ = delivery.await;
+    s.bus.release_held();
+    (s, task)
+}
+
+/// Waits until the round's dispatch and the wake it asked for have ended, and the wake's end let go of the task.
+async fn round_settled(s: &TestState, task: i64) {
+    let host = s.app.resolve::<dyn Host>().await;
+    for kind in ["tasks.feedback_dispatch", "tasks.wake"] {
+        for _ in 0..200 {
+            if let Some(op) = operations(kind).await.first()
+                && host
+                    .wait_operation(op.id, Duration::from_secs(5))
+                    .await
+                    .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    drop(host.lock("tasks", &task.to_string()).await.unwrap());
+}
+
+/// The task's turns Conn accepted, once the round's work has ended.
+async fn turns_after_the_round(s: &TestState, task: i64) -> Vec<bus::fake::Run> {
+    round_settled(s, task).await;
+    s.bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .filter(|run| run.kind == rpc::kind::TASK_TURN)
+        .collect()
+}
+
+#[tokio::test]
+async fn feedback_whose_delivery_is_dropped_during_the_wake_still_sends_its_round_once() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), waking_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let (s, task) = feedback_dropped_during_the_wake(&app, &github).await;
+        let turns = turns_after_the_round(&s, task).await;
+        assert_eq!(turns.len(), 1, "{turns:?}");
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["attention"], Value::Null, "{shown}");
+        assert_eq!(shown["data"]["hub"]["power"], "awake", "{shown}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn feedback_whose_delivery_is_dropped_during_a_failed_wake_flags_wake_failed() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), failing_wake_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let (s, task) = feedback_dropped_during_the_wake(&app, &github).await;
+        assert!(turns_after_the_round(&s, task).await.is_empty());
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(
+            shown["data"]["attention"]["reason"], "wake_failed",
+            "{shown}"
+        );
+        let message = shown["data"]["attention"]["message"].as_str().unwrap();
+        assert!(message.contains("conn.unready"), "{message}");
+    })
+    .await;
+}
+
+/// A trusted `/fix` conversation comment `id` on pull request 61.
+fn fix_comment(id: u64, body: &str) -> Value {
+    let mut comment = conversation(61, 91, body);
+    comment["comment"]["id"] = json!(id);
+    comment["comment"]["html_url"] = json!(format!(
+        "https://github.com/{REPO}/pull/61#issuecomment-{id}"
+    ));
+    comment
+}
+
+#[tokio::test]
+async fn two_feedback_deliveries_during_a_wake_are_both_recorded_and_run_in_order() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), waking_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = feedback_task(&s, &github).await;
+        instances::set_power(instance, instances::power::ASLEEP, Utc::now())
+            .await
+            .unwrap();
+        let agent = s.bus.agent().unwrap();
+        agent.hold_kind(action::INSTANCE_WAKE);
+        // Like GitHub, each delivery gives up when the Gateway does not answer in time.
+        let patient = Duration::from_secs(3);
+        let first = fix_comment(70, &format!("/fix {REQUEST} First."));
+        let answered = tokio::time::timeout(patient, deliver(&s, "issue_comment", &first, true)).await;
+        assert_eq!(answered.expect("the first delivery was answered").0, StatusCode::ACCEPTED);
+        agent.wait_for_held_receipt().await;
+        // The node still wakes the task instance when the second comment arrives.
+        let second = fix_comment(71, &format!("/fix {REQUEST} Second."));
+        let answered = tokio::time::timeout(patient, deliver(&s, "issue_comment", &second, true)).await;
+        assert_eq!(answered.expect("the second delivery was answered").0, StatusCode::ACCEPTED);
+
+        s.bus.release_held();
+        round_settled(&s, task).await;
+        let work = subtasks(&s, task).await;
+        assert_eq!(work.len(), 2, "{work:?}");
+        assert!(work[0]["brief"].as_str().unwrap().contains("First."));
+        assert!(work[1]["brief"].as_str().unwrap().contains("Second."));
+        let prompts = || {
+            agent
+                .runs()
+                .into_iter()
+                .filter(|run| run.kind == rpc::kind::TASK_TURN)
+                .map(|run| run.params["prompt"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let sent = prompts();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("First."));
+
+        // The first round ends: its delivery passes the check and its reviewer approves; the second round goes out.
+        let receipt = json!({"candidate_commit": MOVED, "check_results": [], "verification_summary": "Fixed"});
+        observe(&s, instance, "implementer", receipt).await;
+        let check = operations("tasks.check").await.remove(0);
+        assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
+        observe(&s, instance, "reviewer", json!({
+            "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
+        })).await;
+        let work = subtasks(&s, task).await;
+        assert_eq!(work[0]["status"], "completed");
+        let sent = prompts();
+        assert_eq!(sent.len(), 3, "{sent:?}");
+        assert!(sent[2].contains("Second.") && !sent[2].contains("First."), "{}", sent[2]);
+    })
+    .await;
 }
