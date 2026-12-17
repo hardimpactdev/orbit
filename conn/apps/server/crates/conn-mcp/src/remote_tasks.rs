@@ -357,8 +357,7 @@ impl McpService {
         }
     }
 
-    /// One tool there for a follower. Tasks already running there keep following while the
-    /// beta is off (`readThread`, `waitForThread`, `interruptThread` skip `requireEnabled`).
+    /// One tool there for a follower (`readThread`, `waitForThread`, `interruptThread`).
     async fn there(
         &self,
         scope: &Scope,
@@ -369,7 +368,7 @@ impl McpService {
         let Some(peers) = self.links() else {
             return Err(PeerFailure {
                 code: "capability_denied".into(),
-                message: crate::peers::LINKED_ENVIRONMENTS_OFF.into(),
+                message: crate::peers::NO_LINKED_ENVIRONMENTS.into(),
             });
         };
         scope_request(&mut args, tool, &scope.namespace);
