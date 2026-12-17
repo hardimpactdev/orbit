@@ -54,6 +54,14 @@ impl State {
         self.enabled && self.pause.is_none()
     }
 
+    pub(super) fn can_auto_heal_fleet_pause(&self) -> bool {
+        self.enabled
+            && self
+                .pause
+                .as_ref()
+                .is_some_and(|pause| pause.reason == PauseReason::FleetRolloutFailed)
+    }
+
     pub fn status(self, release: &super::Service) -> Status {
         let current_sha = release
             .settings
@@ -255,6 +263,24 @@ async fn pause_fleet(sha: &str, error_code: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Clears a `fleet_rollout_failed` pause when a strictly newer verified green commit arrives on
+/// `main`. Enforces at the SQL layer that ONLY `fleet_rollout_failed` pauses can ever be cleared
+/// automatically — never `release_failed`, `rollback`, or `manual_deploy`.
+async fn clear_fleet_pause(expected_revision: i64) -> Result<bool> {
+    let updated = db::sql(
+        "UPDATE gateway_release_automation
+         SET pause = NULL, revision = revision + 1
+         WHERE id = 1
+           AND enabled = 1
+           AND revision = ?1
+           AND json_extract(pause, '$.reason') = 'fleet_rollout_failed'",
+    )?
+    .bind(expected_revision)
+    .update()
+    .await?;
+    Ok(updated > 0)
+}
+
 pub(crate) async fn settled(node: &str, record: &Record) -> Result<()> {
     if matches!(record.outcome, Outcome::SwitchedBack | Outcome::Failed) {
         pause(node, record, PauseReason::ReleaseFailed).await?;
@@ -351,9 +377,12 @@ pub(crate) async fn webhook(
         Event::Release { tag } => tag == BUILDS_TAG,
         _ => false,
     };
-    if matches && state().await?.running() {
-        polar_auto::polar_wake().notify_one();
-        station_auto::notify_webhook();
+    let current = state().await?;
+    if matches && (current.running() || current.can_auto_heal_fleet_pause()) {
+        if current.running() {
+            polar_auto::polar_wake().notify_one();
+            station_auto::notify_webhook();
+        }
         release.wake.notify_one();
         return Ok(true);
     }
@@ -1175,101 +1204,204 @@ where
     if let Some(work) = fleet::settle(&before.fleet).await? {
         return Ok(work);
     }
-    if !before.running() || records::active().await? {
+    if !before.enabled || records::active().await? {
         return Ok(Work::Idle);
     }
+    let fleet_pause = match &before.pause {
+        None => None,
+        Some(pause) if pause.reason == PauseReason::FleetRolloutFailed => Some(pause),
+        // Safety invariant: never auto-resume Gateway self-deploy failures, rollbacks, or manual
+        // deploys. Only `fleet_rollout_failed` may auto-heal on a strictly newer verified commit.
+        Some(_) => return Ok(Work::Idle),
+    };
     let deployed = current();
-    let gate = Gate {
+    let mut gate = Gate {
         revision: before.revision,
         sha: deployed.as_deref(),
         current: &current,
     };
     let Some(sha) = &deployed else {
-        db::transaction(async |_| {
-            if gate.open().await? {
-                save_tick(&Tick::new(TickResult::NotAdopted), None).await?;
-            }
-            Ok(())
-        })
-        .await?;
-        return Ok(Work::Idle);
-    };
-
-    // Finish a verified automatic handover before admitting another Gateway release.
-    let handover = before.fleet.gateway_changed(sha)
-        && records::verified(sha)
-            .await?
-            .is_some_and(|record| record.trigger == Trigger::Auto)
-        && db::list_nodes(None, i64::MAX as usize)
-            .await?
-            .iter()
-            .any(|node| fleet::eligible(gateway, node) && fleet::converges(node));
-    if !handover {
-        let inspection = inspect(sha.clone(), records::failed_commits().await?).await;
-        let work = db::transaction(async |_| {
-            if !gate.open().await? {
-                return Ok(Some(Work::Idle));
-            }
-            match inspection {
-                Ok(inspection) => {
-                    let mut check = Tick::new(TickResult::UpToDate);
-                    let mut work = None;
-                    if let Some(target) = inspection.green.filter(|target| target != sha) {
-                        check.sha = Some(target.clone());
-                        if let Some(node) = access::gateway_node(gateway).await? {
-                            let (op, record) = records::admit(
-                                &node,
-                                Admission {
-                                    commit: &target,
-                                    previous: sha,
-                                    trigger: Trigger::Auto,
-                                    restore_from: None,
-                                },
-                            )
-                            .await?;
-                            audit(
-                                "gateway:auto-release:deploy",
-                                &node,
-                                &record,
-                                202,
-                                json!({"sha": target}),
-                            )
-                            .await?;
-                            check.result = TickResult::Queued;
-                            check.record = Some(record.id);
-                            work = Some(Work::Gateway(op));
-                        } else {
-                            check.result = TickResult::NotAdopted;
-                            work = Some(Work::Idle);
-                        }
-                    }
-                    save_tick(&check, Some(&inspection.head)).await?;
-                    Ok(work)
-                }
-                Err(error) => {
-                    record_source_error(&error).await?;
-                    Ok(Some(Work::Idle))
-                }
-            }
-        })
-        .await?;
-        if let Some(work) = work {
-            return Ok(work);
-        }
-    }
-
-    let previous_agent = before.fleet.last_rolled_out_agent_sha.clone();
-    let agent_sha = match newer_agent(previous_agent.clone()).await {
-        Ok(newer) => newer.or(previous_agent),
-        Err(error) => {
+        if fleet_pause.is_none() {
             db::transaction(async |_| {
                 if gate.open().await? {
-                    record_source_error(&error).await?;
+                    save_tick(&Tick::new(TickResult::NotAdopted), None).await?;
                 }
                 Ok(())
             })
             .await?;
+        }
+        return Ok(Work::Idle);
+    };
+
+    let agent_sha = if let Some(pause) = fleet_pause {
+        let inspection = match inspect(sha.clone(), records::failed_commits().await?).await {
+            Ok(inspection) => inspection,
+            Err(error) => {
+                tracing::warn!(%error, "could not check main for a newer release while paused");
+                return Ok(Work::Idle);
+            }
+        };
+        if let Some(target) = inspection
+            .green
+            .filter(|target| target != sha && target != &pause.sha)
+        {
+            let work = db::transaction(async |_| {
+                if !gate.open().await? {
+                    return Ok(Some(Work::Idle));
+                }
+                let Some(node) = access::gateway_node(gateway).await? else {
+                    return Ok(Some(Work::Idle));
+                };
+                if !clear_fleet_pause(before.revision).await? {
+                    return Ok(Some(Work::Idle));
+                }
+                tracing::info!(
+                    paused_sha = %pause.sha,
+                    new_sha = %target,
+                    "auto-healing fleet_rollout_failed pause for newer verified green commit on main"
+                );
+                let (op, record) = records::admit(
+                    &node,
+                    Admission {
+                        commit: &target,
+                        previous: sha,
+                        trigger: Trigger::Auto,
+                        restore_from: None,
+                    },
+                )
+                .await?;
+                audit(
+                    "gateway:auto-release:deploy",
+                    &node,
+                    &record,
+                    202,
+                    json!({"sha": target}),
+                )
+                .await?;
+                let mut check = Tick::new(TickResult::Queued);
+                check.sha = Some(target);
+                check.record = Some(record.id);
+                save_tick(&check, Some(&inspection.head)).await?;
+                Ok(Some(Work::Gateway(op)))
+            })
+            .await?;
+            if let Some(work) = work {
+                return Ok(work);
+            }
+        }
+        let paused_agent_sha = before.fleet.latest_agent_sha();
+        let agent_baseline = paused_agent_sha
+            .map(str::to_owned)
+            .or_else(|| before.fleet.last_rolled_out_agent_sha.clone());
+        let newer = match newer_agent(agent_baseline).await {
+            Ok(newer) => newer.filter(|candidate| {
+                candidate != &pause.sha
+                    && Some(candidate.as_str()) != paused_agent_sha
+                    && Some(candidate.as_str()) != before.fleet.last_rolled_out_agent_sha.as_deref()
+            }),
+            Err(error) => {
+                tracing::warn!(%error, "could not check main for a newer agent release while paused");
+                return Ok(Work::Idle);
+            }
+        };
+        let Some(new_agent) = newer else {
             return Ok(Work::Idle);
+        };
+        let cleared = db::transaction(async |_| {
+            if !gate.open().await? {
+                return Ok(false);
+            }
+            clear_fleet_pause(before.revision).await
+        })
+        .await?;
+        if !cleared {
+            return Ok(Work::Idle);
+        }
+        tracing::info!(
+            paused_sha = %pause.sha,
+            paused_agent_sha = ?paused_agent_sha,
+            new_agent_sha = %new_agent,
+            "auto-healing fleet_rollout_failed pause for newer verified green agent commit on main"
+        );
+        gate.revision = before.revision + 1;
+        Some(new_agent)
+    } else {
+        // Finish a verified automatic handover before admitting another Gateway release.
+        let handover = before.fleet.gateway_changed(sha)
+            && records::verified(sha)
+                .await?
+                .is_some_and(|record| record.trigger == Trigger::Auto)
+            && db::list_nodes(None, i64::MAX as usize)
+                .await?
+                .iter()
+                .any(|node| fleet::eligible(gateway, node) && fleet::converges(node));
+        if !handover {
+            let inspection = inspect(sha.clone(), records::failed_commits().await?).await;
+            let work = db::transaction(async |_| {
+                if !gate.open().await? {
+                    return Ok(Some(Work::Idle));
+                }
+                match inspection {
+                    Ok(inspection) => {
+                        let mut check = Tick::new(TickResult::UpToDate);
+                        let mut work = None;
+                        if let Some(target) = inspection.green.filter(|target| target != sha) {
+                            check.sha = Some(target.clone());
+                            if let Some(node) = access::gateway_node(gateway).await? {
+                                let (op, record) = records::admit(
+                                    &node,
+                                    Admission {
+                                        commit: &target,
+                                        previous: sha,
+                                        trigger: Trigger::Auto,
+                                        restore_from: None,
+                                    },
+                                )
+                                .await?;
+                                audit(
+                                    "gateway:auto-release:deploy",
+                                    &node,
+                                    &record,
+                                    202,
+                                    json!({"sha": target}),
+                                )
+                                .await?;
+                                check.result = TickResult::Queued;
+                                check.record = Some(record.id);
+                                work = Some(Work::Gateway(op));
+                            } else {
+                                check.result = TickResult::NotAdopted;
+                                work = Some(Work::Idle);
+                            }
+                        }
+                        save_tick(&check, Some(&inspection.head)).await?;
+                        Ok(work)
+                    }
+                    Err(error) => {
+                        record_source_error(&error).await?;
+                        Ok(Some(Work::Idle))
+                    }
+                }
+            })
+            .await?;
+            if let Some(work) = work {
+                return Ok(work);
+            }
+        }
+
+        let previous_agent = before.fleet.last_rolled_out_agent_sha.clone();
+        match newer_agent(previous_agent.clone()).await {
+            Ok(newer) => newer.or(previous_agent),
+            Err(error) => {
+                db::transaction(async |_| {
+                    if gate.open().await? {
+                        record_source_error(&error).await?;
+                    }
+                    Ok(())
+                })
+                .await?;
+                return Ok(Work::Idle);
+            }
         }
     };
     let rollout = fleet::roll_out(
@@ -1692,6 +1824,133 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(work, Work::WaitForMacosSigning));
+        assert!(!is_paused().await.unwrap());
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn gateway_rollback_release_failed_and_manual_pauses_are_never_auto_cleared_by_newer_commit(
+        app: Application,
+    ) {
+        record_serving().await;
+        let gateway = crate::api::tests::state(&app).await;
+        let release = super::super::service().await.unwrap();
+        change(Change::Enable).await.unwrap();
+        let signal = GitHubWebhookSignal {
+            repository: "hardimpactdev/orbit".into(),
+            event: GitHubWebhookEvent::CheckSuite {
+                branch: Some(BRANCH.into()),
+                sha: HEAD.into(),
+                conclusion: "success".into(),
+            },
+        };
+
+        for reason in [
+            PauseReason::Rollback,
+            PauseReason::ReleaseFailed,
+            PauseReason::ManualDeploy,
+        ] {
+            let (op, record) = db::transaction(async |_| {
+                records::admit(
+                    SERVING_NODE,
+                    Admission {
+                        commit: CURRENT,
+                        trigger: Trigger::Deploy,
+                        previous: CURRENT,
+                        restore_from: None,
+                    },
+                )
+                .await
+            })
+            .await
+            .unwrap();
+            db::transaction(async |_| {
+                let res = super::super::ResultRecord::verified("/test/backup".into());
+                records::finish(op.id, &res, Utc::now()).await?;
+                pause(SERVING_NODE, &record, reason).await
+            })
+            .await
+            .unwrap();
+
+            assert_eq!(state().await.unwrap().pause.unwrap().reason, reason);
+            // Webhooks must NOT wake automation while paused for non-fleet reasons.
+            assert!(
+                !webhook(&release, &signal).await.unwrap(),
+                "{reason:?} pause must not be woken by webhook"
+            );
+            // Even when a strictly newer green commit exists on main, tick MUST stay Idle and
+            // MUST NOT clear the pause (never even calling inspect/newer_agent).
+            let work = tick(
+                &gateway,
+                || Some(CURRENT.into()),
+                async |_, _| panic!("inspect must not run while paused for {reason:?}"),
+                async |_| panic!("newer_agent must not run while paused for {reason:?}"),
+                async |_, _| panic!("resolve_pin must not run while paused for {reason:?}"),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(work, Work::Idle), "{reason:?}");
+            assert_eq!(
+                state().await.unwrap().pause.unwrap().reason,
+                reason,
+                "{reason:?} pause must never be auto-cleared"
+            );
+
+            // Even calling clear_fleet_pause directly MUST refuse non-fleet pauses at the SQL layer.
+            let rev = state().await.unwrap().revision;
+            assert!(
+                !clear_fleet_pause(rev).await.unwrap(),
+                "SQL guard must refuse clearing {reason:?}"
+            );
+            assert_eq!(state().await.unwrap().pause.unwrap().reason, reason);
+
+            change(Change::Resume).await.unwrap();
+        }
+
+        // Contrast: a `fleet_rollout_failed` pause when enabled DOES wake on a green main webhook
+        // and auto-heals when a strictly newer verified green commit arrives.
+        db::transaction(async |_| pause_fleet(CURRENT, Some("role.converge_failed")).await)
+            .await
+            .unwrap();
+        assert!(
+            webhook(&release, &signal).await.unwrap(),
+            "fleet_rollout_failed pause must wake on green main webhook to check for newer commit"
+        );
+        // Same commit stays paused.
+        let work = tick(
+            &gateway,
+            || Some(CURRENT.into()),
+            async |_, _| {
+                Ok(Inspection {
+                    head: CURRENT.into(),
+                    green: Some(CURRENT.into()),
+                })
+            },
+            async |_| Ok(None),
+            async |_, _| panic!("unexpected pin lookup"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(work, Work::Idle));
+        assert_eq!(
+            state().await.unwrap().pause.unwrap().reason,
+            PauseReason::FleetRolloutFailed
+        );
+        // Strictly newer green commit clears the pause and admits the Gateway release.
+        let work = tick(
+            &gateway,
+            || Some(CURRENT.into()),
+            async |_, _| {
+                Ok(Inspection {
+                    head: HEAD.into(),
+                    green: Some(GREEN.into()),
+                })
+            },
+            async |_| panic!("newer gateway commit already admitted"),
+            async |_, _| panic!("unexpected pin lookup"),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(work, Work::Gateway(_)));
         assert!(!is_paused().await.unwrap());
     }
 }
