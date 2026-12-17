@@ -1,0 +1,375 @@
+import { decode, esc } from './renderer.ts';
+import { DEFAULT_FLOWCHART_LIMITS, parseFlowchart } from './flowchart-parser.ts';
+import { buildSafeEdgePath, createLayoutBudget } from './flowchart-routing.ts';
+import { layoutFlowchart } from './flowchart-layout.ts';
+import { fmt, renderNodeShape, renderOrbitIconChip, toneVar } from './flowchart-shapes.ts';
+import type { LayoutBudget, RoutingObstacle } from './flowchart-routing.ts';
+import type { CanvasStyle, EdgeHead, EdgeRoutingStyle, FlowchartLimits, FlowchartRenderOptions, FormattedLine, LayoutEdge, LayoutNode, LayoutSubgraph, NodeElevationStyle, OutcomeLabelStyle, Point, RenderedFlowchart } from './flowchart-types.ts';
+
+let patternCounter = 0;
+
+function escAttr(s: string): string {
+  return esc(s).replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+function renderFormattedLine(spans: FormattedLine, baseBold: boolean): string {
+  if (spans.length === 1 && !spans[0]!.italic && spans[0]!.bold === baseBold) {
+    return esc(decode(spans[0]!.text));
+  }
+  return spans
+    .map((sp) => {
+      const content = esc(decode(sp.text));
+      const needsBold = sp.bold && !baseBold;
+      if (needsBold && sp.italic) return `<tspan class="fc-md-bi">${content}</tspan>`;
+      if (needsBold) return `<tspan class="fc-md-b">${content}</tspan>`;
+      if (sp.italic) return `<tspan class="fc-md-i">${content}</tspan>`;
+      return content;
+    })
+    .join('');
+}
+
+function renderNodeText(ln: LayoutNode): string {
+  const { x, y, width: w, height: h, lines, formattedLines, node, decisionKind, textBox } = ln;
+  const inlineIcon = node.shape === 'icon' && node.media?.icon ? undefined : node.media?.inlineIcon;
+  if (lines.length === 0 && !inlineIcon) return '';
+  const lineH = 17.5;
+  const textCy = textBox ? textBox.y + textBox.height / 2 : y + h / 2;
+
+  if (lines.length === 0 && inlineIcon) {
+    const iconX = textBox ? textBox.x + textBox.width / 2 : x + w / 2;
+    return renderOrbitIconChip(inlineIcon, iconX, textCy);
+  }
+
+  let iconSvg = '';
+  let textX = textBox ? textBox.x + textBox.width / 2 : x + w / 2;
+  if (inlineIcon && textBox) {
+    iconSvg = renderOrbitIconChip(inlineIcon, textBox.x + 14, textCy);
+    textX = textBox.x + 36 + (textBox.width - 36) / 2;
+  }
+
+  const totalH = lines.length * lineH;
+  const startY = textCy - totalH / 2 + 13;
+  const baseBold = decisionKind !== null || node.shape === 'stadium';
+  const cls = baseBold ? 'fc-lbl fc-lbl-strong' : 'fc-lbl';
+
+  const textSvg = lines
+    .map((line, idx) => {
+      const fl = formattedLines[idx];
+      const inner = fl ? renderFormattedLine(fl, baseBold) : esc(decode(line));
+      return `<text class="${cls}" x="${fmt(textX)}" y="${fmt(startY + idx * lineH)}" text-anchor="middle">${inner}</text>`;
+    })
+    .join('');
+
+  return iconSvg + textSvg;
+}
+
+function renderSubgraph(ls: LayoutSubgraph): string {
+  const { x, y, width: w, height: h, titleLines, titleFormattedLines, depth, subgraph, collapsed, collapsedCount } = ls;
+  if (collapsed) {
+    const badgeText = collapsedCount > 0 ? `+ ${collapsedCount}` : '+';
+    const badgeW = Math.max(24, Math.ceil(badgeText.length * 6.5 + 14));
+    const badgeH = 20;
+    const badgeX = x + w - 14 - badgeW;
+    const badgeY = y + h / 2 - badgeH / 2;
+    const lineH = 17.5;
+    const linesToDraw = titleLines.length > 0 ? titleLines : [subgraph.title || subgraph.id];
+    const totalH = linesToDraw.length * lineH;
+    const startY = y + h / 2 - totalH / 2 + 13;
+
+    const parts: string[] = [
+      `<g class="fc-subgraph fc-subgraph-collapsed" data-subgraph="${escAttr(subgraph.id)}" data-collapsed="true">`,
+      `<rect class="fc-shape fc-sg-collapsed" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="10"/>`,
+      `<rect class="fc-sg-badge" x="${fmt(badgeX)}" y="${fmt(badgeY)}" width="${fmt(badgeW)}" height="${badgeH}" rx="10"/>`,
+      `<text class="fc-sg-badge-text" x="${fmt(badgeX + badgeW / 2)}" y="${fmt(badgeY + 13.5)}" text-anchor="middle">${esc(badgeText)}</text>`,
+    ];
+    linesToDraw.forEach((line, i) => {
+      const fl = titleFormattedLines[i];
+      const inner = fl ? renderFormattedLine(fl, true) : esc(decode(line));
+      parts.push(
+        `<text class="fc-lbl fc-lbl-strong fc-sg-collapsed-title" x="${fmt(x + 16)}" y="${fmt(startY + i * lineH)}">${inner}</text>`
+      );
+    });
+    parts.push('</g>');
+    return parts.join('');
+  }
+
+  const cls = depth > 1 ? 'fc-sg fc-sg-nested' : 'fc-sg';
+  const parts: string[] = [
+    `<g class="fc-subgraph" data-subgraph="${escAttr(subgraph.id)}">`,
+    `<rect class="${cls}" x="${fmt(x)}" y="${fmt(y)}" width="${fmt(w)}" height="${fmt(h)}" rx="10"/>`,
+  ];
+  if (titleLines.length > 0) {
+    titleLines.forEach((line, i) => {
+      const fl = titleFormattedLines[i];
+      const inner = fl ? renderFormattedLine(fl, true) : esc(decode(line));
+      parts.push(
+        `<text class="fc-sg-title" x="${fmt(x + 14)}" y="${fmt(y + 21 + i * 15)}">${inner}</text>`
+      );
+    });
+  }
+  parts.push('</g>');
+  return parts.join('');
+}
+
+function trimEndpoint(a: Point, b: Point, trim: number): Point {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len <= trim + 1) return a;
+  return { x: b.x - (dx / len) * trim, y: b.y - (dy / len) * trim };
+}
+
+function renderEdgeHead(head: EdgeHead, tip: Point, from: Point, color: string): string {
+  if (head === 'none') return '';
+  const dx = tip.x - from.x;
+  const dy = tip.y - from.y;
+  const len = Math.hypot(dx, dy);
+  const ux = len > 1e-4 ? dx / len : 0;
+  const uy = len > 1e-4 ? dy / len : 1;
+  const px = -uy;
+  const py = ux;
+
+  if (head === 'arrow') {
+    const back = 9;
+    const half = 5;
+    const p1 = { x: tip.x - ux * back + px * half, y: tip.y - uy * back + py * half };
+    const p2 = { x: tip.x - ux * back - px * half, y: tip.y - uy * back - py * half };
+    return `<polygon class="fc-head-arrow" points="${fmt(tip.x)},${fmt(tip.y)} ${fmt(p1.x)},${fmt(p1.y)} ${fmt(p2.x)},${fmt(p2.y)}" style="fill:${color}"/>`;
+  }
+
+  if (head === 'circle') {
+    const cx = tip.x - ux * 4.5;
+    const cy = tip.y - uy * 4.5;
+    return `<circle class="fc-head-circle" cx="${fmt(cx)}" cy="${fmt(cy)}" r="4" style="stroke:${color}"/>`;
+  }
+
+  // cross (9x9 matching sequence diagram's failed arrow)
+  const cx = tip.x - ux * 6.5;
+  const cy = tip.y - uy * 6.5;
+  const r = 4.5;
+  return `<path class="fc-head-cross" d="M${fmt(cx - r)},${fmt(cy - r)} L${fmt(cx + r)},${fmt(cy + r)} M${fmt(cx + r)},${fmt(cy - r)} L${fmt(cx - r)},${fmt(cy + r)}" style="stroke:${color}"/>`;
+}
+
+function renderEdge(
+  re: LayoutEdge,
+  edgeStyle: EdgeRoutingStyle,
+  canvasMode: CanvasStyle,
+  outcomeLabelStyle: OutcomeLabelStyle,
+  obstacles: readonly RoutingObstacle[],
+  budget: LayoutBudget
+): { pathSvg: string; labelSvg: string } {
+  const { edge, points, tone } = re;
+  if (edge.lineStyle === 'invisible' || points.length < 2) {
+    return { pathSvg: '', labelSvg: '' };
+  }
+
+  const strokeColor = tone ? toneVar(tone) : 'var(--muted)';
+  const headTrim = (h: EdgeHead): number => (h === 'arrow' ? 7 : h === 'circle' ? 8 : h === 'cross' ? 6 : 0);
+
+  const drawPts = points.map((p) => ({ ...p }));
+  const startTrim = headTrim(edge.startHead);
+  const endTrim = headTrim(edge.endHead);
+  if (startTrim > 0 && drawPts.length >= 2) {
+    drawPts[0] = trimEndpoint(drawPts[1]!, drawPts[0]!, startTrim);
+  }
+  if (endTrim > 0 && drawPts.length >= 2) {
+    const lastIdx = drawPts.length - 1;
+    drawPts[lastIdx] = trimEndpoint(drawPts[lastIdx - 1]!, drawPts[lastIdx]!, endTrim);
+  }
+
+  const effectiveRouting: EdgeRoutingStyle = re.routing ?? edgeStyle;
+  const d = buildSafeEdgePath(
+    drawPts,
+    effectiveRouting,
+    obstacles,
+    edge.from,
+    edge.fromIsSubgraph,
+    edge.to,
+    edge.toIsSubgraph,
+    budget
+  );
+  const cls =
+    'fc-edge' +
+    (edge.lineStyle === 'dotted' ? ' fc-dotted' : '') +
+    (edge.lineStyle === 'thick' ? ' fc-thick' : '');
+  const idAttr = edge.id ? ` data-edge-id="${escAttr(edge.id)}"` : '';
+
+  const pathParts: string[] = [
+    `<g class="fc-edge-group" data-edge="${edge.index}"${idAttr} data-routing="${effectiveRouting}">`,
+    `<path class="${cls}" d="${d}" style="stroke:${strokeColor}"/>`,
+  ];
+
+  if (edge.startHead !== 'none') {
+    pathParts.push(renderEdgeHead(edge.startHead, points[0]!, points[1]!, strokeColor));
+  }
+  if (edge.endHead !== 'none') {
+    pathParts.push(
+      renderEdgeHead(edge.endHead, points[points.length - 1]!, points[points.length - 2]!, strokeColor)
+    );
+  }
+  pathParts.push('</g>');
+
+  let labelSvg = '';
+  if (re.label) {
+    const { x, y, width: lw, height: lh, lines, formattedLines, step } = re.label;
+    const isSolid = tone !== null && outcomeLabelStyle === 'solid';
+    const pillBg = isSolid ? toneVar(tone) : canvasMode === 'transparent' ? 'var(--card)' : 'var(--canvas)';
+    const borderCol = isSolid
+      ? toneVar(tone)
+      : tone
+        ? `color-mix(in srgb,${toneVar(tone)} 55%,transparent)`
+        : 'color-mix(in srgb,var(--border) 82%,transparent)';
+    const pillCls = isSolid ? 'fc-epill fc-epill-solid' : 'fc-epill';
+    const lblCls = isSolid ? 'fc-elbl fc-elbl-solid' : 'fc-elbl';
+    const lblStyle = isSolid ? '' : ` style="fill:${tone ? toneVar(tone) : 'var(--muted)'}"`;
+    const lineH = 14.5;
+    const rx = lines.length > 1 ? 8 : lh / 2;
+
+    const lParts: string[] = [
+      `<g class="fc-elbl-group" data-edge="${edge.index}"${idAttr}${tone ? ` data-tone="${tone}"` : ''}${step !== null ? ` data-step="${step}"` : ''}>`,
+      `<rect class="${pillCls}" x="${fmt(x - lw / 2)}" y="${fmt(y - lh / 2)}" width="${fmt(lw)}" height="${fmt(lh)}" rx="${fmt(rx)}" style="fill:${pillBg};stroke:${borderCol}"/>`,
+    ];
+
+    if (lines.length === 0 && step !== null) {
+      lParts.push(
+        `<text class="${lblCls} fc-step-num" x="${fmt(x)}" y="${fmt(y + 3.8)}" text-anchor="middle"${lblStyle}>${step}</text>`
+      );
+    } else {
+      let textX = x;
+      if (step !== null) {
+        const badgeCx = x - lw / 2 + 10.5;
+        const badgeFill = isSolid
+          ? 'color-mix(in srgb,var(--fc-solid-ink) 20%,transparent)'
+          : 'color-mix(in srgb,var(--lane) 90%,var(--card))';
+        const badgeStroke = isSolid ? 'var(--fc-solid-ink)' : borderCol;
+        lParts.push(
+          `<circle class="fc-step-badge" cx="${fmt(badgeCx)}" cy="${fmt(y)}" r="7" style="fill:${badgeFill};stroke:${badgeStroke}"/>`,
+          `<text class="${lblCls} fc-step-num" x="${fmt(badgeCx)}" y="${fmt(y + 3.2)}" text-anchor="middle"${lblStyle}>${step}</text>`
+        );
+        textX = x + 8;
+      }
+      const textStartY = lines.length === 1 ? y + 3.8 : y - (lines.length * lineH) / 2 + 11;
+      lines.forEach((line, idx) => {
+        const fl = formattedLines[idx];
+        const inner = fl ? renderFormattedLine(fl, true) : esc(decode(line));
+        lParts.push(
+          `<text class="${lblCls}" x="${fmt(textX)}" y="${fmt(textStartY + idx * lineH)}" text-anchor="middle"${lblStyle}>${inner}</text>`
+        );
+      });
+    }
+    lParts.push('</g>');
+    labelSvg = lParts.join('');
+  }
+
+  return { pathSvg: pathParts.join(''), labelSvg };
+}
+
+/**
+ * Parse, lay out, and render a Mermaid flowchart to inline SVG.
+ * Thrown Error messages are plain text and may echo untrusted source text
+ * verbatim; callers must insert them as text (never as HTML).
+ */
+export function renderFlowchartSvg(
+  source: string,
+  options?: FlowchartRenderOptions
+): RenderedFlowchart {
+  const edgeStyle: EdgeRoutingStyle = options?.edgeStyle ?? 'orthogonal';
+  const canvasMode: CanvasStyle = options?.canvasMode ?? 'grid';
+  const nodeStyle: NodeElevationStyle = options?.nodeStyle ?? 'elevated';
+  const outcomeLabelStyle: OutcomeLabelStyle = options?.outcomeLabelStyle ?? 'solid';
+
+  const limits: Partial<FlowchartLimits> = {};
+  if (options?.maxBytes !== undefined) limits.maxBytes = options.maxBytes;
+  if (options?.maxLines !== undefined) limits.maxLines = options.maxLines;
+  if (options?.maxLineLength !== undefined) limits.maxLineLength = options.maxLineLength;
+  if (options?.maxNodes !== undefined) limits.maxNodes = options.maxNodes;
+  if (options?.maxEdges !== undefined) limits.maxEdges = options.maxEdges;
+  if (options?.maxSubgraphs !== undefined) limits.maxSubgraphs = options.maxSubgraphs;
+  if (options?.maxSubgraphDepth !== undefined) limits.maxSubgraphDepth = options.maxSubgraphDepth;
+  if (options?.maxLabelLength !== undefined) limits.maxLabelLength = options.maxLabelLength;
+
+  const parsed = parseFlowchart(source, limits);
+  const budget = createLayoutBudget(options?.maxLayoutWork ?? DEFAULT_FLOWCHART_LIMITS.maxLayoutWork);
+  const laid = layoutFlowchart(parsed, options, budget);
+
+  const patId = `fc-dots-${++patternCounter}`;
+  const out: string[] = [];
+
+  if (canvasMode === 'grid') {
+    out.push(
+      `<rect class="canvas" width="${laid.width}" height="${laid.height}" rx="14"/>`,
+      `<rect width="${laid.width}" height="${laid.height}" rx="14" fill="url(#${patId})"/>`
+    );
+  }
+
+  // Optional chart title from YAML front matter / init directive
+  if (laid.titleLines.length > 0) {
+    const titleParts = laid.titleLines.map(
+      (line, idx) =>
+        `<text class="fc-chart-title" x="${fmt(laid.width / 2)}" y="${fmt(laid.titleY + idx * 21)}" text-anchor="middle">${esc(decode(line))}</text>`
+    );
+    out.push(`<g class="fc-title-group">${titleParts.join('')}</g>`);
+  }
+
+  // Layer 1: Open subgraph frames
+  for (const ls of laid.subgraphs) {
+    if (!ls.collapsed) out.push(renderSubgraph(ls));
+  }
+
+  // Layer 2: Edge paths & arrowheads (below nodes so arrowheads kiss node borders cleanly)
+  const renderObstacles: RoutingObstacle[] = [
+    ...laid.nodes.map((ln) => ({
+      id: ln.node.id,
+      isSg: false,
+      box: { x: ln.x, y: ln.y, width: ln.width, height: ln.height },
+    })),
+    ...laid.subgraphs
+      .filter((ls) => ls.collapsed)
+      .map((ls) => ({
+        id: ls.subgraph.id,
+        isSg: true,
+        box: { x: ls.x, y: ls.y, width: ls.width, height: ls.height },
+      })),
+  ];
+  const edgeLabels: string[] = [];
+  for (const re of laid.edges) {
+    const { pathSvg, labelSvg } = renderEdge(re, edgeStyle, canvasMode, outcomeLabelStyle, renderObstacles, budget);
+    if (pathSvg) out.push(pathSvg);
+    if (labelSvg) edgeLabels.push(labelSvg);
+  }
+
+  // Layer 3: Nodes and collapsed subgraph boxes
+  for (const ls of laid.subgraphs) {
+    if (ls.collapsed) out.push(renderSubgraph(ls));
+  }
+  for (const ln of laid.nodes) {
+    out.push(
+      `<g class="fc-node" data-node="${escAttr(ln.node.id)}">${renderNodeShape(ln)}${renderNodeText(ln)}</g>`
+    );
+  }
+
+  // Layer 4: Edge label pills on top of edges
+  for (const lbl of edgeLabels) {
+    out.push(lbl);
+  }
+
+  const defs =
+    canvasMode === 'grid'
+      ? `<defs><pattern id="${patId}" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1.5" cy="1.5" r="1" class="dot"/></pattern></defs>`
+      : '';
+
+  const rootCls = `fc-svg${nodeStyle === 'flat' ? ' fc-flat' : ''}${canvasMode === 'transparent' ? ' fc-transparent' : ''}`;
+  const ariaLabel = laid.title ? `Flowchart: ${escAttr(laid.title)}` : 'Flowchart diagram';
+  const a11y = `${parsed.accTitle ? `<title>${esc(parsed.accTitle)}</title>` : ''}${parsed.accDescr ? `<desc>${esc(parsed.accDescr)}</desc>` : ''}`;
+  const svg = `<svg class="${rootCls}" viewBox="0 0 ${laid.width} ${laid.height}" width="${laid.width}" height="${laid.height}" role="img" aria-label="${ariaLabel}">${a11y}${defs}${out.join('')}</svg>`;
+
+  return {
+    svg,
+    width: laid.width,
+    height: laid.height,
+    direction: laid.direction,
+    nodeCount: laid.nodes.length,
+    edgeCount: laid.edges.length,
+    subgraphCount: laid.subgraphs.length,
+  };
+}

@@ -1,0 +1,282 @@
+flowchart LR
+  subgraph sg0["Edge"]
+    n0[(shipment DB)]
+    n1["Approve invoice"]
+    n2{"Queue refund?"}
+    n3{"Store shipment?"}
+    n4["Index search index"]
+    n5([Log audit event])
+    n6["Score cache entry"]
+    n7["Approve cache entry — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service"]
+    n8{"Send search index?"}
+    n9{"Approve invoice?"}
+    n10["Validate report"]
+    n11["Bill cache entry"]
+    n12["Log session"]
+    n13["Send session"]
+    n14["Render session"]
+    n15["Send session"]
+    n16["Enrich user record"]
+    n17["Send report"]
+    n18["Fetch job"]
+    n19["Score request"]
+  end
+  subgraph sg1["Gateway"]
+    n20([Index job])
+    n21["Index search index"]
+    n22{"Parse token?"}
+    n23["Route user record"]
+    n24[(request DB)]
+    n25{"Index refund — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service?"}
+    n26["Render cache entry"]
+    n27["Parse report"]
+    n28[(search index DB)]
+    n29["Retry session"]
+    n30{"Enrich payment — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service?"}
+    n31{"Reject invoice?"}
+    n32["Retry feature flag — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service"]
+    n33["Reject session"]
+    n34{"Check session — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service?"}
+    n35["Check user record"]
+    n36["Index cache entry"]
+    n37["Validate session"]
+    n38{"Approve token — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service?"}
+    n39["Bill refund"]
+  end
+  subgraph sg2["Auth"]
+    n40{"Send refund?"}
+    n41["Store token"]
+    n42["Queue session"]
+    n43[(session DB)]
+    n44{"Reconcile cache entry?"}
+    n45["Route user record"]
+    n46["Score webhook"]
+    n47{"Render token?"}
+    n48["Bill invoice"]
+    n49["Notify session"]
+    n50["Enrich request"]
+    n51([Retry search index — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service])
+    n52["Index session"]
+    n53["Retry report"]
+    n54[(feature flag DB)]
+    n55["Reject user record"]
+    n56["Fetch payment"]
+    n57["Bill cache entry"]
+    n58["Reject report"]
+    n59["Store refund"]
+  end
+  subgraph sg3["Orders"]
+    n60{"Score cache entry?"}
+    n61{"Fetch job?"}
+    n62["Enrich report"]
+    n63["Log invoice"]
+    n64{"Bill report?"}
+    n65["Parse request"]
+    n66[(cache entry DB)]
+    n67["Approve report"]
+    n68{"Archive webhook?"}
+    n69["Render feature flag — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service"]
+    n70["Log job"]
+    n71([Archive token — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service])
+    n72([Send refund])
+    n73([Queue invoice])
+    n74["Render job"]
+    n75[(job DB)]
+    n76([Route order])
+    n77["Notify job — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service"]
+    n78["Score token"]
+    n79["Reconcile webhook"]
+  end
+  subgraph sg4["Payments"]
+    n80{"Route refund?"}
+    n81{"Send search index?"}
+    n82["Send webhook"]
+    n83["Archive invoice"]
+    n84[(invoice DB)]
+    n85["Reject refund"]
+    n86["Render payment"]
+    n87["Store job"]
+    n88["Archive search index"]
+    n89[(refund DB)]
+    n90{"Notify token?"}
+    n91[(token DB)]
+    n92([Route webhook])
+    n93[(report DB)]
+    n94["Render audit event"]
+    n95["Send session"]
+    n96["Approve request"]
+    n97["Archive search index"]
+    n98["Log report"]
+    n99["Parse refund"]
+  end
+  subgraph sg5["Inventory"]
+    n100["Retry report"]
+    n101["Fetch cache entry"]
+    n102["Archive audit event"]
+    n103{"Render invoice — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service?"}
+    n104["Store session — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service"]
+    n105["Enrich search index"]
+    n106["Reject audit event"]
+    n107["Reconcile audit event"]
+    n108([Store payment])
+    n109([Bill job])
+    n110["Reconcile job"]
+    n111["Send feature flag"]
+    n112{"Archive refund?"}
+    n113["Retry shipment"]
+    n114["Fetch report"]
+    n115["Archive token"]
+    n116["Parse order — includes validation of the customer address, currency conversion and fraud scoring before handing off to the downstream service"]
+    n117["Index payment"]
+    n118["Archive order"]
+    n119["Score cache entry"]
+  end
+  n0 -->|reads| n1
+  n0 -->|publishes| n2
+  n0 --> n3
+  n3 -->|on success| n4
+  n4 --> n5
+  n5 -->|no| n6
+  n4 -->|async| n7
+  n6 --> n8
+  n8 -->|on success| n9
+  n7 --> n10
+  n8 --> n11
+  n11 --> n12
+  n10 --> n13
+  n13 -->|HTTP 200| n14
+  n12 -->|retry| n15
+  n15 --> n16
+  n16 --> n17
+  n15 --> n18
+  n18 --> n19
+  n20 -->|calls| n21
+  n20 --> n22
+  n22 --> n23
+  n22 --> n24
+  n24 -->|no| n25
+  n25 --> n26
+  n26 --> n27
+  n25 --> n28
+  n28 --> n29
+  n28 --> n30
+  n29 --> n31
+  n31 -->|reads| n32
+  n31 --> n33
+  n32 --> n34
+  n33 --> n35
+  n35 --> n36
+  n35 --> n37
+  n35 --> n38
+  n38 --> n39
+  n40 -->|calls| n41
+  n40 --> n42
+  n41 --> n43
+  n41 --> n44
+  n44 --> n45
+  n44 --> n46
+  n46 -->|writes| n47
+  n46 --> n48
+  n48 --> n49
+  n49 --> n50
+  n50 --> n51
+  n51 --> n52
+  n50 --> n53
+  n53 -->|"calls after the upstream service acknowledges the message and the retry window has elapsed"| n54
+  n54 --> n55
+  n53 --> n56
+  n56 -->|reads| n57
+  n55 --> n58
+  n56 --> n59
+  n60 --> n61
+  n61 -->|no| n62
+  n61 --> n63
+  n61 --> n64
+  n63 --> n65
+  n63 --> n66
+  n64 -->|calls| n67
+  n67 -->|on success| n68
+  n68 --> n69
+  n69 --> n70
+  n69 --> n71
+  n71 -->|HTTP 200| n72
+  n71 -->|yes| n73
+  n71 --> n74
+  n72 --> n75
+  n74 -->|HTTP 200| n76
+  n74 --> n77
+  n77 --> n78
+  n78 -->|yes| n79
+  n80 --> n81
+  n80 --> n82
+  n81 -->|HTTP 200| n83
+  n81 -->|publishes| n84
+  n84 --> n85
+  n85 -->|timeout| n86
+  n85 --> n87
+  n85 --> n88
+  n88 -->|calls| n89
+  n87 -->|on success| n90
+  n88 -->|writes| n91
+  n90 --> n92
+  n91 --> n93
+  n91 -->|retry| n94
+  n92 --> n95
+  n94 --> n96
+  n94 --> n97
+  n96 --> n98
+  n97 --> n99
+  n100 --> n101
+  n100 --> n102
+  n100 -->|async| n103
+  n101 --> n104
+  n104 --> n105
+  n103 -->|calls| n106
+  n104 --> n107
+  n105 --> n108
+  n108 --> n109
+  n108 --> n110
+  n109 --> n111
+  n111 -->|HTTP 200| n112
+  n112 --> n113
+  n113 --> n114
+  n114 --> n115
+  n114 -->|reads| n116
+  n116 --> n117
+  n115 --> n118
+  n117 --> n119
+  n14 --> n21
+  n11 --> n41
+  n15 -->|no| n63
+  n48 --> n65
+  n74 --> n95
+  n61 --> n91
+  n34 -->|HTTP 200| n113
+  n3 -->|no| n45
+  n89 --> n85
+  n0 --> n33
+  n27 -->|HTTP 200| n4
+  n113 -->|timeout| n1
+  n97 --> n31
+  n33 --> n14
+  n13 --> n37
+  n84 -->|HTTP 200| n51
+  n51 --> n31
+  n119 -->|no| n74
+  n59 --> n42
+  n61 --> n25
+  n94 -->|calls| n100
+  n26 -->|reads| n115
+  n42 --> n63
+  n33 --> n61
+  n104 --> n53
+  n72 --> n19
+  n78 -->|"HTTP 200 after the upstream service acknowledges the message and the retry window has elapsed"| n93
+  n49 -->|calls| n39
+  n105 -->|yes| n61
+  n82 -->|timeout| n108
+  n2 -->|yes| n118
+  n118 --> n107
+  n45 -->|on failure| n111
+  n0 -->|no| n103
+  n29 --> n90

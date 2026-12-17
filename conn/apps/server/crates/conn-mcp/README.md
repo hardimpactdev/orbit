@@ -112,7 +112,9 @@ Where they differ, because the engine does not do it yet:
   waits behind the active run. `freshContext` starts a new provider session and never steers.
   `conn_thread_send_attachments` sends as `auto`.
 - `conn_thread_launch`: `root`, `existing_worktree` and `worktree` (the engine makes the worktree
-  through the server's host before the thread exists). No
+  through the server's host before the thread exists). `existing_worktree` binds only the
+  project's root or one of its git worktrees (`conn_vcs::worktree::is_project_worktree`). The
+  engine's launch applies the same rule to every client, `orchestration.launchThread` included. No
   `scratch`, no attachments on launch (the three attachment tools are served). The thread
   is recorded as `createdBy: user` (the engine's `launch` sets it). Without `modelSelection`
   a client gets the first ready provider's first model.

@@ -1,0 +1,215 @@
+flowchart TD
+  subgraph sg0["Edge"]
+    n0["Approve webhook"]
+    n1["Approve cache entry"]
+    n2["Check token"]
+    n3["Route cache entry"]
+    n4["Route feature flag"]
+    n5([Enrich refund])
+    n6["Render webhook"]
+    n7{"Check report?"}
+    n8["Bill refund"]
+    n9["Log shipment"]
+    n10[(feature flag DB)]
+    n11["Route cache entry"]
+    n12["Parse job"]
+    n13["Route report"]
+    n14["Index cache entry"]
+    n15["Render payment"]
+    n16["Reconcile webhook"]
+    n17{"Notify refund?"}
+  end
+  subgraph sg1["Gateway"]
+    n18["Validate order"]
+    n19["Check token"]
+    n20["Archive order"]
+    n21["Index request"]
+    n22["Enrich audit event"]
+    n23["Notify cache entry"]
+    n24["Bill job"]
+    n25["Validate request"]
+    n26["Enrich report"]
+    n27{"Queue shipment?"}
+    n28["Parse job"]
+    n29["Queue audit event"]
+    n30["Parse token"]
+    n31["Route search index"]
+    n32{"Archive payment?"}
+    n33["Log webhook"]
+    n34["Store refund"]
+    n35["Reject job"]
+  end
+  subgraph sg2["Auth"]
+    n36{"Store shipment?"}
+    n37["Send order"]
+    n38["Index refund"]
+    n39{"Route search index?"}
+    n40["Validate session"]
+    n41["Parse cache entry"]
+    n42["Approve job"]
+    n43["Queue job"]
+    n44{"Store user record?"}
+    n45["Approve job"]
+    n46["Check job"]
+    n47["Approve user record"]
+    n48["Check invoice"]
+    n49["Render refund"]
+    n50{"Store user record?"}
+    n51["Enrich request"]
+    n52["Log feature flag"]
+    n53[(session DB)]
+  end
+  subgraph sg3["Orders"]
+    n54["Route request"]
+    n55([Index payment])
+    n56["Bill shipment"]
+    n57["Send token"]
+    n58["Approve webhook"]
+    n59([Reject audit event])
+    n60["Log user record"]
+    n61["Render refund"]
+    n62{"Log session?"}
+    n63["Validate cache entry"]
+    n64["Fetch invoice"]
+    n65["Send request"]
+    n66["Enrich audit event"]
+    n67["Index token"]
+    n68{"Route invoice?"}
+    n69["Fetch user record"]
+    n70["Bill session"]
+    n71["Reject search index"]
+  end
+  subgraph sg4["Payments"]
+    n72[(search index DB)]
+    n73["Retry report"]
+    n74["Reconcile report"]
+    n75["Reconcile token"]
+    n76["Store webhook"]
+    n77["Send refund"]
+    n78["Approve payment"]
+    n79["Log search index"]
+    n80["Fetch order"]
+    n81["Archive token"]
+    n82["Bill webhook"]
+    n83["Fetch request"]
+    n84["Route job"]
+    n85["Index search index"]
+    n86["Check refund"]
+    n87["Archive payment"]
+    n88["Queue search index"]
+    n89["Render request"]
+  end
+  n0 -->|emits event| n1
+  n0 --> n2
+  n1 --> n3
+  n1 --> n4
+  n2 -->|retry| n5
+  n3 --> n6
+  n4 --> n7
+  n5 -->|timeout| n8
+  n6 --> n9
+  n8 --> n10
+  n10 -->|emits event| n11
+  n9 --> n12
+  n12 -->|no| n13
+  n13 --> n14
+  n12 --> n15
+  n15 --> n16
+  n15 -->|HTTP 200| n17
+  n18 -->|timeout| n19
+  n18 --> n20
+  n19 -->|no| n21
+  n21 --> n22
+  n20 -->|calls| n23
+  n22 -->|calls| n24
+  n24 -->|on failure| n25
+  n24 --> n26
+  n25 --> n27
+  n26 --> n28
+  n28 --> n29
+  n27 -->|yes| n30
+  n28 -->|yes| n31
+  n31 -->|on failure| n32
+  n32 --> n33
+  n32 --> n34
+  n34 -->|writes| n35
+  n36 -->|calls| n37
+  n37 --> n38
+  n38 --> n39
+  n38 --> n40
+  n38 --> n41
+  n39 --> n42
+  n40 --> n43
+  n41 --> n44
+  n44 --> n45
+  n43 --> n46
+  n45 --> n47
+  n47 --> n48
+  n46 --> n49
+  n49 --> n50
+  n48 --> n51
+  n49 -->|publishes| n52
+  n50 --> n53
+  n54 --> n55
+  n54 --> n56
+  n54 --> n57
+  n57 --> n58
+  n57 --> n59
+  n57 --> n60
+  n58 --> n61
+  n61 --> n62
+  n60 --> n63
+  n63 -->|yes| n64
+  n62 --> n65
+  n65 -->|async| n66
+  n65 --> n67
+  n66 --> n68
+  n68 -->|emits event| n69
+  n69 -->|retry| n70
+  n68 --> n71
+  n72 -->|calls| n73
+  n72 -->|async| n74
+  n73 --> n75
+  n73 --> n76
+  n74 --> n77
+  n76 -->|HTTP 200| n78
+  n78 --> n79
+  n78 --> n80
+  n80 --> n81
+  n80 --> n82
+  n82 -->|async| n83
+  n82 -->|calls| n84
+  n83 --> n85
+  n84 -->|on failure| n86
+  n84 --> n87
+  n87 --> n88
+  n88 -->|publishes| n89
+  n6 --> n32
+  n20 -->|emits event| n37
+  n36 -->|yes| n68
+  n55 --> n82
+  n68 --> n88
+  n37 --> n73
+  n35 --> n48
+  n50 --> n72
+  n25 -->|yes| n77
+  n22 --> n75
+  n86 --> n69
+  n31 --> n61
+  n80 --> n65
+  n7 -->|on success| n78
+  n29 --> n39
+  n58 -->|on success| n26
+  n14 -->|retry| n78
+  n46 --> n52
+  n55 --> n37
+  n31 -->|calls| n13
+  n59 -->|publishes| n24
+  n85 -->|yes| n45
+  n12 -->|publishes| n13
+  n46 --> n0
+  n1 --> n36
+  n6 -->|yes| n5
+  n29 --> n75
+  classDef danger fill:#f00
+  class n1,n5,n9 danger

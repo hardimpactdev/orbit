@@ -10,6 +10,7 @@
 
 mod classify;
 pub mod model;
+pub mod observe;
 pub mod preflight;
 
 #[cfg(test)]
@@ -88,6 +89,9 @@ pub enum Denial {
 pub struct RateLimit {
     pub kind: RateLimitKind,
     pub retry_at: DateTime<Utc>,
+    /// Whether GitHub named the time (`retry-after` or a future `x-ratelimit-reset`); when it did not,
+    /// `retry_at` is GitHub's documented minimum of a minute and a caller may wait longer.
+    pub stated: bool,
 }
 
 /// Which of GitHub's limits applies.
@@ -220,6 +224,50 @@ impl ActionsClient {
         self.runs(vec![("created", created)]).await
     }
 
+    /// One page of recent discovery: GitHub's count of runs created at or after `since`, and that page's runs, newest
+    /// first. The page must hold exactly the rows the count leaves for it.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Incomplete`] for a page shorter ([`Incomplete::Truncated`]) or longer ([`Incomplete::Changed`])
+    /// than the count gives it, or a run it lists twice, and any refusal.
+    pub async fn recent_runs_page(&self, since: DateTime<Utc>, page: usize) -> Result<RunsPage> {
+        let created = format!(">={}", since.to_rfc3339_opts(SecondsFormat::Secs, true));
+        let query = vec![
+            ("created", created),
+            ("per_page", PAGE_SIZE.to_string()),
+            ("page", page.to_string()),
+        ];
+        let (total, rows) = self
+            .get::<RunPage>(&self.runs_path(), &query)
+            .await?
+            .split();
+        let before = PAGE_SIZE.saturating_mul(page.saturating_sub(1));
+        let expected = usize::try_from(total)
+            .map_err(|_| ReadError::Unavailable)?
+            .saturating_sub(before)
+            .min(PAGE_SIZE);
+        if rows.len() < expected {
+            return Err(ReadError::Incomplete(Incomplete::Truncated));
+        }
+        if rows.len() > expected {
+            return Err(ReadError::Incomplete(Incomplete::Changed));
+        }
+        Ok(RunsPage {
+            total,
+            runs: self.decode_runs(rows)?,
+        })
+    }
+
+    /// Every run GitHub lists for one head commit, across pages until its count, at most [`RUN_PAGES`] pages.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::recent_runs`].
+    pub async fn head_runs(&self, head_sha: &str) -> Result<Vec<Run>> {
+        self.runs(vec![("head_sha", head_sha.to_owned())]).await
+    }
+
     /// Active-status discovery: every run GitHub lists as requested, pending, waiting, queued or in progress. A run
     /// that moves between statuses while they are read appears once, as its latest answer.
     ///
@@ -297,6 +345,10 @@ impl ActionsClient {
         let rows = self
             .paged::<RunPage>(&self.runs_path(), &filter, RUN_PAGES)
             .await?;
+        self.decode_runs(rows)
+    }
+
+    fn decode_runs(&self, rows: Vec<RunRow>) -> Result<Vec<Run>> {
         let mut seen = HashSet::new();
         let mut runs = Vec::with_capacity(rows.len());
         for row in rows {
@@ -378,6 +430,14 @@ impl ActionsClient {
         }
         answer.json().map_err(|_| ReadError::Unavailable)
     }
+}
+
+/// One page of a run listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunsPage {
+    /// GitHub's `total_count` for the whole listing.
+    pub total: u64,
+    pub runs: Vec<Run>,
 }
 
 /// A page of a listing: GitHub's count and the page's rows.

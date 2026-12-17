@@ -12,6 +12,8 @@ mod annotations;
 mod checkout_guard;
 pub(crate) mod devices;
 pub(crate) mod files;
+#[cfg(test)]
+pub(crate) mod folder_binding_fixture;
 mod git;
 mod git_message;
 mod local_servers;

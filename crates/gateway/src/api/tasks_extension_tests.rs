@@ -2519,6 +2519,7 @@ async fn interrupted_start_replays_after_default_promotion() {
                 name: name.clone(),
                 files: files.clone(),
                 runner: None,
+                preview: false,
             })
             .await
             .unwrap();

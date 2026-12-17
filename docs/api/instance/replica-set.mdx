@@ -57,7 +57,15 @@ The source briefly holds the seed while Incus makes local copies of the containe
 
 Each enabled destination pulls a full generation after successful default deployment. Budget one transfer of both snapshots per nested destination. The source needs room for each temporary staging pair. The destination needs space for a 40 GiB root plus the configured inner volume alongside current and previous generations. Local copies can share unchanged blocks on copy-on-write pools. The network transfer does not depend on shared snapshot history.
 
-A missing or changing source, a partial transfer or a failed verification prevents new copies there. Inspect the error, correct the cause and send another enable with a new request key. Orbit never redirects a create to a different node.
+A missing or changing source, a partial transfer or a failed verification prevents new copies there. Orbit never redirects a create to a different node.
+
+A failed refresh runs again by itself, for the default's current seed only, and never while another refresh of that destination runs:
+
+- At every Gateway start, whatever the failure, including a refresh the restart interrupted (`operation.interrupted`).
+- When the source or destination comes online, or the destination's report shows its settings applied when its previous report did not, after a failure because a node was not ready (`node.offline`, `operation.timed_out`, `operation.interrupted` or `instance.nested_fleet_unavailable`) or a missed deployment. A transfer one of these retries started that times out again waits for the next start or deployment.
+- At the next successful default deployment.
+
+Orbit skips a retry while either node is offline, the destination is ineligible or the seed is in flight, and waits for the next signal. Nothing retries on a timer. A disabled or ready replica is left alone. To retry at once, correct the cause and send another enable with a new request key.
 
 Send `"enabled":false` for the same destination to stop new copies and automatic refreshes immediately. Existing writable Instances stay in place and follow normal reboot behavior. While enabled, Orbit keeps the latest verified generation and its predecessor. It retires older generations, or both generations after disable or source removal, once active copies release the seed. The Gateway records cleanup before allocating storage and retries unfinished cleanup after restart or a failed removal.
 

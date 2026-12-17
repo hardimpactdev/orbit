@@ -1275,6 +1275,34 @@ pub async fn list_worktrees(cwd: &Path) -> VcsResult<Vec<Worktree>> {
     Ok(list)
 }
 
+/// TS `assertProjectWorktree`: whether `path` is one of the git worktrees of the repository at
+/// `root`, its main checkout among them. Both sides compare as canonical paths. A root that is
+/// no repository, or a path that is empty, missing or anywhere else, is not one.
+pub async fn is_project_worktree(root: &Path, path: &Path) -> bool {
+    if path.as_os_str().is_empty() {
+        return false;
+    }
+    let Ok(worktrees) = list_worktrees(root).await else {
+        return false;
+    };
+    let mut candidates: Vec<PathBuf> = worktrees.into_iter().map(|w| w.path).collect();
+    candidates.push(path.to_owned());
+    let Ok(mut real) = tokio::task::spawn_blocking(move || {
+        candidates
+            .into_iter()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .collect::<Vec<_>>()
+    })
+    .await
+    else {
+        return false;
+    };
+    let Some(wanted) = real.pop() else {
+        return false;
+    };
+    real.contains(&wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
