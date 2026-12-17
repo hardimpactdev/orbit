@@ -33,6 +33,30 @@ mod types;
 
 uniffi::setup_scaffolding!();
 
+static SHARED_RUNTIME: std::sync::OnceLock<Result<tokio::runtime::Runtime, String>> =
+    std::sync::OnceLock::new();
+
+/// Shared process-wide Tokio runtime backing every [`ConnCore`] and [`OrbitCore`] instance.
+///
+/// Using one shared pool (3 worker threads) eliminates per-scope thread-pool proliferation on iOS
+/// while keeping cache directories, outboxes, connections, and sign-out lifecycles strictly
+/// isolated per core.
+pub(crate) fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, FfiError> {
+    SHARED_RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(3)
+                .thread_name("conn-ffi-rt")
+                .enable_all()
+                .build()
+                .map_err(|err| format!("failed to build shared tokio runtime: {err}"))
+        })
+        .as_ref()
+        .map_err(|message| FfiError::Connection {
+            message: message.clone(),
+        })
+}
+
 /// When the process started (Unix ms), for the `sync.*` perf lines (`CONN_PERF_LOG_FILE`).
 #[uniffi::export]
 pub fn perf_set_process_start(epoch_ms: f64) {
@@ -151,3 +175,18 @@ const _: () = {
     assert_send_sync::<FfiPhoneTaskRow>();
     assert_send_sync::<FfiPhoneTasksView>();
 };
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    #[test]
+    fn shared_runtime_reuses_one_process_wide_tokio_pool() {
+        let first = shared_runtime().expect("shared runtime");
+        let second = shared_runtime().expect("shared runtime");
+        assert!(
+            std::ptr::eq(first, second),
+            "ConnCore and OrbitCore must share one process-wide Tokio runtime"
+        );
+    }
+}

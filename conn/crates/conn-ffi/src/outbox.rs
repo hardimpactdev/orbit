@@ -1544,12 +1544,16 @@ pub(crate) mod tests {
     }
 
     fn connect_fake(url: url::Url) -> Connection {
-        let (connection, mut events) = Connection::start(
+        let (connection, mut events) = Connection::start_with_options(
             conn_client::ServerConfig {
                 http_base_url: url,
                 credential: conn_client::Credential::Bearer("test".into()),
             },
             &tokio::runtime::Handle::current(),
+            conn_client::StartOptions {
+                protocol: conn_client::ProtocolPreference::JsonWsV2,
+                ..conn_client::StartOptions::default()
+            },
         );
         tokio::spawn(async move { while events.recv().await.is_some() {} });
         connection
