@@ -9,8 +9,8 @@ use conn_engine::{
 use serde_json::{Value, json};
 
 use super::{
-    Args, Cx, ToolError, ToolResult, bool_arg, fail, interaction_rank, internal, projects,
-    runtime_rank, str_arg, u64_arg,
+    Args, Cx, TaskRefusal, ToolError, ToolResult, bool_arg, fail, interaction_rank, internal,
+    projects, runtime_rank, str_arg, u64_arg,
 };
 use crate::{Caller, ClientCaller, time::now_iso, view};
 
@@ -865,7 +865,9 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
         && !args.get("delegatedFrom").is_some_and(Value::is_object)
         && starts_new_work(cx, &command_id, str_arg(args, "message").is_some()).await?
     {
-        check_codex_effort(cx, &model_selection)?;
+        // Both refusals carry `task_refusal`, so a task can show why its launch failed.
+        check_codex_effort(cx, &model_selection)
+            .map_err(|e| e.task_refusal(TaskRefusal::Effort))?;
         check_claude_launch_effort(cx, &model_selection)?;
     }
     let runtime_mode = resolve_runtime_mode(&limits.runtime_mode, str_arg(args, "runtimeMode"))?;
@@ -1079,13 +1081,13 @@ fn check_claude_launch_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), Tool
         return Ok(());
     };
     if let Some(refusal) = update_required_refusal(instance, provider, model) {
-        return Err(fail("invalid_request", refusal));
+        return Err(fail("invalid_request", refusal).task_refusal(TaskRefusal::Model));
     }
     let Some(requested) = requested_claude_effort(&selection["options"]) else {
         return Ok(());
     };
     match claude_effort_refusal(instance, provider, model, requested) {
-        Some(refusal) => Err(fail("invalid_request", refusal)),
+        Some(refusal) => Err(fail("invalid_request", refusal).task_refusal(TaskRefusal::Effort)),
         None => Ok(()),
     }
 }
@@ -1302,7 +1304,8 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
                         fail(code, format!("{message} {RETRY_FIRST_SEND}"))
                     }
                     other => other,
-                });
+                }
+                .task_refusal(TaskRefusal::Effort));
             }
             Err(_) => {}
             Ok(()) => check_first_claude_effort(cx, selection, &command_id).await?,
@@ -1445,7 +1448,8 @@ async fn check_first_claude_effort(
         return Err(fail(
             "invalid_request",
             format!("{refusal}{RETRY_UPDATE_REQUIRED_SEND}"),
-        ));
+        )
+        .task_refusal(TaskRefusal::Model));
     }
     let saved = match &selection["options"] {
         Value::Array(options) => options
@@ -1486,7 +1490,8 @@ async fn check_first_claude_effort(
             "Model {model} on Claude instance {instance} no longer offers effort \"{effort}\". It offers: {}. {RETRY_FIRST_SEND} orchestrator_capabilities lists each model's current options.",
             offered.join(", ")
         ),
-    ))
+    )
+    .task_refusal(TaskRefusal::Effort))
 }
 
 /// When a wait is over.
