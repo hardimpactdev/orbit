@@ -3,6 +3,7 @@
 
 import type { Subtask, TaskAgent, TaskDetail, TaskMetrics } from "@/types";
 import { DASH, formatDuration, formatTokens, localeNumber } from "./format";
+import { hubEvidenceText } from "./hub";
 import { decodeTaskDetail } from "./omega";
 import { type DisplayStatus, pullRequestDisplayStatus, subtaskDisplayStatus } from "./status";
 
@@ -281,17 +282,23 @@ export function subtaskRowMeta(subtask: Subtask, task: TaskDetail): string {
   return parts.join(" · ");
 }
 
-/** The task's workspace state, for the Workspace row. */
-export type TaskEnvironment = "not_started" | "disposed" | "stopped" | "unreachable" | "ready";
+/**
+ * The Workspace row: Hub's `hub.instance_state` is the only lifecycle evidence; the Instance
+ * inventory's name and machine are descriptive. `alarming` marks a failed or missing instance.
+ */
+export interface TaskWorkspaceRow {
+  name: string | null;
+  state: string;
+  alarming: boolean;
+}
 
-export function taskEnvironment(task: TaskDetail): TaskEnvironment {
-  const workspace = task.workspace;
-  if (!workspace) {
-    return task.status === "backlog" || task.status === "todo" || task.status === "reserved" ? "not_started" : "disposed";
-  }
-  if (workspace.status === "removing" || workspace.status === "removed") return "disposed";
-  if (workspace.power_state === "stopped") return "stopped";
-  return workspace.conn_environment_id ? "ready" : "unreachable";
+export function taskWorkspaceRow(task: TaskDetail): TaskWorkspaceRow {
+  const workspace = task.workspace ?? null;
+  const name = workspace?.name ? workspace.name : null;
+  const node = workspace?.node?.name ? `on ${workspace.node.name}` : null;
+  const hub = hubEvidenceText(task.hub);
+  const state = hub ? hub.instance : "Not reported";
+  return { name, state: [node, state].filter(Boolean).join(" · "), alarming: hub?.alarming ?? false };
 }
 
 /** A raw Orbit task detail body (`{ data: task }`), decoded like the native client. */
