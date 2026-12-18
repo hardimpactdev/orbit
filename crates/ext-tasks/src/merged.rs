@@ -18,6 +18,8 @@
 
 mod deploy;
 
+#[cfg(test)]
+pub(crate) use deploy::settled_paged;
 pub(crate) use deploy::{reconcile_deployments, settled as deployment_settled};
 
 use std::sync::Arc;

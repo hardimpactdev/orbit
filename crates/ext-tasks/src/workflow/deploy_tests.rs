@@ -7,7 +7,10 @@
 //! - a compare GitHub could not answer changes nothing;
 //! - a merge into another branch, or without a full merge commit, records no merge commit;
 //! - a Project on the Gateway's release repository follows Gateway releases only, any other its live Instance only;
-//! - Gateway start and a delayed merge webhook apply releases that already settled.
+//! - Gateway start and a delayed merge webhook apply releases that already settled, a rollback after the latest
+//!   verified release included;
+//! - a release reads merged tasks of any age, page by page, and a rollback skips, without asking GitHub per task, a
+//!   task whose verified release the restored commit holds.
 
 use std::sync::atomic::Ordering;
 
@@ -281,7 +284,9 @@ async fn a_rollback_clears_the_deploy_and_a_later_release_verifies_it_again(_app
     let replayed = deploy_state(task).await;
     assert_eq!(replayed.outcome.as_deref(), Some("rolled_back"));
     assert_eq!(replayed.release_id.as_deref(), Some("gateway_release:2"));
-    assert_eq!(fake.ancestry_reads.load(Ordering::SeqCst), reads + 2);
+    // Only the merge the restored release still holds is asked about: its verified release against the restored
+    // commit (GitHub cannot tell here), then its own commit against both.
+    assert_eq!(fake.ancestry_reads.load(Ordering::SeqCst), reads + 3);
 
     settle(
         &host,
@@ -527,4 +532,154 @@ async fn a_merge_webhook_after_its_release_settled_is_verified(_app: Application
         attention(task) == Some(AttentionReason::PullRequestMerged)
     })
     .await;
+}
+
+/// Sets task `task` as a verified release `release_id` of `commit` left it, merged `age` ago.
+async fn verified_long_ago(task: i64, age: TimeDelta, commit: &str, release_id: &str) {
+    let at = Utc::now() - age;
+    tasks_store::sql(
+        "UPDATE tasks SET merged_at = ?2, deployed_at = ?3, deploy_commit = ?4, deploy_release_id = ?5,
+             deploy_outcome = 'verified'
+         WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(tasks_store::ts(at))
+    .bind(tasks_store::ts(at + TimeDelta::hours(1)))
+    .bind(commit)
+    .bind(release_id)
+    .statement()
+    .await
+    .unwrap();
+}
+
+fn nth(n: u32) -> String {
+    format!("{n:040x}")
+}
+
+/// `A` verified, `B` verified, `R` rolled `B` back to `A`, then `C` failed. A merge webhook that arrives after all four
+/// replays them in order: the merge `B` brought ends `failed`, not `verified`, while one `A` already held stays verified.
+#[laravel::test(app = app)]
+async fn a_delayed_merge_replays_the_rollback_after_the_latest_verified_release(_app: Application) {
+    let fake = fake("awake").await;
+    let group = running_publication().await;
+    let held = merged_task(Some(OLDER)).await;
+    let (a, b, c) = (BASELINE, RELEASE, LATER);
+    knows(
+        &fake,
+        &[
+            (OLDER, b, true),
+            (OLDER, a, true),
+            (OLDER, c, true),
+            (MERGE, b, true),
+            (MERGE, a, false),
+            (MERGE, c, true),
+        ],
+    );
+    let at = |seconds| Utc::now() + TimeDelta::seconds(seconds);
+    *fake.settled_deployments.lock().unwrap() = vec![
+        DeploymentSettled {
+            settled_at: at(1),
+            ..deploy("deployment:2", DeploymentOutcome::Verified, Some(b), None)
+        },
+        DeploymentSettled {
+            settled_at: at(2),
+            ..deploy(
+                "deployment:3",
+                DeploymentOutcome::RolledBack,
+                Some(a),
+                Some(b),
+            )
+        },
+        DeploymentSettled {
+            settled_at: at(3),
+            ..deploy("deployment:4", DeploymentOutcome::Failed, Some(c), Some(a))
+        },
+    ];
+
+    deliver(&group, "main", Some(MERGE)).await;
+
+    until_task(group.id, |task| {
+        task.deploy.outcome.as_deref() == Some("failed")
+    })
+    .await;
+    let brought = deploy_state(group.id).await;
+    assert_eq!(brought.deployed_at, None);
+    assert_eq!(brought.release_id.as_deref(), Some("deployment:4"));
+    let kept = deploy_state(held).await;
+    assert_eq!(kept.outcome.as_deref(), Some("verified"));
+    assert_eq!(kept.release_id.as_deref(), Some("deployment:2"));
+    assert!(kept.deployed_at.is_some());
+    until_task(group.id, |task| {
+        attention(task) == Some(AttentionReason::PullRequestMerged)
+    })
+    .await;
+}
+
+#[laravel::test(app = app)]
+async fn a_release_reads_merges_of_any_age_page_by_page(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let (restored, bad, kept) = (BASELINE, RELEASE, LATER);
+
+    // Five merges a release of `bad` verified, the oldest over a year ago: three pages of two.
+    let mut served = Vec::new();
+    for n in 1..=5 {
+        let task = merged_task(Some(&nth(n))).await;
+        verified_long_ago(
+            task,
+            TimeDelta::days(400 - i64::from(n)),
+            bad,
+            "deployment:1",
+        )
+        .await;
+        knows(&fake, &[(&nth(n), bad, true), (&nth(n), restored, false)]);
+        served.push(task);
+    }
+    // One verified at a commit the restored release holds, and one verified at the restored commit itself.
+    let inside = merged_task(Some(&nth(6))).await;
+    verified_long_ago(inside, TimeDelta::days(300), kept, "deployment:1").await;
+    let at_restored = merged_task(Some(&nth(7))).await;
+    verified_long_ago(at_restored, TimeDelta::days(200), restored, "deployment:1").await;
+    knows(&fake, &[(bad, restored, false), (kept, restored, true)]);
+
+    let rollback = deploy(
+        "deployment:2",
+        DeploymentOutcome::RolledBack,
+        Some(restored),
+        Some(bad),
+    );
+    crate::merged::settled_paged(&*host, &rollback, 2)
+        .await
+        .unwrap();
+
+    for task in &served {
+        let state = deploy_state(*task).await;
+        assert_eq!(state.outcome.as_deref(), Some("rolled_back"), "task {task}");
+        assert_eq!(state.deployed_at, None, "task {task}");
+    }
+    for task in [inside, at_restored] {
+        assert_eq!(
+            deploy_state(task).await.outcome.as_deref(),
+            Some("verified")
+        );
+    }
+    // `bad` against `restored` once, two compares per merge it removed, and `kept` against `restored` once.
+    assert_eq!(fake.ancestry_reads.load(Ordering::SeqCst), 1 + 2 * 5 + 1);
+
+    // A verified release of `bad` again verifies every one of them, across pages too.
+    let verified = DeploymentSettled {
+        settled_at: Utc::now() + TimeDelta::seconds(1),
+        ..deploy("deployment:3", DeploymentOutcome::Verified, Some(bad), None)
+    };
+    crate::merged::settled_paged(&*host, &verified, 2)
+        .await
+        .unwrap();
+    for task in &served {
+        assert_eq!(
+            deploy_state(*task).await.release_id.as_deref(),
+            Some("deployment:3"),
+            "task {task}"
+        );
+    }
 }

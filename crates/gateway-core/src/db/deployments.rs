@@ -278,23 +278,6 @@ macro_rules! live_instance {
     };
 }
 
-/// The `deployments` rows a [`DeploymentSettled`] describes: a finished deploy, or a rollback that succeeded. A failed
-/// rollback changed nothing that serves.
-macro_rules! settled_deployment {
-    () => {
-        "((d.kind = 'deploy' AND d.status IN ('succeeded', 'failed')) OR (d.kind = 'rollback' AND d.status = 'succeeded'))"
-    };
-}
-
-/// The `gateway_releases` rows a [`DeploymentSettled`] describes: a settled deploy, or a rollback that verified. A failed
-/// rollback changed nothing that serves.
-macro_rules! settled_release {
-    () => {
-        "((trigger = 'deploy' AND outcome IN ('verified', 'switched_back', 'failed'))
-          OR (trigger = 'rollback' AND outcome = 'verified'))"
-    };
-}
-
 /// The columns [`instance_settled`] reads, in its order.
 macro_rules! instance_columns {
     () => {
@@ -331,39 +314,50 @@ pub async fn settled(kind: &str, operation: &str) -> Result<Option<DeploymentSet
     }
 }
 
-/// The latest settled live releases, oldest first: of the Gateway, and of each live Instance. Each source also answers
-/// its latest verified release when a later one failed or rolled back, so a reader replaying them after a restart
-/// first verifies what that release carried.
+/// What a reader must replay after a restart to rebuild what each live release source serves now: of the Gateway, and of
+/// each live Instance. Per source, in `id` order: its latest verified deploy, every rollback after it (a Gateway release
+/// switched back counts), and the latest failed deploy after it; with no verified deploy yet, every rollback and the
+/// latest failed deploy. The Gateway's come first, then each Instance's: a Project follows Gateway releases or its
+/// live Instance, never both, so only the order within a source matters, and `id` decides it, not the clock.
 pub async fn recent_settled() -> Result<Vec<DeploymentSettled>> {
     let mut out = Vec::new();
-    let releases = sql(concat!(
-        "SELECT id, sha, trigger, previous, outcome, updated_at FROM gateway_releases
-         WHERE id = (SELECT MAX(id) FROM gateway_releases WHERE ",
-        settled_release!(),
-        ") OR id = (SELECT MAX(id) FROM gateway_releases WHERE trigger = 'deploy' AND outcome = 'verified')
-         ORDER BY id"
-    ))?
+    let releases = sql(
+        "WITH verified AS (
+             SELECT COALESCE(MAX(id), 0) AS id FROM gateway_releases WHERE trigger = 'deploy' AND outcome = 'verified')
+         SELECT g.id, g.sha, g.trigger, g.previous, g.outcome, g.updated_at FROM gateway_releases g, verified v
+         WHERE g.id = v.id
+            OR (g.id > v.id AND ((g.trigger = 'deploy' AND g.outcome = 'switched_back')
+                                 OR (g.trigger = 'rollback' AND g.outcome = 'verified')))
+            OR g.id = (SELECT MAX(f.id) FROM gateway_releases f
+                       WHERE f.trigger = 'deploy' AND f.outcome = 'failed' AND f.id > v.id)
+         ORDER BY g.id",
+    )?
     .select()
     .await?;
     for r in &releases {
         out.extend(release_settled(r)?);
     }
     let deployments = sql(concat!(
-        instance_columns!(),
-        " WHERE ",
+        "WITH verified AS (
+             SELECT i.id AS instance_id, COALESCE(
+                 (SELECT MAX(x.id) FROM deployments x
+                  WHERE x.instance_id = i.id AND x.kind = 'deploy' AND x.status = 'succeeded'), 0) AS id
+             FROM instances i)
+         SELECT d.id, i.project_id, d.kind, d.status, d.target_commit, d.from_commit, d.finished_at
+         FROM deployments d JOIN instances i ON i.id = d.instance_id JOIN verified v ON v.instance_id = i.id
+         WHERE ",
         live_instance!(),
-        " AND (d.id = (SELECT MAX(id) FROM deployments d WHERE d.instance_id = i.id AND ",
-        settled_deployment!(),
-        ") OR d.id = (SELECT MAX(id) FROM deployments d
-                      WHERE d.instance_id = i.id AND d.kind = 'deploy' AND d.status = 'succeeded'))
-         ORDER BY d.id"
+        " AND (d.id = v.id
+                OR (d.id > v.id AND d.kind = 'rollback' AND d.status = 'succeeded')
+                OR d.id = (SELECT MAX(f.id) FROM deployments f
+                           WHERE f.instance_id = i.id AND f.kind = 'deploy' AND f.status = 'failed' AND f.id > v.id))
+         ORDER BY i.id, d.id"
     ))?
     .select()
     .await?;
     for r in &deployments {
         out.extend(instance_settled(r)?);
     }
-    out.sort_by_key(|event| event.settled_at);
     Ok(out)
 }
 
@@ -568,10 +562,13 @@ mod tests {
         assert_eq!(settled(INSTANCE_ROLLBACK, "unrolled").await.unwrap(), None);
         assert_eq!(settled("instance.create", "deployed").await.unwrap(), None);
 
-        // The replay at Gateway start: the latest settled run, after the latest verified one.
+        // The replay at Gateway start: the latest verified run, then the failed run and the rollback after it.
         let recent = recent_settled().await.unwrap();
         let ids: Vec<_> = recent.iter().map(|e| e.release_id.clone()).collect();
-        assert_eq!(ids, [verified.release_id, rolled.release_id]);
+        assert_eq!(
+            ids,
+            [verified.release_id, failed.release_id, rolled.release_id]
+        );
     }
 
     #[laravel::test(app = crate::testing::testing)]
@@ -678,7 +675,7 @@ mod tests {
                 None,
             ]
         );
-        // The replay: the first, verified release, then the last settled one (the verified rollback).
+        // The replay: the verified release, then in order the switch back, the failed deploy and the rollback after it.
         let recent: Vec<_> = recent_settled()
             .await
             .unwrap()
@@ -687,7 +684,128 @@ mod tests {
             .collect();
         assert_eq!(
             recent,
-            [DeploymentOutcome::Verified, DeploymentOutcome::RolledBack]
+            [
+                DeploymentOutcome::Verified,
+                DeploymentOutcome::RolledBack,
+                DeploymentOutcome::Failed,
+                DeploymentOutcome::RolledBack
+            ]
+        );
+    }
+
+    /// Records a settled Gateway release of `sha` over `previous`; answers its `release_id`.
+    async fn release(trigger: &str, outcome: &str, sha: &str, previous: &str) -> String {
+        let op =
+            crate::operations::record("n1", crate::operations::kinds::GATEWAY_RELEASE, json!({}))
+                .await
+                .unwrap();
+        let id: i64 = sql("INSERT INTO gateway_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) RETURNING id")
+        .unwrap()
+        .bind(op.id.to_string())
+        .bind(sha)
+        .bind(trigger)
+        .bind(previous)
+        .bind(outcome)
+        .bind(ts(Utc::now()))
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+        format!("gateway_release:{id}")
+    }
+
+    /// `A` verified, `B` verified, `R` rolled `B` back to `A`, then `C` failed: the replay keeps the rollback, so a
+    /// reader does not leave `B`'s commits verified while `A` serves. Each rollback after the latest verified release
+    /// comes back, in `id` order, also several in a row.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_replay_keeps_every_rollback_after_the_latest_verified_release() {
+        let (a, b, c, z) = (
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(40),
+            "e".repeat(40),
+        );
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        release("deploy", "verified", &a, &z).await;
+        let verified_b = release("deploy", "verified", &b, &a).await;
+        let back_to_a = release("rollback", "verified", &a, &b).await;
+        let back_to_z = release("rollback", "verified", &z, &a).await;
+        release("deploy", "failed", &c, &z).await;
+        let failed_c = release("deploy", "failed", &c, &z).await;
+
+        let production = instance("shop").await;
+        run(production, "a", kind::DEPLOY, true, &a, None).await;
+        run(production, "b", kind::DEPLOY, true, &b, Some(&a)).await;
+        run(production, "r", kind::ROLLBACK, true, &a, Some(&b)).await;
+        run(production, "c", kind::DEPLOY, false, &c, Some(&a)).await;
+        let mut ids = Vec::new();
+        for op in ["b", "r", "c"] {
+            let id: i64 = sql("SELECT id FROM deployments WHERE operation = ?1")
+                .unwrap()
+                .bind(op)
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            ids.push(format!("deployment:{id}"));
+        }
+        let [deployed_b, rolled_r, failed_run_c] = <[String; 3]>::try_from(ids).unwrap();
+
+        let replay: Vec<_> = recent_settled()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.release_id, e.outcome, e.target_commit, e.displaced_commit))
+            .collect();
+        assert_eq!(
+            replay,
+            [
+                (
+                    verified_b,
+                    DeploymentOutcome::Verified,
+                    Some(b.clone()),
+                    Some(a.clone())
+                ),
+                (
+                    back_to_a,
+                    DeploymentOutcome::RolledBack,
+                    Some(a.clone()),
+                    Some(b.clone())
+                ),
+                (
+                    back_to_z,
+                    DeploymentOutcome::RolledBack,
+                    Some(z.clone()),
+                    Some(a.clone())
+                ),
+                (
+                    failed_c,
+                    DeploymentOutcome::Failed,
+                    Some(c.clone()),
+                    Some(z.clone())
+                ),
+                (
+                    deployed_b,
+                    DeploymentOutcome::Verified,
+                    Some(b.clone()),
+                    None
+                ),
+                (
+                    rolled_r,
+                    DeploymentOutcome::RolledBack,
+                    Some(a.clone()),
+                    Some(b.clone())
+                ),
+                (
+                    failed_run_c,
+                    DeploymentOutcome::Failed,
+                    Some(c.clone()),
+                    Some(a.clone())
+                ),
+            ]
         );
     }
 }

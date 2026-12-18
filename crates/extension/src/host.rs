@@ -730,8 +730,9 @@ pub trait Host: Transactions {
     /// The Projects on the Gateway's configured release repository (`ORBIT_GATEWAY_RELEASE_REPOSITORY`): their live
     /// release is the Gateway itself, so a `gateway.release`, not their default Instance, deploys their commits.
     fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
-    /// The latest settled live releases, oldest first: of the Gateway, and of each Project's live Instance (see
-    /// [`crate::DeploymentSource`]). For each, the latest verified one too when a later one failed or rolled back.
+    /// The settled live releases a reader replays after a restart, per source (the Gateway, and each Project's live
+    /// Instance; see [`crate::DeploymentSource`]) in the order they settled: its latest verified deploy, every rollback
+    /// after it, and the latest failed deploy after it.
     fn recent_settled_deployments(
         &self,
     ) -> BoxFuture<'_, HostResult<Vec<crate::DeploymentSettled>>>;
