@@ -115,6 +115,8 @@ async fn open_older_task(cx: &mut TestAppContext, db: Option<&std::path::Path>) 
         cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-failed", cx)));
         cx.condition(&app, |app, _| app.thread("thread-failed").is_some())
             .await;
+        // Commit the first engine's queued writes before the replacement drops it.
+        cx.read(|cx| app.read(cx).flush_primary_engine_for_test());
     }
     cx.update(|cx| {
         app.update(cx, |app, cx| {
