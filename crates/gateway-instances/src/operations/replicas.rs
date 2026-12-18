@@ -8,7 +8,7 @@ use crate::{
 };
 use orbit_proto::{
     action,
-    replica::{Identity, Offer, Order, Part, Plan, Step, Verified},
+    replica::{Identity, InnerTransfer, Offer, Order, Part, Plan, Probe, Step, Verified},
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -129,7 +129,22 @@ async fn refresh(
     phases: &mut Phases,
 ) -> Result<(Plan, Verified), JobError> {
     let t = Instant::now();
-    let ip: std::net::Ipv4Addr = send(state, &p, Step::Probe).await?;
+    let requested = p.nested.as_ref().map(|_| InnerTransfer::ZfsRefresh);
+    let probe: Probe = send(
+        state,
+        &p,
+        Step::Probe {
+            inner_transfer: requested,
+        },
+    )
+    .await?;
+    let (ip, mode) = match probe {
+        Probe::Address(ip) => (ip, None),
+        Probe::Extended {
+            address,
+            inner_transfer,
+        } => (address.ok_or_else(stale)?, requested.and(inner_transfer)),
+    };
     record(phases, "probe", t);
     if p.destination_ip.is_some_and(|expected| ip != expected)
         || !ip.is_private()
@@ -139,7 +154,7 @@ async fn refresh(
     }
     p.destination_ip = Some(ip);
     replicas::track(&p).await.map_err(db_err)?;
-    let v = copy(state, &p, phases).await?;
+    let v = copy(state, &p, mode, phases).await?;
     replicas::remember(&v).await.map_err(db_err)?;
     check(state, &p).await?;
     Ok((p, v))
@@ -167,7 +182,26 @@ async fn publish(
     }))
 }
 
-async fn copy(state: &AppState, p: &Plan, phases: &mut Phases) -> Result<Verified, JobError> {
+// Serialize the last cleanup eligibility check and removal with allocation after re-enable.
+async fn stage_claim(state: &AppState, p: &Plan) -> db::Result<crate::locks::Claim> {
+    use crate::locks::{Key, ResourceKind};
+    let key = Key::new(
+        ResourceKind::Extension("replica-stage"),
+        format!("{}:{}", p.instance_id, p.destination),
+    );
+    state
+        .locks
+        .claim([key], None)
+        .await
+        .map_err(|_| laravel::Error::msg("stage is busy"))
+}
+
+async fn copy(
+    state: &AppState,
+    p: &Plan,
+    mode: Option<InnerTransfer>,
+    phases: &mut Phases,
+) -> Result<Verified, JobError> {
     let recipient = db::node_seal_key(&p.destination)
         .await
         .map_err(db_err)?
@@ -186,6 +220,15 @@ async fn copy(state: &AppState, p: &Plan, phases: &mut Phases) -> Result<Verifie
             Part::Inner => ("inner_offer", "inner_pull", "inner_finish"),
         };
         let t = Instant::now();
+        let inner_transfer = mode.filter(|_| part == Part::Inner);
+        let _claim = if inner_transfer.is_some() {
+            let claim = stage_claim(state, p).await.map_err(db_err)?;
+            check(state, p).await?;
+            replicas::track_stages(p).await.map_err(db_err)?;
+            Some(claim)
+        } else {
+            None
+        };
         let offer: Offer = send(
             state,
             p,
@@ -193,6 +236,7 @@ async fn copy(state: &AppState, p: &Plan, phases: &mut Phases) -> Result<Verifie
                 part,
                 recipient: recipient.clone(),
                 expected: before.clone(),
+                inner_transfer,
             },
         )
         .await?;
@@ -200,7 +244,14 @@ async fn copy(state: &AppState, p: &Plan, phases: &mut Phases) -> Result<Verifie
         let operation = offer.operation.clone();
         check(state, p).await?;
         let t = Instant::now();
-        send::<Value>(state, p, Step::Pull { part, offer }).await?;
+        let pull = match offer.inner_transfer {
+            None => Step::Pull { part, offer },
+            Some(InnerTransfer::ZfsRefresh) if inner_transfer.is_some() => {
+                Step::PullInnerRefresh { offer: Some(offer) }
+            }
+            Some(_) => return Err(stale()),
+        };
+        send::<Value>(state, p, pull).await?;
         record(phases, pull_phase, t);
         let t = Instant::now();
         send::<Value>(state, p, Step::Finish { part, operation }).await?;
@@ -247,20 +298,45 @@ pub(crate) async fn cleanup(state: &AppState) -> db::Result<bool> {
     let mut pending = stream::iter(replicas::pending().await?)
         .map(|r| async move {
             let p = r.plan;
-            if !r.staging && super::kinds::instances::seed_held(state, p.instance_id as i64) {
+            if !r.persistent
+                && !r.staging
+                && super::kinds::instances::seed_held(state, p.instance_id as i64)
+            {
                 return Ok::<bool, laravel::Error>(false); // The last create will wake us.
             }
             let node = if r.staging { &p.source } else { &p.destination };
             if !state.presence.is_online(node) {
                 return Ok(true);
             }
-            let step = Step::Cleanup {
-                staging: r.staging,
-                expected: r.identity,
+            let _claim;
+            let step = if r.persistent {
+                _claim = stage_claim(state, &p).await?;
+                if !replicas::stage_retired(&p).await? {
+                    return Ok(false);
+                }
+                if r.staging {
+                    Step::CleanupSourceStage
+                } else {
+                    Step::CleanupDestinationStage
+                }
+            } else {
+                Step::Cleanup {
+                    staging: r.staging,
+                    expected: r.identity,
+                }
             };
             match send::<Value>(state, &p, step).await {
-                Ok(receipt) if receipt["generation"] == p.generation.to_string() => {
-                    replicas::cleaned(p.generation, r.staging).await?;
+                Ok(receipt)
+                    if receipt["generation"] == p.generation.to_string()
+                        && (!r.persistent
+                            || (receipt["stage_removed"] == true
+                                && receipt["source"] == r.staging)) =>
+                {
+                    if r.persistent {
+                        replicas::stage_cleaned(&p, r.staging).await?;
+                    } else {
+                        replicas::cleaned(p.generation, r.staging).await?;
+                    }
                     Ok(false)
                 }
                 _ => {

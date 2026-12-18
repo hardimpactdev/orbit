@@ -4093,6 +4093,7 @@ dependencies = [
 name = "orbit-incus"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "rcgen",
  "regex",
  "rustix",
@@ -4101,6 +4102,8 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "tokio",
+ "tokio-websockets",
  "tungstenite",
  "uuid",
 ]
