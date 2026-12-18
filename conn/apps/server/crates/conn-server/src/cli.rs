@@ -32,7 +32,7 @@ usage:
               [--base-dir <dir>] [--state-dir <dir>] [--project <dir>]... [--label <name>]
               [--mode web|desktop] [--bootstrap-fd <fd>] [--no-browser]
               [--session-idle-timeout <minutes>] [--sdk-host <path>]
-              [--scratch-dir <dir>] [--managed-provision <file>] [<cwd>]
+              [--scratch-dir <dir>] [<cwd>]
   conn-server pair [--scopes <list>] [--ttl <ttl>] [--label <label>]
   conn-server auth pairing create [--scopes <list>] [--ttl <ttl>] [--label <label>] [--base-url <url>] [--json]
   conn-server auth pairing list [--json]
@@ -84,8 +84,6 @@ pub struct ServeArgs {
     pub session_idle: conn_engine::IdleTimeout,
     /// `--sdk-host`: where the SDK host is. `None`: found by the provider.
     pub sdk_host: Option<PathBuf>,
-    /// `--managed-provision`: the protected input of a managed target (`managed/provision.rs`).
-    pub managed_provision: Option<PathBuf>,
     /// `--scratch-dir`: an absolute folder for No project threads. `None`: `<state-dir>/scratch`.
     pub scratch_dir: Option<PathBuf>,
 }
@@ -471,7 +469,6 @@ fn serve_args(args: &Args, state_dir: PathBuf) -> Result<Command, String> {
         "--session-idle-timeout",
         "--sdk-host",
         "--scratch-dir",
-        "--managed-provision",
     ])?;
     let subcommand = args.positionals.first().map(String::as_str);
     let positional_cwd = match subcommand {
@@ -552,7 +549,6 @@ fn serve_args(args: &Args, state_dir: PathBuf) -> Result<Command, String> {
         bootstrap_fd,
         session_idle,
         sdk_host: args.value("--sdk-host").map(PathBuf::from),
-        managed_provision: args.value("--managed-provision").map(PathBuf::from),
         scratch_dir,
     }))
 }
@@ -1293,6 +1289,31 @@ mod tests {
         assert!(parse(args("auth session issue --bogus 1")).is_err());
         assert!(parse(args("auth session issue --scopes root")).is_err());
         assert!(parse(args("frobnicate")).is_err());
+    }
+
+    /// Managed mode is gone (plan 227, 2D-3): `--managed-provision` is an unknown flag, in
+    /// both spellings and with or without `serve`, and the usage no longer lists it.
+    #[test]
+    fn removed_managed_provision_flag_is_refused() {
+        for line in [
+            "--managed-provision /etc/conn/provision.json",
+            "serve --managed-provision /etc/conn/provision.json",
+            "serve --managed-provision=/etc/conn/provision.json --state-dir /s",
+        ] {
+            let error = parse(args(line)).expect_err(line);
+            assert!(
+                error.contains("unknown flag `--managed-provision`"),
+                "`{line}` must refuse the flag, got `{error}`"
+            );
+        }
+        assert!(
+            !USAGE.contains("managed"),
+            "USAGE must not list managed mode"
+        );
+        assert!(matches!(
+            parse(args("serve --state-dir /s")),
+            Ok(Command::Serve(_))
+        ));
     }
 
     #[test]

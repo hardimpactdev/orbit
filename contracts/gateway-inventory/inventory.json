@@ -33,10 +33,6 @@
     "contracts/gateway-operations/tests/operation-show-node-action.json": ["operation-show"]
   },
   "retirement": {
-    "conn-managed-ack": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/managed/gateway.rs"},
-    "conn-managed-authority": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/managed/gateway.rs"},
-    "conn-managed-introspect": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/managed/gateway.rs"},
-    "conn-managed-realtime": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/managed/gateway.rs"},
     "conn-thread-record": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/thread_push.rs"}
   }
 }

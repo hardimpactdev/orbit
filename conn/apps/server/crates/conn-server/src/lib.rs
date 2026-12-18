@@ -1,7 +1,6 @@
 //! The Conn server: HTTP and WebSocket listener, pairing endpoints, method table.
 
 pub mod acp_mcp_bridge;
-pub mod attention;
 pub mod auth;
 pub mod cli;
 pub mod console;
@@ -18,7 +17,6 @@ pub mod keybindings;
 pub mod laravel_app;
 pub mod limits;
 pub mod local_servers;
-pub mod managed;
 pub mod methods;
 pub mod model_manifest;
 pub use conn_app_db::models;

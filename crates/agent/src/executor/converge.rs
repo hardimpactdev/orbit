@@ -612,19 +612,29 @@ mod tests {
         assert!(!std::path::Path::new(&ctx.roles.station_path()).exists());
         assert!(!out.to_string().contains("secret"), "{out}");
 
-        // Station step change detection covers fetch, unpack, and current symlink flip.
+        // Station step change detection covers fetch, unpack, and current symlink flip of the
+        // digest-keyed install and of the embedded fallback an existing Instance may keep.
         let s = crate::executor::roles::tests::settings("orbit");
+        let digest = "b".repeat(64);
         assert!(roles::runtime::station_step_changed(
             &s,
-            &["fetch station aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+            &[format!("fetch station {digest}").as_str()]
         ));
         assert!(roles::runtime::station_step_changed(
             &s,
-            &["runtime conn-server 0.7.3"]
+            &[format!("runtime conn-server {digest}").as_str()]
         ));
         assert!(roles::runtime::station_step_changed(
             &s,
-            &["link /opt/orbit-runtime/conn-server/current -> 0.7.3"]
+            &[format!("link /opt/orbit-runtime/conn-server/current -> {digest}").as_str()]
+        ));
+        assert!(roles::runtime::station_step_changed(
+            &s,
+            &[format!(
+                "link /opt/orbit-runtime/conn-server/current -> {}",
+                roles::pins::CONN_SERVER_VERSION
+            )
+            .as_str()]
         ));
         assert!(!roles::runtime::station_step_changed(
             &s,
@@ -674,7 +684,7 @@ mod tests {
                 // Must plan Station A, never silently downgrade to embedded pins::CONN_SERVER_VERSION.
                 assert!(steps.iter().any(|st| matches!(
                     st,
-                    roles::Step::RuntimeStation { id, .. } if id == &pin_a.commit
+                    roles::Step::RuntimeStation { id, .. } if id == &pin_a.sha256
                 )));
                 role::record_applied(s, role, &roles::check::plan_digest(steps))?;
                 Ok(vec![])
@@ -711,11 +721,11 @@ mod tests {
                 assert_eq!(s.station.as_ref(), Some(&pin_b));
                 assert!(steps.iter().any(|st| matches!(
                     st,
-                    roles::Step::RuntimeStation { id, .. } if id == &pin_b.commit
+                    roles::Step::RuntimeStation { id, .. } if id == &pin_b.sha256
                 )));
                 role::record_applied(s, role, &roles::check::plan_digest(steps))?;
                 Ok(vec![json!({
-                    "step": format!("link /opt/orbit-runtime/conn-server/current -> {}", pin_b.commit),
+                    "step": format!("link /opt/orbit-runtime/conn-server/current -> {}", pin_b.sha256),
                     "changed": true
                 })])
             },

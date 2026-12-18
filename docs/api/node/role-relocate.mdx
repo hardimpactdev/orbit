@@ -68,5 +68,5 @@ Pass an [`Idempotency-Key`](/concepts/operations#safe-retries) to replay the sam
 | `409` | `node.has_routes` | The source has other Routes that need an active Caddy role. |
 | `422` | `node.role_conflict` | The destination already has a conflicting role or runs the serving Gateway and is taking ingress. |
 | `422` | `operation.kind_unavailable` | One of the Nodes does not run a managed Linux agent. |
-| `422` | `validation.failed` | The role cannot be relocated (such as `gateway` or `vpn`, even with `force: true`), a request field is invalid, or the ingress source or destination failed validation. See `error.details`. |
+| `422` | `validation.failed` | The role cannot be relocated (such as `gateway`, `vpn` or `nats`, even with `force: true`; `nats` moves only through dedicated broker adoption and relocation, which is not built yet), a request field is invalid, or the ingress source or destination failed validation. See `error.details`. |
 | `429` | `instance.task_capacity_reached` | `app-dev`: the destination's `task_slots` can't hold the source's sleeping task copies. |

@@ -276,47 +276,149 @@ impl RolloutBackoff {
     }
 }
 
+/// Why [`mint_active_station_pin`] could not mint a verified Linux Station pin.
+///
+/// Every variant is a visible, named outcome: callers decide whether the missing pin is fatal
+/// (a new development instance needs one) or tolerable (an existing instance keeps its Station).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StationPinError {
+    /// UpCloud S3 release artifact storage is not configured on this Gateway.
+    StorageUnconfigured,
+    /// S3 storage is configured, but no Linux Station release has been published yet.
+    NotPublished,
+    /// The active Linux Station publication row does not form a valid Station identity.
+    InvalidPublication(String),
+    /// Storage configuration, the publication ledger or presigning failed.
+    Failed(String),
+}
+
+impl StationPinError {
+    /// Stable machine-readable code for this outcome.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::StorageUnconfigured => "station.storage_unconfigured",
+            Self::NotPublished => "station.not_published",
+            Self::InvalidPublication(_) => "station.invalid_publication",
+            Self::Failed(_) => "station.pin_failed",
+        }
+    }
+
+    /// Whether Gateway simply has no active Linux Station release to offer, as opposed to a
+    /// fault reading or signing one.
+    pub(crate) fn is_unavailable(&self) -> bool {
+        matches!(self, Self::StorageUnconfigured | Self::NotPublished)
+    }
+}
+
+impl std::fmt::Display for StationPinError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StorageUnconfigured => f.write_str(
+                "station.storage_unconfigured: UpCloud S3 release artifact storage is not configured, so Gateway has no verified Linux Station release",
+            ),
+            Self::NotPublished => f.write_str(
+                "station.not_published: no Linux Station release has been published to S3 yet",
+            ),
+            Self::InvalidPublication(revision) => write!(
+                f,
+                "station.invalid_publication: active Linux Station publication {revision} is invalid"
+            ),
+            Self::Failed(message) => write!(f, "station.pin_failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for StationPinError {}
+
 /// Mints a fresh ephemeral 35-minute SigV4 presigned GET [`StationPin`] for the currently active
-/// S3-published Linux Station release, or returns `Ok(None)` when UpCloud S3 storage is not
-/// configured or no Linux Station has been published yet.
+/// S3-published Linux Station release.
+///
+/// Returns [`StationPinError::StorageUnconfigured`] when UpCloud S3 storage is not configured and
+/// [`StationPinError::NotPublished`] when no Linux Station has been published yet: never a silent
+/// empty result.
 ///
 /// Called strictly at `node.converge` dispatch time so raw SigV4 query signatures are NEVER stored
 /// in SQLite (`operations`, `operation_steps`, `activities`) or emitted in logs.
-pub(crate) async fn mint_active_station_pin() -> Result<Option<StationPin>, String> {
+pub(crate) async fn mint_active_station_pin() -> Result<StationPin, StationPinError> {
     mint_active_station_pin_at(Utc::now()).await
 }
 
 pub(crate) async fn mint_active_station_pin_at(
     now: DateTime<Utc>,
-) -> Result<Option<StationPin>, String> {
-    let Some(cfg) = config::load_config()
+) -> Result<StationPin, StationPinError> {
+    let cfg = config::load_config()
         .await
-        .map_err(|err| format!("load release artifact storage: {err}"))?
-    else {
-        return Ok(None);
-    };
+        .map_err(|err| StationPinError::Failed(format!("load release artifact storage: {err}")))?
+        .ok_or(StationPinError::StorageUnconfigured)?;
     let key = ArtifactKey::LinuxStation.as_str();
-    let Some(record) = config::latest_active_publication(&key)
+    let record = config::latest_active_publication(&key)
         .await
-        .map_err(|err| format!("load active Linux Station publication: {err}"))?
-    else {
-        return Ok(None);
-    };
-    let Some(identity) = record.station_identity() else {
-        return Ok(None);
-    };
-    let http = http_client().map_err(|err| format!("build S3 client: {err}"))?;
+        .map_err(|err| {
+            StationPinError::Failed(format!("load active Linux Station publication: {err}"))
+        })?
+        .ok_or(StationPinError::NotPublished)?;
+    let identity = record
+        .station_identity()
+        .ok_or_else(|| StationPinError::InvalidPublication(record.revision.clone()))?;
+    let http =
+        http_client().map_err(|err| StationPinError::Failed(format!("build S3 client: {err}")))?;
     let presigned = cfg
         .s3(&http)
         .presign_get_at(&record.archive_key(), STATION_PRESIGN_TTL_SECS, now)
-        .map_err(|err| format!("presign Linux Station archive: {err}"))?;
+        .map_err(|err| StationPinError::Failed(format!("presign Linux Station archive: {err}")))?;
     let pin = StationPin {
         identity,
         url: presigned.into(),
     };
     pin.validate()
-        .map_err(|err| format!("invalid Linux Station pin: {err}"))?;
-    Ok(Some(pin))
+        .map_err(|err| StationPinError::Failed(format!("invalid Linux Station pin: {err}")))?;
+    Ok(pin)
+}
+
+async fn verify_station_retained_owned(
+    storage_cfg: &ReleaseStorageConfig,
+    http: &reqwest::Client,
+    record: PublicationRecord,
+) -> Result<(), String> {
+    verify_station_retained(&storage_cfg.s3(http), &record).await
+}
+
+/// Confirms one retained Linux Station publication is still fetchable from S3: its immutable
+/// archive and `manifest.json` exist, and the archive has exactly the recorded byte count.
+async fn verify_station_retained(
+    s3: &orbit_gateway_core::release_storage::S3Client<'_>,
+    record: &PublicationRecord,
+) -> Result<(), String> {
+    let archive_key = record.archive_key();
+    match s3.head_object(&archive_key).await {
+        Ok(Some(head)) if head.content_length == record.archive_bytes => {}
+        Ok(Some(head)) => {
+            return Err(format!(
+                "retained Linux Station archive {archive_key} has {} bytes, expected {}",
+                head.content_length, record.archive_bytes
+            ));
+        }
+        Ok(None) => {
+            return Err(format!(
+                "retained Linux Station archive {archive_key} is missing from S3"
+            ));
+        }
+        Err(err) => {
+            return Err(format!(
+                "check retained Linux Station archive {archive_key}: {err}"
+            ));
+        }
+    }
+    let manifest_key = record.manifest_key();
+    match s3.head_object(&manifest_key).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(format!(
+            "retained Linux Station manifest {manifest_key} is missing from S3"
+        )),
+        Err(err) => Err(format!(
+            "check retained Linux Station manifest {manifest_key}: {err}"
+        )),
+    }
 }
 
 /// Sanity-checks a downloaded Linux Station `.tar.gz` archive on Hub before S3 publication:
@@ -543,6 +645,9 @@ pub(crate) struct ReconcileReport {
     pub skipped_backoff: Vec<String>,
     pub retry_after: Option<Duration>,
     pub errors: Vec<String>,
+    /// The active release was not promoted because a selected or carried-forward retained
+    /// artifact is not fetchable from S3.
+    pub promotion_refused: bool,
 }
 
 fn current_time(fixed_now: Option<DateTime<Utc>>) -> DateTime<Utc> {
@@ -613,6 +718,7 @@ async fn reconcile_once(
                 .map_err(|err| err.to_string())
         },
         |verified| publish_and_prune_linux_station(gateway, &storage_cfg, &http, verified, None),
+        |record| verify_station_retained_owned(&storage_cfg, &http, record),
     )
     .await;
 
@@ -728,13 +834,18 @@ async fn publish_and_prune_linux_station(
 ///
 /// Pass `fixed_now: None` in production so each stage (publish, prune, node freshness, backoff)
 /// samples a fresh `Utc::now()`, or `Some(ts)` in deterministic tests.
-pub(crate) async fn reconcile_with<F1, F2, F3, Fut1, Fut2, Fut3>(
+///
+/// Before promoting the active Linux Station to any node, `verify_retained` must confirm that the
+/// selected release and every carried-forward retained release are fetchable from S3. Any
+/// unfetchable artifact refuses the promotion for this pass with a visible error.
+pub(crate) async fn reconcile_with<F1, F2, F3, F4, Fut1, Fut2, Fut3, Fut4>(
     gateway: &AppState,
     backoff: &Mutex<RolloutBackoff>,
     fixed_now: Option<DateTime<Utc>>,
     newer_station: F1,
     download_station: F2,
     mut publish_station: F3,
+    mut verify_retained: F4,
 ) -> ReconcileReport
 where
     F1: FnOnce(Option<String>) -> Fut1,
@@ -743,6 +854,8 @@ where
     Fut2: Future<Output = Result<Option<Download>, String>>,
     F3: FnMut(VerifiedStationArchive) -> Fut3,
     Fut3: Future<Output = Result<PublicationRecord, String>>,
+    F4: FnMut(PublicationRecord) -> Fut4,
+    Fut4: Future<Output = Result<(), String>>,
 {
     let mut report = ReconcileReport::default();
     let artifact_key = ArtifactKey::LinuxStation.as_str();
@@ -809,7 +922,47 @@ where
     report.active_commit = Some(identity.commit.clone());
     let target_digest = identity.digest();
 
-    // 2. Roll out active Linux Station via scoped `node.converge` (`roles: ["app-dev"]`, `full: false`)
+    // 2. Refuse promotion unless the selected release and every carried-forward retained release
+    //    are still fetchable from S3, so no node is pointed at, or falls back to, a missing archive.
+    let retained = match config::list_active_publications(&artifact_key).await {
+        Ok(records) => records,
+        Err(err) => {
+            report
+                .errors
+                .push(format!("list retained linux/station publications: {err}"));
+            merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+            return report;
+        }
+    };
+    let mut to_verify = vec![active.clone()];
+    to_verify.extend(retained.into_iter().filter(|r| r.id != active.id));
+    let mut unfetchable = Vec::new();
+    for record in to_verify {
+        if let Err(err) = verify_retained(record).await {
+            unfetchable.push(err);
+        }
+    }
+    if !unfetchable.is_empty() {
+        let message = format!(
+            "station.retention_unverified: refusing to promote Linux Station {}: {}",
+            identity.commit,
+            unfetchable.join("; ")
+        );
+        record_sync_audit(
+            &identity.commit,
+            "failed",
+            Some("station.retention_unverified"),
+            Some(&message),
+            json!({"stage": "promote", "unfetchable": unfetchable.len()}),
+        )
+        .await;
+        report.errors.push(message);
+        report.promotion_refused = true;
+        merge_retry(&mut report.retry_after, SOURCE_ERROR_RETRY_DELAY);
+        return report;
+    }
+
+    // 3. Roll out active Linux Station via scoped `node.converge` (`roles: ["app-dev"]`, `full: false`)
     //    to online drifted Linux `app-dev` nodes.
     let nodes = match db::list_nodes(None, i64::MAX as usize).await {
         Ok(nodes) => nodes,
@@ -1471,8 +1624,11 @@ mod tests {
         let now = Utc::now();
         let commit = commit_sha(0x9a);
 
-        // Unconfigured S3: mint_active_station_pin returns None cleanly (embedded fallback stays intact).
-        assert_eq!(mint_active_station_pin_at(now).await.unwrap(), None);
+        // Unconfigured S3: mint_active_station_pin reports the named unavailable outcome.
+        assert_eq!(
+            mint_active_station_pin_at(now).await,
+            Err(StationPinError::StorageUnconfigured)
+        );
 
         // Configure S3 with a public UpCloud HTTPS endpoint (presign_get_at is pure local SigV4).
         seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
@@ -1579,6 +1735,7 @@ mod tests {
                 .await
                 .map_err(|e| e.to_string())
             },
+            async |_| Ok(()),
         )
         .await;
 
@@ -1715,6 +1872,7 @@ mod tests {
             async |_| Ok(None),
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
+            async |_| Ok(()),
         )
         .await;
         assert_eq!(r1.admitted_operations.len(), 1);
@@ -1730,6 +1888,7 @@ mod tests {
             async |_| Ok(None),
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
+            async |_| Ok(()),
         )
         .await;
         assert!(r2.admitted_operations.is_empty());
@@ -1744,6 +1903,7 @@ mod tests {
             async |_| Ok(None),
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
+            async |_| Ok(()),
         )
         .await;
         assert!(r3.admitted_operations.is_empty());
@@ -1773,10 +1933,169 @@ mod tests {
             async |_| Ok(None),
             async |_, _| unreachable!(),
             |_| async { unreachable!() },
+            async |_| Ok(()),
         )
         .await;
         assert_eq!(r4.admitted_operations.len(), 1);
         let _ = finished(&state, &r4.admitted_operations[0].1.to_string()).await;
+    }
+
+    fn seed_station_publication(
+        commit: &str,
+        sha_char: char,
+        bytes: u64,
+        at: DateTime<Utc>,
+    ) -> impl Future<Output = PublicationRecord> {
+        let commit = commit.to_owned();
+        async move {
+            let filename = Binary::Station(Platform::LinuxX86_64).asset(&commit);
+            let paths = ArtifactKey::LinuxStation
+                .object_paths(&commit, &filename)
+                .unwrap();
+            config::record_publication(&NewPublication {
+                artifact_key: &ArtifactKey::LinuxStation.as_str(),
+                revision: &commit,
+                s3_prefix: &paths.prefix,
+                archive_filename: &filename,
+                archive_sha256: &sha_char.to_string().repeat(64),
+                archive_bytes: bytes,
+                signing_operation_id: None,
+                published_at: at,
+            })
+            .await
+            .unwrap()
+        }
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn mint_active_station_pin_errors_visibly_when_s3_unconfigured(_app: Application) {
+        let now = Utc::now();
+
+        // Even with a recorded publication, unconfigured storage is a named error, never `Ok(None)`.
+        seed_station_publication(&commit_sha(0x21), '3', 1024, now).await;
+        let err = mint_active_station_pin_at(now)
+            .await
+            .expect_err("unconfigured S3 storage must not mint a pin");
+        assert_eq!(err, StationPinError::StorageUnconfigured);
+        assert_eq!(err.code(), "station.storage_unconfigured");
+        assert!(err.is_unavailable());
+        assert!(
+            err.to_string().contains("not configured"),
+            "error must name the missing storage: {err}"
+        );
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn mint_active_station_pin_errors_visibly_when_nothing_is_published(_app: Application) {
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        let err = mint_active_station_pin_at(Utc::now())
+            .await
+            .expect_err("no publication must not mint a pin");
+        assert_eq!(err, StationPinError::NotPublished);
+        assert_eq!(err.code(), "station.not_published");
+        assert!(err.is_unavailable());
+    }
+
+    #[laravel::test(app = with_station_agent)]
+    async fn promote_refuses_unfetchable_retained_station_artifact(app: Application) {
+        let state = test_state(&app).await;
+        let agent = state.bus.agent().expect("fake agent");
+        let now = Utc::now();
+        let carried = commit_sha(0x31);
+        let selected = commit_sha(0x32);
+
+        seed_s3_storage_config("https://s3.nl-ams1.upcloudobjects.com").await;
+        insert_node_with_roles("dev-drifted", "linux", &[("app-dev", "active")]).await;
+        db::record_seal_key("dev-drifted", &agent.seal_key("dev-drifted"))
+            .await
+            .unwrap();
+        crate::presence::test_seen("dev-drifted", "0.1.0", now)
+            .await
+            .unwrap();
+        record_node_state(&state, "dev-drifted", None, now);
+
+        seed_station_publication(&carried, '4', 1024, now - TimeDelta::hours(1)).await;
+        seed_station_publication(&selected, '5', 2048, now).await;
+
+        let backoff = Mutex::new(RolloutBackoff::default());
+        let pass = async |missing: Option<String>| {
+            let checked = StdMutex::new(Vec::<String>::new());
+            let report = reconcile_with(
+                &state,
+                &backoff,
+                Some(now),
+                async |_| Ok(None),
+                async |_, _| unreachable!(),
+                |_| async { unreachable!() },
+                async |record: PublicationRecord| {
+                    checked.lock().unwrap().push(record.revision.clone());
+                    if missing.as_deref() == Some(record.revision.as_str()) {
+                        Err(format!(
+                            "retained Linux Station archive {} is missing from S3",
+                            record.archive_key()
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            (report, checked.into_inner().unwrap())
+        };
+
+        // A missing carried-forward artifact refuses the promotion of the selected release.
+        let (report, checked) = pass(Some(carried.clone())).await;
+        assert_eq!(
+            checked,
+            vec![selected.clone(), carried.clone()],
+            "selected first, then every carried-forward release"
+        );
+        assert!(report.promotion_refused);
+        assert!(report.admitted_operations.is_empty(), "{report:?}");
+        assert_eq!(report.retry_after, Some(SOURCE_ERROR_RETRY_DELAY));
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|e| e.starts_with("station.retention_unverified") && e.contains(&carried)),
+            "{:?}",
+            report.errors
+        );
+
+        // A missing selected artifact refuses the promotion too.
+        let (report, _) = pass(Some(selected.clone())).await;
+        assert!(report.promotion_refused);
+        assert!(report.admitted_operations.is_empty(), "{report:?}");
+        assert!(
+            report.errors.iter().any(|e| e.contains(&selected)),
+            "{:?}",
+            report.errors
+        );
+        assert!(
+            agent.runs().iter().all(|r| r.kind != action::NODE_CONVERGE),
+            "no converge may be dispatched while retention is unverified"
+        );
+
+        // The refusal is audited with a named code.
+        let audited = db::sql(
+            "SELECT COUNT(*) FROM activities WHERE error_code = 'station.retention_unverified'",
+        )
+        .unwrap()
+        .select_one()
+        .await
+        .unwrap()
+        .expect("count row");
+        let audited: i64 = audited.try_get(0).unwrap();
+        assert_eq!(audited, 2);
+
+        // Once every retained artifact is fetchable, the selected release is promoted.
+        let (report, _) = pass(None).await;
+        assert!(!report.promotion_refused);
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.active_commit.as_deref(), Some(selected.as_str()));
+        assert_eq!(report.admitted_operations.len(), 1);
+        let done = finished(&state, &report.admitted_operations[0].1.to_string()).await;
+        assert_eq!(done["status"], "succeeded", "{done}");
     }
 
     #[test]

@@ -27,7 +27,6 @@ spec.loader.exec_module(callers)
 CLIENT = "conn/crates/conn-orbit/src/client.rs"
 GATEWAY = "conn/crates/conn-orbit/src/gateway.rs"
 TOOLBAR = "conn/apps/gpui/crates/conn-web-toolbar/src/orbit.rs"
-ATTENTION = "conn/apps/server/crates/conn-server/src/attention.rs"
 PUSH = "conn/apps/ios/Conn/PushRegistration.swift"
 LOADING = "conn/apps/gpui/panels/tasks/src/lib/loading.ts"
 MANIFEST = "conn/apps/gpui/panels/nodes-relay/conn-panel.json"
@@ -38,7 +37,7 @@ THREAD_PUSH = "conn/apps/server/crates/conn-server/src/thread_push.rs"
 ORBIT_LINK = "conn/apps/server/crates/conn-server/src/orbit_link.rs"
 PANELS = "conn/crates/conn-orbit/src/panels.rs"
 THREAD_START = "conn/crates/conn-orbit/src/thread_start.rs"
-MANAGED = "conn/apps/server/crates/conn-server/src/managed"
+MODULE = "conn/apps/server/crates/conn-server/src/sleeper"
 
 
 def problems(root: Path) -> list[str]:
@@ -67,7 +66,7 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (37, 87, 1))
+                          counts["use_records_test_only"]), (37, 82, 1))
         self.assertEqual(counts["served_ids_called"], 51)
         self.assertEqual(counts["served_ids_called_by"], {"conn": 47, "orbit": 4, "orbit_local": 2})
 
@@ -77,20 +76,19 @@ class RealTree(unittest.TestCase):
         self.assertEqual(state[("GET", "/api/v1/instances/resolve")], ("supported", "instance-resolve"))
         self.assertNotIn("repair", {s for s, _ in state.values()})
         self.assertEqual(state[("PUT", "/api/v1/conn/me/push-device")], ("deferred", None))
-        self.assertEqual(state[("POST", "/api/v1/conn/managed/attention")],
-                         ("retirement-candidate", None))
         candidates = {k for k, (s, _) in state.items() if s == "retirement-candidate"}
-        self.assertEqual(len(candidates), 6)
+        self.assertEqual(len(candidates), 1)
         self.assertEqual(state[("POST", "/api/v1/conn/environments/{environment}/threads")],
                          ("retirement-candidate", "conn-thread-record"))
         # 2B-7 retired Station's pairing calls: no caller makes them any more.
         self.assertNotIn(("POST", "/api/v1/conn/environments/{environment}/pairings"), state)
         self.assertNotIn(("GET", "/api/v1/conn/environments/{environment}/pairings/{pairing}"), state)
+        # 2D-3 removed managed mode: nothing posts to /conn/managed any more.
+        self.assertFalse([k for k in state if k[1].startswith("/api/v1/conn/managed/")])
         self.assertEqual(state[("GET", "/api/v1/conn/panels")], ("test-only", None))
         self.assertEqual({o["consumer"]: o["status"] for o in self.other
                           if o["kind"] == "classified"},
-                         {"native attention sender": "inactive",
-                          "OrbitProfileClient::list_panels": "test-only"})
+                         {"OrbitProfileClient::list_panels": "test-only"})
         arms = [c for c in self.calls if c["kind"] == "allowlist"]
         self.assertEqual(len(arms), 37)
         self.assertTrue(all(c["status"] == "supported" and c["id"] for c in arms))
@@ -229,13 +227,6 @@ class Mutations(unittest.TestCase):
         self.assertEqual(problems(self.tmp), [
             "now served: PUT /api/v1/conn/me/push-device is conn-push-device-set; mark it supported"])
 
-    def test_the_native_attention_sender_starts_sending(self):
-        self.edit(ATTENTION, "pub fn native_sender() -> Option<Arc<dyn AttentionSender>> {\n    None\n}",
-                  "pub fn native_sender() -> Option<Arc<dyn AttentionSender>> {\n    Some(build())\n}")
-        self.assertEqual(problems(self.tmp), [
-            f"classification broken: native attention sender ({ATTENTION}) no longer holds; "
-            "add a caller row"])
-
     def test_the_panels_helper_called_outside_tests(self):
         self.add("conn/crates/conn-orbit/src/use_panels.rs",
                  "pub async fn load(c: &Client) { let _ = c.list_panels().await; }\n")
@@ -324,7 +315,13 @@ class Regressions(Mutations):
                             for f in found), found)
         self.assertTrue(any(f.startswith("stale caller row: POST /api/v1/conn/environments") for f in found))
 
+    def request_line(self) -> int:
+        """The line of thread_push's `fn request`, where these tests insert their code."""
+        text = (self.tmp / THREAD_PUSH).read_text()
+        return text[:text.index("fn request(base: &str, thread: &NewThread)")].count("\n") + 1
+
     def test_a_second_threads_request_in_thread_push(self):
+        line = self.request_line()
         self.edit(THREAD_PUSH, "fn request(base: &str, thread: &NewThread)",
                   "pub async fn forget(base: &str, id: &str) {\n"
                   "    let url = format!(\"{base}/api/v1/conn/environments/{id}/threads\");\n"
@@ -332,11 +329,12 @@ class Regressions(Mutations):
                   "fn request(base: &str, thread: &NewThread)")
         found = problems(self.tmp)
         self.assertEqual(len(found), 2, found)
-        self.assertIn(f"undocumented Gateway call: DELETE /api/v1/conn/environments/{{}}/threads at {THREAD_PUSH}:121", found)
+        self.assertIn(f"undocumented Gateway call: DELETE /api/v1/conn/environments/{{}}/threads at {THREAD_PUSH}:{line + 1}", found)
         self.assertIn(f"boundary changed: thread_push sends one method, POST ({THREAD_PUSH}) matches 2 times, "
                       "not 1; review the calls it lets through and update callers.json", found)
 
     def test_a_far_threads_url_without_a_method(self):
+        line = self.request_line()
         self.edit(THREAD_PUSH, "fn request(base: &str, thread: &NewThread)",
                   "pub fn other(base: &str) -> String {\n"
                   "    format!(\"{base}/api/v1/conn/environments/{}/threads\", \"x\")\n}\n\n"
@@ -344,9 +342,11 @@ class Regressions(Mutations):
         found = problems(self.tmp)
         self.assertEqual(len(found), 1, found)
         self.assertRegex(found[0], r"thread_push.rs has 2 literal sites \? /api/v1/conn/environments/\{\}/threads "
-                                   r"\(lines 121, 126\), its row names 1")
+                                   rf"\(lines {line + 1}, {line + 6}\), its row names 1")
 
     def test_orbit_link_uses_of_a_listed_path(self):
+        text = (self.tmp / ORBIT_LINK).read_text()
+        line = text[:text.index("    pub(crate) async fn environments(&self)")].count("\n") + 1
         self.edit(ORBIT_LINK, "    pub(crate) async fn environments(&self)",
                   "    async fn forget(&self) {\n"
                   "        let path = String::from(\"/api/v1/instances\");\n"
@@ -355,7 +355,7 @@ class Regressions(Mutations):
                   "    pub(crate) async fn environments(&self)")
         found = problems(self.tmp)
         self.assertEqual(len(found), 2, found)
-        self.assertIn(f"undocumented Gateway call: ? /api/v1/instances at {ORBIT_LINK}:276", found)
+        self.assertIn(f"undocumented Gateway call: ? /api/v1/instances at {ORBIT_LINK}:{line + 1}", found)
         self.assertTrue(found[0].startswith(f"{ORBIT_LINK} has 2 literal sites GET /api/v1/nodes"), found)
 
     def test_a_renamed_panels_helper_called_from_shipped_code(self):
@@ -412,6 +412,7 @@ class Regressions(Mutations):
         self.assertRegex(found[0], r"^allowlist is_allowed_conn_method admits Post outside a")
 
     def test_a_raised_gap_count_needs_the_baseline_too(self):
+        line = self.request_line()
         self.edit(THREAD_PUSH, "fn request(base: &str, thread: &NewThread)",
                   "pub fn other(base: &str) -> String {\n"
                   "    format!(\"{base}/api/v1/conn/environments/{}/threads\", \"x\")\n}\n\n"
@@ -421,7 +422,7 @@ class Regressions(Mutations):
         self.assertEqual(len(found), 1, found)
         self.assertRegex(found[0], r"^unsupported Hub call conn-server thread_push POST "
                                    r"/api/v1/conn/environments/\{environment\}/threads \(retirement-candidate\) "
-                                   r"has 2 call sites .* \(lines 121, 126\), its baseline entry names 1$")
+                                   rf"has 2 call sites .* \(lines {line + 1}, {line + 6}\), its baseline entry names 1$")
 
     def test_baseline_entries_are_exact_and_unique(self):
         path = self.tmp / callers.DATA
@@ -431,9 +432,9 @@ class Regressions(Mutations):
         path.write_text(json.dumps(data))
         found = problems(self.tmp)
         self.assertEqual(len(found), 2, found)
-        self.assertTrue(found[1].startswith("bad unsupported baseline entry: conn-server managed target FETCH"))
-        self.assertTrue(found[0].startswith("two unsupported baseline entries for conn-server managed target "
-                                            "POST /api/v1/conn/managed/authority"))
+        self.assertTrue(found[1].startswith("bad unsupported baseline entry: conn-server thread_push FETCH"))
+        self.assertTrue(found[0].startswith("two unsupported baseline entries for conn-server thread_push "
+                                            "POST /api/v1/conn/environments/{environment}/threads"))
 
     def test_the_check_counts_calls_by_client_and_lists_each_gap(self):
         calls, other, _ = callers.inventory(ROOT, callers.document_from(ROOT))
@@ -445,13 +446,12 @@ class Regressions(Mutations):
                       f"{PUSH}:125", counts["unsupported_calls"])
 
     def test_cfg_test_module_files_are_test_code(self):
-        real = ROOT / MANAGED / "mod.rs"
-        self.add(f"{MANAGED}/mod.rs", real.read_text() +
+        self.add(f"{MODULE}/mod.rs", 'pub fn s() {}\n\n#[cfg(test)]\nmod tests;\n'
                  '#[cfg(any(test, feature = "lab"))]\nmod lab;\n')
-        self.add(f"{MANAGED}/tests.rs", 'fn t() { let _ = "/api/v1/conn/managed/nope"; }\n')
-        self.add(f"{MANAGED}/lab.rs", 'pub fn u() -> &\'static str { "/api/v1/conn/managed/lab" }\n')
+        self.add(f"{MODULE}/tests.rs", 'fn t() { let _ = "/api/v1/conn/sleeper/nope"; }\n')
+        self.add(f"{MODULE}/lab.rs", 'pub fn u() -> &\'static str { "/api/v1/conn/sleeper/lab" }\n')
         self.assertEqual(problems(self.tmp), [
-            f"undocumented Gateway call: ? /api/v1/conn/managed/lab at {MANAGED}/lab.rs:1"])
+            f"undocumented Gateway call: ? /api/v1/conn/sleeper/lab at {MODULE}/lab.rs:1"])
 
     def test_dev_scope_is_reported_not_scanned(self):
         self.add("conn/tools/design-labs/lab-gpui/mock.ts", 'fetch("/api/v1/instances/1/sleep");\n')
@@ -465,16 +465,17 @@ class Regressions(Mutations):
 UNSUPPORTED_NOT_GAP = [
     "conn-environment-cleanup", "conn-environment-list", "conn-environment-renew",
     "conn-instance-create", "conn-instance-destroy", "conn-instance-name-check",
-    "conn-instance-work", "conn-managed-broadcasting-auth", "conn-managed-token-create",
+    "conn-instance-work", "conn-managed-ack", "conn-managed-authority",
+    "conn-managed-broadcasting-auth", "conn-managed-introspect", "conn-managed-realtime",
+    "conn-managed-token-create",
     "conn-pairing-create", "conn-pairing-list", "conn-pairing-revoke", "conn-pairing-show",
     "conn-profile-settings-update",
     "conn-project-branches", "conn-project-list", "conn-realtime-show", "conn-reservation-create",
     "conn-reservation-finalize", "conn-reservation-release", "conn-reservation-show",
     "conn-task-list", "conn-task-show", "conn-thread-list", "instance-complete"]
-GAP_IDS = ["conn-managed-ack", "conn-managed-authority", "conn-managed-introspect",
-           "conn-managed-realtime", "conn-thread-record"]
+GAP_IDS = ["conn-thread-record"]
 COUNTS = {"unresolved": 0, "replaced": 7, "removal": 11, "excluded": 2, "station": 13,
-          "station_gap": 5, "replaced_with_loss": 5}
+          "station_gap": 1, "replaced_with_loss": 5}
 NOT_DECIDED = ("release 2214 id {} ({} {}) is unsupported and has no Commander decision, station "
                "entry or GAP retirement")
 
@@ -503,8 +504,9 @@ class CommanderReal(unittest.TestCase):
         for r in self.view["requests"]:
             by.setdefault(r["status"], []).append(r["request"] or f"{r['method']} {r['path']}")
         self.assertEqual(sorted(by["station"]), sorted(GAP_IDS + [
-            "conn-environment-cleanup", "conn-environment-renew", "conn-managed-broadcasting-auth",
-            "conn-managed-token-create", "conn-pairing-create", "conn-pairing-list", "conn-pairing-revoke",
+            "conn-environment-cleanup", "conn-environment-renew", "conn-managed-ack",
+            "conn-managed-authority", "conn-managed-broadcasting-auth", "conn-managed-introspect",
+            "conn-managed-realtime", "conn-managed-token-create", "conn-pairing-create", "conn-pairing-list", "conn-pairing-revoke",
             "conn-pairing-show"]))
         self.assertEqual(sorted(by["excluded"]), ["DELETE /api/v1/conn/me/push-device/{}",
                                                   "PUT /api/v1/conn/me/push-device"])
@@ -539,7 +541,7 @@ class CommanderReal(unittest.TestCase):
         code, out = run("commander")
         self.assertEqual(code, 0, out)
         self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 11, excluded 2, station 13 "
-                      "(5 GAP)", out)
+                      "(1 GAP)", out)
         self.assertEqual(len([l for l in out.splitlines() if not l.startswith("commander:")]), 33)
         self.assertNotIn("UNRESOLVED", out)
         self.assertNotIn("FAIL", out)
@@ -574,13 +576,16 @@ class Document245(unittest.TestCase):
         doc = {(m, callers.shape(p)) for m, p in DOC_245}
         self.assertEqual(len(doc), 10)
         self.assertEqual(sorted(set(baseline) - doc), [("GET", "/api/v1/conn/panels")])
-        # 245's two Station pairing gaps left the baseline when 2B-7 removed their only caller.
+        # 245's two Station pairing gaps left the baseline when 2B-7 removed their only caller, and
+        # its five managed gaps when 2D-3 removed managed mode.
         self.assertEqual(sorted(doc - set(baseline)), [
             ("GET", "/api/v1/conn/environments/{}/pairings/{}"),
-            ("POST", "/api/v1/conn/environments/{}/pairings")])
+            ("POST", "/api/v1/conn/environments/{}/pairings"),
+            ("POST", "/api/v1/conn/managed/ack"), ("POST", "/api/v1/conn/managed/attention"),
+            ("POST", "/api/v1/conn/managed/authority"), ("POST", "/api/v1/conn/managed/introspect"),
+            ("POST", "/api/v1/conn/managed/realtime")])
         owners = {baseline[k]["caller"] for k in doc & set(baseline)}
-        self.assertEqual(owners, {"conn-server managed target", "conn-server thread_push",
-                                  "iPhone PushRegistration"})
+        self.assertEqual(owners, {"conn-server thread_push", "iPhone PushRegistration"})
         excluded = {(e["method"], callers.shape(e["path"])) for e in data["commander"]["excluded"]}
         self.assertEqual(excluded, {("PUT", "/api/v1/conn/me/push-device"),
                                     ("DELETE", "/api/v1/conn/me/push-device/{}")})
@@ -618,12 +623,12 @@ class Commander(Mutations):
             "unclassified Commander call: DELETE /api/v1/conn/me/push-device/{} (iPhone "
             f"PushRegistration) at {PUSH}:105"]
         self.assertEqual(found, expected)
-        self.assertEqual(len(found), 28)
+        self.assertEqual(len(found), 32)
         code, out = run("commander", "--root", str(self.tmp))
         self.assertEqual(code, 1)
-        self.assertIn("commander: unresolved 28, replaced 0 (0 with loss), removal 0, excluded 0, station 5 "
-                      "(5 GAP)", out)
-        self.assertEqual(out.count("UNRESOLVED"), 28)
+        self.assertIn("commander: unresolved 32, replaced 0 (0 with loss), removal 0, excluded 0, station 1 "
+                      "(1 GAP)", out)
+        self.assertEqual(out.count("UNRESOLVED"), 32)
 
     def test_without_the_block_nothing_passes_and_nothing_crashes(self):
         path = self.tmp / callers.DATA
@@ -633,10 +638,10 @@ class Commander(Mutations):
         found = problems(self.tmp)
         self.assertEqual(found[0], "callers.json has no `commander` block: every Commander request "
                                    "Hub does not serve needs a decision")
-        self.assertEqual(sum(f.startswith("release 2214 id ") for f in found), 25)
+        self.assertEqual(sum(f.startswith("release 2214 id ") for f in found), 29)
         self.assertEqual(sum(f.startswith("unclassified client for an unsupported call: ")
-                             for f in found), 9)
-        self.assertEqual(len(found), 1 + 25 + 9)
+                             for f in found), 4)
+        self.assertEqual(len(found), 1 + 29 + 4)
         self.assertEqual(run("commander", "--root", str(self.tmp))[0], 1)
 
     def test_an_invented_unmapped_commander_call_is_rejected(self):
@@ -678,7 +683,7 @@ class Commander(Mutations):
         code, out = run("commander", "--root", str(self.tmp))
         self.assertEqual(code, 1, out)
         self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 11, excluded 2, "
-                      "station 13 (5 GAP); coverage incomplete: 1 inventory problems", out)
+                      "station 13 (1 GAP); coverage incomplete: 1 inventory problems", out)
         self.assertIn(f"FAIL {found[0]}", out)
         code, out = run("commander", "--root", str(self.tmp), "--json", "-")
         self.assertEqual(code, 1)
@@ -1002,8 +1007,9 @@ class Commander(Mutations):
     def test_a_request_decided_twice_or_also_in_station_or_gap_fails(self):
         def change(block):
             block["decisions"].append(dict(self.decision(block, "conn-thread-list")))
-            block["decisions"].append({"request": "conn-managed-ack", "method": "POST",
-                                       "path": "/api/v1/conn/managed/ack", "decision": "removal",
+            block["decisions"].append({"request": "conn-thread-record", "method": "POST",
+                                       "path": "/api/v1/conn/environments/{environment}/threads",
+                                       "decision": "removal",
                                        "owner": "x", "impact": "y", "adopted": False,
                                        "decide": "Nick"})
             block["station"].append({"request": "conn-task-show", "owner": "Conn Server",
@@ -1013,9 +1019,10 @@ class Commander(Mutations):
         self.block(change)
         self.assertEqual(problems(self.tmp), [
             "commander decision conn-thread-list: decided more than once",
-            "commander decision conn-managed-ack: a GAP id is owned by its inventory.json "
+            "commander decision conn-thread-record: a GAP id is owned by its inventory.json "
             "retirement, not by a decision",
             "commander station entry conn-task-show: listed or decided more than once",
+            "commander station entry conn-thread-record: listed or decided more than once",
             "commander station entry conn-thread-record: a GAP id is owned by its inventory.json "
             "retirement, not here"])
 

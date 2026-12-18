@@ -427,10 +427,11 @@ class ApiDrift(unittest.TestCase):
         self.assertIn("generated: 12; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
         self.assertIn("listed: 46", out.getvalue())
         # Defined in contracts/gateway-operations; instance-resolve is called by Conn's web toolbar
-        # directly, not through conn-gateway-api, so operations.txt does not list it.
+        # directly, not through conn-gateway-api, and project-destination-resolve has no Conn caller
+        # yet (3H-2), so operations.txt lists neither.
         self.assertEqual(check.shared_operation_ids(),
                          {"conn-environment-session", "operation-show", "instance-wake", "conn-me",
-                          "instance-resolve"})
+                          "instance-resolve", "project-destination-resolve"})
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())
         self.assertIn("CONTRACT conn-me: GET /api/v1/conn/me", out.getvalue())
         self.assertNotIn("contract but not", out.getvalue())
@@ -442,13 +443,14 @@ class ApiDrift(unittest.TestCase):
             if method in {"get", "post", "put", "patch", "delete", "head", "options"} and isinstance(spec, dict) and spec.get("operationId")
         )
         self.assertIn(f"inventory: {expected_ops} documented operations over {expected_paths} paths", out.getvalue())
-        self.assertIn("historical (release 2214, not coverage): 46 ids, 30 unsupported, 5 GAP", out.getvalue())
+        self.assertIn("historical (release 2214, not coverage): 46 ids, 30 unsupported, 1 GAP", out.getvalue())
         # The GAP ids by name: the Conn Server calls the Hub still does not serve.
         gaps = sorted(line.split()[1].rstrip(":") for line in out.getvalue().splitlines() if line.startswith("   GAP "))
-        self.assertEqual(gaps, ["conn-managed-ack", "conn-managed-authority", "conn-managed-introspect",
-                                "conn-managed-realtime", "conn-thread-record"])
-        # Retired with the Station's peer-link pairing (2B-7): no caller is left, so neither is a GAP any more.
-        for retired in ("conn-pairing-create", "conn-pairing-show"):
+        self.assertEqual(gaps, ["conn-thread-record"])
+        # Retired with the Station's peer-link pairing (2B-7) and managed mode (2D-3): no caller is left, so
+        # none is a GAP any more.
+        for retired in ("conn-pairing-create", "conn-pairing-show", "conn-managed-ack", "conn-managed-authority",
+                        "conn-managed-introspect", "conn-managed-realtime"):
             self.assertNotIn(f"   GAP {retired}:", out.getvalue())
 
 
@@ -491,7 +493,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(folder.startswith(("conn/", "contracts/")), folder)
                 if folder.startswith("contracts/"):
                     shared.add(folder)
-        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr", "contracts/target-notices"})
+        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr"})
         # Orbit reaches contracts/ only for the operations its Gateway answers from and the shared
         # pure PR helpers. The crates sit below the root, so the root workspace resolves them as
         # members: plan.py plans and releases them like Orbit crates. The exporter (gateway-openapi)
@@ -663,11 +665,17 @@ class SelectorOnRealGraphs(unittest.TestCase):
                     self.assertEqual(check.selection([change, doc])[0].releases, releases)
 
     def test_contracts_on_the_real_graphs(self):
-        # A contract crate reaches its users through the real conn-server graph, runs the
-        # contracts workspace and the boundary check, and releases nothing.
-        result = select("contracts/target-notices/src/lib.rs")
+        # A contract crate reaches its users through the real conn-server graph and runs the
+        # contracts workspace and the boundary check.
+        result = select("contracts/github-pr/src/lib.rs")
         self.assertTrue(result.contracts and result.server and result.server_release)
-        self.assertEqual(heavy(result), {"conn-checks", "conn-server-checks", "conn-server-ci"})
+        self.assertTrue({"conn-checks", "conn-server-checks", "conn-server-ci"} <= heavy(result))
+        # A contract crate no Conn workspace uses (target-notices since 2D-3 removed managed
+        # mode) runs only the contracts workspace and the boundary check, and releases nothing.
+        result = select("contracts/target-notices/src/lib.rs")
+        self.assertTrue(result.contracts)
+        self.assertFalse(result.server or result.server_release)
+        self.assertEqual(heavy(result), {"conn-checks"})
         self.assertFalse(result.gpui or result.core or result.gateway_api)
         # Fixtures and the API checker run the Gateway API contract; a fixture conn-orbit's tests
         # read (its production clients' contract tests) runs conn-orbit's own check too, not its users'.
@@ -835,7 +843,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                                        "conn-server-release.yml:linux", "conn-server-release.yml:macos"})
         workspaces = ("conn-server", "conn-gateway-api", "conn-decode-check")
         outside = {f for ws in workspaces for f in GRAPHS.packages[ws] if not f.startswith("conn/apps/server/")}
-        self.assertEqual(outside, {SHARED_OPERATIONS, "contracts/github-pr", "contracts/target-notices"})
+        self.assertEqual(outside, {SHARED_OPERATIONS, "contracts/github-pr"})
         for folder in sorted(outside):
             manifest = tomllib.loads((ROOT / folder / "Cargo.toml").read_text())
             # `x.workspace = true` (package keys, dependencies, lints) reads the workspace manifest,
@@ -878,9 +886,11 @@ class SelectorOnRealGraphs(unittest.TestCase):
 
     def test_nats_wire_users_are_the_async_nats_dependents(self):
         names = {GRAPHS.members[ws].get(folder) for folder in GRAPHS.nats_users for ws in surfaces.PRIMARY}
-        self.assertEqual(names - {None}, {"conn-orbit", "conn-server"})
+        self.assertEqual(names - {None}, {"conn-orbit"})
         result = select("crates/proto/src/conn.rs")
-        self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core and result.server and result.gpui)
+        self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core and result.gpui)
+        # conn-server speaks no NATS since 2D-3 removed managed mode.
+        self.assertFalse(result.server)
 
     def test_every_tracked_file_is_classified_and_together_they_select_the_full_reference(self):
         """Every tracked file outside the CI definitions maps to a known surface (none is unknown),
@@ -1022,7 +1032,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
     def test_the_whole_import_as_a_main_push_publishes_only_after_the_reviewed_opt_in(self):
         """The import range from the Orbit pin, planned for real, then ci.yml's release jobs and
         Required checks simulated for a main push: with builds-main off nothing builds, and with the
-        checked-in switch (on, Orbit's existing main builds) both Orbit binaries build and publish."""
+        checked-in switch (on, Orbit's existing main builds) every Orbit binary builds and publishes."""
         import json as _json
         import tempfile
         from unittest.mock import patch
@@ -1033,8 +1043,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
         changed = plan.changed_paths(ROOT, base)
         self.assertGreater(len(changed), surfaces.LARGE_DIFF)
         orbit, selection = plan.plan_paths(ROOT, changed, base)
-        # The planner still describes what the import would release.
-        self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent"])
+        # The planner still describes what the import would release. orbit-dns is newer than the pin: the base
+        # has no such member, so it releases as a new one instead of being compared with base.
+        self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent", "orbit-dns"])
         self.assertTrue(selection.full and selection.clean)
         with tempfile.TemporaryDirectory() as directory:
             switches = Path(directory) / "publishing.json"

@@ -85,6 +85,12 @@ pub enum InnerTransfer {
     ZfsRefresh,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RootTransfer {
+    StageRefresh,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum Probe {
@@ -92,6 +98,8 @@ pub enum Probe {
     Extended {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         address: Option<Ipv4Addr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_transfer: Option<RootTransfer>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inner_transfer: Option<InnerTransfer>,
     },
@@ -110,6 +118,8 @@ pub struct Offer {
 pub enum Step {
     Probe {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        root_transfer: Option<RootTransfer>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         inner_transfer: Option<InnerTransfer>,
     },
     Inspect,
@@ -125,6 +135,10 @@ pub enum Step {
         offer: Offer,
     },
     // A downgraded receiver must reject the entire order.
+    PullRootRefresh {
+        offer: Offer,
+    },
+    RemoveRootStage,
     PullInnerRefresh {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offer: Option<Offer>,
@@ -154,6 +168,8 @@ impl Order {
     pub fn node(&self) -> &str {
         match self.action {
             Step::Probe { .. }
+            | Step::PullRootRefresh { .. }
+            | Step::RemoveRootStage
             | Step::PullInnerRefresh { .. }
             | Step::CleanupDestinationStage
             | Step::Pull { .. }
@@ -185,12 +201,14 @@ mod tests {
         assert!(matches!(
             decoded,
             Step::Probe {
+                root_transfer: None,
                 inner_transfer: None
             }
         ));
         assert_eq!(json!(decoded), old);
         for step in ["probe", "offer"] {
-            let extended = json!({"step":step,"inner_transfer":"zfs_refresh"});
+            let extended =
+                json!({"step":step,"root_transfer":"stage_refresh","inner_transfer":"zfs_refresh"});
             assert!(serde_json::from_value::<OldStep>(extended).is_ok());
         }
         let offer: Offer =
@@ -198,6 +216,10 @@ mod tests {
         assert!(offer.inner_transfer.is_none());
         assert_eq!(json!(offer), json!({"operation":"op","sealed":"ticket"}));
         for step in [
+            Step::RemoveRootStage,
+            Step::PullRootRefresh {
+                offer: serde_json::from_value(json!(offer)).unwrap(),
+            },
             Step::CleanupSourceStage,
             Step::CleanupDestinationStage,
             Step::PullInnerRefresh { offer: Some(offer) },

@@ -49,7 +49,7 @@ sequenceDiagram
     %% path: singleton-conflict
     GW--xC: Refused<br/>422 node.role_conflict
     %%> Result:
-    %%> - converging would activate `gateway`, `vpn` or `websocket` on a second node; checked at admission, in planning, before applying and when a role is activated; no node is converged
+    %%> - converging would activate `gateway`, `vpn`, `websocket` or `nats` on a second node; checked at admission, in planning, before applying and when a role is activated; no node is converged
   else node busy or key conflict
     %% path: target-busy
     GW--xC: Refused<br/>409 operation.target_busy · node.busy · operation.idempotency_conflict
