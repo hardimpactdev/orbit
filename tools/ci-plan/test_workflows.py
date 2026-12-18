@@ -4335,8 +4335,10 @@ class StationWorkflowTests(unittest.TestCase):
             self.assertEqual(archive[name]["uses"] if "uses" in archive[name] else archive[name]["run"],
                              release_linux[name]["uses"] if "uses" in release_linux[name] else release_linux[name]["run"], name)
         sparse = archive["Checkout"]["with"]["sparse-checkout"]
-        for folder in ("/conn/apps/server/", "/contracts/gateway-operations/", "/contracts/github-pr/", "/contracts/target-notices/"):
+        for folder in ("/conn/apps/server/", "/contracts/gateway-operations/", "/contracts/github-pr/"):
             self.assertIn(folder, sparse)
+        # conn-server no longer builds orbit-target-notices (managed mode removed in 2D-3).
+        self.assertNotIn("/contracts/target-notices/", sparse)
         self.assertEqual(archive["Setup Rust"]["with"]["targets"], "x86_64-unknown-linux-musl")
         self.assertIn("cargo metadata --locked", archive["Version and commit epoch"]["run"])
         self.assertIn("git log -1 --format=%ct HEAD", archive["Version and commit epoch"]["run"])
