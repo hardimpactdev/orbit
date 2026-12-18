@@ -414,8 +414,9 @@ pub mod action {
     /// version verified, recorded active. A failed import removes what it made. Answers as [`DATABASE_SERVER_CREATE`].
     pub const DATABASE_SERVER_TRANSFER_IMPORT: &str = "database_server.transfer_import";
     /// Params `{"driver", "slug"}`. Removes the server's container by its inspected Docker id and its data volume, and
-    /// takes it off the node's active servers file: the source after the ownership switch, or a destination's failed
-    /// import.
+    /// takes it off the node's active servers file: the source after the ownership switch. For a destination's failed
+    /// import the params also carry `{"transfer"}`, and the node removes only what that transfer's import made (its
+    /// claim or receipt names the transfer); anything else stays and the answer has `"removed": false`.
     pub const DATABASE_SERVER_TRANSFER_RETIRE: &str = "database_server.transfer_retire";
     /// Params: [`DATABASE_SERVER_CREATE`]'s and `{"transfer"}`. Starts the exported source server again on its untouched
     /// volume, verifies its admin login and version, and records it active. Answers as [`DATABASE_SERVER_CREATE`].

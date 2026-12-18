@@ -42,6 +42,16 @@ fn import_fails(node: &str, kind: &str, params: &Value) -> Result<Value, ActionE
     moved(node, kind, params)
 }
 
+fn destination_refuses(node: &str, kind: &str, params: &Value) -> Result<Value, ActionError> {
+    if kind == action::DATABASE_SERVER_TRANSFER_IMPORT {
+        return Err(ActionError::coded(
+            "database.server_transfer_destination_exists",
+            "the node already holds orbit-db-pg or orbit-pg-data",
+        ));
+    }
+    moved(node, kind, params)
+}
+
 fn rebind_fails(node: &str, kind: &str, params: &Value) -> Result<Value, ActionError> {
     if kind == action::INSTANCE_CONNECTION_ENVIRONMENT {
         return Err(ActionError::coded(
@@ -72,6 +82,10 @@ fn moving_app() -> Application {
 
 fn import_failing_app() -> Application {
     crate::app::testing_with(|s| with(import_fails, s))
+}
+
+fn destination_refusing_app() -> Application {
+    crate::app::testing_with(|s| with(destination_refuses, s))
 }
 
 fn rebind_failing_app() -> Application {
@@ -374,6 +388,7 @@ async fn a_failed_import_restores_the_source(app: Application) {
         runs[2].order,
         format!("{op}.database-server.transfer-retire.rollback")
     );
+    assert_eq!(runs[2].params["transfer"], done["input"]["transfer"]);
     assert_eq!(runs[3].params["address"], "10.0.0.5");
     assert_eq!(runs[3].params["transfer"], done["input"]["transfer"]);
     let back = server().await;
@@ -382,6 +397,31 @@ async fn a_failed_import_restores_the_source(app: Application) {
     assert_eq!(back.address.as_deref(), Some("10.0.0.5"));
     let env = idb::get(instance).await.unwrap().unwrap().environment;
     assert_eq!(env["DB_HOST"], "10.253.0.1");
+}
+
+/// A destination that already holds a container or volume for the slug (such as the volume `database:server:destroy`
+/// keeps) refuses the import: the import made nothing there, so the rollback sends the destination no retire and only
+/// restores the source.
+#[laravel::test(app = destination_refusing_app)]
+async fn a_refused_destination_is_never_retired(app: Application) {
+    let s = state(&app).await;
+    fleet(&s).await;
+    let done = transfer(&s).await;
+    assert_eq!(done["status"], "failed", "{done}");
+    assert_eq!(
+        done["error_code"],
+        "database.server_transfer_destination_exists"
+    );
+    assert_eq!(
+        moves(&s),
+        vec![
+            pair("db", action::DATABASE_SERVER_TRANSFER_EXPORT),
+            pair("db2", action::DATABASE_SERVER_TRANSFER_IMPORT),
+            pair("db", action::DATABASE_SERVER_TRANSFER_RESTORE),
+        ]
+    );
+    let back = server().await;
+    assert_eq!((back.node.as_str(), back.status.as_str()), ("db", "active"));
 }
 
 /// After the switch the server stays on the destination: a rebind that keeps failing is tried again with fresh order

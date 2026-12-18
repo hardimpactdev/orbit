@@ -219,10 +219,14 @@ pub async fn transfer(state: AppState, plan: Plan) -> JobResult {
             Ok(()) => {}
             // Before the switch nothing served from the destination: the source comes back as it was.
             Err(e) if !switched().await? => {
+                // An import the destination refused made nothing there: its rollback retire would remove the node's own
+                // container or volume of the slug, such as the volume `database:server:destroy` keeps.
+                let imported =
+                    !import_refused(&e) && load_step(STEP_IMPORT_STARTED).await?.is_some();
                 let rollback = Rollback {
                     error: e.map_message(|text| crate::redact::redact_credentials(&text)),
                     exported: load_step(STEP_EXPORT_STARTED).await?.is_some(),
-                    imported: load_step(STEP_IMPORT_STARTED).await?.is_some(),
+                    imported,
                 };
                 record_step(STEP_ROLLBACK_START, &json!(rollback)).await?;
                 return finish_rollback(&state, &plan, rollback).await;
@@ -335,6 +339,15 @@ async fn before_switch(state: &AppState, plan: &Plan) -> Result<(), JobError> {
         }
     };
     switch(plan, &imported).await
+}
+
+/// The destination refused the import because it already holds a container or volume for the slug, which is not this
+/// transfer's: the import made nothing there, so the rollback leaves the destination alone.
+const DESTINATION_EXISTS: &str = "database.server_transfer_destination_exists";
+
+/// Whether the import made nothing on the destination: it refused a slug the node already holds.
+fn import_refused(error: &JobError) -> bool {
+    error.code() == DESTINATION_EXISTS
 }
 
 /// The ownership switch: the server records the destination's node and the addresses the import bound, and its previous
@@ -538,7 +551,8 @@ async fn roll_back(
             &plan.destination,
             action::DATABASE_SERVER_TRANSFER_RETIRE,
             "rollback",
-            plan.named(),
+            // The destination removes only what this transfer's import made.
+            json!({"driver": plan.driver, "slug": plan.slug, "transfer": plan.transfer}),
         )
         .await?;
         record_step(STEP_ROLLBACK_RETIRE, &json!({})).await?;

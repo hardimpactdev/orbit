@@ -315,8 +315,13 @@ fn earlier_import(
 
 // ---- database_server.transfer_retire ----
 
-/// Params `{driver, slug}`. Removes the server's containers and data volume, its LAN listener and its active entry,
-/// so a later server with the same slug on this node starts empty. Answers what it removed.
+/// Params `{driver, slug}` and, for the rollback of a destination's import, `{transfer}`. Removes the server's containers
+/// and data volume, its LAN listener and its active entry, so a later server with the same slug on this node starts
+/// empty. Answers what it removed.
+///
+/// With `transfer` it removes only what that transfer's import made: the node must hold the import's claim or receipt
+/// for it. A container or volume the import refused as another's (`database.server_transfer_destination_exists`), such
+/// as the volume `database_server.destroy` keeps, stays, and the answer says `"removed": false`.
 pub(crate) fn retire(
     host: &impl Host,
     settings: &Settings<'_>,
@@ -324,6 +329,14 @@ pub(crate) fn retire(
     clear_lan: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<Value, String> {
     let server = named_server(settings, params)?;
+    if params.get("transfer").is_some_and(|t| !t.is_null()) {
+        let transfer = transfer_param(params)?;
+        if !imported_by(settings.state, &server.slug, transfer)? {
+            return Ok(
+                json!({"container": server.container, "volume": server.volume, "removed": false}),
+            );
+        }
+    }
     database::update_active(&database::active_servers_file(settings.state), |active| {
         active.remove(&server.slug);
     })?;
@@ -336,6 +349,22 @@ pub(crate) fn retire(
         let _ = fs::remove_file(path);
     }
     Ok(json!({"container": server.container, "volume": server.volume, "removed": removed}))
+}
+
+/// Whether this node holds the claim or the receipt of `transfer`'s import of server `slug`: something that import made
+/// may be here.
+fn imported_by(state: &str, slug: &str, transfer: &str) -> Result<bool, String> {
+    if fs::read_to_string(import_claim(state, slug)?)
+        .ok()
+        .as_deref()
+        == Some(transfer)
+    {
+        return Ok(true);
+    }
+    Ok(fs::read(import_receipt(state, slug)?)
+        .ok()
+        .and_then(|body| serde_json::from_slice::<Receipt>(&body).ok())
+        .is_some_and(|receipt| receipt.transfer == transfer))
 }
 
 // ---- database_server.transfer_restore ----
@@ -735,6 +764,69 @@ mod tests {
         );
         assert_eq!(cleared.into_inner().as_deref(), Some("main-vk"));
         assert!(node.active().is_empty());
+    }
+
+    /// A rollback retire of a transfer whose import made nothing here, such as one that refused the destination, leaves
+    /// a server's existing volume, LAN listener and active entry in place.
+    #[test]
+    fn a_rollback_retire_without_its_import_claim_keeps_the_volume() {
+        let node = Node::new();
+        node.set_active("main-pg");
+        let host = Fake::default();
+        *host.present.borrow_mut() = true;
+        // A claim of another transfer is not this one's.
+        publish(
+            &import_claim(node.settings().state, "main-pg").unwrap(),
+            b"op-other-transfer",
+        )
+        .unwrap();
+        let answer = retire(
+            &host,
+            &node.settings(),
+            &json!({"driver": "pgsql", "slug": "main-pg", "transfer": TRANSFER}),
+            |_| unreachable!("the LAN listener is not the import's"),
+        )
+        .unwrap();
+        assert_eq!(answer["removed"], false);
+        assert!(host.events().is_empty());
+        assert!(*host.present.borrow());
+        assert_eq!(node.active(), BTreeSet::from(["main-pg".to_owned()]));
+    }
+
+    /// A rollback retire after an import whose answer was lost removes what that import made: its claim or its receipt
+    /// names the transfer.
+    #[test]
+    fn a_rollback_retire_removes_what_its_own_import_made() {
+        for receipt in [false, true] {
+            let node = Node::new();
+            let host = Fake::default();
+            *host.present.borrow_mut() = true;
+            let state = node.settings().state;
+            if receipt {
+                let body = serde_json::to_vec(&Receipt {
+                    transfer: TRANSFER.into(),
+                    answer: json!({}),
+                })
+                .unwrap();
+                publish(&import_receipt(state, "main-pg").unwrap(), &body).unwrap();
+            } else {
+                publish(
+                    &import_claim(state, "main-pg").unwrap(),
+                    TRANSFER.as_bytes(),
+                )
+                .unwrap();
+            }
+            let answer = retire(
+                &host,
+                &node.settings(),
+                &json!({"driver": "pgsql", "slug": "main-pg", "transfer": TRANSFER}),
+                |_| Ok(()),
+            )
+            .unwrap();
+            assert_eq!(answer["removed"], true, "receipt {receipt}");
+            assert!(!*host.present.borrow());
+            assert!(node.leftovers().is_empty(), "{:?}", node.leftovers());
+        }
     }
 
     /// The restore drops a leftover archive and starts the source server again through the create path.
