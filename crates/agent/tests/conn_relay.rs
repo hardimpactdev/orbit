@@ -1152,3 +1152,449 @@ fn each_open_request_per_thread_resolves_on_its_own() {
     assert!(open.waiting("t1").is_empty());
     assert!(open.cleared(&[], chrono::Utc::now()).is_empty());
 }
+
+mod task_history {
+    //! `task.history` against a Conn Server stand-in that pages as Conn's
+    //! `conn-engine/src/task_history.rs` does.
+
+    use std::sync::{Arc, Mutex};
+
+    use axum::{
+        Json, Router,
+        extract::{Path, Query, State},
+        http::{HeaderMap, StatusCode},
+        response::{IntoResponse as _, Response},
+        routing::get,
+    };
+    use orbit_agent::conn_relay::{Access, HISTORY_OVERSIZED, Instances, Relay, Session};
+    use orbit_proto::conn::ReceiptFile;
+    use orbit_proto::rpc::{
+        Answer, TASK_HISTORY_MAX_REPLY_BYTES, TaskHistory, TaskHistoryReply, TaskHistoryStatus,
+    };
+    use serde_json::{Value, json};
+    use zeroize::Zeroizing;
+
+    /// Conn's `MAX_PAGE_BYTES`.
+    const STATION_PAGE_BYTES: usize = 1024 * 1024;
+
+    struct Observer(String);
+
+    impl Instances for Observer {
+        async fn session(&self, instance: u64, access: Access) -> Result<Session, String> {
+            assert_eq!(instance, 7);
+            assert!(matches!(access, Access::Observe), "the observer session");
+            Ok(Session::new(
+                self.0.clone(),
+                Zeroizing::new("observe-1".into()),
+            ))
+        }
+
+        async fn receipt(&self, _: u64, _: &str) -> ReceiptFile {
+            unreachable!("reading history reads no receipt")
+        }
+    }
+
+    /// One request the stand-in answered: route, cursor and limit.
+    type Seen = (String, Option<String>, usize);
+
+    type Answerer = dyn Fn(&str, Option<&str>, usize) -> (StatusCode, Value) + Send + Sync;
+
+    #[derive(Clone)]
+    struct Fake {
+        answer: Arc<Answerer>,
+        seen: Arc<Mutex<Vec<Seen>>>,
+    }
+
+    async fn route(
+        State(fake): State<Fake>,
+        Path((thread, route)): Path<(String, String)>,
+        Query(query): Query<std::collections::HashMap<String, String>>,
+        headers: HeaderMap,
+    ) -> Response {
+        assert_eq!(headers["authorization"], "Bearer observe-1");
+        assert_eq!(thread, "t1");
+        let limit = query["limit"].parse().unwrap();
+        let cursor = query.get("cursor").map(String::as_str);
+        fake.seen
+            .lock()
+            .unwrap()
+            .push((route.clone(), cursor.map(str::to_owned), limit));
+        let (status, body) = (fake.answer)(&route, cursor, limit);
+        (status, Json(body)).into_response()
+    }
+
+    /// A relay whose task Instance's Conn answers with `answer`, and the requests it saw.
+    async fn relay(
+        answer: impl Fn(&str, Option<&str>, usize) -> (StatusCode, Value) + Send + Sync + 'static,
+    ) -> (Relay<Observer>, Arc<Mutex<Vec<Seen>>>) {
+        let fake = Fake {
+            answer: Arc::new(answer),
+            seen: Arc::default(),
+        };
+        let seen = fake.seen.clone();
+        let router = Router::new()
+            .route("/api/orbit/threads/{thread}/{route}", get(route))
+            .with_state(fake);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        (
+            Relay::new(Observer(origin), "/srv/workspace").unwrap(),
+            seen,
+        )
+    }
+
+    fn entry(n: usize, text: &str) -> Value {
+        json!({"itemId": format!("turn-item:{n}"), "runId": "run:t1:1",
+               "type": "assistant_message", "role": "assistant", "status": "completed",
+               "text": text, "phase": "final_answer", "attachmentCount": 0, "streaming": false})
+    }
+
+    fn child(n: usize) -> Value {
+        json!({"threadId": format!("child-{n:03}"), "projectId": "p1",
+               "createdAt": "2026-12-18T10:00:00.000Z", "archived": false,
+               "delegatedFrom": {"environmentId": "env-1", "threadId": "t1"}})
+    }
+
+    /// Conn's paging: `limit` entries after the cursor, at most 1 MiB of encoded entries with
+    /// the first always taken; one omitted tool item follows each entry. Cursors are `e<n>` and
+    /// `c<n>`, the index of the next row.
+    fn station(
+        entries: Vec<Value>,
+        children: Vec<Value>,
+    ) -> impl Fn(&str, Option<&str>, usize) -> (StatusCode, Value) + Send + Sync + 'static {
+        move |route, cursor, limit| {
+            let tag = if route == "export" { "e" } else { "c" };
+            let start = cursor.map_or(0, |c| c.strip_prefix(tag).unwrap().parse().unwrap());
+            if route == "children" {
+                let end = (start + limit).min(children.len());
+                let more = end < children.len();
+                return (
+                    StatusCode::OK,
+                    json!({"version": 1, "threadId": "t1", "environmentId": "env-1",
+                           "children": children[start..end], "nextCursor": more.then(|| format!("c{end}")),
+                           "hasMore": more}),
+                );
+            }
+            let mut page = Vec::new();
+            let mut bytes = 0;
+            for entry in &entries[start..] {
+                let cost = serde_json::to_vec(entry).unwrap().len() + 1;
+                if page.len() == limit || (!page.is_empty() && bytes + cost > STATION_PAGE_BYTES) {
+                    break;
+                }
+                bytes += cost;
+                page.push(entry.clone());
+            }
+            let end = start + page.len();
+            let more = end < entries.len();
+            (
+                StatusCode::OK,
+                json!({"version": 1, "threadId": "t1", "delegatedFrom": null, "items": page,
+                       "omittedItems": page.len(), "nextCursor": more.then(|| format!("e{end}")),
+                       "hasMore": more}),
+            )
+        }
+    }
+
+    fn call(limit: Option<u32>) -> TaskHistory {
+        TaskHistory {
+            instance_id: 7,
+            thread_id: "t1".into(),
+            include_export: true,
+            export_cursor: None,
+            include_children: true,
+            children_cursor: None,
+            limit,
+        }
+    }
+
+    fn ids(reply: &TaskHistoryReply) -> Vec<String> {
+        reply
+            .items
+            .iter()
+            .map(|item| item.item_id.clone())
+            .collect()
+    }
+
+    fn answer_len(reply: &TaskHistoryReply) -> usize {
+        serde_json::to_vec(&Answer::Ok(reply)).unwrap().len()
+    }
+
+    /// The caller pages the export and the children independently, each with its own cursor,
+    /// until neither has more.
+    #[tokio::test]
+    async fn a_caller_pages_the_export_and_the_children_with_their_cursors() {
+        let entries: Vec<_> = (0..7).map(|n| entry(n, "text")).collect();
+        let (relay, seen) = relay(station(entries, (0..4).map(child).collect())).await;
+        let mut next = call(Some(3));
+        let (mut items, mut children) = (Vec::new(), Vec::new());
+        loop {
+            let reply = relay.task_history(next.clone()).await.unwrap();
+            assert_eq!(reply.status, TaskHistoryStatus::Complete);
+            assert_eq!(reply.thread_id, "t1");
+            items.extend(ids(&reply));
+            children.extend(reply.children.iter().map(|c| c.thread_id.clone()));
+            next.include_export = reply.export_has_more;
+            next.export_cursor = reply.export_next_cursor;
+            next.include_children = reply.children_has_more;
+            next.children_cursor = reply.children_next_cursor;
+            if !next.include_export && !next.include_children {
+                break;
+            }
+        }
+        let expected: Vec<_> = (0..7).map(|n| format!("turn-item:{n}")).collect();
+        assert_eq!(items, expected);
+        assert_eq!(
+            children,
+            ["child-000", "child-001", "child-002", "child-003"]
+        );
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                ("children".into(), None, 3),
+                ("export".into(), None, 3),
+                ("children".into(), Some("c3".into()), 3),
+                ("export".into(), Some("e3".into()), 3),
+                ("export".into(), Some("e6".into()), 3),
+            ]
+        );
+    }
+
+    /// A page past the NATS reply budget, counted after JSON escaping, is asked for again with
+    /// the number of entries that fit.
+    #[tokio::test]
+    async fn a_page_past_the_reply_budget_is_asked_again_with_fewer_entries() {
+        // Each control character is six bytes once JSON-escaped: about 120 KiB per entry.
+        let text = "\u{1}".repeat(20 * 1024);
+        let entries: Vec<_> = (0..8).map(|n| entry(n, &text)).collect();
+        let (relay, seen) = relay(station(entries, Vec::new())).await;
+        let reply = relay.task_history(call(None)).await.unwrap();
+        assert_eq!(reply.status, TaskHistoryStatus::Complete);
+        assert_eq!(reply.items.len(), 4);
+        assert_eq!(reply.export_next_cursor.as_deref(), Some("e4"));
+        assert!(reply.export_has_more);
+        assert!(answer_len(&reply) <= TASK_HISTORY_MAX_REPLY_BYTES);
+        let limits: Vec<_> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(route, ..)| route == "export")
+            .map(|(_, _, limit)| *limit)
+            .collect();
+        assert_eq!(limits, [50, 4]);
+    }
+
+    /// An entry that exceeds the budget by itself is left out and named, and the cursor moves
+    /// past it, so the next call reads on.
+    #[tokio::test]
+    async fn an_entry_larger_than_the_budget_is_named_and_skipped() {
+        let entries = vec![
+            entry(0, &"x".repeat(TASK_HISTORY_MAX_REPLY_BYTES)),
+            entry(1, "after"),
+            entry(2, "later"),
+        ];
+        let (relay, seen) = relay(station(entries, Vec::new())).await;
+        let mut first = call(None);
+        first.include_children = false;
+        let reply = relay.task_history(first.clone()).await.unwrap();
+        assert_eq!(reply.status, TaskHistoryStatus::Incomplete);
+        assert_eq!(reply.reason.as_deref(), Some(HISTORY_OVERSIZED));
+        assert!(reply.items.is_empty());
+        assert_eq!(reply.oversized_items, ["turn-item:0"]);
+        assert_eq!(reply.export_next_cursor.as_deref(), Some("e1"));
+        assert_eq!(
+            seen.lock().unwrap().iter().map(|s| s.2).collect::<Vec<_>>(),
+            [50, 1]
+        );
+
+        let reply = relay
+            .task_history(TaskHistory {
+                export_cursor: reply.export_next_cursor,
+                ..first
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply.status, TaskHistoryStatus::Complete);
+        assert_eq!(ids(&reply), ["turn-item:1", "turn-item:2"]);
+        assert!(!reply.export_has_more);
+    }
+
+    fn export_page(
+        change: impl Fn(&mut Value) + Send + Sync + 'static,
+    ) -> impl Fn(&str, Option<&str>, usize) -> (StatusCode, Value) + Send + Sync + 'static {
+        let page = station(vec![entry(0, "a"), entry(1, "b")], vec![child(0)]);
+        move |route, cursor, limit| {
+            let (status, mut body) = page(route, cursor, limit);
+            if route == "export" {
+                change(&mut body);
+            }
+            (status, body)
+        }
+    }
+
+    async fn refused(
+        call: TaskHistory,
+        change: impl Fn(&mut Value) + Send + Sync + 'static,
+    ) -> String {
+        let (relay, _) = relay(export_page(change)).await;
+        relay.task_history(call).await.unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_page_of_another_version_is_refused() {
+        let error = refused(call(None), |body| body["version"] = json!(2)).await;
+        assert_eq!(
+            error,
+            "conn.history_version: Conn sent task history version 2; this node reads version 1"
+        );
+        // A page of a newer version is refused for its version, not for its new fields.
+        let error = refused(call(None), |body| {
+            body["version"] = json!(2);
+            body["items"][0]["newField"] = json!("x");
+        })
+        .await;
+        assert!(error.starts_with("conn.history_version:"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_stalled_or_inconsistent_cursor_is_refused() {
+        let mut again = call(Some(1));
+        again.export_cursor = Some("e1".into());
+        let error = refused(again, |body| {
+            body["nextCursor"] = json!("e1");
+            body["hasMore"] = json!(true);
+        })
+        .await;
+        assert!(error.starts_with("conn.cursor_stalled:"), "{error}");
+
+        let error = refused(call(Some(1)), |body| body["nextCursor"] = Value::Null).await;
+        assert!(
+            error.contains("hasMore does not match nextCursor"),
+            "{error}"
+        );
+        let error = refused(call(None), |body| body["nextCursor"] = json!("e9")).await;
+        assert!(
+            error.contains("hasMore does not match nextCursor"),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_page_that_breaks_the_contract_is_refused() {
+        type Change = fn(&mut Value);
+        let cases: [(&str, Change); 5] = [
+            ("another thread", |b| b["threadId"] = json!("t2")),
+            ("more entries than the limit", |b| {
+                let extra = b["items"][0].clone();
+                b["items"].as_array_mut().unwrap().push(extra);
+            }),
+            ("twice", |b| {
+                b["items"][1]["itemId"] = b["items"][0]["itemId"].clone()
+            }),
+            ("type's fields", |b| {
+                b["items"][0]["createdBy"] = json!("user")
+            }),
+            ("allowlist", |b| b["items"][0]["output"] = json!("SECRET")),
+        ];
+        for (expected, change) in cases {
+            let error = refused(call(Some(2)), change).await;
+            assert!(error.starts_with("conn.response_invalid:"), "{error}");
+            assert!(error.contains(expected), "{expected}: {error}");
+            assert!(!error.contains("SECRET"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn children_out_of_order_or_of_another_parent_are_refused() {
+        let cases: [(&str, Vec<Value>); 2] = [
+            ("thread ID order", vec![child(1), child(0)]),
+            ("not delegated by this thread", {
+                let mut other = child(0);
+                other["delegatedFrom"]["threadId"] = json!("t9");
+                vec![other]
+            }),
+        ];
+        for (expected, children) in cases {
+            let (relay, _) = relay(station(Vec::new(), children)).await;
+            let error = relay.task_history(call(None)).await.unwrap_err();
+            assert!(error.contains(expected), "{expected}: {error}");
+        }
+    }
+
+    /// Conn's refusals reach the caller as coded errors. The body is never passed on.
+    #[tokio::test]
+    async fn conns_refusals_become_coded_errors_without_the_body() {
+        let cases = [
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_limit",
+                "conn.invalid_limit:",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid_cursor",
+                "conn.invalid_cursor:",
+            ),
+            (
+                StatusCode::FORBIDDEN,
+                "observer_required",
+                "conn.observer_required:",
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                "thread_not_found",
+                "conn.thread_not_found:",
+            ),
+            (StatusCode::NOT_FOUND, "", "conn.history_unsupported:"),
+            (
+                StatusCode::UNAUTHORIZED,
+                "invalid_credential",
+                "conn.unauthorized:",
+            ),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "orbit_export_failed",
+                "conn.request_failed:",
+            ),
+        ];
+        for (status, reason, code) in cases {
+            let (relay, _) = relay(move |_, _, _| {
+                (
+                    status,
+                    json!({"_tag": "X", "reason": reason, "message": "SECRET-BODY"}),
+                )
+            })
+            .await;
+            let error = relay.task_history(call(None)).await.unwrap_err();
+            assert!(error.starts_with(code), "{status} {reason}: {error}");
+            assert!(!error.contains("SECRET"), "{error}");
+        }
+    }
+
+    /// A malformed call is refused before Conn is asked.
+    #[tokio::test]
+    async fn a_malformed_call_is_refused_before_conn_is_asked() {
+        let (relay, seen) = relay(station(Vec::new(), Vec::new())).await;
+        let mut bad_thread = call(None);
+        bad_thread.thread_id = "../t1".into();
+        let mut nothing = call(None);
+        nothing.include_export = false;
+        nothing.include_children = false;
+        let mut stray = call(None);
+        stray.include_children = false;
+        stray.children_cursor = Some("c1".into());
+        let mut bad_cursor = call(None);
+        bad_cursor.export_cursor = Some("e 1".into());
+        for (bad, code) in [
+            (bad_thread, "conn.invalid_thread:"),
+            (nothing, "validation.failed:"),
+            (stray, "validation.failed:"),
+            (bad_cursor, "conn.invalid_cursor:"),
+        ] {
+            let error = relay.task_history(bad).await.unwrap_err();
+            assert!(error.starts_with(code), "{error}");
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+}
