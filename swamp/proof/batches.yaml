@@ -38,6 +38,15 @@ batches:
           roles:
             app-dev: [app-dev, database, websocket]
             app-prod: [app-prod]
+  database-pair:
+    summary: Enrolled inner fleet with two database nodes, `app-dev` (`app-dev`, `database`) and `app-prod` (`app-prod`, `database`), for database server transfer.
+    budget_seconds: 10800
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-dev: [app-dev, database]
+            app-prod: [app-prod, database]
   standing-fixture:
     summary: "Standing fixture fleet (enrolled nodes with fixture Project, Instances, databases, websocket apps, Routes, Processes); read-only cases run without reset or setup."
     budget_seconds: 1800
