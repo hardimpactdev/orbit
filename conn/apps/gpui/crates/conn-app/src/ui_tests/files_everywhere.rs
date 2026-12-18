@@ -57,6 +57,30 @@ fn spawn_files_server(files: &'static [&'static str]) -> (url::Url, Requests) {
                                         .collect::<Vec<_>>(),
                                     "truncated": false,
                                 }),
+                                // A path is a file when its name is one of `files`, in any folder.
+                                "filesystem.getMetadata" => json!({
+                                    "entries": req.payload["paths"]
+                                        .as_array()
+                                        .map(Vec::as_slice)
+                                        .unwrap_or_default()
+                                        .iter()
+                                        .map(|path| {
+                                            let name = path
+                                                .as_str()
+                                                .and_then(|p| p.rsplit('/').next())
+                                                .unwrap_or_default();
+                                            if files.contains(&name) {
+                                                json!({"kind": "file", "byteLength": 9})
+                                            } else {
+                                                Value::Null
+                                            }
+                                        })
+                                        .collect::<Vec<_>>(),
+                                }),
+                                "projects.searchEntries" => json!({
+                                    "entries": [],
+                                    "truncated": false,
+                                }),
                                 "projects.readFile" => json!({
                                     "relativePath": req.payload["relativePath"],
                                     "contents": "# Agents\n",
@@ -470,6 +494,339 @@ fn an_agents_files_reveal_succeeds_on_a_connected_no_project_thread(cx: &mut Tes
             .iter()
             .all(|(_, payload)| payload["cwd"] != AGENT_HOME),
         "this Mac's server is never asked for agent's folder: {primary:?}"
+    );
+}
+
+// ------------------------------------------------ threads bound to a folder (2G-7)
+
+/// The folder `thread-selected` is bound to on this Mac. Its project and the scratch folder
+/// hold files of the same names.
+const BOUND: &str = "/Users/nick/bound-notes";
+const SCRATCH: &str = "/Users/nick/.conn/scratch";
+
+/// Binds `thread-selected` to `folder` exactly as stored (`Some("")` included) and shows it.
+fn show_bound_local_thread(
+    cx: &mut TestAppContext,
+    window: AnyWindowHandle,
+    app: &Entity<ConnApp>,
+    folder: Option<&str>,
+) {
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let mut shell = kitchen_sink_shell();
+            for thread in &mut shell.threads {
+                if thread.id == "thread-selected" {
+                    thread.folder_path = folder.map(str::to_owned);
+                }
+            }
+            app.set_shell(shell, cx);
+            app.set_scratch_root_for_test(SCRATCH);
+            app.select_thread("thread-selected", cx);
+            app.select_right_panel_tab(RightPanelTab::Files, cx);
+        })
+    });
+    render_frames(cx, window);
+}
+
+/// Clicks a chat link to `path` (written relative when it does not start with `/`).
+fn click_chat_link(cx: &mut TestAppContext, app: &Entity<ConnApp>, path: &str) {
+    let link = crate::chat::markdown::FileLink {
+        location: conn_contract::source::SourceLocation {
+            path: path.to_owned(),
+            lines: None,
+        },
+        relative: !path.starts_with('/'),
+    };
+    cx.update(|cx| app.update(cx, |app, cx| app.open_chat_file(link, cx)));
+}
+
+/// Runs the app until `requests` heard a `tag` request, returning all it heard.
+fn wait_for_tag(cx: &mut TestAppContext, requests: &Requests, tag: &str) -> Vec<(String, Value)> {
+    let mut seen = Vec::new();
+    for _ in 0..300 {
+        cx.run_until_parked();
+        seen.extend(heard(requests));
+        if seen.iter().any(|(t, _)| t == tag) {
+            settle(cx);
+            seen.extend(heard(requests));
+            return seen;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("no {tag} request: {seen:?}");
+}
+
+fn chat_error(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<String> {
+    cx.read(|cx| app.read(cx).chat_for_test().read(cx).error_for_test())
+}
+
+/// `README.md` is in the bound folder, the project and the scratch folder alike. Files lists the
+/// bound folder, a chat link checks and opens only the bound folder's file (no project root, no
+/// search by name), a missing file says so, a folder link opens the tree, and a reopened thread
+/// still reads its folder.
+#[gpui_kit::test]
+fn a_bound_thread_browses_and_links_into_its_folder_alone(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app, primary_requests, _agent_requests) = mount_with_agent(cx);
+    show_bound_local_thread(cx, window, &app, Some(BOUND));
+    wait_for_rows(cx, &app, PRIMARY_FILES);
+    settle(cx);
+    assert_eq!(tree(cx, &app).0.as_deref(), Some(BOUND));
+    assert_eq!(listed(&primary_requests), [BOUND]);
+    assert_eq!(
+        cx.read(|cx| app
+            .read(cx)
+            .chat_for_test()
+            .read(cx)
+            .workspace_root()
+            .map(str::to_owned)),
+        Some(BOUND.to_owned()),
+        "chat links resolve against the bound folder"
+    );
+
+    // A duplicate name: only the bound folder's file is checked and read.
+    click_chat_link(cx, &app, "README.md");
+    let seen = wait_for_tag(cx, &primary_requests, "projects.readFile");
+    let checked: Vec<&Value> = seen
+        .iter()
+        .filter(|(tag, _)| tag == "filesystem.getMetadata")
+        .map(|(_, payload)| &payload["paths"])
+        .collect();
+    assert_eq!(checked, [&json!([format!("{BOUND}/README.md")])]);
+    assert!(
+        seen.iter().any(|(tag, p)| tag == "projects.readFile"
+            && p["cwd"] == BOUND
+            && p["relativePath"] == "README.md"),
+        "{seen:?}"
+    );
+    assert!(!seen.iter().any(|(tag, _)| tag == "projects.searchEntries"));
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).right_panel_tabs().active(),
+            Some(&PanelSurface::File("README.md".to_owned()))
+        );
+    });
+
+    // A missing file: one check in the bound folder, no search, and a note.
+    click_chat_link(cx, &app, "docs/missing.md");
+    let seen = wait_for_tag(cx, &primary_requests, "filesystem.getMetadata");
+    assert_eq!(
+        seen.iter()
+            .map(|(tag, p)| (tag.as_str(), p["paths"].clone()))
+            .collect::<Vec<_>>(),
+        [(
+            "filesystem.getMetadata",
+            json!([format!("{BOUND}/docs/missing.md")])
+        )],
+        "no project root, no search: {seen:?}"
+    );
+    assert_eq!(
+        chat_error(cx, &app).as_deref(),
+        Some("File not found: docs/missing.md")
+    );
+
+    // A folder link opens the Files tree without asking the server.
+    click_chat_link(cx, &app, "docs/");
+    settle(cx);
+    assert!(
+        heard(&primary_requests)
+            .iter()
+            .all(|(tag, _)| tag != "filesystem.getMetadata")
+    );
+    cx.read(|cx| {
+        assert_eq!(
+            app.read(cx).right_panel_tabs().active(),
+            Some(&PanelSurface::Kind(RightPanelTab::Files))
+        );
+    });
+
+    // Reopen: away to another thread and back, then the same shell again (a restart restores
+    // it): the bound folder each time.
+    cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-pinned", cx)));
+    render_frames(cx, window);
+    settle(cx);
+    let _ = heard(&primary_requests);
+    show_bound_local_thread(cx, window, &app, Some(BOUND));
+    wait_for_rows(cx, &app, PRIMARY_FILES);
+    settle(cx);
+    assert_eq!(tree(cx, &app).0.as_deref(), Some(BOUND));
+    assert!(listed(&primary_requests).iter().all(|cwd| cwd == BOUND));
+}
+
+/// An agent's `files_reveal` on a bound thread reads the file in the bound folder, with its
+/// owner, relative-path and excerpt checks unchanged.
+#[gpui_kit::test]
+fn an_agents_files_reveal_reads_the_bound_folder(cx: &mut TestAppContext) {
+    use conn_contract::source::{FilesAction, SourceLines};
+    cx.executor().allow_parking();
+    let (window, app, primary_requests, _agent_requests) = mount_with_agent(cx);
+    show_bound_local_thread(cx, window, &app, Some(BOUND));
+    wait_for_rows(cx, &app, PRIMARY_FILES);
+    // The primary server confirmed who it is, so its agents' panel requests are served.
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.learn_primary_environment_for_test("nick", cx)
+        })
+    });
+    render_frames(cx, window);
+    let _ = heard(&primary_requests);
+    let reveal = |cx: &mut TestAppContext, path: &str| {
+        let request = panel_request(json!({
+            "requestId": "req-reveal",
+            "threadId": "thread-selected",
+            "panel": "files",
+            "focusWindow": false,
+        }));
+        let mut answer = cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.dispatch_files_action_for_test(
+                    request,
+                    Some(FilesAction::Reveal {
+                        path: path.to_owned(),
+                        lines: SourceLines {
+                            start_line: 1,
+                            end_line: 1,
+                        },
+                        excerpt: "# Agents".to_owned(),
+                    }),
+                    None,
+                    cx,
+                )
+            })
+        });
+        for _ in 0..300 {
+            render_frames(cx, window);
+            if let Ok(reply) = answer.try_recv() {
+                return reply;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the reveal is answered");
+    };
+    let response = reveal(cx, "README.md");
+    assert!(response.panel.ok, "{:?}", response.panel.error);
+    let read = heard(&primary_requests);
+    assert!(
+        read.iter().any(|(tag, p)| tag == "projects.readFile"
+            && p["cwd"] == BOUND
+            && p["relativePath"] == "README.md"),
+        "{read:?}"
+    );
+    // A path outside the folder is still refused.
+    let response = reveal(cx, "../secrets.txt");
+    assert!(!response.panel.ok);
+}
+
+/// A binding stored as `Some("")` (a malformed or non-string value decodes as one) is refused:
+/// Files lists nothing and says why, and a chat link opens nothing. Neither the project root
+/// nor the scratch folder is ever listed, checked or read instead.
+#[gpui_kit::test]
+fn an_empty_binding_is_refused_and_never_falls_back_to_scratch(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (window, app, primary_requests, agent_requests) = mount_with_agent(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.set_scratch_project_for_test(Some("proj-parity"))
+        })
+    });
+    show_bound_local_thread(cx, window, &app, Some(""));
+    settle(cx);
+    let (root, rows, status) = tree(cx, &app);
+    assert_eq!(root, None, "no folder at all");
+    assert!(rows.is_empty());
+    assert_eq!(status, Some(conn_panel_files::FOLDER_REFUSED));
+    assert_eq!(
+        cx.read(|cx| app
+            .read(cx)
+            .chat_for_test()
+            .read(cx)
+            .workspace_root()
+            .map(str::to_owned)),
+        None
+    );
+
+    for link in ["README.md", "docs/", "/etc/hosts"] {
+        click_chat_link(cx, &app, link);
+        settle(cx);
+        assert_eq!(
+            chat_error(cx, &app).as_deref(),
+            Some("This thread's folder binding is not valid."),
+            "{link}"
+        );
+    }
+    let primary = heard(&primary_requests);
+    assert!(
+        primary.is_empty(),
+        "nothing is asked of any folder: {primary:?}"
+    );
+    assert!(heard(&agent_requests).is_empty());
+}
+
+/// A linked Station's bound thread browses and links into its folder on that machine. This
+/// Mac's server is never asked, and the project's file of the same name never opens.
+#[gpui_kit::test]
+fn a_linked_bound_thread_browses_its_folder_on_its_machine(cx: &mut TestAppContext) {
+    const LINKED_BOUND: &str = "/home/orbit/bound-notes";
+    cx.executor().allow_parking();
+    let (window, app, primary_requests, agent_requests) = mount_with_agent(cx);
+    let bind = |cx: &mut TestAppContext, folder: Option<&str>| {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut shell = linked_mini_shell(AGENT_HOME, THREAD_TITLE);
+                shell.threads[0].folder_path = folder.map(str::to_owned);
+                app.add_linked_shell_for_test("agent", "agent", shell, cx);
+                app.set_linked_scratch_root_for_test("agent", AGENT_HOME);
+            })
+        });
+        let thread = linked_thread(cx, &app);
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                app.select_thread(&thread, cx);
+                app.select_right_panel_tab(RightPanelTab::Files, cx);
+            })
+        });
+        render_frames(cx, window);
+    };
+
+    bind(cx, Some(LINKED_BOUND));
+    wait_for_rows(cx, &app, AGENT_FILES);
+    settle(cx);
+    assert_eq!(tree(cx, &app).0.as_deref(), Some(LINKED_BOUND));
+    assert_eq!(listed(&agent_requests), [LINKED_BOUND]);
+
+    click_chat_link(cx, &app, "AGENTS.md");
+    let seen = wait_for_tag(cx, &agent_requests, "projects.readFile");
+    let checked: Vec<&Value> = seen
+        .iter()
+        .filter(|(tag, _)| tag == "filesystem.getMetadata")
+        .map(|(_, p)| &p["paths"])
+        .collect();
+    assert_eq!(checked, [&json!([format!("{LINKED_BOUND}/AGENTS.md")])]);
+    assert!(
+        seen.iter()
+            .any(|(tag, p)| tag == "projects.readFile" && p["cwd"] == LINKED_BOUND)
+    );
+    assert!(!seen.iter().any(|(tag, _)| tag == "projects.searchEntries"));
+
+    // Reopened (the linked shell listed again, as a restored snapshot is): still the folder.
+    bind(cx, Some(LINKED_BOUND));
+    settle(cx);
+    assert_eq!(tree(cx, &app).0.as_deref(), Some(LINKED_BOUND));
+
+    // An empty binding on the linked Station: no folder there either, never `/home/orbit`.
+    let _ = heard(&agent_requests);
+    bind(cx, Some(""));
+    settle(cx);
+    let (root, _, status) = tree(cx, &app);
+    assert_eq!(root, None);
+    assert_eq!(status, Some(conn_panel_files::FOLDER_REFUSED));
+    assert!(listed(&agent_requests).is_empty());
+    let primary = heard(&primary_requests);
+    assert!(
+        primary
+            .iter()
+            .all(|(_, p)| p["cwd"] != LINKED_BOUND && p["cwd"] != AGENT_HOME),
+        "{primary:?}"
     );
 }
 
