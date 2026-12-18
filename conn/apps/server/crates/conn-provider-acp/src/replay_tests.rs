@@ -10179,8 +10179,9 @@ async fn antigravity_accepted_steer_without_reply_boundary_completes_with_the_tu
 
 /// Two mid-reply steers: the second queues behind the first. agy answers the first steer's
 /// prompt `cancelled` without a local Stop, which still dispatches the second; the second
-/// ends `end_turn`. Only the second was read: the first stays `pending`, so the engine queues
-/// it after the run instead of losing it.
+/// ends `end_turn` after crossing a reply boundary. Only the second was read: neither the
+/// boundary nor the completion marks the first, which stays `pending`, so the engine queues it
+/// after the run instead of losing it.
 #[tokio::test(start_paused = true)]
 async fn antigravity_cancelled_steer_prompt_stays_unread_when_a_later_steer_completes_the_turn() {
     let mut harness = MockAgyHarness::open("1.5.25").await;
@@ -10227,6 +10228,30 @@ async fn antigravity_cancelled_steer_prompt_stays_unread_when_a_later_steer_comp
         .await;
     let p3 = harness.next_outbound().await;
     assert_eq!(p3["method"], "session/prompt");
+    // The second steer's reply crosses a reply boundary, which releases deferred steers.
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {"sessionUpdate": "usage_update", "used": 100, "size": 1000}
+            }
+        }))
+        .await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Answering the second."}
+                }
+            }
+        }))
+        .await;
     harness
         .emit(json!({"jsonrpc": "2.0", "id": p3["id"], "result": {"stopReason": "end_turn"}}))
         .await;

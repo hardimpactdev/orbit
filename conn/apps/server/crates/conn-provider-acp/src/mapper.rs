@@ -1076,14 +1076,18 @@ impl<E: Env> Mapper<E> {
     }
 
     /// A steer prompt that ended without `end_turn` (cancelled, refused, failed, cut off) did
-    /// not prove the steer read: it stays `pending`, so the engine queues it after the run.
+    /// not prove the steer read. It leaves the deferred steers, so neither a reply boundary nor
+    /// the turn's completion marks it read: it stays `pending`, and the engine queues it after
+    /// the run.
     pub(crate) fn steer_prompt_unfinished(&mut self, request: i64) {
-        if let Some(turn) = self.turn.as_mut() {
-            for steer in &mut turn.pending_prompt_steers {
-                if steer.accepted == Some(request) {
-                    steer.accepted = None;
-                }
-            }
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        let before = turn.pending_prompt_steers.len();
+        turn.pending_prompt_steers
+            .retain(|steer| steer.accepted != Some(request));
+        if turn.pending_prompt_steers.is_empty() && before > 0 {
+            turn.completed_pre_steer_reply = None;
         }
     }
 
