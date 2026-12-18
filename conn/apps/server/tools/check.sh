@@ -48,27 +48,11 @@ else
   done
 fi
 
-server_tests() {
-  if [ "${CONN_SERVER_USE_NEXTEST:-0}" = 1 ] && command -v cargo-nextest >/dev/null 2>&1; then
-    # cargo-nextest cannot list `harness = false` integration tests (`sigchld_masked`,
-    # `supervisor_sigchld_masked` in conn-provider-support); exclude them via binary_id and
-    # run them with plain `cargo test` alongside doctests.
-    cargo nextest run --locked "${cargo_selection[@]}" --no-fail-fast --no-tests=pass \
-      -E 'not (binary_id(=conn-provider-support::sigchld_masked) | binary_id(=conn-provider-support::supervisor_sigchld_masked))' || return 1
-    if [ -z "${CONN_SERVER_PACKAGES:-}" ] || [ "${CONN_SERVER_PACKAGES}" = "--workspace" ] || [[ " ${CONN_SERVER_PACKAGES} " == *" conn-provider-support "* ]]; then
-      cargo test --locked -p conn-provider-support --test sigchld_masked --test supervisor_sigchld_masked || return 1
-    fi
-    cargo test --locked "${cargo_selection[@]}" --doc || return 1
-  else
-    cargo test --locked "${cargo_selection[@]}" --no-fail-fast
-  fi
-}
-
 run lint 30 "timeout wrapper" bash tools/check-timeout.test.sh
 run lint 60 "toolchain pin" toolchain_pin
 run lint 120 "cargo fmt --check" cargo fmt --check
 run lint 600 "cargo clippy" cargo clippy --locked "${cargo_selection[@]}" --all-targets --all-features -- -D warnings
-run test 900 "cargo test" server_tests
+run test 900 "cargo test" cargo test --locked "${cargo_selection[@]}" --no-fail-fast
 run lint 300 "decode check" decode_check
 gateway_api_check() {
   CARGO_TARGET_DIR="$target_dir" cargo run --locked -q --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check

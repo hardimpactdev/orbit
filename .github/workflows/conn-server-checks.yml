@@ -245,11 +245,11 @@ jobs:
           fi
           rustup toolchain list | grep -q "^${RUST_TOOLCHAIN}-" || rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component rustfmt,clippy --no-self-update
 
-      - name: Install hosted CI tools (mold, nextest, cargo-deny)
+      - name: Install hosted CI tools (mold, cargo-deny)
         if: runner.environment == 'github-hosted'
         uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
-          tool: ${{ matrix.group == 'lint' && 'cargo-deny@0.20.2,mold' || (matrix.group == 'test' && 'nextest,mold' || 'mold') }}
+          tool: ${{ matrix.group == 'lint' && 'cargo-deny@0.20.2,mold' || 'mold' }}
 
       - name: Configure fast linker (mold)
         if: runner.environment == 'github-hosted'
@@ -272,7 +272,6 @@ jobs:
         env:
           GROUP: ${{ matrix.group }}
           CONN_SERVER_PACKAGES: ${{ inputs.packages || '--workspace' }}
-          CONN_SERVER_USE_NEXTEST: ${{ matrix.group == 'test' && runner.environment == 'github-hosted' && '1' || '0' }}
         run: |
           if [ "$GROUP" = flows ]; then
             # The flows need release semantics, not size optimization of every example.
