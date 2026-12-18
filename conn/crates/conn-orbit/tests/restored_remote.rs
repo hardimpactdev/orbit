@@ -23,6 +23,10 @@ use conn_orbit::gateway::{
 use conn_orbit::{EnvironmentConnectPlan, HeldSessionRequest, OrbitFleetClient, ProfileError};
 use serde_json::{Value, json};
 
+/// Orbit's reauthorization policy keeping a restored remote alive (plan 227, 2B-8).
+#[path = "restored_remote/reauthorization.rs"]
+mod reauthorization;
+
 const ENV: &str = "env-default";
 const OTHER: &str = "env-other";
 const OP: &str = "00000000-0000-4000-8000-000000000001";

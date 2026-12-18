@@ -263,6 +263,7 @@ async fn ws(
     };
     let session_id = principal.session_id.clone();
     let shutdown = state.deps.shutdown.clone();
+    let (revocation, gate) = RevocationGate::pair();
     let options = SessionOptions {
         frame_parts: protocol == conn_proto::PROTOCOL_VERSION_V2
             && query.contains_key(conn_ws::frame_parts::QUERY_PARAM),
@@ -272,7 +273,7 @@ async fn ws(
             principal: Some(Arc::new(principal)),
             ..CallContext::default()
         },
-        gate: None,
+        gate: Some(gate),
         engine: state.engine.clone(),
         turn_hub: state.deps.turn_hub.clone(),
         shutdown: shutdown.as_ref().map(session::Shutdown::watch),
@@ -292,20 +293,71 @@ async fn ws(
         let _ws_guard = ws_guard;
         let Ok(socket) = socket.await else { return };
         let _connected = auth.connect(&session_id);
-        // A revoked session loses its open sockets at once, as with the T3 server.
+        // A revoked session loses its open sockets at once, as with the T3 server. Revocation
+        // closes the session's gate, so the session drops its calls and queued frames and ends
+        // with `1008 access revoked`: clients tell withdrawn access from a dropped connection.
+        let watch = async {
+            revoked(&auth, &session_id).await;
+            revocation.revoke();
+            std::future::pending::<()>().await;
+        };
         if protocol == conn_proto::PROTOCOL_VERSION_V3 {
             tokio::select! {
                 _ = session_v3::run(socket, table, options) => {}
-                _ = revoked(&auth, &session_id) => {}
+                () = watch => {}
             }
         } else {
             tokio::select! {
                 _ = session::run(socket, table, options) => {}
-                _ = revoked(&auth, &session_id) => {}
+                () = watch => {}
             }
         }
     });
     response.into_response()
+}
+
+/// The gate of one `/ws` session, closed when its auth session is revoked or expires.
+struct RevocationGate(tokio::sync::watch::Receiver<bool>);
+
+/// Closes a [`RevocationGate`].
+struct Revocation(tokio::sync::watch::Sender<bool>);
+
+impl Revocation {
+    fn revoke(&self) {
+        self.0.send_replace(true);
+    }
+}
+
+impl RevocationGate {
+    fn pair() -> (Revocation, session::SessionGate) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        (Revocation(tx), session::SessionGate(Arc::new(Self(rx))))
+    }
+}
+
+impl session::Gate for RevocationGate {
+    fn state(&self) -> session::GateState {
+        if *self.0.borrow() {
+            session::GateState::Closed
+        } else {
+            session::GateState::Open
+        }
+    }
+
+    fn closed(&self) -> futures_core::future::BoxFuture<'static, ()> {
+        let mut rx = self.0.clone();
+        Box::pin(async move {
+            // The sender only goes when the session ends; until a revocation, never resolve.
+            if rx.wait_for(|revoked| *revoked).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        })
+    }
+
+    fn changed(&self) -> futures_core::future::BoxFuture<'static, ()> {
+        // Never paused: only closing changes what this gate allows.
+        self.closed()
+    }
 }
 
 /// A periodic check that never catches up. tokio's default (`Burst`) fires every missed tick
@@ -926,6 +978,31 @@ mod tests {
     const INCOMING_EXCHANGE: &str =
         "POST /oauth/token HTTP/1.1\r\ncontent-type: application/x-www-form-urlencoded";
 
+    /// Sends `server.getConfig` with `id` on an open socket and returns the `id` its reply
+    /// echoes; panics unless an answer arrives within 5 s.
+    async fn ws_ask(socket: &mut yawc::TcpWebSocket, id: &str) -> String {
+        let call = json!({"_tag": "Request", "id": id, "tag": "server.getConfig",
+            "payload": {"id": id}, "headers": []});
+        futures_util::SinkExt::send(&mut *socket, yawc::Frame::text(call.to_string()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let frame = socket.next_frame().await.unwrap();
+                if frame.opcode() == yawc::OpCode::Text {
+                    let reply: Value = serde_json::from_slice(frame.payload()).unwrap();
+                    if reply["requestId"] == id {
+                        return reply;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the socket answers");
+        assert_eq!(reply["exit"]["_tag"], "Success", "{reply}");
+        reply["exit"]["value"]["id"].as_str().unwrap().to_owned()
+    }
+
     impl Incoming {
         async fn start(name: &str, links_on: bool) -> Self {
             Self::start_with(name, Some(links_on), true).await
@@ -966,9 +1043,15 @@ mod tests {
             };
             deps.mcp = crate::routes::mcp::service(&deps, addr);
             let mcp = deps.mcp.clone().unwrap();
+            // One method, so an open socket can show it still completes authenticated requests.
+            let mut table = MethodTable::new();
+            table.unary(
+                "server.getConfig",
+                |_, input: Value| async move { Ok(input) },
+            );
             let state =
                 AppState {
-                    table: Arc::new(MethodTable::new()),
+                    table: Arc::new(table),
                     auth: auth.clone(),
                     descriptor: crate::environment::fixed_descriptor(
                         crate::environment::descriptor("env-incoming", "Incoming", false, None),
@@ -1113,6 +1196,19 @@ mod tests {
             )
             .await
             .0
+        }
+
+        /// An open `/ws` socket authenticated by `token`'s bearer header.
+        async fn open_ws(&self, token: &str) -> yawc::TcpWebSocket {
+            let url = format!("ws://{}/ws?orchestrationProtocol=2", self.addr)
+                .parse()
+                .unwrap();
+            let request = yawc::HttpRequestBuilder::new()
+                .header(header::AUTHORIZATION, format!("Bearer {token}"));
+            yawc::WebSocket::connect(url)
+                .with_request(request)
+                .await
+                .unwrap()
         }
 
         /// An `/mcp` request: (status, `mcp-session-id`, body).
@@ -1602,25 +1698,19 @@ mod tests {
         assert_eq!(server.ws(Some(&unknown), None).await, 401);
         assert_eq!(server.mcp(Some(&unknown), None, INCOMING_INIT).await.0, 401);
 
-        // Revocation: the Gateway lists the held session and revokes it.
+        // Revocation: two Hub sessions, A (`held`) and B, each hold an open socket that
+        // completes authenticated requests. The Gateway lists A and revokes it.
+        let held_b = server
+            .host_held(&admin, r#"{"orbitHeld":true}"#, "mini via Orbit 9c0d1e2f")
+            .await;
         let (_, ticket) = server.ticket(Some(&held)).await;
         let ticket = ticket.unwrap();
         let (status, session, _) = server.mcp(Some(&held), None, INCOMING_INIT).await;
         assert_eq!(status, 200);
-        let mut socket = tokio::net::TcpStream::connect(server.addr).await.unwrap();
-        socket
-            .write_all(
-                format!(
-                    "GET /ws?orchestrationProtocol=2 HTTP/1.1\r\n{UPGRADE}\r\nauthorization: Bearer {held}\r\nhost: {}\r\n\r\n",
-                    server.addr
-                )
-                .as_bytes(),
-            )
-            .await
-            .unwrap();
-        let mut buf = [0u8; 4096];
-        let n = socket.read(&mut buf).await.unwrap();
-        assert!(buf[..n].starts_with(b"HTTP/1.1 101"), "the socket opened");
+        let mut socket_a = server.open_ws(&held).await;
+        let mut socket_b = server.open_ws(&held_b).await;
+        assert_eq!(ws_ask(&mut socket_a, "a-1").await, "a-1", "A answers");
+        assert_eq!(ws_ask(&mut socket_b, "b-1").await, "b-1", "B answers");
         let (status, reply) = server.http("GET /api/auth/clients", Some(&admin), "").await;
         assert_eq!(status, 200, "{reply}");
         let listed: Value = serde_json::from_str(&reply).unwrap();
@@ -1640,17 +1730,29 @@ mod tests {
             )
             .await;
         assert_eq!(status, 200, "{reply}");
-        // The open socket ends at once.
-        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        // A's open socket ends at once with the policy close clients treat as withdrawn access.
+        let close = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                match socket.read(&mut buf).await {
-                    Ok(0) | Err(_) => return,
+                match socket_a.next_frame().await {
+                    Ok(frame) if frame.opcode() == yawc::OpCode::Close => return Some(frame),
                     Ok(_) => {}
+                    Err(_) => return None,
                 }
             }
         })
-        .await;
-        assert!(ended.is_ok(), "the revoked session's socket stayed open");
+        .await
+        .expect("the revoked session's socket stayed open")
+        .expect("the revoked session's socket ended without a close frame");
+        assert_eq!(close.close_code(), Some(yawc::close::CloseCode::Policy));
+        assert_eq!(close.close_reason().unwrap(), Some("access revoked"));
+        // B's socket, open all along, keeps completing authenticated requests.
+        for id in ["b-2", "b-3"] {
+            assert_eq!(
+                ws_ask(&mut socket_b, id).await,
+                id,
+                "B after A's revocation"
+            );
+        }
         // The ticket issued before, the bearer and its MCP session are all refused.
         assert_eq!(
             server.ws(Some(&ticket), None).await,
@@ -1673,8 +1775,14 @@ mod tests {
                 .0,
             401
         );
-        // The instance's held session is unaffected.
+        // B and the instance's held session are unaffected: B's bearer and a fresh ticket
+        // still open sockets, and B's first socket still answers.
         assert_eq!(server.ws(None, Some(&instance)).await, 101);
+        assert_eq!(server.ws(None, Some(&held_b)).await, 101);
+        let (status, ticket_b) = server.ticket(Some(&held_b)).await;
+        assert_eq!(status, 200);
+        assert_eq!(server.ws(ticket_b.as_deref(), None).await, 101);
+        assert_eq!(ws_ask(&mut socket_b, "b-4").await, "b-4");
 
         // The Gateway logs out last; then its session is gone too.
         let (status, reply) = server.http("POST /api/auth/logout", Some(&admin), "").await;

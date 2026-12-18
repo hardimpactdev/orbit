@@ -573,7 +573,9 @@ name = "conn-orbit"
 version = "0.1.0"
 dependencies = [
  "async-nats",
+ "conn-client",
  "conn-gateway-api",
+ "conn-ws",
  "futures",
  "indexmap",
  "orbit-github-pr",
@@ -585,6 +587,7 @@ dependencies = [
  "serde_path_to_error",
  "thiserror",
  "tokio",
+ "tokio-tungstenite",
  "url",
 ]
 
