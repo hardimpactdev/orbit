@@ -4,10 +4,12 @@ use orbit_extension::Refusal;
 use serde_json::{Map, Value, json};
 
 /// A Gateway record named by a setting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Reference {
     /// `projects.slug`.
     Project,
+    /// `projects.id`, the numeric ID of the Project whose API slug is `slug`: a panel's source Project.
+    ProjectId { slug: String },
     /// `nodes.name`.
     Node,
     /// A registered Conn environment the editing device can access.

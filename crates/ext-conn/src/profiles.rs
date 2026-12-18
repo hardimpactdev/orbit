@@ -435,6 +435,12 @@ async fn check_lookups(host: &dyn Host, node: &str, lookups: Vec<Lookup>) -> Res
     for lookup in lookups {
         let valid = match lookup.reference {
             Reference::Project => host.project(&lookup.value).await?.is_some(),
+            Reference::ProjectId { slug } => match lookup.value.parse::<i64>() {
+                Ok(id) => {
+                    sections::is_source_project(host.project_by_id(id).await?.as_ref(), &slug)
+                }
+                Err(_) => false,
+            },
             Reference::Node => host.node(&lookup.value).await?.is_some(),
             Reference::Environment => {
                 host.conn_environment_access(&lookup.value, Some(node))

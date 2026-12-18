@@ -1751,6 +1751,7 @@ mod tests {
                     "url": "https://orbit-panel.orbit",
                     "previewUrl": "https://feat-metrics.orbit-panel.test",
                     "orbitProject": "orbit-panel",
+                    "orbitProjectId": 12,
                     "icon": "orbit",
                     "needsProject": false,
                     "platforms": ["desktop", "mobile"],
@@ -1794,10 +1795,14 @@ mod tests {
             "https://feat-metrics.orbit-panel.test"
         );
         assert!(descriptors[0].is_preview_active());
+        assert_eq!(descriptors[0].orbit_project_id, Some(12));
         assert!(descriptors[0].supports_platform(OrbitPanelPlatform::Desktop));
         assert!(descriptors[0].supports_platform(OrbitPanelPlatform::Mobile));
+        // Mobile is an opt-in that needs a numeric `orbitProjectId`: a mobile-only row without
+        // one is offered nowhere.
+        assert_eq!(descriptors[1].orbit_project_id, None);
         assert!(!descriptors[1].supports_platform(OrbitPanelPlatform::Desktop));
-        assert!(descriptors[1].supports_platform(OrbitPanelPlatform::Mobile));
+        assert!(!descriptors[1].supports_platform(OrbitPanelPlatform::Mobile));
         assert!(!descriptors[1].is_preview_active());
         assert_eq!(
             descriptors[0].tools,
@@ -1910,6 +1915,7 @@ mod tests {
                     url: "https://orbit-panel.orbit".to_owned(),
                     preview_url: None,
                     orbit_project: Some("orbit-panel".to_owned()),
+                    orbit_project_id: Some(12),
                     needs_project: false,
                     platforms: vec![OrbitPanelPlatform::Desktop, OrbitPanelPlatform::Mobile],
                     capabilities: Vec::new(),
