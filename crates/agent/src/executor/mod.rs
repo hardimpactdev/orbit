@@ -73,7 +73,9 @@ pub struct Context {
     pub schedule_runs_queued: std::sync::Arc<tokio::sync::Notify>,
     /// The node's live log streams.
     pub logs: logs::Hub,
-    /// The private DNS server the `vpn` node runs.
+    /// The private DNS server the `vpn` node runs in-process, or hands port 53 to `<prefix>-dns.service`
+    /// ([`roles::dns`]): started by [`roles::dns::start_in_process`], which skips the listener when the service owns
+    /// the port.
     pub dns: orbit_agent_vpn::dns::Dns,
     /// The orders running now; background host changes hold it so the agent's own restart waits
     /// for them ([`bus::Running::hold`]).

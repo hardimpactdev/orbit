@@ -129,8 +129,22 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Serves a SHA-256 verified orbit-agent tarball to a registered WireGuard peer. Use the signed URL from the Tool order over HTTPS.",
+        "description": "Serves a SHA-256 verified orbit-agent tarball to a registered WireGuard peer. Use the signed URL from the Tool order over HTTPS. With binary=orbit-dns it serves the verified orbit-dns Linux binary to the one node holding the dns role that the grant names; node.converge hands that node the signed URL.",
         "parameters": [
+          {
+            "name": "binary",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "orbit-agent",
+                "orbit-dns"
+              ],
+              "default": "orbit-agent"
+            },
+            "description": "Build the grant was signed for. Agent URLs omit it; orbit-dns URLs carry it and name the node."
+          },
           {
             "name": "platform",
             "in": "query",
@@ -176,9 +190,15 @@
         ],
         "responses": {
           "200": {
-            "description": "The verified orbit-agent tarball.",
+            "description": "The verified orbit-agent tarball, or the verified orbit-dns binary.",
             "content": {
               "application/gzip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/octet-stream": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
@@ -27293,6 +27313,7 @@
           "database",
           "websocket",
           "vpn",
+          "dns",
           "ingress",
           "nats"
         ],
@@ -32771,7 +32792,7 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "What keeps the port open: `ssh`, `wireguard`, `nats`, `wireguard-hub`, `private-dns`, `http`, `https`, or `database-server`."
+            "description": "What keeps the port open: `ssh`, `wireguard`, `nats`, `wireguard-hub` (`vpn`), `private-dns` (`dns`), `http`, `https`, or `database-server`."
           },
           "role": {
             "type": [

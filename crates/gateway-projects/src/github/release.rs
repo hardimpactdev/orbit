@@ -91,6 +91,16 @@ impl Settings {
             .green)
     }
 
+    /// The newest first-parent commit on main with a verified check result and an `orbit-dns` build. CI publishes
+    /// `orbit-dns` only when it changes, so its newest build is found on its own, never next to the agent's.
+    pub async fn latest_green_dns(&self, api: &str) -> Result<Option<String>> {
+        Ok(Source::open(self, api)
+            .await?
+            .inspect(Binary::Dns, None, &HashSet::new())
+            .await?
+            .green)
+    }
+
     /// The newest first-parent commit on main with a verified check result and a Linux Station build.
     pub async fn latest_green_station(&self, api: &str) -> Result<Option<String>> {
         self.newer_green_station(api, None).await
@@ -630,6 +640,83 @@ mod tests {
             .unwrap();
         assert_eq!(up_to_date.green, None);
         http.assert_sent_count(9);
+    }
+
+    #[laravel::test(app = crate::app::testing)]
+    async fn selective_dns_build_is_discovered_independently_of_the_agent() {
+        use axum::{Json, Router, routing::get};
+        use laravel::http::client;
+        use serde_json::json;
+
+        // HEAD changed only the agent, so CI published no `orbit-dns` there; GREEN published both.
+        let assets = async || {
+            let names = [
+                format!("orbit-agent-{HEAD}-linux-x86_64.tar.gz"),
+                format!("orbit-agent-{HEAD}-linux-x86_64.tar.gz.sha256"),
+                format!("orbit-dns-{GREEN}-linux-x86_64"),
+                format!("orbit-dns-{GREEN}-linux-x86_64.sha256"),
+                format!("orbit-agent-{GREEN}-linux-x86_64.tar.gz"),
+                format!("orbit-agent-{GREEN}-linux-x86_64.tar.gz.sha256"),
+            ];
+            Json(
+                names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, name)| json!({"name": name, "id": i, "size": 1, "state": "uploaded"}))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let routes = Router::new()
+            .route(
+                "/repos/a/shop/releases/tags/builds-main",
+                get(async || Json(json!({"id": 7}))),
+            )
+            .route("/repos/a/shop/releases/7/assets", get(assets));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+        let passed = |sha: &str| {
+            json!({
+                "total_count": 1,
+                "check_runs": [{
+                    "name": DEFAULT_CHECK,
+                    "app": {"slug": "github-actions"},
+                    "head_sha": sha,
+                    "status": "completed",
+                    "conclusion": "success"
+                }]
+            })
+        };
+        let _http = client::fake()
+            .with(
+                "*/repos/a/shop/commits?*",
+                json!([
+                    {"sha": HEAD, "parents": [{"sha": GREEN}]},
+                    {"sha": GREEN, "parents": []},
+                ]),
+            )
+            .with(&format!("*/commits/{HEAD}/check-runs?*"), passed(HEAD))
+            .with(&format!("*/commits/{GREEN}/check-runs?*"), passed(GREEN))
+            .prevent_stray_requests();
+        let settings = Settings::new("a/shop", DEFAULT_CHECK.into()).unwrap();
+        let source = Source {
+            settings: &settings,
+            api: &api,
+            token: "fixture".into(),
+        };
+        for (binary, green) in [
+            (Binary::Dns, GREEN),
+            (Binary::Agent(Platform::LinuxX86_64), HEAD),
+        ] {
+            let found = source.inspect(binary, None, &HashSet::new()).await.unwrap();
+            assert_eq!(found.green.as_deref(), Some(green), "{binary:?}");
+        }
+        let gateway = source
+            .inspect(Binary::Gateway, None, &HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(gateway.green, None);
     }
 
     #[tokio::test]

@@ -370,8 +370,36 @@ impl Store {
     }
 
     fn finish(&self, ctx: &Context, p: &Plan, operation: &str) -> Result<(), ActionError> {
-        let result = self.local.finish_migration(operation, deadline(60));
+        self.finish_within(ctx, p, operation, Duration::from_secs(60))
+    }
+
+    fn finish_within(
+        &self,
+        ctx: &Context,
+        p: &Plan,
+        operation: &str,
+        wait: Duration,
+    ) -> Result<(), ActionError> {
+        let (result, receipt) = match relay::settled(p.generation, operation, wait)? {
+            // Never read a 404 here as success: the outcome is unknown.
+            relay::Source::Unwatched => (
+                self.local
+                    .finish_migration(operation, Instant::now() + wait),
+                None,
+            ),
+            relay::Source::Running => (
+                Err(orbit_incus::Failure {
+                    code: "incus.operation_timeout",
+                    detail: "snapshot migration failed (timeout)".into(),
+                }),
+                None,
+            ),
+            relay::Source::Finished(result, receipt) => (result, Some(receipt)),
+        };
         let relay_was_active = relay::close(&ctx.roles, p.generation, Some(operation))?;
+        if let Some(receipt) = receipt {
+            receipt.consume();
+        }
         result.map_err(|e| {
             tracing::warn!(
                 code = e.code,
@@ -924,6 +952,14 @@ fn offer(
         Some(&ctx.roles),
         &ctx.running,
     )?;
+    let (local, watched, until) = (
+        store.local.clone(),
+        operation.clone(),
+        Instant::now() + relay::TRANSFER,
+    );
+    relay::watch(p.generation, &operation, move || {
+        local.finish_migration(&watched, until)
+    });
     let ticket = Ticket {
         inner_transfer,
         port,

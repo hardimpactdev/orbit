@@ -70,6 +70,9 @@ struct Params {
     /// The public Fleet Root CA to install in the host trust store.
     #[serde(default)]
     fleet_root_ca: Option<String>,
+    /// The verified `orbit-dns` build for the `dns` role owner ([`roles::dns::handover`]).
+    #[serde(default)]
+    dns: Option<orbit_proto::dns_binary::DnsBinaryPin>,
     /// The broker config the Hub sends with a converge that includes the `nats` role ([`role::parse_broker`]).
     #[serde(default)]
     nats: Option<Value>,
@@ -77,7 +80,7 @@ struct Params {
 
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
 /// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM,
-/// "nats"?: broker config}`.
+/// "dns"?: {commit, sha256, url}, "nats"?: broker config}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     converge_with_post_app_dev(
         ctx,
@@ -232,12 +235,22 @@ fn converge_with_hooks(
             continue;
         }
         let started = Instant::now();
-        let outcome = match apply_role(
-            &plan_settings,
-            name,
-            &roles::install(name, &plan_settings),
-            &mut run,
-        ) {
+        let steps = roles::install(name, &plan_settings);
+        // `dns` is the port 53 handover, which starts the service only once the agent's listener let go of the port;
+        // the step runner never starts it.
+        let applied = if name == "dns" {
+            roles::dns::apply(&plan_settings, &ctx.dns, p.dns.as_ref(), &steps).map(
+                |(report, problems)| {
+                    for problem in problems {
+                        run.problem(problem);
+                    }
+                    report
+                },
+            )
+        } else {
+            apply_role(&plan_settings, name, &steps, &mut run)
+        };
+        let outcome = match applied {
             Ok(steps) => {
                 let changed: Vec<&Value> = steps
                     .iter()

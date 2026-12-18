@@ -20,6 +20,14 @@ laravel::db::migrations!(fn gateway_migrations = "database/migrations");
 )]
 #[path = "../database/migrations/2026_12_07_000000_schema.rs"]
 pub mod schema_migration;
+
+#[expect(
+    clippy::duplicate_mod,
+    reason = "Laravel registers the migration in a private module; tests run the adoption on fleets they seed"
+)]
+#[doc(hidden)]
+#[path = "../database/migrations/2026_12_18_120000_dns_role_on_vpn_owner.rs"]
+pub mod dns_role_migration;
 /// Adds the optional GitHub App webhook subscription observation.
 pub const ADD_WEBHOOK_EVENTS: &str = "ALTER TABLE github_app ADD COLUMN webhook_events TEXT";
 

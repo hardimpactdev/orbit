@@ -24,6 +24,7 @@ pub mod cluster;
 pub mod conn;
 pub mod dependencies;
 mod development_mail;
+pub mod dns_binary;
 pub mod docker;
 pub use development_mail::DevelopmentMail;
 pub mod firewall;
@@ -175,6 +176,7 @@ pub const ROLES: &[&str] = &[
     "database",
     "websocket",
     "vpn",
+    "dns",
     "ingress",
     "nats",
 ];
@@ -207,8 +209,9 @@ pub fn roles_conflict(first: &str, second: &str) -> bool {
 
 /// Roles that at most one node in the fleet may hold, ported from the PHP Orbit's `RoleRegistry`
 /// (`singleton: true`). `ingress` is per-Cluster in the PHP Orbit rather than fleet-wide; Orbit has no
-/// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker.
-pub const SINGLETON_ROLES: &[&str] = &["gateway", "vpn", "websocket", "nats"];
+/// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker. `dns` owns the fleet's one private DNS
+/// server (`orbit-dns`), which sits next to the `vpn` hub.
+pub const SINGLETON_ROLES: &[&str] = &["gateway", "vpn", "dns", "websocket", "nats"];
 
 /// Whether `role` is a fleet-wide singleton role.
 #[must_use]
@@ -218,8 +221,9 @@ pub fn is_singleton_role(role: &str) -> bool {
 
 /// Roles protected from generic add/remove/relocate after enrollment, ported from Orbit's
 /// `RoleRegistry` (`mutable: false`). `vpn` and `nats` are assigned during `node:add` enrollment; only the
-/// dedicated broker adoption and relocation flow may move `nats`.
-pub const IMMUTABLE_ROLES: &[&str] = &["vpn", "nats"];
+/// dedicated broker adoption and relocation flow may move `nats`. `dns` comes with `vpn` at enrollment and
+/// stays on the `vpn` owner.
+pub const IMMUTABLE_ROLES: &[&str] = &["vpn", "dns", "nats"];
 
 /// Whether `role` is a known role that may be added or removed after enrollment via generic role
 /// endpoints.
@@ -1567,6 +1571,7 @@ mod tests {
     fn roles() {
         assert!(is_role("app-dev"));
         assert!(is_role("vpn"));
+        assert!(is_role("dns"));
         assert!(is_role("nats"));
         assert!(!is_role("relay"));
     }
@@ -1601,6 +1606,8 @@ mod tests {
             ("gateway", "vpn"),
             ("gateway", "websocket"),
             ("ingress", "vpn"),
+            ("dns", "vpn"),
+            ("dns", "gateway"),
         ] {
             assert!(!roles_conflict(a, b), "unexpected conflict for ({a}, {b})");
             assert!(!roles_conflict(b, a), "unexpected conflict for ({b}, {a})");
@@ -1613,7 +1620,7 @@ mod tests {
             assert!(is_role(role), "unknown role {role} in SINGLETON_ROLES");
             assert!(is_singleton_role(role));
         }
-        for role in ["gateway", "vpn", "websocket", "nats"] {
+        for role in ["gateway", "vpn", "dns", "websocket", "nats"] {
             assert!(is_singleton_role(role), "{role} should be singleton");
         }
         for role in ["app-dev", "app-prod", "database", "ingress", "unknown"] {
@@ -1628,6 +1635,7 @@ mod tests {
             assert!(!is_mutable_role(role));
         }
         assert!(!is_mutable_role("vpn"));
+        assert!(!is_mutable_role("dns"));
         assert!(!is_mutable_role("nats"));
         assert!(!is_mutable_role("unknown"));
         for role in [
