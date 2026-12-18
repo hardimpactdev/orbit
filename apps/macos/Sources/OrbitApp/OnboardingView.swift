@@ -205,8 +205,8 @@ struct OnboardingView: View {
                 iconColor: .orbitWarning,
                 title: state.checkError ?? "Checking gateway.orbit…",
                 detail: state.checkError?.contains("/nodes/whoami") == true
-                    ? "Update the Orbit Gateway to enable /api/v1/nodes/whoami, then try again."
-                    : "Add this Mac's IP address to a node on the Gateway, then try again."
+                    ? "Update the Hub to enable /api/v1/nodes/whoami, then try again."
+                    : "Add this Mac's IP address to a node on the Hub, then try again."
             )
         }
     }
@@ -217,7 +217,7 @@ struct OnboardingView: View {
                 icon: .lock,
                 iconColor: .orbitSecondary,
                 title: "Allow Orbit to run in the background",
-                detail: "The Orbit agent runs before you log in, so Orbit can keep this Mac up to date. macOS asks you to allow it in System Settings."
+                detail: "The Technician runs before you log in, so Orbit can keep this Mac up to date. macOS asks you to allow it in System Settings."
             )
             if let actionError {
                 Text(actionError)
