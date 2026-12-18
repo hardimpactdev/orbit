@@ -174,7 +174,7 @@ LEGAL_ELSEWHERE = ("conn/apps/server/crates/conn-preview/LICENSE.playwright",
                    "conn/apps/gpui/vendor/gpui-pre-apple/LICENSE-APACHE",
                    "conn/apps/gpui/vendor/gpui-pre-macos/LICENSE-APACHE",
                    "conn/apps/gpui/panels/tasks/src/assets/brand/PROVENANCE.md",
-                   "conn/LICENSE", "contracts/target-notices/LICENSE")
+                   "conn/LICENSE")
 
 
 def git(repo, *args):
@@ -355,11 +355,15 @@ class RecipeEntryTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("yaml"), "names recipe entries with PyYAML")
     def test_recipe_changes_name_the_changed_core_yaml_entries(self):
         text = (ROOT / rs.CORE_YAML).read_text()
-        station = text.replace('version: "0.7.3"', 'version: "0.7.2"', 1)
+        import yaml
+        pinned = yaml.safe_load(text)["packages"]["conn-server"]["version"]
+        line = f'version: "{pinned}"'
+        # The first version line under conn-server, so the edit follows whatever Station release is pinned.
+        at = text.index(line, text.index("\n  conn-server:\n"))
+        station = text[:at] + 'version: "0.0.0"' + text[at + len(line):]
         self.assertNotEqual(station, text)
         with mock.patch.object(rs, "git_show", return_value=station):
             self.assertEqual(rs.recipe_changes(ROOT, "base"), {"conn-server": "recipe changed"})
-        import yaml
         document = yaml.safe_load(text)
         document["packages"]["caddy"]["version"] = "0.0.0"
         with mock.patch.object(rs, "git_show", return_value=yaml.safe_dump(document)):
@@ -798,7 +802,7 @@ class StationLinuxGraphTests(unittest.TestCase):
         self.assertTrue(alone["selected"])
         self.assertLessEqual({HUB, STATION_LINUX}, set(whole["current_releases"]))
         # Shared contract inputs that conn-server builds select it too.
-        alone, _ = self.agree(("contracts/target-notices/src/lib.rs",))
+        alone, _ = self.agree(("contracts/github-pr/src/lib.rs",))
         self.assertTrue(alone["selected"])
 
     def test_mac_only_docs_only_test_only_and_orbit_only_controls_do_not(self):

@@ -691,12 +691,20 @@ pub(crate) async fn role_params(
         );
         // Mint the ephemeral 35-minute presigned S3 GET URL ONLY at dispatch time inside the
         // sealed `node.converge` payload (never persisted to `operations`, `operation_steps`, or logs).
-        if node.agent
-            && node.platform == "linux"
-            && let Some(station) =
-                crate::gateway_release::station::mint_active_station_pin().await?
-        {
-            params["station"] = json!(station);
+        // Without an active release the payload carries no `station`: the agent keeps running
+        // existing Instances on their installed Station and refuses to create new ones.
+        if node.agent && node.platform == "linux" {
+            match crate::gateway_release::station::mint_active_station_pin().await {
+                Ok(station) => params["station"] = json!(station),
+                Err(err) if err.is_unavailable() => {
+                    tracing::warn!(
+                        node = %node.name,
+                        code = err.code(),
+                        "app-dev converge carries no Linux Station pin: {err}"
+                    );
+                }
+                Err(err) => return Err(err.to_string()),
+            }
         }
     }
     Ok(params)

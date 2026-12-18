@@ -37,7 +37,7 @@ These conditions admit a new round. The Gateway checks them under the task lock,
 - The record is a top-level task that is `waiting_for_review`, with an approved commit that is also its recorded publication.
 - The pull request is the one this task published: open, not a draft, opened by the Orbit GitHub App on the task's branch.
 - Its live head is that approved publication, and its base is the expected target branch, the Project's default branch. A head that moved, for example after someone else pushed to the branch, or a pull request retargeted to another branch, is refused.
-- No operator hold: the task has no `needs_attention` flag, no trusted feedback waits, and no feedback, red CI or correction round runs.
+- No operator hold: the task has no `needs_attention` flag, no trusted feedback waits, and no feedback or correction round runs.
 - The task's own Instance is active in the task's Project, and its Node is online. A task Instance that sleeps, or that another Operation holds, is accepted: the Gateway records the round, wakes the task Instance first, then fetches the pinned base and sends the turn. A wake that fails flags the task `wake_failed` and keeps the round; `task:start` or Resolve conflicts requests the wake again.
 
 ## The conflict round

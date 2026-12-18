@@ -36,6 +36,8 @@ pub use orbit_gateway_tools::api::tools;
 pub use orbit_gateway_websockets::api::websockets;
 
 #[cfg(test)]
+mod ai_router_credentials_tests;
+#[cfg(test)]
 mod conn_client_tests;
 #[cfg(test)]
 mod conn_profiles_tests;

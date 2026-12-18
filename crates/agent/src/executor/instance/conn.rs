@@ -1,8 +1,10 @@
 //! The Conn Server ("Station") of a development Instance, served from the host's shared read-only
 //! runtime mount `/opt/<prefix>-runtime/conn-server/current/conn-server`.
 //!
-//! - `instance.create`'s `conn` phase ([`start`]): ensures the host runtime holds an active Station
-//!   (falling back to embedded `pins::CONN_SERVER` on cold start), writes `conn-server.service`
+//! - `instance.create`'s `conn` phase ([`start`]): ensures the host runtime holds an active Station. A new
+//!   Instance requires the verified pinned release under `<runtime_root>/conn-server/<sha256>` and fails with a
+//!   named error without one; an Instance whose server already ran keeps the active install (or embedded
+//!   `pins::CONN_SERVER` on a cold node) when the Gateway has no active release. Writes `conn-server.service`
 //!   run by `agent` on the container's loopback port 3773 with a state folder of the Instance's
 //!   own, starts/restarts the service against the host's canonical pinned binary, removes legacy
 //!   `/opt/conn-server` inside the guest once running from the host mount, publishes the `conn`
@@ -496,6 +498,17 @@ fn start_service(
     Ok(())
 }
 
+/// Whether the `conn` phase starts a new Instance's server or one that already ran. Only the Instance's own project
+/// mark, written once its server registered the workspace, makes it existing: a copy holds its source's mark, so it
+/// starts as new and needs the verified Station release.
+pub(crate) fn station_use(registered: bool) -> roles::runtime::StationUse {
+    if registered {
+        roles::runtime::StationUse::ExistingInstance
+    } else {
+        roles::runtime::StationUse::NewInstance
+    }
+}
+
 /// The `conn` phase: ensures the host shared Station is installed, writes the unit pointing at
 /// `<runtime_root>/conn-server/current/conn-server` (plus `conn-server.socket` when supported),
 /// starts/restarts the service against the resolved pinned binary, cleans up legacy
@@ -512,7 +525,14 @@ pub fn start(
 ) -> Result<Value, String> {
     let s = ctx.roles.effective();
     let client = Local::default();
-    let (active_id, pinned_binary) = roles::runtime::ensure_host_station(&s)?;
+    let mark_path = project_mark(id);
+    let mark = FilePath::new(project, name, &mark_path).map_err(incus_error)?;
+    let registered = client
+        .stat_file(mark, Instant::now() + Duration::from_secs(30))
+        .map_err(incus_error)?
+        .is_some();
+    let (active_id, pinned_binary) =
+        roles::runtime::ensure_host_station(&s, station_use(registered))?;
     let socket_activation = binary_supports_socket_activation(Path::new(&pinned_binary));
     let environment_changed = sync_model_env(ctx, project, name)?;
     let socket_changed = if socket_activation {
@@ -566,13 +586,7 @@ pub fn start(
             exec(project, name, 60, &["rm", "-rf", "--", &src_dir, &src_mark])?;
         }
     }
-    let mark_path = project_mark(id);
-    let mark = FilePath::new(project, name, &mark_path).map_err(incus_error)?;
-    if client
-        .stat_file(mark, Instant::now() + Duration::from_secs(30))
-        .map_err(incus_error)?
-        .is_none()
-    {
+    if !registered {
         let state = state_dir(id);
         let binary = runtime_binary(&s);
         agent_command(
@@ -1662,6 +1676,149 @@ mod tests {
         }
     }
 
+    /// A complete Station install under `<root>/conn-server/<id>`, with `current` pointing at it when `active`.
+    fn station_tree(root: &Path, id: &str, active: bool) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = root.join(roles::runtime::station::DIR_NAME).join(id);
+        for (rel, exec) in [
+            ("conn-server", true),
+            ("chrome.json", false),
+            ("sdk-host/index.mjs", false),
+            ("sdk-host/drivers/claude.mjs", false),
+            (
+                "sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+                false,
+            ),
+        ] {
+            let path = dir.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"ok").unwrap();
+            if exec {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        if active {
+            let current = root.join(roles::runtime::station::DIR_NAME).join("current");
+            let _ = std::fs::remove_file(&current);
+            std::os::unix::fs::symlink(id, current).unwrap();
+        }
+    }
+
+    fn verified(sha256: &str) -> orbit_proto::station::StationIdentity {
+        orbit_proto::station::StationIdentity {
+            commit: "a".repeat(40),
+            sha256: sha256.to_owned(),
+            bytes: 4096,
+        }
+    }
+
+    #[test]
+    fn new_instance_creation_fails_visibly_without_verified_station_release() {
+        use roles::runtime::StationUse;
+        use roles::runtime::station::resolve_host_station;
+
+        // Without its own project mark the server never ran: the create starts a new Instance.
+        assert_eq!(station_use(false), StationUse::NewInstance);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("opt/orbit-runtime");
+        let digest = "d".repeat(64);
+
+        // A cold node with no verified release: a named error, never the embedded pin.
+        let err = resolve_host_station(&root, None, StationUse::NewInstance).unwrap_err();
+        assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+
+        // An embedded-fallback or earlier commit-keyed install stays stale for a new Instance.
+        station_tree(&root, roles::pins::CONN_SERVER_VERSION, true);
+        let err = resolve_host_station(&root, None, StationUse::NewInstance).unwrap_err();
+        assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+        station_tree(&root, &"a".repeat(40), true);
+        let err = resolve_host_station(&root, None, StationUse::NewInstance).unwrap_err();
+        assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+
+        // The pinned release whose download or checksum failed was never installed or activated.
+        let err = resolve_host_station(&root, Some(&verified(&digest)), StationUse::NewInstance)
+            .unwrap_err();
+        assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
+        assert!(err.contains(&digest), "{err}");
+        assert!(
+            err.contains(&"a".repeat(40)),
+            "names the stale active install: {err}"
+        );
+
+        // Installed but not active (a half-finished converge) is refused too.
+        station_tree(&root, &digest, false);
+        let err = resolve_host_station(&root, Some(&verified(&digest)), StationUse::NewInstance)
+            .unwrap_err();
+        assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
+
+        // An invalid persisted identity is not a verified release.
+        let err = resolve_host_station(&root, Some(&verified("short")), StationUse::NewInstance)
+            .unwrap_err();
+        assert!(err.starts_with("conn.station_release_unverified:"), "{err}");
+
+        // Through the `conn` phase's entry point too: nothing installs and the error stays named.
+        let s = roles::tests::settings("orbit-no-station-release");
+        assert!(s.station.is_none());
+        let err = roles::runtime::ensure_host_station(&s, StationUse::NewInstance).unwrap_err();
+        assert!(err.starts_with("conn.station_release_missing:"), "{err}");
+        assert!(!Path::new(&roles::runtime::root(&s)).exists());
+
+        // Only the verified, active digest install starts a new Instance.
+        station_tree(&root, &digest, true);
+        let (id, binary) =
+            resolve_host_station(&root, Some(&verified(&digest)), StationUse::NewInstance)
+                .unwrap()
+                .unwrap();
+        assert_eq!(id, digest);
+        assert!(binary.ends_with(format!("conn-server/{digest}/conn-server")));
+    }
+
+    #[test]
+    fn existing_instance_restart_succeeds_without_gateway_station_release() {
+        use roles::runtime::StationUse;
+        use roles::runtime::station::resolve_host_station;
+
+        // The Instance's own project mark means its server already ran: a restart, not a new Instance.
+        assert_eq!(station_use(true), StationUse::ExistingInstance);
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("opt/orbit-runtime");
+
+        // A cold node may still install the embedded fallback for an existing Instance: no error.
+        assert_eq!(
+            resolve_host_station(&root, None, StationUse::ExistingInstance),
+            Ok(None)
+        );
+
+        // The Gateway has no active release (no `station.json`): whatever complete install is active keeps the
+        // Instance running, whether the embedded fallback, an earlier commit-keyed or a digest-keyed one.
+        for id in [
+            roles::pins::CONN_SERVER_VERSION.to_owned(),
+            "a".repeat(40),
+            "e".repeat(64),
+        ] {
+            station_tree(&root, &id, true);
+            let (active, _) = resolve_host_station(&root, None, StationUse::ExistingInstance)
+                .unwrap()
+                .unwrap();
+            assert_eq!(active, id);
+            // `reconcile_running_station` resolves the same active install without any release.
+            assert_eq!(
+                roles::runtime::active_station(&root).map(|(id, _)| id),
+                Some(id)
+            );
+        }
+
+        // A verified release that is not active yet never blocks an existing Instance's restart.
+        let (active, _) = resolve_host_station(
+            &root,
+            Some(&verified(&"f".repeat(64))),
+            StationUse::ExistingInstance,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(active, "e".repeat(64));
+    }
+
     #[test]
     fn the_unit_runs_the_server_from_the_host_runtime_with_the_instances_own_state() {
         let s = roles::tests::settings("orbit");
@@ -2013,7 +2170,17 @@ mod tests {
     #[test]
     fn running_from_runtime_guards_legacy_cleanup() {
         assert!(running_from_runtime(
-            "/opt/orbit-runtime/conn-server/0.7.3/conn-server",
+            &format!(
+                "/opt/orbit-runtime/conn-server/{}/conn-server",
+                "b".repeat(64)
+            ),
+            "/opt/orbit-runtime"
+        ));
+        assert!(running_from_runtime(
+            &format!(
+                "/opt/orbit-runtime/conn-server/{}/conn-server",
+                roles::pins::CONN_SERVER_VERSION
+            ),
             "/opt/orbit-runtime"
         ));
         assert!(running_from_runtime(
@@ -2437,11 +2604,15 @@ mod tests {
             "converged socket-activated server: {noop:?}"
         );
 
-        // 5. Rollback to a legacy binary (without LISTEN_FDS) stops & disables
+        let fallback = format!(
+            "/opt/orbit-runtime/conn-server/{}/conn-server",
+            roles::pins::CONN_SERVER_VERSION
+        );
+        // 5. Rollback to the embedded fallback binary (without LISTEN_FDS) stops & disables
         //    `conn-server.socket` before starting `conn-server.service` so port 3773 is free.
         let rollback = run_start_script(&StartCase {
             changed: true,
-            pinned: "/opt/orbit-runtime/conn-server/0.7.3/conn-server",
+            pinned: &fallback,
             load_state: "loaded",
             active_state: "active",
             main_pid: "456",

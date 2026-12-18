@@ -421,13 +421,18 @@ class RealTree(unittest.TestCase):
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
-                         (330, 244, 83, 6, 46))
-        self.assertEqual(c["swamp_exercised"], 330)
+                         (333, 246, 83, 6, 46))
+        self.assertEqual(c["swamp_exercised"], 333)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         self.assertIn("conn-thread-record", gaps)
         # 2B-7 retired Station's pairing calls: still historical ids, no longer GAPs.
         historical = {h["id"] for h in inventory["historical"]}
         for retired in ("conn-pairing-create", "conn-pairing-show"):
+            self.assertIn(retired, historical)
+            self.assertNotIn(retired, gaps)
+        # 2D-3 removed managed mode, and with it the only caller of the managed ids.
+        for retired in ("conn-managed-ack", "conn-managed-authority", "conn-managed-introspect",
+                        "conn-managed-realtime"):
             self.assertIn(retired, historical)
             self.assertNotIn(retired, gaps)
 
@@ -438,17 +443,17 @@ class RealTree(unittest.TestCase):
         self.assertEqual(problems, [])
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
-                          k["allowlist_arms"]), (48, 44, 4, 2, 0, 34))
-        self.assertEqual(k["unserved"], {"retirement-candidate": 6, "deferred": 2, "repair": 0, "test-only": 1})
-        self.assertEqual(k["unserved_historical_gap"], 5)
-        self.assertEqual(k["non_calls"].get("inactive"), 1)
+                          k["allowlist_arms"]), (51, 47, 4, 2, 0, 37))
+        self.assertEqual(k["unserved"], {"retirement-candidate": 1, "deferred": 2, "repair": 0, "test-only": 1})
+        self.assertEqual(k["unserved_historical_gap"], 1)
+        self.assertIsNone(k["non_calls"].get("inactive"))
         ops = {o["id"]: o for o in inventory["operations"]}
         self.assertEqual(sorted(i for i, o in ops.items() if "orbit" in o["use"]["products"]),
                          ["gateway-status", "node-self-enroll", "node-show", "node-whoami"])
         self.assertEqual(sorted(i for i, o in ops.items() if "local" in o["use"]["scopes"]), ["gateway-status", "node-show"])
         # Every allowlist arm's id also has a shipped call: no id counts as called on an arm alone.
         armed = {i for i, o in ops.items() if any(c["use"] == "declared" for c in o["callers"])}
-        self.assertEqual(len(armed), 34)
+        self.assertEqual(len(armed), 37)
         self.assertTrue(all(ops[i]["use"]["in_tree"] == "shipped" for i in armed))
         self.assertEqual(sorted(i for i, o in ops.items() if o["use"]["in_tree"] == "declared"),
                          ["conn-environment-unregister", "operation-cancel"])
@@ -459,9 +464,9 @@ class RealTree(unittest.TestCase):
                 self.assertTrue(o["use"]["outside_tree"], o["id"])
         panels = [c for c in inventory["unserved_calls"] if c["path"] == "/api/v1/conn/panels"]
         self.assertEqual([(c["status"], c["use"]) for c in panels], [("test-only", "test-only")])
-        attention = [c for c in inventory["unserved_calls"] if c["path"] == "/api/v1/conn/managed/attention"]
-        self.assertEqual([(c["status"], c["retirement"]["owner"]) for c in attention],
-                         [("retirement-candidate", "Conn Server (managed targets)")])
+        push = [c for c in inventory["unserved_calls"] if c["path"] == "/api/v1/conn/me/push-device"]
+        self.assertEqual([(c["status"], c["retirement"]["owner"]) for c in push], [("deferred", "Conn iPhone")])
+        self.assertEqual([c for c in inventory["unserved_calls"] if "/conn/managed/" in (c["path"] or "")], [])
 
 
 if __name__ == "__main__":

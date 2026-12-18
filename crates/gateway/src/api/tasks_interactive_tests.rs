@@ -3491,6 +3491,7 @@ async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_fa
             .unwrap();
         assert_eq!(mcp_out["already_finishing"], true);
         assert_eq!(mcp_out["check_operation_id"], check_op_id);
+        super::task_settled(&app, &json!(task_id)).await;
 
         let (st, bad_replay) = call(
             &s,

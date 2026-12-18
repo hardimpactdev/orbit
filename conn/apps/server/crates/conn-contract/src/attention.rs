@@ -5,6 +5,10 @@
 //! for a new or a repeated `event_id`, and 429 when the server must retry later.
 //!
 //! The thread title is the only content: no message text, prompt, tool argument or path.
+//!
+//! Conn Server no longer sends this event: attention push was removed in plan 227, phase
+//! 2D-3. [`ConnAttentionKind`] still names what the Station event stream (`orbit_events`)
+//! reports. The event types stay for the contract's history.
 
 use serde::{Deserialize, Serialize};
 

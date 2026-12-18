@@ -45,7 +45,7 @@ id's, or in `unserved_calls` when no operationId exists): client, source line, k
 
 A historical GAP call's `retirement` carries the owner and calling file from `inventory.json` and
 the reason from `operations.txt`. `classified_non_calls` keeps the callers' non-calls (the
-inactive native attention sender, the test-only `list_panels` helper, panel bridge grants,
+test-only `list_panels` helper, panel bridge grants,
 fixtures, transports); `panel_bridge` names the grants that let an `api.send` panel forward
 any `/api/v1` request.
 
@@ -111,9 +111,10 @@ vault 4). 254 are MCP tools and 31 HTTP only. 99 take an `Idempotency-Key`. 5 ad
 is not a peer; 3 are peer-scoped extension reads; 1 records no Activity
 (`metrics-grafana-authorize`). 24 operations use a different parameter name in the router than in
 the document (5 renames). Swamp exercises all 285. 4 are defined in Rust. Release 2214's 46 ids:
-12 generated, 4 contract, 30 unsupported, of them 5 GAP (release 2214 ids Conn code still calls;
+12 generated, 4 contract, 30 unsupported, of them 1 GAP (release 2214 ids Conn code still calls;
 5 before `conn-thread-record` and `conn-pairing-show` were found, then 7 until 2B-7 retired
-`conn-pairing-create` and `conn-pairing-show`).
+`conn-pairing-create` and `conn-pairing-show`, then 5 until 2D-3 removed managed mode and its four
+`conn-managed-*` calls).
 
 Callers, from source only (no live telemetry): 31 served ids have a call in shipped code. 27 are
 Conn's (the Desktop toolbar's `instance-resolve` among them); 4 are Orbit's own clients (the macOS app's `node-whoami` and `node-self-enroll`, the
@@ -122,16 +123,16 @@ that `conn-orbit`'s 18 allowlist arms permit also has a shipped call, so none co
 alone. 2 more are declared only (`conn-environment-unregister`, `operation-cancel`: generated in
 `conn-gateway-api`, no call site). The other 275 have no in-tree client. Swamp exercises all of
 them, and operators' HTTP and MCP clients and panels reach them, so their use is unknown, not
-absent. 9 calls reach no served operation:
+absent. 4 calls reach no served operation:
 
-- 6 retirement candidates, all in `conn-server`: `managed/{realtime,authority,introspect,ack}`
-  and the environment `threads` POST (the 5 release 2214 GAP ids),
-  and `managed/attention` (no id);
+- 1 retirement candidate in `conn-server`: the environment `threads` POST (the release 2214 GAP
+  id `conn-thread-record`);
 - 2 deferred: the iPhone's PUT and DELETE `me/push-device`, kept for the push phase;
 - 1 test-only: `GET /api/v1/conn/panels`, which only `list_panels`' tests run and the allowlist
   refuses.
 
-The native attention sender is inactive (it returns `None`) and sends nothing.
+2D-3 removed managed mode (`managed/gateway.rs`, which posted the four `conn-managed-*` ids and
+`managed/attention`) and the inactive native attention sender (`attention.rs`).
 
 ## Limits
 

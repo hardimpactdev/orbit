@@ -225,7 +225,6 @@ fn collect_protected_threads(
         for sql in [
             "SELECT DISTINCT thread_id FROM effect_outbox WHERE status NOT IN ('completed', 'cancelled', 'failed')",
             "SELECT DISTINCT thread_id FROM thread_push_outbox",
-            "SELECT DISTINCT thread_id FROM attention_outbox",
         ] {
             if let Ok(mut stmt) = src.prepare(sql)
                 && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
@@ -344,7 +343,6 @@ pub fn compact_v2_storage(
     for sql in [
         "SELECT DISTINCT thread_id FROM effect_outbox WHERE status NOT IN ('completed', 'cancelled', 'failed')",
         "SELECT DISTINCT thread_id FROM thread_push_outbox",
-        "SELECT DISTINCT thread_id FROM attention_outbox",
     ] {
         if let Ok(mut stmt) = src.prepare(sql)
             && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))

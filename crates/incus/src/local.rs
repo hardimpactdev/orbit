@@ -819,10 +819,12 @@ impl Local {
         })
     }
 
-    /// Waits on a locally opened migration. Never surface websocket URLs in a failure.
+    /// Waits on a locally opened migration. The failure keeps Incus's own detail for the node's log; a receipt carries
+    /// only its code.
     ///
     /// # Errors
-    /// Returns an error on an invalid operation reference, failed migration or timeout.
+    /// Returns an error on an invalid operation reference, failed migration or timeout, and
+    /// [`OPERATION_GONE`](crate::OPERATION_GONE) when Incus no longer holds the operation.
     pub fn finish_migration(&self, operation: &str, deadline: Instant) -> Result<(), Failure> {
         let id = operation
             .strip_prefix("/1.0/operations/")
@@ -833,10 +835,7 @@ impl Local {
                 "invalid migration operation",
             ));
         }
-        self.server
-            .until(deadline)
-            .wait(operation)
-            .map_err(|e| Failure::new(e.code, "snapshot migration failed"))
+        self.server.until(deadline).wait(operation)
     }
 }
 

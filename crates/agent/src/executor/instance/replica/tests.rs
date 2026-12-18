@@ -1084,3 +1084,17 @@ fn root_stages_from_different_sources_coexist_until_move_cleanup() {
     assert!(fake.doc(&new).is_some());
     root::Stage::new(&store, &after).remove().unwrap();
 }
+
+#[test]
+fn a_failed_finish_keeps_the_code_but_not_incus_detail_in_the_receipt() {
+    for code in [orbit_incus::OPERATION_GONE, "incus.api_failed"] {
+        let raw = orbit_incus::Failure {
+            code,
+            detail: "GET /1.0/operations/op-1/wait?timeout=60: Error(404, \"Operation not found\")"
+                .into(),
+        };
+        let receipt = finish_error("/1.0/operations/op-1", false, &raw);
+        assert_eq!(receipt, format!("{code}: snapshot migration failed"));
+        assert!(!receipt.contains("/1.0/") && !receipt.contains("not found"));
+    }
+}

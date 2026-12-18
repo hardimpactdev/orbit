@@ -8,8 +8,11 @@
 //! - `<runtime_root>/conn-server/<id>/sdk-host/node_modules/@anthropic-ai/claude-agent-sdk/package.json`
 //! - `<runtime_root>/conn-server/current -> <id>` (atomic relative symlink)
 //!
-//! `<id>` is either a 40-character lowercase hex Git commit SHA (when pinned via `Settings.station`)
-//! or a semver release ID (e.g. `0.7.3`, when falling back to embedded `pins::CONN_SERVER`).
+//! `<id>` is the 64-character lowercase hex SHA-256 of the verified Station archive when pinned via
+//! `Settings.station` (so two builds of one version never share a folder), a semver release ID
+//! (e.g. `0.7.7`) for the embedded `pins::CONN_SERVER` fallback that only an existing Instance's
+//! restart may use, or a 40-character lowercase hex Git commit SHA left by the earlier layout.
+//! A new Instance never falls back: it requires the verified pinned release ([`require_verified_station`]).
 //!
 //! Unpacking stages under a sibling hidden directory, validates the single top-level directory and
 //! rejects symlinks/path traversal, checks all required files, runs smoke tests (`conn-server
@@ -74,10 +77,12 @@ pub(crate) fn is_semver_release(name: &str) -> bool {
         })
 }
 
-/// Whether `name` is a valid Station release ID: either a 40-char lowercase hex commit SHA
-/// or a semver release ID.
+/// Whether `name` is a valid Station release ID: a 64-char lowercase hex archive SHA-256 digest,
+/// a 40-char lowercase hex commit SHA (earlier layout) or a semver release ID.
 pub(crate) fn is_station_id(name: &str) -> bool {
-    orbit_proto::station::is_valid_commit(name) || is_semver_release(name)
+    orbit_proto::station::is_valid_sha256(name)
+        || orbit_proto::station::is_valid_commit(name)
+        || is_semver_release(name)
 }
 
 /// Whether `dir` (`<runtime_root>/conn-server/<id>`) holds a complete unpacked Station release.
@@ -121,17 +126,83 @@ pub(crate) fn active_station(root: &Path) -> Option<(String, PathBuf)> {
     Some((id, binary))
 }
 
-/// Ensures host `<runtime_root>/conn-server/current/conn-server` exists (installing embedded
-/// `pins::CONN_SERVER` into `<runtime_root>/conn-server/<version>` on cold start before `app-dev`
-/// converge has run) and returns `(active_id, canonical_binary_path)`.
-pub(crate) fn ensure_host_station(s: &Settings) -> Result<(String, String), String> {
+/// Why the `conn` phase needs the host Station: it decides whether a missing verified release may fall back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StationUse {
+    /// A new Instance's first Conn Server start: only the verified pinned release will do.
+    NewInstance,
+    /// An Instance whose Conn Server already ran: keeps working when the Gateway has no active release.
+    ExistingInstance,
+}
+
+/// The verified Station a new Instance runs: `<state>/station.json` must hold a valid identity (written only after
+/// `app-dev` downloaded, checksummed, installed and activated it) and `<root>/conn-server/current` must resolve to
+/// that identity's digest folder. Never falls back to the embedded pin or to whatever else `current` names.
+///
+/// # Errors
+///
+/// `conn.station_release_missing` when no verified release is pinned, `conn.station_release_unverified` when the
+/// pinned release is not the installed, active one.
+pub(crate) fn require_verified_station(
+    root: &Path,
+    station: Option<&orbit_proto::station::StationIdentity>,
+) -> Result<(String, PathBuf), String> {
+    let identity = station.ok_or_else(|| {
+        "conn.station_release_missing: the node holds no verified Station release; a new Instance needs the \
+         Gateway's active Station release (check the Gateway's Station storage) installed by an `app-dev` converge"
+            .to_owned()
+    })?;
+    identity
+        .validate()
+        .map_err(|e| format!("conn.station_release_unverified: {e}"))?;
+    match active_station(root) {
+        Some((id, binary)) if id == identity.sha256 => Ok((id, binary)),
+        active => Err(format!(
+            "conn.station_release_unverified: the verified Station release {} is not the active install under \
+             {}/{DIR_NAME} (active: {}); converge `app-dev` to download and verify it",
+            identity.sha256,
+            root.display(),
+            active.map_or_else(|| "none".to_owned(), |(id, _)| id),
+        )),
+    }
+}
+
+/// The host Station `purpose` may run, without installing anything: `Ok(None)` only when an existing Instance may
+/// install the embedded fallback because no complete Station is active.
+///
+/// # Errors
+///
+/// What [`require_verified_station`] returns, for [`StationUse::NewInstance`].
+pub(crate) fn resolve_host_station(
+    root: &Path,
+    station: Option<&orbit_proto::station::StationIdentity>,
+    purpose: StationUse,
+) -> Result<Option<(String, PathBuf)>, String> {
+    match purpose {
+        StationUse::NewInstance => require_verified_station(root, station).map(Some),
+        StationUse::ExistingInstance => Ok(active_station(root)),
+    }
+}
+
+/// Ensures host `<runtime_root>/conn-server/current/conn-server` exists and returns
+/// `(active_id, canonical_binary_path)`.
+///
+/// For [`StationUse::NewInstance`] only the verified pinned release qualifies ([`require_verified_station`]). For
+/// [`StationUse::ExistingInstance`] any complete active install does, and on a cold node the embedded
+/// `pins::CONN_SERVER` is installed into `<runtime_root>/conn-server/<version>` so a restart never depends on the
+/// Gateway having an active release.
+pub(crate) fn ensure_host_station(
+    s: &Settings,
+    purpose: StationUse,
+) -> Result<(String, String), String> {
     let root = super::root(s);
-    if let Some((id, binary)) = active_station(Path::new(&root)) {
-        return Ok((id, binary.to_string_lossy().into_owned()));
+    let found = |(id, binary): (String, PathBuf)| (id, binary.to_string_lossy().into_owned());
+    if let Some(active) = resolve_host_station(Path::new(&root), s.station.as_ref(), purpose)? {
+        return Ok(found(active));
     }
     let _lock = crate::executor::role::lock(s)?;
-    if let Some((id, binary)) = active_station(Path::new(&root)) {
-        return Ok((id, binary.to_string_lossy().into_owned()));
+    if let Some(active) = active_station(Path::new(&root)) {
+        return Ok(found(active));
     }
     let cache_dir = super::cache(s);
     let archive = super::cached(s, pins::CONN_SERVER.sha256);
@@ -151,10 +222,9 @@ pub(crate) fn ensure_host_station(s: &Settings) -> Result<(String, String), Stri
     ];
     crate::executor::roles::runner::run(&steps)
         .map_err(|e| format!("conn.server_unavailable: {e}"))?;
-    let (id, binary) = active_station(Path::new(&root)).ok_or_else(|| {
+    active_station(Path::new(&root)).map(found).ok_or_else(|| {
         format!("conn.server_unavailable: {root}/{DIR_NAME}/current is missing after install")
-    })?;
-    Ok((id, binary.to_string_lossy().into_owned()))
+    })
 }
 
 /// Unpacks a Station `.tar.gz` `archive` into `<root>/conn-server/<id>`, validates all required
@@ -169,7 +239,7 @@ pub(in crate::executor::roles) fn install(
 ) -> Result<bool, String> {
     if !stage::plain_name(id) || !is_station_id(id) {
         return Err(format!(
-            "Station id {id:?} is not a valid commit SHA or semver"
+            "Station id {id:?} is not a valid SHA-256 digest, commit SHA or semver"
         ));
     }
     let dir = root.join(DIR_NAME).join(id);
@@ -373,12 +443,17 @@ mod tests {
     }
 
     fn valid_station_tarball(dir: &Path, top: &str) -> PathBuf {
-        build_tarball(dir, "station.tar.gz", |b| {
+        station_build(dir, "station.tar.gz", top, "0.7.7")
+    }
+
+    /// A complete Station archive whose binary prints `build`: two builds of one version differ only there.
+    fn station_build(dir: &Path, file: &str, top: &str, build: &str) -> PathBuf {
+        build_tarball(dir, file, |b| {
             append_file(
                 b,
                 &format!("{top}/conn-server"),
                 0o755,
-                b"#!/bin/sh\necho 'conn-server 0.7.7'\n",
+                format!("#!/bin/sh\necho 'conn-server {build}'\n").as_bytes(),
             );
             append_file(b, &format!("{top}/chrome.json"), 0o644, b"{}");
             append_file(
@@ -402,8 +477,116 @@ mod tests {
         })
     }
 
+    fn sha256_of(path: &Path) -> String {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(fs::read(path).unwrap())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn identity(sha256: &str) -> orbit_proto::station::StationIdentity {
+        orbit_proto::station::StationIdentity {
+            commit: "c".repeat(40),
+            sha256: sha256.to_owned(),
+            bytes: 1024,
+        }
+    }
+
     #[test]
-    fn station_id_accepts_40_hex_sha_and_semver_only() {
+    fn station_installs_keyed_by_sha256_digest_do_not_collide_or_prune() {
+        let _guard = super::super::stub_runs();
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("opt/orbit-runtime");
+        let cache_dir = tmp.path().join("cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        // Two builds from different commits that both call themselves 0.7.7, plus a third nothing uses.
+        let top = "conn-server-0.7.7-linux-x64";
+        let first = station_build(tmp.path(), "first.tar.gz", top, "0.7.7 (commit 1)");
+        let second = station_build(tmp.path(), "second.tar.gz", top, "0.7.7 (commit 2)");
+        let unused = station_build(tmp.path(), "unused.tar.gz", top, "0.7.7 (commit 3)");
+        let (first_id, second_id, unused_id) =
+            (sha256_of(&first), sha256_of(&second), sha256_of(&unused));
+        assert_ne!(first_id, second_id);
+        for id in [&first_id, &second_id, &unused_id] {
+            assert!(is_station_id(id), "{id}");
+        }
+
+        // The app-dev plan keys fetch, unpack and `current` by the verified archive digest, never the version.
+        let mut s = crate::executor::roles::tests::settings("orbit");
+        s.station = Some(identity(&second_id));
+        let steps = crate::executor::roles::install("app-dev", &s);
+        assert!(steps.iter().any(|st| matches!(
+            st,
+            Step::FetchStation { id, sha256, .. } if id == &second_id && sha256 == &second_id
+        )));
+        assert!(steps.iter().any(|st| matches!(
+            st,
+            Step::RuntimeStation { id, .. } if id == &second_id
+        )));
+        assert!(steps.iter().any(|st| matches!(
+            st,
+            Step::Link { path, target } if path == "/opt/orbit-runtime/conn-server/current" && target == &second_id
+        )));
+
+        // Same version, different bytes: each build gets its own folder and neither replaces the other.
+        assert_eq!(install(&root, &first_id, &first), Ok(true));
+        assert_eq!(install(&root, &second_id, &second), Ok(true));
+        assert_eq!(install(&root, &unused_id, &unused), Ok(true));
+        assert_eq!(install(&root, &first_id, &first), Ok(false));
+        for id in [&first_id, &second_id, &unused_id] {
+            assert!(station_installed(&root, id), "{id}");
+        }
+        let version =
+            |id: &str| fs::read_to_string(root.join(DIR_NAME).join(id).join(BINARY_NAME)).unwrap();
+        assert!(version(&first_id).contains("commit 1"));
+        assert!(version(&second_id).contains("commit 2"));
+
+        std::os::unix::fs::symlink(&second_id, root.join(DIR_NAME).join("current")).unwrap();
+        let (active, binary) = active_station(&root).unwrap();
+        assert_eq!(active, second_id);
+        assert_eq!(
+            binary,
+            fs::canonicalize(root.join(DIR_NAME).join(&second_id).join(BINARY_NAME)).unwrap()
+        );
+        assert_eq!(
+            require_verified_station(&root, Some(&identity(&second_id))).map(|(id, _)| id),
+            Ok(second_id.clone())
+        );
+
+        // A running server still executes the first build: prune keeps it, the active digest and `current`, and
+        // reclaims only the unreferenced digest.
+        let proc_dir = tmp.path().join("proc");
+        let pid_dir = proc_dir.join("4242");
+        fs::create_dir_all(&pid_dir).unwrap();
+        std::os::unix::fs::symlink(
+            root.join(DIR_NAME).join(&first_id).join(BINARY_NAME),
+            pid_dir.join("exe"),
+        )
+        .unwrap();
+        let no_incus = tmp.path().join("no-incus");
+        let keep = super::super::Layout::of_dev(&s.runtimes(), s.station.as_ref());
+        assert_eq!(keep.conn_server.as_deref(), Some(second_id.as_str()));
+        assert_eq!(
+            super::super::prune_with(
+                &root,
+                &cache_dir,
+                &keep,
+                &proc_dir,
+                &no_incus.join("unix.socket"),
+                &no_incus
+            ),
+            Ok(true)
+        );
+        assert!(station_installed(&root, &first_id));
+        assert!(station_installed(&root, &second_id));
+        assert!(!root.join(DIR_NAME).join(&unused_id).exists());
+        assert_eq!(active_station(&root).map(|(id, _)| id), Some(second_id));
+    }
+
+    #[test]
+    fn station_id_accepts_digest_commit_sha_and_semver_only() {
+        assert!(is_station_id(&"b".repeat(64)));
         assert!(is_station_id(&"a".repeat(40)));
         assert!(is_station_id("0.7.3"));
         assert!(is_station_id("0.7.7-rc.1"));
@@ -413,6 +596,10 @@ mod tests {
             ".stage",
             &"A".repeat(40),
             &"a".repeat(39),
+            &"b".repeat(63),
+            &"b".repeat(65),
+            &"B".repeat(64),
+            &format!("{}g", "b".repeat(63)),
             "0.7",
             "v0.7.3",
             "../0.7.3",

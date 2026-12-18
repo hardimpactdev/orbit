@@ -49,9 +49,6 @@ pub struct ServeOptions {
     pub session_idle: conn_engine::IdleTimeout,
     /// `--sdk-host`. Read by `main` when it builds the Claude provider.
     pub sdk_host: Option<PathBuf>,
-    /// `--managed-provision`: serve managed callers on a second ingress
-    /// (`crate::managed`).
-    pub managed_provision: Option<PathBuf>,
     /// `--scratch-dir`: the No project's folder. `None`: `<state-dir>/scratch`.
     pub scratch_dir: Option<PathBuf>,
     /// The bundled model manifest (`crate::model_manifest`); `main` gives it to the providers.
@@ -129,7 +126,6 @@ impl ServeOptions {
             desktop,
             session_idle: args.session_idle,
             sdk_host: args.sdk_host,
-            managed_provision: args.managed_provision,
             scratch_dir: args.scratch_dir,
             model_manifest: crate::model_manifest::live(),
             status_notifier: conn_provider::StatusNotifier::default(),
@@ -173,7 +169,6 @@ pub async fn serve_with_instances(
         desktop,
         session_idle,
         sdk_host: _,
-        managed_provision,
         scratch_dir,
         model_manifest: _,
         status_notifier,
@@ -191,17 +186,6 @@ pub async fn serve_with_instances(
     // SIGHUP asks for a reload (`reload.rs`). Its default action stops the process, so the
     // handler goes in before any startup work an Orbit finalize could overlap.
     let hangup = or_exit(crate::reload::hangup(), "cannot handle SIGHUP");
-    // A managed target never starts on partial input.
-    let provision = match managed_provision {
-        Some(path) => Some(or_exit(
-            or_exit(
-                tokio::task::spawn_blocking(move || crate::managed::Provision::load(&path)).await,
-                "cannot read the managed provisioning",
-            ),
-            "managed provisioning refused",
-        )),
-        None => None,
-    };
     let inert = inert();
     let (providers, instances) = if inert {
         eprintln!(
@@ -409,27 +393,10 @@ pub async fn serve_with_instances(
     config.host = Some(host.clone());
     config.turn_observer = Some(host.clone());
     // Refresh titles on preexisting native outbox rows without creating new jobs or sending them.
-    config.thread_push = !inert && provision.is_none();
+    config.thread_push = !inert;
     config.checkpoints = !inert;
     config.recover_runs = !inert;
     config.restart_policy = crate::settings::restart_policy(&environment.settings.raw());
-    // Attention events for iOS push: off unless asked for, and only where a sender exists
-    // (`attention.rs`). A container server sends through its managed Gateway client.
-    let attention = !inert && crate::attention::enabled_by_env();
-    let native_attention = if attention && provision.is_none() {
-        let sender = crate::attention::native_sender();
-        if sender.is_none() {
-            eprintln!(
-                "conn-server: {} is set, but a native server has no attention sender yet; \
-                 attention events stay off",
-                crate::attention::ENABLE_VAR
-            );
-        }
-        sender
-    } else {
-        None
-    };
-    config.attention = attention && (provision.is_some() || native_attention.is_some());
     // The host's services (scheduled tasks, devices, `/mcp`) start below; a replayed effect
     // must find them, so the worker starts after them.
     config.hold_effects = true;
@@ -464,13 +431,8 @@ pub async fn serve_with_instances(
         None
     } else {
         let dir = state_dir.clone();
-        let managed = provision
-            .as_ref()
-            .map(|p| (p.gateway_url.clone(), p.ca_pem.clone()));
-        match tokio::task::spawn_blocking(move || {
-            crate::orbit_link::OrbitAccess::for_server(&dir, managed)
-        })
-        .await
+        match tokio::task::spawn_blocking(move || crate::orbit_link::OrbitAccess::for_server(&dir))
+            .await
         {
             Ok(Ok(orbit)) => Some(orbit),
             Ok(Err(error)) => {
@@ -709,28 +671,12 @@ pub async fn serve_with_instances(
     // Worktree cleanup: at start, hourly, and on rule changes and deletions, as T3's
     // `StorageCleanup`.
     let worktree_cleanup = worktree_cleanup.map(|cleanup| cleanup.start());
-    // `spawn` starts nothing when the engine has attention events off.
-    let managed_server = match provision {
-        Some(provision) => {
-            Some(start_managed(provision, &environment, &state, sqlite_engine.clone()).await)
-        }
-        None => {
-            crate::thread_push::spawn(
-                sqlite_engine.clone(),
-                Arc::new(crate::thread_push::HttpSender::new(state_dir.clone())),
-                crate::thread_push::registered_by(environment.auth.clone()),
-                environment.environment_id().to_owned(),
-            );
-            if let Some(sender) = native_attention {
-                crate::attention::spawn(
-                    sqlite_engine.clone(),
-                    sender,
-                    environment.environment_id().to_owned(),
-                );
-            }
-            None
-        }
-    };
+    crate::thread_push::spawn(
+        sqlite_engine.clone(),
+        Arc::new(crate::thread_push::HttpSender::new(state_dir.clone())),
+        crate::thread_push::registered_by(environment.auth.clone()),
+        environment.environment_id().to_owned(),
+    );
     // The server issues no pairing code at start and prints no pairing URL. Orbit (the Hub)
     // authorizes connections; `conn-server pair` issues a device code on request.
 
@@ -775,7 +721,6 @@ pub async fn serve_with_instances(
     }
     stop_in_order(StopParts {
         quic_listener,
-        managed_server,
         settlement,
         worktree_cleanup,
         host: &host,
@@ -799,7 +744,6 @@ pub async fn serve_with_instances(
 
 struct StopParts<'a> {
     quic_listener: Option<crate::quic::QuicListener>,
-    managed_server: Option<tokio::task::JoinHandle<()>>,
     settlement: Option<tokio::task::JoinHandle<()>>,
     worktree_cleanup: Option<crate::worktree_cleanup::Running>,
     host: &'a Host,
@@ -817,7 +761,6 @@ struct StopParts<'a> {
 async fn stop_in_order(parts: StopParts<'_>) {
     let StopParts {
         quic_listener,
-        managed_server,
         settlement,
         worktree_cleanup,
         host,
@@ -830,9 +773,6 @@ async fn stop_in_order(parts: StopParts<'_>) {
     // Stop QUIC ingress before draining settlement/engine so no new QUIC RPC enters shutdown.
     if let Some(quic) = quic_listener {
         quic.stop();
-    }
-    if let Some(managed) = managed_server {
-        managed.abort();
     }
     // Settlement and compaction stop before the engine does, so neither dispatches into it.
     if let Some(settlement) = settlement {
@@ -944,61 +884,6 @@ pub(crate) fn start_effects(host: &Host, engine: &SqliteEngine, hooks: EngineHoo
         eprintln!("conn-server: the engine host's services were already attached");
     }
     engine.start_effects();
-}
-
-/// Binds the managed ingress and starts its authority, probe, lease, ACK and notice tasks.
-/// Exits when the provisioning names another environment than this state directory's.
-async fn start_managed(
-    provision: crate::managed::Provision,
-    environment: &Environment,
-    state: &crate::AppState,
-    engine: Arc<SqliteEngine>,
-) -> tokio::task::JoinHandle<()> {
-    use crate::managed::{self, gateway::Gateway};
-    if provision.environment_id != environment.environment_id() {
-        eprintln!("conn-server: managed provisioning names another environment");
-        std::process::exit(1);
-    }
-    let gateway: Arc<dyn Gateway> = Arc::new(or_exit(
-        managed::gateway::HttpsGateway::new(&provision),
-        "managed gateway",
-    ));
-    let tls = or_exit(managed::gateway::lab_tls(&provision.ca_pem), "managed CA");
-    let shared = managed::Shared::new(provision.environment_id.clone(), provision.generation);
-    shared.spawn(gateway.clone());
-    crate::attention::spawn(
-        engine,
-        Arc::new(crate::attention::ManagedSender::new(gateway.clone())),
-        provision.environment_id.clone(),
-    );
-    tokio::spawn(managed::notices::run(
-        shared.clone(),
-        gateway.clone(),
-        tls,
-        provision.generation,
-        provision.credential.clone(),
-    ));
-    let listener = match tokio::net::TcpListener::bind(provision.listen).await {
-        Ok(listener) => listener,
-        Err(error) => {
-            eprintln!(
-                "conn-server: cannot listen on {} (managed): {error}",
-                provision.listen
-            );
-            std::process::exit(1);
-        }
-    };
-    if let Ok(addr) = listener.local_addr() {
-        crate::routes::preview_tunnel::serving_on(addr.port());
-        println!("managed ingress on http://{addr}");
-    }
-    let ingress = managed::ingress::Managed::new(shared, gateway, provision.preview_tabs);
-    let app = managed::ingress::router(state.clone(), ingress);
-    tokio::spawn(async move {
-        if let Err(error) = managed::conn::serve(listener, app).await {
-            eprintln!("conn-server: managed ingress: {error}");
-        }
-    })
 }
 
 /// A start-up step that failed: print why and exit with status 1 instead of a panic.

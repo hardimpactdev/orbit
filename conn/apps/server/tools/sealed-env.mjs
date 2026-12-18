@@ -240,7 +240,7 @@ export const RUN_DROPPED = [
   "CONN_SCRATCH_DIR",
   // preview_run's TypeSafe Jev API (conn-mcp): a real credential and endpoint of this machine.
   "TYPESAFE_API_KEY", "TYPESAFE_API_URL", "TYPESAFE_MODEL",
-  // Host TLS trust override: never passed to tests; managed/notices sets its own in a child process.
+  // Host TLS trust override: never passed to tests.
   "SSL_CERT_FILE",
   // The user's systemd manager (agent_scope.rs): a test run must not start real agent scopes.
   "XDG_RUNTIME_DIR",

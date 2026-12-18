@@ -110,16 +110,6 @@ regex-automata = { version = "0.4", default-features = false, features = ["std",
 # The Unicode general categories search reads words by (`conn-engine/src/fold.rs`). Already in
 # the binary with these tables: regex-automata's `unicode` feature turns them on.
 regex-syntax = { version = "0.8", default-features = false, features = ["std", "unicode-gencat"] }
-# Orbit NATS (Slice 2b): the wire of the managed target's `TARGET_NOTICES` (names, subjects,
-# the notice), as the Gateway at orbit-php 47c0ccc0 serves it. In-tree under `contracts/`:
-# serde, serde_json and sha2 0.10, all already in the tree. The client is conn-server's
-# (`managed/revocations.rs`).
-orbit-target-notices = { path = "../../../contracts/target-notices" }
-# The managed target's NATS client: conn-server builds the `ConnectOptions` itself (lab CA
-# TLS, target credentials, the disconnect callback) and pulls `TARGET_NOTICES` through it. Pinned past 0.53.0 for upstream b8f5af176f: `native-certs` is optional
-# (off here) and a supplied `tls_client_config` is used without reading the system roots.
-# Back to crates.io at 0.54.0.
-async-nats = { git = "https://github.com/nats-io/nats.rs", rev = "5e7011dcf1afc1062b19fa4e0495506a00eb3eea", default-features = false, features = ["ring", "jetstream", "kv", "nuid", "server_2_14", "websockets"] }
 axum = { version = "0.8", default-features = false, features = [
   "http1",
   "json",

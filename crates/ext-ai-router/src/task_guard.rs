@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use axum::{body::Bytes, response::Response};
 use laravel::container::Inject;
 use orbit_ai_forwarder::{GuardStore, TaskGuard, TaskGuardDecision, TaskGuardRequest};
-use orbit_extension::{Host, HostResult, Refusal};
+use orbit_extension::{Host, HostResult, InstanceFacts, Refusal};
 use serde::Deserialize;
 
 const OPERATION: &str = "ai_router.task_guard";
@@ -159,7 +159,7 @@ pub(super) async fn route(host: Inject<dyn Host>, body: Bytes) -> HostResult<Res
     .await
 }
 
-async fn writable_instance(host: &dyn Host, id: i64) -> HostResult<()> {
+pub(crate) async fn writable_instance(host: &dyn Host, id: i64) -> HostResult<InstanceFacts> {
     let instance = host
         .instance(id)
         .await?
@@ -170,7 +170,7 @@ async fn writable_instance(host: &dyn Host, id: i64) -> HostResult<()> {
             "The guard requires an active or creating development Instance.",
         ));
     }
-    Ok(())
+    Ok(instance)
 }
 
 async fn write(host: &dyn Host, id: i64, policy: TaskGuard) -> HostResult<()> {
@@ -187,6 +187,8 @@ async fn write(host: &dyn Host, id: i64, policy: TaskGuard) -> HostResult<()> {
         .statement()
         .await
         .map_err(|_| unavailable())?;
+    // Tag before the policy lands: a tagged container without its policy is refused, never left unguarded.
+    crate::credentials::retag(host, id).await?;
     store
         .write_task(id, policy)
         .await
@@ -205,6 +207,7 @@ async fn remove(host: &dyn Host, id: i64) -> HostResult<()> {
             .statement()
             .await
             .map_err(|_| unavailable())?;
+        crate::credentials::retag(host, id).await?;
     }
     Ok(())
 }
@@ -214,7 +217,8 @@ pub(super) async fn teardown(id: i64) -> HostResult<()> {
         .await
         .map_err(|_| unavailable())?;
     let _lock = host.lock(super::SLUG, &lock_key(id)).await?;
-    remove(&*host, id).await
+    remove(&*host, id).await?;
+    crate::credentials::revoke(&*host, id).await
 }
 
 pub(super) async fn check(
@@ -244,7 +248,7 @@ pub(super) async fn check(
     })
 }
 
-async fn marked(host: &dyn Host, id: i64) -> HostResult<bool> {
+pub(crate) async fn marked(host: &dyn Host, id: i64) -> HostResult<bool> {
     Ok(host
         .database()?
         .query("SELECT 1 FROM ai_router_guarded_instances WHERE instance_id = ?1")
@@ -255,7 +259,7 @@ async fn marked(host: &dyn Host, id: i64) -> HostResult<bool> {
         .is_some())
 }
 
-fn lock_key(id: i64) -> String {
+pub(crate) fn lock_key(id: i64) -> String {
     format!("task-guard:{id}")
 }
 
