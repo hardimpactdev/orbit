@@ -502,6 +502,7 @@ async fn two_correction_rounds_hold_each_new_candidate_with_a_fresh_independent_
         let (status, body) = request(&s, &task, &a2, F2, r2).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let op2 = lifecycle_done(&app, &body["data"], "tasks.request_changes").await;
+        super::task_settled(&app, &task).await;
         assert_eq!(db::get_operation(op2.id).await.unwrap().unwrap().result.unwrap()["round"], 2);
         let (status, replay) = request(&s, &task, &a1, F1, r1).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{replay}");
@@ -528,6 +529,7 @@ async fn two_correction_rounds_hold_each_new_candidate_with_a_fresh_independent_
         let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/cancel"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        super::task_settled(&app, &task).await;
         let ended = show(&s, &task).await;
         assert_eq!(ended["status"], "cancelled");
         assert_eq!(ended["corrections"].as_array().unwrap().len(), 2);
@@ -671,6 +673,7 @@ async fn refused_and_lost_dispatches_recover_and_a_concurrent_complete_never_rel
         let (status, body) = request(&s, &task, &a1, F1, r1).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{body}");
         let op = lifecycle_done(&app, &body["data"], "tasks.request_changes").await;
+        super::task_settled(&app, &task).await;
         assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded);
         let flagged = show(&s, &task).await;
         assert_eq!(flagged["status"], "running");
@@ -723,6 +726,7 @@ async fn refused_and_lost_dispatches_recover_and_a_concurrent_complete_never_rel
         if req_status == StatusCode::ACCEPTED {
             assert_eq!(code(&done_body), "extension.busy", "{done_body}");
             lifecycle_done(&app, &req_body["data"], "tasks.request_changes").await;
+            super::task_settled(&app, &task).await;
             let (status, body) = call(&s, Method::POST, &complete, None).await;
             assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.not_completable"), "{body}");
             unpublished(&s, &task).await;

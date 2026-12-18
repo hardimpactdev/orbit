@@ -30,7 +30,17 @@ use conn_mcp::{FilingError, OrbitProject, ThreadFiling, ThreadFilings};
 use conn_support::ids::encode_component as encode;
 use serde_json::{Value, json};
 
-use crate::{services::http_client::Method, thread_push::Registered};
+use crate::services::http_client::Method;
+
+/// Whether Orbit has registered this server (a live "Orbit Gateway" session). Read again
+/// until it is true, since registration can finish after the server starts.
+pub type Registered =
+    Arc<dyn Fn() -> Result<bool, crate::auth::AuthError> + std::marker::Send + Sync>;
+
+/// The registered check for a server whose sessions live in `auth`.
+pub fn registered_by(auth: Arc<crate::auth::AuthStore>) -> Registered {
+    Arc::new(move || auth.has_session_labeled(crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL))
+}
 
 /// How long a list may take: it runs inside every thread list and read.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -83,7 +93,7 @@ impl HubFilings {
 
     /// The filings of the server in `state_dir`, over HTTP. Blocking: it reads a state file.
     pub fn for_server(state_dir: &Path, registered: Registered) -> Self {
-        let configured = crate::thread_push::configured_gateway(state_dir);
+        let configured = crate::orbit_link::configured_gateway(state_dir);
         let url = configured
             .clone()
             .unwrap_or_else(|| crate::orbit_link::DEFAULT_GATEWAY_URL.to_owned());
@@ -358,7 +368,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("conn-filings-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
-            dir.join(crate::thread_push::GATEWAY_FILE),
+            dir.join(crate::orbit_link::GATEWAY_FILE),
             "https://gateway.test\n",
         )
         .unwrap();

@@ -790,6 +790,40 @@ mod tests {
     }
 
     #[test]
+    fn script_dials_the_effective_brokers_agent_url_and_ports() {
+        let stored = crate::db::broker::BrokerSettings::new(
+            crate::db::broker::BrokerOwner::External,
+            "nats://127.0.0.1:4322",
+            "tls://10.8.0.1:4323",
+        )
+        .unwrap();
+        let broker = crate::state::EffectiveBroker::from_stored(&stored);
+        let ports =
+            crate::firewall::GatewayPorts::for_broker("127.0.0.1:8080", &broker, None, 51820)
+                .unwrap();
+        let settings = Settings {
+            agent_nats_url: broker.agent_url().to_owned(),
+            firewall_ports: ports.transport(),
+            ..settings()
+        };
+        let s = script(&Script {
+            settings: &settings,
+            target: &target(),
+            login_key: "ssh-ed25519 AAAA",
+            agent: &agent(),
+            seed_len: 58,
+            wireguard_len: None,
+            gateway_epoch: 1_765_800_000,
+        });
+        assert!(s.contains("ORBIT_NATS_URL=tls://10.8.0.1:4323\n"));
+        assert!(
+            !s.contains("4322\nORBIT_NODE"),
+            "the Hub's loopback URL stays off nodes"
+        );
+        assert!(s.contains(r#""nats":4322,"agent_nats":4323"#));
+    }
+
+    #[test]
     fn quotes_for_the_shell() {
         assert_eq!(quote("a b"), "'a b'");
         assert_eq!(quote("it's"), r"'it'\''s'");

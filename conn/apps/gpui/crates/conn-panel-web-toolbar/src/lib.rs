@@ -150,8 +150,13 @@ pub struct WebToolbar {
     pub search: Option<Entity<InputState>>,
     pub search_open: bool,
     pub props_open: HashSet<String>,
-    /// Details already asked of the page, so a summary is fetched once.
+    /// Details already asked for since the current document started, so a summary is fetched
+    /// once and a reply is only taken for a request this document asked about.
     details_requested: HashSet<String>,
+    /// The page's `http(s)` origin, the only one its in-page details fetch may run on.
+    page_origin: Option<String>,
+    /// Counts the documents the page loaded: a details reply from an earlier one is dropped.
+    navigation: u64,
     project_root: Option<PathBuf>,
     pub orbit: OrbitTool,
     _subscriptions: Vec<Subscription>,
@@ -206,6 +211,8 @@ impl WebToolbar {
             search_open: false,
             props_open: HashSet::new(),
             details_requested: HashSet::new(),
+            page_origin: None,
+            navigation: 0,
             project_root: None,
             orbit,
             _subscriptions: Vec::new(),
@@ -304,10 +311,15 @@ impl WebToolbar {
         self.apply(messages, cx);
     }
 
-    /// The main frame started loading a new document.
+    /// The main frame started loading a new document: the old page's bar goes now, so it never
+    /// shows over a page it does not describe, and its pending details replies stop counting.
     pub fn on_load_start(&mut self, cx: &mut Context<'_, Self>) {
+        self.navigation = self.navigation.wrapping_add(1);
         self.feed.new_document();
-        // The page's old data stays until the new page says what it has (`none` or a payload).
+        self.store.forget(&self.tab_key);
+        self.details_requested.clear();
+        self.page_origin = None;
+        self.close_panel();
         cx.notify();
     }
 
@@ -319,6 +331,7 @@ impl WebToolbar {
         cx: &mut Context<'_, Self>,
     ) {
         self.orbit_page_changed(url, cx);
+        self.page_origin = conn_web_toolbar::headers::http_origin(url);
         let messages = match data {
             Some(data) => self.feed.page_data(data),
             None => self.feed.page_ready(url),
@@ -331,8 +344,24 @@ impl WebToolbar {
         self.apply(vec![ToolbarFeed::page_update(data)], cx);
     }
 
-    /// The payload of a request, from the in-page details fetch.
+    /// The payload of a request, from the in-page details fetch. Taken only for a request the
+    /// current document asked about and still lists; a late reply for an earlier page, or one
+    /// nobody asked for, is dropped.
     pub fn on_details(&mut self, id: &str, raw: ToolbarData, cx: &mut Context<'_, Self>) {
+        if !self.details_requested.contains(id)
+            || raw
+                .get("request_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|found| found != id)
+        {
+            return;
+        }
+        let Some(tab) = self.store.tab(&self.tab_key) else {
+            return;
+        };
+        if !tab.history.iter().any(|entry| entry.row.id == id) {
+            return;
+        }
         self.store.tab_mut(&self.tab_key).receive_details(id, raw);
         cx.notify();
     }
@@ -364,18 +393,28 @@ impl WebToolbar {
         // A request an API response reported loads from the app that served it; a page's loads
         // in the page, with its cookies.
         if let Some(origin) = self.origins.get(&id).cloned() {
-            let request = conn_web_toolbar::headers::toolbar_details_request(&origin, &id);
+            let Some(request) = conn_web_toolbar::headers::toolbar_details_request(&origin, &id)
+            else {
+                return;
+            };
+            let navigation = self.navigation;
             let task = conn_ui::RT.spawn(async move { conn_api_client::send(&request).await });
             cx.spawn(async move |this, cx| {
                 if let Some(raw) = task.await.ok().and_then(|response| {
-                    conn_web_toolbar::headers::parse_toolbar_details(&response)
+                    conn_web_toolbar::headers::parse_toolbar_details(&origin, &id, &response)
                 }) {
-                    let _ = this.update(cx, |this, cx| this.on_details(&id, raw, cx));
+                    let _ = this.update(cx, |this, cx| {
+                        if this.navigation == navigation {
+                            this.on_details(&id, raw, cx);
+                        }
+                    });
                 }
             })
             .detach();
-        } else if let Some(view) = self.view.borrow().as_ref() {
-            view.execute_javascript(&details_script(&id));
+        } else if let Some(origin) = self.page_origin.as_deref()
+            && let Some(view) = self.view.borrow().as_ref()
+        {
+            view.execute_javascript(&details_script(&id, origin));
         }
     }
 
@@ -1108,12 +1147,15 @@ impl Render for WebToolbar {
 }
 
 /// The script that asks the page for a request's payload (`/_toolbar/requests/{id}`) and
-/// reports it through the console bridge. A same-origin fetch: the session cookie applies.
-fn details_script(id: &str) -> String {
+/// reports it through the console bridge. A same-origin fetch, so the session cookie applies,
+/// and only on the page that reported the request: it does nothing when the document in the view
+/// is now on another origin, refuses redirects, and drops an answer from anywhere else.
+fn details_script(id: &str, origin: &str) -> String {
     let path = serde_json::to_string(&feed::details_path(id)).unwrap_or_default();
     let id = serde_json::to_string(id).unwrap_or_default();
+    let origin = serde_json::to_string(origin).unwrap_or_default();
     format!(
-        r#"(()=>{{fetch({path},{{credentials:"same-origin",headers:{{Accept:"application/json"}}}}).then(r=>r.ok?r.json():null).then(j=>{{if(j&&j.raw)console.debug("{prefix}"+JSON.stringify({{type:"laravelToolbarDetails",id:{id},raw:j.raw}}));}}).catch(()=>{{}});}})();"#,
+        r#"(()=>{{const o={origin};if(location.origin!==o)return;fetch({path},{{credentials:"same-origin",mode:"same-origin",redirect:"error",headers:{{Accept:"application/json"}}}}).then(r=>r.ok&&new URL(r.url).origin===o?r.json():null).then(j=>{{if(j&&j.raw&&location.origin===o)console.debug("{prefix}"+JSON.stringify({{type:"laravelToolbarDetails",id:{id},raw:j.raw}}));}}).catch(()=>{{}});}})();"#,
         prefix = RPC_PREFIX
     )
 }
@@ -1245,9 +1287,26 @@ mod tests {
 
     #[test]
     fn the_details_script_fetches_the_request_path() {
-        let script = details_script("a b/1");
+        let script = details_script("a b/1", "http://laravel-app.test");
         assert!(script.contains("/_toolbar/requests/a%20b%2F1"));
         assert!(script.contains("laravelToolbarDetails"));
+    }
+
+    #[test]
+    fn the_details_script_stays_on_the_pages_origin() {
+        let script = details_script("1a00000000000005", "http://laravel-app.test");
+        // A path, never a URL of its own: the page's origin serves it.
+        assert!(script.contains(r#"fetch("/_toolbar/requests/1a00000000000005""#));
+        assert!(
+            script.contains(r#"const o="http://laravel-app.test";if(location.origin!==o)return;"#)
+        );
+        assert!(script.contains(r#"mode:"same-origin""#));
+        assert!(script.contains(r#"redirect:"error""#));
+        assert!(script.contains("new URL(r.url).origin===o"));
+        // A quote in the origin or id cannot break out of the string.
+        let hostile = details_script("x\"+alert(1)+\"", "http://a.test\";alert(1);//");
+        assert!(hostile.contains(r#"const o="http://a.test\";alert(1);//";"#));
+        assert!(hostile.contains(r#"id:"x\"+alert(1)+\"""#));
     }
 
     #[test]

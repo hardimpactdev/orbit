@@ -168,10 +168,9 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
         .filter(|(_, reason)| reason.starts_with("GAP:"))
         .map(|(id, _)| *id)
         .collect();
-    assert_eq!(
-        gaps,
-        ["conn-thread-record"],
-        "Conn code still calls this; CONTRACT.md lists it"
+    assert!(
+        gaps.is_empty(),
+        "no Conn code calls an unserved operation: {gaps:?}"
     );
     let retired: Vec<&str> = UNSUPPORTED_OPERATION_IDS
         .iter()
@@ -187,8 +186,10 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
             "conn-managed-realtime",
             "conn-pairing-create",
             "conn-pairing-show",
+            "conn-thread-record",
         ],
-        "Conn code no longer calls these (2B-7 removed environment link-orbit, 2D-3 managed mode)"
+        "Conn code no longer calls these (2B-7 removed environment link-orbit, 2D-3 managed mode, \
+         2D-7 thread title uploads)"
     );
 }
 

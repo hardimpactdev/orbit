@@ -369,6 +369,20 @@ impl Store {
         result
     }
 
+    fn finish(&self, ctx: &Context, p: &Plan, operation: &str) -> Result<(), ActionError> {
+        let result = self.local.finish_migration(operation, deadline(60));
+        let relay_was_active = relay::close(&ctx.roles, p.generation, Some(operation))?;
+        result.map_err(|e| {
+            tracing::warn!(
+                code = e.code,
+                detail = %e.detail,
+                relay_was_active,
+                "replica source migration did not finish"
+            );
+            ActionError::coded(e.code, e.detail)
+        })
+    }
+
     fn pull_request(
         &self,
         p: &Plan,
@@ -835,18 +849,6 @@ impl Ticket {
     }
 }
 
-/// Logs Incus's own detail on this node only. The receipt keeps the code and a fixed message.
-fn finish_error(operation: &str, relay_was_active: bool, e: &orbit_incus::Failure) -> String {
-    tracing::warn!(
-        code = e.code,
-        detail = %e.detail,
-        operation,
-        relay_was_active,
-        "replica source migration did not finish"
-    );
-    format!("{}: snapshot migration failed", e.code)
-}
-
 fn offer(
     ctx: &Context,
     store: &Store,
@@ -1039,13 +1041,7 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         }
         Step::Pull { ref offer, .. } if offer.inner_transfer.is_some() => return Err(invalid()),
         Step::Pull { part, offer } => store.pull(ctx, &p, part, offer)?,
-        Step::Finish { operation, .. } => {
-            let relay_was_active = relay::close(&ctx.roles, p.generation, Some(&operation))?;
-            store
-                .local
-                .finish_migration(&operation, deadline(60))
-                .map_err(|e| finish_error(&operation, relay_was_active, &e))?;
-        }
+        Step::Finish { operation, .. } => store.finish(ctx, &p, &operation)?,
         Step::Verify => {
             let bridge = super::bridge_gateway(&ctx.roles)?
                 .parse()

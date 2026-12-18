@@ -250,6 +250,125 @@ fn panels_hold_builtin_and_orbit_panels_with_distinct_ids() {
     );
 }
 
+fn project(id: i64, slug: &str) -> ProjectFacts {
+    ProjectFacts {
+        id,
+        slug: slug.to_owned(),
+        name: slug.to_owned(),
+        repository_url: None,
+        github_repository: None,
+        default_branch: None,
+        serves_web: true,
+    }
+}
+
+#[test]
+fn accepts_numeric_orbit_project_id_and_enforces_mobile_opt_in() {
+    let lookups_of = |p: Value| {
+        let mut v = Validator::default();
+        check(&mut v, PANELS, "v", &json!({"schema": 2, "items": [p]}));
+        let lookups = v.take_lookups();
+        (v.finish().is_ok(), lookups)
+    };
+    let with = |change: &dyn Fn(&mut Value)| {
+        let mut p = orbit_panel();
+        change(&mut p);
+        p
+    };
+
+    // A numeric ID is accepted and checked against the source Project its slug names.
+    let (ok, lookups) = lookups_of(with(&|p| {
+        p["orbitProjectId"] = json!(7);
+        p["platforms"] = json!(["desktop", "mobile"]);
+    }));
+    assert!(ok);
+    assert_eq!(lookups.len(), 1);
+    assert_eq!(lookups[0].path, "v.items.0.orbitProjectId");
+    assert_eq!(lookups[0].value, "7");
+    assert_eq!(
+        lookups[0].reference,
+        Reference::ProjectId {
+            slug: "orbit".to_owned()
+        }
+    );
+    assert!(is_source_project(Some(&project(7, "orbit")), "orbit"));
+
+    // An ID of another Project, or of none, does not match the source Project.
+    assert!(!is_source_project(Some(&project(8, "shop")), "orbit"));
+    assert!(!is_source_project(None, "orbit"));
+    for bad in [json!(0), json!(-1), json!("7"), json!(7.5), json!(null)] {
+        assert_eq!(
+            failures(
+                PANELS,
+                &json!({"schema": 2, "items": [with(&|p| p["orbitProjectId"] = bad.clone())]})
+            ),
+            ["v.items.0.orbitProjectId"],
+            "{bad}"
+        );
+    }
+
+    // A legacy slug-only row stays valid, desktop-only, and is checked by slug.
+    let (ok, lookups) = lookups_of(orbit_panel());
+    assert!(ok);
+    assert_eq!(lookups[0].reference, Reference::Project);
+    assert_eq!(lookups[0].path, "v.items.0.orbitProject");
+    let (ok, _) = lookups_of(with(&|p| p["platforms"] = json!(["desktop"])));
+    assert!(ok);
+    let (ok, _) = lookups_of(with(&|p| p["platforms"] = json!([])));
+    assert!(ok);
+
+    // Mobile opt-in without a valid numeric ID is refused.
+    let panels = |p: Value| json!({"schema": 2, "items": [p]});
+    assert_eq!(
+        failures(
+            PANELS,
+            &panels(with(&|p| p["platforms"] = json!(["mobile"])))
+        ),
+        ["v.items.0.platforms"]
+    );
+    assert_eq!(
+        failures(
+            PANELS,
+            &panels(with(&|p| {
+                p["platforms"] = json!(["desktop", "mobile"]);
+                p["orbitProjectId"] = json!("orbit");
+            }))
+        ),
+        ["v.items.0.orbitProjectId", "v.items.0.platforms"]
+    );
+
+    // Explicit platform declarations must be distinct, known names.
+    assert_eq!(
+        failures(
+            PANELS,
+            &panels(with(&|p| p["platforms"] = json!(["watch"])))
+        ),
+        ["v.items.0.platforms.0"]
+    );
+    assert_eq!(
+        failures(
+            PANELS,
+            &panels(with(&|p| p["platforms"] = json!(["desktop", "desktop"])))
+        ),
+        ["v.items.0.platforms.1"]
+    );
+    assert_eq!(
+        failures(PANELS, &panels(with(&|p| p["platforms"] = json!("mobile")))),
+        ["v.items.0.platforms"]
+    );
+
+    // A builtin panel takes neither field.
+    assert_eq!(
+        failures(
+            PANELS,
+            &panels(
+                json!({"id": "files", "driver": "builtin", "orbitProjectId": 7, "platforms": ["mobile"]})
+            )
+        ),
+        ["v.items.0.orbitProjectId", "v.items.0.platforms"]
+    );
+}
+
 #[test]
 fn an_orbit_panel_needs_a_web_url_or_a_loopback_or_https_dev_url() {
     let with = |change: &dyn Fn(&mut Value)| {

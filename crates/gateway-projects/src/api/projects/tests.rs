@@ -354,6 +354,9 @@ async fn instructions_are_created_shown_listed_updated_and_cleared(app: Applicat
     assert_eq!(updated["data"]["instructions"], Value::Null);
     let (_, shown) = call(&s, Method::GET, &format!("{P}/orbit"), None).await;
     assert_eq!(shown["data"]["instructions"], Value::Null);
+    // None of these updates named the icon, so it and its revision stay as created.
+    assert_eq!(shown["data"]["icon"], Value::Null);
+    assert_eq!(shown["data"]["icon_revision"], 0);
 
     // A generic Project takes them too, and null on create means none.
     let (status, generic) = create(

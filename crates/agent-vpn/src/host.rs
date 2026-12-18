@@ -32,6 +32,7 @@ pub type Resolver = dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync;
 pub type KeyMaker = dyn Fn() -> io::Result<Zeroizing<Key>> + Send + Sync;
 
 /// The node's WireGuard files, kernel and tools for one interface.
+#[derive(Clone)]
 pub struct Host {
     /// `/etc/wireguard`.
     pub wireguard: PathBuf,
@@ -108,6 +109,12 @@ impl Host {
     /// `<interface>.dns-link`: the peer DNS marker (link, server, routing domains). The boot unit applies it.
     pub fn dns_link(&self) -> PathBuf {
         self.path(&format!("{}.dns-link", self.interface))
+    }
+
+    /// `<interface>.fenced`: present once a relocation fenced this node's hub. While it is there no hub file is
+    /// applied to the interface, by `wireguard-up`, `vpn.converge` or a switch rollback.
+    pub fn fence(&self) -> PathBuf {
+        self.path(&format!("{}.fenced", self.interface))
     }
 
     /// Evidence of the peer input last applied to this interface.

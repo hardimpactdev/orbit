@@ -393,6 +393,7 @@ fn replace_field(row: &mut Box<RawValue>, key: &str, value: Option<Value>) -> Pr
     if let Some(alias) = match key {
         "previewUrl" => Some("preview_url"),
         "orbitProject" => Some("orbit_project"),
+        "orbitProjectId" => Some("orbit_project_id"),
         "needsProject" => Some("needs_project"),
         _ => None,
     } {
@@ -473,6 +474,7 @@ impl OrbitProfileClient {
                         "url",
                         "previewUrl",
                         "orbitProject",
+                        "orbitProjectId",
                         "needsProject",
                         "platforms",
                         "capabilities",

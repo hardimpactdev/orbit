@@ -14,6 +14,7 @@
 //! its list of active servers match it ([`database_server::sync_active`]); only those servers' containers are watched
 //! and started again.
 
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 use orbit_agent_database::server as database_server;
@@ -69,10 +70,14 @@ struct Params {
     /// The public Fleet Root CA to install in the host trust store.
     #[serde(default)]
     fleet_root_ca: Option<String>,
+    /// The broker config the Hub sends with a converge that includes the `nats` role ([`role::parse_broker`]).
+    #[serde(default)]
+    nats: Option<Value>,
 }
 
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
-/// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM}`.
+/// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM,
+/// "nats"?: broker config}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     converge_with_post_app_dev(
         ctx,
@@ -98,9 +103,11 @@ pub(super) fn converge_with(
         configure_apt,
         install_fleet_root_ca,
         configure_firewall,
-        |_, _, _, _| {},
+        |_, _, _, _| Ok(Default::default()),
     )
 }
+
+type PostRuntime = Result<(bool, Vec<String>), String>;
 
 fn converge_with_post_app_dev(
     ctx: &Context,
@@ -108,7 +115,7 @@ fn converge_with_post_app_dev(
     configure_apt: impl FnOnce() -> Result<(), String>,
     install_fleet_root_ca: impl FnOnce(&FleetRootCa, &str) -> Result<(), SetupError>,
     configure_firewall: impl FnOnce(&roles::Settings, Option<TransportPorts>) -> Result<(), String>,
-    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, bool, bool),
+    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, bool, bool) -> PostRuntime,
 ) -> Result<Value, String> {
     converge_with_hooks(
         ctx,
@@ -140,7 +147,7 @@ fn converge_with_hooks(
         &str,
         &crate::observer::state::SessionKey,
     ) -> orbit_proto::state::NodeState,
-    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, bool, bool),
+    reconcile_after_app_dev: impl FnOnce(&Context, &roles::Settings, bool, bool) -> PostRuntime,
 ) -> Result<Value, String> {
     let p = Params::deserialize(params).map_err(|e| format!("invalid params: {e}"))?;
     if let Some(bad) = p.roles.iter().find(|r| !is_role(r)) {
@@ -155,6 +162,10 @@ fn converge_with_hooks(
             .validate()
             .map_err(|e| format!("invalid station: {e}"))?;
     }
+    let broker = match &p.nats {
+        Some(nats) => role::parse_broker(&json!({ "nats": nats }))?,
+        None => None,
+    };
     let fleet_root_ca = p
         .fleet_root_ca
         .as_deref()
@@ -169,6 +180,7 @@ fn converge_with_hooks(
     let s = role::resolve_settings(&ctx.roles, p.settings)?
         .with_runtimes(p.runtimes)?
         .with_pki(p.pki)?
+        .with_broker(broker)?
         .effective();
     // Stage any incoming StationPin in memory only; `<state>/station.json` is written only after
     // `app-dev` successfully installs, verifies, and flips `conn-server/current`.
@@ -193,6 +205,7 @@ fn converge_with_hooks(
     let before = observe_state(&plan_settings, &ctx.node, &ctx.session_key);
     let mut outcomes = Map::new();
     let mut app_dev_ready = false;
+    let mut app_dev_problems = BTreeSet::new();
     let mut runtime_cli_changed = false;
     let mut station_changed = false;
     // One run for every role: a path one role changes restarts the services of the roles after it.
@@ -257,7 +270,9 @@ fn converge_with_hooks(
                     "duration_ms": started.elapsed().as_millis() as u64,
                 });
                 let problems = run.take_problems();
-                if !problems.is_empty() {
+                if name == "app-dev" {
+                    app_dev_problems.extend(problems);
+                } else if !problems.is_empty() {
                     outcome["problems"] = json!(problems);
                 }
                 outcome
@@ -278,10 +293,20 @@ fn converge_with_hooks(
     // failed pin).
     let after = s.reload_station();
     configure_firewall(&after, p.transport_ports)?;
+    let mut prune = false;
+    if app_dev_ready {
+        let (needed, busy) =
+            reconcile_after_app_dev(ctx, &after, runtime_cli_changed, station_changed)?;
+        prune = needed;
+        app_dev_problems.extend(busy);
+        if !app_dev_problems.is_empty() {
+            outcomes["app-dev"]["problems"] = json!(app_dev_problems);
+        }
+    }
     let state = observe_state(&after, &ctx.node, &ctx.session_key);
     drop(lock);
-    if app_dev_ready {
-        reconcile_after_app_dev(ctx, &after, runtime_cli_changed, station_changed);
+    if prune {
+        roles::runtime::prune_after_reconcile(&after);
     }
     Ok(json!({"roles": outcomes, "state": state}))
 }
@@ -529,6 +554,74 @@ mod tests {
     }
 
     #[test]
+    fn post_runtime_contention_drifts_the_receipt_and_retries_with_a_matching_plan_after_restart() {
+        use crate::executor::{instance, instance_lock};
+
+        let mut first = ctx();
+        let dir = tempfile::tempdir().unwrap();
+        first.roles.state = dir.path().to_str().unwrap().into();
+        let params = json!({"roles":["app-dev"],"settings":{"nested_fleet":true}});
+        let project = "orbit-nested";
+        let names = [instance::container_name(901_382)];
+        let problem = "orbit-nested/instance-901382: instance.busy: maintenance deferred";
+        // Keep real plan marks and persisted drift. This temporary host has no installed services.
+        let read = |s: &roles::Settings, node: &str, key: &crate::observer::state::SessionKey| {
+            let mut state = observe(s, node, key);
+            if let Some(role) = state.roles.get_mut("app-dev") {
+                role.drift.retain(|d| d.contains("instance.busy"));
+            }
+            state
+        };
+        let converge = |ctx: &Context, listed: &[String]| {
+            converge_with_hooks(
+                ctx,
+                &params,
+                || Ok(()),
+                |_, _| unreachable!(),
+                |_, _| Ok(()),
+                |s, name, steps, _| {
+                    role::record_applied(s, name, &roles::check::plan_digest(steps))?;
+                    Ok(vec![])
+                },
+                read,
+                |ctx, s, _, _| {
+                    instance::reconcile_project_after_runtime(ctx, s, project, listed, &[], false)
+                },
+            )
+            .unwrap()
+        };
+        let order = instance_lock::hold(901_382);
+        let receipt = converge(&first, &names);
+        assert_eq!(receipt["roles"]["app-dev"]["status"], "converged");
+        assert_eq!(receipt["roles"]["app-dev"]["problems"], json!([problem]));
+        assert_eq!(
+            receipt["state"]["roles"]["app-dev"]["drift"],
+            json!([problem])
+        );
+        assert_eq!(
+            first.deferred_stations.snapshot(),
+            [(project.to_string(), names[0].clone())]
+        );
+        drop(order);
+
+        let mut restarted = ctx();
+        restarted.roles.state.clone_from(&first.roles.state);
+        let state = read(&restarted.roles, &restarted.node, &restarted.session_key);
+        let dev = &state.roles["app-dev"];
+        assert_eq!(dev.applied.as_ref(), Some(&dev.planned));
+        assert_eq!(dev.drift, [problem]);
+        assert!(!dev.in_sync());
+        // The destroy completed. The next ordinary converge clears the stale Conn marker.
+        let repaired = converge(&restarted, &[]);
+        assert_eq!(repaired["roles"]["app-dev"]["status"], "converged");
+        assert_eq!(repaired["state"]["roles"]["app-dev"]["drift"], json!([]));
+        assert_eq!(
+            converge(&restarted, &[])["roles"]["app-dev"]["status"],
+            "unchanged"
+        );
+    }
+
+    #[test]
     fn post_runtime_hook_triggers_only_after_app_dev_and_detects_agent_cli_changes() {
         let s = crate::executor::roles::tests::settings("orbit");
         assert!(roles::runtime::agent_cli_step_changed(
@@ -557,7 +650,10 @@ mod tests {
             || Ok(()),
             |_, _| unreachable!(),
             crate::executor::firewall::reconcile,
-            |_, _, _, _| called.set(true),
+            |_, _, _, _| {
+                called.set(true);
+                Ok(Default::default())
+            },
         )
         .unwrap();
         assert!(!called.get());
@@ -692,6 +788,7 @@ mod tests {
             observe,
             |_, s, _, _| {
                 *reconciled_station.borrow_mut() = s.station.clone();
+                Ok(Default::default())
             },
         )
         .unwrap();
@@ -739,6 +836,7 @@ mod tests {
             |_, s, _, station_changed| {
                 assert!(station_changed);
                 *reconciled_after.borrow_mut() = s.station.clone();
+                Ok(Default::default())
             },
         )
         .unwrap();
@@ -793,6 +891,7 @@ mod tests {
             },
             |_, s, _, _| {
                 *reconciled_healed.borrow_mut() = s.station.clone();
+                Ok(Default::default())
             },
         )
         .unwrap();

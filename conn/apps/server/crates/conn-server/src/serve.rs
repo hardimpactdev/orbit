@@ -392,8 +392,6 @@ pub async fn serve_with_instances(
     config.idle_session = session_idle;
     config.host = Some(host.clone());
     config.turn_observer = Some(host.clone());
-    // Refresh titles on preexisting native outbox rows without creating new jobs or sending them.
-    config.thread_push = !inert;
     config.checkpoints = !inert;
     config.recover_runs = !inert;
     config.restart_policy = crate::settings::restart_policy(&environment.settings.raw());
@@ -450,7 +448,7 @@ pub async fn serve_with_instances(
         None
     } else {
         let dir = state_dir.clone();
-        let registered = crate::thread_push::registered_by(environment.auth.clone());
+        let registered = crate::thread_filings::registered_by(environment.auth.clone());
         match tokio::task::spawn_blocking(move || {
             crate::thread_filings::HubFilings::for_server(&dir, registered)
         })
@@ -690,12 +688,6 @@ pub async fn serve_with_instances(
     // Worktree cleanup: at start, hourly, and on rule changes and deletions, as T3's
     // `StorageCleanup`.
     let worktree_cleanup = worktree_cleanup.map(|cleanup| cleanup.start());
-    crate::thread_push::spawn(
-        sqlite_engine.clone(),
-        Arc::new(crate::thread_push::HttpSender::new(state_dir.clone())),
-        crate::thread_push::registered_by(environment.auth.clone()),
-        environment.environment_id().to_owned(),
-    );
     // The server issues no pairing code at start and prints no pairing URL. Orbit (the Hub)
     // authorizes connections; `conn-server pair` issues a device code on request.
 

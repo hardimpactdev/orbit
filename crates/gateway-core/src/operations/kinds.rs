@@ -50,11 +50,18 @@ fn ids(input: &Value, field: &str) -> Vec<i64> {
         .collect()
 }
 
+/// What a `node.role_relocate` holds, from its input: the Instances (`instance_ids`) and Routes (`route_ids`) it moves or
+/// rebinds, and the database servers (`server_ids`) a `database` relocation moves, also after a Gateway restart.
 pub fn relocate_keys(input: &Value) -> impl Iterator<Item = Key> {
     ids(input, "instance_ids")
         .into_iter()
         .map(instances::instance_key)
         .chain(ids(input, "route_ids").into_iter().map(routes::route_key))
+        .chain(
+            ids(input, "server_ids")
+                .into_iter()
+                .map(|id| Key::new(ResourceKind::DatabaseServer, id.to_string())),
+        )
 }
 
 /// The Instances a `websocket.app_rotate` rolls new credentials out to, from its input's `instance_ids`: no deploy,
