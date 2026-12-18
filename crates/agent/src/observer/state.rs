@@ -193,15 +193,25 @@ fn wireguard(
 }
 
 /// The broker the agent connects to, without credentials, and its client's live connection state.
+///
+/// The target is worked out on each read: a hub switch moves the running client to another broker
+/// (`executor::hub_switch`) without a restart, so the URL the agent started with is not enough.
+#[derive(Clone)]
 pub struct Broker {
-    target: Option<String>,
-    state: Box<dyn Fn() -> BrokerConnectionState + Send + Sync>,
+    /// `ORBIT_NATS_URL` as the agent read it at start, before any hub switch decided the broker.
+    bootstrap: String,
+    switch: crate::hub_switch::Store,
+    state: Arc<dyn Fn() -> BrokerConnectionState + Send + Sync>,
 }
 
 impl Broker {
-    /// The broker of `client`, connected to the effective NATS server list `url`.
-    pub fn new(url: &str, client: async_nats::Client) -> Self {
-        Self::with_state(url, move || match client.connection_state() {
+    /// The broker of `client`: `bootstrap` unless the hub switch in `switch` decides another.
+    pub fn new(
+        bootstrap: &str,
+        switch: crate::hub_switch::Store,
+        client: async_nats::Client,
+    ) -> Self {
+        Self::with_state(bootstrap, switch, move || match client.connection_state() {
             async_nats::connection::State::Connected => BrokerConnectionState::Connected,
             async_nats::connection::State::Disconnected => BrokerConnectionState::Disconnected,
             async_nats::connection::State::Pending => BrokerConnectionState::Pending,
@@ -209,20 +219,40 @@ impl Broker {
     }
 
     fn with_state(
-        url: &str,
+        bootstrap: &str,
+        switch: crate::hub_switch::Store,
         state: impl Fn() -> BrokerConnectionState + Send + Sync + 'static,
     ) -> Self {
         Self {
-            target: broker_target(url),
-            state: Box::new(state),
+            bootstrap: bootstrap.to_owned(),
+            switch,
+            state: Arc::new(state),
         }
     }
 
-    /// The connection as it is now.
+    /// The effective broker now, as the hub switch decides it at start and while the agent runs. An unreadable
+    /// switch state leaves the target unknown rather than naming a broker that may be retired.
+    fn target(&self) -> Option<String> {
+        match self.switch.load() {
+            Ok(switch) => broker_target(crate::hub_switch::effective_nats_url(
+                &self.bootstrap,
+                switch.as_ref(),
+            )),
+            Err(error) => {
+                tracing::debug!(
+                    error = format!("{error:#}"),
+                    "read the hub switch for the broker target"
+                );
+                None
+            }
+        }
+    }
+
+    /// The connection as it is now. Reads the hub switch file, so it runs off the async runtime.
     fn observe(&self, at: chrono::DateTime<chrono::Utc>) -> BrokerObservation {
         BrokerObservation {
             state: Some((self.state)()),
-            target: self.target.clone(),
+            target: self.target(),
             observed_at: Some(timestamp(at)),
         }
     }
@@ -509,8 +539,14 @@ pub async fn run(
         if !woken && !sender.stale(read_at) && last_stamp.as_ref() == Some(&now_stamp) {
             continue;
         }
-        let (s, n, k) = (settings.clone(), node.clone(), key.clone());
-        let mut state = match tokio::task::spawn_blocking(move || observe(&s, &n, &k)).await {
+        let (s, n, k, b) = (settings.clone(), node.clone(), key.clone(), broker.clone());
+        let state = match tokio::task::spawn_blocking(move || {
+            let mut state = observe(&s, &n, &k);
+            state.broker = Some(b.observe(chrono::Utc::now()));
+            state
+        })
+        .await
+        {
             Ok(state) => state,
             Err(err) => {
                 tracing::warn!(%err, "read node state");
@@ -529,7 +565,6 @@ pub async fn run(
                 Err(error) => tracing::warn!(%error, "firewall reconciliation task failed"),
             }
         }
-        state.broker = Some(broker.observe(chrono::Utc::now()));
         last_stamp = Some(now_stamp);
         drift_next = drift_backoff.record(drift_signature(&state.roles), Instant::now(), by_action);
         if !sender.due(&state, read_at) {
@@ -906,9 +941,13 @@ mod tests {
     fn broker_reports_the_injected_live_state_without_secrets() {
         let state = Arc::new(std::sync::Mutex::new(BrokerConnectionState::Connected));
         let shared = Arc::clone(&state);
-        let broker = Broker::with_state("nats://node:SUAsekretseed@10.6.0.1:4222", move || {
-            *shared.lock().unwrap()
-        });
+        let switch = tempfile::tempdir().unwrap();
+        let store = crate::hub_switch::Store::in_state_dir(switch.path());
+        let broker = Broker::with_state(
+            "nats://node:SUAsekretseed@10.6.0.1:4222",
+            store,
+            move || *shared.lock().unwrap(),
+        );
         let now = at("2026-12-18T00:00:30Z");
         let observed = broker.observe(now);
         assert_eq!(observed.state, Some(BrokerConnectionState::Connected));
@@ -931,6 +970,7 @@ mod tests {
 
     #[test]
     fn counter_and_timestamp_changes_alone_do_not_publish() {
+        let switch = tempfile::tempdir().unwrap();
         let mut sender = Sender::default();
         let now = Instant::now();
         let mut state: NodeState = serde_json::from_value(serde_json::json!({
@@ -951,8 +991,11 @@ mod tests {
                 at("2026-12-18T00:00:00Z") + chrono::TimeDelta::seconds(at_secs),
             )
         };
-        let broker =
-            Broker::with_state("nats://10.6.0.1:4222", || BrokerConnectionState::Connected);
+        let broker = Broker::with_state(
+            "nats://10.6.0.1:4222",
+            crate::hub_switch::Store::new(switch.path().join("none")),
+            || BrokerConnectionState::Connected,
+        );
         state.wireguard = Some(read(Some(1_797_552_000), 100, 0));
         state.broker = Some(broker.observe(at("2026-12-18T00:00:00Z")));
         sender.sent(&state, now);
@@ -980,5 +1023,57 @@ mod tests {
         let mut changed = state;
         changed.wireguard = None;
         assert!(sender.due(&changed, now));
+    }
+
+    /// A hub switch moves the running client to another broker without a restart: the target follows the switch
+    /// file on each read, and a rollback or an unreadable file never leaves the retired broker reported.
+    #[test]
+    fn broker_target_follows_a_live_hub_switch() {
+        use orbit_proto::hub_switch::{
+            HubEndpoints, HubSwitchPhase, HubSwitchPrepare, HubSwitchState,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::hub_switch::Store::in_state_dir(dir.path());
+        const PRIOR: &str = "nats://10.9.0.1:4222";
+        let broker = Broker::with_state(PRIOR, store.clone(), || BrokerConnectionState::Connected);
+        let now = chrono::Utc::now();
+        assert_eq!(broker.observe(now).target.as_deref(), Some(PRIOR));
+
+        let mut switch = HubSwitchState::new(
+            HubSwitchPrepare {
+                operation_id: uuid::Uuid::from_u128(42),
+                step_id: "relocate-nats".into(),
+                destination: HubEndpoints::nats("nats://node:sekret@10.9.0.2:4222"),
+                deadline: now + chrono::TimeDelta::seconds(300),
+                wireguard_hub: None,
+            },
+            HubEndpoints::nats(PRIOR),
+            now,
+        );
+        let write = |state: &HubSwitchState| {
+            std::fs::write(store.path(), serde_json::to_vec(state).unwrap()).unwrap();
+        };
+        // Prepared moves nothing yet.
+        write(&switch);
+        assert_eq!(broker.observe(now).target.as_deref(), Some(PRIOR));
+        for phase in [HubSwitchPhase::Switched, HubSwitchPhase::Confirmed] {
+            switch.phase = phase;
+            write(&switch);
+            let observed = broker.observe(now);
+            assert_eq!(
+                observed.target.as_deref(),
+                Some("nats://10.9.0.2:4222"),
+                "{phase:?}"
+            );
+            assert!(!serde_json::to_string(&observed).unwrap().contains("sekret"));
+        }
+        // A state file that cannot be read leaves the target unknown.
+        std::fs::write(store.path(), b"not json").unwrap();
+        assert_eq!(broker.observe(now).target, None);
+        assert_eq!(
+            broker.observe(now).state,
+            Some(BrokerConnectionState::Connected)
+        );
     }
 }
