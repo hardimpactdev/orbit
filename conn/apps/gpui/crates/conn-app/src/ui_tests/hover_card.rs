@@ -3,8 +3,10 @@
 use conn_contract::from_json;
 use conn_state::ShellState;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{AppContext as _, MouseButton, TestAppContext};
+use gpui_kit::{AppContext as _, Entity, MouseButton, TestAppContext};
 use serde_json::json;
+
+use crate::app::ConnApp;
 
 use super::{
     TEST_WINDOW_HEIGHT, ThreadSeedSpec, center_by_label, fixture_server_config, has_label,
@@ -126,7 +128,8 @@ fn hover_card_model_lists_only_the_fields_the_thread_has() {
         .find(|t| t.id == "thread-selected")
         .cloned()
         .expect("kitchen-sink thread");
-    let project = shell.project("proj-parity");
+    let project =
+        crate::sidebar::ThreadProject::Conn(shell.project("proj-parity").expect("project"));
 
     let plain = hover_card_model(&thread, project, None, &ModelCatalog::default());
     assert_eq!(plain.project, "conn-gpui");
@@ -198,15 +201,35 @@ fn hover_card_names_the_model_like_the_composer() {
         .cloned()
         .expect("kitchen-sink thread");
     thread.model_selection.model = serde_json::Value::String("claude-opus-5-5".to_owned());
-    let named = hover_card_model(&thread, None, None, &claude_catalog());
+    let none = crate::sidebar::ThreadProject::None;
+    let named = hover_card_model(&thread, none, None, &claude_catalog());
     assert_eq!(named.model, "Opus 5.5");
     // A model the catalog lacks keeps its slug.
-    let unknown = hover_card_model(&thread, None, None, &ModelCatalog::default());
+    let unknown = hover_card_model(&thread, none, None, &ModelCatalog::default());
     assert_eq!(unknown.model, "claude-opus-5-5");
 }
 
-/// The row and the hover card show the same project: an Orbit filing (`orbitProject` metadata)
-/// first, then the Conn project, else `No project`.
+/// Runs one scripted Hub `project-sync` read covering the primary environment.
+fn sync_hub_projects(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnApp>,
+    projects: &[(i64, &str, &str, serde_json::Value)],
+    filings: &[(&str, i64)],
+) {
+    let env = cx.read(|cx| app.read(cx).primary_environment_id_for_test());
+    let hub = std::sync::Arc::new(crate::app::project_sync_tests::ScriptedHub::default());
+    hub.push_json(&super::sidebar::project_sync_json(&env, projects, filings));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.install_project_sync_for_test(hub);
+            app.run_project_sync_for_test(cx);
+        });
+    });
+}
+
+/// The row and the hover card show the same project: the Hub's Orbit Project filing first,
+/// then the Conn project, else `No project`. Station's legacy `orbitProject` never overrides an
+/// environment the Hub covers.
 #[gpui_kit::test]
 fn hover_card_shows_the_project_the_row_shows(cx: &mut TestAppContext) {
     use crate::sidebar::ThreadProject;
@@ -226,44 +249,55 @@ fn hover_card_shows_the_project_the_row_shows(cx: &mut TestAppContext) {
     let parity = kitchen_sink_shell();
     let mut shell = ShellState::from_parts(parity.projects, Vec::new(), Vec::new(), Some(1));
     // Filed in Orbit only: the thread's Conn project is gone, as for a scratch thread.
-    let mut orbit_only = make_thread_shell(spec("thread-orbit-only", "proj-gone"));
-    orbit_only.orbit_project = Some(Some(conn_contract::OrbitProjectRef {
-        id: 12,
-        slug: "orbit".to_owned(),
-    }));
+    let orbit_only = make_thread_shell(spec("thread-orbit-only", "proj-gone"));
     // Filed in Orbit and also in a Conn project: the filing wins, as on the row.
-    let mut both = make_thread_shell(spec("thread-orbit-both", "proj-parity"));
-    both.orbit_project = Some(Some(conn_contract::OrbitProjectRef {
-        id: 12,
-        slug: "orbit".to_owned(),
+    let both = make_thread_shell(spec("thread-orbit-both", "proj-parity"));
+    // Station still says 99, the Hub has no filing: the Conn project shows.
+    let mut stale = make_thread_shell(spec("thread-stale", "proj-parity"));
+    stale.orbit_project = Some(Some(conn_contract::OrbitProjectRef {
+        id: 99,
+        slug: "stale".to_owned(),
     }));
-    let conn_only = make_thread_shell(spec("thread-conn-only", "proj-parity"));
     let neither = make_thread_shell(spec("thread-neither", "proj-gone"));
-    shell.threads.extend([orbit_only, both, conn_only, neither]);
+    shell.threads.extend([orbit_only, both, stale, neither]);
 
     let expected = [
-        ("thread-orbit-only", "orbit"),
-        ("thread-orbit-both", "orbit"),
-        ("thread-conn-only", "conn-gpui"),
+        ("thread-orbit-only", "Orbit HQ"),
+        ("thread-orbit-both", "Orbit HQ"),
+        ("thread-stale", "conn-gpui"),
         ("thread-neither", "No project"),
     ];
     let (window, app) = mount_app(cx);
     cx.update(|cx| {
         app.update(cx, |app, cx| {
-            app.set_shell(shell.clone(), cx);
-            app.set_thread_for_test("thread-conn-only".to_owned(), kitchen_sink_thread(), cx);
+            app.set_shell(shell, cx);
+            app.set_thread_for_test("thread-stale".to_owned(), kitchen_sink_thread(), cx);
         })
     });
+    sync_hub_projects(
+        cx,
+        &app,
+        &[(
+            12,
+            "orbit",
+            "Orbit HQ",
+            json!({"kind": "emoji", "emoji": "🛰"}),
+        )],
+        &[("thread-orbit-only", 12), ("thread-orbit-both", 12)],
+    );
     for (id, name) in expected {
-        let thread = shell.find_thread(id).expect("thread");
-        let project = shell.project(&thread.project_id);
-        assert_eq!(ThreadProject::of(thread, project).name(), name, "{id}");
-        let catalog = conn_state::providers::ModelCatalog::default();
-        assert_eq!(
-            hover_card_model(thread, project, None, &catalog).project,
-            name,
-            "{id}: the card model"
-        );
+        cx.read(|cx| {
+            let shell = app.read(cx).shell();
+            let thread = shell.find_thread(id).expect("thread");
+            let project = ThreadProject::of(shell, thread, shell.project(&thread.project_id));
+            assert_eq!(project.name(), name, "{id}");
+            let catalog = conn_state::providers::ModelCatalog::default();
+            assert_eq!(
+                hover_card_model(thread, project, None, &catalog).project,
+                name,
+                "{id}: the card model"
+            );
+        });
         cx.update(|cx| app.update(cx, |app, cx| app.open_thread_hover_for_test(id, cx)));
         // The row is measured, then the card is laid out beside it.
         for _ in 0..3 {
@@ -293,14 +327,30 @@ fn hover_card_shows_the_orbit_project_and_the_model_name_the_composer_shows(
         app.update(cx, |app, cx| {
             app.set_shell(shell, cx);
             app.set_server_config_for_test(fixture_server_config(), cx);
-            app.open_thread_hover_for_test("thread-orbit-filed", cx);
+        })
+    });
+    // Station's metadata says `orbit`; the Hub files it under 12 by its own name and icon.
+    sync_hub_projects(
+        cx,
+        &app,
+        &[(
+            12,
+            "orbit",
+            "Orbit Platform",
+            json!({"kind": "monogram", "text": "OP", "color": "violet"}),
+        )],
+        &[("thread-orbit-filed", 12)],
+    );
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.open_thread_hover_for_test("thread-orbit-filed", cx)
         })
     });
     for _ in 0..3 {
         let _ = cx.update_window(window, |_, w, cx| w.render_frame(cx));
         cx.run_until_parked();
     }
-    assert!(labelled(cx, window, "Project orbit"));
+    assert!(labelled(cx, window, "Project Orbit Platform"));
     assert!(!labelled(cx, window, "Project No project"));
     assert!(labelled(cx, window, "Model Opus 5.5"));
 }
@@ -334,7 +384,7 @@ fn thread_hover_card_top_is_level_with_the_hovered_row(cx: &mut TestAppContext) 
         .expect("thread");
     let model = hover_card_model(
         &thread,
-        shell.project("proj-parity"),
+        crate::sidebar::ThreadProject::Conn(shell.project("proj-parity").expect("project")),
         None,
         &ModelCatalog::default(),
     );

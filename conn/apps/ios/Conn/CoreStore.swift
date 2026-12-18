@@ -129,10 +129,8 @@ final class CoreStore {
     @ObservationIgnored let uploads = ComposerUploads()
     private var readerConnection: UInt64?
     var lastError: String?
-    /// A thread to show, set by a `conn://thread/...` URL or a push tap; the workspace consumes it.
+    /// A thread to show, set by a `conn://thread/...` URL; the workspace consumes it.
     private(set) var pendingLink: ThreadLink?
-    /// The thread inbox is on screen (no thread pushed, no sheet), for push suppression.
-    var isInboxVisible = false
     /// Bumped whenever the server's provider list changes; model pickers re-read on it.
     private(set) var providersRevision = 0
     @ObservationIgnored private var drafts: [ComposerDraftKey: ComposerDraft] = [:]
@@ -876,7 +874,6 @@ final class CoreStore {
                 draft.files = []
             }
             if case .new = draftKey { drafts[draftKey] = nil }
-            PushRegistration.shared.noteThreadActivity()
             return id
         } catch {
             guard epoch == identityEpoch, drafts[draftKey] === draft else { return nil }
@@ -1221,7 +1218,6 @@ final class CoreStore {
             position = nil
             UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
             clearLinkedSessions()
-            Task { await PushRegistration.shared.unregister() }
         }
         session?.signOut()
         lastError = nil
@@ -1239,16 +1235,7 @@ final class CoreStore {
         for child in linked.values { child.handleScenePhase(phase) }
     }
 
-    // MARK: - Thread links (conn://thread/<environment>/<thread> and push taps)
-
-    /// True when that thread, or the inbox, of the connected environment is on screen.
-    func isShowing(_ link: ThreadLink) -> Bool {
-        if let child = linked.values.first(where: { $0.environmentId == link.environmentId }) {
-            return isInboxVisible || child.openThreadId == link.threadId
-        }
-        guard environmentId == link.environmentId else { return false }
-        return openThreadId == link.threadId || isInboxVisible
-    }
+    // MARK: - Thread links (conn://thread/<environment>/<thread>)
 
     /// Opens a thread from a link. Rust decides: this store keeps it only for its already known
     /// environment; any other link opens right away in its environment's own scope.

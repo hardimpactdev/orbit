@@ -3,9 +3,7 @@ import SwiftUI
 
 @main
 struct ConnApp: App {
-    @UIApplicationDelegateAdaptor(ConnAppDelegate.self) private var appDelegate
     @State private var store: CoreStore
-    @State private var push = PushRegistration.shared
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -23,8 +21,6 @@ struct ConnApp: App {
         let store = CoreStore()
         perfMark(stage: "swift.store_ready")
         _store = State(initialValue: store)
-        // Push taps can arrive at launch, before the first view appears.
-        ConnAppDelegate.store = store
     }
 
     /// Gives the Rust perf log (`CONN_PERF_LOG_FILE`) the process start, which its `sync.*`
@@ -91,15 +87,6 @@ struct ConnApp: App {
                 if let link = ThreadLink(url: url) {
                     store.open(link)
                 }
-            }
-            .task {
-                await push.start()
-            }
-            .sheet(isPresented: $push.showsExplainer) {
-                PushExplainerSheet(
-                    onTurnOn: { push.acceptExplainer() },
-                    onNotNow: { push.declineExplainer() }
-                )
             }
         }
     }

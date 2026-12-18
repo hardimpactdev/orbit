@@ -701,17 +701,46 @@ pub(crate) async fn clear_wait(task: i64) -> Result<bool> {
         > 0)
 }
 
+/// What ending a start's request does with its requested start policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartPolicy {
+    /// An automatic retry resumes the start with it (`crate::retries`).
+    Keep,
+    Clear,
+}
+
 /// Ends a start's request and any wait, and its place in a host's queue. Returns whether it was waiting. A held slot
 /// stays: [`give_back_slot`] returns it once no VM can exist.
-pub(crate) async fn end_request(task: i64) -> Result<bool> {
+pub(crate) async fn end_request(task: i64, policy: StartPolicy) -> Result<bool> {
     Ok(sql("UPDATE task_instances
             SET start_requested_at = NULL, waiting_code = NULL, waiting_message = NULL, waiting_since = NULL,
-                start_policy = NULL, queued_at = NULL
+                start_policy = CASE WHEN ?2 THEN start_policy END, queued_at = NULL
             WHERE task_id = ?1 AND (start_requested_at IS NOT NULL OR waiting_code IS NOT NULL OR queued_at IS NOT NULL)")?
     .bind(task)
+    .bind(policy == StartPolicy::Keep)
     .update()
     .await?
         > 0)
+}
+
+/// Gives a start an automatic retry requested again the start policy its failed attempt kept, unless it has one.
+pub(crate) async fn restore_start_policy(task: i64, policy: &str) -> Result<()> {
+    sql("UPDATE task_instances SET start_policy = COALESCE(start_policy, ?2) WHERE task_id = ?1")?
+        .bind(task)
+        .bind(policy)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Drops the start policy an ended request kept for its automatic retry; a waiting start keeps its own.
+pub(crate) async fn drop_kept_start_policy(task: i64) -> Result<()> {
+    sql("UPDATE task_instances SET start_policy = NULL
+         WHERE task_id = ?1 AND start_requested_at IS NULL AND instance_id IS NULL")?
+    .bind(task)
+    .statement()
+    .await?;
+    Ok(())
 }
 
 /// The `todo` tasks with a requested start that has not gone through or failed for good, of one Project or of all,
@@ -835,6 +864,11 @@ pub(crate) async fn end(
     .statement()
     .await?;
     sql("DELETE FROM task_instances WHERE task_id = ?1")?
+        .bind(task)
+        .statement()
+        .await?;
+    // An ended task retries nothing.
+    sql("DELETE FROM task_retries WHERE task_id = ?1")?
         .bind(task)
         .statement()
         .await?;

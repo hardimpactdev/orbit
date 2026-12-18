@@ -23,9 +23,9 @@ use conn_state::sidebar_drag::{
 };
 use conn_state::thread_search::find_search_token_ranges;
 use conn_state::{
-    LayoutState, MoreState, ProjectShell, SETTLED_MORE_ROW, SETTLED_SHELF_ROW, ShelfInput,
-    ShelfView, ShellState, ThreadSelection, ThreadShell, TreeRow, jump_hint_label,
-    jump_hint_number, more_label, search_highlight_index, shelf_view, sort_active, sort_pinned,
+    LayoutState, MoreState, SETTLED_MORE_ROW, SETTLED_SHELF_ROW, ShelfInput, ShelfView, ShellState,
+    ThreadSelection, ThreadShell, TreeRow, jump_hint_label, jump_hint_number, more_label,
+    search_highlight_index, shelf_view, sort_active, sort_pinned,
 };
 use conn_theme::{ShellGeometry, Tokens};
 use gpui_kit::Focusable as _;
@@ -526,7 +526,11 @@ pub(crate) fn render_thread_sidebar(
             row_key,
             scale_factor,
             thread,
-            project: shell.project_for_thread(&thread.id, &thread.project_id),
+            project: ThreadProject::of(
+                shell,
+                thread,
+                shell.project_for_thread(&thread.id, &thread.project_id),
+            ),
             selected,
             picked: marks.selection.contains(&thread.id),
             jump_hint: jump_hint_number(marks.jump_order, &thread.id).map(jump_hint_label),
@@ -608,7 +612,11 @@ pub(crate) fn render_thread_sidebar(
             let result = SearchResultRow {
                 row_key: idx,
                 thread,
-                project: shell.project_for_thread(&thread.id, &thread.project_id),
+                project: ThreadProject::of(
+                    shell,
+                    thread,
+                    shell.project_for_thread(&thread.id, &thread.project_id),
+                ),
                 settled: settled_ids.contains(thread.id.as_str()),
                 open: selected_id == Some(thread.id.as_str()),
                 highlighted: highlighted_id == Some(thread.id.as_str()),
@@ -976,25 +984,39 @@ fn render_project_filter_menu(
             }),
     );
 
+    // The Orbit Projects threads are filed under: the Hub's names, with the Projects whose
+    // filings are all older settled threads not yet read.
     let mut filed = std::collections::BTreeMap::new();
     for thread in shell
         .top_level_active_threads()
         .chain(shell.all_settled_threads())
     {
-        if let Some(project) = filing(thread) {
-            filed.insert(project.id, project.slug.as_str());
+        let filing = shell.orbit_filing(thread);
+        if let Some(id) = filing.id() {
+            filed.insert(id, ThreadProject::Orbit(filing));
         }
     }
-    for project in shell.older_orbit_projects() {
-        filed.entry(project.id).or_insert(project.slug.as_str());
+    for project in shell
+        .hub_filings()
+        .into_iter()
+        .flat_map(conn_state::HubFilings::filed_projects)
+    {
+        filed.insert(
+            project.id,
+            ThreadProject::Orbit(conn_state::OrbitFiling::Hub(project)),
+        );
     }
     let local = shell
         .projects
         .iter()
-        .map(|p| (p.id.clone(), p.title.clone(), Some(p)));
-    let orbit = filed
-        .into_iter()
-        .map(|(id, slug)| (conn_state::orbit_filing_key(id), slug.to_owned(), None));
+        .map(|p| (p.id.clone(), p.title.clone(), ThreadProject::Conn(p)));
+    let orbit = filed.into_iter().map(|(id, project)| {
+        (
+            conn_state::orbit_filing_key(id),
+            project.name().to_owned(),
+            project,
+        )
+    });
     for (idx, (project_id, title, project)) in local.chain(orbit).enumerate() {
         let is_active = active_workspace == Some(project_id.as_str());
         menu = menu.child(
@@ -1021,10 +1043,14 @@ fn render_project_filter_menu(
                     cx.stop_propagation();
                     app.select_workspace(Some(project_id.clone()), cx);
                 }))
-                .child(project.map_or_else(
-                    || icons::concept("superhero/folder.svg", 14.0, muted).into_any_element(),
-                    |project| render_project_favicon(project, 14.0, tokens).into_any_element(),
-                ))
+                .child(match project {
+                    // The Hub's icon for an Orbit Project; a Conn project keeps its own.
+                    ThreadProject::Conn(_)
+                    | ThreadProject::Orbit(conn_state::OrbitFiling::Hub(_)) => {
+                        project.favicon(14.0, tokens).into_any_element()
+                    }
+                    _ => icons::concept("superhero/folder.svg", 14.0, muted).into_any_element(),
+                })
                 .child(div().flex_1().min_w_0().truncate().child(title))
                 .child(if is_active {
                     icons::concept("superhero/check.svg", 14.0, fg).into_any_element()
@@ -1059,7 +1085,8 @@ struct RowCtx<'a> {
     row_key: usize,
     scale_factor: f32,
     thread: &'a ThreadShell,
-    project: Option<&'a ProjectShell>,
+    /// The project the row shows ([`ThreadProject::of`]).
+    project: ThreadProject<'a>,
     selected: bool,
     /// Picked with `⌘`-click or `Shift`-click for a bulk action (`isSelected`).
     picked: bool,
@@ -2309,7 +2336,7 @@ fn render_thread_card(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
         .min_w_0();
 
     content = content.child(row_mark(row, || {
-        thread_project_favicon(thread, row.project, tokens)
+        row.project.favicon(ROW_FAVICON_PX, tokens)
     }));
 
     let title_el = if row.is_renaming {
@@ -2444,7 +2471,7 @@ fn render_settled_row(row: &RowCtx<'_>, cx: &mut Context<'_, ConnApp>) -> gpui_k
         div()
             .opacity(0.4)
             .group_hover(group.clone(), |s| s.opacity(1.0))
-            .child(thread_project_favicon(thread, row.project, tokens))
+            .child(row.project.favicon(ROW_FAVICON_PX, tokens))
     });
 
     let title_el = if row.is_renaming {
@@ -2592,7 +2619,7 @@ fn render_jump_hint(row: &RowCtx<'_>, label: &str) -> gpui_kit::AnyElement {
 struct SearchResultRow<'a> {
     row_key: usize,
     thread: &'a ThreadShell,
-    project: Option<&'a ProjectShell>,
+    project: ThreadProject<'a>,
     /// On the Settled shelf: a quieter favicon and title.
     settled: bool,
     /// The thread is open (`isRouteActive`).
@@ -2639,7 +2666,7 @@ fn render_search_result_row(
         .as_ref()
         .is_some_and(Option::is_some);
 
-    let favicon = thread_project_favicon(thread, row.project, tokens);
+    let favicon = row.project.favicon(ROW_FAVICON_PX, tokens);
     // GPUI has no grayscale filter; `opacity-40` carries the muted look and hover restores it.
     let favicon_slot = div()
         .flex()
@@ -2692,9 +2719,9 @@ fn render_search_result_row(
     let drop_id = row.thread.id.clone();
     let drop_look = DropLook::new(tokens, lit);
     let bounds = std::rc::Rc::clone(&row.bounds);
-    let label = filing(thread)
-        .map(|p| p.slug.as_str())
-        .or_else(|| row.project.map(|p| p.title.as_str()))
+    let label = row
+        .project
+        .label()
         .filter(|label| !label.is_empty())
         .map_or_else(
             || thread.title.clone(),
@@ -2912,34 +2939,25 @@ pub(crate) fn project_in_scope(
     }
 }
 
-fn thread_project_favicon(
-    thread: &ThreadShell,
-    project: Option<&ProjectShell>,
-    tokens: &Tokens,
-) -> gpui_kit::Div {
-    ThreadProject::of(thread, project).favicon(ROW_FAVICON_PX, tokens)
-}
-
-pub(crate) fn filing(thread: &ThreadShell) -> Option<&conn_contract::OrbitProjectRef> {
-    thread.orbit_project.as_ref().and_then(Option::as_ref)
-}
-
+/// Whether `thread` passes the sidebar's scope: by its Orbit Project filing when it has one
+/// ([`ShellState::orbit_filing`]), else by its Conn project.
 pub(crate) fn thread_in_scope(
     shell: &ShellState,
     workspaces: &[OrbitWorkspace],
     scope: Option<&str>,
     thread: &ThreadShell,
 ) -> bool {
-    let (Some(scope_id), Some(project)) = (scope, filing(thread)) else {
+    let Some(scope_id) = scope else {
+        return true;
+    };
+    let filing = shell.orbit_filing(thread);
+    let (Some(id), Some(slug)) = (filing.id(), filing.slug()) else {
         return project_in_scope(shell, workspaces, scope, &thread.project_id);
     };
     if let Some(workspace) = workspaces.iter().find(|ws| ws.id == scope_id) {
-        return workspace
-            .project_keys
-            .iter()
-            .any(|key| key == &project.slug);
+        return workspace.project_keys.iter().any(|key| key == slug);
     }
-    conn_state::orbit_filing_id(scope_id) == Some(project.id)
+    conn_state::orbit_filing_id(scope_id) == Some(id)
 }
 
 pub(crate) fn older_project_scope(
@@ -2957,9 +2975,12 @@ pub(crate) fn older_project_scope(
     if conn_state::orbit_filing_id(selected).is_some() {
         keys.insert(selected.to_owned());
     } else if let Some(workspace) = workspaces.iter().find(|ws| ws.id == selected) {
+        // Orbit Projects the workspace lists that hold filings, older settled ones included.
         keys.extend(
             shell
-                .older_orbit_projects()
+                .hub_filings()
+                .into_iter()
+                .flat_map(conn_state::HubFilings::filed_projects)
                 .filter(|p| workspace.project_keys.contains(&p.slug))
                 .map(|p| conn_state::orbit_filing_key(p.id)),
         );
@@ -3117,7 +3138,11 @@ pub(crate) fn sidebar_lists<'a>(
     let title_match = |thread: &&ThreadShell| {
         thread_matches_search(
             thread,
-            shell.project_for_thread(&thread.id, &thread.project_id),
+            ThreadProject::of(
+                shell,
+                thread,
+                shell.project_for_thread(&thread.id, &thread.project_id),
+            ),
             query,
         )
     };
@@ -3232,6 +3257,7 @@ pub(crate) fn shelf_of(
         listed: &ids(&lists.listed_settled),
         held: &ids(&lists.settled),
         unloaded: shell.unloaded_older_settled(scope.as_ref()),
+        more_pages: shell.older_filing_pages_remain(scope.as_ref()),
         open,
         expanded,
         visible_count,
@@ -3264,16 +3290,10 @@ pub(crate) fn settled_shelf(
 /// Matches a thread against the sidebar search query: every whitespace-separated term must appear
 /// case-insensitively in the thread title, project title, or branch name.
 #[must_use]
-fn thread_matches_search(
-    thread: &ThreadShell,
-    project: Option<&ProjectShell>,
-    query: &str,
-) -> bool {
+fn thread_matches_search(thread: &ThreadShell, project: ThreadProject<'_>, query: &str) -> bool {
     thread_fields_match_search(
         &thread.title,
-        filing(thread)
-            .map(|p| p.slug.as_str())
-            .or_else(|| project.map(|p| p.title.as_str())),
+        project.label(),
         thread.branch.as_deref(),
         query,
     )

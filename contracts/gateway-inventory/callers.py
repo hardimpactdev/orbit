@@ -826,10 +826,10 @@ def baseline_entries(data: dict) -> tuple[dict[tuple, dict], list[str]]:
 
 # ─── Commander decisions ────────────────────────────────────────────────────
 
-# The only calls the `commander` block may exclude: slice 2D-4 owns the iPhone push-device pair.
-EXCLUDABLE = {("iPhone PushRegistration", "PUT", "/api/v1/conn/me/push-device"),
-              ("iPhone PushRegistration", "DELETE", "/api/v1/conn/me/push-device/{}")}
-EXCLUDE_OWNER = "2D-4"
+# The only calls the `commander` block may exclude, each (caller, method, path shape) mapped to
+# the slice that owns its decision. None is excludable since 2D-4 removed the iPhone's push
+# registration, the last excluded pair.
+EXCLUDABLE: dict[tuple[str, str, str], str] = {}
 
 
 def text_missing(entry: dict, *keys: str) -> list[str]:
@@ -1090,9 +1090,10 @@ def commander_view(root: Path, data: dict, calls: list[dict], document: dict) ->
                                   "reason"):
             problems.append(f"Commander exclusion {label}: needs {field}")
         site_limits[key] = e.get("sites", 1)
-        if e.get("owner") != EXCLUDE_OWNER or key[:3] not in EXCLUDABLE:
-            problems.append(f"Commander exclusion not allowed: {label}; only the iPhone push-device "
-                            f"calls owned by {EXCLUDE_OWNER} may be excluded")
+        owner = EXCLUDABLE.get(key[:3])
+        if owner is None or e.get("owner") != owner:
+            problems.append(f"Commander exclusion not allowed: {label}; only a call listed in "
+                            f"EXCLUDABLE may be excluded, under its owning slice")
         if key in excluded:
             problems.append(f"Commander exclusion {label}: listed more than once")
         excluded[key] = e

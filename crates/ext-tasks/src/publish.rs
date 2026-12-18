@@ -212,7 +212,10 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     tasks::transaction(async {
         workflow::record_publish(task, None).await?;
         match &result {
-            Ok(pull) => published(task, &pull.pull_request).await?,
+            Ok(pull) => {
+                published(task, &pull.pull_request).await?;
+                crate::retries::done(task, crate::retries::RetryKind::Publish).await?;
+            }
             Err(error) => {
                 let message = if conflict_round {
                     format!("{} {}", error.message, workflow::PUBLISH_CONFLICT_RETRY)
@@ -226,6 +229,19 @@ pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
                     Utc::now(),
                 )
                 .await?;
+                // An automatic publication retries on its own; a conflict round's waits for task:resolve-conflicts.
+                if !conflict_round
+                    && workflow::publication_retry(&tasks::find(task).await?).await?
+                    && workflow::should_publish(task).await?
+                {
+                    crate::retries::record(
+                        task,
+                        crate::retries::RetryKind::Publish,
+                        &error.message,
+                        None,
+                    )
+                    .await?;
+                }
             }
         }
         workflow::changed(task).await

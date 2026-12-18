@@ -20,7 +20,6 @@
   "extractors": [
     {"file": "conn/apps/server/crates/conn-server/src/orbit_link\\.rs", "pattern": "self\\s*\\.call\\(\\s*\"(?P<method>GET|POST|PUT|PATCH|DELETE)\",\\s*", "prefix": ""},
     {"file": "crates/agent/src/executor/instance/fleet\\.rs", "pattern": "api_get\\(\\s*sh,\\s*fleet,\\s*", "method": "GET", "prefix": "/api/v1"},
-    {"file": "conn/apps/ios/Conn/PushRegistration\\.swift", "pattern": "\\bgatewayBase\\b(?!\\s*=)", "join": "swift-url", "prefix": "/api/v1/conn"},
     {"file": "conn/apps/gpui/panels/tasks/src/.*\\.tsx?", "pattern": "(?:`\\$\\{ORBIT_BASE\\}|[`\"'](?=/[\\w$]))(?P<path>[^`\"']*)[`\"']", "prefix": "/api/v1", "helpers": {"orbitGatewayGet": "GET", "gatewayAnswer": "GET", "gatewayJson": "GET", "get": "GET", "getJson": "GET"}}
   ],
   "methods": [
@@ -175,9 +174,6 @@
     {"consumer": "tasks panel (bundled)", "file": "conn/apps/gpui/panels/tasks/src/lib/loading.ts", "site": {"kind": "relative", "method": "GET", "shape": "/api/v1/tasks"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "tasks panel (bundled)", "file": "conn/apps/gpui/panels/tasks/src/lib/omega.ts", "site": {"kind": "relative", "method": "GET", "shape": "/api/v1/instances"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "Desktop settings", "file": "conn/apps/gpui/crates/conn-settings-ui/src/lib.rs", "site": {"kind": "literal", "method": "?", "shape": "/api/v1/conn", "count": 1}, "status": "not-a-call", "owner": "Conn", "note": "a progress message"},
-    {"consumer": "iPhone PushRegistration", "file": "conn/apps/ios/Conn/PushRegistration.swift", "site": {"kind": "literal", "method": "?", "shape": "/api/v1/conn", "count": 1}, "status": "transport", "owner": "Conn", "note": "gatewayBase"},
-    {"consumer": "iPhone PushRegistration", "file": "conn/apps/ios/Conn/PushRegistration.swift", "site": {"kind": "relative", "method": "PUT", "shape": "/api/v1/conn/me/push-device"}, "status": "deferred", "owner": "none: docs/openapi.json does not serve it", "retirement": {"owner": "Conn iPhone", "decision": "Orbit plan 223: deferred iPhone push", "reason": "sent on every launch and token change; Orbit serves no push-device route yet, so it fails and is retried later; kept for the push phase"}},
-    {"consumer": "iPhone PushRegistration", "file": "conn/apps/ios/Conn/PushRegistration.swift", "site": {"kind": "relative", "method": "DELETE", "shape": "/api/v1/conn/me/push-device/{}"}, "status": "deferred", "owner": "none: docs/openapi.json does not serve it", "retirement": {"owner": "Conn iPhone", "decision": "Orbit plan 223: deferred iPhone push", "reason": "sent only from PushRegistration's sign-out path; no root disconnect UI calls it today; Orbit serves no push-device route yet"}},
     {"consumer": "Orbit macOS app (OrbitCore)", "file": "apps/macos/Sources/OrbitCore/AgentClient.swift", "site": {"kind": "literal", "method": "GET", "shape": "/api/v1/nodes/whoami"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)", "note": "one call (URLRequest GET) and its 404 message"},
     {"consumer": "Orbit macOS app (OrbitCore)", "file": "apps/macos/Sources/OrbitCore/AgentClient.swift", "site": {"kind": "literal", "method": "?", "shape": "/api/v1/nodes/whoami"}, "owner": "Orbit Gateway API (docs/openapi.json)", "status": "not-a-call", "note": "the error text whoami() shows when the Gateway lacks the route"},
     {"consumer": "Orbit macOS app (OrbitCore)", "file": "apps/macos/Sources/OrbitCore/AgentClient.swift", "site": {"kind": "literal", "method": "POST", "shape": "/api/v1/nodes/whoami/enroll"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
@@ -187,16 +183,12 @@
     {"consumer": "orbit-agent nested fleet (inner Gateway)", "file": "crates/agent/src/executor/instance/fleet.rs", "site": {"kind": "relative", "method": "GET", "shape": "/api/v1/nodes/{}", "count": 2}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)", "scope": "local"}
   ],
   "unsupported": [
-    {"caller": "iPhone PushRegistration", "file": "conn/apps/ios/Conn/PushRegistration.swift", "method": "PUT", "path": "/api/v1/conn/me/push-device", "status": "deferred", "sites": 1, "why": "phone push registration, deferred to a later phase"},
-    {"caller": "iPhone PushRegistration", "file": "conn/apps/ios/Conn/PushRegistration.swift", "method": "DELETE", "path": "/api/v1/conn/me/push-device/{device}", "status": "deferred", "sites": 1, "why": "phone push sign-out removal, deferred to a later phase"}
   ],
   "commander": {
     "about": "Every request Commander (Conn Desktop, iPhone and the shared conn-orbit core) makes or made that Hub does not serve, with its decision. `replaced` names the served operations that now do the work and the call site that uses them. `removal` names an owner and the impact, is not adopted, and Nick decides it. `excluded` is owned by another slice. `station` ids belong to Conn Server (Station), which has its own retirements. `callers.py check` fails on a Commander gap call or an unsupported release 2214 id with no entry here.",
-    "clients": ["conn-orbit", "Desktop web toolbar", "Desktop nodes relay (Orbit dev panel)", "nodes-relay panel", "tasks panel (bundled)", "Desktop settings", "iPhone PushRegistration", "api.send panel capability", "api panel (bundled)", "linked-items panel (bundled)", "mcp panel (bundled)", "pull-request panel (bundled)"],
+    "clients": ["conn-orbit", "Desktop web toolbar", "Desktop nodes relay (Orbit dev panel)", "nodes-relay panel", "tasks panel (bundled)", "Desktop settings", "api.send panel capability", "api panel (bundled)", "linked-items panel (bundled)", "mcp panel (bundled)", "pull-request panel (bundled)"],
     "station_clients": ["conn-server orbit_link", "conn-server thread_filings", "t3-orbit-register (Conn Server registration shell)"],
     "excluded": [
-      {"caller": "iPhone PushRegistration", "method": "PUT", "path": "/api/v1/conn/me/push-device", "file": "conn/apps/ios/Conn/PushRegistration.swift", "status": "deferred", "owner": "2D-4", "reason": "iPhone push registration; slice 2D-4 decides the push-device routes"},
-      {"caller": "iPhone PushRegistration", "method": "DELETE", "path": "/api/v1/conn/me/push-device/{device}", "file": "conn/apps/ios/Conn/PushRegistration.swift", "status": "deferred", "owner": "2D-4", "reason": "iPhone push sign-out removal; slice 2D-4 decides the push-device routes"}
     ],
     "station": [
       {"request": "conn-environment-cleanup", "owner": "Conn Server (Station retirements)", "reason": "no caller; Gateway-side session cleanup, which only Conn Server's registered environments used"},

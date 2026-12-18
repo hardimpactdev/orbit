@@ -947,12 +947,8 @@ fn map_thread_summary(
         order_group: order.group,
         order_key: order.key.to_owned(),
         order_time_ms: order.newest_first.0,
-        sidebar_project_key: conn_state::sidebar_project_key(thread).into_owned(),
-        orbit_project_slug: thread
-            .orbit_project
-            .as_ref()
-            .and_then(Option::as_ref)
-            .map(|p| p.slug.clone()),
+        sidebar_project_key: conn_state::sidebar_project_key(shell, thread).into_owned(),
+        orbit_project_slug: shell.orbit_filing(thread).slug().map(str::to_owned),
         id: thread.id.clone(),
         project_id: thread.project_id.clone(),
         title: thread.title.clone(),
