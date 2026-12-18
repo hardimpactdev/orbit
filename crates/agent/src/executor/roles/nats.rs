@@ -1396,6 +1396,49 @@ pub(crate) fn report_accepted(handoff: &Handoff, step: &BrokerHandoffStep) -> Re
     puller(&handoff.bound(step, false)?)?.report_accepted()
 }
 
+/// The longest pause between two attempts of [`receive`].
+const RECEIVE_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The destination's whole receipt after the fence, with no NATS to order it again: [`pull_import`], then
+/// [`activate_broker`], then [`report_accepted`]. A failed attempt (a cut transfer, a timeout, a digest mismatch, an
+/// import or start error) is tried again with a bounded back-off until the stage's deadline: once the source has begun
+/// sending, it never restarts, so giving up would leave the fleet without a broker. A retry is safe: the source serves
+/// the archive again and the import clears its own staging by name. Answers once the broker runs here.
+///
+/// # Errors
+///
+/// Nothing is staged as a destination here, or the deadline passed before the broker ran; the last attempt's error.
+pub(crate) fn receive(
+    paths: &Paths,
+    handoff: &Handoff,
+    step: &BrokerHandoffStep,
+    service: &impl Service,
+) -> Result<(), String> {
+    let stage = handoff.bound(step, false)?;
+    let mut delay = std::time::Duration::from_millis(100);
+    loop {
+        let attempt = pull_import(paths, handoff, step, service)
+            .and_then(|_| activate_broker(handoff, step, service, Utc::now()));
+        match attempt {
+            Ok(_) => break,
+            Err(err) => {
+                let Ok(left) = (stage.deadline - Utc::now()).to_std() else {
+                    return Err(format!("the handoff deadline passed: {err}"));
+                };
+                tracing::warn!(%err, operation = %stage.operation_id, "receive the moved broker; trying again");
+                // A bounded back-off against a remote that has nothing to notify us with.
+                std::thread::sleep(delay.min(left));
+                delay = (delay * 2).min(RECEIVE_BACKOFF_MAX);
+            }
+        }
+    }
+    if let Err(err) = report_accepted(handoff, step) {
+        // The source's own guard already refuses a restart once it served the archive.
+        tracing::warn!(%err, "tell the source broker that this one accepts writes");
+    }
+    Ok(())
+}
+
 /// `broker.retire`: on the fenced source, stops serving, removes the staged archive and TLS identity, and keeps the
 /// broker masked for good. The store stays as it is. Answers whether it retired (`false` on a replay).
 pub(crate) fn retire_source(
@@ -2664,5 +2707,92 @@ pub(crate) mod tests {
             restart_fenced_source(&paths, &handoff, &service).unwrap(),
             SourceRestart::NotFenced
         );
+    }
+
+    /// Serves a cut archive on the first transfer and the whole one afterwards, as a dropped WireGuard connection.
+    struct CutOnce {
+        source: SourceExport,
+        cut: std::path::PathBuf,
+        served: std::sync::Mutex<usize>,
+    }
+
+    impl super::super::nats_transfer::Exported for CutOnce {
+        fn exported(&self) -> Option<(BrokerManifest, std::path::PathBuf)> {
+            let (manifest, archive) = self.source.exported()?;
+            let first = *self.served.lock().unwrap() == 0;
+            Some((manifest, if first { self.cut.clone() } else { archive }))
+        }
+        fn serving(&self) -> Result<(), String> {
+            *self.served.lock().unwrap() += 1;
+            self.source.serving()
+        }
+        fn accepted(&self) -> Result<(), String> {
+            self.source.accepted()
+        }
+        fn done(&self) -> bool {
+            self.source.done()
+        }
+    }
+
+    #[test]
+    fn a_cut_transfer_is_pulled_again_and_the_destination_activates() {
+        use super::super::nats_transfer::{self as transfer, tests::tree};
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, handoff, service) = fenced_source(dir.path());
+        let before = tree(Path::new(&paths.store));
+        export_store(&paths, &handoff, &step(), &service).unwrap();
+        let whole = fs::read(handoff.archive()).unwrap();
+        let cut = dir.path().join("cut.bin");
+        fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let identity = transfer::Identity::generate(addr.ip()).unwrap();
+        let fingerprint = identity.fingerprint().unwrap();
+        let exported = CutOnce {
+            source: SourceExport::new(handoff.clone()),
+            cut,
+            served: std::sync::Mutex::new(0),
+        };
+        let serve = transfer::Serve {
+            operation: OP,
+            key: zeroize::Zeroizing::new(transfer::tests::KEY),
+            puller: "127.0.0.1".parse().unwrap(),
+            deadline: Utc::now() + chrono::Duration::seconds(60),
+            identity,
+        };
+        let server = std::thread::spawn(move || {
+            transfer::serve(listener, &serve, &exported).map(|()| *exported.served.lock().unwrap())
+        });
+
+        let dest = tempfile::tempdir().unwrap();
+        let dest_paths = Paths {
+            store: dest.path().join("nats").to_str().unwrap().into(),
+            unit_file: dest.path().join("unit").to_str().unwrap().into(),
+            ..Paths::default()
+        };
+        let dest_handoff = Handoff::new(dest.path().join("handoff"));
+        let side = BrokerHandoffSide::Destination {
+            source: addr,
+            certificate_sha256: fingerprint,
+        };
+        dest_handoff.save_stage(&stage(side), Utc::now()).unwrap();
+        let dest_service = FakeService::new(&dest_paths.unit_file);
+        // The first transfer is cut after the source marked it served: only a retry recovers the fleet's broker.
+        receive(&dest_paths, &dest_handoff, &step(), &dest_service).unwrap();
+        assert_eq!(
+            server.join().unwrap().unwrap(),
+            2,
+            "the archive was served twice"
+        );
+        assert_eq!(tree(Path::new(&dest_paths.store)), before);
+        assert!(dest_handoff.marked(marker::IMPORTED) && dest_handoff.marked(marker::ACCEPTED));
+        assert_eq!(dest_service.calls(), ["own store", "start"]);
+        // The source heard that the destination accepts writes, and never restarts.
+        assert!(handoff.marked(marker::ACCEPTED));
+        assert!(matches!(
+            handoff.source_restart(),
+            SourceRestart::Forbidden(_)
+        ));
     }
 }

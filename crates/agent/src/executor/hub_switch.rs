@@ -324,18 +324,9 @@ fn run_staged(roles: &roles::Settings, stage: &BrokerHandoffStage) -> Result<(),
             std::thread::Builder::new()
                 .name("broker-handoff-destination".into())
                 .spawn(move || {
-                    let paths = nats::Paths::default();
-                    let received = nats::pull_import(&paths, &handoff, &step, &nats::System)
-                        .and_then(|_| {
-                            nats::activate_broker(&handoff, &step, &nats::System, Utc::now())
-                        });
-                    match received {
-                        Ok(_) => {
-                            tracing::info!(%operation, "the moved broker runs here");
-                            if let Err(err) = nats::report_accepted(&handoff, &step) {
-                                tracing::warn!(%err, "tell the source broker that this one accepts writes");
-                            }
-                        }
+                    // Tries again until the deadline: no order can restart it after the fence.
+                    match nats::receive(&nats::Paths::default(), &handoff, &step, &nats::System) {
+                        Ok(()) => tracing::info!(%operation, "the moved broker runs here"),
                         Err(err) => tracing::error!(%err, %operation, "receive the moved broker"),
                     }
                     release();
