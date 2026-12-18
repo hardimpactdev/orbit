@@ -634,6 +634,30 @@ pub mod action {
     /// Params [`super::hub_switch::HubRetirement`]. On the fenced former hub: deletes the hub interface, file,
     /// forwarding and boot unit, verified gone, and leaves the private DNS zone and its server as they are.
     pub const VPN_HUB_RETIRE: &str = "vpn.hub_retire";
+    /// Params [`super::hub_switch::BrokerPassiveInstall`]. On a broker handoff's destination: installs the pinned
+    /// `nats-server`, its unit and its validated config with the source's `server_name`, and leaves
+    /// `nats-server.service` stopped until the populated store is imported and verified.
+    pub const BROKER_PASSIVE_INSTALL: &str = "broker.passive_install";
+    /// Params [`super::hub_switch::BrokerHandoffStage`]. Persists one side of a broker handoff while the old broker
+    /// still runs. The source starts its WireGuard HTTPS listener and answers `{"certificate_sha256"}`; the destination
+    /// starts pulling, and imports and activates on its own once the source has exported.
+    pub const BROKER_HANDOFF_STAGE: &str = "broker.handoff_stage";
+    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the source: masks `nats-server.service`, stops it and waits
+    /// until its process has exited, then exports the stopped store for the staged pull. The answer may never arrive:
+    /// the broker that would carry it is gone.
+    pub const BROKER_SOURCE_FENCE: &str = "broker.source_fence";
+    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the fenced source: exports the stopped store again, or
+    /// answers the existing manifest.
+    pub const BROKER_EXPORT: &str = "broker.export";
+    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the destination: one staged pull over WireGuard HTTPS and
+    /// the verified import of the store; the broker stays stopped.
+    pub const BROKER_PULL_IMPORT: &str = "broker.pull_import";
+    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the destination: starts the imported broker and records that
+    /// it accepts writes, after which no rollback restarts the fenced source.
+    pub const BROKER_ACTIVATE: &str = "broker.activate";
+    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the fenced source: stops serving, removes the staged archive
+    /// and its TLS identity, and keeps the broker masked for good.
+    pub const BROKER_RETIRE: &str = "broker.retire";
     /// Params `{"pool"?, "size"}` ([`super::storage::PoolExpandRequest`]). Expands an Incus-managed
     /// file-backed Btrfs storage pool online and returns [`super::storage::PoolExpandResult`].
     pub const NODE_POOL_EXPAND: &str = "node.pool_expand";
@@ -779,6 +803,13 @@ pub mod action {
         HUB_SWITCH_ROLLBACK,
         VPN_HUB_FENCE,
         VPN_HUB_RETIRE,
+        BROKER_PASSIVE_INSTALL,
+        BROKER_HANDOFF_STAGE,
+        BROKER_SOURCE_FENCE,
+        BROKER_EXPORT,
+        BROKER_PULL_IMPORT,
+        BROKER_ACTIVATE,
+        BROKER_RETIRE,
         NODE_POOL_EXPAND,
         INCUS_PEER_CLIENT_IDENTITY,
         INCUS_PEER_TRUST_ENSURE,

@@ -17,6 +17,7 @@ mod instance_image;
 pub mod instances;
 pub mod mailpit;
 pub mod nats;
+pub mod nats_transfer;
 pub mod pins;
 mod prerequisites;
 pub(crate) mod runner;

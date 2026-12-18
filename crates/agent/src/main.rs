@@ -415,6 +415,8 @@ async fn serve() -> anyhow::Result<()> {
     config.validate()?;
     // An active staged hub switch decides the broker over ORBIT_NATS_URL until it is confirmed or rolled back.
     let switch_store = hub_switch::Store::in_state_dir(&config.roles.state);
+    // A staged broker handoff keeps serving or pulling across restarts, with or without a broker to dial.
+    executor::hub_switch::resume_broker_handoff(&config.roles);
     let hub_switch_active = match hub_switch::startup(
         &switch_store,
         hub_switch::HubTarget::system(&config.roles),
