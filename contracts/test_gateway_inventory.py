@@ -472,5 +472,266 @@ class RealTree(unittest.TestCase):
         self.assertEqual([c for c in inventory["unserved_calls"] if (c["path"] or "").endswith("/threads")], [])
 
 
+class CredentialGuard(unittest.TestCase):
+    """Enforces Conn's `/api/send` credential-endpoint guard against `docs/openapi.json` on Linux.
+
+    Runs in the static Gateway inventory step whenever `docs/openapi.json`, `crates/*/src/**`,
+    or `conn/**/*.rs` changes, so an OpenAPI change that adds a credential-shaped response fails
+    on the introducing PR without fanning out to macOS GPUI builds.
+    """
+
+    GUARD_SRC = "conn/apps/gpui/crates/conn-panel-browser/src/api_send_guard.rs"
+    GUARD_TESTS_SRC = "conn/apps/gpui/crates/conn-panel-browser/src/api_send_guard_tests.rs"
+    INTEGER_TOKEN_NAMES = frozenset({
+        "tokens",
+        "tokens_per_merged_pr",
+        "inputtokens",
+        "cachedinputtokens",
+        "cachecreationtokens",
+        "outputtokens",
+        "reasoningtokens",
+        "otherinputtokens",
+        "otheroutputtokens",
+    })
+    SAFE_FIELD_NAMES = frozenset({"has_password", "credential_generation", "token_type"})
+    SECRET_WORDS = ("token", "secret", "password", "credential")
+
+    @classmethod
+    def _parse_endpoints(cls, root: Path) -> list[tuple[str, str, str]]:
+        import re
+        text = (root / cls.GUARD_SRC).read_text()
+        block = re.search(
+            r"pub const HUB_CREDENTIAL_ENDPOINTS:\s*&\[HubCredentialEndpoint\]\s*=\s*&\[(.*?)\];",
+            text,
+            re.S,
+        )
+        if not block:
+            raise AssertionError(f"cannot parse HUB_CREDENTIAL_ENDPOINTS in {cls.GUARD_SRC}")
+        entries = []
+        for entry in re.finditer(
+            r'HubCredentialEndpoint\s*\{\s*operation:\s*"([^"]+)",\s*method:\s*"([^"]+)",\s*path:\s*&\[([^\]]*)\],?\s*\}',
+            block.group(1),
+            re.S,
+        ):
+            op, method, raw_segments = entry.group(1), entry.group(2), entry.group(3)
+            segments = []
+            for tok in re.findall(r'"([^"]+)"|\b(ANY)\b', raw_segments):
+                segments.append("{}" if tok[1] == "ANY" else tok[0])
+            entries.append((op, method, "/api/v1/" + "/".join(segments)))
+        if not entries:
+            raise AssertionError(f"parsed zero entries from HUB_CREDENTIAL_ENDPOINTS in {cls.GUARD_SRC}")
+        return entries
+
+    @classmethod
+    def _parse_exemptions(cls, root: Path) -> list[tuple[str, str, str]]:
+        import re
+        text = (root / cls.GUARD_TESTS_SRC).read_text()
+        block = re.search(
+            r"const NOT_A_CREDENTIAL_SIGNALS:\s*\[[^\]]+\]\s*=\s*\[(.*?)\];",
+            text,
+            re.S,
+        )
+        if not block:
+            raise AssertionError(f"cannot parse NOT_A_CREDENTIAL_SIGNALS in {cls.GUARD_TESTS_SRC}")
+        exemptions = []
+        for item in re.finditer(
+            r'\(\s*"([^"]+)",\s*"([^"]+)",\s*"([^"]*)",\s*"[^"]*",?\s*\)',
+            block.group(1),
+            re.S,
+        ):
+            exemptions.append((item.group(1), item.group(2), item.group(3)))
+        return exemptions
+
+    @classmethod
+    def _pointer(cls, doc: dict, ref: str):
+        if not ref.startswith("#"):
+            raise AssertionError(f"unresolved reference {ref}")
+        cur = doc
+        for part in ref[1:].split("/")[1:]:
+            key = part.replace("~1", "/").replace("~0", "~")
+            if not isinstance(cur, dict) or key not in cur:
+                raise AssertionError(f"unresolved reference {ref}")
+            cur = cur[key]
+        return cur
+
+    @classmethod
+    def _schema_type_tag(cls, schema) -> str:
+        if not isinstance(schema, dict):
+            return ""
+        kind = schema.get("type")
+        if isinstance(kind, str):
+            return kind
+        if isinstance(kind, list):
+            return "|".join(item for item in kind if isinstance(item, str))
+        return ""
+
+    @classmethod
+    def _secret_signals(cls, openapi: dict, node, seen: set[str], out: set[tuple[str, str]]) -> None:
+        if isinstance(node, dict):
+            ref = node.get("$ref")
+            if isinstance(ref, str) and ref not in seen:
+                seen.add(ref)
+                cls._secret_signals(openapi, cls._pointer(openapi, ref), seen, out)
+            for key in ("properties", "headers"):
+                fields = node.get(key)
+                if isinstance(fields, dict):
+                    for raw_name, schema in fields.items():
+                        name = raw_name.lower()
+                        kind = schema.get("type") if isinstance(schema, dict) else None
+                        is_integer = kind == "integer" or kind == ["integer", "null"]
+                        if is_integer and name in cls.INTEGER_TOKEN_NAMES:
+                            continue
+                        if name not in cls.SAFE_FIELD_NAMES and any(w in name for w in cls.SECRET_WORDS):
+                            out.add((f"field:{name}", cls._schema_type_tag(schema)))
+            for child in node.values():
+                cls._secret_signals(openapi, child, seen, out)
+        elif isinstance(node, list):
+            for child in node:
+                cls._secret_signals(openapi, child, seen, out)
+        elif isinstance(node, str) and "no-store" in node.lower():
+            out.add(("no-store", ""))
+
+    @classmethod
+    def _shape(cls, path: str) -> str:
+        import re
+        return re.sub(r"\{[^}]+\}", "{}", path)
+
+    @classmethod
+    def _evaluate(cls, openapi: dict, endpoints: list[tuple[str, str, str]],
+                  exemptions: list[tuple[str, str, str]]) -> list[str]:
+        problems: list[str] = []
+        by_op = {op: (method, path) for op, method, path in endpoints}
+        exempt_set = set(exemptions)
+        all_signals: dict[str, set[tuple[str, str]]] = {}
+        flagged: set[str] = set()
+        for path, item in openapi.get("paths", {}).items():
+            if not isinstance(item, dict):
+                continue
+            for method in ("get", "post", "put", "patch", "delete"):
+                defn = item.get(method)
+                if not isinstance(defn, dict):
+                    continue
+                op = defn["operationId"]
+                signals: set[tuple[str, str]] = set()
+                cls._secret_signals(openapi, defn.get("responses", {}), set(), signals)
+                if not signals:
+                    continue
+                all_signals[op] = signals
+                unexempted = sorted(s for s in signals if (op, s[0], s[1]) not in exempt_set)
+                if not unexempted:
+                    continue
+                if op not in by_op:
+                    problems.append(
+                        f"{method.upper()} {path} ({op}) answers with unexempted credential signal(s) "
+                        f"{unexempted} and is not in HUB_CREDENTIAL_ENDPOINTS"
+                    )
+                    continue
+                listed_method, listed_path = by_op[op]
+                if listed_method != method.upper():
+                    problems.append(f"{op}: listed method {listed_method} != documented {method.upper()}")
+                if cls._shape(listed_path) != cls._shape(path):
+                    problems.append(f"{op}: listed path {listed_path} != documented {path}")
+                flagged.add(op)
+        stale_listed = sorted(set(by_op) - flagged)
+        if stale_listed:
+            problems.append(f"stale HUB_CREDENTIAL_ENDPOINTS entries: {stale_listed}")
+        for op, sig, kind in exemptions:
+            if (sig, kind) not in all_signals.get(op, set()):
+                problems.append(f"stale NOT_A_CREDENTIAL_SIGNALS exemption: ({op}, {sig}, {kind})")
+        return problems
+
+    def test_real_tree_credential_guard_matches_openapi_and_http_only_routes(self):
+        root = HERE.parent
+        openapi = json.loads((root / "docs/openapi.json").read_text())
+        endpoints = self._parse_endpoints(root)
+        exemptions = self._parse_exemptions(root)
+        self.assertEqual(self._evaluate(openapi, endpoints, exemptions), [])
+
+        # Every listed endpoint must be registered http_only in Hub crates or published x-orbit-http-only.
+        http_only: set[str] = set()
+        for crate in (root / "crates").iterdir():
+            src = crate / "src"
+            if not src.is_dir():
+                continue
+            for rs in src.rglob("*.rs"):
+                text = rs.read_text(errors="ignore")
+                for chunk in text.split('http_only("')[1:]:
+                    end = chunk.find('"')
+                    if end != -1:
+                        http_only.add(chunk[:end].replace(":", "-"))
+        published = {
+            defn["operationId"]
+            for item in openapi["paths"].values() if isinstance(item, dict)
+            for method in ("get", "post", "put", "patch", "delete")
+            if isinstance((defn := item.get(method)), dict) and defn.get("x-orbit-http-only") is True
+        }
+        for op, _, _ in endpoints:
+            self.assertTrue(op in http_only or op in published, f"{op} is not HTTP only")
+
+    def test_synthetic_unlisted_secret_type_drift_and_stale_exemption_fail(self):
+        base = {
+            "paths": {
+                "/api/v1/release-artifact-storage": {
+                    "get": {
+                        "operationId": "gateway-release-storage-show",
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "credentials_configured": {"type": "boolean"},
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    }
+                }
+            }
+        }
+        exemptions = [("gateway-release-storage-show", "field:credentials_configured", "boolean")]
+        self.assertEqual(self._evaluate(base, [], exemptions), [])
+
+        # PR #352 replay: an unlisted endpoint with a credential field fails immediately.
+        unlisted = copy.deepcopy(base)
+        unlisted["paths"]["/api/v1/new-secret"] = {
+            "get": {
+                "operationId": "new-secret-show",
+                "responses": {"200": {"properties": {"access_token": {"type": "string"}}}},
+            }
+        }
+        self.assertTrue(any("new-secret-show" in p for p in self._evaluate(unlisted, [], exemptions)))
+
+        # Adding a real secret field beside the exempted boolean still fails (no whole-operation bypass).
+        with_secret = copy.deepcopy(base)
+        props = with_secret["paths"]["/api/v1/release-artifact-storage"]["get"]["responses"]["200"][
+            "content"]["application/json"]["schema"]["properties"]
+        props["secret_access_key"] = {"type": "string"}
+        self.assertTrue(any("field:secret_access_key" in p for p in self._evaluate(with_secret, [], exemptions)))
+
+        # Retyping the exempted boolean to string fails immediately.
+        retyped = copy.deepcopy(base)
+        retyped["paths"]["/api/v1/release-artifact-storage"]["get"]["responses"]["200"][
+            "content"]["application/json"]["schema"]["properties"]["credentials_configured"]["type"] = "string"
+        self.assertTrue(any("gateway-release-storage-show" in p for p in self._evaluate(retyped, [], exemptions)))
+
+        # Removing the exempted field fails as a stale exemption.
+        stale = copy.deepcopy(base)
+        stale["paths"]["/api/v1/release-artifact-storage"]["get"]["responses"]["200"][
+            "content"]["application/json"]["schema"]["properties"] = {"configured": {"type": "boolean"}}
+        self.assertTrue(any("stale NOT_A_CREDENTIAL_SIGNALS" in p for p in self._evaluate(stale, [], exemptions)))
+
+        # Unresolved $ref fails explicitly.
+        broken_ref = copy.deepcopy(base)
+        broken_ref["paths"]["/api/v1/release-artifact-storage"]["get"]["responses"]["400"] = {
+            "$ref": "#/components/schemas/MissingError"
+        }
+        with self.assertRaisesRegex(AssertionError, "unresolved reference"):
+            self._evaluate(broken_ref, [], exemptions)
+
+
 if __name__ == "__main__":
     unittest.main()
