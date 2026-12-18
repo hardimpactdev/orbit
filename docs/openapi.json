@@ -3699,7 +3699,7 @@
                   "root": {
                     "type": "string",
                     "maxLength": 255,
-                    "description": "Repository-relative web root (`.` allowed for package types). Required for repository types; disallowed for `generic`.",
+                    "description": "Repository-relative web root (`.` allowed for package and monorepo types; at `.` a monorepo's Instances serve no web root). Required for repository types; disallowed for `generic`.",
                     "example": "public"
                   },
                   "node": {
@@ -29293,7 +29293,7 @@
               "string",
               "null"
             ],
-            "description": "Repository-relative web root (`.` allowed for package types), or null for a generic Project."
+            "description": "Repository-relative web root (`.` allowed for package and monorepo types; at `.` a monorepo's Instances serve no web root), or null for a generic Project."
           },
           "node": {
             "type": [
@@ -34529,6 +34529,49 @@
               "null"
             ],
             "description": "Why the Factory merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
+          },
+          "merge_commit_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{40}$",
+            "description": "The commit GitHub's merge of the task's pull request created on the Project's default branch, recorded with the merge; null before the merge, for a merge GitHub did not name it for, and for a task merged before Orbit recorded it."
+          },
+          "deployed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When a verified live release containing `merge_commit_sha` settled: a `gateway.release` for a Project on the Gateway's release repository, otherwise a deploy of the Project's production Instance, or of its default when it has none. Null until then, and again after a rollback took that commit out of service."
+          },
+          "deploy_commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The release commit `deploy_outcome` is about: the verified or failed release, or the release a rollback took out of service."
+          },
+          "deploy_release_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The release `deploy_outcome` is about, as `gateway_release:<id>` or `deployment:<id>`."
+          },
+          "deploy_outcome": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "verified",
+              "failed",
+              "rolled_back",
+              null
+            ],
+            "description": "What became of `merge_commit_sha` in the live release: `verified` (with `deployed_at`), `failed` (a release that brought it failed; `deployed_at` stays null) or `rolled_back` (a rollback took it out of service; `deployed_at` is cleared). A later verified release containing it verifies it again. Null until a release settles, and always for a task without `merge_commit_sha`."
           },
           "evidence": {
             "$ref": "#/components/schemas/TaskEvidence",

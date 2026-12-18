@@ -118,6 +118,14 @@ pub(super) struct Fake {
     pub(super) receipt_refusal: Mutex<Option<Refusal>>,
     /// While set, the next receipt read answers only once it is notified, as a slow node does.
     receipt_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// GitHub's answer to whether `(ancestor, descendant)` holds; a pair not listed cannot be told (`None`).
+    pub(super) ancestry: Mutex<HashMap<(String, String), bool>>,
+    /// How many ancestry lookups reached GitHub.
+    pub(super) ancestry_reads: std::sync::atomic::AtomicUsize,
+    /// The Projects on the Gateway's release repository.
+    pub(super) release_projects: Mutex<Vec<i64>>,
+    /// What `recent_settled_deployments` answers.
+    pub(super) settled_deployments: Mutex<Vec<orbit_extension::DeploymentSettled>>,
 }
 
 /// A task lock the Fake counts while it is held; it does not exclude anyone.
@@ -412,6 +420,35 @@ impl Host for Fake {
         _max_bytes: usize,
     ) -> BoxFuture<'_, HostResult<String>> {
         unreachable!("github_job_log_tail")
+    }
+
+    fn commit_is_ancestor<'a>(
+        &'a self,
+        project: i64,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<bool>>> {
+        self.ancestry_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let answer = self
+            .ancestry
+            .lock()
+            .unwrap()
+            .get(&(ancestor.to_owned(), descendant.to_owned()))
+            .copied();
+        Box::pin(async move { Ok(answer) })
+    }
+
+    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+        let projects = self.release_projects.lock().unwrap().clone();
+        Box::pin(async move { Ok(projects) })
+    }
+
+    fn recent_settled_deployments(
+        &self,
+    ) -> BoxFuture<'_, HostResult<Vec<orbit_extension::DeploymentSettled>>> {
+        let settled = self.settled_deployments.lock().unwrap().clone();
+        Box::pin(async move { Ok(settled) })
     }
 
     fn github_runner_remove<'a>(
@@ -3437,6 +3474,9 @@ mod conflict_tests;
 
 #[path = "retry_tests.rs"]
 mod retry_tests;
+
+#[path = "deploy_tests.rs"]
+mod deploy_tests;
 
 /// A `task:wake` wake whose task instance was replaced after the request was accepted and before its job ran sends
 /// nothing to the node and fails with `tasks.instance_unavailable`; the task keeps no running wake.
