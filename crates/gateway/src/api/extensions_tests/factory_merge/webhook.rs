@@ -61,7 +61,7 @@ async fn signed_delivery(
     )
 }
 
-async fn accepted(s: &TestState, event: &str, payload: &Value, handled: &str) {
+pub(super) async fn accepted(s: &TestState, event: &str, payload: &Value, handled: &str) {
     let (status, body) = deliver(s, event, payload, true).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["data"], json!({"event": event, "handled": handled}));
@@ -748,7 +748,7 @@ async fn factory_webhook_signed_default_branch_push_and_resolve_conflicts_start_
     .await;
 }
 
-const TRUSTED: &str = "Acme/Probe-Project:91;other/project:92";
+pub(super) const TRUSTED: &str = "Acme/Probe-Project:91;other/project:92";
 const REQUEST: &str = "Keep the checkout working when the path contains spaces.";
 
 fn feedback_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
@@ -777,27 +777,47 @@ fn feedback_node_order(kind: &str, params: &Value) -> Result<Value, ActionError>
 
 async fn feedback_task(s: &TestState, github: &MockGitHub) -> (i64, i64) {
     let [(task, instance), ..] = group(s, github, Some(SECRET)).await;
-    let now = Utc::now();
+    build_node_online(s).await;
+    awaiting_feedback(task, instance, 61).await;
+    (task, instance)
+}
+
+/// The three published tasks of [`group`] for pull requests 61 to 63, each awake on the build node and waiting on its
+/// approved published head, so GitHub feedback can start its round.
+pub(super) async fn feedback_group(s: &TestState, github: &MockGitHub) -> [(i64, i64); 3] {
+    let tasks = group(s, github, Some(SECRET)).await;
+    build_node_online(s).await;
+    for (number, &(task, instance)) in (61..).zip(&tasks) {
+        awaiting_feedback(task, instance, number).await;
+    }
+    tasks
+}
+
+async fn build_node_online(s: &TestState) {
     let node = s.bus.agent().unwrap();
     db::record_seal_key(BUILD_NODE, &node.seal_key(BUILD_NODE))
         .await
         .unwrap();
     assert!(
-        crate::presence::test_seen(BUILD_NODE, "0.1.0", now)
+        crate::presence::test_seen(BUILD_NODE, "0.1.0", Utc::now())
             .await
             .unwrap()
     );
+}
+
+async fn awaiting_feedback(task: i64, instance: i64, number: u64) {
+    let now = Utc::now();
     db::conn::reserve(instance, BUILD_NODE, "127.0.0.1", (3800, 3999), now)
         .await
         .unwrap();
-    db::conn::set_environment_id(instance, "factory-feedback", now)
+    db::conn::set_environment_id(instance, &format!("factory-feedback-{number}"), now)
         .await
         .unwrap();
     instances::set_container(
         instance,
-        "instance-fixture",
+        &format!("instance-fixture-{number}"),
         "10.44.0.42",
-        &format!("{BRANCH}-61"),
+        &format!("{BRANCH}-{number}"),
         PENDING,
         now,
     )
@@ -813,7 +833,6 @@ async fn feedback_task(s: &TestState, github: &MockGitHub) -> (i64, i64) {
             "step": {"Approved": HEAD}
         }).to_string())
         .statement().await.unwrap();
-    (task, instance)
 }
 
 fn conversation(number: u64, reviewer: u64, body: &str) -> Value {
@@ -826,7 +845,7 @@ fn conversation(number: u64, reviewer: u64, body: &str) -> Value {
     })
 }
 
-async fn subtasks(s: &TestState, task: i64) -> Vec<Value> {
+pub(super) async fn subtasks(s: &TestState, task: i64) -> Vec<Value> {
     let (status, body) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body["data"]["subtasks"].as_array().unwrap().clone()
@@ -1033,7 +1052,7 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
 }
 
 /// A node that takes the red CI round's implementer turn.
-fn red_ci_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+pub(super) fn red_ci_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {
         rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
         rpc::kind::TASK_TURN => {
@@ -1050,7 +1069,7 @@ fn red_ci_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     }
 }
 
-fn check_run(head: &str, conclusion: &str) -> Value {
+pub(super) fn check_run(head: &str, conclusion: &str) -> Value {
     json!({
         "action": "completed",
         "check_run": {"head_sha": head, "conclusion": conclusion, "pull_requests": [{"number": 61}]}
@@ -1058,7 +1077,7 @@ fn check_run(head: &str, conclusion: &str) -> Value {
 }
 
 /// A published task with `auto_merge` off, so a green check admits nothing to the queue.
-async fn red_ci_task(s: &TestState, github: &MockGitHub) -> i64 {
+pub(super) async fn red_ci_task(s: &TestState, github: &MockGitHub) -> i64 {
     let (task, _) = feedback_task(s, github).await;
     assert_eq!(
         patch_project(s, json!({"auto_merge": "off"})).await.0,

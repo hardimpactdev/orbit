@@ -131,6 +131,46 @@ impl Resources for GatewayResources {
         })
     }
 
+    fn github_job_log_tail(
+        &self,
+        project: i64,
+        repository_id: u64,
+        job: u64,
+        max_bytes: usize,
+    ) -> BoxFuture<'_, HostResult<String>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let repository = projects::get_project_by_id(project)
+                .await
+                .map_err(db_error)?
+                .as_ref()
+                .and_then(crate::github::token::project_repository)
+                .ok_or_else(|| {
+                    Refusal::conflict(
+                        "source.github_app_required",
+                        "The Project has no GitHub App repository.",
+                    )
+                })?;
+            let unavailable = |error: &dyn std::fmt::Display| {
+                Refusal::new(
+                    502,
+                    "github.unavailable",
+                    format!("Could not read the job log: {error}."),
+                )
+            };
+            let id = |value: u64| i64::try_from(value).map_err(|_| unavailable(&"invalid ID"));
+            crate::github::actions::repository_job_log_tail(
+                &self.state.github_api,
+                &repository,
+                id(repository_id)?,
+                id(job)?,
+                max_bytes,
+            )
+            .await
+            .map_err(|error| unavailable(&error))
+        })
+    }
+
     fn github_runner_registration<'a>(
         &'a self,
         repository: &'a str,

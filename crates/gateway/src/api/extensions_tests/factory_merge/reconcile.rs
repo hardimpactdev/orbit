@@ -49,7 +49,7 @@ async fn auto_merge_project(s: &TestState) -> i64 {
     project
 }
 
-async fn tick() {
+pub(super) async fn tick() {
     let factory = crate::extensions::registry().find("factory").unwrap();
     let [_, _, reconcile] = factory.scheduled_work() else {
         panic!("Factory schedules pull request reconciliation third");

@@ -2,11 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use futures::future::BoxFuture;
 use laravel::db::{Query, default_connection};
 use orbit_extension::{
     Host, HostResult, Refusal,
-    task_groups::{ReadyTaskGroup, TaskGroupFinished, TaskGroups},
+    task_groups::{ReadyTaskGroup, TaskGroups},
 };
 use orbit_proto::dependencies::{Ecosystem, Package};
 
@@ -162,19 +161,8 @@ fn draft(ecosystem: &str, commit: &str, findings: &str) -> ReadyTaskGroup {
     }
 }
 
-pub(super) struct Rounds;
-
-impl TaskGroupFinished for Rounds {
-    fn task_group_finished<'a>(
-        &'a self,
-        host: &'a dyn Host,
-        project: i64,
-    ) -> BoxFuture<'a, HostResult<()>> {
-        Box::pin(finish(host, project))
-    }
-}
-
-async fn finish(host: &dyn Host, project: i64) -> HostResult<()> {
+/// Ends the Project's maintenance round once Tasks finished every task of it.
+pub(super) async fn finish(host: &dyn Host, project: i64) -> HostResult<()> {
     let groups = laravel::resolve::<dyn TaskGroups>()
         .await
         .map_err(database_error)?;

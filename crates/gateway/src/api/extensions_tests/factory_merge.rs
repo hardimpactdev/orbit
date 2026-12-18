@@ -1,6 +1,6 @@
 use orbit_gateway_test_support::github::{TEST_KEY, store_app, store_app_with_secret};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -35,6 +35,9 @@ mod conflict;
 #[path = "factory_merge/reconcile.rs"]
 mod reconcile;
 
+#[path = "factory_merge/red_ci.rs"]
+mod red_ci;
+
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PENDING: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -43,7 +46,15 @@ const BRANCH: &str = "task-1-d3b88a7cb0954fe7adfe94c539c4aec2";
 const TOKEN: &str = "ghs_factory_merge";
 const READ_TOKEN: &str = "ghs_factory_read";
 const BASE: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+/// A synthetic merge group commit.
+const GROUP: &str = "ffffffffffffffffffffffffffffffffffffffff";
+const ACTIONS_TOKEN: &str = "ghs_factory_actions";
+/// The first job ID the fixture gives a run with a log.
+const JOB: u64 = 9000;
 const BUILD_NODE: &str = "factory-build";
+
+/// A GitHub Actions run as `(name, status, conclusion)`.
+type ActionsRun = (&'static str, &'static str, Option<&'static str>);
 
 #[derive(Default)]
 struct GitHub {
@@ -54,12 +65,16 @@ struct GitHub {
     /// GitHub refuses each dequeue while set.
     dequeue_fails: bool,
     /// GitHub Actions runs on every head, as `(name, status, conclusion)`, after the fixture's own run.
-    actions: Vec<(&'static str, &'static str, Option<&'static str>)>,
+    actions: Vec<ActionsRun>,
     ci_reads: usize,
     /// The live tip of `main`, when it moved past [`BASE`].
     tip: Option<&'static str>,
     /// Submitted reviews by pull request number.
     reviews: HashMap<u64, Value>,
+    /// GitHub Actions runs on [`BASE`] and [`GROUP`], which have none of [`GitHub::actions`].
+    commits: HashMap<&'static str, Vec<ActionsRun>>,
+    /// Job logs by check name: a run whose name has one reports a job. `Err` is the status GitHub answers instead.
+    logs: BTreeMap<&'static str, Result<String, u16>>,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -103,6 +118,14 @@ fn factory_app_with(
             get(statuses),
         )
         .route("/graphql", post(graphql))
+        .route(
+            "/repositories/1",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(headers[AUTHORIZATION], format!("Bearer {ACTIONS_TOKEN}"));
+                Json(json!({"id": 1, "full_name": "acme/probe-project"}))
+            }),
+        )
+        .route("/repositories/1/actions/jobs/{job}/logs", get(job_log))
         .with_state(github);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -136,6 +159,15 @@ fn token_auth(headers: &HeaderMap) {
 
 async fn mint(headers: HeaderMap, Json(body): Json<Value>) -> Json<Value> {
     app_auth(&headers);
+    if let Some(ids) = body.get("repository_ids") {
+        assert_eq!(ids, &json!([1]));
+        assert_eq!(body["permissions"], json!({"actions": "read"}));
+        return Json(json!({
+            "token": ACTIONS_TOKEN, "permissions": {"actions": "read", "metadata": "read"},
+            "repositories": [{"id": 1}],
+            "expires_at": (Utc::now() + TimeDelta::minutes(55)).to_rfc3339()
+        }));
+    }
     assert_eq!(body["repositories"], json!(["probe-project"]));
     let permissions = &body["permissions"];
     let token = if permissions["contents"] == "read" {
@@ -253,16 +285,31 @@ async fn checks(
     token_auth(&headers);
     let mut github = github.lock().unwrap();
     github.ci_reads += 1;
-    assert!(matches!(sha.as_str(), HEAD | MOVED | PENDING | WRONG_CHECK));
+    let actions = match sha.as_str() {
+        BASE | GROUP => github
+            .commits
+            .get(sha.as_str())
+            .cloned()
+            .unwrap_or_default(),
+        HEAD | MOVED | PENDING | WRONG_CHECK => github.actions.clone(),
+        _ => panic!("unexpected commit {sha}"),
+    };
     let checked = if sha == WRONG_CHECK { HEAD } else { &sha };
     let mut runs = vec![
         json!({"name": "build", "head_sha": checked, "status": "completed", "conclusion": "success"}),
     ];
-    runs.extend(github.actions.iter().map(|(name, status, conclusion)| {
-        json!({
+    runs.extend(actions.iter().map(|(name, status, conclusion)| {
+        let mut run = json!({
             "name": name, "head_sha": checked, "status": status, "conclusion": conclusion,
             "app": {"id": 15368, "slug": "github-actions"}
-        })
+        });
+        if let Some(job) = job_id(&github, name) {
+            run["id"] = json!(job);
+            run["details_url"] = json!(format!(
+                "https://github.com/acme/probe-project/actions/runs/7/job/{job}"
+            ));
+        }
+        run
     }));
     Json(json!({"total_count": runs.len(), "check_runs": runs}))
 }
@@ -273,10 +320,15 @@ async fn statuses(
     headers: HeaderMap,
 ) -> Json<Value> {
     token_auth(&headers);
-    assert!(matches!(sha.as_str(), HEAD | MOVED | PENDING | WRONG_CHECK));
+    assert!(matches!(
+        sha.as_str(),
+        HEAD | MOVED | PENDING | WRONG_CHECK | BASE | GROUP
+    ));
     let mut github = github.lock().unwrap();
     github.ci_reads += 1;
-    let status = if github.failing_ci {
+    let status = if matches!(sha.as_str(), BASE | GROUP) {
+        "success"
+    } else if github.failing_ci {
         "failure"
     } else if sha == PENDING || (sha == MOVED && !github.moved_green) {
         "pending"
@@ -286,6 +338,32 @@ async fn statuses(
     Json(json!({"sha": sha, "total_count": 1, "statuses": [
         {"context": "test", "state": status}
     ]}))
+}
+
+/// The job the fixture's run named `name` reports, when it has a log.
+fn job_id(github: &GitHub, name: &str) -> Option<u64> {
+    let index = github.logs.keys().position(|logged| *logged == name)?;
+    Some(JOB + u64::try_from(index).unwrap())
+}
+
+async fn job_log(
+    State(github): State<MockGitHub>,
+    Path(job): Path<u64>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    assert_eq!(headers[AUTHORIZATION], format!("Bearer {ACTIONS_TOKEN}"));
+    let github = github.lock().unwrap();
+    let index = usize::try_from(job - JOB).unwrap();
+    match github.logs.values().nth(index).cloned() {
+        Some(Ok(log)) => log.into_response(),
+        Some(Err(status)) => (
+            axum::http::StatusCode::from_u16(status).unwrap(),
+            Json(json!({"message": "unavailable"})),
+        )
+            .into_response(),
+        None => panic!("unexpected job {job}"),
+    }
 }
 
 async fn graphql(
