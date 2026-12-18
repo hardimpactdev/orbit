@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use crate::{Caller, McpConfig, links::thread_link};
+use crate::{Caller, McpConfig, filings::FilingIndex, links::thread_link};
 
 pub(crate) const LIVE_RUN_STATUSES: [&str; 5] =
     ["preparing", "queued", "starting", "running", "waiting"];
@@ -104,8 +104,16 @@ fn background_work(tasks: &Value) -> Value {
     )
 }
 
-/// `OrchestratorMcpThreadListItem` from a shell row.
-pub(crate) fn list_item(config: &McpConfig, caller: &Caller, shell: &Value, now: &str) -> Value {
+/// `OrchestratorMcpThreadListItem` from a shell row. `orbitProject` comes from the Hub's
+/// filings (`crate::filings`), never from the row's local metadata: without an index (the Hub
+/// did not answer) it is left out.
+pub(crate) fn list_item(
+    config: &McpConfig,
+    caller: &Caller,
+    shell: &Value,
+    now: &str,
+    filings: Option<&FilingIndex>,
+) -> Value {
     let id = shell["id"].as_str().unwrap_or_default();
     let title = shell["title"].as_str().unwrap_or_default();
     let (settled, settled_at) = settled(shell);
@@ -137,8 +145,8 @@ pub(crate) fn list_item(config: &McpConfig, caller: &Caller, shell: &Value, now:
         "createdAt": shell["createdAt"],
         "updatedAt": shell["updatedAt"],
     });
-    if shell["orbitProject"].is_object() {
-        item["orbitProject"] = shell["orbitProject"].clone();
+    if let Some(project) = filings.and_then(|index| index.project(id)) {
+        item["orbitProject"] = project.clone();
     }
     insert_pull_requests(&mut item, &shell["pullRequests"], true);
     item
@@ -170,13 +178,15 @@ struct ThreadDetailSummary<'a> {
     pending_request_count: usize,
 }
 
-/// `OrchestratorMcpThreadDetail` from a projection.
+/// `OrchestratorMcpThreadDetail` from a projection. `orbitProject` comes from `filings`, as in
+/// [`list_item`].
 pub(crate) fn thread_detail(
     config: &McpConfig,
     caller: &Caller,
     projection: &Value,
     now: &str,
     page: Page,
+    filings: Option<&FilingIndex>,
 ) -> Value {
     let pending = projection["runtimeRequests"]
         .as_array()
@@ -197,6 +207,7 @@ pub(crate) fn thread_detail(
         },
         now,
         page,
+        filings,
     )
 }
 
@@ -207,6 +218,7 @@ pub(crate) fn thread_detail_from_read(
     read: &conn_engine::ThreadReadPage,
     now: &str,
     page: Page,
+    filings: Option<&FilingIndex>,
 ) -> Value {
     let updated_at = Value::String(read.updated_at.clone());
     let mut detail = thread_detail_with(
@@ -223,6 +235,7 @@ pub(crate) fn thread_detail_from_read(
         },
         now,
         page,
+        filings,
     );
     detail["pendingRequests"] = Value::Array(read.pending_requests.clone());
     detail["blockedOnThreadWait"] = json!(read.blocked_on_thread_wait);
@@ -236,6 +249,7 @@ fn thread_detail_with(
     summary: ThreadDetailSummary<'_>,
     now: &str,
     page: Page,
+    filings: Option<&FilingIndex>,
 ) -> Value {
     let thread = summary.thread;
     let id = thread["id"].as_str().unwrap_or_default();
@@ -281,8 +295,8 @@ fn thread_detail_with(
         "createdAt": thread["createdAt"],
         "updatedAt": summary.updated_at,
     });
-    if thread["orbitProject"].is_object() {
-        detail["orbitProject"] = thread["orbitProject"].clone();
+    if let Some(project) = filings.and_then(|index| index.project(id)) {
+        detail["orbitProject"] = project.clone();
     }
     insert_pull_requests(&mut detail, &thread["pullRequests"], page == Page::First);
     detail
@@ -898,5 +912,122 @@ mod tests {
             timeline_item_within(&small, &[], 500, 0, 2_000),
             timeline_item(&small, &[], 500, 0)
         );
+    }
+
+    mod filings {
+        //! `orbitProject` in thread lists and reads comes from the Hub's filings only.
+
+        use serde_json::json;
+
+        use crate::{
+            FilingError, OrbitProject, ThreadFiling,
+            filings::FilingIndex,
+            tests::{Client, client, fixture, launch_as_swamp},
+        };
+
+        fn index(thread: &str, id: i64, slug: &str) -> FilingIndex {
+            FilingIndex::new(vec![ThreadFiling {
+                thread_id: thread.into(),
+                project: OrbitProject {
+                    id,
+                    slug: slug.into(),
+                },
+            }])
+        }
+
+        /// A stale local `orbitProject` on the row is never shown: only the index decides, and
+        /// without one (the Hub did not answer) the field is left out.
+        #[tokio::test(flavor = "current_thread")]
+        async fn projection_reads_the_index_never_the_local_value() {
+            let f = fixture("view-filings-projection");
+            let config = &f.service.config;
+            let caller = client(true);
+            let stale = json!({"id": 1, "slug": "stale"});
+            let shell = json!({"id": "t1", "title": "T", "orbitProject": stale});
+            let now = "2026-01-01T00:00:00.000Z";
+            let filed = index("t1", 84, "nick");
+            let other = index("t2", 84, "nick");
+            let item = |filings| super::super::list_item(config, &caller, &shell, now, filings);
+            assert_eq!(
+                item(Some(&filed))["orbitProject"],
+                json!({"id": 84, "slug": "nick"})
+            );
+            assert!(item(Some(&other)).get("orbitProject").is_none());
+            assert!(item(None).get("orbitProject").is_none());
+            let projection = json!({"thread": {"id": "t1", "title": "T", "orbitProject": stale}});
+            let detail = |filings| {
+                super::super::thread_detail(
+                    config,
+                    &caller,
+                    &projection,
+                    now,
+                    super::super::Page::First,
+                    filings,
+                )
+            };
+            assert_eq!(
+                detail(Some(&filed))["orbitProject"],
+                json!({"id": 84, "slug": "nick"})
+            );
+            assert!(detail(Some(&other)).get("orbitProject").is_none());
+            assert!(detail(None).get("orbitProject").is_none());
+        }
+
+        /// One `conn_thread_list` asks the Hub once for the whole environment, however many
+        /// threads it lists; a read asks once too. A renamed project shows its current slug.
+        /// When the Hub is down both omit `orbitProject` and still answer.
+        #[tokio::test(flavor = "current_thread")]
+        async fn one_hub_read_per_list_and_omitted_on_outage() {
+            let f = fixture("view-filings-list");
+            let mut swamp = Client::open(&f.service, client(true)).await;
+            let mut threads = Vec::new();
+            for title in ["A", "B", "C"] {
+                threads.push(
+                    launch_as_swamp(&mut swamp, title, "hang", "full-access", "default").await,
+                );
+            }
+            for thread in &threads {
+                swamp
+                    .ok(
+                        "conn_thread_organize",
+                        json!({"threadId": thread, "action": "file_project",
+                               "orbitProject": {"id": 85, "slug": "mini"}}),
+                    )
+                    .await;
+            }
+            f.filings.rename(85, "mini-renamed");
+            let before = f.filings.calls().len();
+            let list = swamp
+                .ok("conn_thread_list", json!({"allProjects": true}))
+                .await;
+            let gets: Vec<_> = f.filings.calls()[before..].to_vec();
+            assert_eq!(gets, [("GET", "env-test".to_owned(), None)]);
+            let rows = list["threads"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            for row in rows {
+                assert_eq!(
+                    row["orbitProject"],
+                    json!({"id": 85, "slug": "mini-renamed"})
+                );
+            }
+            let before = f.filings.calls().len();
+            let read = swamp
+                .ok("conn_thread_read", json!({"threadId": threads[0]}))
+                .await;
+            assert_eq!(read["thread"]["orbitProject"]["slug"], "mini-renamed");
+            assert_eq!(f.filings.calls().len(), before + 1);
+
+            f.filings.fail(Some(FilingError::Unavailable));
+            let list = swamp
+                .ok("conn_thread_list", json!({"allProjects": true}))
+                .await;
+            let rows = list["threads"].as_array().unwrap();
+            assert_eq!(rows.len(), 3);
+            assert!(rows.iter().all(|row| row.get("orbitProject").is_none()));
+            let read = swamp
+                .ok("conn_thread_read", json!({"threadId": threads[0]}))
+                .await;
+            assert!(read["thread"].get("orbitProject").is_none());
+        }
     }
 }

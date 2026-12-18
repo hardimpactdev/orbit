@@ -56,6 +56,7 @@ fn with_host(base: Fixture, state: &'static str) -> Fixture {
         settings: None,
         pull_requests: Some(host(state)),
         clone_repository: None,
+        thread_filings: None,
         engine: config.engine.clone(),
         environment_id: config.environment_id.clone(),
         label: config.label.clone(),
@@ -67,6 +68,7 @@ fn with_host(base: Fixture, state: &'static str) -> Fixture {
     });
     let dir = base.dir.clone();
     let sqlite = base.sqlite.clone();
+    let filings = base.filings.clone();
     std::mem::forget(base);
     Fixture {
         service,
@@ -77,6 +79,7 @@ fn with_host(base: Fixture, state: &'static str) -> Fixture {
         test_logins: None,
         annotations: None,
         sqlite,
+        filings,
     }
 }
 

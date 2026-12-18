@@ -443,7 +443,7 @@ class RealTree(unittest.TestCase):
         self.assertEqual(problems, [])
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
-                          k["allowlist_arms"]), (51, 47, 4, 2, 0, 37))
+                          k["allowlist_arms"]), (54, 50, 4, 2, 0, 37))
         self.assertEqual(k["unserved"], {"retirement-candidate": 1, "deferred": 2, "repair": 0, "test-only": 1})
         self.assertEqual(k["unserved_historical_gap"], 1)
         self.assertIsNone(k["non_calls"].get("inactive"))
@@ -457,7 +457,7 @@ class RealTree(unittest.TestCase):
         self.assertTrue(all(ops[i]["use"]["in_tree"] == "shipped" for i in armed))
         self.assertEqual(sorted(i for i, o in ops.items() if o["use"]["in_tree"] == "declared"),
                          ["conn-environment-unregister", "operation-cancel"])
-        self.assertEqual(k["no_in_tree_client_ids"], 281)
+        self.assertEqual(k["no_in_tree_client_ids"], 278)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":

@@ -445,6 +445,24 @@ pub async fn serve_with_instances(
             }
         }
     };
+    // Thread filings live in the Orbit Hub. An inert copy must not file as the original.
+    let thread_filings: Option<Arc<dyn conn_mcp::ThreadFilings>> = if inert {
+        None
+    } else {
+        let dir = state_dir.clone();
+        let registered = crate::thread_push::registered_by(environment.auth.clone());
+        match tokio::task::spawn_blocking(move || {
+            crate::thread_filings::HubFilings::for_server(&dir, registered)
+        })
+        .await
+        {
+            Ok(filings) => Some(Arc::new(filings)),
+            Err(error) => {
+                eprintln!("conn-server: thread filings reach no Orbit Hub: {error}");
+                None
+            }
+        }
+    };
     let shutdown = crate::session::Shutdown::new();
     let mut deps = Deps {
         features,
@@ -464,6 +482,7 @@ pub async fn serve_with_instances(
         peers: (!inert).then(|| {
             crate::peers::PeerLinks::with_orbit(environment.clone(), engine.clone(), orbit)
         }),
+        thread_filings,
         provider_status: crate::methods::provider::ProviderStatus::with_notifier(status_notifier),
         laravel_app: Some(laravel_app.clone()),
         shutdown: Some(shutdown.clone()),
