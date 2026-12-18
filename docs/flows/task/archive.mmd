@@ -1,0 +1,58 @@
+sequenceDiagram
+  %% command: task:archive
+  %% scope: an explicit request to archive one ended task. Orbit never archives a task by itself: completion, cancellation and a merged pull request leave its conversation history in place
+  %% internal: Station's redacted conversation exports reach the Gateway on their own path; this chart shows only how an archived task refuses them
+  %% not built yet: the whole operation, its HTTP route, MCP tool and the database guard against late exports
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane S icon=server pill=instance tone=amber
+  %% lane G icon=gateway pill=intent tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools · Hub
+  participant S as Station<br/>redacted conversation exports
+  participant G as Gateway<br/>tasks extension
+  participant D as Database<br/>task records · temporary history
+  C->>G: task:archive<br/>POST /api/v1/tasks/{task}/archive
+  %%> Request:
+  %%> - `POST /api/v1/tasks/{task}/archive` with no body
+  %%> - MCP: `tools/call` `task-archive` with `{ "task": <id> }`
+  Note over G: Authenticate and check the task<br/>switch · task lock · top-level · ended
+  %%> Checks:
+  %%> - WireGuard peer identity and Gateway access (`403`), the `tasks` switch (`409 extension.disabled`), a valid task ID (`422 validation_failed`)
+  %%> - no other start, cancel, complete, publication, merge step or correction request holds the task (`409 extension.busy`)
+  %%> - the task exists (`404 not_found`) and is a top-level task (`409 tasks.subtask_lifecycle`): a subtask's history is archived with its task
+  %%> - the task is `completed`, `failed` or `cancelled` (`409 tasks.not_archivable`): an active task keeps its history
+  alt refused
+    G--xC: Error reply<br/>403 · 404 · 409 · 422
+  else already archived
+    G-->>C: 200 OK<br/>the archived task · archived_at unchanged
+    %%> Result:
+    %%> - repeating `task:archive` returns the original result: `archived_at` keeps its first value, nothing is deleted again and no event is sent
+  else admitted
+    G->>D: Archive and purge in one transaction<br/>archived_at · delete all history content
+    %%> What it does:
+    %%> - records `archived_at` on the task
+    %%> - deletes the message content and tool activity of every recorded conversation of the task: every agent, every subtask, every attempt including correction and conflict rounds, and every child thread captured under them
+    %%> - keeps the task record, each agent's and conversation's metadata, numeric usage and costs, line diffs, delivery and review receipts, findings, Gateway checks, the pull request and the retained revision
+    %%> - the deletion is permanent and cannot be undone
+    alt the transaction fails
+      D--xG: Rolled back
+      G--xC: Error reply<br/>500
+      %%> Errors:
+      %%> - nothing changes: the task is not archived and its history stays whole; repeat `task:archive` to retry
+    else committed
+      D-->>G: Archived
+      G-)C: task.updated live event<br/>task ID only · no conversation text
+      %%> What it does:
+      %%> - one event, sent only after the commit
+      G-->>C: 200 OK<br/>the archived task · archived_at
+    end
+  end
+  opt an export arrives for an archived task
+    S->>G: Store a redacted conversation export
+    G->>D: Insert the export<br/>refused in the database when archived_at is set
+    %%> What it does:
+    %%> - the database itself refuses the write once the task is archived, inside the write's own transaction, so an export racing the archive either lands first and is deleted with the rest, or is refused
+    D--xG: Refused
+    G--xS: Refused<br/>the task is archived
+  end
