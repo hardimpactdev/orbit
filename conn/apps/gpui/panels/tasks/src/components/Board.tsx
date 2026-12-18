@@ -11,6 +11,7 @@ import {
   tasksBoardLanes,
 } from "@/lib/board";
 import { INSIGHTS, INSIGHT_PERIODS, periodMenuLabel } from "@/lib/insights";
+import { taskCardBlocker } from "@/lib/hub";
 import type {
   BoardSettings,
   InsightId,
@@ -309,6 +310,7 @@ function TaskCard({
   onOpenPullRequest: (url: string) => void;
 }) {
   const detail = taskCardDetail(task);
+  const blocker = taskCardBlocker(task);
   const time = taskCardTimeLabel(task, nowMs);
   const monogram = taskProjectMonogram(task.project);
   const status = taskDisplayStatus(task);
@@ -340,6 +342,16 @@ function TaskCard({
           </span>
         </div>
         <div className="w-full text-[14px] leading-[20px] text-foreground [overflow-wrap:anywhere]">{task.title}</div>
+        {blocker ? (
+          <div
+            data-card-blocker=""
+            title={blocker}
+            className="w-full truncate text-[12px] leading-[16px]"
+            style={{ color: "color-mix(in srgb, var(--foreground) 75%, transparent)" }}
+          >
+            {blocker}
+          </div>
+        ) : null}
         {hasFooter ? (
           <div className="flex w-full items-center gap-[8px] text-[12px] leading-[16px] text-muted-foreground">
             <span className="min-w-0 flex-1 truncate">{detail}</span>
