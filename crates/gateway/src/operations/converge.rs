@@ -460,6 +460,7 @@ async fn prepare(
             .await
             .map_err(db_err)?,
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
+        agent_roles: state.node_states.known_roles(&target.node),
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
     let heartbeat = state.presence.online_heartbeat(&target.node);
@@ -556,6 +557,7 @@ async fn apply(
             work.fleet_root_ca.as_deref(),
         )
         .await?;
+        attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
         if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
             params["nats"] = broker;
         }
@@ -711,6 +713,24 @@ pub(crate) async fn role_params(
         }
     }
     Ok(params)
+}
+
+/// The `dns` role owner moves port 53 to `orbit-dns.service` once it holds a verified build, so a converge that sends
+/// `dns` carries the `orbit-dns` pin. Without one the payload carries no `dns` and the node keeps the private DNS it
+/// serves: a missing pin never fails converge.
+async fn attach_dns_pin(params: &mut Value, roles: &[String], node: &str, github_api: &str) {
+    if !roles.iter().any(|r| r == "dns") {
+        return;
+    }
+    match db::get_node(node).await {
+        Ok(Some(n)) if n.agent && n.platform == "linux" => {}
+        _ => return,
+    }
+    match crate::gateway_release::agent_assets::dns_pin(github_api, node).await {
+        Ok(Some(pin)) => params["dns"] = json!(pin),
+        Ok(None) => {}
+        Err(err) => tracing::warn!(%node, "dns converge carries no orbit-dns pin: {err}"),
+    }
 }
 
 /// The broker config ([`orbit_proto::nats::BrokerConfig`]) for a converge of `roles` on `node` that includes `nats`,

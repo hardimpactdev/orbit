@@ -223,7 +223,7 @@ class PreviewRules(unittest.TestCase):
         with synthetic() as (repo, _, _manifest, _ids):
             every, mapped = rp.package_roles(repo, "HEAD")
         self.assertEqual(mapped["caddy"], CADDY_ROLES)
-        self.assertEqual(every, ["app-dev", "app-prod", "database", "gateway", "ingress", "nats", "vpn", "websocket"])
+        self.assertEqual(every, ["app-dev", "app-prod", "database", "dns", "gateway", "ingress", "nats", "vpn", "websocket"])
 
 
 def setting(path, value):

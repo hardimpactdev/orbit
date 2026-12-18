@@ -13,13 +13,20 @@
 //! The zone and its listen address live in `<state>/vpn/dns.json`, so the agent serves again after a restart. A zone is
 //! validated before it is saved, and the saved one again when the agent starts: an invalid saved zone is left on disk
 //! and not served, and the listener stays down until the Gateway applies a valid one.
+//!
+//! Port 53 moves to the standalone `orbit-dns.service`, which answers from the same file. [`Dns::stop_for_handover`]
+//! releases the sockets and leaves the file in place; while handed over, [`Dns::apply`] still saves each zone (the
+//! service reloads it) and never binds. [`Dns::resume_after_handover`] serves in-process again, for a rollback.
 
 use std::{
     fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
-    sync::{Arc, Mutex, RwLock},
-    time::Duration,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use hickory_server::{
@@ -54,13 +61,14 @@ pub struct Dns {
     runtime: Option<Handle>,
     zone: Arc<RwLock<Arc<Zone>>>,
     serving: Mutex<Option<Serving>>,
+    /// Port 53 belongs to `orbit-dns.service`: zones are saved and never bound here.
+    handed_over: AtomicBool,
 }
 
 /// Where the server listens and the task that serves there.
 struct Serving {
     listen: IpAddr,
     /// The port UDP and TCP are bound to: the server's own port, or the one the kernel picked for port 0.
-    #[cfg(test)]
     port: u16,
     task: JoinHandle<()>,
 }
@@ -71,12 +79,26 @@ pub const PORT: u16 = 53;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(2);
 const FALLBACK: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)];
 const RESOLV_CONF: &str = "/run/systemd/resolve/resolv.conf";
+/// How long [`Dns::stop_for_handover`] waits for the listener's sockets to close.
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Dns {
     /// A server that listens on `port` once a zone is applied, and serves the saved zone right away when it is valid.
     pub fn start(runtime: Handle, state: &str, port: u16) -> Self {
+        Self::start_with(runtime, state, port, false)
+    }
+
+    /// [`Dns::start`], or with `handed_over` a server that loads the saved zone and leaves port 53 to
+    /// `orbit-dns.service`, which already serves it.
+    pub fn start_with(runtime: Handle, state: &str, port: u16, handed_over: bool) -> Self {
         let dns = Self::new(Some(runtime), state, port);
+        dns.handed_over.store(handed_over, Ordering::SeqCst);
         match dns.saved() {
+            Ok(Some(_)) if handed_over => {
+                tracing::info!(
+                    "private DNS served by orbit-dns.service: the agent does not listen"
+                );
+            }
             Ok(Some(published)) => {
                 *dns.zone.write().expect("zone lock") = Arc::new(published.zone);
                 match dns.listen(published.listen) {
@@ -107,7 +129,78 @@ impl Dns {
             runtime,
             zone: Arc::default(),
             serving: Mutex::new(None),
+            handed_over: AtomicBool::new(false),
         }
+    }
+
+    /// Whether port 53 is left to `orbit-dns.service`.
+    pub fn is_handed_over(&self) -> bool {
+        self.handed_over.load(Ordering::SeqCst)
+    }
+
+    /// Stops the in-process listener and waits until its UDP and TCP sockets are closed, so `orbit-dns.service` can
+    /// bind the port. The saved zone in `<state>/vpn/dns.json` stays, for the service to answer from; later
+    /// [`Dns::apply`] calls keep saving zones without binding. Unlike [`Dns::withdraw`], nothing is deleted.
+    ///
+    /// # Errors
+    ///
+    /// `vpn.dns_release_failed` when the port is still held after the wait; the server stays handed over and the
+    /// caller resumes it ([`Dns::resume_after_handover`]).
+    pub fn stop_for_handover(&self) -> Result<(), String> {
+        self.handed_over.store(true, Ordering::SeqCst);
+        let Some(serving) = self.serving.lock().expect("serving lock").take() else {
+            return Ok(());
+        };
+        serving.task.abort();
+        let socket = SocketAddr::new(serving.listen, serving.port);
+        let deadline = Instant::now() + RELEASE_TIMEOUT;
+        loop {
+            let held = if serving.task.is_finished() {
+                released(socket).err().map(|e| e.to_string())
+            } else {
+                Some("listener still running".into())
+            };
+            match held {
+                None => return Ok(()),
+                Some(why) if Instant::now() >= deadline => {
+                    return Err(format!("vpn.dns_release_failed: {socket}: {why}"));
+                }
+                Some(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    /// Serves in-process again after [`Dns::stop_for_handover`]: loads the saved zone and listens on its address. With
+    /// no saved zone the server waits for the Gateway's next one, as at startup.
+    ///
+    /// # Errors
+    ///
+    /// The saved zone is unreadable or invalid, or the port cannot be bound.
+    pub fn resume_after_handover(&self) -> Result<(), String> {
+        self.handed_over.store(false, Ordering::SeqCst);
+        let Some(published) = self.saved()? else {
+            return Ok(());
+        };
+        *self.zone.write().expect("zone lock") = Arc::new(published.zone);
+        self.listen(published.listen)
+    }
+
+    /// Whether the in-process listener is up.
+    pub fn is_listening(&self) -> bool {
+        self.serving
+            .lock()
+            .expect("serving lock")
+            .as_ref()
+            .is_some_and(|serving| !serving.task.is_finished())
+    }
+
+    /// The saved listen address and zone (`<state>/vpn/dns.json`), validated.
+    ///
+    /// # Errors
+    ///
+    /// The file is unreadable or holds an invalid zone.
+    pub fn saved_zone(&self) -> Result<Option<Published>, String> {
+        self.saved()
     }
 
     /// The port the server listens on, while it listens.
@@ -137,7 +230,8 @@ impl Dns {
     }
 
     /// `vpn.converge`'s DNS part: saves the zone, answers from it at once, and listens on `listen`. An invalid zone is
-    /// refused before anything changes: the saved file and the zone being served stay as they were.
+    /// refused before anything changes: the saved file and the zone being served stay as they were. While handed over
+    /// the zone is saved for `orbit-dns.service` and nothing is bound.
     pub fn apply(&self, published: Published) -> Result<Value, String> {
         published.zone.validate()?;
         let bytes = serde_json::to_vec(&published).map_err(|e| e.to_string())?;
@@ -184,6 +278,9 @@ impl Dns {
         let Some(runtime) = &self.runtime else {
             return Ok(());
         };
+        if self.is_handed_over() {
+            return Ok(());
+        }
         let mut serving = self.serving.lock().expect("serving lock");
         if let Some(current) = serving.as_ref()
             && current.listen == address
@@ -197,7 +294,6 @@ impl Dns {
         let socket = SocketAddr::new(address, self.port);
         let (udp, tcp) =
             bind(socket).map_err(|e| format!("vpn.dns_listen_failed: {socket}: {e}"))?;
-        #[cfg(test)]
         let port = udp
             .local_addr()
             .map_err(|e| format!("vpn.dns_listen_failed: {e}"))?
@@ -221,7 +317,6 @@ impl Dns {
         });
         *serving = Some(Serving {
             listen: address,
-            #[cfg(test)]
             port,
             task,
         });
@@ -255,6 +350,104 @@ fn bind(address: SocketAddr) -> std::io::Result<(std::net::UdpSocket, std::net::
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Whether nothing holds `address` any more: a UDP socket binds there without `SO_REUSEADDR`, and a TCP socket with it
+/// (which a listener still refuses, while connections the old server closed in `TIME_WAIT` do not).
+fn released(address: SocketAddr) -> std::io::Result<()> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType, bind, socket_with, sockopt};
+    let family = match address {
+        SocketAddr::V4(_) => AddressFamily::INET,
+        SocketAddr::V6(_) => AddressFamily::INET6,
+    };
+    for (kind, reuse) in [(SocketType::DGRAM, false), (SocketType::STREAM, true)] {
+        let fd = socket_with(family, kind, SocketFlags::CLOEXEC, None)?;
+        match address {
+            SocketAddr::V4(_) => sockopt::set_ip_freebind(&fd, true)?,
+            SocketAddr::V6(_) => sockopt::set_ipv6_freebind(&fd, true)?,
+        }
+        sockopt::set_socket_reuseaddr(&fd, reuse)?;
+        bind(&fd, &address)?;
+    }
+    Ok(())
+}
+
+/// Asks the server at `address` for a name of `zone` over UDP and then TCP, and accepts only an authoritative answer
+/// from it: proof that a server answering this zone owns the port. A zone with no names accepts any reply.
+///
+/// # Errors
+///
+/// Which transport got no answer, or a wrong one.
+pub fn probe(address: SocketAddr, zone: &Zone, timeout: Duration) -> Result<(), String> {
+    use hickory_server::proto::{
+        op::{MessageType, OpCode, Query},
+        rr::Name,
+    };
+    let name = zone
+        .records
+        .keys()
+        .chain(zone.suffixes.keys())
+        .next()
+        .cloned();
+    let expect_authority = name.is_some();
+    let name = name.unwrap_or_else(|| "orbit-dns-probe.invalid".into());
+    let fqdn = Name::from_ascii(format!("{}.", name.trim_end_matches('.')))
+        .map_err(|e| format!("dns.probe: {name}: {e}"))?;
+    // Any id the reply must echo; the probe asks one question and waits for its answer only.
+    let id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x4f44, |d| (d.subsec_nanos() >> 8) as u16);
+    let mut query = Message::new(id, MessageType::Query, OpCode::Query);
+    query.add_query(Query::query(fqdn, RecordType::A));
+    let bytes = query.to_vec().map_err(|e| format!("dns.probe: {e}"))?;
+    let check = |transport: &str, reply: std::io::Result<Vec<u8>>| -> Result<(), String> {
+        let reply = reply.map_err(|e| format!("dns.probe_{transport}: {address}: {e}"))?;
+        let reply = Message::from_vec(&reply)
+            .map_err(|e| format!("dns.probe_{transport}: {address}: {e}"))?;
+        if reply.metadata.id != id || reply.metadata.message_type != MessageType::Response {
+            return Err(format!(
+                "dns.probe_{transport}: {address}: not a reply to the probe"
+            ));
+        }
+        if expect_authority && !reply.metadata.authoritative {
+            return Err(format!(
+                "dns.probe_{transport}: {address}: {name} not answered from the zone"
+            ));
+        }
+        Ok(())
+    };
+    check("udp", probe_udp(address, &bytes, timeout))?;
+    check("tcp", probe_tcp(address, &bytes, timeout))
+}
+
+fn probe_udp(address: SocketAddr, query: &[u8], timeout: Duration) -> std::io::Result<Vec<u8>> {
+    let local: SocketAddr = match address {
+        SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+        SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+    };
+    let socket = std::net::UdpSocket::bind(local)?;
+    socket.set_read_timeout(Some(timeout))?;
+    socket.connect(address)?;
+    socket.send(query)?;
+    let mut buffer = vec![0u8; 65_535];
+    let read = socket.recv(&mut buffer)?;
+    buffer.truncate(read);
+    Ok(buffer)
+}
+
+fn probe_tcp(address: SocketAddr, query: &[u8], timeout: Duration) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Write};
+    let mut stream = std::net::TcpStream::connect_timeout(&address, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    let length = u16::try_from(query.len()).map_err(std::io::Error::other)?;
+    stream.write_all(&length.to_be_bytes())?;
+    stream.write_all(query)?;
+    let mut length = [0u8; 2];
+    stream.read_exact(&mut length)?;
+    let mut buffer = vec![0u8; usize::from(u16::from_be_bytes(length))];
+    stream.read_exact(&mut buffer)?;
+    Ok(buffer)
 }
 
 /// One bound socket on `address`: a listening TCP socket, or a UDP socket.

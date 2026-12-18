@@ -529,11 +529,19 @@ async fn serve() -> anyhow::Result<()> {
         enable,
         registry_ready,
     ));
-    // The vpn node's private DNS; it serves the saved zone again after a restart.
-    let dns = orbit_agent_vpn::dns::Dns::start(
+    // The vpn node's private DNS; it serves the saved zone again after a restart, unless the dns role's
+    // `<prefix>-dns.service` is active and owns port 53. Then the agent only saves the zones it receives.
+    let dns_owned = {
+        let prefix = config.roles.prefix.clone();
+        tokio::task::spawn_blocking(move || executor::roles::dns::service_owns_port(&prefix))
+            .await
+            .unwrap_or(false)
+    };
+    let dns = executor::roles::dns::start_in_process(
         tokio::runtime::Handle::current(),
         &config.roles.state,
         orbit_agent_vpn::dns::PORT,
+        || dns_owned,
     );
     // Ended Schedule runs, as each Instance container reports them, for the Gateway's run records. The socket is made
     // anew at every start, which tells each container's reporter to send what it still holds.
