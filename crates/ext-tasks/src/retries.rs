@@ -618,10 +618,6 @@ async fn exhausted(task: &Row, retry: &Retry) -> HostResult<()> {
     tracing::warn!(task = task.id, kind = %retry.kind, "Automatic task retries are exhausted");
     tasks::transaction(async {
         delete(task.id, retry.kind).await?;
-        // A wake still waiting for a node task slot goes too: its release must not start a new budget.
-        if retry.kind == RetryKind::Wake {
-            store::clear_wake(task.id).await?;
-        }
         store::flag(task.id, reason, Some(&message), Utc::now()).await?;
         workflow::changed(task.id).await
     })
