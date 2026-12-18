@@ -1314,6 +1314,49 @@ class CargoAuditStep(unittest.TestCase):
         self.assertEqual(self.script.count("RUSTSEC-"), 1)
 
 
+class RetriedCheckouts(unittest.TestCase):
+    """A hung checkout attempt must fail on its own step timeout so the next attempt runs, rather
+    than consuming the job's timeout and cancelling the job before any retry fires."""
+
+    JOBS = ("plan", "verdict", "required")
+    GITHUB_DEFAULT_JOB_TIMEOUT = 360
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+        cls.jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+
+    def attempts(self, job):
+        return [step for step in self.jobs[job]["steps"]
+                if str(step.get("name", "")).startswith("Checkout (attempt")]
+
+    def test_every_retried_checkout_attempt_times_out_before_its_job(self):
+        retried = [job for job, spec in self.jobs.items()
+                   if any(str(step.get("name", "")).startswith("Checkout (attempt")
+                          for step in spec.get("steps", []))]
+        self.assertEqual(sorted(retried), sorted(self.JOBS))
+        for job in self.JOBS:
+            job_timeout = self.jobs[job].get("timeout-minutes", self.GITHUB_DEFAULT_JOB_TIMEOUT)
+            attempts = self.attempts(job)
+            self.assertEqual([step["name"] for step in attempts],
+                             [f"Checkout (attempt {n})" for n in (1, 2, 3)], job)
+            for step in attempts:
+                with self.subTest(job=job, step=step["name"]):
+                    self.assertEqual(step.get("timeout-minutes"), 2)
+                    self.assertLess(step["timeout-minutes"], job_timeout)
+            sleeps = sum(int(step["run"].split()[1]) for step in self.jobs[job]["steps"]
+                         if str(step.get("name", "")).startswith("Wait before checkout attempt"))
+            self.assertEqual(sleeps, 90, job)
+            worst_case = sum(step["timeout-minutes"] for step in attempts) + sleeps / 60
+            self.assertLess(worst_case, job_timeout, f"{job}: all three attempts fit the job")
+
+    def test_gate_jobs_allow_ten_minutes(self):
+        for job in self.JOBS:
+            with self.subTest(job=job):
+                self.assertGreaterEqual(
+                    self.jobs[job].get("timeout-minutes", self.GITHUB_DEFAULT_JOB_TIMEOUT), 10)
+
+
 class GatewayInventorySelection(unittest.TestCase):
     """The light Gateway inventory (tooling) runs on everything it, the caller scan and the gate's name
     check read; the API job on the inventory's tools and the gate scripts; a fixture's Rust readers

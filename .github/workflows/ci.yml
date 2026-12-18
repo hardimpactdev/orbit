@@ -119,8 +119,11 @@ jobs:
     steps:
       # GitHub HTTPS outages can outlast actions/checkout's own ~36s of fetch retries, so
       # retry the whole checkout twice more after 30s and 60s; the last attempt fails the job.
+      # Each attempt has a 2-minute step timeout below the job's, so a hung attempt fails
+      # and the next one runs instead of the job timing out.
       - name: Checkout (attempt 1)
         id: plan_checkout_1
+        timeout-minutes: 2
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -131,6 +134,7 @@ jobs:
         run: sleep 30
       - name: Checkout (attempt 2)
         id: plan_checkout_2
+        timeout-minutes: 2
         if: steps.plan_checkout_1.outcome == 'failure'
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -142,6 +146,7 @@ jobs:
         run: sleep 60
       - name: Checkout (attempt 3)
         id: plan_checkout_3
+        timeout-minutes: 2
         if: steps.plan_checkout_2.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1202,14 +1207,17 @@ jobs:
     if: always()
     needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       run_attempt: ${{ steps.verify_checks.outputs.run_attempt }}
     steps:
       # GitHub HTTPS outages can outlast actions/checkout's own ~36s of fetch retries, so
       # retry the whole checkout twice more after 30s and 60s; the last attempt fails the job.
+      # Each attempt has a 2-minute step timeout below the job's, so a hung attempt fails
+      # and the next one runs instead of the job timing out.
       - name: Checkout (attempt 1)
         id: verdict_checkout_1
+        timeout-minutes: 2
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1219,6 +1227,7 @@ jobs:
         run: sleep 30
       - name: Checkout (attempt 2)
         id: verdict_checkout_2
+        timeout-minutes: 2
         if: steps.verdict_checkout_1.outcome == 'failure'
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1229,6 +1238,7 @@ jobs:
         run: sleep 60
       - name: Checkout (attempt 3)
         id: verdict_checkout_3
+        timeout-minutes: 2
         if: steps.verdict_checkout_2.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1776,12 +1786,15 @@ jobs:
     if: always()
     needs: [plan, lint, rust, rust-clippy, nats, macos-agent, macos-ipc, docs, swamp, tooling, conn-gpui, conn-server-checks, conn-server-ci, conn-checks, conn-ios, station-linux, verdict, release-binaries, release-agent-darwin, publish, apple-signing-inputs]
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       # GitHub HTTPS outages can outlast actions/checkout's own ~36s of fetch retries, so
       # retry the whole checkout twice more after 30s and 60s; the last attempt fails the job.
+      # Each attempt has a 2-minute step timeout below the job's, so a hung attempt fails
+      # and the next one runs instead of the job timing out.
       - name: Checkout (attempt 1)
         id: required_checkout_1
+        timeout-minutes: 2
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1791,6 +1804,7 @@ jobs:
         run: sleep 30
       - name: Checkout (attempt 2)
         id: required_checkout_2
+        timeout-minutes: 2
         if: steps.required_checkout_1.outcome == 'failure'
         continue-on-error: true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -1801,6 +1815,7 @@ jobs:
         run: sleep 60
       - name: Checkout (attempt 3)
         id: required_checkout_3
+        timeout-minutes: 2
         if: steps.required_checkout_2.outcome == 'failure'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
