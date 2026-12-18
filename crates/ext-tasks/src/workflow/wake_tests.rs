@@ -1021,6 +1021,10 @@ impl Host for Fake {
 struct MergeQueue {
     /// The live pull request `conflict_pull` answers with, if a test sets one.
     live: Mutex<Option<orbit_extension::task_merge::LivePullRequest>>,
+    /// Answers `conflict_pull` gives first, in order, before `live`.
+    answers: Mutex<std::collections::VecDeque<orbit_extension::task_merge::LivePullRequest>>,
+    /// How many times `conflict_pull` read the pull request.
+    reads: Mutex<usize>,
     /// Each task the queue was told was published, in order.
     published: Mutex<Vec<i64>>,
 }
@@ -1047,10 +1051,10 @@ impl TaskMergeQueue for MergeQueue {
         _number: u64,
     ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::LivePullRequest>> {
         Box::pin(async move {
-            self.live
-                .lock()
-                .unwrap()
-                .clone()
+            *self.reads.lock().unwrap() += 1;
+            let answer = self.answers.lock().unwrap().pop_front();
+            answer
+                .or_else(|| self.live.lock().unwrap().clone())
                 .ok_or_else(|| Refusal::new(503, "github.unavailable", "No live pull request."))
         })
     }
@@ -3375,6 +3379,9 @@ mod park_tests;
 
 #[path = "publication_tests.rs"]
 mod publication_tests;
+
+#[path = "conflict_tests.rs"]
+mod conflict_tests;
 
 /// A `task:wake` wake whose task instance was replaced after the request was accepted and before its job ran sends
 /// nothing to the node and fails with `tasks.instance_unavailable`; the task keeps no running wake.

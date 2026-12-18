@@ -90,7 +90,7 @@ sequenceDiagram
     else confirmed merge conflict with the default branch
       GH-)G: A later relevant signed event<br/>default-branch push · pull_request · check · publication
       %%> What it does:
-      %%> - GitHub sends no pull request event when the default branch moves and may send none when it finishes computing mergeability, so a signed `push` to the default branch considers every eligible publication of the Project, a `pull_request` or check event and the task's own publication consider their pull request; `task:resolve-conflicts` runs the same checks on request; nothing polls, and it works the same with `auto_merge` off
+      %%> - GitHub sends no pull request event when the default branch moves and may send none when it finishes computing mergeability, so a signed `push` to the default branch considers every eligible publication of the Project, a `pull_request` or check event and the task's own publication consider their pull request; `task:resolve-conflicts` runs the same checks on request; nothing polls, apart from an event's three re-checks of a mergeability GitHub has not computed yet (see `task/resolve-conflicts`), and it works the same with `auto_merge` off
       G->>GH: Read the task's pull request<br/>state · head · base · mergeable
       GH-->>G: mergeable false<br/>for the published, approved head
       %%> Checks:
