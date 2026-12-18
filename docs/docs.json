@@ -71,6 +71,7 @@
               "concepts/nodes-and-roles",
               "concepts/node-maintenance",
               "concepts/fleet-releases",
+              "concepts/hub-backups",
               "concepts/macos-release-signing",
               "concepts/projects-and-instances",
               "concepts/production-instances",
@@ -105,7 +106,8 @@
               "guides/add-a-node",
               "guides/first-project-and-instance",
               "guides/follow-an-operation",
-              "guides/adopt-a-github-app"
+              "guides/adopt-a-github-app",
+              "guides/restore-a-hub"
             ]
           },
           {

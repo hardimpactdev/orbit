@@ -1,0 +1,80 @@
+---
+title: "Restore a Hub"
+description: "Restore the Hub's database from an encrypted backup onto a new host with orbit-gateway hub-restore, set its serving identity, and check the Hub before reopening access."
+---
+
+When the Hub host is lost, `orbit-gateway hub-restore` recreates the Hub's SQLite database on a new host from one of its [hourly encrypted backups](/concepts/hub-backups). The command needs no existing database, no running Gateway and no NATS connection. It downloads one backup, verifies it, and installs it at the path you name.
+
+<Note>This command is being built.</Note>
+
+## Before you start
+
+- The new host, with the `orbit-gateway` binary installed and the Gateway not running.
+- The secrets you keep in escrow, as [Keys to keep off the Hub](/concepts/hub-backups#keys-to-keep-off-the-hub) lists: `ORBIT_HUB_BACKUP_KEY`, read-only S3 recovery credentials, `APP_KEY` and `ORBIT_NATS_SEED`.
+- The S3 endpoint, bucket and region the old Hub used for release artifact storage.
+- A record of access changes made after the backup you restore, as [Changes after the backup](/concepts/hub-backups#changes-after-the-backup) explains.
+
+<Steps>
+  <Step title="Set the recovery environment" titleSize="h2">
+    `hub-restore` reads every secret from the environment, never from its arguments, and never prints one. Export the backup key and the read-only S3 credentials in the shell that runs the command:
+
+    | Variable | Value |
+    | --- | --- |
+    | `ORBIT_HUB_BACKUP_KEY` | The backup key from escrow. |
+    | `ORBIT_HUB_BACKUP_S3_ENDPOINT` | The S3 endpoint, as a public HTTPS origin such as `https://s3.example.com`. |
+    | `ORBIT_HUB_BACKUP_S3_BUCKET` | The bucket that holds `hub-backups/`. |
+    | `ORBIT_HUB_BACKUP_S3_REGION` | The bucket's region. |
+    | `ORBIT_HUB_BACKUP_S3_ACCESS_KEY_ID` | The read-only recovery access key ID. |
+    | `ORBIT_HUB_BACKUP_S3_SECRET_ACCESS_KEY` | The read-only recovery secret access key. |
+
+    Read the secrets from files or a password manager rather than typing them on the command line, so they stay out of your shell history.
+  </Step>
+
+  <Step title="Choose a backup" titleSize="h2">
+    Pass `--generation latest` to restore the newest backup, `--generation previous` for the one before it, or a backup ID such as `20261218T140000Z-3f2a…`. Restore `latest` unless it is damaged or was taken after the problem you are recovering from.
+
+    The command reads only the pointer you choose. When `latest` is missing or fails verification, it stops; it never falls back to `previous` on its own. Run it again with `--generation previous` if you decide to restore the older backup.
+  </Step>
+
+  <Step title="Restore the database" titleSize="h2">
+    Run `hub-restore` with the database path the new Gateway will use (its `ORBIT_DB`):
+
+    ```bash
+    orbit-gateway hub-restore --generation latest --database /var/lib/orbit/orbit.db
+    ```
+
+    The command refuses to start when the database file, its `-wal` file or its `-shm` file already exists, so it never overwrites a database. It then:
+
+    1. Reads the pointer, refusing a pointer version it does not know, and reads objects only under `hub-backups/gen/`.
+    2. Decrypts and authenticates the manifest and the database with `ORBIT_HUB_BACKUP_KEY`.
+    3. Checks the backup ID, SHA-256 digests and size against the pointer and manifest, and requires SQLite's `PRAGMA integrity_check` to return `ok`.
+    4. Writes the database to a private file in the same directory, flushes it to disk, renames it into place and flushes the directory.
+
+    A failure at any step leaves no database and no partial file behind.
+  </Step>
+
+  <Step title="Set the serving identity" titleSize="h2">
+    The database records which node serves the Gateway and at what WireGuard address. The Gateway refuses to start when its `ORBIT_SERVING_NODE` or `ORBIT_SERVING_ADDRESS` does not match that record. When the new host uses a different node name or address, `hub-restore` refuses to install the backup until you name the new identity:
+
+    ```bash
+    orbit-gateway hub-restore --generation latest --database /var/lib/orbit/orbit.db \
+      --serving-node hub-2 --serving-address 10.8.0.20
+    ```
+
+    The command never guesses the identity. It rewrites the serving record in its private copy after the integrity check and before the rename, then prints the old and new node and address. Set the Gateway's `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS` to the same values.
+  </Step>
+
+  <Step title="Start the Gateway" titleSize="h2">
+    Give the Gateway its usual environment, with `ORBIT_DB` pointing at the restored file and the `APP_KEY`, `ORBIT_NATS_SEED` and `ORBIT_HUB_BACKUP_KEY` from escrow. Start the Gateway but keep normal access closed until you finish the checks below.
+  </Step>
+</Steps>
+
+## Check the restored Hub
+
+Run these checks before you reopen normal access:
+
+1. **The Gateway starts.** A start that fails on `ORBIT_SERVING_ADDRESS` or the node's WireGuard address means the serving identity still does not match. Restore again with `--serving-node` and `--serving-address`.
+2. **`gateway.orbit` resolves to the new host.** From a WireGuard node, run `dig +short gateway.orbit` and expect the new serving address. The [VPN hub](/concepts/vpn#private-dns-answers) answers it from the serving host's record.
+3. **Nodes reconnect over NATS.** Nodes report `online` again within seconds of reaching the broker. Orders and receipts that only the old broker's JetStream store held do not come back. See [What a backup leaves out](/concepts/hub-backups#what-a-backup-leaves-out).
+4. **Access matches today.** Reapply every revocation, grant change and credential rotation made after the restored backup's time.
+5. **Backups run again.** Within a few minutes of start, the Gateway logs `hub backup promoted` with a new backup ID. Until it does, the new Hub has no backup of its own.
