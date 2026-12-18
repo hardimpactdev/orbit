@@ -388,6 +388,21 @@ class RefusalTests(unittest.TestCase):
                 rp.draft(shallow, manifest, fx.VERSION)
 
 
+class RealTreeRoleTableTests(unittest.TestCase):
+    """Always-on check (no Cargo graph needed) so role-table edits fail on the introducing PR
+    instead of surfacing later only inside `@real_graph` Station merge groups."""
+
+    def test_package_roles_follow_the_agents_role_table(self):
+        every, mapped = rp.package_roles(fx.REPOSITORY, BASE)
+        self.assertTrue(every)
+        self.assertEqual(every, sorted(set(every)))
+        self.assertEqual(mapped["caddy"], CADDY_ROLES)
+        self.assertEqual(set(mapped), set(rp.PACKAGE_PARTS))
+        for package, roles in mapped.items():
+            self.assertTrue(roles, package)
+            self.assertTrue(set(roles).issubset(every), f"{package}: {roles} not subset of {every}")
+
+
 @real_graph
 class InterfaceTests(unittest.TestCase):
     def test_generated_unchanged_is_computed_never_taken_from_the_caller(self):
@@ -405,11 +420,6 @@ class InterfaceTests(unittest.TestCase):
             self.assertEqual(seen.pop(), expected)
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             rp.main(["--generated-unchanged"])  # no such option: callers cannot assert it
-
-    def test_package_roles_follow_the_agents_role_table(self):
-        every, mapped = rp.package_roles(fx.REPOSITORY, BASE)
-        self.assertEqual(mapped["caddy"], CADDY_ROLES)
-        self.assertEqual(every, ["app-dev", "app-prod", "database", "dns", "gateway", "ingress", "nats", "vpn", "websocket"])
 
     def test_the_cli_prints_the_preview_and_refuses_with_status_1(self):
         script = Path(rp.__file__).resolve()

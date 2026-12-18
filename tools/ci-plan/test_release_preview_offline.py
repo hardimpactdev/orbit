@@ -222,8 +222,35 @@ class PreviewRules(unittest.TestCase):
     def test_package_roles_follow_the_agents_role_table(self):
         with synthetic() as (repo, _, _manifest, _ids):
             every, mapped = rp.package_roles(repo, "HEAD")
+        self.assertTrue(every)
+        self.assertEqual(every, sorted(set(every)))
         self.assertEqual(mapped["caddy"], CADDY_ROLES)
-        self.assertEqual(every, ["app-dev", "app-prod", "database", "dns", "gateway", "ingress", "nats", "vpn", "websocket"])
+        self.assertEqual(set(mapped), set(rp.PACKAGE_PARTS))
+        for package, roles in mapped.items():
+            self.assertTrue(roles, package)
+            self.assertTrue(set(roles).issubset(every), f"{package}: {roles} not subset of {every}")
+
+    def test_package_roles_parser_on_synthetic_tables(self):
+        with synthetic((
+            "roles",
+            {
+                rp.ROLES_SOURCE: lambda _: (
+                    'pub const ROLES: &[&str] = &["alpha", "beta", "gamma"];\n'
+                ).encode(),
+                rp.PARTS_SOURCE: lambda _: (
+                    'pub fn parts(role: &str) -> &\'static [Part] {\n'
+                    '    match role {\n'
+                    '        "alpha" => &[Part::Caddy],\n'
+                    '        "beta" => &[Part::Mailpit, Part::Caddy],\n'
+                    '        _ => &[],\n'
+                    '    }\n'
+                    '}\n'
+                ).encode(),
+            },
+        )) as (repo, _, _manifest, _ids):
+            every, mapped = rp.package_roles(repo, "HEAD")
+        self.assertEqual(every, ["alpha", "beta", "gamma"])
+        self.assertEqual(mapped, {"caddy": ["alpha", "beta"], "mailpit": ["beta"]})
 
 
 def setting(path, value):
