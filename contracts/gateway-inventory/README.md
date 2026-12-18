@@ -6,6 +6,8 @@ idempotency, contract owner, Swamp and fixture evidence, Conn callers, and the r
 with each gap's retirement owner. `../gateway_inventory.py` builds it. No route is written down
 here: each fact is read from the file that owns it.
 
+Phase 7 retirements and historical data dispositions: [ADR 0281](../../docs/decisions/0281-phase-7-retirement-inventory.mdx).
+
 | Fact | Owner the script reads |
 | --- | --- |
 | Documented method, path, operationId, `x-orbit-http-only` | `docs/openapi.json` |
