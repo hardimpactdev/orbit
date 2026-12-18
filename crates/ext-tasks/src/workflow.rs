@@ -1453,18 +1453,49 @@ pub(crate) async fn record_feedback(
             FeedbackAdmission::Pending
         });
     }
-    tasks::transaction(async {
-        let work = feedback::append(&group, &input).await?;
-        if let Step::Approved(commit) = current.step {
-            let mut next = queue_fixup(&group, &work, current.orchestration, commit).await?;
-            next.merge_round = current.merge_round;
-            next.interactive = current.interactive;
-            store::save(task, &next).await?;
-        }
-        changed(task).await
-    })
+    let source = input.source.key();
+    let brief = feedback::brief(&input);
+    tasks::transaction(queue_feedback(
+        &group,
+        current,
+        &source,
+        "Address trusted GitHub feedback",
+        &brief,
+    ))
     .await?;
     Ok(FeedbackAdmission::Recorded)
+}
+
+/// Queues `task:request-changes` feedback on a published approval as a fix-up round, as trusted GitHub feedback is
+/// queued, revoking the approval. Called with the task lock, inside the caller's transaction.
+pub(crate) async fn begin_fixup(
+    task: i64,
+    source: &str,
+    title: &str,
+    brief: &str,
+) -> HostResult<()> {
+    let current = store::workflow(task)
+        .await?
+        .ok_or_else(|| store::invalid_record("missing approved task workflow"))?;
+    queue_feedback(&tasks::find(task).await?, current, source, title, brief).await
+}
+
+/// Appends a fix-up subtask and, on an approval, queues its implementer turn after the approved commit.
+async fn queue_feedback(
+    group: &Row,
+    current: Workflow,
+    source: &str,
+    title: &str,
+    brief: &str,
+) -> HostResult<()> {
+    let work = feedback::append(group, source, title, brief).await?;
+    if let Step::Approved(commit) = current.step {
+        let mut next = queue_fixup(group, &work, current.orchestration, commit).await?;
+        next.merge_round = current.merge_round;
+        next.interactive = current.interactive;
+        store::save(group.id, &next).await?;
+    }
+    changed(group.id).await
 }
 
 pub(crate) async fn dispatch_feedback(host: &dyn Host, task: i64) -> HostResult<()> {
@@ -1490,7 +1521,7 @@ async fn queue_fixup(
     base: Commit,
 ) -> HostResult<Workflow> {
     let instruction = format!(
-        "Address the trusted GitHub feedback in this subtask. Preserve the existing work and deliver a new commit after {}.",
+        "Address the requested change in this subtask. Preserve the existing work and deliver a new commit after {}.",
         base.as_str(),
     );
     let mut next = queue(
@@ -2422,9 +2453,14 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                 store::progress(task, task, TaskStatus::WaitingForReview).await?;
                 // Every verified approval gets its own identifier, even when it approves a commit approved before.
                 let approval = Uuid::new_v4().simple().to_string();
-                if let Some(round) = &workflow.correction {
-                    crate::correction::approved(task, round, &commit, &approval).await?;
-                }
+                crate::correction::approved(
+                    task,
+                    workflow.correction.as_ref(),
+                    workflow.work,
+                    &commit,
+                    &approval,
+                )
+                .await?;
                 workflow.review_approval_id = Some(approval);
                 workflow.step = Step::Approved(commit);
                 // A merge held while this round ran ends the task now that it only waits (`crate::merged`).

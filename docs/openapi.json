@@ -22634,11 +22634,11 @@
       ],
       "post": {
         "operationId": "task-request-changes",
-        "summary": "Request changes on a held, approved task",
+        "summary": "Request changes on an approved task",
         "tags": [
           "Tasks"
         ],
-        "description": "Sends an approved automated task that is held for review before publication (`waiting_for_review` under `review_before_pr`, no pull request, no release started) back for one correction round on its own copy and branch. Bind the request to the approval `task:show` names in `hub.review_approval_id`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, the Project check requires a changed commit, and a fresh independent reviewer reviews the whole combined candidate. The new approval is held again, even if the Project switched to `pr_when_done`, with a new `review_approval_id`. Nothing is pushed, published, merged or removed. Repeat a `request_id` with the same `feedback` and `review_approval_id` to get the original Operation back after a lost response, a restart or later rounds.",
+        "description": "Sends an approved automated task back for one round on its own copy and branch. An approval held for review before publication (`waiting_for_review` under `review_before_pr`, no pull request, no release started) gets a correction round. An approval that is the head of the task's open pull request, with no publication, conflict round, merge or attention holding the task, gets the fixup round trusted GitHub feedback starts: the pull request leaves the merge queue, a sleeping task instance wakes, and the approved fixup is published to the same pull request. Bind the request to the approval `task:show` names in `hub.review_approval_id`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, the Project check requires a changed commit, and a fresh independent reviewer reviews the whole combined candidate. Before publication the new approval is held again, even if the Project switched to `pr_when_done`, with a new `review_approval_id`, and nothing is pushed, published, merged or removed. Repeat a `request_id` with the same `feedback` and `review_approval_id` to get the original Operation back after a lost response, a restart or later rounds.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -22697,7 +22697,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is interactive or not waiting for review with an approved candidate (`tasks.not_correctable`), publication started or may have started (`tasks.publication_started`), the task has no active restricted copy of its own (`tasks.instance_unavailable`), `review_approval_id` is not the current approval (`tasks.approval_stale`), or `request_id` was used with a different `feedback` or `review_approval_id` (`tasks.idempotency_conflict`).",
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is interactive or not waiting for review with an approved candidate (`tasks.not_correctable`), the approval is neither held before publication nor the idle head of the open pull request, or trusted feedback waits (`tasks.publication_started`), the task has no active restricted copy of its own (`tasks.instance_unavailable`), `review_approval_id` is not the current approval (`tasks.approval_stale`), or `request_id` was used with a different `feedback` or `review_approval_id` (`tasks.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {

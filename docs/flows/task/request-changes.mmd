@@ -2,8 +2,9 @@ sequenceDiagram
   %% command: task:request-changes
   %% kind: tasks.request_changes
   %% not built yet: the whole command; `POST /api/v1/tasks/{task}/request-changes`, the MCP tool `task-request-changes`, the `request_changes` Hub action, `hub.review_approval_id` and the `corrections` history on `task:show` come with the Gateway change, together with `docs/openapi.json` and the matching client pins
-  %% scope: `task:request-changes` acts only on today's `review_before_pr` hold, where `waiting_for_review` holds an approved, unpublished candidate and `task:complete` is the explicit decision that publishes it (see `task/complete` line 4). The target in `task/lifecycle`, `task/publish-and-merge` and `task/update` removes `pr_mode` and the hold, so every final approval publishes at once; then no task is ever held unpublished, the read never offers `request_changes`, and the command, its MCP tool, its Hub action and `review_approval_id` leave with `pr_mode`. Review feedback on a published pull request stays with `task/publish-and-merge`
-  %% internal: a correction is its own parent-level work item that records its request, the revoked approval, the prior candidate and that the correction runs under the hold; it never sets `feedback_base` or `merge_round`, which belong to GitHub feedback and merge rounds on a published pull request and lead to a publication
+  %% scope: `task:request-changes` acts on today's `review_before_pr` hold, where `waiting_for_review` holds an approved, unpublished candidate and `task:complete` is the explicit decision that publishes it (see `task/complete` line 4), and on a published approval that is the head of the task's open pull request, where it starts the fixup round trusted GitHub feedback starts (see `task/publish-and-merge`). Once `pr_mode` and the hold leave, every request takes the published path
+  %% internal: a correction before publication is its own parent-level work item that records its request, the revoked approval, the prior candidate and that the correction runs under the hold; it never sets `feedback_base` or `merge_round`, which belong to fixup and merge rounds on a published pull request and lead to a publication
+  %% internal: on a published pull request the request records the same correction row, then appends a fixup subtask (source `correction:<round>`) and queues it with `feedback_base` exactly as `record_feedback` does for trusted GitHub feedback; its body dispatches through the same `dispatch_feedback` helper as `tasks.feedback_dispatch`, and the round's approval records its candidate on the correction row
   %% internal: each verified approving review receipt mints a fresh opaque `review_approval_id`; a second approval of the same commit mints a new one and retires the old one, so the ID never derives from the commit
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
@@ -38,7 +39,7 @@ sequenceDiagram
   %%> - a `request_id` already recorded on this task with a different `feedback` or `review_approval_id` (`409 tasks.idempotency_conflict`); with the same inputs it replays, whatever happened to the task since
   %%> - no other start, cancel, complete, finish, publication, merge step or correction request holds the task (`409 extension.busy`)
   %%> - under the task lock: the task uses `mode: automated` and is `waiting_for_review` with an approved candidate (`409 tasks.not_correctable`)
-  %%> - its approval is held for review before publication: no pull request, no published branch, no `merged_at`, and no publication Operation that is pending or ended without a known outcome (`409 tasks.publication_started`)
+  %%> - its approval is held for review before publication: no pull request, no published branch, no `merged_at`, and no publication Operation that is pending or ended without a known outcome; or, once publication started, the approval is the recorded pull request's head with no publication Operation, no conflict round, no `merged_at` and no `needs_attention`; and either way no trusted feedback waits for its fixup round (`409 tasks.publication_started`)
   %%> - its Instance is its own active restricted copy in the task's Project, not a production Instance (`409 tasks.instance_unavailable`)
   %%> - `review_approval_id` is the task's current verified approval (`409 tasks.approval_stale`); an approval that a later approval, an earlier correction or a later round replaced never admits a request
   alt refused
@@ -49,17 +50,28 @@ sequenceDiagram
     %%> Result:
     %%> - after a lost response, a later correction round or a Gateway restart, the replay returns the same Operation and result and changes nothing; it never revokes a newer approval or sends the feedback again
   else admitted
-    G->>D: Revoke the approval and record the correction<br/>one transaction · status running · attention cleared
+    G->>D: Revoke the approval and record the correction<br/>one transaction · status running
     %%> What it does:
     %%> - records `request_id`, the revoked `review_approval_id`, the `feedback` and its `feedback_sha256`, the prior `candidate_commit`, the next correction `round`, and that the round stays held for review before publication, all under the task lock
     %%> - the approval stops being current in the same transaction, so `task:complete` refuses the task (`409 tasks.not_completable`) and no publication step can use the revoked approval
     %%> - keeps the task, its Instance, branch, agents, receipts, subtasks and earlier rounds; completed subtasks stay completed and none reruns
+    %%> - before publication the correction clears any attention flag; on a published pull request the round is a new fixup subtask that carries the exact feedback, the round and the prior candidate
     G-)C: task.updated live event<br/>status running · no caller actions
     G-->>C: 202 Accepted<br/>tasks.request_changes
     %%> Result:
     %%> - the Operation result names `task_id`, `request_id`, `round`, `review_approval_id` (the revoked approval), `prior_candidate_commit`, `feedback_sha256` and `replayed`; it holds no receipt
   end
-  opt admitted: one correction round on the same copy
+  opt admitted on a published pull request: one fixup round, as trusted GitHub feedback
+    G->>I: Withdraw from the merge queue, wake, send the fixup turn<br/>tasks.feedback_dispatch path · same pull request
+    %%> What it does:
+    %%> - takes the pull request out of GitHub's merge queue when it is queued; a GitHub failure only logs, the local hold stays
+    %%> - wakes a sleeping task instance before the implementer turn, then runs the fixup round's check and independent review exactly as for trusted GitHub feedback (see `task/publish-and-merge` and `task/park-and-wake`)
+    I-->>G: Approved fixup commit<br/>new review_approval_id
+    G->>D: Record the round's candidate, publish to the same pull request<br/>waiting_for_review
+    %%> Result:
+    %%> - the correction history shows the round `approved` with its new candidate; the new approval is published to the existing pull request as any fixup round's is
+  end
+  opt admitted before publication: one correction round on the same copy
     G->>I: Implementer turn on the task's copy<br/>feedback · prior candidate · same branch
     %%> What it does:
     %%> - the prompt carries the exact `feedback` once, the prior candidate commit and, for a task with subtasks, the whole combined candidate as one parent correction
@@ -110,4 +122,4 @@ sequenceDiagram
   %%> What it does:
   %%> - a Gateway restart resumes the round from its recorded step: an unacknowledged dispatch is reconciled with its original client request ID, a committed check without its Operation starts once, and a pending review restarts the reviewer turn. Recovery never approves, publishes or completes the task
   %%> - `task:cancel` still ends the task at any step of a correction (see `task/cancel`); the correction history stays readable
-  %%> - this is a task-level action before publication; review feedback on a published pull request follows `task/publish-and-merge`
+  %%> - on a published pull request the round, its wake, its recovery and its republication follow `task/publish-and-merge` and `task/park-and-wake`

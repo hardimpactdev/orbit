@@ -1,7 +1,9 @@
-//! `task:request-changes` (`POST /tasks/{task}/request-changes`, MCP `task-request-changes`): sends an approved,
-//! unpublished task that is held for review before publication back for one correction round on the same copy and
-//! branch. The request is bound to one verified approval by its opaque `review_approval_id` and made idempotent by the
-//! caller's `request_id`, which `task_corrections` keeps for the life of the task.
+//! `task:request-changes` (`POST /tasks/{task}/request-changes`, MCP `task-request-changes`): sends an approved task
+//! back for one round on the same copy and branch. An approval held for review before publication gets a correction
+//! round whose new approval is held again. An approval that its open pull request already carries gets a fix-up round,
+//! exactly as trusted GitHub feedback does, which publishes its new approval to the same pull request. The request is
+//! bound to one verified approval by its opaque `review_approval_id` and made idempotent by the caller's `request_id`,
+//! which `task_corrections` keeps for the life of the task.
 
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -245,19 +247,24 @@ pub(crate) async fn context(task: i64, round: &CorrectionRound) -> HostResult<St
     ))
 }
 
-/// Records the round's new approved candidate and the approval it led to.
+/// Records a new approval as the approved candidate of the round that led to it: the correction `round`, or the
+/// fix-up subtask `work` (source `correction:<round>`) of a round on the published pull request. Any other approval
+/// records nothing.
 pub(crate) async fn approved(
     task: i64,
-    round: &CorrectionRound,
+    round: Option<&CorrectionRound>,
+    work: i64,
     commit: &Commit,
     approval: &str,
 ) -> HostResult<()> {
     store::sql(
-        "UPDATE task_corrections SET candidate_commit = ?3, approval_id = ?4, approved_at = ?5
-         WHERE task_id = ?1 AND round = ?2",
+        "UPDATE task_corrections SET candidate_commit = ?4, approval_id = ?5, approved_at = ?6
+         WHERE task_id = ?1 AND (round = ?2
+             OR 'correction:' || round = (SELECT source FROM task_feedback_fixups WHERE subtask_id = ?3))",
     )?
     .bind(task)
-    .bind(i64::from(round.round))
+    .bind(round.map(|round| i64::from(round.round)))
+    .bind(work)
     .bind(commit.as_str())
     .bind(approval)
     .bind(store::ts(Utc::now()))
@@ -348,8 +355,16 @@ pub(crate) async fn own_copy(host: &dyn Host, task: &Row) -> HostResult<bool> {
     }))
 }
 
-/// Checks everything but the caller's approval identifier and returns the held approval's commit and identifier.
-async fn eligible(host: &dyn Host, task: &Row) -> HostResult<(Commit, Option<String>)> {
+/// The approval a request acts on.
+struct Eligible {
+    commit: Commit,
+    approval_id: Option<String>,
+    /// The open pull request's number, when the approval is published.
+    published: Option<u64>,
+}
+
+/// Checks everything but the caller's approval identifier.
+async fn eligible(host: &dyn Host, task: &Row) -> HostResult<Eligible> {
     if task.parent_id.is_some() {
         return Err(refusal(
             "tasks.subtask_lifecycle",
@@ -372,14 +387,31 @@ async fn eligible(host: &dyn Host, task: &Row) -> HostResult<(Commit, Option<Str
         .attention
         .as_ref()
         .is_some_and(|attention| attention.reason == AttentionReason::PublishFailed);
-    if !approval.held
-        || failed_release
-        || publish::started(task.id).await?
-        || feedback::pending(task.id).await?
+    // After publication only the open pull request's own head takes a round, as trusted GitHub feedback does, and only
+    // while no publication, merge, conflict round or attention holds the task.
+    let started = publish::started(task.id).await?;
+    let mut published = None;
+    if started
+        && task.attention.is_none()
+        && task.merged_at.is_none()
+        && workflow::conflict_view(task.id)
+            .await?
+            .is_some_and(|view| view.round.is_none() && !view.publishing && !view.interactive)
     {
+        published = publish::pull_request(task.id)
+            .await?
+            .filter(|pr| pr.commit == approval.commit)
+            .map(|pr| pr.number);
+    }
+    let held = if started {
+        published.is_some()
+    } else {
+        approval.held && !failed_release
+    };
+    if !held || feedback::pending(task.id).await? {
         return Err(refusal(
             "tasks.publication_started",
-            "The task's approval is no longer held before publication: a pull request, a published branch, a merge or a release exists or may exist.",
+            "The task's approval is neither held before publication nor the head of its open pull request with nothing else running: a release, a merge, a feedback or conflict round or a publication exists or may exist.",
         ));
     }
     if !own_copy(host, task).await? {
@@ -388,19 +420,23 @@ async fn eligible(host: &dyn Host, task: &Row) -> HostResult<(Commit, Option<Str
             "The task has no active restricted copy of its own.",
         ));
     }
-    Ok((approval.commit, approval.approval_id))
+    Ok(Eligible {
+        commit: approval.commit,
+        approval_id: approval.approval_id,
+        published,
+    })
 }
 
 /// The approval a read offers `request_changes` for, after the same checks as the command.
 pub(crate) async fn offer(host: &dyn Host, task: &Row) -> Option<String> {
-    let (commit, approval) = eligible(host, task).await.ok()?;
+    let eligible = eligible(host, task).await.ok()?;
     // Only a verified approving receipt for the held commit makes the approval current.
     workflow::approved_review(task.id)
         .await
         .ok()
         .flatten()
-        .filter(|review| review.commit == commit)?;
-    approval
+        .filter(|review| review.commit == eligible.commit)?;
+    eligible.approval_id
 }
 
 // ---- the command ----
@@ -453,7 +489,11 @@ pub(crate) async fn request(
         return Ok(answer);
     }
     let task = tasks::find(id).await?;
-    let (prior, current) = eligible(&*host, &task).await?;
+    let Eligible {
+        commit: prior,
+        approval_id: current,
+        published,
+    } = eligible(&*host, &task).await?;
     let verified = workflow::approved_review(id)
         .await
         .ok()
@@ -481,6 +521,7 @@ pub(crate) async fn request(
         replayed: false,
     };
     let subtasks = !store::subtasks(id).await?.is_empty();
+    let project = task.project_id;
     let admit: orbit_extension::AdmitOperation = Box::new(move |operation: Uuid| {
         Box::pin(async move {
             let correction = CorrectionRound {
@@ -489,6 +530,7 @@ pub(crate) async fn request(
                 prior_candidate: prior.clone(),
                 reviewer_started: false,
             };
+            let context = context_text(round, &prior, &input.feedback);
             let mut instruction = format!(
                 "A reviewer requested changes on the approved candidate {} (correction round {round}). Keep the existing work on this branch, make the correction below, commit it, and write a delivery receipt for a new candidate commit that differs from {}.",
                 prior.as_str(),
@@ -497,11 +539,7 @@ pub(crate) async fn request(
             if subtasks {
                 instruction.push_str(" This is one correction over the whole task and its combined candidate: keep every completed subtask and do not redo them.");
             }
-            let _ = write!(
-                instruction,
-                "\n\n{}",
-                context_text(round, &prior, &input.feedback)
-            );
+            let _ = write!(instruction, "\n\n{context}");
             tasks::transaction(async {
                 store::sql(
                     "INSERT INTO task_corrections (task_id, round, request_id, review_approval_id, feedback,
@@ -521,7 +559,15 @@ pub(crate) async fn request(
                 .await
                 .map_err(database_error)?;
                 // Revokes the approval in the same transaction: the new workflow holds no approval.
-                workflow::begin_correction(id, orchestration, correction, &instruction).await
+                if published.is_some() {
+                    let brief = format!(
+                        "**Slice:** Address the requested change on the task pull request.\n\n{context}"
+                    );
+                    workflow::begin_fixup(id, &format!("correction:{round}"), "Address requested changes", &brief)
+                        .await
+                } else {
+                    workflow::begin_correction(id, orchestration, correction, &instruction).await
+                }
             })
             .await
         })
@@ -532,8 +578,22 @@ pub(crate) async fn request(
         lock,
         admit,
         Box::pin(async move {
-            // A refused or lost dispatch flags `turn_failed` and keeps the correction; task:start resends it.
-            if let Err(error) = workflow::dispatch_with_host(&worker, id).await {
+            // A round on the published pull request goes as trusted GitHub feedback does: out of the merge queue, then
+            // its turn, waking the task instance first when it sleeps.
+            let dispatched = if let Some(number) = published {
+                if let Err(error) = crate::conflict::withdraw(project, number).await {
+                    tracing::warn!(
+                        task = id,
+                        code = error.code,
+                        "Could not withdraw a corrected pull request"
+                    );
+                }
+                workflow::dispatch_feedback(&*worker, id).await
+            } else {
+                workflow::dispatch_with_host(&worker, id).await
+            };
+            // A refused or lost dispatch flags `turn_failed` and keeps the round; task:start resends it.
+            if let Err(error) = dispatched {
                 tracing::warn!(
                     task = id,
                     code = error.code,

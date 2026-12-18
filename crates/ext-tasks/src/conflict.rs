@@ -404,7 +404,7 @@ async fn admissible(host: &dyn Host, task: &Row, number: Option<u64>) -> HostRes
     }
     if feedback::pending(task.id).await? || view.round.is_some() || view.publishing {
         return Err(held(
-            "Trusted feedback waits, or a feedback, red CI, correction or conflict round or a publication is running on this task.",
+            "Trusted feedback waits, or a feedback, correction or conflict round or a publication is running on this task.",
         ));
     }
     let branch = instance(host, task).await?;
@@ -555,7 +555,7 @@ async fn start(
     .await
 }
 
-async fn withdraw(project: i64, number: u64) -> HostResult<()> {
+pub(crate) async fn withdraw(project: i64, number: u64) -> HostResult<()> {
     merge_queue().await?.withdraw(project, number).await
 }
 
