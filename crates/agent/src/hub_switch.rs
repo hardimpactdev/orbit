@@ -457,6 +457,29 @@ impl<E: Endpoints> Stager<E> {
         Ok(Outcome::of(&state, false))
     }
 
+    /// Takes the switch prepared for `operation`, when one is persisted and not yet taken: a broker handoff's fenced
+    /// source follows the moved broker on its own, since no order reaches it once its broker stopped. Answers the
+    /// outcome, or `None` when no switch of that Operation is prepared here.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::switch`].
+    pub fn switch_prepared(
+        &mut self,
+        operation: uuid::Uuid,
+        now: DateTime<Utc>,
+    ) -> anyhow::Result<Option<Outcome>> {
+        match self.store.load()? {
+            Some(state)
+                if state.prepare.operation_id == operation
+                    && state.phase == HubSwitchPhase::Prepared =>
+            {
+                self.switch(&state.step(), now).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Confirms the switch while it is authorized; the destination then stays. An expired or uncertain authorization
     /// rolls back instead.
     ///
@@ -937,6 +960,40 @@ mod tests {
         assert_eq!(
             effective_nats_url(bootstrap_after_confirm, state.as_ref()),
             expected
+        );
+    }
+
+    #[test]
+    fn a_fenced_source_takes_only_the_switch_prepared_for_its_operation() {
+        let fx = Fixture::new();
+        let mut stager = fx.stager();
+        assert!(
+            stager
+                .switch_prepared(prepare().operation_id, at(0))
+                .unwrap()
+                .is_none()
+        );
+        stager.prepare(prepare(), &prior(), at(0)).unwrap();
+        assert!(
+            stager
+                .switch_prepared(uuid::Uuid::from_u128(77), at(5))
+                .unwrap()
+                .is_none(),
+            "another Operation's switch stays prepared"
+        );
+        assert_eq!(fx.phase(), Some(HubSwitchPhase::Prepared));
+        let switched = stager
+            .switch_prepared(prepare().operation_id, at(10))
+            .unwrap()
+            .expect("the prepared switch");
+        assert_eq!(switched.effective, prepare().destination);
+        assert_one_effective(&fx, DEST);
+        // Taken once: a replay changes nothing.
+        assert!(
+            stager
+                .switch_prepared(prepare().operation_id, at(11))
+                .unwrap()
+                .is_none()
         );
     }
 

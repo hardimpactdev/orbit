@@ -491,6 +491,102 @@ impl Call for TaskWork {
     type Reply = crate::conn::Work;
 }
 
+/// The largest [`TaskHistory::limit`]: Conn Server's `TASK_HISTORY_MAX_LIMIT`.
+pub const TASK_HISTORY_MAX_LIMIT: u32 = 500;
+/// The page size a [`TaskHistory`] call asks Conn for when it names no limit.
+pub const TASK_HISTORY_DEFAULT_LIMIT: u32 = 50;
+/// The largest JSON-encoded answer to a [`TaskHistory`] call, in bytes, escaping included: half
+/// of one NATS message (1 MiB). The node asks Conn for fewer entries until a page fits.
+pub const TASK_HISTORY_MAX_REPLY_BYTES: usize = 512 * 1024;
+
+/// Reads one bounded page of a task thread's history from its task Instance's Conn Server: the
+/// redacted export of its own conversation (`/export`) and the threads it delegated to
+/// (`/children`), each with its own cursor. The caller pages each part by calling again with
+/// the reply's next cursor until its `has_more` is `false`; children are read the same way, one
+/// thread at a time. The node reads with its observer session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskHistory {
+    pub instance_id: u64,
+    pub thread_id: String,
+    /// Read a page of the export. Without it, the reply's export fields are empty.
+    #[serde(default = "included")]
+    pub include_export: bool,
+    /// The export cursor of the previous reply; `None` for the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_cursor: Option<String>,
+    /// Read a page of the children. Without it, the reply's children fields are empty.
+    #[serde(default = "included")]
+    pub include_children: bool,
+    /// The children cursor of the previous reply; `None` for the first page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children_cursor: Option<String>,
+    /// Entries, and children, a page holds at most; see [`Self::page_limit`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+fn included() -> bool {
+    true
+}
+
+impl TaskHistory {
+    /// The limit asked of Conn: [`Self::limit`] clamped to `1..=`[`TASK_HISTORY_MAX_LIMIT`],
+    /// [`TASK_HISTORY_DEFAULT_LIMIT`] when absent. The node may ask for fewer to fit the reply.
+    #[must_use]
+    pub fn page_limit(&self) -> u32 {
+        self.limit
+            .unwrap_or(TASK_HISTORY_DEFAULT_LIMIT)
+            .clamp(1, TASK_HISTORY_MAX_LIMIT)
+    }
+}
+
+/// Whether a [`TaskHistoryReply`] holds every entry of the span it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskHistoryStatus {
+    Complete,
+    /// Entries were left out; [`TaskHistoryReply::reason`] says why. The cursors still move
+    /// past them.
+    Incomplete,
+}
+
+/// One page of a task thread's history. Its parts mirror Conn Server's answers field by field
+/// (`crate::conn::HistoryExportPage`, `crate::conn::HistoryChildrenPage`); nothing of Conn's own
+/// JSON is passed on. JSON-encoded, the answer is at most [`TASK_HISTORY_MAX_REPLY_BYTES`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskHistoryReply {
+    /// [`crate::conn::TASK_HISTORY_VERSION`].
+    pub version: u32,
+    pub thread_id: String,
+    /// The thread that delegated this one, from the export. `None` also when the export was
+    /// not read.
+    pub delegated_from: Option<crate::conn::DelegatedFrom>,
+    pub status: TaskHistoryStatus,
+    /// A safe, fixed text when [`Self::status`] is [`TaskHistoryStatus::Incomplete`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub items: Vec<crate::conn::HistoryItem>,
+    /// Turn items Conn left out of this page by its allowlist: tool calls, reasoning and the like.
+    pub omitted_items: u64,
+    /// The IDs of exported entries the node left out because one alone exceeds the reply budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oversized_items: Vec<String>,
+    /// The `export_cursor` of the next call while [`Self::export_has_more`] holds. When the
+    /// export's next entry fits only an answer without children, the node sends no entries and
+    /// returns the cursor it was given, `None` for the first page: the caller asks again with it,
+    /// without children.
+    pub export_next_cursor: Option<String>,
+    pub export_has_more: bool,
+    pub children: Vec<crate::conn::HistoryChild>,
+    pub children_next_cursor: Option<String>,
+    pub children_has_more: bool,
+}
+
+impl Call for TaskHistory {
+    const KIND: &'static str = kind::TASK_HISTORY;
+    type Reply = TaskHistoryReply;
+}
+
 /// Reads the receipt the agent wrote under one handoff ID in a task Instance's checkout, the file
 /// `<git-common-dir>/orbit/receipts/<handoff>.json`. The ID is a UUID, so it names one file in that folder and never
 /// a path. The reply holds one receipt of at most [`crate::conn::MAX_RECEIPT_BYTES`]: JSON-encoded, with every byte
@@ -536,6 +632,7 @@ pub mod kind {
     pub const TASK_METRICS: &str = "task.metrics";
     pub const TASK_RECEIPT: &str = "task.receipt";
     pub const TASK_WORK: &str = "task.work";
+    pub const TASK_HISTORY: &str = "task.history";
     pub const DOCKER_PROCESS_STATE: &str = "process.docker_state";
     pub const CADDY_METRICS_DISCOVERY: &str = "metrics.caddy_discovery";
     pub const WEBSOCKET_HEALTH: &str = "websocket.health";
@@ -555,6 +652,7 @@ pub mod kind {
         TASK_METRICS,
         TASK_RECEIPT,
         TASK_WORK,
+        TASK_HISTORY,
         DOCKER_PROCESS_STATE,
         CADDY_METRICS_DISCOVERY,
         WEBSOCKET_HEALTH,
@@ -595,6 +693,13 @@ pub trait Handler: Send + Sync + 'static {
         _: TaskWork,
     ) -> impl Future<Output = Result<crate::conn::Work, String>> + Send {
         std::future::ready(Err("rpc.unknown: no task.work handler".into()))
+    }
+
+    fn task_history(
+        &self,
+        _: TaskHistory,
+    ) -> impl Future<Output = Result<TaskHistoryReply, String>> + Send {
+        std::future::ready(Err("rpc.unknown: no task.history handler".into()))
     }
 
     fn docker_process_state(&self, _: DockerProcessState) -> Result<Option<String>, String> {
@@ -731,6 +836,10 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::TASK_WORK => {
             let call = decode!(TaskWork);
             encode(&Answer::from(handler.task_work(call).await))
+        }
+        kind::TASK_HISTORY => {
+            let call = decode!(TaskHistory);
+            encode(&Answer::from(handler.task_history(call).await))
         }
         kind::CADDY_METRICS_DISCOVERY => {
             let call = decode!(CaddyMetricsDiscovery);
@@ -1052,6 +1161,169 @@ mod tests {
         assert_eq!(activity.run_count, 0);
         assert_eq!(activity.work_settled, None);
         assert!(!activity.busy());
+    }
+
+    /// Conn Server's `/export` answer, as `conn-engine/src/task_history.rs` builds it: the
+    /// entries its `project` test asserts and the envelope of `ExportPage::finish`.
+    fn station_export() -> serde_json::Value {
+        json!({
+            "version": 1,
+            "threadId": "t1",
+            "delegatedFrom": {"environmentId": "env-1", "threadId": "parent"},
+            "items": [
+                {"itemId": "i1", "runId": "r1", "type": "user_message", "role": "user",
+                 "status": "completed", "startedAt": "a", "completedAt": "b", "updatedAt": "c",
+                 "text": "hello", "createdBy": "user", "inputIntent": "turn_start",
+                 "attachmentCount": 1},
+                {"itemId": "i2", "runId": null, "type": "assistant_message",
+                 "role": "assistant", "text": "answer", "attachmentCount": 0,
+                 "streaming": false},
+                {"itemId": "i3", "runId": "r1", "type": "assistant_message",
+                 "role": "assistant", "status": "completed", "updatedAt": "c", "text": "Done.",
+                 "phase": "final_answer", "attachmentCount": 0, "streaming": false},
+                {"itemId": "i4", "runId": "r1", "type": "proposed_plan", "role": "assistant",
+                 "text": "# Plan", "streaming": true},
+                {"itemId": "i5", "runId": "r1", "type": "user_message", "role": "user",
+                 "text": null, "textOmitted": true, "attachmentCount": 0}
+            ],
+            "omittedItems": 3,
+            "nextCursor": "eyJ2IjoxLCJrIjoiZXhwb3J0In0",
+            "hasMore": true
+        })
+    }
+
+    /// Conn Server's `/children` answer (`store/task_history.rs`, `task_history_children`).
+    fn station_children() -> serde_json::Value {
+        json!({
+            "version": 1,
+            "threadId": "t1",
+            "environmentId": "env-1",
+            "children": [
+                {"threadId": "t2", "projectId": "p1", "createdAt": "2026-12-18T10:00:00.000Z",
+                 "archived": false,
+                 "delegatedFrom": {"environmentId": "env-1", "threadId": "t1"}},
+                {"threadId": "t3", "projectId": null, "createdAt": null, "archived": true,
+                 "delegatedFrom": {"environmentId": "env-1", "threadId": "t1"}}
+            ],
+            "nextCursor": null,
+            "hasMore": false
+        })
+    }
+
+    #[test]
+    fn a_station_task_history_page_decodes_into_the_typed_mirror() {
+        use crate::conn::{HistoryChildrenPage, HistoryExportPage, HistoryItemKind, HistoryPhase};
+
+        let page: HistoryExportPage = serde_json::from_value(station_export()).unwrap();
+        assert_eq!(page.version, crate::conn::TASK_HISTORY_VERSION);
+        assert_eq!(page.omitted_items, 3);
+        assert_eq!(page.items.len(), 5);
+        assert!(page.items.iter().all(crate::conn::HistoryItem::well_formed));
+        assert_eq!(page.items[2].phase, Some(HistoryPhase::FinalAnswer));
+        assert_eq!(page.items[3].kind, HistoryItemKind::ProposedPlan);
+        assert!(page.items[4].text_omitted && page.items[4].text.is_none());
+        // Re-encoded for the Gateway, an entry keeps Conn's field names and drops absent ones.
+        assert_eq!(
+            serde_json::to_value(&page.items[1]).unwrap(),
+            station_export()["items"][1]
+        );
+        assert_eq!(
+            serde_json::to_value(&page.items[4]).unwrap(),
+            station_export()["items"][4]
+        );
+
+        let children: HistoryChildrenPage = serde_json::from_value(station_children()).unwrap();
+        assert_eq!(children.children.len(), 2);
+        assert!(children.children[1].archived);
+        assert_eq!(
+            serde_json::to_value(&children.children[0]).unwrap(),
+            station_children()["children"][0]
+        );
+    }
+
+    #[test]
+    fn a_task_history_page_with_an_unknown_field_or_value_is_refused() {
+        use crate::conn::{HistoryChildrenPage, HistoryExportPage};
+
+        let mut extra = station_export();
+        extra["items"][0]["context"] = json!({"files": ["SECRET"]});
+        assert!(serde_json::from_value::<HistoryExportPage>(extra).is_err());
+        let mut envelope = station_export();
+        envelope["title"] = json!("SECRET-TITLE");
+        assert!(serde_json::from_value::<HistoryExportPage>(envelope).is_err());
+        let mut status = station_export();
+        status["items"][0]["status"] = json!("SECRET-STATUS");
+        assert!(serde_json::from_value::<HistoryExportPage>(status).is_err());
+        let mut kind = station_export();
+        kind["items"][0]["type"] = json!("command_execution");
+        assert!(serde_json::from_value::<HistoryExportPage>(kind).is_err());
+        let mut child = station_children();
+        child["children"][0]["title"] = json!("SECRET");
+        assert!(serde_json::from_value::<HistoryChildrenPage>(child).is_err());
+    }
+
+    #[test]
+    fn a_task_history_entry_must_have_its_types_fields() {
+        use crate::conn::{HistoryActor, HistoryExportPage, HistoryRole};
+
+        let page: HistoryExportPage = serde_json::from_value(station_export()).unwrap();
+        let [user, assistant, _, plan, omitted] = &page.items[..] else {
+            unreachable!()
+        };
+        let broken = [
+            crate::conn::HistoryItem {
+                role: HistoryRole::Assistant,
+                ..user.clone()
+            },
+            crate::conn::HistoryItem {
+                streaming: Some(false),
+                ..user.clone()
+            },
+            crate::conn::HistoryItem {
+                created_by: Some(HistoryActor::User),
+                ..assistant.clone()
+            },
+            crate::conn::HistoryItem {
+                attachment_count: Some(0),
+                ..plan.clone()
+            },
+            crate::conn::HistoryItem {
+                text: Some("x".into()),
+                ..omitted.clone()
+            },
+            crate::conn::HistoryItem {
+                text: None,
+                ..assistant.clone()
+            },
+            crate::conn::HistoryItem {
+                item_id: String::new(),
+                ..user.clone()
+            },
+        ];
+        for item in broken {
+            assert!(!item.well_formed(), "{item:?}");
+        }
+    }
+
+    #[test]
+    fn a_task_history_call_reads_both_parts_and_clamps_its_limit() {
+        let call: TaskHistory =
+            serde_json::from_value(json!({"instance_id": 7, "thread_id": "t1"})).unwrap();
+        assert!(call.include_export && call.include_children);
+        assert_eq!(call.page_limit(), TASK_HISTORY_DEFAULT_LIMIT);
+        let limit = |limit| TaskHistory {
+            limit: Some(limit),
+            ..call.clone()
+        };
+        assert_eq!(limit(0).page_limit(), 1);
+        assert_eq!(limit(120).page_limit(), 120);
+        assert_eq!(limit(10_000).page_limit(), TASK_HISTORY_MAX_LIMIT);
+        assert_eq!(
+            serde_json::to_value(&call).unwrap(),
+            json!({"instance_id": 7, "thread_id": "t1", "include_export": true,
+                   "include_children": true})
+        );
+        assert!(kind::ALL.contains(&TaskHistory::KIND));
     }
 
     #[test]

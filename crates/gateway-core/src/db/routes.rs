@@ -514,7 +514,8 @@ pub struct InstanceTarget {
     pub address: Option<String>,
     /// The Route domain the Instance was created with.
     pub domain: Option<String>,
-    /// FrankenPHP's port in the container; none for a Project that serves no web pages.
+    /// FrankenPHP's port in the container; none for an Instance that runs no FrankenPHP
+    /// ([`crate::validation::instance::serves_web_at`]): a package, or an effective root of `.`.
     pub web_port: Option<u16>,
     /// A production Instance's Route follows the upstream set through Caddy's admin socket.
     pub production: bool,
@@ -526,7 +527,8 @@ pub const WEB_PORT: u16 = 8080;
 /// The Instance an app Route would serve, from the instances table.
 pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
     let row = sql(
-        "SELECT i.id, i.project_id, i.node, i.status, i.address, i.domain, p.type, i.kind
+        "SELECT i.id, i.project_id, i.node, i.status, i.address, i.domain, p.type, i.kind,
+                COALESCE(i.root, p.root)
          FROM instances i JOIN projects p ON p.id = i.project_id WHERE i.id = ?1",
     )?
     .bind(id)
@@ -538,7 +540,9 @@ pub async fn instance_target(id: i64) -> Result<Option<InstanceTarget>> {
     let status: String = r.try_get(3)?;
     let kind: String = r.try_get(6)?;
     let production = r.try_get::<String>(7)? == crate::db::instances::kind::PRODUCTION;
-    let web_port = crate::operations::instances::serves_web_kind(&kind).then_some(WEB_PORT);
+    let root: Option<String> = r.try_get(8)?;
+    let web_port =
+        crate::operations::instances::serves_web_at(&kind, root.as_deref()).then_some(WEB_PORT);
     Ok(Some(InstanceTarget {
         id: r.try_get(0)?,
         project_id: r.try_get(1)?,
@@ -564,7 +568,7 @@ pub struct DomainBinding {
     pub same_node: bool,
     /// The Instance's status, when the Instance exists.
     pub instance_status: Option<String>,
-    /// The Instance's Project serves web pages.
+    /// The Instance runs FrankenPHP: its Project serves web pages and its effective root is a web root, not `.`.
     pub serves_web: bool,
     /// The Instance's node, and its worker node when it has one, are fleet nodes.
     pub placed: bool,
@@ -579,7 +583,8 @@ pub async fn bindings(domain: &str) -> Result<Vec<DomainBinding>> {
                 i.id IS NOT NULL AND r.node = i.node,
                 i.status, p.type,
                 i.id IS NOT NULL AND EXISTS (SELECT 1 FROM nodes n WHERE n.name = i.node)
-                    AND (i.worker_node IS NULL OR EXISTS (SELECT 1 FROM nodes w WHERE w.name = i.worker_node))
+                    AND (i.worker_node IS NULL OR EXISTS (SELECT 1 FROM nodes w WHERE w.name = i.worker_node)),
+                COALESCE(i.root, p.root)
          FROM routes r
          LEFT JOIN instances i ON i.id = r.instance_id
          LEFT JOIN projects p ON p.id = i.project_id
@@ -591,15 +596,16 @@ pub async fn bindings(domain: &str) -> Result<Vec<DomainBinding>> {
     .await?;
     rows.iter()
         .map(|r| {
+            let root: Option<String> = r.try_get(7)?;
             Ok(DomainBinding {
                 route_status: r.try_get(0)?,
                 instance_id: r.try_get(1)?,
                 app_route: r.try_get::<i64>(2)? != 0,
                 same_node: r.try_get::<i64>(3)? != 0,
                 instance_status: r.try_get(4)?,
-                serves_web: r
-                    .try_get::<Option<String>>(5)?
-                    .is_some_and(|kind| crate::operations::instances::serves_web_kind(&kind)),
+                serves_web: r.try_get::<Option<String>>(5)?.is_some_and(|kind| {
+                    crate::operations::instances::serves_web_at(&kind, root.as_deref())
+                }),
                 placed: r.try_get::<i64>(6)? != 0,
             })
         })
@@ -678,6 +684,24 @@ mod tests {
             .unwrap();
         assert!(!domain_taken("new.orbit", None).await.unwrap());
         assert!(insert(&new("new.orbit"), now).await.unwrap().is_some());
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn an_instance_target_at_the_checkout_root_serves_no_web() {
+        db::insert_node("web", "h", &[], Utc::now()).await.unwrap();
+        let id = crate::testing::instance_on("web", "mono", "monorepo", "active").await;
+        let web_port = || async { instance_target(id).await.unwrap().unwrap().web_port };
+        assert_eq!(web_port().await, Some(WEB_PORT));
+        let set =
+            |statement| async move { sql(statement).unwrap().bind(id).update().await.unwrap() };
+        // The Project's `.` reaches the Instance that inherits it.
+        set("UPDATE projects SET root = '.' WHERE id = (SELECT project_id FROM instances WHERE id = ?1)").await;
+        assert_eq!(web_port().await, None);
+        // The Instance's own web root overrides it.
+        set("UPDATE instances SET root = 'public' WHERE id = ?1").await;
+        assert_eq!(web_port().await, Some(WEB_PORT));
+        set("UPDATE instances SET root = '.' WHERE id = ?1").await;
+        assert_eq!(web_port().await, None);
     }
 
     #[laravel::test(app = crate::testing::testing)]

@@ -471,7 +471,7 @@ fn router_agent() -> Application {
             ),
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="},
-                "dns": {"digest": "a".repeat(64)}
+                "dns": {"digest": orbit_gateway_core::vpn_zone::expected_digest(kind, params).unwrap_or_default()}
             })),
             action::CLUSTER_ROUTER_PROBE => {
                 let probes = params["probes"].as_array().unwrap();

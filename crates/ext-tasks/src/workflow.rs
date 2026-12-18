@@ -1158,11 +1158,19 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
     }
 }
 
+/// What the implementer does after `task:start` resumes a check refused for naming an unchanged commit.
+const RESUME_CHECK_INSTRUCTION: &str = "Inspect HEAD in the task instance, ensure it holds a new verified commit, and send a new delivery receipt.";
+
+/// What the implementer does after `task:start` resumes a check that failed too often to repair on its own.
+const RESUME_REPAIR_INSTRUCTION: &str = "Inspect HEAD in the task instance, fix the failure or ensure it holds a new verified commit, and send a new delivery receipt.";
+
 /// What `task:start` does on a task the review round guard stopped. After `review_limit` it releases the held
 /// implementer turn for one more round, the count kept at the limit. After `review_blocked` it releases the held
-/// reviewer turn on the same candidate, with the operator's `evidence` for that commit. After a `check_failed` that ended on the
-/// unchanged candidate refusal it queues one new implementer turn with the refusal and the last findings, instead of
-/// checking the same commit again. Returns whether it changed the workflow.
+/// reviewer turn on the same candidate, with the operator's `evidence` for that commit. After a `check_failed` it queues
+/// one new implementer turn instead of checking the same commit again when that check cannot pass: the unchanged
+/// candidate refusal, with the last findings; another [`crate::check::refusal`] of the delivered commit; or a repair
+/// budget the failures used up. After a check that failed to run it leaves the check to run again. Returns whether it
+/// changed the workflow.
 async fn resume_review_guard(
     task: i64,
     group: &Row,
@@ -1211,17 +1219,35 @@ async fn resume_review_guard(
         .attention
         .as_ref()
         .is_some_and(|attention| attention.reason == AttentionReason::CheckFailed);
-    let Step::Checking { commit, .. } = &workflow.step else {
-        return Ok(false);
-    };
-    if !check_failed || workflow.review.rejected.as_ref() != Some(commit) {
+    if !check_failed {
         return Ok(false);
     }
+    let Some(pending) = workflow.pending_check() else {
+        return Ok(false);
+    };
+    let commit = &pending.commit;
+    let prompt = if workflow.review.rejected.as_ref() == Some(commit) {
+        refusal_prompt(task, workflow.work, commit).await?
+    } else if let Some(reason) = crate::check::refusal(task, &pending).await? {
+        format!(
+            "{reason} The blocked delivery named {}. {RESUME_CHECK_INSTRUCTION}",
+            commit.as_str()
+        )
+    } else if workflow.check_failures >= 3
+        || workflow.same_failed_commit_streak >= SAME_COMMIT_CHECK_FAILURE_LIMIT
+    {
+        let message = group
+            .attention
+            .as_ref()
+            .and_then(|attention| attention.message.clone())
+            .unwrap_or_else(|| format!("The Project check on {} failed.", commit.as_str()));
+        format!("{message} {RESUME_REPAIR_INSTRUCTION}")
+    } else {
+        // A check that could not run, such as an unavailable candidate: running it again needs no new turn.
+        return Ok(false);
+    };
+    let prompt = with_merge_round(prompt, workflow.merge_round.as_ref());
     let work = tasks::find(workflow.work).await?;
-    let prompt = with_merge_round(
-        refusal_prompt(task, workflow.work, commit).await?,
-        workflow.merge_round.as_ref(),
-    );
     let mut next = queue_with(
         group,
         &work,
@@ -2669,6 +2695,30 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
 }
 
 impl Workflow {
+    /// The check this workflow waits on, if it is checking a delivery.
+    fn pending_check(&self) -> Option<PendingCheck> {
+        let Step::Checking {
+            handoff,
+            commit,
+            operation,
+        } = &self.step
+        else {
+            return None;
+        };
+        Some(PendingCheck {
+            handoff_id: *handoff,
+            commit: commit.clone(),
+            operation: *operation,
+            merge_round: self.merge_round.clone(),
+            feedback_base: self.feedback_base.clone(),
+            correction_base: self
+                .correction
+                .as_ref()
+                .map(|round| round.prior_candidate.clone()),
+            rejected: self.review.rejected.clone(),
+        })
+    }
+
     /// The commits a turn of this workflow's piece of work compares in its context.
     fn pins(&self) -> Pins<'_> {
         Pins {
@@ -2939,30 +2989,10 @@ pub(crate) struct PendingCheck {
 }
 
 pub(crate) async fn pending_check(task: i64) -> HostResult<Option<PendingCheck>> {
-    Ok(match store::workflow(task).await? {
-        Some(Workflow {
-            step:
-                Step::Checking {
-                    handoff,
-                    commit,
-                    operation,
-                },
-            merge_round,
-            feedback_base,
-            correction,
-            review,
-            ..
-        }) => Some(PendingCheck {
-            handoff_id: handoff,
-            commit,
-            operation,
-            merge_round,
-            feedback_base,
-            correction_base: correction.map(|round| round.prior_candidate),
-            rejected: review.rejected,
-        }),
-        _ => None,
-    })
+    Ok(store::workflow(task)
+        .await?
+        .as_ref()
+        .and_then(Workflow::pending_check))
 }
 
 pub(crate) async fn record_check(task: i64, id: Uuid) -> HostResult<()> {

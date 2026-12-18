@@ -142,6 +142,34 @@ async fn a_clone_needs_an_active_candidate_an_app_prod_node_and_a_free_name(app:
         (st, res["error"]["code"].as_str()),
         (StatusCode::CONFLICT, Some("instance.candidate_unavailable"))
     );
+    // A monorepo candidate at the checkout root `.` has no web root to release.
+    let mono = instance_on("dev", "mono", "monorepo", status::ACTIVE).await;
+    db::sql(
+        "UPDATE projects SET root = '.' WHERE id = (SELECT project_id FROM instances WHERE id = ?1)",
+    )
+    .unwrap()
+    .bind(mono)
+    .update()
+    .await
+    .unwrap();
+    let (st, res) = call(
+        &s,
+        Method::POST,
+        &clone_url(mono),
+        Some(body("prod", "production")),
+    )
+    .await;
+    assert_eq!(
+        (st, res["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("instance.candidate_unavailable")),
+        "{res}"
+    );
+    assert!(
+        res["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("checkout root")),
+        "{res}"
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]

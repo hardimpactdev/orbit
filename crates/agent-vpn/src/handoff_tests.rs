@@ -165,16 +165,18 @@ fn retire_fails_while_the_interface_is_still_there() {
 }
 
 #[test]
-fn retire_then_role_removal_clears_the_fence() {
+fn retire_then_role_removal_clears_the_fence_and_preserves_dns() {
     let f = Fixture::new("orbit");
     make_hub(&f);
     let (dns, file) = private_dns(&f);
     retire_hub(&f.host).unwrap();
     assert!(file.exists());
-    // The vpn role leaving the node is the one path that withdraws the DNS, and it lifts the fence.
-    remove_hub(&f.host, &dns, false).unwrap();
+    // The vpn role leaving the node lifts the fence; the private DNS is the dns role's and stays as it was.
+    let out = remove_hub(&f.host, false).unwrap();
+    assert!(out.get("dns_withdrawn").is_none(), "{out}");
     assert!(!f.host.fence().exists());
-    assert!(!file.exists());
+    assert!(file.exists(), "VPN removal preserves the saved zone");
+    assert!(dns.saved_zone().unwrap().is_some());
     make_hub(&f);
     assert!(f.kernel.exists("orbit"));
 }

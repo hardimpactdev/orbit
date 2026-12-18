@@ -115,22 +115,30 @@ pub fn host_policy_for(
         roles::access::INSTANCE_REVERB_PORT,
     ];
     let installed_roles = role::installed_roles(&effective.role_marks());
+    // The `dns` role answers on the WireGuard interface, which the floor admits whole, and on the LAN address its
+    // published zone names: only that address's /24 reaches port 53 there.
+    let lan_dns = if installed_roles.iter().any(|role| role == "dns") {
+        roles::dns::published_lan(&effective).into_iter().collect()
+    } else {
+        Vec::new()
+    };
     if roles::ai_forwarder::enabled(&effective)
         && installed_roles.iter().any(|role| role == "app-dev")
     {
         bridge_input_ports.push(orbit_ai_forwarder::PORT);
     }
     let mut role_ports = Vec::new();
-    // `gateway` keeps the broker transport ports until the broker cutover and `nats` owns them, so a node
-    // holding both opens each port once.
+    // `gateway` keeps the broker transport ports until the broker cutover (`broker_external`), after which the `nats`
+    // node owns the agent and WebSocket ports. A node holding both opens each port once.
     let mut transport = BTreeSet::new();
     for installed in installed_roles {
         match installed.as_str() {
-            "gateway" | "nats" => {
+            role @ ("gateway" | "nats") => {
+                let broker = role == "nats" || !ports.broker_external;
                 for (label, port) in [
                     ("nats", Some(ports.nats)),
-                    ("nats-agent", Some(ports.agent_nats)),
-                    ("nats-realtime", ports.realtime),
+                    ("nats-agent", broker.then_some(ports.agent_nats)),
+                    ("nats-realtime", ports.realtime.filter(|_| broker)),
                 ] {
                     if let Some(port) = port.filter(|&p| transport.insert(p)) {
                         role_ports.push(ServicePort {
@@ -174,6 +182,7 @@ pub fn host_policy_for(
         role_ports,
         lan_databases: Vec::new(),
         lan_peers: Vec::new(),
+        lan_dns,
     }
 }
 
@@ -321,6 +330,7 @@ impl<N: Netfilter + Copy> HostFirewall<'_, N> {
             agent_nats: ports.agent_nats,
             realtime: ports.realtime,
             wireguard: ports.wireguard,
+            broker_external: false,
         }))
     }
 
@@ -1309,6 +1319,7 @@ pub(crate) mod tests {
             agent_nats: NonZeroU16::new(4253).unwrap(),
             realtime: NonZeroU16::new(4254),
             wireguard: NonZeroU16::new(51821),
+            broker_external: false,
         }
     }
 
@@ -1343,6 +1354,45 @@ pub(crate) mod tests {
                 .iter()
                 .any(|port| port.label == "nats-agent" && port.port == 4253)
         );
+    }
+
+    #[test]
+    fn gateway_drops_the_broker_agent_and_websocket_ports_after_the_broker_cutover() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = settings(&dir);
+        fs::create_dir_all(settings.role_marks()).unwrap();
+        let mark = |role: &str| {
+            fs::write(Path::new(&settings.role_marks()).join(role), "installed").unwrap();
+        };
+        mark("gateway");
+        let kernel = TestKernel::default();
+        let host = kernel.host(&settings);
+        let labels = |ports: TransportPorts| {
+            let mut labels: Vec<(String, u16)> = host
+                .firewall(PolicyMode::Enforce, Some(ports))
+                .policy
+                .role_ports
+                .iter()
+                .filter(|p| p.label.starts_with("nats"))
+                .map(|p| (p.label.clone(), p.port))
+                .collect();
+            labels.sort();
+            labels
+        };
+        let all = vec![
+            ("nats".to_owned(), 4252),
+            ("nats-agent".to_owned(), 4253),
+            ("nats-realtime".to_owned(), 4254),
+        ];
+        assert_eq!(labels(test_ports()), all);
+        let cut_over = TransportPorts {
+            broker_external: true,
+            ..test_ports()
+        };
+        assert_eq!(labels(cut_over), [("nats".to_owned(), 4252)]);
+        // The `nats` node itself keeps every broker port.
+        mark("nats");
+        assert_eq!(labels(cut_over), all);
     }
 
     #[test]
@@ -1509,6 +1559,48 @@ Port invalid
             assert!(!policy.role_ports.iter().any(|p| p.port == 53), "{held:?}");
             assert_eq!(policy.wireguard_interface.as_deref(), Some("orbit"));
             assert_eq!(policy.wireguard_ports, vec![51821]);
+            assert_eq!(
+                policy.lan_dns,
+                Vec::<std::net::Ipv4Addr>::new(),
+                "no LAN listener published"
+            );
+
+            // A zone published with a LAN address opens port 53 there for its subnet only, still no WAN role port;
+            // `vpn` alone never does.
+            fs::create_dir_all(dir.path().join("vpn")).unwrap();
+            fs::write(
+                dir.path().join("vpn/dns.json"),
+                r#"{"listen":"10.6.0.1","lan":"192.168.6.10","zone":{}}"#,
+            )
+            .unwrap();
+            let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports());
+            assert_eq!(policy.role_ports, Vec::new(), "{held:?}");
+            let expected: Vec<std::net::Ipv4Addr> = if held.contains(&"dns") {
+                vec!["192.168.6.10".parse().unwrap()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(policy.lan_dns, expected, "{held:?}");
+            let input = orbit_firewall::policy::floor_after("input", &policy);
+            assert!(
+                input
+                    .iter()
+                    .filter(|(comment, _, _)| comment.starts_with("floor:role"))
+                    .all(|(_, exprs, _)| !exprs.iter().any(|e| matches!(
+                        e,
+                        orbit_firewall::nft::Expr::Cmp { data, .. } if data == &53u16.to_be_bytes()
+                    ))),
+                "{held:?}"
+            );
+
+            // LAN removal: a zone without `lan` closes it again.
+            fs::write(
+                dir.path().join("vpn/dns.json"),
+                r#"{"listen":"10.6.0.1","zone":{}}"#,
+            )
+            .unwrap();
+            let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports());
+            assert_eq!(policy.lan_dns, Vec::<std::net::Ipv4Addr>::new(), "{held:?}");
         }
     }
 }

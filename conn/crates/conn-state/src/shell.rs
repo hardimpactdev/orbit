@@ -2426,6 +2426,67 @@ mod tests {
     }
 
     #[test]
+    fn hub_filings_from_the_cache_block_station_overrides_until_a_live_read_replaces_them() {
+        let threads = vec![
+            filed_by_station("t1", 40),
+            filed_by_station("t2", 41),
+            filed_by_station("t3", 85),
+        ];
+        let mut state = snapshot(threads, None);
+        state.set_hub_environment_ids(vec!["env-a".to_owned()]);
+        let key = |state: &ShellState, id: &str| {
+            state
+                .project_key(state.thread(id).expect("held"))
+                .into_owned()
+        };
+        let project = |id: i64, slug: &str| HubProject {
+            id,
+            slug: slug.to_owned(),
+            name: format!("{slug} name"),
+            icon: None,
+        };
+        // Cold start: the confirmed cache holds t1 under 85, t2 unfiled.
+        let cached = Arc::new(HubFilings::cached(
+            ["env-a".to_owned()],
+            [project(85, "mini"), project(86, "maxi")],
+            [("env-a".to_owned(), "t1".to_owned(), 85)],
+        ));
+        state.set_hub_filings(Some(Arc::clone(&cached)));
+        assert!(state.hub_filings().is_some_and(HubFilings::is_cached));
+        assert_eq!(
+            key(&state, "t1"),
+            "orbit-project:85",
+            "cache beats Station's 40"
+        );
+        assert_eq!(key(&state, "t2"), "p", "cached Unfiled blocks Station's 41");
+        assert_eq!(
+            key(&state, "t3"),
+            "p",
+            "Station naming a Hub Project files nothing"
+        );
+        let t1 = state.thread("t1").expect("t1");
+        assert_eq!(
+            state.orbit_filing(t1).slug(),
+            Some("mini"),
+            "the Hub's slug, not Station's"
+        );
+
+        // The live read reassigns t1 and drops Project 85: the cache's view goes whole.
+        state.set_hub_filings(Some(Arc::new(HubFilings::new(
+            ["env-a".to_owned()],
+            [project(86, "maxi")],
+            [("env-a".to_owned(), "t1".to_owned(), 86)],
+        ))));
+        assert!(state.hub_filings().is_some_and(|h| !h.is_cached()));
+        assert_eq!(key(&state, "t1"), "orbit-project:86");
+        assert_eq!(key(&state, "t3"), "p");
+
+        // Sign-out or an account switch drops the index: only then does Station speak again.
+        state.set_hub_filings(None);
+        assert_eq!(key(&state, "t1"), "orbit-project:40");
+    }
+
+    #[test]
     fn identical_thread_ids_resolve_by_their_own_environment() {
         let mut primary = snapshot(vec![thread_json("shared", "p", |_| {})], None);
         let linked = ShellState::from_parts(

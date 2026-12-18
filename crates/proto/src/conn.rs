@@ -331,3 +331,177 @@ pub struct Uncommitted {
     #[serde(default)]
     pub truncated: bool,
 }
+
+/// The task history shape version this node reads: Conn Server's `TASK_HISTORY_VERSION`
+/// (`conn-engine/src/task_history.rs`). A page of any other version is refused.
+pub const TASK_HISTORY_VERSION: u32 = 1;
+
+/// One entry of a thread's task history export, as Conn Server's allowlist builds it
+/// (`conn-engine/src/task_history.rs`, `project`): only user messages, assistant messages and
+/// proposed plans, each with the named fields only. An unknown field or value is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistoryItem {
+    pub item_id: String,
+    pub run_id: Option<String>,
+    #[serde(rename = "type")]
+    pub kind: HistoryItemKind,
+    pub role: HistoryRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<HistoryStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    /// `None` exactly when Conn dropped the text from its store ([`Self::text_omitted`]).
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_omitted: bool,
+    /// User messages only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<HistoryActor>,
+    /// User messages only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_intent: Option<HistoryInputIntent>,
+    /// Assistant messages only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<HistoryPhase>,
+    /// User and assistant messages; never a proposed plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment_count: Option<u64>,
+    /// Assistant messages and proposed plans; never a user message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming: Option<bool>,
+}
+
+impl HistoryItem {
+    /// Whether the entry has exactly the fields Conn's allowlist gives its type.
+    #[must_use]
+    pub fn well_formed(&self) -> bool {
+        let text = self.text.is_some() != self.text_omitted;
+        let shape = match self.kind {
+            HistoryItemKind::UserMessage => {
+                self.role == HistoryRole::User
+                    && self.phase.is_none()
+                    && self.attachment_count.is_some()
+                    && self.streaming.is_none()
+            }
+            HistoryItemKind::AssistantMessage => {
+                self.role == HistoryRole::Assistant
+                    && self.created_by.is_none()
+                    && self.input_intent.is_none()
+                    && self.attachment_count.is_some()
+                    && self.streaming.is_some()
+            }
+            HistoryItemKind::ProposedPlan => {
+                self.role == HistoryRole::Assistant
+                    && self.created_by.is_none()
+                    && self.input_intent.is_none()
+                    && self.phase.is_none()
+                    && self.attachment_count.is_none()
+                    && self.streaming.is_some()
+            }
+        };
+        text && shape && !self.item_id.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryItemKind {
+    UserMessage,
+    AssistantMessage,
+    ProposedPlan,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryRole {
+    User,
+    Assistant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryStatus {
+    Idle,
+    Pending,
+    Running,
+    Waiting,
+    Completed,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryActor {
+    User,
+    Agent,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryInputIntent {
+    TurnStart,
+    QueuedTurn,
+    Steer,
+    PromotedQueuedToSteer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryPhase {
+    Commentary,
+    PartialAnswer,
+    FinalAnswer,
+}
+
+/// The thread that delegated a thread: its environment and thread IDs only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DelegatedFrom {
+    pub environment_id: String,
+    pub thread_id: String,
+}
+
+/// One thread a task thread delegated to, as Conn Server's `/children` lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistoryChild {
+    pub thread_id: String,
+    pub project_id: Option<String>,
+    pub created_at: Option<String>,
+    pub archived: bool,
+    pub delegated_from: Option<DelegatedFrom>,
+}
+
+/// One page of `GET /api/orbit/threads/{threadId}/export`, decoded field by field. The node
+/// never passes Conn's JSON on: it reads it into these types and sends them.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistoryExportPage {
+    pub version: u32,
+    pub thread_id: String,
+    pub delegated_from: Option<DelegatedFrom>,
+    pub items: Vec<HistoryItem>,
+    pub omitted_items: u64,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}
+
+/// One page of `GET /api/orbit/threads/{threadId}/children`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HistoryChildrenPage {
+    pub version: u32,
+    pub thread_id: String,
+    pub environment_id: String,
+    pub children: Vec<HistoryChild>,
+    pub next_cursor: Option<String>,
+    pub has_more: bool,
+}

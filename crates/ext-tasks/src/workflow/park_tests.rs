@@ -806,8 +806,8 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     )
     .await
     .unwrap();
+    // A check that could not run, with no repair attempt spent: `task:start` runs it again.
     edit(group.id, |workflow| {
-        workflow.check_failures = 3;
         workflow.step = Step::Checking {
             handoff,
             commit: commit(HEAD),
@@ -818,7 +818,7 @@ async fn a_check_failed_task_parks_and_wakes_on_task_start(_app: Application) {
     tasks_store::flag(
         group.id,
         AttentionReason::CheckFailed,
-        Some("The Project check failed."),
+        Some("instance.check_candidate_unavailable: The checkout is not clean."),
         Utc::now(),
     )
     .await

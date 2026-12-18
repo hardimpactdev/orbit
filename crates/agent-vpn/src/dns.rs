@@ -2,8 +2,9 @@
 //! `PrivateDnsRequestHandler`, `PrivateDnsTransportServer`, `SocketPrivateDnsUpstream`) and its dnsmasq backend. The
 //! protocol work is hickory-server's; this file holds Orbit's rules.
 //!
-//! - It listens on UDP and TCP port 53 of the hub's WireGuard address, bound with `IP_FREEBIND` (Orbit's socket unit
-//!   sets `FreeBind=yes`), so it binds before the tunnel is up.
+//! - It listens on UDP and TCP port 53 of the `dns` holder's WireGuard address, and of its LAN address when the zone
+//!   names one, bound with `IP_FREEBIND` (Orbit's socket unit sets `FreeBind=yes`), so it binds before the tunnel is
+//!   up. No local listener is ever an upstream.
 //! - Zone names answer from [`Zone`]: A records with TTL 30 and the AA flag, NODATA for other types.
 //! - Every other name goes as the raw query to the hub's upstream resolvers: the non-loopback servers in
 //!   `/run/systemd/resolve/resolv.conf`, else `1.1.1.1` and `8.8.8.8` (Orbit's dnsmasq `no-resolv` upstreams). UDP with a
@@ -16,7 +17,8 @@
 //!
 //! Port 53 moves to the standalone `orbit-dns.service`, which answers from the same file. [`Dns::stop_for_handover`]
 //! releases the sockets and leaves the file in place; while handed over, [`Dns::apply`] still saves each zone (the
-//! service reloads it) and never binds. [`Dns::resume_after_handover`] serves in-process again, for a rollback.
+//! service reloads it) and never binds. [`Dns::resume_after_handover`] serves in-process again, for a rollback. Until
+//! the service owns the port, this server is the fallback that keeps a node answering through an agent upgrade.
 
 use std::{
     fs,
@@ -60,7 +62,10 @@ pub struct Dns {
     port: u16,
     runtime: Option<Handle>,
     zone: Arc<RwLock<Arc<Zone>>>,
-    serving: Mutex<Option<Serving>>,
+    /// The addresses every listener serves, never used as upstreams.
+    locals: Arc<RwLock<Vec<IpAddr>>>,
+    /// One listener per address: the WireGuard address, and the LAN address when the zone names one.
+    serving: Mutex<Vec<Serving>>,
     /// Port 53 belongs to `orbit-dns.service`: zones are saved and never bound here.
     handed_over: AtomicBool,
 }
@@ -100,9 +105,10 @@ impl Dns {
                 );
             }
             Ok(Some(published)) => {
+                let listeners = published.listeners();
                 *dns.zone.write().expect("zone lock") = Arc::new(published.zone);
-                match dns.listen(published.listen) {
-                    Ok(()) => tracing::info!(listen = %published.listen, "private DNS serving"),
+                match dns.listen(&listeners) {
+                    Ok(()) => tracing::info!(listen = ?listeners, "private DNS serving"),
                     Err(err) => tracing::error!(%err, "private DNS listen failed"),
                 }
             }
@@ -128,7 +134,8 @@ impl Dns {
             port,
             runtime,
             zone: Arc::default(),
-            serving: Mutex::new(None),
+            locals: Arc::default(),
+            serving: Mutex::new(Vec::new()),
             handed_over: AtomicBool::new(false),
         }
     }
@@ -148,26 +155,29 @@ impl Dns {
     /// caller resumes it ([`Dns::resume_after_handover`]).
     pub fn stop_for_handover(&self) -> Result<(), String> {
         self.handed_over.store(true, Ordering::SeqCst);
-        let Some(serving) = self.serving.lock().expect("serving lock").take() else {
-            return Ok(());
-        };
-        serving.task.abort();
-        let socket = SocketAddr::new(serving.listen, serving.port);
+        let stopped = std::mem::take(&mut *self.serving.lock().expect("serving lock"));
+        for serving in &stopped {
+            serving.task.abort();
+        }
         let deadline = Instant::now() + RELEASE_TIMEOUT;
-        loop {
-            let held = if serving.task.is_finished() {
-                released(socket).err().map(|e| e.to_string())
-            } else {
-                Some("listener still running".into())
-            };
-            match held {
-                None => return Ok(()),
-                Some(why) if Instant::now() >= deadline => {
-                    return Err(format!("vpn.dns_release_failed: {socket}: {why}"));
+        for serving in stopped {
+            let socket = SocketAddr::new(serving.listen, serving.port);
+            loop {
+                let held = if serving.task.is_finished() {
+                    released(socket).err().map(|e| e.to_string())
+                } else {
+                    Some("listener still running".into())
+                };
+                match held {
+                    None => break,
+                    Some(why) if Instant::now() >= deadline => {
+                        return Err(format!("vpn.dns_release_failed: {socket}: {why}"));
+                    }
+                    Some(_) => std::thread::sleep(Duration::from_millis(20)),
                 }
-                Some(_) => std::thread::sleep(Duration::from_millis(20)),
             }
         }
+        Ok(())
     }
 
     /// Serves in-process again after [`Dns::stop_for_handover`]: loads the saved zone and listens on its address. With
@@ -181,8 +191,9 @@ impl Dns {
         let Some(published) = self.saved()? else {
             return Ok(());
         };
+        let listeners = published.listeners();
         *self.zone.write().expect("zone lock") = Arc::new(published.zone);
-        self.listen(published.listen)
+        self.listen(&listeners)
     }
 
     /// Whether the in-process listener is up.
@@ -190,8 +201,19 @@ impl Dns {
         self.serving
             .lock()
             .expect("serving lock")
-            .as_ref()
-            .is_some_and(|serving| !serving.task.is_finished())
+            .iter()
+            .any(|serving| !serving.task.is_finished())
+    }
+
+    /// The port the in-process listener on `address` is bound to, while it listens there: the server's own port, or
+    /// the one the kernel picked for port 0.
+    pub fn port_of(&self, address: IpAddr) -> Option<u16> {
+        self.serving
+            .lock()
+            .expect("serving lock")
+            .iter()
+            .find(|serving| serving.listen == address && !serving.task.is_finished())
+            .map(|serving| serving.port)
     }
 
     /// The saved listen address and zone (`<state>/vpn/dns.json`), validated.
@@ -203,13 +225,13 @@ impl Dns {
         self.saved()
     }
 
-    /// The port the server listens on, while it listens.
+    /// The port the server listens on (its first address), while it listens.
     #[cfg(test)]
     fn port(&self) -> Option<u16> {
         self.serving
             .lock()
             .expect("serving lock")
-            .as_ref()
+            .first()
             .map(|serving| serving.port)
     }
 
@@ -229,13 +251,16 @@ impl Dns {
         Ok(Some(published))
     }
 
-    /// `vpn.converge`'s DNS part: saves the zone, answers from it at once, and listens on `listen`. An invalid zone is
-    /// refused before anything changes: the saved file and the zone being served stay as they were. While handed over
-    /// the zone is saved for `orbit-dns.service` and nothing is bound.
+    /// `dns.converge` (and an older Hub's `vpn.converge` DNS part): saves the zone, answers from it at once, and listens
+    /// on every address of `published` ([`Published::listeners`]). An invalid zone, or an address that cannot be bound,
+    /// is refused before anything changes: the saved file, the listeners and the zone being served stay as they were.
+    /// While handed over the zone is saved for `orbit-dns.service` and nothing is bound.
     pub fn apply(&self, published: Published) -> Result<Value, String> {
         published.zone.validate()?;
-        let bytes = serde_json::to_vec(&published).map_err(|e| e.to_string())?;
+        let bytes = published.to_bytes();
         let digest = hex(&Sha256::digest(&bytes));
+        let listeners = published.listeners();
+        self.listen(&listeners)?;
         let changed = fs::read(&self.file).ok().as_deref() != Some(bytes.as_slice());
         if changed {
             let dir = self.file.parent().expect("file has a folder");
@@ -250,9 +275,9 @@ impl Dns {
         let records = published.zone.records.len();
         let suffixes = published.zone.suffixes.len();
         *self.zone.write().expect("zone lock") = Arc::new(published.zone);
-        self.listen(published.listen)?;
         Ok(json!({
             "listen": published.listen,
+            "lan": published.lan,
             "records": records,
             "suffixes": suffixes,
             "digest": digest,
@@ -260,9 +285,24 @@ impl Dns {
         }))
     }
 
-    /// Stops serving and deletes the saved zone (the vpn role leaves the node). Answers whether a zone was saved.
+    /// Puts `previous` back after a zone that could not be verified: the zone saved before, or none. Used by
+    /// `dns.converge` so a failed activation keeps the last working zone.
+    ///
+    /// # Errors
+    ///
+    /// The previous zone could not be saved or served again.
+    pub fn restore(&self, previous: Option<Published>) -> Result<(), String> {
+        match previous {
+            Some(published) => self.apply(published).map(drop),
+            None => self.withdraw().map(drop),
+        }
+    }
+
+    /// Stops serving and deletes the saved zone (the dns role leaves the node). Answers whether a zone was saved.
+    /// Deleting the file alone never stops `orbit-dns.service`, which keeps its last zone: retirement stops the
+    /// service first.
     pub fn withdraw(&self) -> Result<bool, String> {
-        if let Some(serving) = self.serving.lock().expect("serving lock").take() {
+        for serving in std::mem::take(&mut *self.serving.lock().expect("serving lock")) {
             serving.task.abort();
         }
         *self.zone.write().expect("zone lock") = Arc::default();
@@ -273,8 +313,9 @@ impl Dns {
         }
     }
 
-    /// Listens on `address`, moving the listener when the address changed.
-    fn listen(&self, address: IpAddr) -> Result<(), String> {
+    /// Listens on exactly `addresses`: binds the ones not served yet, then retires the ones no longer asked for. When
+    /// any bind fails, the listeners bound in this call close and the previous ones keep serving.
+    fn listen(&self, addresses: &[IpAddr]) -> Result<(), String> {
         let Some(runtime) = &self.runtime else {
             return Ok(());
         };
@@ -282,15 +323,36 @@ impl Dns {
             return Ok(());
         }
         let mut serving = self.serving.lock().expect("serving lock");
-        if let Some(current) = serving.as_ref()
-            && current.listen == address
-            && !current.task.is_finished()
-        {
-            return Ok(());
+        serving.retain(|current| !current.task.is_finished());
+        let mut started = Vec::new();
+        for &address in addresses {
+            if serving.iter().any(|current| current.listen == address) {
+                continue;
+            }
+            match self.spawn(runtime, address) {
+                Ok(listener) => started.push(listener),
+                Err(err) => {
+                    for listener in started {
+                        listener.task.abort();
+                    }
+                    return Err(err);
+                }
+            }
         }
-        if let Some(previous) = serving.take() {
-            previous.task.abort();
-        }
+        serving.retain(|current| {
+            let wanted = addresses.contains(&current.listen);
+            if !wanted {
+                current.task.abort();
+            }
+            wanted
+        });
+        serving.extend(started);
+        *self.locals.write().expect("locals lock") = addresses.to_vec();
+        Ok(())
+    }
+
+    /// One listener, UDP and TCP, on `address`.
+    fn spawn(&self, runtime: &Handle, address: IpAddr) -> Result<Serving, String> {
         let socket = SocketAddr::new(address, self.port);
         let (udp, tcp) =
             bind(socket).map_err(|e| format!("vpn.dns_listen_failed: {socket}: {e}"))?;
@@ -305,6 +367,7 @@ impl Dns {
             .map_err(|e| format!("vpn.dns_listen_failed: {e}"))?;
         let handler = Handler {
             zone: self.zone.clone(),
+            locals: self.locals.clone(),
             listen: address,
         };
         let task = runtime.spawn(async move {
@@ -315,12 +378,11 @@ impl Dns {
                 tracing::error!(%err, "private DNS stopped");
             }
         });
-        *serving = Some(Serving {
+        Ok(Serving {
             listen: address,
             port,
             task,
-        });
-        Ok(())
+        })
     }
 }
 
@@ -372,55 +434,116 @@ fn released(address: SocketAddr) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Asks the server at `address` for a name of `zone` over UDP and then TCP, and accepts only an authoritative answer
-/// from it: proof that a server answering this zone owns the port. A zone with no names accepts any reply.
+/// How many zone names a probe asks at most.
+const PROBE_NAMES: usize = 8;
+
+/// Asks the server at `address` for names of `zone` over UDP and then TCP, and accepts only the authoritative answer
+/// `zone` gives the asking address: proof that a server answering this zone owns the port. A zone with no names
+/// accepts any reply.
 ///
 /// # Errors
 ///
 /// Which transport got no answer, or a wrong one.
 pub fn probe(address: SocketAddr, zone: &Zone, timeout: Duration) -> Result<(), String> {
-    use hickory_server::proto::{
-        op::{MessageType, OpCode, Query},
-        rr::Name,
+    verify_answers(address, zone, None, timeout)
+}
+
+/// [`probe`] that asks first the names whose answer differs from `previous`, so a server still answering the previous
+/// zone fails: a stale answer is never taken for the new zone.
+///
+/// # Errors
+///
+/// Which transport and name got no answer, or a wrong one.
+pub fn verify_answers(
+    address: SocketAddr,
+    zone: &Zone,
+    previous: Option<&Zone>,
+    timeout: Duration,
+) -> Result<(), String> {
+    use hickory_server::proto::op::{MessageType, OpCode, Query};
+    let names = probe_names(zone, previous);
+    let expect_zone = !names.is_empty();
+    let names = if expect_zone {
+        names
+    } else {
+        vec!["orbit-dns-probe.invalid".to_owned()]
     };
-    let name = zone
+    for name in names {
+        let fqdn = hickory_server::proto::rr::Name::from_ascii(format!("{name}."))
+            .map_err(|e| format!("dns.probe: {name}: {e}"))?;
+        // Any id the reply must echo; the probe asks one question and waits for its answer only.
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0x4f44, |d| (d.subsec_nanos() >> 8) as u16);
+        let mut query = Message::new(id, MessageType::Query, OpCode::Query);
+        query.add_query(Query::query(fqdn, RecordType::A));
+        let bytes = query.to_vec().map_err(|e| format!("dns.probe: {e}"))?;
+        let check =
+            |transport: &str, reply: std::io::Result<(Vec<u8>, IpAddr)>| -> Result<(), String> {
+                let fail = |why: String| format!("dns.probe_{transport}: {address}: {why}");
+                let (reply, source) = reply.map_err(|e| fail(e.to_string()))?;
+                let reply = Message::from_vec(&reply).map_err(|e| fail(e.to_string()))?;
+                if reply.metadata.id != id || reply.metadata.message_type != MessageType::Response {
+                    return Err(fail("not a reply to the probe".into()));
+                }
+                if !expect_zone {
+                    return Ok(());
+                }
+                if !reply.metadata.authoritative {
+                    return Err(fail(format!("{name} not answered from the zone")));
+                }
+                let got: Vec<Ipv4Addr> = reply
+                    .answers
+                    .iter()
+                    .filter_map(|record| match &record.data {
+                        RData::A(a) => Some(a.0),
+                        _ => None,
+                    })
+                    .collect();
+                let expected = match zone.answer(&name, true, source) {
+                    Answer::Address(ip) => vec![ip],
+                    Answer::NoData | Answer::Forward => Vec::new(),
+                };
+                if got != expected {
+                    return Err(fail(format!(
+                        "{name} answered {got:?}, the published zone answers {expected:?}"
+                    )));
+                }
+                Ok(())
+            };
+        check("udp", probe_udp(address, &bytes, timeout))?;
+        check("tcp", probe_tcp(address, &bytes, timeout))?;
+    }
+    Ok(())
+}
+
+/// The zone names a probe asks, at most [`PROBE_NAMES`]: those whose answer changed from `previous` first.
+fn probe_names(zone: &Zone, previous: Option<&Zone>) -> Vec<String> {
+    let any = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let mut names: Vec<(bool, String)> = zone
         .records
         .keys()
         .chain(zone.suffixes.keys())
-        .next()
-        .cloned();
-    let expect_authority = name.is_some();
-    let name = name.unwrap_or_else(|| "orbit-dns-probe.invalid".into());
-    let fqdn = Name::from_ascii(format!("{}.", name.trim_end_matches('.')))
-        .map_err(|e| format!("dns.probe: {name}: {e}"))?;
-    // Any id the reply must echo; the probe asks one question and waits for its answer only.
-    let id = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0x4f44, |d| (d.subsec_nanos() >> 8) as u16);
-    let mut query = Message::new(id, MessageType::Query, OpCode::Query);
-    query.add_query(Query::query(fqdn, RecordType::A));
-    let bytes = query.to_vec().map_err(|e| format!("dns.probe: {e}"))?;
-    let check = |transport: &str, reply: std::io::Result<Vec<u8>>| -> Result<(), String> {
-        let reply = reply.map_err(|e| format!("dns.probe_{transport}: {address}: {e}"))?;
-        let reply = Message::from_vec(&reply)
-            .map_err(|e| format!("dns.probe_{transport}: {address}: {e}"))?;
-        if reply.metadata.id != id || reply.metadata.message_type != MessageType::Response {
-            return Err(format!(
-                "dns.probe_{transport}: {address}: not a reply to the probe"
-            ));
-        }
-        if expect_authority && !reply.metadata.authoritative {
-            return Err(format!(
-                "dns.probe_{transport}: {address}: {name} not answered from the zone"
-            ));
-        }
-        Ok(())
-    };
-    check("udp", probe_udp(address, &bytes, timeout))?;
-    check("tcp", probe_tcp(address, &bytes, timeout))
+        .map(|name| {
+            let same = previous
+                .is_some_and(|old| old.answer(name, true, any) == zone.answer(name, true, any));
+            (same, name.clone())
+        })
+        .collect();
+    names.sort();
+    names.dedup_by(|a, b| a.1 == b.1);
+    names
+        .into_iter()
+        .take(PROBE_NAMES)
+        .map(|(_, name)| name)
+        .collect()
 }
 
-fn probe_udp(address: SocketAddr, query: &[u8], timeout: Duration) -> std::io::Result<Vec<u8>> {
+fn probe_udp(
+    address: SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+) -> std::io::Result<(Vec<u8>, IpAddr)> {
     let local: SocketAddr = match address {
         SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
         SocketAddr::V6(_) => (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
@@ -428,16 +551,22 @@ fn probe_udp(address: SocketAddr, query: &[u8], timeout: Duration) -> std::io::R
     let socket = std::net::UdpSocket::bind(local)?;
     socket.set_read_timeout(Some(timeout))?;
     socket.connect(address)?;
+    let source = socket.local_addr()?.ip();
     socket.send(query)?;
     let mut buffer = vec![0u8; 65_535];
     let read = socket.recv(&mut buffer)?;
     buffer.truncate(read);
-    Ok(buffer)
+    Ok((buffer, source))
 }
 
-fn probe_tcp(address: SocketAddr, query: &[u8], timeout: Duration) -> std::io::Result<Vec<u8>> {
+fn probe_tcp(
+    address: SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+) -> std::io::Result<(Vec<u8>, IpAddr)> {
     use std::io::{Read, Write};
     let mut stream = std::net::TcpStream::connect_timeout(&address, timeout)?;
+    let source = stream.local_addr()?.ip();
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
     let length = u16::try_from(query.len()).map_err(std::io::Error::other)?;
@@ -447,7 +576,7 @@ fn probe_tcp(address: SocketAddr, query: &[u8], timeout: Duration) -> std::io::R
     stream.read_exact(&mut length)?;
     let mut buffer = vec![0u8; usize::from(u16::from_be_bytes(length))];
     stream.read_exact(&mut buffer)?;
-    Ok(buffer)
+    Ok((buffer, source))
 }
 
 /// One bound socket on `address`: a listening TCP socket, or a UDP socket.
@@ -482,6 +611,9 @@ fn socket(address: SocketAddr, tcp: bool) -> std::io::Result<rustix::fd::OwnedFd
 
 struct Handler {
     zone: Arc<RwLock<Arc<Zone>>>,
+    /// Every address the agent listens on, none of which is an upstream.
+    locals: Arc<RwLock<Vec<IpAddr>>>,
+    /// This listener's own address, excluded even before `locals` is set.
     listen: IpAddr,
 }
 
@@ -534,7 +666,7 @@ impl RequestHandler for Handler {
                     .send_response(builder.build_no_records(metadata))
                     .await
             }
-            Answer::Forward => match forward(request.as_slice(), self.listen).await {
+            Answer::Forward => match forward(request.as_slice(), &self.local_addresses()).await {
                 Some(reply) => {
                     let mut metadata = reply.metadata;
                     metadata.id = request.metadata.id;
@@ -559,13 +691,23 @@ impl RequestHandler for Handler {
     }
 }
 
-/// The resolvers the hub forwards to: `nameserver` lines that are not loopback and not the hub's own address.
-pub fn upstreams(resolv_conf: &str, listen: IpAddr) -> Vec<IpAddr> {
+impl Handler {
+    fn local_addresses(&self) -> Vec<IpAddr> {
+        let mut locals = self.locals.read().expect("locals lock").clone();
+        if !locals.contains(&self.listen) {
+            locals.push(self.listen);
+        }
+        locals
+    }
+}
+
+/// The resolvers the hub forwards to: `nameserver` lines that are not loopback and none of the server's own addresses.
+pub fn upstreams(resolv_conf: &str, locals: &[IpAddr]) -> Vec<IpAddr> {
     let found: Vec<IpAddr> = resolv_conf
         .lines()
         .filter_map(|line| line.trim().strip_prefix("nameserver"))
         .filter_map(|rest| rest.trim().split('%').next()?.parse().ok())
-        .filter(|ip: &IpAddr| !ip.is_loopback() && !ip.is_unspecified() && *ip != listen)
+        .filter(|ip: &IpAddr| !ip.is_loopback() && !ip.is_unspecified() && !locals.contains(ip))
         .collect();
     if found.is_empty() {
         FALLBACK.iter().map(|ip| IpAddr::V4(*ip)).collect()
@@ -575,11 +717,11 @@ pub fn upstreams(resolv_conf: &str, listen: IpAddr) -> Vec<IpAddr> {
 }
 
 /// Sends the raw query to each upstream until one answers.
-async fn forward(query: &[u8], listen: IpAddr) -> Option<Message> {
+async fn forward(query: &[u8], locals: &[IpAddr]) -> Option<Message> {
     let conf = tokio::fs::read_to_string(RESOLV_CONF)
         .await
         .unwrap_or_default();
-    for upstream in upstreams(&conf, listen) {
+    for upstream in upstreams(&conf, locals) {
         let target = SocketAddr::new(upstream, 53);
         let udp = tokio::time::timeout(UPSTREAM_TIMEOUT, ask_udp(query, target))
             .await

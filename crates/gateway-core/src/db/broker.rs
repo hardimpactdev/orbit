@@ -30,6 +30,18 @@ pub const CREATE_TABLE: &str = "CREATE TABLE hub_broker_settings (
     updated_at TEXT NOT NULL
 )";
 
+/// The pending handoff of a `nats` relocation: the broker the Hub moves to, while [`TABLE`] still names the old one.
+pub const HANDOFF_TABLE: &str = "hub_broker_handoff";
+
+/// The handoff table's schema, applied by the `hub_broker_handoff` migration.
+pub const CREATE_HANDOFF_TABLE: &str = "CREATE TABLE hub_broker_handoff (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    operation_id TEXT NOT NULL,
+    hub_url TEXT NOT NULL,
+    agent_url TEXT NOT NULL,
+    created_at TEXT NOT NULL
+)";
+
 /// Keeps the `nats` role on one node at most, whatever its status, applied by the `broker_adoption` migration.
 pub const NATS_SINGLETON_INDEX: &str =
     "CREATE UNIQUE INDEX node_roles_single_nats ON node_roles (role) WHERE role = 'nats'";
@@ -144,6 +156,27 @@ fn check_url(field: &str, url: &str) -> anyhow::Result<()> {
 /// # Errors
 /// Fails when the file cannot be read, or when the stored record is invalid; the error says how to correct it.
 pub fn read_stored(path: &Path) -> anyhow::Result<Option<BrokerSettings>> {
+    read_row(
+        path,
+        TABLE,
+        "SELECT owner, hub_url, agent_url FROM hub_broker_settings WHERE id = 1",
+    )
+}
+
+/// Reads the pending handoff's destination ([`HANDOFF_TABLE`]) from the SQLite file at `path` without the Gateway's
+/// connection, as [`read_stored`] does. Its owner is always [`BrokerOwner::External`].
+///
+/// # Errors
+/// As [`read_stored`].
+pub fn read_stored_handoff(path: &Path) -> anyhow::Result<Option<BrokerSettings>> {
+    read_row(
+        path,
+        HANDOFF_TABLE,
+        "SELECT 'external', hub_url, agent_url FROM hub_broker_handoff WHERE id = 1",
+    )
+}
+
+fn read_row(path: &Path, table: &str, query: &str) -> anyhow::Result<Option<BrokerSettings>> {
     use rusqlite::{OpenFlags, OptionalExtension};
 
     if !path.exists() {
@@ -157,18 +190,14 @@ pub fn read_stored(path: &Path) -> anyhow::Result<Option<BrokerSettings>> {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let table: bool = conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-            [TABLE],
+            [table],
             |row| row.get(0),
         )?;
         if !table {
             return Ok(None);
         }
-        conn.query_row(
-            "SELECT owner, hub_url, agent_url FROM hub_broker_settings WHERE id = 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()
+        conn.query_row(query, [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()
     };
     let Some((owner, hub_url, agent_url)) = read().map_err(|err| {
         anyhow::anyhow!(
@@ -183,7 +212,7 @@ pub fn read_stored(path: &Path) -> anyhow::Result<Option<BrokerSettings>> {
         .map(Some)
         .map_err(|err| {
             anyhow::anyhow!(
-                "the stored NATS broker settings ({TABLE} in {}) are invalid: {err:#}. Correct the row, or delete it to \
+                "the stored NATS broker settings ({table} in {}) are invalid: {err:#}. Correct the row, or delete it to \
                  use ORBIT_NATS_URL and ORBIT_AGENT_NATS_URL",
                 path.display()
             )
@@ -219,6 +248,51 @@ pub async fn put(settings: &BrokerSettings) -> Result<()> {
     .statement()
     .await?;
     Ok(())
+}
+
+/// Records, at a `nats` relocation's cutover, the broker the Hub moves to. The stored settings keep naming the old
+/// broker until [`finish_handoff`], so a Gateway that starts in between dials whichever of the two answers.
+pub async fn begin_handoff(operation: uuid::Uuid, settings: &BrokerSettings) -> Result<()> {
+    sql("INSERT INTO hub_broker_handoff (id, operation_id, hub_url, agent_url, created_at) VALUES (1, ?1, ?2, ?3, ?4)
+         ON CONFLICT (id) DO UPDATE SET operation_id = excluded.operation_id, hub_url = excluded.hub_url,
+             agent_url = excluded.agent_url, created_at = excluded.created_at")?
+    .bind(operation.to_string())
+    .bind(settings.hub_url.as_str())
+    .bind(settings.agent_url.as_str())
+    .bind(super::ts(chrono::Utc::now()))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// The pending handoff's destination, if any.
+pub async fn handoff() -> Result<Option<BrokerSettings>> {
+    let Some(row) = sql("SELECT hub_url, agent_url FROM hub_broker_handoff WHERE id = 1")?
+        .select_one()
+        .await?
+    else {
+        return Ok(None);
+    };
+    BrokerSettings::new(
+        BrokerOwner::External,
+        &row.try_get::<String>(0)?,
+        &row.try_get::<String>(1)?,
+    )
+    .map(Some)
+    .map_err(|err| laravel::Error::msg(format!("pending NATS broker handoff: {err:#}")))
+}
+
+/// Makes the handoff's destination the stored broker and ends the handoff, in one transaction. Runs only once the
+/// old broker is fenced and the destination accepts connections.
+pub async fn finish_handoff(settings: &BrokerSettings) -> Result<()> {
+    super::transaction(async |_| {
+        put(settings).await?;
+        sql("DELETE FROM hub_broker_handoff WHERE id = 1")?
+            .statement()
+            .await?;
+        Ok(())
+    })
+    .await
 }
 
 // ---- adoption -----------------------------------------------------------------------------------------------------

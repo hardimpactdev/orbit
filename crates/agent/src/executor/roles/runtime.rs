@@ -301,6 +301,10 @@ impl Layout {
 
     /// The `app-dev` layout serving `runtimes` plus the pinned `nats-server`, `actionlint` and `chrome-headless-shell` and
     /// the active Station (`station`'s archive digest folder when pinned, else the embedded `pins::CONN_SERVER` fallback that keeps existing Instances running).
+    ///
+    /// Hub pins only a verified Station at or above its reader-capable floor commit. The embedded pin predates that
+    /// floor, so it only keeps an existing Instance's restart working. A new Instance never runs it
+    /// ([`station::require_verified_station`]).
     pub fn of_dev(
         runtimes: &NodeRuntimes,
         station: Option<&orbit_proto::station::StationIdentity>,
@@ -586,6 +590,8 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
                     identity.sha256.clone(),
                 ));
             }
+            // No verified Hub release: the legacy embedded pin, so existing Instances can restart. New Instances
+            // refuse it with `conn.station_release_missing` or `conn.station_release_unverified`.
             None => {
                 let archive = cached(s, pins::CONN_SERVER.sha256);
                 steps.push(fetch(&pins::CONN_SERVER, archive.clone()));

@@ -765,6 +765,81 @@ async fn the_mcp_tools_answer_the_api_json(app: Application) {
     assert_eq!(refused["error"]["code"], "tasks.not_a_subtask");
 }
 
+/// `task:archive` over HTTP and MCP answers the task as `task:show` does, with `archived_at`; it refuses a task that
+/// has not ended, a subtask and a held task, repeats without change, and publishes exactly one `task.updated` after
+/// the commit, naming the task only.
+#[laravel::test(app = crate::app::testing_mcp)]
+async fn task_archive_answers_like_task_show_over_http_and_mcp_and_publishes_once(
+    app: Application,
+) {
+    let (s, project) = ready(&app).await;
+    let (_, created) = create(
+        &s,
+        json!({"project_id": project, "title": "Archive", "brief": "b", "subtasks": [
+            {"title": "a", "brief": "x"}, {"title": "b", "brief": "x"}]}),
+    )
+    .await;
+    let id = created["data"]["id"].clone();
+    let subtask = created["data"]["subtasks"][0]["id"].clone();
+    assert_eq!(created["data"]["archived_at"], Value::Null);
+    let archive = format!("{T}/{id}/archive");
+
+    let (status, body) = call(&s, Method::POST, &archive, None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "tasks.not_archivable")
+    );
+    let (status, body) = call(&s, Method::POST, &format!("{T}/{subtask}/archive"), None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "tasks.subtask_lifecycle")
+    );
+    let (status, body) = call(&s, Method::POST, &format!("{T}/99999/archive"), None).await;
+    assert_eq!((status, code(&body)), (StatusCode::NOT_FOUND, "not_found"));
+
+    db::sql("UPDATE tasks SET status = 'cancelled' WHERE id = ?1")
+        .unwrap()
+        .bind(id.as_i64().unwrap())
+        .statement()
+        .await
+        .unwrap();
+    wake_updates(&app).await;
+    // Another step holding the task refuses the archive and changes nothing.
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let held = host.try_lock("tasks", &id.to_string()).unwrap();
+    let (status, body) = call(&s, Method::POST, &archive, None).await;
+    assert_eq!(
+        (status, code(&body)),
+        (StatusCode::CONFLICT, "extension.busy")
+    );
+    drop(held);
+    assert_eq!(show(&s, &id).await["archived_at"], Value::Null);
+    assert!(wake_updates(&app).await.is_empty());
+
+    let (status, body) = call(&s, Method::POST, &archive, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let archived_at = body["data"]["archived_at"].clone();
+    assert!(archived_at.is_string(), "{body}");
+    assert_eq!(body["data"], show(&s, &id).await);
+    let updates = wake_updates(&app).await;
+    assert_eq!(updates.len(), 1, "{updates:?}");
+    assert_eq!(updates[0]["type"], "task.updated");
+    assert_eq!(updates[0]["id"], id);
+    // The event names the task only: no conversation text.
+    assert_eq!(updates[0]["data"], json!({"task_id": id}));
+
+    let (repeated, error) = tool(&s, "task-archive", json!({"task": id})).await;
+    assert!(!error, "{repeated}");
+    assert_eq!(repeated, body);
+    let (status, again) = call(&s, Method::POST, &archive, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["data"]["archived_at"], archived_at);
+    assert!(
+        wake_updates(&app).await.is_empty(),
+        "a repeat publishes nothing"
+    );
+}
+
 async fn lifecycle_done(
     app: &Application,
     operation: &Value,

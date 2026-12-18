@@ -3,6 +3,8 @@
 //!
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
+//! - Archive: `POST /tasks/{task}/archive` (`task:archive`) deletes an ended task's temporary conversation history and
+//!   keeps its results; see [`archive`].
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
 //! - Role models: `PUT /tasks/{task}/models/{role}` (`task:model-set`); see [`roles`].
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`),
@@ -12,6 +14,7 @@
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
 //!   history goes with it.
 
+mod archive;
 mod brief;
 mod check;
 mod conflict;
@@ -92,6 +95,7 @@ impl Extension for Tasks {
         route.get("task:agent:list", "/tasks/{task}/agents", agents_route);
         route.patch("task:update", "/tasks/{task}", update_route);
         route.delete("task:destroy", "/tasks/{task}", destroy_route);
+        route.post("task:archive", "/tasks/{task}/archive", archive_route);
         route.post("task:start", "/tasks/{task}/start", start_route);
         route.post("task:turn", "/tasks/{task}/turns", turn_route);
         route.post("task:finish", "/tasks/{task}/finish", finish_route);
@@ -530,6 +534,26 @@ async fn update_route(
 
 async fn destroy_route(Path(task): Path<String>) -> Result<Json<Value>, Refusal> {
     Ok(data(tasks::destroy(tasks::task_id(&json!(task))?).await?))
+}
+
+/// `task:archive` answers the archived task as `task:show` does.
+async fn archive_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+) -> HostResult<Json<Value>> {
+    let id = tasks::task_id(&json!(task))?;
+    archive::archive(&*host, id).await?;
+    Ok(data(
+        tasks::read(
+            tasks::Reader {
+                host: &*host,
+                caller: &caller,
+            },
+            id,
+        )
+        .await?,
+    ))
 }
 
 async fn start_route(
