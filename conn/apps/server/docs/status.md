@@ -621,7 +621,10 @@ first run, and a message with a selection. Fork and restart are not checked: the
 selection that was already accepted.
 
 An explicit model must be listed under its exact slug on the chosen instance. A tiered ID
-such as `gemini-3-pro-high` is checked as given and never mapped to another tier. Each explicit
+such as `gemini-3-pro-high` is checked as given and never mapped to another tier. A name in a
+listed model's `aliases` resolves to that model, as MCP's `advertised_model` reads it.
+Antigravity's `antigravity-default` keeps the session's own model, so it always passes. Its
+options are judged against the model that carries the alias, when one does. Each explicit
 option must be one that the model advertises. A select value must be one of its choices, and
 a boolean option must be a boolean. Nothing is normalized beyond 2E-4's object-form step,
 defaulted or substituted. The refusal has 2E-4's shape: one line of at most 512 bytes that
@@ -636,14 +639,15 @@ model, an omitted option and a blank or `null` value pass. An accepted receipt r
 the listing changes. The `folder_launch` switch stays off. Claude (2E-21) and MCP's per-path
 checks (2E-23) are untouched.
 
-Proof (synthetic, no model): `engine_tests::acp_selection` (10 tests), for both drivers. They
+Proof (synthetic, no model): `engine_tests::acp_selection` (11 tests), for both drivers. They
 cover the six paths, a model on one CLI version's list and not on another's, an unlisted tier,
 invalid and unknown options, object-form options, absent and empty lists, a list that changes
 after the selection, omitted and blank choices, lookup by instance and driver (an instance with
 ID `antigravity` on the Grok driver, a Grok model name on a Codex instance), replay of accepted
 receipts (a worktree launch included), the refusal bound, and no provider work or leftover
-records on refusal. With the match arm replaced by `Ok(())`, 9 of the 10 fail. The absent-list
-control passes both ways. Installed checks stay in 2Z and 2Z-2.
+records on refusal. One test runs `antigravity-default` and an alias through every path; it
+fails on slug-only matching. With the match arm replaced by `Ok(())`, 9 of the first 10 fail.
+The absent-list control passes both ways. Installed checks stay in 2Z and 2Z-2.
 
 ## Launch in an existing folder (Phase 2G-3, 2026-12-17)
 

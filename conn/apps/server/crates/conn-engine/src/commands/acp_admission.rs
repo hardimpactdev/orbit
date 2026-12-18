@@ -4,8 +4,14 @@
 //! [`super::check_selection`] finds the listing entry by the selection's `instanceId` and picks
 //! this rule by that entry's `driver`, never by the model name. Here an explicit model must be
 //! one the instance lists under its exact slug, so a tiered ID (`gemini-3-pro-high`) is checked
-//! as given and never mapped to another tier. Each explicit option must be one the model
-//! advertises, with a value it offers. Nothing is normalized, defaulted or substituted.
+//! as given and never mapped to another tier. A name the listing advertises in a model's
+//! `aliases` (Antigravity's `antigravity-default` on its default model) is that model, as MCP's
+//! `advertised_model` reads it. Each explicit option must be one the model advertises, with a
+//! value it offers. Nothing is normalized, defaulted or substituted.
+//!
+//! Antigravity's [`ANTIGRAVITY_DEFAULT_MODEL`] is not an explicit model: it keeps the session's
+//! own model (the provider's `model_switch`). It always passes. Its options are judged against
+//! the model that carries the alias, when one does.
 //!
 //! What is left alone, as before: an omitted or blank model, an omitted, `null` or blank option
 //! value, an instance whose entry lists no models (an Antigravity instance before its first
@@ -21,6 +27,9 @@ use super::{refusal_name, selection_refusal};
 pub(super) const GROK: &str = "grok";
 /// The driver ID of Antigravity's provider instances.
 pub(super) const ANTIGRAVITY: &str = "antigravity";
+/// Antigravity's placeholder selection that keeps the session's own model
+/// (`antigravity::DEFAULT_MODEL` in `conn-provider-acp`).
+const ANTIGRAVITY_DEFAULT_MODEL: &str = "antigravity-default";
 
 /// Checks one normalized `selection` against the listing `entry` of its instance, whose driver
 /// is [`GROK`] or [`ANTIGRAVITY`]. `Err` is the bounded refusal text.
@@ -41,7 +50,10 @@ pub(super) fn check_acp_selection(
     let Some(models) = entry["models"].as_array().filter(|m| !m.is_empty()) else {
         return Ok(());
     };
-    let Some(listed) = models.iter().find(|m| m["slug"] == model) else {
+    let Some(listed) = advertised_model(models, model) else {
+        if provider == "Antigravity" && model == ANTIGRAVITY_DEFAULT_MODEL {
+            return Ok(());
+        }
         let slugs: Vec<&str> = models.iter().filter_map(|m| m["slug"].as_str()).collect();
         return Err(selection_refusal(&format!(
             "Model {} is not listed on {provider} instance {}. Choose one of: {}.",
@@ -107,6 +119,21 @@ pub(super) fn check_acp_selection(
         }
     }
     Ok(())
+}
+
+/// The listed model `model` names: its exact slug first, else a model that advertises it in
+/// `aliases` (any case), as MCP's `create_threads::advertised_model` resolves it.
+fn advertised_model<'a>(models: &'a [Value], model: &str) -> Option<&'a Value> {
+    models.iter().find(|m| m["slug"] == model).or_else(|| {
+        models.iter().find(|m| {
+            m["aliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|alias| alias.eq_ignore_ascii_case(model))
+        })
+    })
 }
 
 /// A select descriptor's choice IDs, grouped choices flattened in order.

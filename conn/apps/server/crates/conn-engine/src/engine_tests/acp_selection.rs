@@ -891,6 +891,90 @@ async fn acp_selection_looks_up_by_instance_and_driver() {
 
 /// The refusal stays within the public bound when names are long or multiline, and an
 /// unlisted-model refusal lists the allowed models.
+/// Antigravity's `antigravity-default` keeps the session's own model. The ready listing names
+/// it only in the default model's `aliases`, so it is admitted on every path, and its options
+/// are judged against that model. With no model carrying the alias it still passes. Any other
+/// advertised alias resolves to its model too.
+#[tokio::test(flavor = "current_thread")]
+async fn acp_selection_default_placeholder_and_aliases() {
+    const DEFAULT: &str = "antigravity-default";
+    let s = Station::new("alias");
+    let mut listing = listing();
+    let mut flash = agy_model("gemini-3.8-flash", &["low", "high"]);
+    flash["isDefault"] = json!(true);
+    flash["aliases"] = json!([DEFAULT, "flash-latest"]);
+    listing[2]["models"] = json!([flash, model(PLAIN, vec![])]);
+    // `agy-west` lists models but none carries the alias.
+    s.set_listing(listing);
+
+    // Create, with a first message carrying the placeholder too.
+    let mut c = create("t1", "create-1");
+    c["modelSelection"] = selection(AGY, DEFAULT, None);
+    c["initialMessage"] = json!({"messageId": "m-1", "text": "go", "attachments": [],
+        "modelSelection": selection(AGY, DEFAULT, opt(THOUGHT, "high"))});
+    s.send(c).await.unwrap();
+    let run = first_run(&s.engine, "t1").await;
+    run_to_end(&s.engine, "t1", &run).await;
+    // Stored as sent: no substitution of the resolved slug.
+    assert_eq!(
+        s.thread("t1").await.unwrap()["modelSelection"],
+        selection(AGY, DEFAULT, None)
+    );
+    // A worktree launch, and the instance without the alias.
+    let mut launch = launch_input("launch-1", "t-launch", "go");
+    launch["modelSelection"] = selection(AGY, DEFAULT, None);
+    launch["workspaceStrategy"] = json!({"type": "worktree", "baseRef": "main"});
+    s.engine.launch_thread(launch).await.unwrap();
+    assert_eq!(s.host.provisioned.load(Ordering::SeqCst), 1);
+    s.create_idle("t-west", selection(AGY_WEST, DEFAULT, None))
+        .await;
+    // Set with a session, a message with the selection, and an alias in any case.
+    s.send(model_set(
+        "t1",
+        "set-1",
+        selection(AGY, "Flash-Latest", opt(THOUGHT, "low")),
+    ))
+    .await
+    .unwrap();
+    s.send(with_selection(
+        message("t1", "m-2", "again"),
+        selection(AGY, DEFAULT, opt(THOUGHT, "low")),
+    ))
+    .await
+    .unwrap();
+    // Switch to the placeholder, set it without a session, and its first idle run.
+    s.with_session("g", selection(GROK, GROK_BUILD, None)).await;
+    s.send(switch("g", "switch-1", selection(AGY, DEFAULT, None)))
+        .await
+        .unwrap();
+    assert_eq!(s.thread("g").await.unwrap()["providerInstanceId"], AGY);
+    s.create_idle("t2", selection(AGY, PLAIN, None)).await;
+    s.send(model_set("t2", "set-2", selection(AGY, DEFAULT, None)))
+        .await
+        .unwrap();
+    s.send(message("t2", "first-t2", "go")).await.unwrap();
+    assert_eq!(s.records("t2").await, (1, 1));
+
+    // The alias's model decides the options: a level it does not offer is refused, naming the
+    // placeholder as sent.
+    let refusal = s
+        .refused(with_selection(
+            create("t3", "create-3"),
+            selection(AGY, DEFAULT, opt(THOUGHT, "max")),
+        ))
+        .await;
+    assert_option_refused(&refusal, AGY, DEFAULT, THOUGHT, "max", "low, high");
+    assert!(s.thread("t3").await.is_none());
+    // The placeholder is Antigravity's only: on Grok it is an unlisted model.
+    let refusal = s
+        .refused(with_selection(
+            create("t4", "create-4"),
+            selection(GROK, DEFAULT, None),
+        ))
+        .await;
+    assert_model_refused(&refusal, GROK, DEFAULT, "grok-build, grok-4.7");
+}
+
 #[test]
 fn acp_selection_refusal_is_bounded() {
     let mut models: Vec<Value> = (0..80)
