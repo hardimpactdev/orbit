@@ -4,7 +4,7 @@
 pub(crate) mod agent_assets;
 pub(crate) mod app_delivery;
 pub(crate) mod automation;
-mod backup;
+pub(crate) mod backup;
 mod install;
 pub(crate) mod macos_signing;
 pub(crate) mod polar;

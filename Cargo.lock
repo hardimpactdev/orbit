@@ -3365,6 +3365,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "toml_edit",
+ "tracing",
 ]
 
 [[package]]
@@ -3778,6 +3779,7 @@ dependencies = [
 name = "orbit-gateway-core"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "anyhow",
  "async-nats",
  "axum",
@@ -3804,6 +3806,7 @@ dependencies = [
  "percent-encoding",
  "rcgen",
  "reqwest",
+ "rusqlite",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",
@@ -3951,6 +3954,7 @@ dependencies = [
  "time",
  "tokio",
  "tracing",
+ "unicode-segmentation",
  "uuid",
  "zeroize",
 ]

@@ -1981,6 +1981,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 }))).await;
                 assert_eq!(status, StatusCode::ACCEPTED, "{retry}");
                 let done = lifecycle_done(&app, &retry["data"], "tasks.provision").await;
+                task_settled(&app, task).await;
                 assert_eq!(done.status, OperationStatus::Succeeded, "{done:?}");
                 let updated = kv.get(&key).await.unwrap().unwrap();
                 assert_eq!(

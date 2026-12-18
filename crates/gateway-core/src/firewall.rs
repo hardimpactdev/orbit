@@ -210,6 +210,28 @@ impl GatewayPorts {
     }
 }
 
+impl GatewayPorts {
+    /// The API and transport ports with the NATS ports taken from the resolved broker, so the firewall opens the ports
+    /// the Gateway and its agents actually dial.
+    ///
+    /// # Errors
+    /// Returns an error naming the configuration key when an address is invalid.
+    pub fn for_broker(
+        listen: &str,
+        broker: &crate::state::EffectiveBroker,
+        realtime: Option<&str>,
+        wireguard: u16,
+    ) -> anyhow::Result<Self> {
+        Self::from_config(
+            listen,
+            broker.hub_url(),
+            broker.agent_url(),
+            realtime,
+            wireguard,
+        )
+    }
+}
+
 #[cfg(any(test, feature = "test-fixtures"))]
 impl Default for GatewayPorts {
     fn default() -> Self {

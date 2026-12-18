@@ -20,7 +20,7 @@
   "parameter_aliases": [
     {"documented": "consumer_node_id", "registered": "consumer", "ids": ["node-access-add", "node-access-remove"]},
     {"documented": "database_connection", "registered": "database", "ids": ["database-destroy", "database-import", "database-query", "database-show", "database-tables", "database-test-pool-cleanup", "database-test-pool-lease", "database-test-pool-release", "database-test-pool-show", "database-update", "database-user-create", "database-user-list", "instance-database-add", "instance-database-remove"]},
-    {"documented": "database_server", "registered": "server", "ids": ["database-server-destroy", "database-server-show", "database-server-update"]},
+    {"documented": "database_server", "registered": "server", "ids": ["database-server-destroy", "database-server-show", "database-server-transfer", "database-server-update"]},
     {"documented": "serving_node_id", "registered": "node", "ids": ["node-access-add", "node-access-remove"]},
     {"documented": "websocket_app", "registered": "app", "ids": ["instance-websocket-add", "instance-websocket-remove", "websocket-app-destroy", "websocket-app-rotate", "websocket-app-show"]}
   ],
@@ -32,7 +32,5 @@
     "contracts/gateway-operations/tests/instance-wake.json": ["instance-wake"],
     "contracts/gateway-operations/tests/operation-show-node-action.json": ["operation-show"]
   },
-  "retirement": {
-    "conn-thread-record": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/thread_push.rs"}
-  }
+  "retirement": {}
 }

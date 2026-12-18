@@ -194,7 +194,11 @@ async fn live_nats_bridge_models_and_grok_follow_gateway_guard_pushes_and_reconn
         let transport = tokio::spawn(relay_nats(nats_bridge, upstream_address, dropped, resume));
 
         let seed = key.seed().unwrap();
-        let (options, connection) = connection_options(seed.clone(), orbit_proto::subject::inbox(NODE));
+        let (options, connection) = connection_options(
+            seed.clone(),
+            orbit_proto::subject::inbox(NODE),
+            std::sync::Arc::default(),
+        );
         let client = options.ignore_discovered_servers().connect(format!("nats://{nats_address}")).await.unwrap();
         let task_guards = TaskGuardClient::new(client.clone(), prefix, NODE);
         let (current, mut snapshot) = watch::channel(None);

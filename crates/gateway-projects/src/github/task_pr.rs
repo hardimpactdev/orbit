@@ -5,8 +5,17 @@ use orbit_extension::{
 };
 use reqwest::{Client, Method, RequestBuilder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::time::Duration;
 
 use super::{Access, Repository, token};
+
+const HEAD_MISMATCH: &str = "tasks.pull_request_head_mismatch";
+/// GitHub can answer with an open pull request's previous head for a moment after a push.
+const HEAD_LAG: [Duration; 3] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
 
 fn failed() -> Refusal {
     Refusal::new(
@@ -149,11 +158,39 @@ impl Branch<'_> {
         }
         if pull.head.sha != commit {
             return Err(Refusal::conflict(
-                "tasks.pull_request_head_mismatch",
+                HEAD_MISMATCH,
                 "The pull request does not point to the reviewed commit.",
             ));
         }
         Ok(())
+    }
+
+    /// The task branch's one open pull request, verified, or `None`. Only a lagging head is read again, after each delay.
+    async fn open_pull<F: Future<Output = HostResult<Vec<Pull>>>>(
+        &self,
+        commit: &str,
+        delays: &[Duration],
+        mut list: impl FnMut() -> F,
+    ) -> HostResult<Option<Pull>> {
+        let mut delays = delays.iter();
+        loop {
+            let mut open = list().await?;
+            if open.len() > 1 {
+                return Err(Refusal::conflict(
+                    "tasks.pull_request_ambiguous",
+                    "More than one open pull request uses the task branch.",
+                ));
+            }
+            let Some(pull) = open.pop() else {
+                return Ok(None);
+            };
+            match (self.verify(&pull, commit), delays.next()) {
+                (Err(refusal), Some(delay)) if refusal.code == HEAD_MISMATCH => {
+                    tokio::time::sleep(*delay).await;
+                }
+                (result, _) => return result.map(|()| Some(pull)),
+            }
+        }
     }
 }
 
@@ -167,16 +204,18 @@ pub async fn ready(
     let path = format!("{}/pulls", branch.repository.path());
     let call = |method, path: &str| request(&client, api, token, method, path);
     let source = format!("{}:{}", branch.repository.owner, branch.head);
-    let open: Vec<Pull> =
-        send(call(Method::GET, &path).query(&[("state", "open"), ("head", source.as_str())]))
-            .await?;
     let text = Text {
         title: &review.title,
         body: &review.body,
     };
     let commit = review.commit.as_str();
-    let pull: Pull = match open.as_slice() {
-        [] => {
+    let open = branch
+        .open_pull(commit, &HEAD_LAG, || {
+            send(call(Method::GET, &path).query(&[("state", "open"), ("head", source.as_str())]))
+        })
+        .await?;
+    let pull: Pull = match open {
+        None => {
             send(call(Method::POST, &path).json(&Open {
                 text,
                 head: branch.head,
@@ -185,15 +224,8 @@ pub async fn ready(
             }))
             .await?
         }
-        [pull] => {
-            branch.verify(pull, commit)?;
+        Some(pull) => {
             send(call(Method::PATCH, &format!("{path}/{}", pull.number)).json(&text)).await?
-        }
-        _ => {
-            return Err(Refusal::conflict(
-                "tasks.pull_request_ambiguous",
-                "More than one open pull request uses the task branch.",
-            ));
         }
     };
     branch.verify(&pull, commit)?;
@@ -267,5 +299,84 @@ async fn mark_ready(
         Ok(())
     } else {
         Err(failed())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    const REVIEWED: &str = "13228f8f";
+    const STALE: (&str, &str) = ("0ld", "orbit[bot]");
+    const FRESH: (&str, &str) = (REVIEWED, "orbit[bot]");
+
+    fn pull((sha, login): (&str, &str)) -> Pull {
+        serde_json::from_value(serde_json::json!({
+            "number": 458, "node_id": "PR_1", "html_url": "https://github.com/acme/shop/pull/458",
+            "state": "open", "draft": false, "user": {"login": login, "type": "Bot"},
+            "head": {"ref": "task-1", "sha": sha, "repo": {"full_name": "acme/shop"}},
+            "base": {"ref": "main", "sha": "base", "repo": {"full_name": "acme/shop", "id": 1}}
+        }))
+        .unwrap()
+    }
+
+    /// Reads the task branch's open pull request through `read`, which gets the read's index. Answers the reads made.
+    async fn open_pull(
+        delays: &[Duration],
+        read: impl Fn(usize) -> HostResult<Vec<Pull>>,
+    ) -> (HostResult<Option<Pull>>, usize) {
+        let repository = Repository {
+            owner: "acme".into(),
+            name: "shop".into(),
+        };
+        let branch = Branch {
+            repository: &repository,
+            head: "task-1",
+            base: "main",
+            app_slug: "orbit",
+        };
+        let reads = std::cell::Cell::new(0);
+        let result = branch
+            .open_pull(REVIEWED, delays, || {
+                let n = reads.replace(reads.get() + 1);
+                std::future::ready(read(n))
+            })
+            .await;
+        (result, reads.get())
+    }
+
+    #[tokio::test]
+    async fn a_lagging_head_is_read_again_until_it_is_the_reviewed_commit() {
+        let heads = [STALE, STALE, FRESH];
+        let (result, reads) = open_pull(&[Duration::ZERO; 3], |n| Ok(vec![pull(heads[n])])).await;
+        assert_eq!(result.unwrap().unwrap().head.sha, REVIEWED);
+        assert_eq!(reads, 3);
+
+        let (result, reads) = open_pull(&[Duration::ZERO; 3], |_| Ok(vec![pull(STALE)])).await;
+        assert_eq!(result.err().unwrap().code, HEAD_MISMATCH);
+        assert_eq!(reads, 4);
+    }
+
+    #[tokio::test]
+    async fn a_current_head_or_any_other_refusal_answers_without_waiting() {
+        let started = Instant::now();
+        let (result, reads) = open_pull(&HEAD_LAG, |_| Ok(vec![pull(FRESH)])).await;
+        assert!(result.unwrap().is_some());
+        assert_eq!(reads, 1);
+
+        let (result, reads) =
+            open_pull(&HEAD_LAG, |_| Ok(vec![pull(("0ld", "someone-else[bot]"))])).await;
+        assert_eq!(result.err().unwrap().code, "tasks.pull_request_unowned");
+        assert_eq!(reads, 1);
+
+        let (result, reads) = open_pull(&HEAD_LAG, |_| Err(failed())).await;
+        assert_eq!(result.err().unwrap().code, "tasks.github_failed");
+        assert_eq!(reads, 1);
+
+        let (result, reads) = open_pull(&HEAD_LAG, |_| Ok(vec![pull(STALE), pull(STALE)])).await;
+        assert_eq!(result.err().unwrap().code, "tasks.pull_request_ambiguous");
+        assert_eq!(reads, 1);
+        assert!(started.elapsed() < HEAD_LAG[0]);
     }
 }

@@ -756,7 +756,7 @@ async fn whoami(state: Inject<AppState>, caller: Option<Extension<access::Caller
         "platform": n.platform,
         "agent": n.agent,
         "online": state.presence.is_online(&n.name),
-        "nats_url": state.agent_nats_url.as_ref(),
+        "nats_url": state.broker.agent_url(),
         "subject_prefix": state.subject_prefix.as_ref(),
     })))
 }
@@ -840,7 +840,7 @@ async fn self_enroll(
             "ip": ip,
             "platform": updated.platform,
             "agent": updated.agent,
-            "nats_url": state.agent_nats_url.as_ref(),
+            "nats_url": state.broker.agent_url(),
             "subject_prefix": state.subject_prefix.as_ref(),
         }),
         &nats_seed,
@@ -1511,6 +1511,8 @@ mod tests {
         assert_eq!(who_json["data"]["ip"], "10.44.0.42");
         assert_eq!(who_json["data"]["platform"], "macos");
         assert_eq!(who_json["data"]["agent"], false);
+        // An env-only Hub tells peers the agent URL it always did.
+        assert_eq!(who_json["data"]["nats_url"], "nats://127.0.0.1:4222");
 
         // Linux peer is refused self-enrollment (Linux nodes enroll via node:add).
         app.post("/api/v1/nodes/whoami/enroll")
@@ -1527,12 +1529,53 @@ mod tests {
         let enrolled_json: serde_json::Value = enrolled.json();
         assert_eq!(enrolled_json["data"]["node"], "nicks-mac");
         assert_eq!(enrolled_json["data"]["agent"], true);
+        assert_eq!(enrolled_json["data"]["nats_url"], "nats://127.0.0.1:4222");
         let seed = enrolled_json["credentials"]["nats_seed"].as_str().unwrap();
         assert!(seed.starts_with("SU"));
 
         let stored = crate::db::get_node("nicks-mac").await.unwrap().unwrap();
         assert!(stored.agent);
         assert!(stored.nats_key.is_some());
+    }
+
+    fn stored_broker_app() -> Application {
+        crate::app::testing_with(stored_broker)
+    }
+
+    fn stored_broker(state: &mut crate::AppState) {
+        let stored = crate::db::broker::BrokerSettings::new(
+            crate::db::broker::BrokerOwner::External,
+            "nats://127.0.0.1:4322",
+            "nats://10.8.0.1:4323",
+        )
+        .unwrap();
+        state.broker =
+            std::sync::Arc::new(orbit_gateway_core::EffectiveBroker::from_stored(&stored));
+    }
+
+    #[laravel::test(app = stored_broker_app)]
+    async fn whoami_and_self_enroll_return_the_effective_brokers_agent_url(app: Application) {
+        use orbit_gateway_test_support::GatewayRequests as _;
+        use std::net::Ipv4Addr;
+
+        let mac_ip = Ipv4Addr::new(10, 44, 0, 42);
+        crate::db::access::insert_operator_node(
+            "nicks-mac",
+            &mac_ip.to_string(),
+            "macos",
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+        let who: serde_json::Value = app.get("/api/v1/nodes/whoami").with_ip(mac_ip).await.json();
+        assert_eq!(who["data"]["nats_url"], "nats://10.8.0.1:4323");
+        let enrolled = app
+            .post("/api/v1/nodes/whoami/enroll")
+            .with_ip(mac_ip)
+            .await;
+        enrolled.assert_ok();
+        let enrolled: serde_json::Value = enrolled.json();
+        assert_eq!(enrolled["data"]["nats_url"], "nats://10.8.0.1:4323");
     }
 
     #[laravel::test(app = crate::app::testing)]

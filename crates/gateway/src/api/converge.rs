@@ -385,6 +385,41 @@ mod tests {
         }
     }
 
+    /// Only a converge of the `nats` singleton role carries the Hub-prepared broker config, and only for a node with a
+    /// WireGuard address to listen on. It holds public keys and the pinned `nats-server`, never the seed.
+    #[laravel::test(app = crate::app::testing)]
+    async fn the_nats_singleton_role_converge_carries_the_hub_broker_config(app: Application) {
+        let state = state(&app).await;
+        node("broker", &[("nats", "active")]).await;
+        let hub: &crate::AppState = &state;
+        let roles = |names: &[&str]| names.iter().map(|r| (*r).to_owned()).collect::<Vec<_>>();
+        let params = |names: &[&str]| {
+            let roles = roles(names);
+            async move {
+                crate::operations::converge::broker_params(hub, "broker", &roles)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(params(&["nats"]).await, None, "no WireGuard address yet");
+        db::vpn::set_wireguard_ip("broker", Some("10.44.0.9".parse().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(params(&["websocket"]).await, None);
+        let broker = params(&["nats"]).await.unwrap();
+        assert_eq!(broker["listen"], "10.44.0.9:4222");
+        assert_eq!(
+            broker["authorization"]["gateway"],
+            state.nats_keys.authorization().gateway
+        );
+        assert_eq!(
+            broker["server"]["version"],
+            orbit_proto::nats::NATS_SERVER_VERSION
+        );
+        assert_eq!(broker["websocket"], Value::Null);
+        assert!(!broker.to_string().contains(&state.nats_keys.gateway_seed()));
+    }
+
     /// An app-dev converge carries each active development Instance's recorded address, so the agent pins a running
     /// container that predates address pinning to the upstream Caddy routes to. Other roles carry none.
     #[laravel::test(app = crate::app::testing)]

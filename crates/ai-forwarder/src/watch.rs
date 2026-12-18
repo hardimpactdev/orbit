@@ -1,7 +1,8 @@
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
-use async_nats::{Client, ConnectOptions, Event};
+use async_nats::{Client, ConnectOptions, Event, ServerError};
 use futures::StreamExt as _;
 use hyper::body::Bytes;
 use tokio::sync::watch;
@@ -12,7 +13,11 @@ use crate::{Guards, Snapshot, guard_subject, snapshot_subject};
 pub type Connection = watch::Receiver<(u64, bool)>;
 
 /// Connects the observer using the node's NATS user and its own inbox.
-pub fn connection_options(seed: String, inbox: String) -> (ConnectOptions, Connection) {
+pub fn connection_options(
+    seed: String,
+    inbox: String,
+    refresh: Arc<PermissionRefresh>,
+) -> (ConnectOptions, Connection) {
     let (state, connection) = watch::channel((0, false));
     let options = ConnectOptions::with_nkey(seed)
         .custom_inbox_prefix(inbox)
@@ -20,9 +25,10 @@ pub fn connection_options(seed: String, inbox: String) -> (ConnectOptions, Conne
         .ping_interval(Duration::from_secs(5))
         .retry_on_initial_connect()
         .event_callback(move |event| {
-            let state = state.clone();
+            let (state, refresh) = (state.clone(), Arc::clone(&refresh));
             async move {
                 track_connection(&state, &event);
+                refresh.on_event(&event);
             }
         });
     (options, connection)
@@ -40,6 +46,68 @@ pub fn track_connection(state: &watch::Sender<(u64, bool)>, event: &Event) {
         *generation += 1;
         true
     });
+}
+
+/// The shortest time between two reconnects that a permissions violation triggers.
+const PERMISSION_RECONNECT_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Reconnects after the server rejects a subject. A connection keeps the permissions of the JWT it connected with,
+/// so this picks up a subject that Gateway granted later. The cooldown stops a reconnect storm when a permission
+/// is genuinely missing.
+#[derive(Debug, Default)]
+pub struct PermissionRefresh {
+    client: OnceLock<Client>,
+    last: Mutex<Option<Instant>>,
+}
+
+impl PermissionRefresh {
+    /// Gives the refresh the client to reconnect, once `connect` has returned it.
+    pub fn attach(&self, client: &Client) {
+        let _ = self.client.set(client.clone());
+    }
+
+    /// Reconnects on a permissions violation unless the last such reconnect is within the cooldown.
+    pub fn on_event(&self, event: &Event) {
+        let Event::ServerError(error) = event else {
+            return;
+        };
+        let Some(client) = permissions_violation(error)
+            .then(|| self.client.get())
+            .flatten()
+        else {
+            return;
+        };
+        if !self.claim(Instant::now()) {
+            tracing::warn!(%error, "NATS permissions violation; reconnect skipped during the cooldown");
+            return;
+        }
+        tracing::warn!(%error, "NATS permissions violation; reconnecting to refresh permissions");
+        let client = client.clone();
+        // The event dispatcher awaits this callback; a full command channel must not stall it.
+        tokio::spawn(async move {
+            if let Err(error) = client.force_reconnect().await {
+                tracing::warn!(%error, "NATS reconnect to refresh permissions failed");
+            }
+        });
+    }
+
+    /// Whether a reconnect at `now` falls outside the cooldown; if so, starts a new cooldown.
+    fn claim(&self, now: Instant) -> bool {
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|at| now.saturating_duration_since(at) < PERMISSION_RECONNECT_COOLDOWN)
+        {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+}
+
+/// The NATS server reports a denied subject as `Permissions Violation for Publish to "..."` or `... Subscription to
+/// "..."`; async-nats passes it through as an untyped error.
+fn permissions_violation(error: &ServerError) -> bool {
+    matches!(error, ServerError::Other(message)
+        if message.get(..21).is_some_and(|start| start.eq_ignore_ascii_case("permissions violation")))
 }
 
 /// Subscribes before taking a snapshot, then pushes newer revisions without using `JetStream` APIs.
@@ -108,9 +176,48 @@ fn replacement(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use async_nats::ServerError;
     use serde_json::json;
 
-    use super::{Snapshot, replacement};
+    use super::{PermissionRefresh, Snapshot, permissions_violation, replacement};
+
+    #[test]
+    fn only_a_permissions_violation_refreshes_permissions() {
+        for message in [
+            r#"Permissions Violation for Publish to "orbit.ai.credentials.node-1""#,
+            r#"permissions violation for Subscription to "orbit.guards.node-1""#,
+        ] {
+            assert!(
+                permissions_violation(&ServerError::Other(message.into())),
+                "{message}"
+            );
+        }
+        for error in [
+            ServerError::AuthorizationViolation,
+            ServerError::SlowConsumer(7),
+            ServerError::Other("Maximum Payload Violation".into()),
+            ServerError::Other("Slow Consumer".into()),
+            ServerError::Other("Stale Connection".into()),
+            ServerError::Other("Permissions".into()),
+        ] {
+            assert!(!permissions_violation(&error), "{error}");
+        }
+    }
+
+    #[test]
+    fn permission_reconnects_wait_out_the_cooldown() {
+        let refresh = PermissionRefresh::default();
+        let start = Instant::now();
+        assert!(refresh.claim(start), "the first violation reconnects");
+        assert!(!refresh.claim(start + Duration::from_secs(59)));
+        assert!(
+            refresh.claim(start + Duration::from_secs(60)),
+            "the cooldown has passed"
+        );
+        assert!(!refresh.claim(start + Duration::from_secs(61)));
+    }
 
     /// The initial snapshot and each newer replacement carry the Hub's guarded-container tags; a stale or repeated
     /// revision never brings an old tag set back, and a snapshot from a Gateway that sends no tags tags nothing.

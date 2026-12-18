@@ -83,7 +83,7 @@ pub const UNSUPPORTED_OPERATION_IDS: &[(&str, &str)] = &[
     ("conn-thread-list", "no caller"),
     (
         "conn-thread-record",
-        "GAP: conn-server thread_push.rs posts /conn/environments/{id}/threads",
+        "RETIRED: conn-server no longer calls it; thread title uploads were removed in 2D-7",
     ),
     ("instance-complete", "no caller"),
 ];
@@ -127,7 +127,7 @@ impl crate::GatewayOperation for ConnEnvironmentRegister {
 ///`DELETE /api/v1/conn/environments/{environment}`: Unregister a host Conn Server
 #[derive(Debug, Clone)]
 pub struct ConnEnvironmentUnregister {
-    /// Conn Server environment identifier recorded on an Instance.
+    /// Conn Server environment identifier recorded on an Instance or a host Node.
     pub environment: String,
     pub body: Option<crate::types::ConnEnvironmentUnregisterRequest>,
 }

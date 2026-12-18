@@ -17,7 +17,7 @@ pub struct Server {
     pub node: String,
     pub tag: String,
     pub port: i64,
-    /// `pending`, `active` or `failed`.
+    /// `pending`, `active`, `failed`, `removing` or `transferring`.
     pub status: String,
     /// The node's private address the server publishes on, once it runs.
     pub address: Option<String>,
@@ -299,11 +299,96 @@ pub async fn begin_server_removal_in_tx(
     if count_databases(id).await? > 0 {
         return Ok(Err(ServerRemovalRefused::InUse));
     }
-    if matches!(server.status.as_str(), "pending" | "removing") {
+    if matches!(
+        server.status.as_str(),
+        "pending" | "removing" | "transferring"
+    ) {
         return Ok(Err(ServerRemovalRefused::Busy(server.status)));
     }
     set_server_status(id, "removing", None, now).await?;
     Ok(Ok(server.status))
+}
+
+/// What already publishes `port` on `node` besides server `except`: another database server or a docker Process.
+pub async fn port_taken(node: &str, port: i64, except: i64) -> Result<Option<ServerTaken>> {
+    if let Some(other) =
+        sql("SELECT slug FROM database_servers WHERE node = ?1 AND port = ?2 AND id <> ?3 LIMIT 1")?
+            .bind(node)
+            .bind(port)
+            .bind(except)
+            .select_one()
+            .await?
+    {
+        return Ok(Some(ServerTaken::ServerPort(other.try_get(0)?)));
+    }
+    Ok(port_owner(node, port).await?.map(ServerTaken::Port))
+}
+
+/// Marks an `active` server `transferring` (`database:server:transfer`). Answers the status it had; none when it was
+/// not active.
+pub async fn begin_server_transfer(id: i64, now: DateTime<Utc>) -> Result<Option<String>> {
+    let changed = sql(
+        "UPDATE database_servers SET status = 'transferring', updated_at = ?2 WHERE id = ?1 AND status = 'active'",
+    )?
+    .bind(id)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok((changed > 0).then(|| "active".to_owned()))
+}
+
+/// Where a moved server runs now: its node, the addresses it publishes on there, and its status.
+pub struct Placement<'a> {
+    pub node: &'a str,
+    pub address: &'a str,
+    pub bridge_address: Option<&'a str>,
+    pub lan_address: Option<&'a str>,
+    pub status: &'a str,
+}
+
+/// The ownership switch of a transfer: the server records its new node, addresses and status.
+pub async fn move_server(id: i64, to: &Placement<'_>, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE database_servers SET node = ?2, address = ?3, bridge_address = ?4, lan_address = ?5, status = ?6,
+         updated_at = ?7 WHERE id = ?1")?
+    .bind(id)
+    .bind(to.node)
+    .bind(to.address)
+    .bind(to.bridge_address)
+    .bind(to.lan_address)
+    .bind(to.status)
+    .bind(ts(now))
+    .update()
+    .await?;
+    Ok(())
+}
+
+/// The Instances that attach a database on server `server_id`, by id.
+pub async fn attached_instances(server_id: i64) -> Result<Vec<i64>> {
+    sql(
+        "SELECT DISTINCT t.instance_id FROM database_connection_targets t
+         JOIN database_connections c ON c.id = t.database_connection_id
+         WHERE c.server_id = ?1 ORDER BY t.instance_id",
+    )?
+    .bind(server_id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
+}
+
+/// The slugs of the `transferring` servers whose databases Instance `instance_id` attaches.
+pub async fn transferring_servers_of(instance_id: i64) -> Result<Vec<String>> {
+    sql("SELECT DISTINCT s.slug FROM database_connection_targets t
+         JOIN database_connections c ON c.id = t.database_connection_id
+         JOIN database_servers s ON s.id = c.server_id
+         WHERE t.instance_id = ?1 AND s.status = 'transferring' ORDER BY s.slug")?
+    .bind(instance_id)
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0))
+    .collect()
 }
 
 pub async fn delete_server(id: i64) -> Result<()> {

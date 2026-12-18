@@ -41,6 +41,7 @@ pub mod macos_signing;
 pub mod maintenance;
 pub mod managed;
 pub mod metrics;
+pub mod nats;
 pub mod nested_fleet;
 pub mod object;
 pub mod pki;
@@ -340,6 +341,10 @@ pub mod database_limits {
     pub const VALKEY_IO: Duration = Duration::from_secs(5);
     /// An import's hard limit from the load's start, its rollback and recount included.
     pub const IMPORT_LOAD: Duration = Duration::from_secs(3600);
+    /// The longest a database server transfer's archive, upload, download or restore of one data volume may take.
+    pub const SERVER_TRANSFER: Duration = Duration::from_secs(3600);
+    /// The largest data volume archive a database server transfer moves.
+    pub const SERVER_TRANSFER_BYTES: u64 = 64 << 30;
 }
 
 /// How long ingress waits for public HTTPS and DNS cache expiry before it gives up.
@@ -405,6 +410,25 @@ pub mod action {
     pub const DATABASE_USER_CREATE: &str = "database_user.create";
     /// Params `{"driver", "slug"}`. Removes the server container; its data volume stays.
     pub const DATABASE_SERVER_DESTROY: &str = "database_server.destroy";
+    /// Params `{"driver", "slug", "transfer", "bucket"}`. Takes the server off the node's active servers file, stops its
+    /// container (the cold write boundary for every engine) and writes the archive of the stopped data volume
+    /// `<prefix>-<slug>-data` into this node's out-bucket `bucket` as object `transfer`. The container and the volume
+    /// stay. Answers `{transfer, sha256, bytes}`.
+    pub const DATABASE_SERVER_TRANSFER_EXPORT: &str = "database_server.transfer_export";
+    /// Params: [`DATABASE_SERVER_CREATE`]'s and `{"transfer", "sha256", "bytes"}`. Refuses when the node already holds
+    /// the server's container or volume (`database.server_transfer_destination_exists`), reads object `transfer`
+    /// through the Gateway's object relay, checks its SHA-256 and size (`database.server_transfer_archive_mismatch`),
+    /// restores the data volume and runs the server as [`DATABASE_SERVER_CREATE`] does: started, admin login and
+    /// version verified, recorded active. A failed import removes what it made. Answers as [`DATABASE_SERVER_CREATE`].
+    pub const DATABASE_SERVER_TRANSFER_IMPORT: &str = "database_server.transfer_import";
+    /// Params `{"driver", "slug"}`. Removes the server's container by its inspected Docker id and its data volume, and
+    /// takes it off the node's active servers file: the source after the ownership switch. For a destination's failed
+    /// import the params also carry `{"transfer"}`, and the node removes only what that transfer's import made (its
+    /// claim or receipt names the transfer); anything else stays and the answer has `"removed": false`.
+    pub const DATABASE_SERVER_TRANSFER_RETIRE: &str = "database_server.transfer_retire";
+    /// Params: [`DATABASE_SERVER_CREATE`]'s and `{"transfer"}`. Starts the exported source server again on its untouched
+    /// volume, verifies its admin login and version, and records it active. Answers as [`DATABASE_SERVER_CREATE`].
+    pub const DATABASE_SERVER_TRANSFER_RESTORE: &str = "database_server.transfer_restore";
     /// Params `{"slug", "address", "port", "password"}`. Closes a Valkey server's default user to require its password.
     /// Params `{"import", "driver", "address", "port", "database", "username", "password", "dump": {"bucket", "name",
     /// "size", "sha256"}}`. Loads a PostgreSQL or MySQL dump from the node's in-bucket into an empty database, as its
@@ -594,6 +618,26 @@ pub mod action {
     /// null}`. A node's own tunnel to the hub and its split DNS, as a phase of node converge. Makes a new key pair when
     /// the private key is missing and answers only the public key.
     pub const NODE_WIREGUARD_CONVERGE: &str = "node.wireguard_converge";
+    /// Params [`super::hub_switch::HubSwitchPrepare`]. Persists an operation-bound staged switch of the node's hub
+    /// endpoints with everything a local switch and rollback need, rendered while the old control channel answers:
+    /// the prior endpoints and, when the tunnel moves, both WireGuard interface files. Changes no endpoint; with
+    /// `wireguard_hub` it stages the destination hub passively. Answers the phase and the node's WireGuard public key.
+    pub const HUB_SWITCH_PREPARE: &str = "hub_switch.prepare";
+    /// Params [`super::hub_switch::HubSwitchStep`]. Switches to the prepared destination while it is authorized:
+    /// persists the switch, then applies the NATS broker, the WireGuard interface, forwarding and the firewall.
+    pub const HUB_SWITCH_EXECUTE: &str = "hub_switch.execute";
+    /// Params [`super::hub_switch::HubSwitchStep`]. Confirms a switched step before its deadline; it never rolls
+    /// back afterwards.
+    pub const HUB_SWITCH_CONFIRM: &str = "hub_switch.confirm";
+    /// Params [`super::hub_switch::HubSwitchStep`]. Rolls an unconfirmed step back to the prior endpoints locally.
+    pub const HUB_SWITCH_ROLLBACK: &str = "hub_switch.rollback";
+    /// Params [`super::hub_switch::HubRetirement`]. On the former hub: marks the hub fenced first, then stops its boot
+    /// unit and deletes its interface, so no peer reaches its listener and no rollback, boot or `vpn.converge` brings
+    /// it back. Its files and its private DNS stay.
+    pub const VPN_HUB_FENCE: &str = "vpn.hub_fence";
+    /// Params [`super::hub_switch::HubRetirement`]. On the fenced former hub: deletes the hub interface, file,
+    /// forwarding and boot unit, verified gone, and leaves the private DNS zone and its server as they are.
+    pub const VPN_HUB_RETIRE: &str = "vpn.hub_retire";
     /// Params `{"pool"?, "size"}` ([`super::storage::PoolExpandRequest`]). Expands an Incus-managed
     /// file-backed Btrfs storage pool online and returns [`super::storage::PoolExpandResult`].
     pub const NODE_POOL_EXPAND: &str = "node.pool_expand";
@@ -622,7 +666,7 @@ pub mod action {
     pub const INSTANCE_SPLIT_WEB_DEPLOY: &str = "instance.split_web_deploy";
     /// Runs on a split production Instance's `worker_node` to coordinate cutover phases around
     /// [`INSTANCE_SPLIT_WEB_DEPLOY`]: `quiesce_previous`, `rollback_prepare`,
-    /// `activate_candidate`, and `abort_candidate`.
+    /// `activate_candidate`, and `abort_candidate`; a split web transfer adds `restore_quiesced`.
     pub const INSTANCE_SPLIT_WORKER_CUTOVER: &str = "instance.split_worker_cutover";
     /// Runs one bounded GitHub Actions Scale Set job with a sealed one-use JIT config
     /// ([`super::scaleset::RunAssignment`]: Linux Incus [`super::scaleset::RunRequest`] or native
@@ -671,6 +715,10 @@ pub mod action {
         DATABASE_DESTROY,
         DATABASE_USER_CREATE,
         DATABASE_SERVER_DESTROY,
+        DATABASE_SERVER_TRANSFER_EXPORT,
+        DATABASE_SERVER_TRANSFER_IMPORT,
+        DATABASE_SERVER_TRANSFER_RETIRE,
+        DATABASE_SERVER_TRANSFER_RESTORE,
         DATABASE_IMPORT,
         DATABASE_WRITE,
         WEBSOCKET_LISTENER,
@@ -729,6 +777,12 @@ pub mod action {
         TOOL_MANAGER_LIST,
         VPN_CONVERGE,
         NODE_WIREGUARD_CONVERGE,
+        HUB_SWITCH_PREPARE,
+        HUB_SWITCH_EXECUTE,
+        HUB_SWITCH_CONFIRM,
+        HUB_SWITCH_ROLLBACK,
+        VPN_HUB_FENCE,
+        VPN_HUB_RETIRE,
         NODE_POOL_EXPAND,
         INCUS_PEER_CLIENT_IDENTITY,
         INCUS_PEER_TRUST_ENSURE,

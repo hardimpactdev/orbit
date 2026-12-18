@@ -460,6 +460,15 @@ pub async fn install_role(state: &AppState, node: &str, role: &str) -> JobResult
     {
         params["pki"] = json!(pki);
     }
+    // The broker's config, prepared and signed here: the seed and CA key never leave the Hub, and the leaf's key
+    // travels only inside this sealed order.
+    if role == "nats"
+        && let Some(broker) = orbit_gateway_core::nats_config::broker_config(state, &record)
+            .await
+            .map_err(|e| format!("role {role}: {e}"))?
+    {
+        params["nats"] = json!(broker);
+    }
     send_step(state, node, action::ROLE_ADD, role, params)
         .await
         .map_err(|e| e.map_message(|text| format!("role {role}: {text}")))

@@ -312,7 +312,7 @@ impl PeerLinks {
         if !self.orbit_on.load(Ordering::Relaxed) {
             let auth = self.environment.auth.clone();
             let registered = tokio::task::spawn_blocking(move || {
-                auth.has_session_labeled(crate::thread_push::REGISTRATION_LABEL)
+                auth.has_session_labeled(crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL)
             })
             .await
             .ok()
@@ -2662,7 +2662,7 @@ mod tests {
             .auth
             .issue_session(crate::auth::SessionRequest {
                 scopes: vec!["orchestration:read".into()],
-                label: Some(crate::thread_push::REGISTRATION_LABEL.into()),
+                label: Some(crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL.into()),
                 subject: None,
                 ttl_ms: 60_000,
             })

@@ -73,6 +73,7 @@ pub(super) fn describe(step: &Step) -> String {
         Step::RemoveUnit { unit } => format!("remove unit {unit}"),
         Step::Remove { path } => format!("remove {path}"),
         Step::RemoveUser { name } => format!("remove user {name}"),
+        Step::NatsBroker(b) => b.describe(),
     }
 }
 
@@ -389,6 +390,8 @@ impl Run {
                 }
                 Ok(changed)
             }
+            // Reloads systemd itself when its unit file changes, and never restarts a running broker.
+            Step::NatsBroker(broker) => return super::nats::apply(broker, &super::nats::System),
             Step::RemoveUser { name } => match crate::executor::accounts::user(name) {
                 Ok(Some(user)) => remove_user(&NodeSystem::new(), name, user.uid).map(|()| true),
                 Ok(None) => Ok(false),
@@ -888,7 +891,7 @@ fn exists_user(name: &str) -> bool {
     crate::executor::accounts::uid(name).is_ok()
 }
 
-fn user(name: &str, home: &str) -> Result<bool, String> {
+pub(super) fn user(name: &str, home: &str) -> Result<bool, String> {
     if exists_user(name) {
         return Ok(false);
     }
@@ -986,7 +989,7 @@ pub(super) fn check_os_release(path: &Path, releases: &[String]) -> Result<(), S
 
 /// How long one pinned download may take.
 /// Installs a checked artifact beside the destination, then renames it into place.
-fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String> {
+pub(super) fn fetch(url: &str, sha256: &str, dest: &Path) -> Result<bool, String> {
     use orbit_agent_tools::agent_install::runtime::sha256_file;
     use orbit_host::download::{Download, Transport};
 

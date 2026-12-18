@@ -1,6 +1,6 @@
 #!/bin/sh
 # Registers this host's Conn Server with the Orbit Gateway (see docs/reference/t3-code.md in Orbit).
-# Conn Server's thread push needs the session it issues (crates/conn-server/src/thread_push.rs).
+# Conn Server reaches linked environments only once Orbit holds the session it issues (crates/conn-server/src/peers.rs).
 #
 #   t3-orbit-register [--service-label LABEL | --service-plist PATH] [--print-cli] URL [SERVER CLI COMMAND...]
 #

@@ -529,14 +529,15 @@ async fn create_phases(
         Some(saved) => saved,
         None => {
             let mut seed_source = None;
-            let source = match i.source_instance_id {
-                None => Value::Null,
+            let (source, base_branch) = match i.source_instance_id {
+                None => (Value::Null, linux_base_branch(&p)),
                 Some(src) => {
                     let d = idb::get(src)
                         .await
                         .map_err(db_err)?
                         .ok_or("the default Instance was removed")?;
                     seed_source = Some(SeedSource::read(&d).await.map_err(db_err)?);
+                    let base_branch = linux_copy_base_branch(&p, &d, files);
                     let mut source = json!({"instance_id": d.id});
                     if d.node != i.node {
                         source["replica"] = json!(
@@ -549,7 +550,7 @@ async fn create_phases(
                         JobError::coded("instance.default_seed_missing", "the default has no seed")
                     })?;
                     source["snapshot"] = json!(snapshot);
-                    source
+                    (source, base_branch)
                 }
             };
             // As Orbit: the Instance's Processes come from its Project processes, as records of its own; a copy's seed units go.
@@ -586,8 +587,7 @@ async fn create_phases(
                 "repository_url": p.repository_url,
                 "source_token": source_token,
                 "branch": i.branch,
-                // A branch the origin lacks, such as a new task instance's, starts at this branch's fresh head.
-                "base_branch": linux_base_branch(&p),
+                "base_branch": base_branch,
                 "source": source,
                 "application": application(&i, &p),
                 "environment": {"content": render_env(&i.environment), "merge": merge_names(&i, seed_source.as_ref())},
@@ -798,15 +798,37 @@ async fn create_vm(
     }))
 }
 
-/// The params of a macOS `instance.create` order. `source_token` is a secret: it goes in the sealed order only.
-/// The branch a Linux `instance.create` starts a branch the origin lacks from: the Project's `default_branch`, as for a
-/// macOS Instance. None when it is unset or no branch name, so the node branches from the origin's `HEAD` as before.
+/// A Linux copy starts a new branch at the fetched Project default when available.
 fn linux_base_branch(p: &Project) -> Option<&str> {
     p.default_branch
         .as_deref()
         .filter(|b| orbit_proto::is_valid_branch(b))
 }
 
+fn linux_copy_base_branch<'a>(
+    p: &'a Project,
+    d: &Instance,
+    files: Option<&[orbit_proto::instance::AgentHomeFile]>,
+) -> Option<&'a str> {
+    let mut base_branch = linux_base_branch(p);
+    let gate = d.auto_deploy.merge_check.as_deref();
+    // A new task branch must not jump past the default's merge check, even on a replica.
+    if files.is_some()
+        && d.project_id == p.id
+        && d.is_default()
+        && d.auto_deploy.enabled
+        && gate.is_some_and(|s| !s.trim().is_empty())
+        && d.branch.as_deref() == base_branch
+        && let Some(c) = d.seed_commit.as_deref()
+        && crate::api::instances::valid_commit(c)
+        && d.seed_snapshot.as_deref() == Some(&format!("seed-{c}"))
+    {
+        base_branch = None;
+    }
+    base_branch
+}
+
+/// The params of a macOS `instance.create` order. `source_token` is a secret: it goes in the sealed order only.
 async fn vm_create_params(
     state: &AppState,
     i: &Instance,
@@ -1483,6 +1505,8 @@ mod tests {
             mail: orbit_proto::DevelopmentMail::default(),
             php_version: Some("8.5".into()),
             bun_version: None,
+            icon: None,
+            icon_revision: 0,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -1503,6 +1527,67 @@ mod tests {
             p.default_branch = unusable.map(str::to_owned);
             assert_eq!(linux_base_branch(&p), None, "{unusable:?}");
         }
+    }
+
+    fn gated_default(commit: &str) -> Instance {
+        let mut d = instance(None);
+        d.branch = Some("main".into());
+        d.auto_deploy.enabled = true;
+        d.auto_deploy.merge_check = Some("Required checks".into());
+        d.seed_commit = Some(commit.into());
+        d.seed_snapshot = Some(format!("seed-{commit}"));
+        d
+    }
+
+    #[test]
+    fn only_restricted_copies_of_the_gated_default_start_at_its_seed() {
+        let p = project(None, "monorepo");
+        let d = gated_default(&"ab12".repeat(10));
+        let base = |d: &Instance| linux_copy_base_branch(&p, d, Some(&[]));
+        assert_eq!(base(&d), None);
+        assert_eq!(linux_copy_base_branch(&p, &d, None), Some("main"));
+
+        for gate in [None, Some(""), Some(" ")] {
+            let mut other = d.clone();
+            other.auto_deploy.merge_check = gate.map(str::to_owned);
+            assert_eq!(base(&other), Some("main"));
+        }
+        let mut other = d.clone();
+        other.auto_deploy.enabled = false;
+        assert_eq!(base(&other), Some("main"));
+        let mut other = d.clone();
+        other.branch = Some("release".into());
+        assert_eq!(base(&other), Some("main"));
+        let mut other = d.clone();
+        other.name = "default-3".into();
+        assert_eq!(base(&other), Some("main"));
+        let mut other = d;
+        other.project_id += 1;
+        assert_eq!(base(&other), Some("main"));
+    }
+
+    #[test]
+    fn a_task_needs_a_full_lowercase_commit_and_its_matching_seed() {
+        let p = project(None, "monorepo");
+        let base = |d: &Instance| linux_copy_base_branch(&p, d, Some(&[]));
+        assert_eq!(base(&gated_default(&"a".repeat(64))), None);
+        for bad in [
+            "a".repeat(39),
+            "b".repeat(41),
+            "G".repeat(40),
+            "A".repeat(64),
+            "z".repeat(64),
+        ] {
+            assert_eq!(base(&gated_default(&bad)), Some("main"), "{bad}");
+        }
+        let mut d = gated_default(&"a".repeat(40));
+        d.seed_snapshot = Some(format!("seed-{}", "b".repeat(40)));
+        assert_eq!(base(&d), Some("main"));
+        d.seed_snapshot = None;
+        assert_eq!(base(&d), Some("main"));
+        let mut d = gated_default(&"a".repeat(40));
+        d.seed_commit = None;
+        assert_eq!(base(&d), Some("main"));
     }
 
     fn instance(root: Option<&str>) -> Instance {

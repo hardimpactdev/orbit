@@ -663,6 +663,32 @@ fn scopes_follow_the_matched_route_and_its_parameters() {
     ] {
         assert_eq!(scope(&method, route, &[]), Scope::Collection, "{route}");
     }
+    // Thread filings act on one Conn environment, never on any grant (`Scope::Collection`).
+    let environment = [
+        ("environment".into(), "env-1".into()),
+        ("thread".into(), "t1".into()),
+    ];
+    for (method, route) in [
+        (
+            Method::GET,
+            "/api/v1/conn/environments/{environment}/thread-filings",
+        ),
+        (
+            Method::PUT,
+            "/api/v1/conn/environments/{environment}/thread-filings/{thread}",
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/conn/environments/{environment}/thread-filings/{thread}",
+        ),
+    ] {
+        assert_eq!(
+            scope(&method, route, &environment),
+            Scope::Conn("env-1".into()),
+            "{route}"
+        );
+        assert_eq!(scope(&method, route, &[]), Scope::Gateway, "{route}");
+    }
 }
 
 #[laravel::test(app = crate::app::testing)]

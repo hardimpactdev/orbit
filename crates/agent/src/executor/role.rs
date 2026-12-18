@@ -90,6 +90,19 @@ pub(crate) fn parse_station(
     }
 }
 
+/// Parses optional `params.nats`: the broker config the Hub sends the `nats` node in its sealed orders. The error never
+/// echoes the payload, which holds the WebSocket leaf's private key.
+pub(crate) fn parse_broker(
+    params: &Value,
+) -> Result<Option<orbit_proto::nats::BrokerConfig>, String> {
+    match params.get("nats") {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => orbit_proto::nats::BrokerConfig::deserialize(val)
+            .map(Some)
+            .map_err(|_| "invalid nats: expected the Hub's broker config".into()),
+    }
+}
+
 /// Parses `KEY=VALUE` lines from a systemd `EnvironmentFile` (such as `/etc/<prefix>/agent.env`).
 /// Blank lines and `#` comments are skipped; matching surrounding single or double quotes around
 /// `VALUE` are stripped.
@@ -221,8 +234,8 @@ pub fn seed_role_settings_if_missing(
     Ok(true)
 }
 
-/// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}, "runtimes"?: {"php": [...], "bun": [...]}}`. Installs and
-/// starts what the role needs. The PKI replaces the node's as the settings do: a node the Gateway sends none serves no
+/// Params `{"role": ..., "settings"?: {...}, "pki"?: {...}, "runtimes"?: {"php": [...], "bun": [...]}, "nats"?: {...}}`.
+/// Installs and starts what the role needs. The PKI replaces the node's as the settings do: a node the Gateway sends none serves no
 /// sites and keeps none. The runtime set replaces the node's when sent.
 ///
 /// `dns` goes through its port 53 handover ([`roles::dns::apply`]), never the step runner: with no `"dns"` pin (the
@@ -245,10 +258,12 @@ fn add_with(
     let pki = parse_pki(params)?;
     let runtimes = parse_runtimes(params)?;
     let station = parse_station(params)?;
+    let broker = parse_broker(params)?;
     let _lock = lock(&ctx.roles)?;
     let s = resolve_settings(&ctx.roles, requested)?
         .with_runtimes(runtimes)?
         .with_pki(pki)?
+        .with_broker(broker)?
         .effective();
     let plan_settings = match &station {
         Some(pin) => s.with_station_pin(pin),

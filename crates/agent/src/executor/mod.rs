@@ -11,6 +11,7 @@ mod cancellation;
 mod converge;
 mod database;
 pub mod firewall;
+mod hub_switch;
 pub(crate) mod instance;
 mod instance_lock;
 pub(crate) use crate::journal;
@@ -55,6 +56,8 @@ pub struct Context {
     pub agent_unit: String,
     /// The file holding this node's NATS nkey seed (`ORBIT_NATS_CREDENTIALS`).
     pub nats_credentials: std::path::PathBuf,
+    /// The NATS broker the agent connected to: the prior endpoint of a staged hub switch.
+    pub nats_url: String,
     /// The results journal folder (`ORBIT_AGENT_JOURNAL`, or `<state>/journal`).
     pub journal_dir: std::path::PathBuf,
     /// Names, ports and folders the role steps use.
@@ -164,6 +167,19 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_SERVER_DESTROY => {
             database::server_destroy(ctx, &req.params).map_err(ActionError::from)
         }
+        action::DATABASE_SERVER_TRANSFER_EXPORT => {
+            database::server_transfer_export(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_SERVER_TRANSFER_IMPORT => {
+            database::server_transfer_import(ctx, &req.params)
+                .map_err(database::transfer_import_error)
+        }
+        action::DATABASE_SERVER_TRANSFER_RETIRE => {
+            database::server_transfer_retire(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_SERVER_TRANSFER_RESTORE => {
+            database::server_transfer_restore(ctx, &req.params).map_err(ActionError::from)
+        }
         action::DATABASE_IMPORT => database::import(ctx, &req.params).map_err(ActionError::from),
         action::DATABASE_WRITE => database::read::write(&req.params).map_err(ActionError::from),
         action::WEBSOCKET_LISTENER => {
@@ -253,6 +269,12 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::NODE_WIREGUARD_CONVERGE => {
             vpn::node_converge(ctx, &req.params).map_err(ActionError::from)
         }
+        action::HUB_SWITCH_PREPARE => hub_switch::prepare(ctx, &req.params),
+        action::HUB_SWITCH_EXECUTE => hub_switch::execute(ctx, &req.params),
+        action::HUB_SWITCH_CONFIRM => hub_switch::confirm(ctx, &req.params),
+        action::HUB_SWITCH_ROLLBACK => hub_switch::rollback(ctx, &req.params),
+        action::VPN_HUB_FENCE => hub_switch::fence(ctx, &req.params),
+        action::VPN_HUB_RETIRE => hub_switch::retire(ctx, &req.params),
         action::NODE_POOL_EXPAND => storage::expand_pool(ctx, &req.params),
         action::INCUS_PEER_CLIENT_IDENTITY => instance::peer_client_identity(ctx, &req.params),
         action::INCUS_PEER_TRUST_ENSURE => instance::peer_trust_ensure(ctx, &req.params),
@@ -315,6 +337,7 @@ pub(crate) mod tests {
             session_key: crate::observer::state::SessionKey::new().unwrap(),
             agent_unit: "next-agent.service".into(),
             nats_credentials: std::path::PathBuf::from(&state).join("nats.nkey"),
+            nats_url: "nats://127.0.0.1:4222".into(),
             journal_dir: std::path::PathBuf::from(&state).join("journal"),
             roles: roles::Settings {
                 firewall_ports: None,
@@ -344,6 +367,7 @@ pub(crate) mod tests {
                 runtimes: None,
                 station: None,
                 station_url: roles::EphemeralUrl::none(),
+                broker: None,
                 pki: None,
                 agent: roles::AgentBinary {
                     path: "/opt/orbit-agent/0123456789ab/bin/orbit-agent".into(),

@@ -216,7 +216,8 @@ impl Recorded {
     pub fn of(status: &str) -> Self {
         match status {
             "active" => Self::Active,
-            "pending" => Self::Pending,
+            // A transfer's own actions record where the server runs.
+            "pending" | "transferring" => Self::Pending,
             _ => Self::Inactive,
         }
     }
@@ -541,7 +542,11 @@ pub fn remove(server: &Server) -> Result<bool, String> {
         orbit_proto::database_limits::CONTAINER_REMOVE,
         async |client| {
             let mut removed = false;
-            for name in [&server.container, &format!("{}.init", server.container)] {
+            for name in [
+                &server.container,
+                &format!("{}.init", server.container),
+                &restore_container(server),
+            ] {
                 if let Some(found) = client.inspect(name).await? {
                     if !docker::owns(&found, &owner) {
                         return Err(Failure::new("database.server_container_not_owned"));
@@ -553,6 +558,189 @@ pub fn remove(server: &Server) -> Result<bool, String> {
         },
     )
     .map_err(|error| error.to_string())
+}
+
+/// The stand-in container a transfer import restores the data volume through, never started: `<container>.restore`.
+fn restore_container(server: &Server) -> String {
+    format!("{}.restore", server.container)
+}
+
+/// The directory a volume archive extracts under: the parent of the mount target, since the archive's entries are
+/// named from the mount target's last component.
+fn archive_parent(driver: Driver) -> &'static str {
+    Path::new(driver.mount_target())
+        .parent()
+        .and_then(Path::to_str)
+        .unwrap_or("/")
+}
+
+/// Stops the server's own container: the cold write boundary for PostgreSQL, MySQL and Valkey alike. A stopped
+/// container stays stopped.
+pub fn stop(server: &Server) -> Result<(), String> {
+    let owner = container_labels(server);
+    docker::run(
+        orbit_proto::database_limits::CONTAINER_REMOVE,
+        async |client| {
+            let found = client
+                .inspect(&server.container)
+                .await?
+                .ok_or(Failure::new("database.server_container_missing"))?;
+            if !docker::owns(&found, &owner) {
+                return Err(Failure::new("database.server_container_not_owned"));
+            }
+            client.stop(&found.id).await.map(drop)
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Writes the tar archive of the stopped server's data volume into the new private file `file`. A running container
+/// is refused: only a stopped one holds a consistent volume.
+pub fn archive_volume(server: &Server, file: &Path) -> Result<(), String> {
+    use futures::TryStreamExt as _;
+    use std::io::Write as _;
+
+    let owner = container_labels(server);
+    docker::run(
+        orbit_proto::database_limits::SERVER_TRANSFER,
+        async |client| {
+            let found = client
+                .inspect(&server.container)
+                .await?
+                .ok_or(Failure::new("database.server_container_missing"))?;
+            if !docker::owns(&found, &owner) {
+                return Err(Failure::new("database.server_container_not_owned"));
+            }
+            if State::from_status(&found.status) == State::Running {
+                return Err(Failure::new("database.server_running"));
+            }
+            let write = |_| Failure::new("database.server_transfer_write_failed");
+            let mut out = private_file(file).map_err(write)?;
+            let archive = client.archive(&found.id, server.driver.mount_target());
+            futures::pin_mut!(archive);
+            while let Some(chunk) = archive.try_next().await? {
+                out.write_all(&chunk).map_err(write)?;
+            }
+            out.sync_all().map_err(write)
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Creates `<prefix>-<slug>-data` with the server's labels and extracts the archive `file` into it through a
+/// stand-in container that never starts and goes afterwards.
+pub fn restore_volume(server: &Server, file: &Path) -> Result<(), String> {
+    let archive = std::fs::File::open(file).map_err(|e| format!("open {}: {e}", file.display()))?;
+    docker::within(Duration::from_secs(600), async |client| {
+        client.ensure_image(&server.image).await
+    })
+    .map_err(|error| error.to_string())?;
+    let mut labels = container_labels(server);
+    labels.insert("orbit.database.restore".into(), "true".into());
+    let name = restore_container(server);
+    docker::run(
+        orbit_proto::database_limits::SERVER_TRANSFER,
+        async |client| {
+            client
+                .ensure_volume(&server.volume, &volume_labels(server))
+                .await?;
+            if let Some(stale) = client.inspect(&name).await? {
+                if !docker::owns(&stale, &labels) {
+                    return Err(Failure::new("database.server_container_not_owned"));
+                }
+                client.remove(&stale).await?;
+            }
+            let id = client
+                .create(
+                    &name,
+                    Spec {
+                        image: server.image.clone(),
+                        mounts: vec![mount(server)],
+                        labels: labels.clone(),
+                        restart: Restart::No,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            let extracted = client
+                .extract(&id, archive_parent(server.driver), chunks(archive))
+                .await;
+            let removed = client.remove_id(&id).await;
+            extracted?;
+            removed.map(drop)
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Whether the node holds any container of the server (its own, its init or restore stand-in) or its data volume.
+pub fn present(server: &Server) -> Result<bool, String> {
+    docker::run(
+        orbit_proto::database_limits::CONTAINER_COMMAND,
+        async |client| {
+            for name in [
+                &server.container,
+                &format!("{}.init", server.container),
+                &restore_container(server),
+            ] {
+                if client.inspect(name).await?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(client.volume_labels(&server.volume).await?.is_some())
+        },
+    )
+    .map_err(|error| error.to_string())
+}
+
+/// Removes the server's containers by their inspected ids and then its data volume. Either one that does not carry
+/// the server's labels is refused and stays. Answers whether anything went.
+pub fn discard(server: &Server) -> Result<bool, String> {
+    let mut removed = remove(server)?;
+    let owner = volume_labels(server);
+    removed |= docker::run(
+        orbit_proto::database_limits::CONTAINER_REMOVE,
+        async |client| {
+            let Some(labels) = client.volume_labels(&server.volume).await? else {
+                return Ok(false);
+            };
+            if !owner
+                .iter()
+                .all(|(key, value)| labels.get(key) == Some(value))
+            {
+                return Err(Failure::new("docker.volume_not_owned"));
+            }
+            client.remove_volume(&server.volume).await
+        },
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(removed)
+}
+
+/// Creates `path` for this node's agent alone; an existing file is refused.
+pub fn private_file(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+/// The file's bytes in 1 MiB chunks.
+fn chunks(
+    file: std::fs::File,
+) -> impl futures::Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static {
+    futures::stream::try_unfold(file, async |mut file| {
+        use std::io::Read as _;
+        let mut chunk = vec![0u8; 1 << 20];
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            return Ok(None);
+        }
+        chunk.truncate(read);
+        Ok(Some((chunk, file)))
+    })
 }
 
 /// Removes the role's labelled containers and, when requested, its volumes.
@@ -678,6 +866,7 @@ mod tests {
             a.insert("new".into());
             a.insert("gone".into());
             a.insert("was-active".into());
+            a.insert("moving".into());
         })
         .unwrap();
         sync_active(
@@ -686,11 +875,12 @@ mod tests {
                 ("pg", Recorded::Active),
                 ("new", Recorded::Pending),
                 ("creating", Recorded::Pending),
+                ("moving", Recorded::of("transferring")),
                 ("was-active", Recorded::Inactive),
             ],
         )
         .unwrap();
-        assert_eq!(read_active(path), Ok(Some(slugs(&["new", "pg"]))));
+        assert_eq!(read_active(path), Ok(Some(slugs(&["moving", "new", "pg"]))));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

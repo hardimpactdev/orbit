@@ -130,7 +130,7 @@ const STAGE_MOUNT: &str = "/mnt/orbit-stage";
 /// Temporary Incus disk device name used on `prepare-instance-<id>` during staging.
 const STAGE_DEVICE: &str = "workspace-stage";
 /// Incus disk device name mounting `workspace-<id>-<sha12>` at `/srv/workspace` on web releases.
-const WORKSPACE_DEVICE: &str = "workspace";
+pub(super) const WORKSPACE_DEVICE: &str = "workspace";
 
 /// Returns `true` when `split_web_deploy` is a JetStream redelivery of the same operation whose
 /// switchover already committed `commit` on this web node.
@@ -349,6 +349,10 @@ struct WorkerCutoverParams {
     previous_work: Vec<UnitState>,
     #[serde(default)]
     units: Vec<Unit>,
+    /// The split web transfer a `quiesce_previous` or `restore_quiesced` belongs to: the retained worker records its
+    /// work once per transfer.
+    #[serde(default)]
+    transfer: Option<String>,
 }
 
 fn validate_steps(steps: &mut [Step]) -> Result<(), String> {
@@ -514,12 +518,30 @@ fn check_worker_cutover(p: &WorkerCutoverParams) -> Result<(), String> {
         validate_operation(op)?;
     }
     validate_exposed_services(&p.exposed_services)?;
-    Ok(())
+    if let Some(transfer) = p.transfer.as_deref() {
+        let valid = (8..=64).contains(&transfer.len())
+            && transfer
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid {
+            return Err("params.transfer is 8 to 64 letters, digits, - or _".into());
+        }
+    }
+    match p.phase {
+        SplitCutoverPhase::RestoreQuiesced if p.transfer.is_none() => {
+            Err("params.transfer is required to restore quiesced work".into())
+        }
+        SplitCutoverPhase::QuiescePrevious | SplitCutoverPhase::RestoreQuiesced => Ok(()),
+        _ if p.transfer.is_some() => {
+            Err("params.transfer belongs only to quiesce_previous and restore_quiesced".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 // ---- Low-level device / firewall / volume helpers ----
 
-fn ensure_disk_device(
+pub(super) fn ensure_disk_device(
     project: &str,
     container: &str,
     device: &str,
@@ -1419,6 +1441,16 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
                 .record(&prev)?
                 .map(|r| r.exposed_services)
                 .unwrap_or_default();
+            if let Some(transfer) = p.transfer.as_deref() {
+                // A split web transfer: the work is recorded once, so a repeated drain keeps what ran before it.
+                let previous_work = super::transfer::quiesce_retained_worker(
+                    &mut node,
+                    transfer,
+                    &prev,
+                    &prev_exposed,
+                )?;
+                return Ok(json!({"previous_work": previous_work}));
+            }
             node.thaw_if_frozen(&prev)?;
             let previous_work = if node.running(&prev)? {
                 let work = node.capture_work(&prev)?;
@@ -1431,6 +1463,19 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
                 Vec::new()
             };
             Ok(json!({"previous_work": previous_work}))
+        }
+        SplitCutoverPhase::RestoreQuiesced => {
+            let transfer = p.transfer.as_deref().unwrap_or_default();
+            if inventory.live.as_deref() != Some(p.commit.as_str()) {
+                return Err(ActionError::coded(
+                    "deployment.selection_invalid",
+                    "the worker's live release is not the commit",
+                ));
+            }
+            node.thaw_if_frozen(&p.commit)?;
+            let restored =
+                super::transfer::restore_retained_worker(&mut node, transfer, &p.commit)?;
+            Ok(json!({"restored_work": restored}))
         }
         SplitCutoverPhase::RollbackPrepare => {
             if inventory.old.as_deref() != Some(p.commit.as_str()) {
@@ -1678,6 +1723,26 @@ mod tests {
                 "333333333333".to_owned(),
             ]
         );
+    }
+
+    /// A transfer belongs only to the quiesce and restore of a split web transfer, and a restore needs one.
+    #[test]
+    fn worker_cutover_transfer_is_checked_before_any_work() {
+        let sha = "a".repeat(40);
+        let cutover = |phase: &str, transfer: Option<&str>| {
+            let mut p = json!({"phase": phase, "instance_id": 4, "commit": sha});
+            if let Some(t) = transfer {
+                p["transfer"] = json!(t);
+            }
+            check_worker_cutover(&parse::<WorkerCutoverParams>(&p).unwrap())
+        };
+        cutover("quiesce_previous", None).unwrap();
+        cutover("quiesce_previous", Some("op-transfer-1")).unwrap();
+        cutover("restore_quiesced", Some("op-transfer-1")).unwrap();
+        assert!(cutover("restore_quiesced", None).is_err());
+        assert!(cutover("quiesce_previous", Some("../x")).is_err());
+        assert!(cutover("activate_candidate", Some("op-transfer-1")).is_err());
+        cutover("activate_candidate", None).unwrap();
     }
 
     #[test]

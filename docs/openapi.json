@@ -3515,6 +3515,17 @@
                     "maxLength": 32768,
                     "description": "Optional. Markdown guidance for the agents that work on the Project: 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end. `null` or omitted means none.",
                     "example": "# Shop\n\nRun `composer check` before you push.\n"
+                  },
+                  "icon": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/ProjectIcon"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional. The Project's first icon, which answers with `icon_revision` 1. `null` or omitted means none. A retry with another icon is `409 project.identity_conflict`."
                   }
                 }
               }
@@ -3623,7 +3634,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Updates one or more fields on a Project. Accepts Project settings owned by enabled extensions.",
+        "description": "Updates one or more fields on a Project. Accepts Project settings owned by enabled extensions. Setting or clearing `icon` names the `expected_icon_revision` it replaces.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -3821,6 +3832,22 @@
                       }
                     ],
                     "description": "Sets the Project's nested fleet, or clears it with null (`409 project.nested_fleet_in_use` while a nested Instance needs it)."
+                  },
+                  "icon": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/ProjectIcon"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Sets the Project's icon, or clears it with null. Requires `expected_icon_revision`. Every accepted change, a clear included, moves `icon_revision` on by one; an unchanged icon at the current revision changes nothing. Omit it to keep the icon and its revision."
+                  },
+                  "expected_icon_revision": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Required with `icon`, and refused without it: the `icon_revision` the client last read. A stale revision is `409 project.icon_revision_conflict`, even when the icon sent matches the stored one; the error's `details.icon_revision` is the current revision. The icon and the update's other fields change together or not at all."
                   }
                 }
               }
@@ -3853,7 +3880,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, or `extension.disabled`).",
+            "description": "Conflict (`project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, `project.icon_revision_conflict`, or `extension.disabled`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -5323,7 +5350,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `operation.target_busy`, `database.environment_conflict`, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `operation.target_busy`, `database.server_busy` while the server transfers, `database.environment_conflict`, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7578,6 +7605,75 @@
         }
       }
     },
+    "/api/v1/database-servers/{database_server}/transfer": {
+      "post": {
+        "operationId": "database-server-transfer",
+        "summary": "Move a database server to another database node",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database_server.transfer` Operation: the source stops the server's container (the cold write boundary for PostgreSQL, MySQL, and Valkey) and exports its data volume, the destination imports the verified archive and starts the server, the server switches to the destination, every attached Instance's `.env` and container access point at the new address, and the source removes its stopped container and volume. A failure before the switch starts the server again on the source with no data lost. While the server is `transferring`, `instance:transfer` refuses every Instance attached to it with `409 database.server_busy`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseServerSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "description": "The destination node's name: an online node with an active `database` role and a private IPv4 `host`, not the server's own."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `database_server.transfer` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`database.same_node`, `database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.server_port_in_use`, `instance.lifecycle_busy`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
     "/api/v1/database-connections": {
       "get": {
         "operationId": "database-list",
@@ -9503,6 +9599,278 @@
           }
         },
         "x-orbit-http-only": true
+      }
+    },
+    "/api/v1/conn/environments/{environment}/thread-filings": {
+      "get": {
+        "operationId": "conn-thread-filing-list",
+        "summary": "List a Conn environment's thread filings",
+        "tags": [
+          "Conn"
+        ],
+        "description": "Returns every General-thread filing in the environment, ordered by thread id, each with its Project's current `{ id, slug }`. Needs the environment, registered by an Instance or a host Node, and the caller being its serving node or holding a direct grant to it (Gateway authority alone does not reach it).",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ConnEnvironmentId"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The environment's filings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/ConnThreadFiling"
+                      }
+                    }
+                  }
+                },
+                "examples": {
+                  "filed": {
+                    "summary": "One filed thread",
+                    "value": {
+                      "data": [
+                        {
+                          "environment_id": "env-acme-dev",
+                          "thread_id": "thread-1",
+                          "project": {
+                            "id": 1,
+                            "slug": "acme"
+                          },
+                          "updated_at": "2026-01-01T00:00:00Z"
+                        }
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the environment's serving node nor holds a direct grant to it, or (filing) lacks access to the destination Project. A missing environment or Project is refused the same way to a caller without Gateway authority.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Instance or host Node registers the environment (`not_found`), whoever asks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conn/environments/{environment}/thread-filings/{thread}": {
+      "put": {
+        "operationId": "conn-thread-filing-put",
+        "summary": "File or move a Conn thread to a Project",
+        "tags": [
+          "Conn"
+        ],
+        "description": "Files the thread under `project_id` in one step, replacing any earlier filing of the same thread in the same environment, and answers the Project's current `{ id, slug }`. Needs the environment, registered by an Instance or a host Node, and the caller being its serving node or holding a direct grant to it (Gateway authority alone does not reach it). Also needs access to the destination Project: Gateway authority, the Project's own node, or a node hosting one of its Instances. The Project the thread leaves is not checked. A filing is a label only: it never changes a Project, an Instance, a thread's working directory, worktree or history, a grant, or a held session.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ConnEnvironmentId"
+          },
+          {
+            "name": "thread",
+            "in": "path",
+            "required": true,
+            "description": "Conn thread identifier, unique only within its environment.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "example": "thread-1"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "project_id"
+                ],
+                "properties": {
+                  "project_id": {
+                    "type": "integer",
+                    "description": "The destination Project's id."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The thread's filing.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ConnThreadFiling"
+                    }
+                  }
+                },
+                "examples": {
+                  "filed": {
+                    "summary": "Filed under acme",
+                    "value": {
+                      "data": {
+                        "environment_id": "env-acme-dev",
+                        "thread_id": "thread-1",
+                        "project": {
+                          "id": 1,
+                          "slug": "acme"
+                        },
+                        "updated_at": "2026-01-01T00:00:00Z"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the environment's serving node nor holds a direct grant to it, or (filing) lacks access to the destination Project. A missing environment or Project is refused the same way to a caller without Gateway authority.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Instance or host Node registers the environment (`not_found`), whoever asks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation.failed`), including a Project that does not exist.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "conn-thread-filing-delete",
+        "summary": "Unfile a Conn thread",
+        "tags": [
+          "Conn"
+        ],
+        "description": "Removes the thread's filing in the environment. Repeating it answers `removed: false`. Needs the environment, registered by an Instance or a host Node, and the caller being its serving node or holding a direct grant to it (Gateway authority alone does not reach it). A filing is a label only: it never changes a Project, an Instance, a thread's working directory, worktree or history, a grant, or a held session.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ConnEnvironmentId"
+          },
+          {
+            "name": "thread",
+            "in": "path",
+            "required": true,
+            "description": "Conn thread identifier, unique only within its environment.",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256
+            },
+            "example": "thread-1"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Unfile result.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "type": "object",
+                      "required": [
+                        "removed"
+                      ],
+                      "properties": {
+                        "removed": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden (`node_access.required`): the caller is neither the environment's serving node nor holds a direct grant to it, or (filing) lacks access to the destination Project. A missing environment or Project is refused the same way to a caller without Gateway authority.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Instance or host Node registers the environment (`not_found`), whoever asks.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation failed (`validation.failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/instances/{instance}/environment/{key}": {
@@ -19140,7 +19508,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), the destination is not opted in to host Linux task Instances for a restricted task copy (`instance.no_eligible_task_node`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), the destination is not opted in to host Linux task Instances for a restricted task copy (`instance.no_eligible_task_node`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), an attached database server is transferring (`database.server_busy`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -26526,7 +26894,7 @@
         "name": "environment",
         "in": "path",
         "required": true,
-        "description": "Conn Server environment identifier recorded on an Instance.",
+        "description": "Conn Server environment identifier recorded on an Instance or a host Node.",
         "schema": {
           "type": "string",
           "minLength": 1
@@ -28453,6 +28821,8 @@
           "node",
           "instructions",
           "mail",
+          "icon",
+          "icon_revision",
           "created_at",
           "updated_at"
         ],
@@ -28560,6 +28930,22 @@
               }
             ],
             "description": "The Project's nested fleet, or null."
+          },
+          "icon": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectIcon"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Project's shared icon, or null when it has none."
+          },
+          "icon_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "How many icon changes the Project has accepted, clears included; 0 for a Project that never had one. Send it as `expected_icon_revision` with an icon change."
           }
         }
       },
@@ -34961,6 +35347,140 @@
           }
         },
         "description": "One self-hosted runner as GitHub lists it."
+      },
+      "ProjectIconColor": {
+        "type": "string",
+        "enum": [
+          "gray",
+          "red",
+          "orange",
+          "amber",
+          "yellow",
+          "lime",
+          "green",
+          "emerald",
+          "teal",
+          "cyan",
+          "sky",
+          "blue",
+          "indigo",
+          "violet",
+          "purple",
+          "fuchsia",
+          "pink",
+          "rose"
+        ],
+        "description": "The color of a `lucide` or `monogram` Project icon."
+      },
+      "ProjectIcon": {
+        "description": "A Project's shared icon, in Conn's icon write contract. A client-local favicon (`faviconPath`) is not a Project icon and is refused.",
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "name",
+              "color"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "lucide"
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "A Lucide icon name, such as `rocket` or `git-branch`."
+              },
+              "color": {
+                "$ref": "#/components/schemas/ProjectIconColor"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "emoji"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "emoji"
+              },
+              "emoji": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "A single emoji (one grapheme cluster, at most 64 bytes)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "text",
+              "color"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "monogram"
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "description": "One or two characters (grapheme clusters) without surrounding whitespace."
+              },
+              "color": {
+                "$ref": "#/components/schemas/ProjectIconColor"
+              }
+            }
+          }
+        ]
+      },
+      "ConnThreadFiling": {
+        "type": "object",
+        "description": "The Project a Conn thread is filed under in one environment. `project` is read live by id, so a renamed Project shows its current slug.",
+        "required": [
+          "environment_id",
+          "thread_id",
+          "project",
+          "updated_at"
+        ],
+        "properties": {
+          "environment_id": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "project": {
+            "type": "object",
+            "required": [
+              "id",
+              "slug"
+            ],
+            "properties": {
+              "id": {
+                "type": "integer"
+              },
+              "slug": {
+                "type": "string"
+              }
+            }
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     }
   }

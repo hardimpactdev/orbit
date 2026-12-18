@@ -1,0 +1,101 @@
+# Hub-held General-thread filings (GET/PUT/DELETE /api/v1/conn/environments/{environment}/thread-filings[/{thread}]).
+command: conn:thread-filing:put
+commands:
+  - conn:thread-filing:list
+  - conn:thread-filing:delete
+chart: conn/thread-filing
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-environment-refused
+    batch: fresh-fleet
+    covers: [refused]
+    summary: Listing, filing, or unfiling in an unknown Conn environment returns 404 even with Gateway authority.
+    act:
+      - api:
+          method: GET
+          path: conn/environments/nonexistent-env-proof/thread-filings
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: PUT
+          path: conn/environments/nonexistent-env-proof/thread-filings/thread-proof
+          body: {project_id: 1}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: DELETE
+          path: conn/environments/nonexistent-env-proof/thread-filings/thread-proof
+          expect: {status: 404, code: not_found, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: file-move-and-unfile-with-environment-access
+    batch: no-grant
+    covers: [main, refused, unfile]
+    timeout: 900
+    summary: A direct grant to an Instance environment's node lets its consumer file a thread, read the live slug, and unfile it idempotently; without the grant every request is refused.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - api:
+          method: GET
+          path: "instances/${inst.id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.conn.environment_id, type: string, min_len: 1}
+          save: {data.conn.environment_id: env_id}
+    act:
+      - api:
+          method: PUT
+          path: "conn/environments/${env_id}/thread-filings/thread-proof"
+          as: app-prod
+          body: {project_id: "${proj.id}"}
+          expect: {status: 403, code: node_access.required, request: none}
+      - api:
+          method: PUT
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, request: none, json: [{path: data.already_exists, equals: false}]}
+      - api:
+          method: PUT
+          path: "conn/environments/${env_id}/thread-filings/thread-proof"
+          as: app-prod
+          body: {project_id: "${proj.id}"}
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.environment_id, equals: '${env_id}'}
+              - {path: data.thread_id, equals: thread-proof}
+              - {path: data.project.id, equals: '${proj.id}'}
+              - {path: data.project.slug, equals: '${proj.slug}'}
+      - api:
+          method: GET
+          path: "conn/environments/${env_id}/thread-filings"
+          as: app-prod
+          expect: {status: 200, request: none, json: [{path: data, len: 1}]}
+      - api:
+          method: DELETE
+          path: "conn/environments/${env_id}/thread-filings/thread-proof"
+          as: app-prod
+          expect: {status: 200, request: none, json: [{path: data.removed, equals: true}]}
+      - api:
+          method: DELETE
+          path: "conn/environments/${env_id}/thread-filings/thread-proof"
+          as: app-prod
+          expect: {status: 200, request: none, json: [{path: data.removed, equals: false}]}
+      - api:
+          method: DELETE
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, json: [{path: data.already_absent, equals: false}]}
+    expect:
+      - api:
+          method: GET
+          path: "conn/environments/${env_id}/thread-filings"
+          as: app-prod
+          expect: {status: 403, code: node_access.required, request: none}
+      - sqlite_facts:
+          query: "SELECT thread_id FROM project_thread_filings WHERE environment_id = '${env_id}'"
+          expect: [{path: count, equals: 0}]

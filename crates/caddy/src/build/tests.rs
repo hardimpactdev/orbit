@@ -504,6 +504,7 @@ fn public_production_proxy_dials_local_cluster_member_and_members_trust_router()
                 domain: "shop-alt.prod".into(),
                 upstream: "10.0.0.4:8443".into(),
             }],
+            direct_clients: vec![],
         },
     );
     let router_cfg = json_of(&config(&b, &router_state));
@@ -531,6 +532,7 @@ fn public_production_proxy_dials_local_cluster_member_and_members_trust_router()
             member_sources: vec!["10.0.0.8".into(), "10.44.0.16".into()],
             router_sources: vec![],
             proxies: vec![],
+            direct_clients: vec![],
         },
     );
     let member_cfg = json_of(&config(&base(8080, 8443), &member_state));
@@ -661,6 +663,7 @@ fn a_router_only_obtains_certificates_for_the_names_it_serves() {
                 domain: "shop.prod".into(),
                 upstream: "10.0.0.4:443".into(),
             }],
+            direct_clients: vec![],
         },
     );
     let config = json_of(&config(&fleet_authority(), &st));
@@ -870,5 +873,298 @@ fn edge_cached_public_route_fronts_varnish_and_serves_origin_loopback() {
     assert_ne!(
         without_handlers(&cfg, &[41]),
         without_handlers(&disabled_cfg, &[41])
+    );
+}
+
+fn direct_policy(domain: &str, clients: &[&str]) -> orbit_proto::cluster::DirectClients {
+    orbit_proto::cluster::DirectClients {
+        domain: domain.into(),
+        clients: clients.iter().map(|c| (*c).into()).collect(),
+    }
+}
+
+/// A member of Cluster 1 behind Router `10.0.0.8`, serving `shop.orbit` and `other.orbit`, with `direct`.
+fn direct_member(
+    base: &Base,
+    member_sources: &[&str],
+    direct: Vec<orbit_proto::cluster::DirectClients>,
+) -> Value {
+    let mut st = state(&[
+        json!({"id": 1, "domain": "shop.orbit", "publication": "private", "upstream": "http://10.0.3.7:8080"}),
+        json!({"id": 2, "domain": "other.orbit", "publication": "private", "upstream": "http://10.0.3.8:8080"}),
+        json!({"id": 3, "domain": "shop.example", "publication": "public", "upstream": "http://10.0.3.9:8080"}),
+    ]);
+    st.clusters.insert(
+        1,
+        orbit_proto::cluster::Config {
+            member_sources: member_sources.iter().map(|s| (*s).into()).collect(),
+            direct_clients: direct,
+            ..Default::default()
+        },
+    );
+    json_of(&config(base, &st))
+}
+
+fn site_routes_of(config: &Value, id: &str) -> Vec<Value> {
+    config["apps"]["http"]["servers"]["orbit"]["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["@id"] == id)
+        .unwrap()["handle"][0]["routes"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn in_range(ip: std::net::IpAddr, range: &str) -> bool {
+    let (net, prefix) = range.split_once('/').unwrap_or((range, ""));
+    let net: std::net::IpAddr = net.parse().unwrap();
+    let bits = |ip: std::net::IpAddr| match ip {
+        std::net::IpAddr::V4(v4) => (u128::from(u32::from(v4)) << 96, 32),
+        std::net::IpAddr::V6(v6) => (u128::from(v6), 128),
+    };
+    let ((a, family), (b, other)) = (bits(ip), bits(net));
+    if family != other {
+        return false;
+    }
+    let prefix: u32 = if prefix.is_empty() {
+        family
+    } else {
+        prefix.parse().unwrap()
+    };
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - prefix)
+    };
+    a & mask == b & mask
+}
+
+/// Caddy's client IP: the leftmost `X-Forwarded-For` address only when the peer is a trusted proxy.
+fn client_ip(config: &Value, peer: &str, forwarded_for: Option<&str>) -> std::net::IpAddr {
+    let peer: std::net::IpAddr = peer.parse().unwrap();
+    let trusted = config["apps"]["http"]["servers"]["orbit"]["trusted_proxies"]["ranges"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|r| in_range(peer, r.as_str().unwrap()));
+    match forwarded_for {
+        Some(xff) if trusted => xff.split(',').next().unwrap().trim().parse().unwrap(),
+        _ => peer,
+    }
+}
+
+/// The site's direct-client decision as Caddy makes it: the matcher reads only the connection's peer address
+/// (`remote_ip`). `forwarded_for` is the client's `X-Forwarded-For`, which must never change the decision.
+fn direct_access(
+    config: &Value,
+    id: &str,
+    peer: &str,
+    forwarded_for: Option<&str>,
+) -> orbit_proto::cluster::Access {
+    let _ = forwarded_for;
+    let peer: std::net::IpAddr = peer.parse().unwrap();
+    for route in site_routes_of(config, id) {
+        let handler = &route["handle"][0];
+        if handler["headers"][orbit_proto::cluster::DIRECT_ACCESS_HEADER].is_null() {
+            continue;
+        }
+        let matcher = &route["match"][0];
+        assert!(matcher.get("client_ip").is_none(), "{matcher}");
+        let ranges = matcher["not"][0]["remote_ip"]["ranges"].as_array().unwrap();
+        assert_eq!(matcher["not"][0].as_object().unwrap().len(), 1, "{matcher}");
+        if !ranges.iter().any(|r| in_range(peer, r.as_str().unwrap())) {
+            assert_eq!(handler["status_code"], 403);
+            return orbit_proto::cluster::Access::Denied;
+        }
+    }
+    orbit_proto::cluster::Access::Allowed
+}
+
+#[test]
+fn direct_clients_reach_only_their_own_private_site() {
+    use orbit_proto::cluster::Access::{Allowed, Denied};
+    let config = direct_member(
+        &base(80, 443),
+        &["10.0.0.8"],
+        vec![direct_policy(
+            "shop.orbit",
+            &["192.168.1.0/24", "10.44.0.20"],
+        )],
+    );
+    assert_eq!(
+        direct_access(&config, "route-1", "192.168.1.50", None),
+        Allowed
+    );
+    assert_eq!(
+        direct_access(&config, "route-1", "10.44.0.20", None),
+        Allowed
+    );
+    assert_eq!(
+        direct_access(&config, "route-1", "192.168.2.50", None),
+        Denied
+    );
+    // The Router's proxy and the node's own health checks still pass.
+    assert_eq!(direct_access(&config, "route-1", "10.0.0.8", None), Allowed);
+    assert_eq!(
+        direct_access(&config, "route-1", "127.0.0.1", None),
+        Allowed
+    );
+    assert_eq!(direct_access(&config, "route-1", "::1", None), Allowed);
+    // Another private site keeps the legacy Router-only refusal: no direct client reaches it.
+    let other = site_routes_of(&config, "route-2");
+    assert_eq!(
+        other[0]["match"][0]["not"][0]["remote_ip"]["ranges"],
+        json!(["10.0.0.8", "127.0.0.0/8", "::1"])
+    );
+    assert_eq!(other[0]["handle"][0]["status_code"], 421);
+    // Public ingress is untouched.
+    let public = site_routes_of(&config, "route-3");
+    assert!(
+        public.iter().all(|r| r.get("match").is_none()),
+        "{public:?}"
+    );
+}
+
+#[test]
+fn direct_clients_never_become_trusted_proxies() {
+    for base in [base(80, 443), base(8080, 8443)] {
+        let config = direct_member(
+            &base,
+            &["10.0.0.8"],
+            vec![direct_policy("shop.orbit", &["192.168.1.0/24"])],
+        );
+        for server in ["orbit", "orbit_http"] {
+            let ranges = &config["apps"]["http"]["servers"][server]["trusted_proxies"]["ranges"];
+            if ranges.is_null() {
+                continue;
+            }
+            assert!(
+                !ranges
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("192.168.1.0/24")),
+                "{server}: {ranges}"
+            );
+            assert!(ranges.as_array().unwrap().contains(&json!("10.0.0.8")));
+        }
+    }
+    // Without member sources, direct clients still add no proxy trust.
+    let config = direct_member(
+        &base(80, 443),
+        &[],
+        vec![direct_policy("shop.orbit", &["192.168.1.0/24"])],
+    );
+    assert!(config["apps"]["http"]["servers"]["orbit"]["trusted_proxies"].is_null());
+}
+
+#[test]
+fn a_direct_clients_forwarded_for_header_is_not_trusted() {
+    use orbit_proto::cluster::Access::{Allowed, Denied};
+    let config = direct_member(
+        &base(80, 443),
+        &["10.0.0.8"],
+        vec![direct_policy("shop.orbit", &["192.168.1.50"])],
+    );
+    // An outsider claiming to forward for an admitted client is still refused.
+    assert_eq!(
+        direct_access(&config, "route-1", "203.0.113.9", Some("192.168.1.50")),
+        Denied
+    );
+    assert_eq!(
+        direct_access(&config, "route-1", "203.0.113.9", Some("10.0.0.8")),
+        Denied
+    );
+    // An admitted direct client cannot pass another address off as its client IP.
+    assert_eq!(
+        direct_access(&config, "route-1", "192.168.1.50", Some("10.0.0.8")),
+        Allowed
+    );
+    assert_eq!(
+        client_ip(&config, "192.168.1.50", Some("10.0.0.8, 127.0.0.1")),
+        "192.168.1.50".parse::<std::net::IpAddr>().unwrap()
+    );
+    // Only the Router's forwarded header counts.
+    assert_eq!(
+        client_ip(&config, "10.0.0.8", Some("192.168.9.9")),
+        "192.168.9.9".parse::<std::net::IpAddr>().unwrap()
+    );
+}
+
+#[test]
+fn empty_or_invalid_direct_clients_fail_closed() {
+    use orbit_proto::cluster::Access::{Allowed, Denied};
+    for member in [&["10.0.0.8"][..], &[][..]] {
+        for clients in [
+            &[][..],
+            &["192.168.1.0/33"][..],
+            &["192.168.1.50", "lan"][..],
+        ] {
+            let config = direct_member(
+                &base(80, 443),
+                member,
+                vec![direct_policy("shop.orbit", clients)],
+            );
+            assert_eq!(
+                direct_access(&config, "route-1", "192.168.1.50", None),
+                Denied,
+                "{member:?} {clients:?}"
+            );
+            assert_eq!(
+                direct_access(&config, "route-1", "203.0.113.9", None),
+                Denied
+            );
+            assert_eq!(
+                direct_access(&config, "route-1", "127.0.0.1", None),
+                Allowed
+            );
+        }
+    }
+    // One empty entry for the site denies, even beside another Cluster's admitting entry.
+    let mut st = state(&[
+        json!({"id": 1, "domain": "shop.orbit", "publication": "private",
+        "upstream": "http://10.0.3.7:8080"}),
+    ]);
+    for (id, clients) in [(1, &["192.168.1.50"][..]), (2, &[][..])] {
+        st.clusters.insert(
+            id,
+            orbit_proto::cluster::Config {
+                direct_clients: vec![direct_policy("shop.orbit", clients)],
+                ..Default::default()
+            },
+        );
+    }
+    let config = json_of(&config(&base(80, 443), &st));
+    assert_eq!(
+        direct_access(&config, "route-1", "192.168.1.50", None),
+        Denied
+    );
+}
+
+#[test]
+fn empty_member_sources_without_direct_clients_keep_allowing_direct_access() {
+    let legacy = |direct| direct_member(&base(80, 443), &[], direct);
+    let config = legacy(Vec::new());
+    for id in ["route-1", "route-2"] {
+        let routes = site_routes_of(&config, id);
+        assert!(
+            routes.iter().all(|r| r.get("match").is_none()),
+            "{routes:?}"
+        );
+    }
+    assert!(config["apps"]["http"]["servers"]["orbit"]["trusted_proxies"].is_null());
+    // A policy for another site, or a wildcard that covers this one, changes nothing here.
+    let scoped = legacy(vec![
+        direct_policy("other.orbit", &[]),
+        direct_policy("*.orbit", &[]),
+    ]);
+    assert_eq!(
+        site_routes_of(&scoped, "route-1"),
+        site_routes_of(&config, "route-1")
+    );
+    assert_eq!(
+        direct_access(&scoped, "route-2", "203.0.113.9", None),
+        orbit_proto::cluster::Access::Denied
     );
 }

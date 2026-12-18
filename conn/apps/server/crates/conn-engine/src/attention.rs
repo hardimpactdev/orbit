@@ -1,7 +1,6 @@
-//! What a thread's shell row asks of the user (approval, input, a failed or finished turn),
-//! and the eligibility rule shared with `thread_push.rs`. The Station event stream
-//! (`conn-server`'s `orbit_events`) reads [`shell_need`]; thread title pushes read
-//! [`eligible`]; outbox and attempt ids use [`ulid`].
+//! What a thread's shell row asks of the user (approval, input, a failed or finished turn).
+//! The Station event stream (`conn-server`'s `orbit_events`) reads [`shell_need`]; outbox and
+//! attempt ids use [`ulid`].
 //!
 //! Attention push (the `attention_outbox` writer and its drain to the Gateway) was removed in
 //! plan 227, phase 2D-3. [`SCHEMA`] stays as it was, so the migration of every store is
@@ -16,8 +15,9 @@
 //! - `turn_failed`: the latest run failed.
 //! - `turn_finished`: the latest run completed and nothing is pending, unless a Monitor holds
 //!   a background wake's completion (`monitorHoldsWakeCompletion`).
-//! - Only listed top-level threads are eligible: not a subagent, a delegated task or a side
-//!   chat; not archived or deleted.
+//!
+//! Which threads may ask is the reader's rule: `orbit_events` lists only top-level threads
+//! that are not a subagent, a delegated task or a side chat, and not archived or deleted.
 
 use conn_contract::attention::ConnAttentionKind;
 use serde_json::Value;
@@ -115,17 +115,6 @@ fn monitor_holds_wake_completion(shell: &Value) -> bool {
                         })
                 })
             })
-}
-
-/// A listed top-level thread the user owns (`isDelegatedAppThread`, `isListedThreadLineage`),
-/// not archived or deleted.
-pub(crate) fn eligible(shell: &Value) -> bool {
-    let lineage = &shell["lineage"];
-    lineage["relationshipToParent"] != "subagent"
-        && lineage["sideChat"] != true
-        && !shell.get("delegatedFrom").is_some_and(|d| !d.is_null())
-        && shell["archivedAt"].is_null()
-        && shell["deletedAt"].is_null()
 }
 
 /// A ULID for `ms` milliseconds since the epoch: 48 bits of time, then 80 random bits from the
