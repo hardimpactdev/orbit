@@ -18,8 +18,8 @@ pub fn routes(route: &mut Api<'_>) {
     route.post("vpn:converge", "/vpn/converge", converge);
 }
 
-async fn show() -> ApiResult {
-    Ok(data(vpn::view().await?))
+async fn show(state: Inject<AppState>) -> ApiResult {
+    Ok(data(vpn::view(&state).await?))
 }
 
 #[derive(Deserialize)]
@@ -161,7 +161,7 @@ async fn update(state: Inject<AppState>, body: Bytes) -> ApiResult<Response> {
     drop(claim);
     vpn::refresh(&state).await;
     Ok(axum::response::IntoResponse::into_response(data(
-        vpn::view().await?,
+        vpn::view(&state).await?,
     )))
 }
 

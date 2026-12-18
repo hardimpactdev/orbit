@@ -2,6 +2,8 @@
 # Negative proofs over the real catalogue and Conn's real callers, in temp copies only.
 #
 #   contracts/check-gateway-negative.sh --routes FILE      # every proof below
+#   contracts/check-gateway-negative.sh --routes FILE --only-routes
+#   contracts/check-gateway-negative.sh --skip-routes [--skip-previous]
 #   contracts/check-gateway-negative.sh --routes FILE --skip-previous
 #   contracts/check-gateway-negative.sh --list-previous  # the revisions proof o reads (CI fetches them)
 #
@@ -57,18 +59,28 @@ previous_revs=(7f3878bed24fe5c02fd25d26c75493873c9fd442 662a67c40e324c867389f004
 
 routes=
 previous=1
+only_routes=0
+skip_routes=0
+usage="usage: $0 [--routes FILE] [--only-routes | --skip-routes] [--skip-previous]"
 while [ $# -gt 0 ]; do
   case "$1" in
     --list-previous) printf '%s\n' "${previous_revs[@]}"; exit 0 ;;
-    --routes) [ $# -ge 2 ] || { echo "usage: $0 --routes FILE [--skip-previous]" >&2; exit 2; }
+    --routes) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }
       routes=$2; shift ;;
+    --only-routes) only_routes=1 ;;
+    --skip-routes) skip_routes=1 ;;
     --skip-previous) previous=0 ;;
-    *) echo "usage: $0 --routes FILE [--skip-previous]" >&2; exit 2 ;;
+    *) echo "$usage" >&2; exit 2 ;;
   esac
   shift
 done
-[ -n "$routes" ] || { echo "usage: $0 --routes FILE [--skip-previous]" >&2; exit 2; }
-[ -s "$routes" ] || fail "$routes: no catalogue (run check-gateway-api.sh with --keep-routes first)"
+if [ "$only_routes" = 1 ] && [ "$skip_routes" = 1 ]; then
+  echo "$usage" >&2; exit 2
+fi
+if [ "$skip_routes" != 1 ]; then
+  [ -n "$routes" ] || { echo "$usage" >&2; exit 2; }
+  [ -s "$routes" ] || fail "$routes: no catalogue (run check-gateway-api.sh with --keep-routes first)"
+fi
 
 # Targets: never the checkout's. Cargo hashes a path package by its place in its workspace, not by
 # its absolute path, so a copy's crates land on the same artifacts as the checkout's, and a later
@@ -140,38 +152,41 @@ api_in() { # api_in <copy root> <log>
   crate_tests "$1/$crate_rel" "$api_target" --no-fail-fast >"$2" 2>&1
 }
 
-say "j. a required field omitted from conn-me.json fails the decoders and the production caller"
-omitted=$(conn_copy omitted)
-edit_json "$omitted/contracts/conn-me.json" 'del doc["bound"]["data"]["profile"]["updated_at"]'
-api_in "$omitted" "$work/j-api.log" && fail "conn-me.json without updated_at passed conn-gateway-api's tests"
-exactly_failed j/conn-gateway-api "$work/j-api.log" \
-  "conn_me_get_decodes_the_bound_contract conn_me_profile_put_decodes_the_bound_and_unbound_contract conn_me_types_refuse_broken_contract_answers published_conn_me_schema_matches_the_rust_wire_type" \
-  'CONTRACT conn-me bound: conn_me refused contracts/conn-me.json: status 200: missing field `updated_at`' \
-  'CONTRACT conn-me-profile bound: ConnMeProfile refused contracts/conn-me.json: status 200: missing field `updated_at`' \
-  'CONTRACT ConnMe: the Rust type takes the sample'
-conn_orbit_in "$omitted" "$work/j-orbit.log" "${conn_orbit_fixture_tests[@]}" &&
-  fail "conn-me.json without updated_at passed conn-orbit's caller tests"
-exactly_failed j/conn-orbit "$work/j-orbit.log" profile::tests::me_and_bind_decode_the_shared_conn_me_contract \
-  'bound /conn/me/profile decodes: InvalidResponse { path: "/me/profile" }'
+if [ "$only_routes" != 1 ]; then
+  say "j. a required field omitted from conn-me.json fails the decoders and the production caller"
+  omitted=$(conn_copy omitted)
+  edit_json "$omitted/contracts/conn-me.json" 'del doc["bound"]["data"]["profile"]["updated_at"]'
+  api_in "$omitted" "$work/j-api.log" && fail "conn-me.json without updated_at passed conn-gateway-api's tests"
+  exactly_failed j/conn-gateway-api "$work/j-api.log" \
+    "conn_me_get_decodes_the_bound_contract conn_me_profile_put_decodes_the_bound_and_unbound_contract conn_me_types_refuse_broken_contract_answers published_conn_me_schema_matches_the_rust_wire_type" \
+    'CONTRACT conn-me bound: conn_me refused contracts/conn-me.json: status 200: missing field `updated_at`' \
+    'CONTRACT conn-me-profile bound: ConnMeProfile refused contracts/conn-me.json: status 200: missing field `updated_at`' \
+    'CONTRACT ConnMe: the Rust type takes the sample'
+  conn_orbit_in "$omitted" "$work/j-orbit.log" "${conn_orbit_fixture_tests[@]}" &&
+    fail "conn-me.json without updated_at passed conn-orbit's caller tests"
+  exactly_failed j/conn-orbit "$work/j-orbit.log" profile::tests::me_and_bind_decode_the_shared_conn_me_contract \
+    'bound /conn/me/profile decodes: InvalidResponse { path: "/me/profile" }'
 
-say "k. the running wake answered 200, not 202, is refused by the decoder and the production caller"
-status=$(conn_copy status)
-edit_json "$status/contracts/gateway-operations/tests/instance-wake.json" \
-  'assert doc["accepted"]["status"] == 202; doc["accepted"]["status"] = 200'
-api_in "$status" "$work/k-api.log" && fail "a 200 wake passed conn-gateway-api's tests"
-exactly_failed k/conn-gateway-api "$work/k-api.log" instance_wake_decodes_the_running_operation_and_its_refusals \
-  'CONTRACT instance-wake accepted: Err(UndocumentedStatus(200))'
-conn_orbit_in "$status" "$work/k-orbit.log" "${conn_orbit_fixture_tests[@]}" &&
-  fail "a 200 wake passed conn-orbit's caller tests"
-exactly_failed k/conn-orbit "$work/k-orbit.log" fleet::tests::wake_reads_the_shared_instance_wake_answers \
-  'instance_wake::decode(status, body.to_string().as_bytes())'
+  say "k. the running wake answered 200, not 202, is refused by the decoder and the production caller"
+  status=$(conn_copy status)
+  edit_json "$status/contracts/gateway-operations/tests/instance-wake.json" \
+    'assert doc["accepted"]["status"] == 202; doc["accepted"]["status"] = 200'
+  api_in "$status" "$work/k-api.log" && fail "a 200 wake passed conn-gateway-api's tests"
+  exactly_failed k/conn-gateway-api "$work/k-api.log" instance_wake_decodes_the_running_operation_and_its_refusals \
+    'CONTRACT instance-wake accepted: Err(UndocumentedStatus(200))'
+  conn_orbit_in "$status" "$work/k-orbit.log" "${conn_orbit_fixture_tests[@]}" &&
+    fail "a 200 wake passed conn-orbit's caller tests"
+  exactly_failed k/conn-orbit "$work/k-orbit.log" fleet::tests::wake_reads_the_shared_instance_wake_answers \
+    'instance_wake::decode(status, body.to_string().as_bytes())'
+fi
 
-say "l. a live route removed from a copy of the real catalogue fails the inventory join"
-inventory() { python3 -I "$repo/contracts/gateway_inventory.py" check --catalogue "$1" --require-callers; }
-cp "$routes" "$work/routes.json"
-set +e; inventory "$work/routes.json" >"$work/l-base.log" 2>&1; code=$?; set -e
-[ "$code" = 0 ] || { cat "$work/l-base.log"; fail "l: the unmodified copy of the catalogue does not join (exit $code)"; }
-python3 -I - "$work/routes.json" <<'EOF' || fail "l: GET /api/v1/conn/me is not exactly once in the catalogue"
+if [ "$skip_routes" != 1 ]; then
+  say "l. a live route removed from a copy of the real catalogue fails the inventory join"
+  inventory() { python3 -I "$repo/contracts/gateway_inventory.py" check --catalogue "$1" --require-callers; }
+  cp "$routes" "$work/routes.json"
+  set +e; inventory "$work/routes.json" >"$work/l-base.log" 2>&1; code=$?; set -e
+  [ "$code" = 0 ] || { cat "$work/l-base.log"; fail "l: the unmodified copy of the catalogue does not join (exit $code)"; }
+  python3 -I - "$work/routes.json" <<'EOF' || fail "l: GET /api/v1/conn/me is not exactly once in the catalogue"
 import json, sys
 path = sys.argv[1]
 doc = json.load(open(path))
@@ -180,10 +195,12 @@ assert len(hits) == 1 and hits[0]["id"] == "conn-me" and not hits[0]["test_only"
 doc["routes"].remove(hits[0])
 open(path, "w").write(json.dumps(doc, indent=2) + "\n")
 EOF
-set +e; inventory "$work/routes.json" >"$work/l.log" 2>&1; code=$?; set -e
-expect_lines l "$work/l.log" "$code" 1 'FAIL documented but not registered: GET /api/v1/conn/me (conn-me)' FAIL
+  set +e; inventory "$work/routes.json" >"$work/l.log" 2>&1; code=$?; set -e
+  expect_lines l "$work/l.log" "$code" 1 'FAIL documented but not registered: GET /api/v1/conn/me (conn-me)' FAIL
+fi
 
-say "m. a new Gateway call in a production client, not in the caller inventory, fails the caller gate"
+if [ "$only_routes" != 1 ]; then
+  say "m. a new Gateway call in a production client, not in the caller inventory, fails the caller gate"
 # A copy of what contracts/gateway-inventory/callers.py reads: its scanned roots (tracked and new,
 # unignored files: no target, node_modules or build output), its data and the document.
 callers_copy="$work/callers"
@@ -286,6 +303,7 @@ for consumer in "${consumers[@]}"; do
   expect_ran "$work/o-$consumer.log" "${tests[@]##*::}" | sed "s/^   ok /   ok ($consumer, pin $(sed -n 's/^sha256 = "\(.\{12\}\).*/\1/p' "$dir/$crate_rel/openapi.source")) /"
 done
 [ "$previous" = 1 ] || say "o: previous consumers SKIPPED (--skip-previous): run without it where the history is present"
+fi
 
 # Nothing built or copied here may show in the checkout's `git status`.
 spilled=$(git -C "$repo" ls-files --others --exclude-standard -- contracts target conn docs | grep -E '(^|/)target[^/]*/' || true)

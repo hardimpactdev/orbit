@@ -1,0 +1,17 @@
+{
+    "name": "orbit-proof/php-bridge-laravel-app",
+    "description": "Minimal Laravel application for the PHP Data Bridge HTTP proof. No toolbar, Debugbar or profiler packages.",
+    "type": "project",
+    "license": "proprietary",
+    "require": {
+        "php": "^8.2",
+        "laravel/framework": "12.77.0"
+    },
+    "config": {
+        "optimize-autoloader": true,
+        "sort-packages": true,
+        "allow-plugins": {}
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}

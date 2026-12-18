@@ -337,6 +337,65 @@ async fn an_active_cluster_without_a_router_refuses_private_routes(app: Applicat
 }
 
 static FAIL_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What a candidate Router's client-facing address answers to a TLS probe.
+#[derive(Clone, Copy, Debug)]
+enum Listener {
+    /// Presents a Fleet Root CA leaf certificate for the probed name.
+    Serves,
+    /// Accepts the connection but presents a certificate for another identity.
+    WrongIdentity,
+    /// Nothing answers before the probe's deadline.
+    Unavailable,
+    /// Nothing listens on this port.
+    Closed,
+}
+
+/// The listeners of each candidate Router, by node and `address:port`. A probe to an unlisted port of an address the
+/// node lists finds no listener, as on a Router whose Caddy serves only on loopback or an overridden port. Only
+/// `router_set_requires_the_candidate_on_client_facing_port_443` names its own nodes here.
+static LISTENERS: std::sync::Mutex<Vec<(&'static str, &'static str, Listener)>> =
+    std::sync::Mutex::new(Vec::new());
+/// The hub refuses the next DNS answer naming this Router address once.
+static REFUSE_DNS_FOR: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+/// The candidate's answer to one probe batch, matched on each probe's exact address.
+fn probe_listeners(
+    node: &str,
+    probes: &[Value],
+) -> Option<Result<Value, orbit_proto::ActionError>> {
+    let listeners = LISTENERS.lock().unwrap();
+    let own: Vec<_> = listeners.iter().filter(|(n, ..)| *n == node).collect();
+    if own.is_empty() {
+        return None;
+    }
+    // The candidate's own addresses: a probe there must meet one of its listeners. Member upstreams always answer.
+    let ips: Vec<_> = own
+        .iter()
+        .map(|(_, address, _)| address.rsplit_once(':').unwrap().0)
+        .collect();
+    for probe in probes {
+        let domain = probe["domain"].as_str().unwrap();
+        let address = probe["address"].as_str().unwrap();
+        let ip = address.rsplit_once(':').unwrap().0;
+        if !ips.contains(&ip) {
+            continue;
+        }
+        let why = match own.iter().find(|(_, a, _)| *a == address) {
+            Some((.., Listener::Serves)) => continue,
+            Some((.., Listener::WrongIdentity)) => {
+                "invalid peer certificate: certificate not valid for name"
+            }
+            Some((.., Listener::Unavailable)) => "timed out",
+            Some((.., Listener::Closed)) | None => "Connection refused (os error 111)",
+        };
+        return Some(Err(orbit_proto::ActionError::coded(
+            "route.probe_failed",
+            format_args!("{domain} at {address}: {why}"),
+        )));
+    }
+    Some(Ok(json!({})))
+}
 /// Nodes whose agent never answers again. Only `dead_routers_never_wedge_the_cluster` names its own nodes here.
 static DEAD: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
@@ -365,16 +424,38 @@ fn router_agent() -> Application {
                     "test refused DNS",
                 ))
             }
+            action::VPN_CONVERGE
+                if params["dns"]["suffixes"]["prod"]
+                    .as_str()
+                    .is_some_and(|address| {
+                        let mut refused = REFUSE_DNS_FOR.lock().unwrap();
+                        *refused == Some(address) && refused.take().is_some()
+                    }) =>
+            {
+                Err(orbit_proto::ActionError::coded(
+                    "vpn.apply_failed",
+                    "test refused DNS",
+                ))
+            }
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="},
                 "dns": {"digest": "a".repeat(64)}
             })),
             action::CLUSTER_ROUTER_PROBE => {
                 let probes = params["probes"].as_array().unwrap();
-                let probes_domain =
-                    |domain: &str| probes.iter().any(|probe| probe["domain"] == domain);
-                if (probes_domain("shop.prod") && FAIL_PROBE.swap(false, Ordering::SeqCst))
-                    || (probes_domain("join.orbit") && fail_join.swap(false, Ordering::SeqCst))
+                if let Some(answer) = probe_listeners(node, probes) {
+                    return answer;
+                }
+                let probes_at = |domain: &str, address: &str| {
+                    probes
+                        .iter()
+                        .any(|probe| probe["domain"] == domain && probe["address"] == address)
+                };
+                // Each fault fires at the Router's client-facing WireGuard listener, never its loopback.
+                if (probes_at("shop.prod", "10.44.0.11:443")
+                    && FAIL_PROBE.swap(false, Ordering::SeqCst))
+                    || (probes_at("join.orbit", "10.44.0.10:443")
+                        && fail_join.swap(false, Ordering::SeqCst))
                 {
                     Err(orbit_proto::ActionError::coded(
                         "route.probe_failed",
@@ -1221,6 +1302,17 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
             .iter()
             .any(|site| site.domain == "shop.prod" && site.upstream == "192.168.6.12:443")
     );
+    assert_eq!(
+        probe_targets(steps[3]),
+        [
+            ("a-site.prod", "192.168.6.10:443"),
+            ("a-site.prod", "10.44.0.11:443"),
+            ("a-site.prod", "192.168.6.11:443"),
+            ("shop.prod", "192.168.6.12:443"),
+            ("shop.prod", "10.44.0.11:443"),
+            ("shop.prod", "192.168.6.11:443"),
+        ]
+    );
     assert_eq!(steps[4].params["dns"]["suffixes"]["prod"], "10.44.0.11");
     assert_eq!(
         steps[4].params["dns"]["overrides"]["member"]["prod"],
@@ -1307,6 +1399,259 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
             .contains("PRIVATE KEY")
     }));
     crate::api::tests::assert_operations_hold_none_of(&["PRIVATE KEY"]).await;
+}
+
+/// Each probe's `(domain, address)` in one `cluster.router_probe` order.
+fn probe_targets(run: &crate::bus::fake::Run) -> Vec<(&str, &str)> {
+    run.params["probes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|probe| {
+            (
+                probe["domain"].as_str().unwrap(),
+                probe["address"].as_str().unwrap(),
+            )
+        })
+        .collect()
+}
+
+#[laravel::test(app = router_agent)]
+async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Application) {
+    use orbit_proto::action;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    let now = Utc::now();
+    for (name, wg, lan, https) in [
+        ("vpn", "10.44.0.1", None, None),
+        ("origin", "10.44.0.30", Some("192.168.6.30"), None),
+        // The candidate's own Caddy listens on an overridden port; clients still need port 443.
+        ("edge", "10.44.0.31", Some("192.168.6.31"), Some(8444)),
+        ("upstream", "10.44.0.32", Some("192.168.6.32"), Some(8445)),
+    ] {
+        node(name, lan).await;
+        db::vpn::set_wireguard_ip(name, Some(wg.parse().unwrap()))
+            .await
+            .unwrap();
+        db::node_settings::set_settings(
+            name,
+            &orbit_proto::RoleSettings {
+                caddy_https_port: https,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+    db::set_role("vpn", "vpn", "active", now).await.unwrap();
+    db::vpn::set_settings(
+        &db::vpn::Settings {
+            address: "10.44.0.1/24".into(),
+            listen_port: 51820,
+            endpoint: None,
+            domain: "orbit".into(),
+            hub_node: Some("vpn".into()),
+            imported_domains: vec![],
+            zone_digest: None,
+            applied_input: None,
+            peer_policy: None,
+            converged_at: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let cert = include_str!("../../../../gateway-core/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../../../gateway-core/src/pki_fixtures/throwaway-root.key");
+    crate::pki::import(cert, key, false).await.unwrap();
+    create(&s, json!({"name": "Production", "tld": "prod"})).await;
+    for member in ["origin", "edge", "upstream"] {
+        clusters::add_member(1, member, now).await.unwrap();
+    }
+    for (method, url, kind) in [
+        (Method::POST, "/api/v1/vpn/converge", "vpn.converge"),
+        (
+            Method::PUT,
+            "/api/v1/clusters/1/router/origin",
+            "cluster.router_set",
+        ),
+    ] {
+        let op = router_operation(&s, method, url, None, kind).await;
+        assert_eq!(op["status"], "succeeded", "{op}");
+    }
+    db::set_role("upstream", "app-prod", "active", now)
+        .await
+        .unwrap();
+    private_route(&s, "upstream", "api.prod").await;
+    let op = router_operation(
+        &s,
+        Method::POST,
+        "/api/v1/clusters/1/activate",
+        None,
+        "cluster.activate",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    let candidate = "/api/v1/clusters/1/router/edge";
+    let expected_probes = [
+        ("api.prod", "192.168.6.32:8445"),
+        ("api.prod", "10.44.0.31:443"),
+        ("api.prod", "192.168.6.31:443"),
+    ];
+    // Every refused cutover leaves the prior Router serving, selected and published.
+    let assert_prior_router_kept = async |before: usize| {
+        let cluster = clusters::get(1).await.unwrap().unwrap();
+        assert_eq!(cluster.active_router(), Some("origin"));
+        assert!(cluster.retiring_router.is_none());
+        let answer = db::vpn::cluster_answers().await.unwrap().remove(0);
+        assert_eq!(answer.router_address.to_string(), "10.44.0.30");
+        assert_eq!(answer.router_lan.unwrap().to_string(), "192.168.6.30");
+        let runs = agent.runs();
+        let configured = |node: &str| {
+            runs[before..]
+                .iter()
+                .rev()
+                .find(|run| run.node == node && run.kind == action::CLUSTER_CADDY_CONFIGURE)
+                .unwrap()
+                .params["config"]
+                .clone()
+        };
+        assert!(configured("edge").is_null());
+        assert_eq!(
+            configured("upstream")["member_sources"],
+            json!(["10.44.0.30", "192.168.6.30"])
+        );
+        assert!(
+            runs[before..]
+                .iter()
+                .all(|run| run.node != "origin" || run.kind == action::PKI_RENEW),
+            "the prior Router keeps its sites"
+        );
+    };
+
+    for (listeners, why) in [
+        (
+            // router-loopback-only-8444: Caddy answers only on 127.0.0.1:8444, never on a client-facing 443.
+            vec![
+                ("edge", "127.0.0.1:8444", Listener::Serves),
+                ("edge", "10.44.0.31:8444", Listener::Closed),
+                ("edge", "192.168.6.31:8444", Listener::Closed),
+            ],
+            "api.prod at 10.44.0.31:443: Connection refused (os error 111)",
+        ),
+        (
+            vec![
+                ("edge", "10.44.0.31:443", Listener::WrongIdentity),
+                ("edge", "192.168.6.31:443", Listener::Serves),
+            ],
+            "api.prod at 10.44.0.31:443: invalid peer certificate: certificate not valid for name",
+        ),
+        (
+            vec![
+                ("edge", "10.44.0.31:443", Listener::Serves),
+                ("edge", "192.168.6.31:443", Listener::Unavailable),
+            ],
+            "api.prod at 192.168.6.31:443: timed out",
+        ),
+    ] {
+        *LISTENERS.lock().unwrap() = listeners;
+        let before = agent.runs().len();
+        let refused =
+            router_operation(&s, Method::PUT, candidate, None, "cluster.router_set").await;
+        assert_eq!(refused["status"], "failed", "{refused}");
+        assert_eq!(refused["error_code"], "route.probe_failed", "{refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains(why),
+            "{why}: {refused}"
+        );
+        let runs = agent.runs();
+        let probes: Vec<_> = runs[before..]
+            .iter()
+            .filter(|run| run.kind == action::CLUSTER_ROUTER_PROBE)
+            .collect();
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].node, "edge");
+        assert_eq!(probe_targets(probes[0]), expected_probes);
+        assert!(
+            runs[before..]
+                .iter()
+                .all(|run| run.kind != action::VPN_CONVERGE)
+        );
+        assert_prior_router_kept(before).await;
+    }
+
+    // Probes pass, then the hub refuses the new answers: the switch is rejected and the prior answers stay.
+    *LISTENERS.lock().unwrap() = vec![
+        ("edge", "10.44.0.31:443", Listener::Serves),
+        ("edge", "192.168.6.31:443", Listener::Serves),
+    ];
+    *REFUSE_DNS_FOR.lock().unwrap() = Some("10.44.0.31");
+    let before = agent.runs().len();
+    let refused = router_operation(&s, Method::PUT, candidate, None, "cluster.router_set").await;
+    assert_eq!(refused["status"], "failed", "{refused}");
+    assert_eq!(refused["error_code"], "vpn.apply_failed", "{refused}");
+    assert!(REFUSE_DNS_FOR.lock().unwrap().is_none());
+    let hub: Vec<_> = agent.runs()[before..]
+        .iter()
+        .filter(|run| run.kind == action::VPN_CONVERGE)
+        .map(|run| run.params["dns"]["suffixes"]["prod"].clone())
+        .collect();
+    assert_eq!(hub, [json!("10.44.0.31")]);
+    assert_prior_router_kept(before).await;
+
+    // A candidate serving the Cluster's names on port 443 takes over; the member keeps its own upstream port.
+    let before = agent.runs().len();
+    let moved = router_operation(&s, Method::PUT, candidate, None, "cluster.router_set").await;
+    assert_eq!(moved["status"], "succeeded", "{moved}");
+    let runs = agent.runs();
+    let steps: Vec<_> = runs[before..]
+        .iter()
+        .filter(|run| {
+            !matches!(
+                run.kind.as_str(),
+                action::PKI_RENEW | action::NODE_WIREGUARD_CONVERGE
+            )
+        })
+        .collect();
+    assert_eq!(
+        steps
+            .iter()
+            .map(|run| (run.node.as_str(), run.kind.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("edge", action::CLUSTER_ROUTER_PREPARE),
+            ("upstream", action::CLUSTER_CADDY_CONFIGURE),
+            ("edge", action::CLUSTER_CADDY_CONFIGURE),
+            ("edge", action::CLUSTER_ROUTER_PROBE),
+            ("vpn", action::VPN_CONVERGE),
+            ("upstream", action::CLUSTER_CADDY_CONFIGURE),
+            ("origin", action::CLUSTER_CADDY_CONFIGURE),
+        ]
+    );
+    assert_eq!(
+        steps[2].params["config"]["proxies"],
+        json!([{"domain": "api.prod", "upstream": "192.168.6.32:8445"}])
+    );
+    assert_eq!(probe_targets(steps[3]), expected_probes);
+    assert_eq!(steps[4].params["dns"]["suffixes"]["prod"], "10.44.0.31");
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.active_router(), Some("edge"));
+    assert!(cluster.retiring_router.is_none());
+    assert_eq!(
+        db::vpn::cluster_answers().await.unwrap()[0]
+            .router_address
+            .to_string(),
+        "10.44.0.31"
+    );
+    LISTENERS.lock().unwrap().clear();
 }
 
 #[laravel::test(app = router_agent)]

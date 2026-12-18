@@ -1,0 +1,86 @@
+sequenceDiagram
+  %% command: cluster:router:set
+  %% kind: cluster.router_set
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=intent tone=blue
+  %% lane R icon=server pill=candidate tone=green
+  %% lane M icon=server pill=members tone=amber
+  %% lane V icon=server pill=dns tone=purple
+  participant C as HTTP / MCP<br/>API · MCP tools
+  participant GW as Gateway<br/>orbit-gateway
+  participant R as Candidate Router<br/>orbit-agent · Caddy
+  participant M as Members and old Router<br/>orbit-agent · Caddy
+  participant V as VPN hub<br/>private DNS
+  C->>GW: cluster:router:set<br/>PUT /api/v1/clusters/{cluster}/router/{node}
+  %%> Request:
+  %%> - `PUT /api/v1/clusters/{cluster}/router/{node}` with no body
+  %%> - MCP: `tools/call cluster-router-set`
+  Note over GW: Authenticate and check candidate<br/>member · managed Linux · WireGuard IPv4 · online
+  %%> Requirements:
+  %%> - WireGuard peer identity and Gateway access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409` on mismatch)
+  %%> - Cluster and node exist (`404 not_found`)
+  %%> - the node is a managed Linux member of the Cluster with a WireGuard IPv4 address (`409 cluster.router_node_invalid`) and is online (`409 node.unreachable`)
+  %%> - no unfinished Router change for another node (`409 cluster.router_transition_conflict`), no member Operation or removal (`409`), and no private Route publication in progress (`409 cluster.router_busy`)
+  alt refused
+    GW--xC: Error reply<br/>403 · 404 · 409 · 422
+    %%> Failure:
+    %%> - starts no Operation and changes no node or DNS answer
+  else already the active Router
+    GW-->>C: 200 OK<br/>meta.skipped: cluster.router_unchanged
+  else admitted
+    Note over GW: Start Operation<br/>cluster.router_set · status: running
+    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    alt Cluster is inactive
+      GW->>R: cluster.router_prepare<br/>Fleet Root CA · leaf certificates
+      Note over GW: Record Router<br/>router_status: active · succeeded
+      %%> Result:
+      %%> - records the Router without serving traffic or changing DNS; activating the Cluster later stages and probes it
+    else Cluster is active
+      GW->>R: cluster.router_prepare<br/>Fleet Root CA · leaf certificates
+      Note over GW: Record staging<br/>prior Router and DNS stay selected
+      GW->>M: Renew member leaves and allow both Routers<br/>cluster.caddy_configure · member_sources
+      GW->>R: Load Cluster sites<br/>cluster.caddy_configure on admin.sock
+      %%> What it does:
+      %%> - proxies each member's private Route to `<member LAN or WireGuard>:<member caddy_https_port>`; member upstream port overrides stay as they are
+      %%> - the candidate serves Cluster names on its client-facing HTTPS port 443; a candidate whose Caddy listens only on an overridden port (for example 8444) or only on loopback is not ready
+      GW->>R: cluster.router_probe<br/>SNI · Fleet Root CA trust
+      %%> What it does:
+      %%> - for every Cluster name, the candidate opens TLS to its own client-facing addresses, `<WireGuard>:443` and `<LAN>:443` when it has a LAN address, sends the name as SNI, and trusts only the Fleet Root CA
+      %%> - for every member upstream, the candidate opens TLS to `<member>:<member port>` from its recorded LAN or WireGuard source
+      %%> - each probe retries within the action's bounded deadline while Caddy obtains a new name's certificate
+      alt a probe fails
+        R--xGW: route.probe_failed<br/>no listener on 443 · wrong TLS identity · unreachable
+        Note over GW: Restore members and candidate<br/>prior Router and DNS kept · failed
+        %%> Failure:
+        %%> - fails the Operation with `route.probe_failed`, removes the candidate's Cluster sites, restores member access to the prior Router alone, and keeps the prior Router selection and DNS answers
+        %%> - Orbit never switches the Cluster to another mode or Router on its own
+        %%> Retry:
+        %%> - fix the candidate's port 443 listener, address or certificate, then run `cluster:router:set` again
+      else every probe passes
+        R-->>GW: probed
+        GW->>V: Publish private DNS answers<br/>Cluster names → candidate WireGuard · LAN
+        alt the hub refuses or times out
+          V--xGW: vpn.apply_failed
+          Note over GW: Restore members and candidate<br/>prior Router and DNS kept · failed
+          %%> Failure:
+          %%> - fails the Operation with the hub's error code, removes the candidate's Cluster sites, restores member access to the prior Router alone, and keeps the prior Router selection; the hub keeps its prior answers
+          %%> Retry:
+          %%> - run `cluster:router:set` again once the hub accepts changes
+        else DNS acknowledged
+          Note over GW: Record candidate<br/>router_status: activating · retiring: prior Router
+          V-->>GW: applied
+          Note over GW: Wait for cached answers to expire<br/>DNS TTL + 1 s
+          GW->>M: Allow only the new Router<br/>cluster.caddy_configure · member_sources
+          GW->>M: Withdraw the old Router's sites<br/>best-effort
+          Note over GW: Record Router<br/>router_status: active · succeeded
+          %%> Result:
+          %%> - `router`, `dns` (the hub's answer), and `withdrawn` (the old Router, with `error` when its withdrawal failed)
+        end
+      end
+    end
+    loop poll after poll_after_seconds until terminal
+      C->>GW: operation:show<br/>GET /api/v1/operations/{id}
+      GW-->>C: status + result
+    end
+  end

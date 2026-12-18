@@ -13884,7 +13884,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Moves `gateway`, `websocket`, or `ingress` to `{node}`. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation.",
+        "description": "Moves `websocket` or `ingress` to `{node}`. Hub (`gateway`) stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -13896,7 +13896,6 @@
             "schema": {
               "type": "string",
               "enum": [
-                "gateway",
                 "websocket",
                 "ingress"
               ]
@@ -13958,7 +13957,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation.failed`: unknown, non-relocatable, or protected `vpn` role, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, or an ineligible ingress Route or destination), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
+            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including Hub (`gateway`) and the protected `vpn` role even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, or an ineligible ingress Route or destination), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {

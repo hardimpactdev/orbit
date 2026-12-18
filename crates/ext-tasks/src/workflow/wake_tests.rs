@@ -3806,3 +3806,247 @@ async fn task_wake_of_an_awake_task_instance_needs_no_node_task_slot(_app: Appli
     assert_eq!(wake_operations(&fake), 1);
     assert_eq!(reserved_slots(&host).await, 0);
 }
+
+/// `group` approved `HEAD` with a review receipt and waits for review, unpublished. A `checked_mode` of `pr_when_done`
+/// publishes the approval on its own; `None` waits for an explicit release.
+async fn approved_unpublished(
+    group: &Row,
+    checked_mode: Option<publish::Mode>,
+    publish_operation: Option<Uuid>,
+) {
+    let mut workflow = queue(
+        group,
+        group,
+        TaskOrchestration::default(),
+        Role::Reviewer,
+        Some(commit(HEAD)),
+        "Review.",
+    )
+    .await
+    .unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected the reviewer")
+    };
+    let review: Review = serde_json::from_value(json!({
+        "verdict": "approved", "commit": HEAD, "blocking_findings": [], "title": "Fix checkout", "body": "Changed.",
+    }))
+    .unwrap();
+    store::handoff(
+        group.id,
+        group.id,
+        active.id,
+        "run-1",
+        Receipt::Review(&review),
+    )
+    .await
+    .unwrap();
+    workflow.step = Step::Approved(commit(HEAD));
+    workflow.checked_mode = checked_mode;
+    workflow.publish_operation = publish_operation;
+    store::save(group.id, &workflow).await.unwrap();
+    store::progress(group.id, group.id, TaskStatus::WaitingForReview)
+        .await
+        .unwrap();
+}
+
+const PUBLICATION: [&str; 3] = [
+    "export_task_branch",
+    "push_task_branch",
+    "ready_task_pull_request",
+];
+
+/// `task:wake` on a sleeping task flagged `publish_failed` wakes it and retries the publication at the wake's end; the
+/// task instance is kept.
+#[laravel::test(app = app)]
+async fn task_wake_on_a_publish_failed_task_retries_the_publication(_app: Application) {
+    let group = task_with_instance().await;
+    approved_unpublished(&group, None, None).await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::PublishFailed,
+        Some("GitHub refused."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("asleep").await;
+    let host = fake.host();
+
+    answered(
+        wake::explicit(
+            Arc::clone(&host),
+            &operator(),
+            group.id,
+            explicit(Uuid::new_v4()),
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    woken(&fake).await;
+
+    let calls = fake.calls();
+    assert_eq!(
+        calls[..4],
+        [
+            "instance_wake",
+            PUBLICATION[0],
+            PUBLICATION[1],
+            PUBLICATION[2]
+        ],
+        "{calls:?}"
+    );
+    assert!(!calls.contains(&"instance_destroy"));
+    assert!(
+        publish::already_published(group.id, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), None);
+    assert_eq!(
+        tasks::status_of(&task).unwrap(),
+        TaskStatus::WaitingForReview
+    );
+    assert!(
+        store::workflow(group.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .publish_operation
+            .is_none()
+    );
+}
+
+/// After a restart, a publication step that no longer runs holds nothing, also on a task that only waits on its pull
+/// request without a flag: Resolve conflicts and parking see no publication in flight.
+#[laravel::test(app = app)]
+async fn gateway_start_clears_a_publication_step_that_no_longer_runs(_app: Application) {
+    let group = task_with_instance().await;
+    published(&group).await;
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    workflow.publish_operation = Some(Uuid::new_v4());
+    store::save(group.id, &workflow).await.unwrap();
+    assert!(conflict_view(group.id).await.unwrap().unwrap().publishing);
+    let fake = fake("asleep").await;
+
+    reconcile(&fake.host()).await.unwrap();
+
+    assert!(!conflict_view(group.id).await.unwrap().unwrap().publishing);
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert!(!PUBLICATION.iter().any(|step| fake.calls().contains(step)));
+}
+
+/// After a restart, an automatic publication the restart cut off runs again instead of flagging `publish_failed`.
+#[laravel::test(app = app)]
+async fn gateway_start_replays_an_interrupted_automatic_publication(_app: Application) {
+    let group = task_with_instance().await;
+    approved_unpublished(
+        &group,
+        Some(publish::Mode::PrWhenDone),
+        Some(Uuid::new_v4()),
+    )
+    .await;
+    let fake = fake("awake").await;
+
+    reconcile(&fake.host()).await.unwrap();
+    for _ in 0..400 {
+        if publish::already_published(group.id, &commit(HEAD))
+            .await
+            .unwrap()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    assert_eq!(fake.calls()[..3], PUBLICATION);
+    assert!(
+        publish::already_published(group.id, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+/// A failed wake keeps a `publish_failed` flag, so the approval that waits for a release is not left unpublished with
+/// its flag gone: the next `task:wake` wakes the task instance and publishes it.
+#[laravel::test(app = app)]
+async fn a_failed_wake_keeps_publish_failed_and_the_next_task_wake_publishes(_app: Application) {
+    let group = task_with_instance().await;
+    approved_unpublished(&group, None, None).await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::PublishFailed,
+        Some("GitHub refused."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("asleep").await;
+    let host = fake.host();
+
+    *fake.wake_error.lock().unwrap() = Some("The node is offline.".into());
+    explicit_request(&host, group.id, Uuid::new_v4())
+        .await
+        .unwrap();
+    woken(&fake).await;
+    assert_eq!(fake.calls(), ["instance_wake"]);
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::PublishFailed));
+    let message = task.attention.unwrap().message.unwrap();
+    assert!(
+        message.contains("The node is offline.") && message.ends_with("Use task:wake to retry it."),
+        "{message}"
+    );
+
+    *fake.wake_error.lock().unwrap() = None;
+    explicit_request(&host, group.id, Uuid::new_v4())
+        .await
+        .unwrap();
+    woken(&fake).await;
+    assert_eq!(
+        fake.calls()[1..5],
+        [
+            "instance_wake",
+            PUBLICATION[0],
+            PUBLICATION[1],
+            PUBLICATION[2]
+        ]
+    );
+    assert!(
+        publish::already_published(group.id, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+/// A `task:wake` whose admission is refused leaves no wake request behind, so no later wake publishes for it.
+#[laravel::test(app = app)]
+async fn a_refused_task_wake_on_a_publish_failed_task_records_no_wake_request(_app: Application) {
+    let group = task_with_instance().await;
+    approved_unpublished(&group, None, None).await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::PublishFailed,
+        Some("GitHub refused."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("asleep").await;
+    let database = laravel::db::default_connection().unwrap();
+    database
+        .query("CREATE TRIGGER refuse_wake BEFORE INSERT ON task_wake_requests BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        .statement()
+        .await
+        .unwrap();
+
+    explicit_request(&fake.host(), group.id, Uuid::new_v4())
+        .await
+        .unwrap_err();
+
+    assert!(!tasks_store::wake_requested(group.id).await.unwrap());
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}

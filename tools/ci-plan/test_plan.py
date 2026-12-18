@@ -3,7 +3,10 @@ import tempfile
 import unittest
 
 import surfaces
-from plan import PROOF, Workspace, changed_paths, has_rust_doctests, inline_test_spans, orbit_jobs, outputs, plan, run
+from plan import (
+    PROOF, Workspace, changed_paths, has_rust_doctests, inline_test_spans,
+    nats_shards, orbit_jobs, outputs, plan, run, rust_shards,
+)
 
 NAMES = {
     "orbit-gateway": "crates/gateway",
@@ -331,6 +334,52 @@ class PlannerTests(unittest.TestCase):
         git("rm", "--quiet", "gone")
         git("commit", "--quiet", "-m", "move")
         self.assertEqual(changed_paths(repo, "HEAD^"), {"old file", "new file", "gone"})
+
+    def test_rust_and_nats_shards_cover_every_package_and_doctest_without_gaps(self):
+        # Full workspace: gateway splits 2-way with only gateway-1 saving cache, agent & crates separate.
+        pkgs = ["orbit-agent", "orbit-firewall", "orbit-gateway", "orbit-gateway-core", "orbit-new-crate"]
+        docs = ["orbit-agent", "orbit-gateway", "orbit-new-crate"]
+        shards = rust_shards(pkgs, docs, nightly=True)
+        self.assertEqual([s["id"] for s in shards], ["gateway-1", "gateway-2", "agent", "crates"])
+        by_id = {s["id"]: s for s in shards}
+        self.assertEqual(by_id["gateway-1"]["partition"], "hash:1/2")
+        self.assertEqual(by_id["gateway-2"]["partition"], "hash:2/2")
+        self.assertTrue(by_id["gateway-1"]["save_cache"])
+        self.assertFalse(by_id["gateway-2"]["save_cache"])
+        self.assertEqual(by_id["gateway-1"]["cache_key"], by_id["gateway-2"]["cache_key"])
+        self.assertEqual(by_id["gateway-1"]["doctests"], "orbit-gateway")
+        self.assertEqual(by_id["gateway-2"]["doctests"], "")
+        self.assertEqual(by_id["agent"]["packages"], "orbit-agent orbit-firewall")
+        self.assertEqual(by_id["crates"]["packages"], "orbit-gateway-core orbit-new-crate")
+        self.assertTrue(by_id["crates"]["nightly"])
+        # Union of non-duplicate packages and doctests matches input exactly.
+        covered_pkgs = set()
+        covered_docs = []
+        for s in shards:
+            covered_pkgs.update(s["packages"].split())
+            covered_docs.extend(s["doctests"].split())
+        self.assertEqual(covered_pkgs, set(pkgs))
+        self.assertEqual(sorted(covered_docs), sorted(docs))
+
+        # Single-crate PR only spawns 1 shard (no wasted VMs).
+        self.assertEqual([s["id"] for s in rust_shards(["orbit-new-crate"], [], nightly=False)], ["crates"])
+        self.assertEqual([s["id"] for s in rust_shards(["orbit-agent"], ["orbit-agent"], nightly=False)], ["agent"])
+        # Nightly-only PR spawns 1 crates shard with empty packages and nightly=True.
+        nightly_only = rust_shards([], [], nightly=True)
+        self.assertEqual(len(nightly_only), 1)
+        self.assertEqual((nightly_only[0]["id"], nightly_only[0]["packages"], nightly_only[0]["nightly"]),
+                         ("crates", "", True))
+        self.assertEqual(rust_shards([], [], nightly=False), [])
+
+        # NATS splits into core vs bins, emitting only non-empty shards.
+        n_full = nats_shards(["orbit-agent", "orbit-gateway", "orbit-gateway-core", "orbit-gateway-projects", "other"])
+        self.assertEqual(n_full, [
+            {"id": "core", "packages": "orbit-gateway-core orbit-gateway-projects"},
+            {"id": "bins", "packages": "orbit-agent orbit-gateway"},
+        ])
+        self.assertEqual(nats_shards(["orbit-agent"]), [{"id": "bins", "packages": "orbit-agent"}])
+        self.assertEqual(nats_shards(["orbit-gateway-core"]), [{"id": "core", "packages": "orbit-gateway-core"}])
+        self.assertEqual(nats_shards(["orbit-new-crate"]), [])
 
 
 if __name__ == "__main__":

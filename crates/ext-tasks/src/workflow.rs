@@ -1266,7 +1266,7 @@ pub(crate) async fn start(
 pub(crate) async fn resume(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     if let Some(pending) = pending_check(task).await? {
         check::start(host, task, pending).await
-    } else if should_publish(task).await? {
+    } else if should_publish(task).await? || publication_retry(&tasks::find(task).await?).await? {
         publish::release(host, task).await
     } else if let Some(round) = store::workflow(task)
         .await?
@@ -2492,6 +2492,19 @@ pub(crate) async fn should_publish(task: i64) -> HostResult<bool> {
         || publish::mode(&tasks::find(task).await?).await? == publish::Mode::PrWhenDone)
 }
 
+/// Whether a wake or start retries the task's failed publication: a `publish_failed` approval outside a conflict
+/// round, whose own retry is `task:resolve-conflicts`.
+pub(crate) async fn publication_retry(task: &Row) -> HostResult<bool> {
+    if task.attention.as_ref().map(|attention| attention.reason)
+        != Some(AttentionReason::PublishFailed)
+    {
+        return Ok(false);
+    }
+    Ok(store::workflow(task.id).await?.is_some_and(|workflow| {
+        matches!(workflow.step, Step::Approved(_)) && workflow.merge_round.is_none()
+    }))
+}
+
 pub(crate) async fn approved_review(task: i64) -> HostResult<Option<ReviewedPullRequest>> {
     let Some(Workflow {
         work,
@@ -2820,7 +2833,7 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
                 if workflow.merge_round.is_some() {
                     PUBLISH_CONFLICT_RETRY
                 } else {
-                    "Task publication did not finish. Use task:complete to retry it."
+                    "Task publication did not finish. Use task:wake to retry it."
                 },
             )
         }
@@ -3379,7 +3392,17 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
             continue;
         };
         let group = tasks::find(task).await?;
-        match recovery(task, &workflow, &group).await? {
+        let recovery = recovery(task, &workflow, &group).await?;
+        // A publication step that no longer runs holds nothing: it ended without clearing, or a restart cut it off.
+        if let Some(id) = workflow.publish_operation
+            && !host
+                .operation(id)
+                .await?
+                .is_some_and(|op| op.status == OperationStatus::Running)
+        {
+            record_publish(task, None).await?;
+        }
+        match recovery {
             Recovery::None => {
                 if matches!(
                     &workflow.step,
@@ -3423,6 +3446,11 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                         .await?
                         .is_some_and(|op| op.status == OperationStatus::Running)
                 {
+                    continue;
+                }
+                // An automatic publication a restart cut off runs again; a failure flags `publish_failed` as before.
+                if reason == AttentionReason::PublishFailed && should_publish(task).await? {
+                    publish::schedule(Arc::clone(host), task);
                     continue;
                 }
                 crate::flag_attention(task, reason, Some(message)).await?;

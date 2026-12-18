@@ -17,6 +17,7 @@ curl -s -X POST "$GATEWAY/api/v1/tasks" \
 
 - **Authentication**: Authenticated by WireGuard peer identity with Gateway access (see [Authentication](/api/overview#authentication)).
 - **Extension switch**: Requires the `tasks` extension to be enabled (`409 extension.disabled` when off).
+- **Created in `todo`**: A task created with `status: todo` meets the todo brief contract and starts at once, without [`task:start`](/api/task/start): see [entering `todo`](/api/task/start#behavior). A task that cannot start is refused, and nothing is created.
 - **Execution mode**: Defaults to `mode: automated`. Set `mode: interactive` to opt into user-directed interactive turns, on a macOS runner when one is set, otherwise on a restricted Linux copy with a private preview for a web-serving Project (see [`task:start`](/api/task/start)). Interactive tasks take their own deliverables, never subtasks.
 - **MCP**: Available on [`POST /mcp`](/api/mcp/tools) as `task-create` when `tasks` is enabled.
 

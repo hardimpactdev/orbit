@@ -111,7 +111,7 @@ sequenceDiagram
     %%> Checks:
     %%> - the pull request is the one the task published, open, not a draft, opened by the Orbit GitHub App on the task's branch (`409 tasks.not_published`)
     %%> - its live head is the recorded, approved publication, and its base is the expected target branch, the Project's default branch (`409 tasks.publication_moved`)
-    %%> - GitHub's base commit is the live tip of that branch; an answer computed for an older base counts as unknown
+    %%> - GitHub's recorded base commit often lags the live tip of that branch: a clean answer computed for an older base counts as unknown, while a conflict found against it still starts a round, pinned to the live tip
     %%> - GitHub could not be read: `503 github.unavailable`, and nothing changes
     alt mergeable unknown
       G--xC: 409 tasks.mergeability_unknown<br/>retryable · no round

@@ -1425,3 +1425,75 @@ mod project_destination {
         }
     }
 }
+
+fn testing_mcp_with_agent() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+#[laravel::test(app = testing_mcp_with_agent)]
+async fn node_role_relocate_tool_refuses_hub_gateway_before_any_operation(app: Application) {
+    use chrono::Utc;
+
+    use crate::db;
+
+    let state = crate::api::tests::state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let now = Utc::now();
+    for (name, host) in [("hub-src", "10.0.0.40"), ("hub-dst", "10.0.0.41")] {
+        db::insert_node(name, host, &[], now).await.unwrap();
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat(name, now).await.unwrap();
+    }
+    db::set_role("hub-src", "gateway", "active", now)
+        .await
+        .unwrap();
+    let operations = || async {
+        db::list_operations(&db::OperationFilter::default(), 100)
+            .await
+            .unwrap()
+            .len()
+    };
+    for force in [false, true] {
+        let before = operations().await;
+        let runs = agent.runs().len();
+        let (status, reply) = rpc(
+            &app,
+            "tools/call",
+            json!({
+                "name": "node-role-relocate",
+                "arguments": {"node": "hub-dst", "role": "gateway", "force": force}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["result"]["isError"], true, "force {force}: {reply}");
+        let body = tool_body(&reply);
+        assert_eq!(body["status"], 422, "force {force}: {body}");
+        assert_eq!(body["error"]["code"], "validation.failed", "{body}");
+        assert_eq!(
+            body["error"]["details"]["role"],
+            json!([
+                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress."
+            ]),
+            "{body}"
+        );
+        assert_eq!(operations().await, before, "force {force}");
+        assert_eq!(agent.runs().len(), runs, "force {force}");
+    }
+    assert_eq!(
+        db::get_role("hub-src", "gateway")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert!(db::list_roles("hub-dst").await.unwrap().is_empty());
+}

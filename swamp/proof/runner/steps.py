@@ -1178,4 +1178,6 @@ import step_ops.process_egress  # noqa: E402, F401
 import step_ops.github_fixture  # noqa: E402, F401
 import step_ops.scripted_model  # noqa: E402, F401
 import step_ops.candidate_station  # noqa: E402, F401
+import step_ops.php_bridge_http  # noqa: E402, F401
 import step_ops.conn_event_path  # noqa: E402, F401
+import step_ops.transfer  # noqa: E402, F401
