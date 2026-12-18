@@ -218,12 +218,20 @@ async fn group(id: i64) -> HostResult<Row> {
     Ok(task)
 }
 
-pub(crate) fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
+pub(crate) async fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
     let status = tasks::status_of(task)?;
     if status == TaskStatus::Todo
         || (matches!(status, TaskStatus::Running | TaskStatus::Reviewing) && instance.is_some())
         // A step whose task instance could not be woken: the start wakes it again and resumes the step.
         || (status == TaskStatus::WaitingForReview && instance.is_some() && wake::flagged(task))
+    {
+        return Ok(());
+    }
+    // A failed publication outside a conflict round: the start retries it. A conflict round's own retry is
+    // `task:resolve-conflicts`, so its `publish_failed` never starts the round's turn here.
+    if status == TaskStatus::WaitingForReview
+        && instance.is_some()
+        && workflow::publication_retry(task).await?
     {
         return Ok(());
     }
@@ -443,7 +451,7 @@ pub(crate) async fn start(
         return Err(evidence_not_applicable());
     }
     let instance = store::task_instance(id).await?.and_then(|i| i.instance_id);
-    check_start(&task, instance)?;
+    check_start(&task, instance).await?;
     // A requested policy must allow the role models the task runs now, before any Operation starts.
     if start.requested() {
         start.policy(&crate::roles::required_models(id, task.project_id).await?)?;
@@ -871,7 +879,7 @@ async fn provision(
     let (project, binding, target) = tasks::transaction(async {
         let task = group(id).await?;
         let binding = store::task_instance(id).await?;
-        check_start(&task, binding.as_ref().and_then(|i| i.instance_id))?;
+        check_start(&task, binding.as_ref().and_then(|i| i.instance_id)).await?;
         // A task that already has its Instance keeps it, whatever its runner configuration says now.
         let target = if binding.as_ref().and_then(|i| i.instance_id).is_none() {
             target(&**host, &task).await?

@@ -7,11 +7,11 @@
 //!   triggered by a `push` to protected `refs/heads/main` on `hardimpactdev/orbit`.
 //! - Only commits on the current first-parent `refs/heads/main` ancestry.
 //! - Independent positive verification of `Checks verdict`, `Required checks`, the macOS build
-//!   producer job (GitHub-hosted `xcode-27` or repo-level `orbit-nick` in the `Default` runner
-//!   group), the isolated no-checkout attestation job, and the isolated no-checkout verification
-//!   job (including its exact required `verify_steps`) in the SAME `(run_id, run_attempt)`, with
-//!   `Checks verdict`, `Required checks`, attestation, and verification strictly on GitHub-hosted
-//!   runners.
+//!   producer job (GitHub-hosted `xcode-27` or repo-level `orbit-nick` / `orbit-studio` in the
+//!   `Default` runner group), the isolated no-checkout attestation job, and the isolated
+//!   no-checkout verification job (including its exact required `verify_steps`) in the SAME
+//!   `(run_id, run_attempt)`, with `Checks verdict`, `Required checks`, attestation, and
+//!   verification strictly on GitHub-hosted runners.
 //! - Consumes ONLY the final verified artifact `apple-signing-verified-<target>-<run_id>-<run_attempt>`
 //!   uploaded by the isolated verification job (never `apple-signing-stage-*` or `release-*`),
 //!   with non-expired status, immutable `sha256:` digest, exact `workflow_run` binding, and
@@ -58,9 +58,10 @@ const OUTER_ZIP_OVERHEAD_BYTES: u64 = 1024 * 1024;
 /// Allowed GitHub-hosted runner labels for macOS unsigned build jobs.
 const HOSTED_MACOS_LABELS: &[&str] = &["xcode-27"];
 
-/// Allowed dedicated repo-level self-hosted runner label for macOS unsigned build jobs
-/// (`orbit-nick`, gated by `ORBIT_NICK_CI_ENABLED == 'true'` on canonical `main` pushes).
-const SELF_HOSTED_MACOS_BUILD_LABEL: &str = "orbit-nick";
+/// Allowed dedicated repo-level self-hosted runner labels for macOS unsigned build jobs
+/// (`orbit-nick` and `orbit-studio`, gated by `ORBIT_NICK_CI_ENABLED == 'true'` on canonical
+/// `main` pushes).
+const SELF_HOSTED_MACOS_BUILD_LABELS: &[&str] = &["orbit-nick", "orbit-studio"];
 
 /// Allowed GitHub-hosted runner labels for isolated Linux gate/attest/verify jobs.
 const HOSTED_LINUX_LABELS: &[&str] = &["ubuntu-24.04"];
@@ -69,8 +70,8 @@ const HOSTED_LINUX_LABELS: &[&str] = &["ubuntu-24.04"];
 enum RunnerPolicy {
     /// Strictly GitHub-hosted runner in the `GitHub Actions` runner group.
     Hosted(&'static [&'static str]),
-    /// Either GitHub-hosted `xcode-27` (`GitHub Actions` group) or the dedicated repo-level
-    /// `orbit-nick` Mac runner (`Default` runner group).
+    /// Either GitHub-hosted `xcode-27` (`GitHub Actions` group) or an approved repo-level
+    /// self-hosted Mac runner (`orbit-nick` or `orbit-studio` in the `Default` runner group).
     MacOsBuild,
 }
 
@@ -1945,10 +1946,11 @@ fn is_trusted_runner(job: &WorkflowJob, policy: RunnerPolicy) -> bool {
 }
 
 fn is_trusted_self_hosted_macos_build_runner(job: &WorkflowJob) -> bool {
-    if job.labels.len() != 1 || job.labels[0] != SELF_HOSTED_MACOS_BUILD_LABEL {
+    let [label] = job.labels.as_slice() else {
         return false;
-    }
-    job.runner_group_name.as_deref() == Some("Default")
+    };
+    SELF_HOSTED_MACOS_BUILD_LABELS.contains(&label.as_str())
+        && job.runner_group_name.as_deref() == Some("Default")
 }
 
 fn is_trusted_hosted_runner(job: &WorkflowJob, allowed_labels: &[&str]) -> bool {
@@ -4617,13 +4619,18 @@ mod tests {
             steps: vec![],
         };
 
-        // macOS build producer accepts hosted xcode-27 or repo-level orbit-nick in Default group.
+        // macOS build producer accepts hosted xcode-27 or repo-level orbit-nick / orbit-studio
+        // in the Default group.
         assert!(is_trusted_runner(
             &make_job(&["xcode-27"], Some("GitHub Actions")),
             RunnerPolicy::MacOsBuild
         ));
         assert!(is_trusted_runner(
             &make_job(&["orbit-nick"], Some("Default")),
+            RunnerPolicy::MacOsBuild
+        ));
+        assert!(is_trusted_runner(
+            &make_job(&["orbit-studio"], Some("Default")),
             RunnerPolicy::MacOsBuild
         ));
 
@@ -4633,8 +4640,14 @@ mod tests {
             (&["orbit-nick"][..], Some("GitHub Actions")),
             (&["orbit-nick"][..], Some("Custom Group")),
             (&["orbit-nick"][..], Some("default")),
+            (&["orbit-studio"][..], None),
+            (&["orbit-studio"][..], Some("GitHub Actions")),
+            (&["orbit-studio"][..], Some("Custom Group")),
+            (&["orbit-studio"][..], Some("default")),
             (&["xcode-27"][..], Some("Default")),
             (&["self-hosted", "orbit-nick"][..], Some("Default")),
+            (&["self-hosted", "orbit-studio"][..], Some("Default")),
+            (&["orbit-nick", "orbit-studio"][..], Some("Default")),
             (&["self-hosted", "xcode-27"][..], Some("GitHub Actions")),
             (&["orbit-mini-vm"][..], Some("Default")),
             (&["ubuntu-24.04"][..], Some("GitHub Actions")),
@@ -4646,7 +4659,7 @@ mod tests {
             );
         }
 
-        // Linux gate/attest/verify jobs never accept orbit-nick or Default group.
+        // Linux gate/attest/verify jobs never accept self-hosted macOS labels or Default group.
         assert!(is_trusted_runner(
             &make_job(&["ubuntu-24.04"], Some("GitHub Actions")),
             RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
@@ -4656,8 +4669,199 @@ mod tests {
             RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
         ));
         assert!(!is_trusted_runner(
+            &make_job(&["orbit-studio"], Some("Default")),
+            RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
+        ));
+        assert!(!is_trusted_runner(
             &make_job(&["ubuntu-24.04"], Some("Default")),
             RunnerPolicy::Hosted(HOSTED_LINUX_LABELS)
+        ));
+    }
+
+    #[test]
+    fn commander_discovery_accepts_orbit_studio_build_runner() {
+        let now = Utc::now();
+        let t0 = now - TimeDelta::minutes(10);
+        let run_id = 9802;
+        let attempt = 1;
+        let contract = SigningProduct::Commander.contract();
+        let run = WorkflowRun {
+            id: run_id,
+            run_number: 99,
+            run_attempt: attempt,
+            path: SIGNING_WORKFLOW_PATH.to_owned(),
+            event: "push".to_owned(),
+            head_branch: Some(BRANCH.to_owned()),
+            head_sha: COMMIT_A.to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            created_at: t0,
+            repository: RunRepository {
+                id: REPO_ID,
+                full_name: APPROVED_REPOSITORY.to_owned(),
+            },
+            head_repository: Some(RunRepository {
+                id: REPO_ID,
+                full_name: APPROVED_REPOSITORY.to_owned(),
+            }),
+        };
+
+        let make_job = |id: i64,
+                        name: &str,
+                        labels: &[&str],
+                        group: Option<&str>,
+                        start_secs: i64,
+                        end_secs: i64,
+                        steps: &[&str]| WorkflowJob {
+            id,
+            run_id,
+            run_attempt: attempt,
+            head_sha: COMMIT_A.to_owned(),
+            name: name.to_owned(),
+            status: "completed".to_owned(),
+            conclusion: Some("success".to_owned()),
+            started_at: Some(t0 + TimeDelta::seconds(start_secs)),
+            completed_at: Some(t0 + TimeDelta::seconds(end_secs)),
+            labels: labels.iter().map(|s| (*s).to_owned()).collect(),
+            runner_group_name: group.map(str::to_owned),
+            steps: steps
+                .iter()
+                .map(|step| WorkflowStep {
+                    name: (*step).to_owned(),
+                    status: "completed".to_owned(),
+                    conclusion: Some("success".to_owned()),
+                })
+                .collect(),
+        };
+
+        let base_jobs = vec![
+            make_job(
+                20,
+                CHECKS_VERDICT_JOB_NAME,
+                &["ubuntu-24.04"],
+                Some("GitHub Actions"),
+                0,
+                10,
+                &[],
+            ),
+            make_job(
+                21,
+                contract.build_job,
+                &["orbit-studio"],
+                Some("Default"),
+                10,
+                25,
+                &[],
+            ),
+            make_job(
+                22,
+                contract.attest_job,
+                &["ubuntu-24.04"],
+                Some("GitHub Actions"),
+                25,
+                35,
+                &[],
+            ),
+            make_job(
+                23,
+                contract.verify_job,
+                &["ubuntu-24.04"],
+                Some("GitHub Actions"),
+                35,
+                45,
+                contract.verify_steps,
+            ),
+            make_job(
+                24,
+                REQUIRED_CHECKS_JOB_NAME,
+                &["ubuntu-24.04"],
+                Some("GitHub Actions"),
+                45,
+                55,
+                &[],
+            ),
+        ];
+        let artifacts = vec![WorkflowArtifact {
+            id: 98002,
+            name: contract.verified_artifact_name(run_id, attempt),
+            size_in_bytes: 2048,
+            expired: false,
+            digest: Some(sample_digest(0xcd)),
+            created_at: t0 + TimeDelta::seconds(36),
+            updated_at: t0 + TimeDelta::seconds(44),
+            expires_at: Some(now + TimeDelta::days(7)),
+            workflow_run: Some(ArtifactWorkflowRun {
+                id: run_id,
+                repository_id: REPO_ID,
+                head_repository_id: REPO_ID,
+                head_branch: Some(BRANCH.to_owned()),
+                head_sha: COMMIT_A.to_owned(),
+            }),
+        }];
+
+        // End-to-end Commander discovery accepts build-commander on `orbit-studio` in `Default`.
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::Commander,
+                &run,
+                COMMIT_A,
+                true,
+                &base_jobs,
+                &artifacts,
+                now,
+            ),
+            ProductDiscovery::Candidate(cand)
+                if cand.product == SigningProduct::Commander
+                    && cand.producer_job_id == 21
+                    && cand.artifact_id == 98002
+        ));
+
+        // Still fails closed if `orbit-studio` runs outside `Default` or carries extra labels.
+        let mut wrong_group_jobs = base_jobs.clone();
+        wrong_group_jobs[1].runner_group_name = Some("Custom Group".to_owned());
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::Commander,
+                &run,
+                COMMIT_A,
+                true,
+                &wrong_group_jobs,
+                &artifacts,
+                now,
+            ),
+            ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_runner_untrusted"
+        ));
+
+        let mut multi_label_jobs = base_jobs.clone();
+        multi_label_jobs[1].labels = vec!["self-hosted".into(), "orbit-studio".into()];
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::Commander,
+                &run,
+                COMMIT_A,
+                true,
+                &multi_label_jobs,
+                &artifacts,
+                now,
+            ),
+            ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_runner_untrusted"
+        ));
+
+        // Linux attestation job still rejects `orbit-studio` even in `Default` group.
+        let mut attest_on_studio_jobs = base_jobs;
+        attest_on_studio_jobs[2].labels = vec!["orbit-studio".into()];
+        attest_on_studio_jobs[2].runner_group_name = Some("Default".to_owned());
+        assert!(matches!(
+            verify_product_in_run(
+                SigningProduct::Commander,
+                &run,
+                COMMIT_A,
+                true,
+                &attest_on_studio_jobs,
+                &artifacts,
+                now,
+            ),
+            ProductDiscovery::Rejected(err) if err.code == "macos_signing.ci_runner_untrusted"
         ));
     }
 

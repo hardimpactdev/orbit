@@ -1,16 +1,23 @@
-//! The Hub's orders of a staged hub switch (`hub_switch.*`) and of the former hub's fence and retirement
-//! (`vpn.hub_fence`, `vpn.hub_retire`). Each is bound to an Operation and step; the switch itself is
-//! [`crate::hub_switch`], which keeps working without these orders once prepared.
+//! The Hub's orders of a staged hub switch (`hub_switch.*`), of the former hub's fence and retirement
+//! (`vpn.hub_fence`, `vpn.hub_retire`) and of a broker handoff (`broker.*`). Each is bound to an Operation and step;
+//! the switch itself is [`crate::hub_switch`], which keeps working without these orders once prepared.
+//!
+//! The broker orders are thin: they read their typed params and call the Context- and NATS-free host primitives in
+//! [`roles::nats`]. Since no order arrives after the source is fenced, the stage starts what runs afterwards on its
+//! own: the source's HTTPS listener and the destination's pull, import and activation. A restarted agent resumes them
+//! ([`resume_broker_handoff`]) before it dials any broker.
 
 use chrono::Utc;
 use orbit_proto::ActionError;
 use orbit_proto::hub_switch::{
-    HubEndpoints, HubRetirement, HubSwitchError, HubSwitchPrepare, HubSwitchStep, RollbackReason,
+    BrokerHandoffSide, BrokerHandoffStage, BrokerHandoffStep, BrokerPassiveInstall, HubEndpoints,
+    HubRetirement, HubSwitchError, HubSwitchPrepare, HubSwitchStep, RollbackReason,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use super::{Context, firewall, role};
+use super::roles::nats;
+use super::{Context, firewall, role, roles};
 use crate::hub_switch::{HubTarget, Outcome, Stager, Store};
 
 fn input<T: DeserializeOwned>(params: &Value) -> Result<T, ActionError> {
@@ -38,10 +45,27 @@ fn failure(err: &anyhow::Error) -> ActionError {
 }
 
 fn stager(ctx: &Context) -> Stager<HubTarget> {
-    Stager::new(
-        Store::in_state_dir(&ctx.roles.state),
-        HubTarget::system(&ctx.roles),
-    )
+    let mut target = HubTarget::system(&ctx.roles);
+    // The broker the daemon dialed: applying the same one again moves nothing.
+    target.nats_url = Some(ctx.nats_url.clone());
+    if let Some(link) = &ctx.nats {
+        // The running daemon follows the switched broker at once instead of at its next start.
+        let (client, runtime) = (link.client.clone(), link.runtime.clone());
+        target = target.with_reconnect(move |url| {
+            let (client, url) = (client.clone(), url.to_owned());
+            runtime.spawn(async move {
+                if let Err(err) = client.set_server_pool(url.as_str()).await {
+                    tracing::warn!(%err, nats = %url, "set the switched NATS broker");
+                    return;
+                }
+                if let Err(err) = client.force_reconnect().await {
+                    tracing::warn!(%err, nats = %url, "reconnect to the switched NATS broker");
+                }
+            });
+            Ok(())
+        });
+    }
+    Stager::new(Store::in_state_dir(&ctx.roles.state), target)
 }
 
 fn answer(outcome: &Outcome) -> Value {
@@ -134,6 +158,201 @@ pub fn retire(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     retire_with(ctx, params, orbit_agent_vpn::retire_hub)
 }
 
+fn broker_failure(code: &str) -> impl Fn(String) -> ActionError + '_ {
+    move |err| ActionError::coded(code, err)
+}
+
+fn handoff_step(params: &Value) -> Result<BrokerHandoffStep, ActionError> {
+    let step: BrokerHandoffStep = input(params)?;
+    step.validate()
+        .map_err(|err| ActionError::coded("hub_switch.input_invalid", err))?;
+    Ok(step)
+}
+
+/// How long a fence waits for the stopped broker's process to exit.
+const FENCE_EXIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// `broker.passive_install`.
+pub fn broker_passive_install(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let order: BrokerPassiveInstall = input(params)?;
+    order
+        .validate()
+        .map_err(|err| ActionError::coded("hub_switch.input_invalid", err))?;
+    let _role_lock = role::lock(&ctx.roles).map_err(ActionError::from)?;
+    let mut broker = nats::Broker::of(&ctx.roles);
+    broker.config = Some(order.config);
+    let changed = nats::passive_install(&broker, order.server_name.as_deref(), &nats::System)?;
+    Ok(json!({"changed": changed, "running": false, "operation_id": order.operation_id}))
+}
+
+/// `broker.handoff_stage`.
+pub fn broker_handoff_stage(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let stage: BrokerHandoffStage = input(params)?;
+    let handoff = nats::Handoff::in_state_dir(&ctx.roles.state);
+    let replay = handoff
+        .save_stage(&stage, Utc::now())
+        .map_err(broker_failure("broker.stage_refused"))?;
+    let mut out = json!({"operation_id": stage.operation_id, "replay": replay});
+    if matches!(stage.side, BrokerHandoffSide::Source { .. }) {
+        let identity = nats::source_identity(&handoff, &stage)
+            .map_err(broker_failure("broker.stage_failed"))?;
+        out["certificate_sha256"] = json!(
+            identity
+                .fingerprint()
+                .map_err(broker_failure("broker.stage_failed"))?
+        );
+    }
+    run_staged(&ctx.roles, &stage).map_err(broker_failure("broker.stage_failed"))?;
+    Ok(out)
+}
+
+/// `broker.source_fence`: fence, then export at once, since no order follows a fence.
+pub fn broker_source_fence(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let step = handoff_step(params)?;
+    let handoff = nats::Handoff::in_state_dir(&ctx.roles.state);
+    let paths = nats::Paths::default();
+    let fenced = nats::fence_source(&paths, &handoff, &step, &nats::System, FENCE_EXIT_BUDGET)
+        .map_err(broker_failure("broker.fence_failed"))?;
+    let manifest = nats::export_store(&paths, &handoff, &step, &nats::System)
+        .map_err(broker_failure("broker.export_failed"))?;
+    Ok(json!({"stopped": fenced.stopped, "replay": fenced.replay, "manifest": manifest}))
+}
+
+/// `broker.export`.
+pub fn broker_export(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let step = handoff_step(params)?;
+    let manifest = nats::export_store(
+        &nats::Paths::default(),
+        &nats::Handoff::in_state_dir(&ctx.roles.state),
+        &step,
+        &nats::System,
+    )
+    .map_err(broker_failure("broker.export_failed"))?;
+    Ok(json!({"manifest": manifest}))
+}
+
+/// `broker.pull_import`.
+pub fn broker_pull_import(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let step = handoff_step(params)?;
+    let manifest = nats::pull_import(
+        &nats::Paths::default(),
+        &nats::Handoff::in_state_dir(&ctx.roles.state),
+        &step,
+        &nats::System,
+    )
+    .map_err(broker_failure("broker.import_failed"))?;
+    Ok(json!({"manifest": manifest, "running": false}))
+}
+
+/// `broker.activate`.
+pub fn broker_activate(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let step = handoff_step(params)?;
+    let handoff = nats::Handoff::in_state_dir(&ctx.roles.state);
+    let started = nats::activate_broker(&handoff, &step, &nats::System, Utc::now())
+        .map_err(broker_failure("broker.activate_failed"))?;
+    if let Err(err) = nats::report_accepted(&handoff, &step) {
+        tracing::warn!(%err, "tell the source broker that the destination accepts writes");
+    }
+    Ok(json!({"started": started, "running": true}))
+}
+
+/// `broker.retire`.
+pub fn broker_retire(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let step = handoff_step(params)?;
+    let handoff = nats::Handoff::in_state_dir(&ctx.roles.state);
+    let retired = nats::retire_source(&nats::Paths::default(), &handoff, &step, &nats::System)
+        .map_err(broker_failure("broker.retire_failed"))?;
+    if let Ok(Some(BrokerHandoffStage {
+        side: BrokerHandoffSide::Source { listen, .. },
+        ..
+    })) = handoff.stage()
+    {
+        // Wakes the listener so it sees the retirement and ends.
+        let _ = std::net::TcpStream::connect_timeout(&listen, std::time::Duration::from_secs(1));
+    }
+    Ok(json!({"retired": retired, "masked": true}))
+}
+
+/// The staged handoffs this process runs in the background, so a replayed stage or a resume starts each once.
+static RUNNING: std::sync::Mutex<Vec<uuid::Uuid>> = std::sync::Mutex::new(Vec::new());
+
+/// Starts what a stage runs on its own: the source's listener, or the destination's pull, import and activation.
+fn run_staged(roles: &roles::Settings, stage: &BrokerHandoffStage) -> Result<(), String> {
+    let handoff = nats::Handoff::in_state_dir(&roles.state);
+    let finished = [
+        nats::marker::RETIRED,
+        nats::marker::REVOKED,
+        nats::marker::ACCEPTED,
+    ]
+    .iter()
+    .any(|m| handoff.marked(m));
+    if finished || Utc::now() >= stage.deadline {
+        return Ok(());
+    }
+    let mut running = RUNNING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if running.contains(&stage.operation_id) {
+        return Ok(());
+    }
+    let operation = stage.operation_id;
+    let release = move || {
+        RUNNING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|op| *op != operation);
+    };
+    match &stage.side {
+        BrokerHandoffSide::Source { listen, .. } => {
+            let listener = std::net::TcpListener::bind(listen)
+                .map_err(|err| format!("listen on {listen}: {err}"))?;
+            std::thread::Builder::new()
+                .name("broker-handoff-source".into())
+                .spawn(move || {
+                    if let Err(err) = nats::serve_source(&handoff, listener) {
+                        tracing::error!(%err, %operation, "serve the broker handoff");
+                    }
+                    release();
+                })
+                .map_err(|err| err.to_string())?;
+        }
+        BrokerHandoffSide::Destination { .. } => {
+            let step = BrokerHandoffStep {
+                operation_id: operation,
+                step_id: stage.step_id.clone(),
+            };
+            std::thread::Builder::new()
+                .name("broker-handoff-destination".into())
+                .spawn(move || {
+                    // Tries again until the deadline: no order can restart it after the fence.
+                    match nats::receive(&nats::Paths::default(), &handoff, &step, &nats::System) {
+                        Ok(()) => tracing::info!(%operation, "the moved broker runs here"),
+                        Err(err) => tracing::error!(%err, %operation, "receive the moved broker"),
+                    }
+                    release();
+                })
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    running.push(operation);
+    Ok(())
+}
+
+/// Resumes a staged broker handoff after the agent started, before it dials any broker: the fenced source may be the
+/// broker it would dial.
+pub fn resume_broker_handoff(roles: &roles::Settings) {
+    let handoff = nats::Handoff::in_state_dir(&roles.state);
+    match handoff.stage() {
+        Ok(Some(stage)) => {
+            if let Err(err) = run_staged(roles, &stage) {
+                tracing::error!(%err, operation = %stage.operation_id, "resume the broker handoff");
+            }
+        }
+        Ok(None) => {}
+        Err(err) => tracing::error!(%err, "read the broker handoff stage"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::tests::ctx;
@@ -162,6 +381,13 @@ mod tests {
             action::HUB_SWITCH_ROLLBACK,
             action::VPN_HUB_FENCE,
             action::VPN_HUB_RETIRE,
+            action::BROKER_PASSIVE_INSTALL,
+            action::BROKER_HANDOFF_STAGE,
+            action::BROKER_SOURCE_FENCE,
+            action::BROKER_EXPORT,
+            action::BROKER_PULL_IMPORT,
+            action::BROKER_ACTIVATE,
+            action::BROKER_RETIRE,
         ] {
             let res = run(&ctx, kind, json!({"unknown": 1}));
             assert_eq!(

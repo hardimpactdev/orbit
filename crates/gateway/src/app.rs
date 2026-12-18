@@ -1010,6 +1010,7 @@ mod tests {
             "DROP TABLE release_artifact_storage".to_owned(),
             "DROP TABLE hub_backup_status".to_owned(),
             "DROP TABLE hub_broker_settings".to_owned(),
+            "DROP INDEX node_roles_single_nats".to_owned(),
             "DROP TABLE project_previous_defaults".to_owned(),
             "DROP TABLE instance_nested".to_owned(),
             "DROP TABLE project_nested_fleets".to_owned(),
@@ -1440,6 +1441,7 @@ mod tests {
                 .unwrap().statement().await.unwrap();
             for statement in [
                 "DROP TABLE vpn_cluster_answers",
+                "DROP TABLE vpn_cluster_direct_answers",
                 "DROP TABLE private_dns_records",
                 "DROP TABLE vpn_peers",
                 "DROP TABLE vpn",

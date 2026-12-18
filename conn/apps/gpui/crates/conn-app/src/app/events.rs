@@ -627,15 +627,28 @@ impl ConnApp {
             ClientEvent::Status(status) => {
                 if let ConnectionStatus::Failed(ref msg) = status
                     && let Some(sid) = orbit_server_id
-                    && (msg.contains("401")
-                        || msg.to_ascii_lowercase().contains("auth")
-                        || msg.to_ascii_lowercase().contains("unauthorized"))
+                    && super::connection::is_auth_failure(self.connection.as_ref(), msg)
                 {
                     self.orbit.sessions.remove_bearer(sid);
                     self.orbit.persist_sessions();
+                    if self.orbit.primary_can_repair_auth
+                        && self.orbit.active_server_id.as_deref() == Some(sid)
+                        && self.can_repair_orbit_target(sid)
+                    {
+                        self.orbit.primary_can_repair_auth = false;
+                        let title = self
+                            .orbit
+                            .fleet
+                            .find_by_server_id(sid)
+                            .map(conn_desktop::orbit::OrbitServerTarget::display_title)
+                            .or_else(|| self.server_label.clone())
+                            .unwrap_or_else(|| sid.to_owned());
+                        self.fetch_and_connect_orbit_target(sid.to_owned(), title, cx);
+                    }
                 }
                 if matches!(status, ConnectionStatus::Connected) {
                     self.orbit.connecting_server_id = None;
+                    self.orbit.primary_can_repair_auth = true;
                     let env = self.server_url.clone();
                     if let Some(env) = env.as_deref() {
                         self.clear_checked_agent_parents_for(env);

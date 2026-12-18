@@ -22,12 +22,35 @@ impl State {
     }
 }
 
+/// How clients reach a Cluster's private names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// The Cluster's Router answers its private names. Without an active Router, an active Cluster serves none.
+    #[default]
+    Router,
+    /// Each private name answers its owning member's address over direct HTTPS. Only `cluster:mode:set` records it,
+    /// after it proves every name: losing or clearing a Router never selects it.
+    Direct,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Router => "router",
+            Self::Direct => "direct",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Cluster {
     pub id: i64,
     pub name: String,
     pub tld: Option<String>,
     pub state: State,
+    /// The explicit routing mode (`router` for every Cluster that never switched).
+    pub mode: Mode,
     pub router: Option<String>,
     pub router_status: Option<String>,
     pub retiring_router: Option<String>,
@@ -69,7 +92,8 @@ async fn read(id: Option<i64>) -> Result<Vec<Cluster>> {
         "SELECT c.id, c.name, c.tld, c.state, c.router, c.router_status,
                 c.retiring_router, c.created_at, c.updated_at,
                 (SELECT json_group_array(node) FROM
-                    (SELECT node FROM cluster_nodes WHERE cluster_id = c.id ORDER BY node))
+                    (SELECT node FROM cluster_nodes WHERE cluster_id = c.id ORDER BY node)),
+                c.routing_mode
          FROM clusters c WHERE ?1 IS NULL OR c.id = ?1 ORDER BY c.name, c.id",
     )?
     .bind(id)
@@ -86,11 +110,17 @@ fn row(row: &Row) -> Result<Cluster> {
         "active" => State::Active,
         _ => return Err(laravel::Error::msg("invalid stored Cluster state")),
     };
+    let mode = match row.try_get::<String>(10)?.as_str() {
+        "router" => Mode::Router,
+        "direct" => Mode::Direct,
+        _ => return Err(laravel::Error::msg("invalid stored Cluster routing mode")),
+    };
     Ok(Cluster {
         id: row.try_get(0)?,
         name: row.try_get(1)?,
         tld: row.try_get(2)?,
         state,
+        mode,
         router: row.try_get(4)?,
         router_status: row.try_get(5)?,
         retiring_router: row.try_get(6)?,
@@ -279,6 +309,30 @@ pub async fn set_router(
     Ok(())
 }
 
+/// Records a Cluster's routing mode with its Router fields in one statement.
+pub async fn set_routing(
+    id: i64,
+    mode: Mode,
+    router: Option<&str>,
+    status: Option<&str>,
+    retiring: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sql(
+        "UPDATE clusters SET routing_mode = ?2, router = ?3, router_status = ?4, retiring_router = ?5,
+            updated_at = ?6 WHERE id = ?1",
+    )?
+    .bind(id)
+    .bind(mode.as_str())
+    .bind(router)
+    .bind(status)
+    .bind(retiring)
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
 pub async fn private_routes(id: i64) -> Result<Vec<(String, String)>> {
     sql(
         "SELECT r.domain, r.node FROM routes r JOIN cluster_nodes m ON m.node = r.node
@@ -337,7 +391,7 @@ pub async fn membership_busy(node: &str) -> Result<bool> {
 pub async fn router_busy(id: i64) -> Result<bool> {
     Ok(sql("SELECT 1 FROM operations WHERE status = 'running'
          AND kind IN ('cluster.router_set', 'cluster.router_unset', 'cluster.activate', 'cluster.deactivate',
-                      'cluster.node_add', 'cluster.node_remove')
+                      'cluster.node_add', 'cluster.node_remove', 'cluster.mode_set')
          AND json_extract(params, '$.cluster_id') = ?1 LIMIT 1")?
         .bind(id).scalar::<i64>().await?.is_some())
 }

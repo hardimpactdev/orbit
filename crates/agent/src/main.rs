@@ -415,6 +415,8 @@ async fn serve() -> anyhow::Result<()> {
     config.validate()?;
     // An active staged hub switch decides the broker over ORBIT_NATS_URL until it is confirmed or rolled back.
     let switch_store = hub_switch::Store::in_state_dir(&config.roles.state);
+    // A staged broker handoff keeps serving or pulling across restarts, with or without a broker to dial.
+    executor::hub_switch::resume_broker_handoff(&config.roles);
     let hub_switch_active = match hub_switch::startup(
         &switch_store,
         hub_switch::HubTarget::system(&config.roles),
@@ -529,11 +531,19 @@ async fn serve() -> anyhow::Result<()> {
         enable,
         registry_ready,
     ));
-    // The vpn node's private DNS; it serves the saved zone again after a restart.
-    let dns = orbit_agent_vpn::dns::Dns::start(
+    // The vpn node's private DNS; it serves the saved zone again after a restart, unless the dns role's
+    // `<prefix>-dns.service` is active and owns port 53. Then the agent only saves the zones it receives.
+    let dns_owned = {
+        let prefix = config.roles.prefix.clone();
+        tokio::task::spawn_blocking(move || executor::roles::dns::service_owns_port(&prefix))
+            .await
+            .unwrap_or(false)
+    };
+    let dns = executor::roles::dns::start_in_process(
         tokio::runtime::Handle::current(),
         &config.roles.state,
         orbit_agent_vpn::dns::PORT,
+        || dns_owned,
     );
     // Ended Schedule runs, as each Instance container reports them, for the Gateway's run records. The socket is made
     // anew at every start, which tells each container's reporter to send what it still holds.

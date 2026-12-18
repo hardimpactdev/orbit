@@ -241,6 +241,7 @@ fn replica_stopped_pair_in_isolated_project() {
     let project = format!("proof-{}", p.generation.simple());
     let store = Store {
         local: Local::default(),
+        socket: None,
         project: project.clone(),
         pool: "inner".into(),
     };
@@ -301,8 +302,8 @@ fn replica_stopped_pair_in_isolated_project() {
             .unwrap();
         let before = store.source(&p).unwrap();
         assert!(before.complete(true));
-        let name = replica::container(p.generation);
-        store.stage(&ctx, &p, &before).unwrap();
+        let name = store.stage_root(&p, &before, None).unwrap();
+        store.scrub_stage(&ctx, &p, &name).unwrap();
         let staged = store.read(Part::Container, &name, &p.snapshot).unwrap();
         store.isolated(&staged).unwrap();
         assert!(incus::pull_file(&project, &name, path).unwrap().is_none());
@@ -683,9 +684,139 @@ fn sealed_ticket_and_pull_must_agree_on_the_inner_protocol() {
 fn stage_store(fake: &orbit_incus::fake::Fake) -> Store {
     Store {
         local: Local::at(&fake.socket()),
+        socket: Some(fake.socket()),
         pool: "pool".into(),
         project: "nested".into(),
     }
+}
+
+// The fake records the clone request but does not populate container status or snapshot lists.
+pub(super) fn staged_instance(
+    store: &Store,
+    name: &str,
+) -> Result<Option<incus::Present>, ActionError> {
+    let path = format!("/1.0/instances/{name}?project={}", store.project);
+    let meta = store
+        .local
+        .query_optional::<Value>(&path, deadline(5))
+        .map_err(incus_error)?;
+    Ok(meta.map(|c| incus::Present {
+        status: "Stopped".into(),
+        config: serde_json::from_value(c["config"].clone()).unwrap(),
+        snapshots: vec![],
+    }))
+}
+
+fn source_pair(fake: &orbit_incus::fake::Fake, p: &Plan) -> (Store, Identity) {
+    let store = stage_store(fake);
+    fake.insert(
+        "/1.0/storage-pools/pool",
+        json!({"name":"pool","driver":"btrfs","config":{}}),
+    );
+    let seed = json!({"name":p.snapshot, "created_at":"2026-01-01T00:00:00Z", "config":{}});
+    fake.insert(
+        &store.path(Part::Inner, "inner-1", &p.snapshot),
+        seed.clone(),
+    );
+    let mut root = seed;
+    root["stateful"] = json!(false);
+    root["devices"] = json!({(nested_fleet::DEVICE):{"pool":"pool","path":nested_fleet::MOUNT,"source":"inner-1"}});
+    fake.insert(
+        &store.path(Part::Container, "instance-1", &p.snapshot),
+        root,
+    );
+    let before = store.source(p).unwrap();
+    (store, before)
+}
+
+#[test]
+fn refresh_root_checks_the_pair_and_cleanup_removes_only_the_container() {
+    let fake = orbit_incus::fake::Fake::new();
+    let p = plan();
+    let (store, before) = source_pair(&fake, &p);
+    let mode = Some(InnerTransfer::ZfsRefresh);
+    let mut stale = before.clone();
+    stale.inner = Some("0".repeat(64));
+    assert_eq!(
+        store.stage_root(&p, &stale, mode).unwrap_err().code(),
+        INVALID
+    );
+    let name = store.stage_root(&p, &before, mode).unwrap();
+    let root = format!("/1.0/instances/{name}?project=nested");
+    assert!(fake.doc(&root).is_some());
+    assert!(
+        fake.doc(&volume_path(&replica::volume(p.generation)))
+            .is_none()
+    );
+    store.cleanup(&p, None).unwrap();
+    store.cleanup(&p, None).unwrap();
+    assert!(fake.doc(&root).is_none());
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|c| c.method == "GET" || !c.target.contains("/volumes/"))
+    );
+}
+
+#[test]
+fn snapshot_only_root_stages_the_inner_seed_eagerly() {
+    let fake = orbit_incus::fake::Fake::new();
+    let p = plan();
+    let (store, before) = source_pair(&fake, &p);
+    store.stage_root(&p, &before, None).unwrap();
+    let name = replica::volume(p.generation);
+    assert!(
+        fake.doc(&store.path(Part::Inner, &name, &p.snapshot))
+            .is_some()
+    );
+    // An older Gateway can still request refresh on the inner offer.
+    let refresh = Some((InnerTransfer::ZfsRefresh, None));
+    assert_eq!(
+        store.inner_offer(&p, &before, refresh).unwrap(),
+        (name, None)
+    );
+}
+
+#[test]
+fn inner_fallback_rechecks_both_halves_before_cloning_the_seed() {
+    let fake = orbit_incus::fake::Fake::new();
+    let p = plan();
+    let (store, before) = source_pair(&fake, &p);
+    let mode = InnerTransfer::ZfsRefresh;
+    store.stage_root(&p, &before, Some(mode)).unwrap();
+    let offer = || store.inner_offer(&p, &before, Some((mode, None)));
+    let name = replica::volume(p.generation);
+    for (part, source) in [(Part::Container, "instance-1"), (Part::Inner, "inner-1")] {
+        let path = store.path(part, source, &p.snapshot);
+        let seed = fake.doc(&path).unwrap();
+        let mut retake = seed.clone();
+        retake["created_at"] = json!("2026-01-02T00:00:00Z");
+        fake.insert(&path, retake);
+        assert_eq!(offer().unwrap_err().code(), INVALID);
+        assert!(fake.doc(&volume_path(&name)).is_none());
+        fake.insert(&path, seed);
+    }
+    let path = store.path(Part::Inner, "inner-1", &p.snapshot);
+    let seed = fake.doc(&path).unwrap();
+    store
+        .local
+        .change::<Value>("DELETE", &path, None, None, deadline(5))
+        .unwrap();
+    assert_eq!(
+        offer().unwrap_err().code(),
+        "instance.default_seed_unpaired"
+    );
+    assert!(fake.doc(&volume_path(&name)).is_none());
+    fake.insert(&path, seed);
+    assert_eq!(offer().unwrap(), (name.clone(), None));
+    let volume = fake.doc(&volume_path(&name)).unwrap();
+    assert_eq!(volume["source"]["name"], format!("inner-1/{}", p.snapshot));
+    assert_eq!(volume["config"][MARK], p.generation.to_string());
+    assert_eq!(volume["config"]["security.shifted"], "true");
+    assert!(
+        fake.doc(&store.path(Part::Inner, &name, &p.snapshot))
+            .is_some()
+    );
 }
 
 fn volume_path(name: &str) -> String {
@@ -702,6 +833,45 @@ fn put_receive(fake: &orbit_incus::fake::Fake, body: &Value, snapshots: &[(&str,
             &volume_path(&format!("{name}/snapshots/{snapshot}")),
             json!({"name":snapshot,"created_at":format!("2026-01-{day:02}T00:00:00Z")}),
         );
+    }
+}
+
+#[test]
+fn inner_stage_prefers_only_a_present_earlier_seed_over_the_newest_predecessor() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let mut p = plan();
+    p.snapshot = "seed-eeeeeee".into();
+    let stage = Stage::new(&store, &p, Side::Source).unwrap();
+    let oldest = "seed-aaaaaaa";
+    let newest = "seed-ddddddd";
+    for (hint, expected) in [
+        (Some(oldest), oldest),
+        (None, newest),
+        (Some("seed-0000000"), newest),
+        (Some(p.snapshot.as_str()), newest),
+    ] {
+        stage
+            .copy_local(hint, |body| {
+                put_receive(
+                    &fake,
+                    body,
+                    &[
+                        (oldest, 1),
+                        ("seed-bbbbbbb", 2),
+                        ("seed-ccccccc", 3),
+                        (newest, 4),
+                        (&p.snapshot, 5),
+                    ],
+                );
+                Ok(())
+            })
+            .unwrap();
+        let snapshots = store
+            .local
+            .volume_snapshot_list("nested", "pool", &stage.name, deadline(5))
+            .unwrap();
+        assert_eq!(snapshots, [expected, &p.snapshot], "hint {hint:?}");
     }
 }
 
@@ -724,9 +894,9 @@ fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
             .volume_snapshot_list("nested", "pool", &stage.name, deadline(5))
             .unwrap()
     };
-    for refresh in [false, true] {
+    for (refresh, hint) in [(false, "seed-2222222"), (true, "seed-invalid")] {
         stage
-            .copy_local(|body| {
+            .copy_local(Some(hint), |body| {
                 assert_eq!(body["source"]["refresh"], refresh);
                 assert_eq!(body["source"]["volume_only"], false);
                 if refresh {
@@ -741,6 +911,7 @@ fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
                     body,
                     &[
                         ("seed-1111111", 1),
+                        ("seed-invalid", 1),
                         ("seed-fffffff", 2),
                         (&p.snapshot, 3),
                         ("seed-2222222", 4),
@@ -770,7 +941,7 @@ fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
     );
     let mut attempts = Vec::new();
     stage
-        .copy_local(|body| {
+        .copy_local(None, |body| {
             attempts.push(body["source"]["refresh"].clone());
             if attempts.len() == 1 {
                 return Err(orbit_incus::Failure {
@@ -785,7 +956,7 @@ fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
         .unwrap();
     assert_eq!(attempts, [true, false]);
     assert!(
-        stage.copy_local(|_| Ok(())).is_err(),
+        stage.copy_local(None, |_| Ok(())).is_err(),
         "missing requested seed must never be offered"
     );
 }
@@ -1141,4 +1312,148 @@ fn finish_holds_the_relay_until_incus_answers_even_on_failure() {
             );
         }
     }
+}
+
+fn source_op() -> String {
+    format!("/1.0/operations/{}", Uuid::new_v4())
+}
+
+fn waits(fake: &orbit_incus::fake::Fake) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|c| c.target.contains("/wait"))
+        .count()
+}
+
+#[test]
+fn finish_reads_the_source_result_after_incus_forgot_the_operation() {
+    let ctx = crate::executor::tests::ctx();
+    let fake = orbit_incus::fake::Fake::new();
+    let mut store = Store::storage(&ctx, false);
+    store.local = Local::at(&fake.socket());
+    let failed = orbit_incus::Failure {
+        code: "incus.api_failed",
+        detail: "snapshot migration failed (operation failed)".into(),
+    };
+    for outcome in [Ok(()), Err(failed.clone())] {
+        let (p, operation) = (plan(), source_op());
+        // The streams ended (no relay is active) and Incus already deleted the operation.
+        let gone = store.local.finish_migration(&operation, deadline(5));
+        assert_eq!(gone.unwrap_err().code, orbit_incus::OPERATION_GONE);
+        let cached = outcome.clone();
+        relay::watch(p.generation, &operation, move || cached);
+        let before = waits(&fake);
+        let result = store.finish(&ctx, &p, &operation);
+        assert_eq!(waits(&fake), before);
+        match outcome {
+            Ok(()) => result.unwrap(),
+            Err(_) => assert_eq!(
+                result.unwrap_err().message(),
+                "incus.api_failed: snapshot migration failed (operation failed)"
+            ),
+        }
+        // Consumed: a repeated or post-restart Finish asks Incus, and a 404 is no success.
+        let again = store.finish(&ctx, &p, &operation).unwrap_err();
+        assert_eq!(again.code(), orbit_incus::OPERATION_GONE);
+        assert_eq!(waits(&fake), before + 1);
+    }
+}
+
+#[test]
+fn finish_waits_for_a_running_source_then_closes_the_relay() {
+    let ctx = crate::executor::tests::ctx();
+    let store = Store::storage(&ctx, false);
+    let p = plan();
+    let ticket = test_ticket(&p, Part::Container);
+    let running = crate::executor::bus::Running::default();
+    let ip = Ipv4Addr::LOCALHOST;
+    let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+    let (op, secrets) = (&ticket.operation, &ticket.secrets);
+    relay::open(listener, ip, p.generation, op, secrets, None, &running).unwrap();
+    let (done, result) = std::sync::mpsc::channel();
+    relay::watch(p.generation, op, move || result.recv().unwrap());
+    std::thread::scope(|scope| {
+        let finish = scope.spawn(|| store.finish(&ctx, &p, op));
+        assert!(!finish.is_finished());
+        assert_eq!(running.relays_now(), 1);
+        done.send(Err(orbit_incus::Failure {
+            code: "incus.api_failed",
+            detail: "snapshot migration failed (cancelled)".into(),
+        }))
+        .unwrap();
+        let error = finish.join().unwrap().unwrap_err();
+        assert_eq!(
+            error.message(),
+            "incus.api_failed: snapshot migration failed (cancelled)"
+        );
+    });
+    assert_eq!(running.relays_now(), 0);
+}
+
+#[test]
+fn finish_refuses_a_foreign_operation_and_keeps_the_wait() {
+    let ctx = crate::executor::tests::ctx();
+    let store = Store::storage(&ctx, false);
+    let (p, operation) = (plan(), source_op());
+    relay::watch(p.generation, &operation, || Ok(()));
+    let foreign = store.finish(&ctx, &p, &source_op()).unwrap_err();
+    assert_eq!(foreign.code(), INVALID);
+    store.finish(&ctx, &p, &operation).unwrap();
+}
+
+#[test]
+fn a_timed_out_finish_keeps_the_wait_until_terminal_cleanup() {
+    let ctx = crate::executor::tests::ctx();
+    let fake = orbit_incus::fake::Fake::new();
+    let mut store = Store::storage(&ctx, false);
+    store.local = Local::at(&fake.socket());
+    let (p, operation) = (plan(), source_op());
+    let (done, result) = std::sync::mpsc::channel::<()>();
+    relay::watch(p.generation, &operation, move || {
+        result.recv().unwrap_err();
+        Ok(())
+    });
+    let tiny = Duration::from_millis(10);
+    let error = store.finish_within(&ctx, &p, &operation, tiny).unwrap_err();
+    assert_eq!(error.code(), "incus.operation_timeout");
+    let kept = relay::settled(p.generation, &operation, Duration::ZERO).unwrap();
+    assert!(matches!(kept, relay::Source::Running));
+    relay::close(&ctx.roles, p.generation, None).unwrap();
+    let left = relay::settled(p.generation, &operation, Duration::ZERO).unwrap();
+    assert!(matches!(left, relay::Source::Unwatched));
+    drop(done); // The source ends after cleanup and records nothing.
+    assert_eq!(waits(&fake), 0);
+}
+
+#[test]
+fn source_waits_expire_and_stay_bounded() {
+    let now = Instant::now();
+    let entry = |state, started| relay::WaitEntry::test(&source_op(), state, started);
+    let mut waiters = BTreeMap::new();
+    waiters.insert(Uuid::new_v4(), entry(Some(now), now));
+    let expired = Uuid::new_v4();
+    waiters.insert(expired, entry(Some(now), now));
+    relay::prune(&mut waiters, now + Duration::from_secs(3599));
+    assert_eq!(waiters.len(), 2);
+    relay::prune(&mut waiters, now + Duration::from_secs(3600));
+    assert!(waiters.is_empty());
+
+    let later = now + Duration::from_secs(1);
+    let (pending, oldest_done) = (Uuid::new_v4(), Uuid::new_v4());
+    waiters.insert(pending, entry(None, now));
+    waiters.insert(oldest_done, entry(Some(now), now));
+    while waiters.len() < 256 {
+        waiters.insert(Uuid::new_v4(), entry(Some(later), now));
+    }
+    relay::prune(&mut waiters, later);
+    assert_eq!(waiters.len(), 255);
+    assert!(!waiters.contains_key(&oldest_done) && waiters.contains_key(&pending));
+
+    let mut waiters: BTreeMap<_, _> = (0..256)
+        .map(|i| (Uuid::new_v4(), entry(None, later + Duration::from_secs(i))))
+        .collect();
+    waiters.insert(pending, entry(None, now));
+    relay::prune(&mut waiters, later);
+    assert_eq!(waiters.len(), 255);
+    assert!(!waiters.contains_key(&pending));
 }

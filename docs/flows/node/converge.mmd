@@ -49,19 +49,24 @@ sequenceDiagram
     %% path: singleton-conflict
     GW--xC: Refused<br/>422 node.role_conflict
     %%> Result:
-    %%> - converging would activate `gateway`, `vpn`, `websocket` or `nats` on a second node; checked at admission, in planning, before applying and when a role is activated; no node is converged
+    %%> - converging would activate `gateway`, `vpn`, `dns`, `websocket` or `nats` on a second node; checked at admission, in planning, before applying and when a role is activated; no node is converged
   else node busy or key conflict
     %% path: target-busy
     GW--xC: Refused<br/>409 operation.target_busy · node.busy · operation.idempotency_conflict
     %%> Result:
-    %%> - another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), a role was left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`); no node is held
+    %%> - an active synchronous node claim or incompatible node lifecycle, role, or duplicate converge Operation holds a target node (`operation.target_busy`), a role was left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`); no node is held
   else admitted
     %% path: admitted
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW-->>C: 202 Accepted<br/>Operation ID · running or queued · poll_after_seconds
+    %%> Hub FIFO node ownership:
+    %%> - acquires exclusive ownership of every target node all-or-none in stable acceptance (`rowid`) order
+    %%> - if earlier shared work (such as `instance.deploy`, `instance.create`, `instance.replica`, split attachments, transfers, or database imports) or an independent Tool write holds any target node, admits with `status: queued`, retains its place on every target node so later readers do not overtake it while unrelated nodes proceed, and waits before writing deferred fleet agent pins, planning, or sending orders
     Note over GW: Compare each node's state, record the plan<br/>roles · Tools · host
     %%> What it does:
     %%> - records each node's work as the Operation's `plan` step before it sends anything, and takes each node's order IDs up front; after a Gateway restart the job sends the recorded work under the same IDs, and the agent answers an order it already ran from its journal
     %%> - a role matches when its last apply used its current steps and nothing has drifted
+    %%> - `dns` is held back (the plan's `held`) until the node's agent says it accepts the role: every node state report from an agent built with `dns` lists it in `known_roles`; an agent from before `dns` lists nothing and keeps converging its other roles, Tools and VPN peers, so it can take the agent update that brings `dns`
+    %%> - a converge that sends `dns` carries the verified `orbit-dns` build in `dns` (commit, SHA-256 and a download URL only that node can use); without a release origin or build it carries none and the node keeps the DNS it serves
     %%> - every role is applied again when the node's role settings, certificates, or PHP and Bun runtime set differ from what the node reports
     %%> - the host needs work when its firewall policy does not match the Gateway's transport ports or needs a reconcile, or when unattended apt upgrades are still on
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.
@@ -100,6 +105,8 @@ sequenceDiagram
         %%> - runs the role's install steps; each step checks before it acts
         %%> - records the steps' digest in the role mark only after success
         %%> - `app-dev` also gets each active development Instance's recorded address and reserves it on each running container whose `eth0` reserves none; a container with no address yet is skipped; a container on another address is listed in the role's `problems` with `instance.address_changed` and drifts the role, without failing it
+        %%> - `dns` moves port 53 from the agent's own private DNS to `orbit-dns.service`: it downloads the pinned `orbit-dns` build, checks its SHA-256 and that it runs, writes the unit, stops the agent's listener without deleting `vpn/dns.json`, starts the service and asks it a zone name over UDP and TCP. A failed download or check changes nothing that serves; a failed start or answer stops and disables the service, puts the agent's listener back and fails the role with `dns.handover_failed`. Without a build in `dns`, or before the first zone, the agent keeps serving and the role lists `dns.pin_missing` or `dns.zone_missing` in its `problems`; the service not running drifts the role, so the next converge tries again
+        %%> - an agent that starts while `orbit-dns.service` is active and owns port 53 does not listen; otherwise it serves the saved zone as before, so an upgrade in any order keeps private DNS answering
         %%> - Only `app-dev` fetches the pinned PHP Data Bridge. A missing or damaged cached download drifts the role. Reject a digest mismatch before activation. Repair existing development containers, including the obsolete shared prepend. Switch only classic PHP web units after verified publication and restart only changed running web services. Restore the previous activation on restart failure and fail the role. A missing or corrupt archive disables collection until repair.
         opt An order holds a development Instance in the shared or nested project
           Note over N: Defer maintenance for this Instance<br/>continue with the others

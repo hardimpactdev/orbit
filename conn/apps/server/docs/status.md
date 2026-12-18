@@ -424,6 +424,34 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Thread filings in the Orbit Hub (Phase 3H-5a, 2026-12-18)
+
+`conn_thread_organize`'s `file_project` and `unfile_project` now write the Hub's filing:
+one `PUT` or `DELETE /api/v1/conn/environments/{environment}/thread-filings/{thread}`
+(`crates/conn-server/src/thread_filings.rs`, through `orbit_link::send_json`). They no longer
+dispatch `thread.metadata.update`, so local `orbitProject` metadata is never written. The
+environment id is always this server's own. A call for a linked environment is forwarded
+and runs there, so it files under the destination's id. The answer is
+`{"filing": {"threadId", "orbitProject"}}`, with the project as the Hub holds it now (third
+branch of the organize result schema). A Hub refusal or outage comes back as an error and
+changes nothing here. Thread checks, target resolution and input checks run first; the other
+organize actions are unchanged.
+
+`conn_thread_list` asks the Hub once per call for the environment's filings (`GET
+.../thread-filings`) and shows `orbitProject` from them; `conn_thread_read` uses the same
+read. When the Hub does not answer, or Orbit has not registered this server, both leave
+`orbitProject` out and never show the local value. A server that Orbit does not serve sends
+nothing (no configured Gateway address and no registration session). An inert copy gets no
+filings client.
+
+Kept for rollout: `conn-engine` still emits `olderSettled.filedCounts` and filters by
+`orbitProjectIds` from local metadata, so installed Commanders keep working until 3H-5b
+moves them to the Hub. No legacy SQLite filings are imported. Proof: `cargo test -p conn-mcp
+tools::manage view::` (fake Hub: canonical project, refusals without local change, linked
+destination id, one GET per list, omitted on outage) and `cargo test -p conn-server
+thread_filings` (URLs, bodies, status mapping, registration gate, the Laravel HTTP client).
+No live Gateway run.
+
 ## Thread title uploads and their outbox code removed (Phase 2D-7, 2026-12-18)
 
 Station no longer has any code that uploads thread titles to Orbit. The legacy table stays, and
@@ -1097,7 +1125,7 @@ Hub retired the general thread index. The current Gateway has no receiver for
 `POST /api/v1/conn/environments/{environment}/threads` (release 2214 called it
 `conn-thread-record`). The server starts no drain task (`spawn` stops before either
 registration branch), so it sends nothing and neither retries nor discards existing rows
-when registration is absent. Project filing uses thread metadata, and normal thread titles
+when registration is absent. Project filing lives in the Orbit Hub (Phase 3H-5a), and normal thread titles
 stay current in the local thread shell.
 
 `conn-engine` (`thread_push::record`) no longer inserts new rows into `thread_push_outbox`

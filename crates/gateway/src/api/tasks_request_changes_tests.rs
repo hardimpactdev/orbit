@@ -8,6 +8,7 @@
 //! - a published approval offered on a sleeping copy, with stale approvals, busy or ended tasks and a pull request GitHub
 //!   cannot confirm refused;
 //! - refusals with no side effects: unauthorized, invalid, subtask, interactive, published, released, copy gone;
+//! - an interactive task refused while still edited and corrected as an automated task after `task:finish`;
 //! - a concurrent Complete, a refused and a lost correction dispatch, and a failed release.
 
 use std::collections::HashMap;
@@ -737,6 +738,64 @@ async fn refused_and_lost_dispatches_recover_and_a_concurrent_complete_never_rel
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(show(&s, &task).await["corrections"].as_array().unwrap().len(), 1);
         }
+    })
+    .await;
+}
+
+/// The interactive state `task`'s workflow holds, as `task:turn` and `task:finish` leave it.
+async fn interactive_state(task: &Value, state: &Value) {
+    db::sql("UPDATE task_workflows SET state = json_set(state, '$.interactive', json(?2)) WHERE task_id = ?1")
+        .unwrap()
+        .bind(task.as_i64().unwrap())
+        .bind(state.to_string())
+        .statement()
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_interactive_task_takes_changes_as_an_automated_task_and_an_edited_one_refuses()
+{
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let task = create_unqueued(&s, json!({
+            "project_id": project, "title": "Fix", "status": "todo", "brief": READY, "deliverables": command(),
+        })).await["id"].clone();
+        let instance = started(&app, &s, project, &task).await;
+        deliver_and_approve(&app, &conn, instance, C1).await;
+        let a1 = offered(&s, &task).await;
+        let ops = count("SELECT COUNT(*) FROM operations").await;
+
+        // Still edited before `task:finish`, with or without interactive state yet: not offered and refused.
+        set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1", &task).await;
+        refused(&s, &task, &a1, "tasks.not_correctable").await;
+        interactive_state(&task, &json!({"turns": 1})).await;
+        refused(&s, &task, &a1, "tasks.not_correctable").await;
+        assert_eq!(count("SELECT COUNT(*) FROM operations").await, ops, "refusals start nothing");
+
+        // After `task:finish` the approval is offered and corrected exactly as on an automated task.
+        interactive_state(&task, &json!({"turns": 1, "finished_commit": C1})).await;
+        assert_eq!(offered(&s, &task).await, a1);
+        let (status, body) = request(&s, &task, &a1, F1, Uuid::new_v4()).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let op = lifecycle_done(&app, &body["data"], "tasks.request_changes").await;
+        assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded);
+        let correction = conn.last();
+        assert!(correction["prompt"].as_str().unwrap().contains(F1), "{correction}");
+        assert_eq!(show(&s, &task).await["status"], "running");
+        deliver_and_approve(&app, &conn, instance, C2).await;
+        let a2 = offered(&s, &task).await;
+        assert_ne!(a2, a1);
+        let held = show(&s, &task).await;
+        assert_eq!(held["mode"], "interactive", "{held}");
+        assert_eq!(held["corrections"][0]["candidate_commit"], C2, "{held}");
+        // The round kept the finished interactive state, so the new approval is not mistaken for editing.
+        let finished = db::sql("SELECT json_extract(state, '$.interactive.finished_commit') FROM task_workflows WHERE task_id = ?1")
+            .unwrap().bind(task.as_i64().unwrap()).scalar::<String>().await.unwrap();
+        assert_eq!(finished.as_deref(), Some(C1));
+        unpublished(&s, &task).await;
     })
     .await;
 }

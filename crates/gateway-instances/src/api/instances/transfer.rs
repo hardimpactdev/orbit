@@ -1,6 +1,6 @@
-//! instance:transfer: moves a development Instance to another app-dev node, or a single-node production Instance to
-//! another app-prod node (Orbit's `StartInstanceTransferAction` admission; the move itself is
-//! [`crate::operations::transfer`]).
+//! instance:transfer: moves a development Instance to another app-dev node, or a production Instance's web release to
+//! another app-prod node: a single-node one with its Processes and Schedules, a split one with its `worker_node` kept
+//! (Orbit's `StartInstanceTransferAction` admission; the move itself is [`crate::operations::transfer`]).
 
 use axum::{
     Json,
@@ -261,27 +261,75 @@ pub async fn guard_private_routes(i: &idb::Instance, node: &str) -> ApiResult<()
     Ok(())
 }
 
-/// The admission of a single-node production Instance: inside the transaction that records the Operation, so no deploy,
-/// rollback, Process or Schedule change starts in between. A production Instance with a `worker_node` is refused until
-/// its transfer is built.
+/// The admission of a production Instance's transfer request: inside the transaction that records the Operation, so no
+/// deploy, rollback, Process, Schedule or environment change starts in between. No production Instance moves onto or off
+/// a node, nor onto its worker, while an `app-prod` relocation moves that node's production Instances.
 async fn production(state: &AppState, id: &str, node: &str) -> ApiResult<transfer::Plan> {
     let i = find(id).await?;
-    if i.worker_node.is_some() {
+    for name in [i.node.as_str(), node]
+        .into_iter()
+        .chain(i.worker_node.as_deref())
+    {
+        crate::api::refuse_app_prod_relocation(name).await?;
+    }
+    production_plan(state, &i, node, None).await
+}
+
+/// When a production Instance's transfer is checked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Stage {
+    /// Before an `app-prod` relocation prepares its target: the destination exists but need not hold `app-prod` yet.
+    Preflight,
+    /// Right before the move: the destination holds `app-prod` actively and is online.
+    Final,
+}
+
+/// What a production Instance needs to move its web release to `node`. A split Instance (with a `worker_node`) moves
+/// only its web release: its worker stays, so the destination must not be the worker (no consolidation), and the worker,
+/// like both web nodes, must be an available app-prod node that reaches the destination. `holder` is the running
+/// Operation that checks, whose own hold on the Instance does not make it busy.
+pub async fn check_production(
+    state: &AppState,
+    i: &idb::Instance,
+    node: &str,
+    stage: Stage,
+    holder: Option<uuid::Uuid>,
+) -> ApiResult<()> {
+    if i.worker_node.as_deref() == Some(node) {
         return Err(ApiError::conflict(
             "instance.transfer_split_unsupported",
-            "A production Instance with a separate worker node does not transfer yet.",
+            "The destination is the Instance's worker node: a split production Instance moves only its web release, \
+             and never onto its worker node.",
         ));
     }
-    distinct(&i, node)?;
+    distinct(i, node)?;
     let app_prod =
         |name, side| with_role(state, name, side, "app-prod", "instance.host_unavailable");
     app_prod(&i.node, "source").await?;
-    let destination = app_prod(node, "destination").await?;
-    if db::node_removal::claimed(&destination.name).await? {
-        return Err(ApiError::conflict(
-            "node.removing",
-            format!("node {} is being removed", destination.name),
-        ));
+    let destination = match stage {
+        Stage::Final => app_prod(node, "destination").await?,
+        Stage::Preflight => db::get_node(node)
+            .await?
+            .ok_or_else(|| ApiError::validation("node", format!("node {node} not found")))?,
+    };
+    if let Some(worker) = i.worker_node.as_deref() {
+        app_prod(worker, "worker").await?;
+    }
+    for name in std::iter::once(destination.name.as_str()).chain(i.worker_node.as_deref()) {
+        if db::node_removal::claimed(name).await? {
+            return Err(ApiError::conflict(
+                "node.removing",
+                format!("node {name} is being removed"),
+            ));
+        }
+    }
+    // The destination web node and the retained worker reach each other: SSR, Nightwatch and the next deploy's push.
+    if let Some(worker) = i.worker_node.as_deref() {
+        crate::split_services::resolve_split_peers(node, worker)
+            .await
+            .map_err(|e| {
+                ApiError::conflict("deployment.peer_unreachable", e.message().to_owned())
+            })?;
     }
     // A node holds at most one production Instance of a Project.
     if idb::production_on(i.project_id, &destination.name)
@@ -296,17 +344,16 @@ async fn production(state: &AppState, id: &str, node: &str) -> ApiResult<transfe
             ),
         ));
     }
-    let (Some(commit), Some(artifact), Some(container), Some(address)) = (
-        i.release_live.clone(),
-        i.release_artifact.clone(),
-        i.container.clone(),
-        i.address.clone(),
-    ) else {
+    if i.release_live.is_none()
+        || i.release_artifact.is_none()
+        || i.container.is_none()
+        || i.address.is_none()
+    {
         return Err(ApiError::conflict(
             "instance.lifecycle_conflict",
             "The production Instance has no live release to transfer.",
         ));
-    };
+    }
     if i.status != idb::status::ACTIVE {
         return Err(ApiError::conflict(
             "instance.lifecycle_conflict",
@@ -314,7 +361,7 @@ async fn production(state: &AppState, id: &str, node: &str) -> ApiResult<transfe
         ));
     }
     // The import checks readiness on the Routes and a rollback's restore on the source does too.
-    if crate::operations::production::release_routes(&i)
+    if crate::operations::production::release_routes(i)
         .await
         .is_err()
     {
@@ -324,9 +371,15 @@ async fn production(state: &AppState, id: &str, node: &str) -> ApiResult<transfe
         ));
     }
     // A queued deploy would start on the source while the release moves.
-    if crate::operations::instances::busy(i.id, &crate::operations::instances::busy_kinds()).await
-        || db::queued_deploy(i.id).await?.is_some()
-    {
+    let busy = state
+        .locks
+        .operation_holding(
+            &crate::operations::instances::instance_key(i.id),
+            &crate::operations::instances::busy_kinds(),
+            holder,
+        )
+        .is_some();
+    if busy || db::queued_deploy(i.id).await?.is_some() {
         return Err(ApiError::conflict(
             "instance.lifecycle_busy",
             "The Instance is busy with a deploy, rollback, Process, Schedule or another lifecycle operation.",
@@ -338,10 +391,32 @@ async fn production(state: &AppState, id: &str, node: &str) -> ApiResult<transfe
             "Import or store environment configuration before a transfer.",
         ));
     }
-    guard_private_routes(&i, node).await?;
-    operations::attach::for_node(&i, node, &state.domain_suffix)
+    guard_private_routes(i, node).await?;
+    operations::attach::for_node(i, node, &state.domain_suffix)
         .await
         .map_err(operations::attach::NodeRenderError::into_api_error)?;
+    Ok(())
+}
+
+/// The plan of a production Instance's move to `node`, after its [final](Stage::Final) checks.
+pub async fn production_plan(
+    state: &AppState,
+    i: &idb::Instance,
+    node: &str,
+    holder: Option<uuid::Uuid>,
+) -> ApiResult<transfer::Plan> {
+    check_production(state, i, node, Stage::Final, holder).await?;
+    let (Some(commit), Some(artifact), Some(container), Some(address)) = (
+        i.release_live.clone(),
+        i.release_artifact.clone(),
+        i.container.clone(),
+        i.address.clone(),
+    ) else {
+        return Err(ApiError::conflict(
+            "instance.lifecycle_conflict",
+            "The production Instance has no live release to transfer.",
+        ));
+    };
     Ok(transfer::Plan {
         instance_id: i.id,
         source: i.node.clone(),
@@ -351,6 +426,10 @@ async fn production(state: &AppState, id: &str, node: &str) -> ApiResult<transfe
         address,
         conn_from: None,
         conn_to: None,
-        production: Some(transfer::Production { commit, artifact }),
+        production: Some(transfer::Production {
+            commit,
+            artifact,
+            worker_node: i.worker_node.clone(),
+        }),
     })
 }

@@ -43,7 +43,12 @@ pub const STATE_INTERVAL_SECS: u64 = 30;
 pub const STATE_FRESH_SECS: i64 = 75;
 
 /// What the agent observed on its node. Older reports may contain extra fields.
+///
+/// Every serialized report also carries `known_roles`: the [`crate::ROLES`] of the `orbit-proto` the agent was built
+/// with ([`KnownRoles`]). The Gateway reads it from the same bytes to send a newer role (`dns`) only to an agent that
+/// accepts it; an agent from before the field sends none.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(remote = "Self")]
 pub struct NodeState {
     /// Whether Linux unattended upgrade units are disabled and inactive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -115,6 +120,52 @@ pub struct NodeState {
     /// Power of the routed development Instances and any other Instances the node keeps asleep.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub instance_power: BTreeMap<u64, crate::PowerState>,
+}
+
+impl Serialize for NodeState {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        fn fields<S: serde::Serializer>(
+            state: &&NodeState,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            NodeState::serialize(state, serializer)
+        }
+        #[derive(Serialize)]
+        struct Report<'a> {
+            #[serde(flatten, serialize_with = "fields")]
+            state: &'a NodeState,
+            known_roles: &'static [&'static str],
+        }
+        Report {
+            state: self,
+            known_roles: crate::ROLES,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for NodeState {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        NodeState::deserialize(deserializer)
+    }
+}
+
+/// The roles a node state report says its agent accepts, read from the report's bytes beside [`NodeState`]. `None`
+/// for an agent built before reports carried them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct KnownRoles {
+    #[serde(default)]
+    pub known_roles: Option<Vec<String>>,
+}
+
+impl KnownRoles {
+    /// Whether the agent said it accepts `role`.
+    #[must_use]
+    pub fn knows(&self, role: &str) -> bool {
+        self.known_roles
+            .as_ref()
+            .is_some_and(|roles| roles.iter().any(|r| r == role))
+    }
 }
 
 /// Observed upstream update availability for one installed package.
@@ -271,6 +322,29 @@ mod tests {
                 "observed_at": null,
                 "security_checked_at": null,
             })
+        );
+    }
+
+    #[test]
+    fn reports_announce_the_roles_the_agent_knows() {
+        let original = state();
+        let report = serde_json::to_value(&original).unwrap();
+        assert_eq!(report["known_roles"], serde_json::json!(crate::ROLES));
+        let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
+        assert!(known.knows("dns") && known.knows("vpn") && !known.knows("relay"));
+        assert_eq!(
+            serde_json::from_value::<NodeState>(report).unwrap(),
+            original
+        );
+        // A report from an agent built before `known_roles` announces nothing.
+        let mut legacy = serde_json::to_value(&original).unwrap();
+        legacy.as_object_mut().unwrap().remove("known_roles");
+        let known: KnownRoles = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(known.known_roles, None);
+        assert!(!known.knows("dns"));
+        assert_eq!(
+            serde_json::from_value::<NodeState>(legacy).unwrap(),
+            original
         );
     }
 

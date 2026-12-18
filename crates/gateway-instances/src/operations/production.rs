@@ -107,6 +107,13 @@ async fn clone_phases(state: &AppState, id: i64) -> JobResult {
     if let Some(worker_node) = i.worker_node.as_deref() {
         require_online(state, worker_node).await?;
     }
+    // A provisioning Instance refuses an `app-prod` relocation's admission, so none starts while it clones. Should one
+    // run anyway, the clone stops before it places anything on a node that is losing its role.
+    for node in std::iter::once(i.node.as_str()).chain(i.worker_node.as_deref()) {
+        crate::api::refuse_app_prod_relocation(node)
+            .await
+            .map_err(|e| JobError::coded(e.code, e.message))?;
+    }
     super::power::ensure_awake(state, &candidate, Some("candidate-wake")).await?;
     let mut phases = serde_json::Map::new();
     // Orbit's "Check candidate source": the tree can change after admission, and the release builds from it.
@@ -715,6 +722,64 @@ async fn settle_split_worker_after_web(
     }
 }
 
+/// Converges Incus peer trust between `worker_node` (client) and web node `web_node` (HTTPS server), with the order
+/// steps `steps` (identity, trust). Answers where the worker pushes the staged web workspace volume.
+pub(crate) async fn converge_peer_trust(
+    state: &AppState,
+    worker_node: &str,
+    web_node: &str,
+    peers: &SplitPeers,
+    steps: (&str, &str),
+) -> Result<SplitPushTarget, JobError> {
+    let identity = send_step(
+        state,
+        worker_node,
+        action::INCUS_PEER_CLIENT_IDENTITY,
+        steps.0,
+        json!({}),
+    )
+    .await?;
+    let client_cert_pem = identity["certificate_pem"].as_str().ok_or_else(|| {
+        JobError::coded(
+            "deployment.peer_unreachable",
+            "worker node returned no Incus peer client certificate",
+        )
+    })?;
+    let trust = send_step(
+        state,
+        web_node,
+        action::INCUS_PEER_TRUST_ENSURE,
+        steps.1,
+        json!({
+            "bind_address": format!("{}:{}", peers.web_peer_v4, peers.web_incus_port),
+            "peer_source_ip": peers.worker_peer_v4.to_string(),
+            "client_name": format!("orbit-peer-{worker_node}"),
+            "client_cert_pem": client_cert_pem,
+        }),
+    )
+    .await?;
+    let server_cert_pem = trust["server_cert_pem"].as_str().ok_or_else(|| {
+        JobError::coded(
+            "deployment.peer_unreachable",
+            "web node returned no Incus peer server certificate",
+        )
+    })?;
+    let server_cert_fingerprint = trust["server_cert_fingerprint"].as_str().ok_or_else(|| {
+        JobError::coded(
+            "deployment.peer_unreachable",
+            "web node returned no Incus peer server fingerprint",
+        )
+    })?;
+    let releases_name = format!("{}-releases", state.name_prefix);
+    Ok(SplitPushTarget {
+        target_base_url: format!("https://{}:{}", peers.web_peer_v4, peers.web_incus_port),
+        target_project: releases_name.clone(),
+        target_pool: releases_name,
+        server_cert_pem: server_cert_pem.to_owned(),
+        server_cert_fingerprint: server_cert_fingerprint.to_owned(),
+    })
+}
+
 /// Executes a 4-stage split deploy across `worker_node` and web `i.node`.
 #[expect(
     clippy::too_many_arguments,
@@ -738,54 +803,14 @@ async fn release_split(
             .await?
             .map(|t| t.token);
 
-    // Converge Incus peer trust between worker (client) and web (HTTPS server).
-    let identity = send_step(
+    let push_target = converge_peer_trust(
         state,
         worker_node,
-        action::INCUS_PEER_CLIENT_IDENTITY,
-        "peer-identity",
-        json!({}),
-    )
-    .await?;
-    let client_cert_pem = identity["certificate_pem"].as_str().ok_or_else(|| {
-        JobError::coded(
-            "deployment.peer_unreachable",
-            "worker node returned no Incus peer client certificate",
-        )
-    })?;
-    let trust = send_step(
-        state,
         &i.node,
-        action::INCUS_PEER_TRUST_ENSURE,
-        "peer-trust",
-        json!({
-            "bind_address": format!("{}:{}", peers.web_peer_v4, peers.web_incus_port),
-            "peer_source_ip": peers.worker_peer_v4.to_string(),
-            "client_name": format!("orbit-peer-{worker_node}"),
-            "client_cert_pem": client_cert_pem,
-        }),
+        &peers,
+        ("peer-identity", "peer-trust"),
     )
     .await?;
-    let server_cert_pem = trust["server_cert_pem"].as_str().ok_or_else(|| {
-        JobError::coded(
-            "deployment.peer_unreachable",
-            "web node returned no Incus peer server certificate",
-        )
-    })?;
-    let server_cert_fingerprint = trust["server_cert_fingerprint"].as_str().ok_or_else(|| {
-        JobError::coded(
-            "deployment.peer_unreachable",
-            "web node returned no Incus peer server fingerprint",
-        )
-    })?;
-    let releases_name = format!("{}-releases", state.name_prefix);
-    let push_target = SplitPushTarget {
-        target_base_url: format!("https://{}:{}", peers.web_peer_v4, peers.web_incus_port),
-        target_project: releases_name.clone(),
-        target_pool: releases_name,
-        server_cert_pem: server_cert_pem.to_owned(),
-        server_cert_fingerprint: server_cert_fingerprint.to_owned(),
-    };
 
     let prepared = jobs::plan_instance_processes(&target(i, p)).await?;
     let built_plan: Result<_, JobError> = async {

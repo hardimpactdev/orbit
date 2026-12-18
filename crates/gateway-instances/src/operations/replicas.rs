@@ -41,7 +41,7 @@ pub fn start(state: &AppState, op: db::Operation) {
             let started = Instant::now();
             let id = input["source_instance_id"].as_i64().ok_or_else(stale)?;
             let destination = input["destination"].as_str().ok_or_else(stale)?;
-            let plan = load(&state, id, destination, generation).await?;
+            let (plan, _) = load(&state, id, destination, generation).await?;
             require_online(&state, &plan.destination).await?;
             require_online(&state, &plan.source).await?;
             let mut phases = Phases::new();
@@ -64,7 +64,7 @@ async fn load(
     id: i64,
     destination: &str,
     generation: Uuid,
-) -> Result<Plan, JobError> {
+) -> Result<(Plan, Option<String>), JobError> {
     let unavailable = || {
         let e = ineligible();
         JobError::coded(e.code, e.message)
@@ -82,12 +82,14 @@ async fn load(
     if row.operation != generation {
         return Err(stale());
     }
-    current(state, &i, &row)
+    let plan = current(state, &i, &row)
         .await
-        .map_err(|e| JobError::coded(e.code, e.message))
+        .map_err(|e| JobError::coded(e.code, e.message))?;
+    Ok((plan, row.verified_version))
 }
 
-async fn check(state: &AppState, p: &Plan) -> Result<(), JobError> {
+/// Return the destination's last verified version from the same generation check.
+async fn check(state: &AppState, p: &Plan) -> Result<Option<String>, JobError> {
     if let Some(ip) = p.destination_ip {
         let cluster = db::clusters::membership(&p.source)
             .await
@@ -102,13 +104,14 @@ async fn check(state: &AppState, p: &Plan) -> Result<(), JobError> {
             return Err(stale());
         }
     }
-    let mut now = load(state, p.instance_id as i64, &p.destination, p.generation).await?;
+    let (mut now, verified_version) =
+        load(state, p.instance_id as i64, &p.destination, p.generation).await?;
     now.destination_ip = now.destination_ip.or(p.destination_ip);
     if now != *p || super::instances::busy(p.instance_id as i64, &[super::instances::DEPLOY]).await
     {
         return Err(stale());
     }
-    Ok(())
+    Ok(verified_version)
 }
 
 async fn send<T: DeserializeOwned>(
@@ -223,7 +226,7 @@ async fn copy(
         return Err(stale());
     }
     for part in p.parts() {
-        check(state, p).await?;
+        let verified_version = check(state, p).await?;
         let (offer_phase, pull_phase, finish_phase) = match part {
             Part::Container => ("root_offer", "root_pull", "root_finish"),
             Part::Inner => ("inner_offer", "inner_pull", "inner_finish"),
@@ -246,7 +249,12 @@ async fn copy(
                 part,
                 recipient: recipient.clone(),
                 expected: before.clone(),
-                inner_transfer,
+                inner_transfer: mode,
+                inner_base_snapshot: inner_transfer
+                    .and(verified_version)
+                    .filter(|v| crate::api::instances::valid_commit(v))
+                    .map(|v| format!("seed-{v}"))
+                    .filter(|seed| *seed != p.snapshot),
             },
         )
         .await?;

@@ -3,6 +3,7 @@
 import argparse
 import calendar
 from collections import defaultdict
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -74,6 +75,8 @@ ASSET = re.compile(
 )
 PUBLIC_PLATFORMS = frozenset({"linux-x86_64"})
 KEEP_BUILDS = 20
+ORPHAN_STARTER_SECONDS = 60 * 60
+_UTC_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
 def gh(*args, input_text=None):
@@ -444,14 +447,38 @@ def assets(release_id):
     return [asset for page in pages(f"releases/{release_id}/assets?per_page=100") for asset in page]
 
 
-def prunable_builds(rows, published_commit):
-    """Keep the newest complete binary and checksum pairs for each package and platform."""
+def stale_starter(asset, now, *, max_age=ORPHAN_STARTER_SECONDS):
+    """Whether `asset` is an orphaned unfinished upload (`state == 'starter'`) older than `max_age`.
+
+    Fails closed (False) on missing, non-string, or non-strict `%Y-%m-%dT%H:%M:%SZ` timestamps."""
+    if not isinstance(asset, dict) or asset.get("state") != "starter":
+        return False
+    created = asset.get("created_at")
+    if not (isinstance(created, str) and _UTC_STAMP.fullmatch(created)):
+        return False
+    try:
+        stamp = datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return False
+    return now - stamp > max_age
+
+
+def prunable_builds(rows, published_commit, *, now=None):
+    """Keep the newest complete binary and checksum pairs for each package and platform,
+    and prune stale orphaned `starter` assets for other commits."""
+    if now is None:
+        now = time.time()
     builds = defaultdict(dict)
+    stale_starters = []
     for asset in rows:
-        match = ASSET.fullmatch(asset["name"])
-        if match and asset["state"] == "uploaded":
+        match = ASSET.fullmatch(text(asset, "name"))
+        if not match:
+            continue
+        if asset.get("state") == "uploaded":
             pair = builds[match["binary"], match["platform"]].setdefault(match["commit"], {})
             pair[asset["name"]] = asset
+        elif match["commit"] != published_commit and stale_starter(asset, now):
+            stale_starters.append(asset)
     for commits in builds.values():
         complete = []
         for commit, pair in commits.items():
@@ -465,6 +492,8 @@ def prunable_builds(rows, published_commit):
         for commit, pair in complete[KEEP_BUILDS:]:
             if commit != published_commit:
                 yield pair
+    for asset in stale_starters:
+        yield [asset]
 
 
 NOTES = ("Commit-keyed Orbit Gateway, agent and DNS builds, and Linux Agent Station archives, from main. "
@@ -713,13 +742,17 @@ def _station_inputs_match(tree, expected, entries):
     return all(object_at(tree, path, entries) == sha for path, sha in expected.items())
 
 
-def _verify_station_merge_group(sha):
+def _verify_station_merge_group(sha, *, deadline=None, sleep=None, now=None):
     """Inspect the latest canonical merge-group ci.yml run for commit `sha` (or its tree).
 
     Always requires a completed, successful canonical merge-group run that called only trusted
-    workflows at its own commit and passed `Required checks` and `Checks verdict`. Raises
-    `StationError` immediately if any Station check ran and failed/cancelled. Returns whether
-    all `STATION_CHECKS` also passed on this commit (with `station_error` if they were omitted)."""
+    workflows at its own commit and passed `Required checks` and `Checks verdict`. When the
+    latest canonical run is still queued/in-progress (for example, a batched Station ancestor PR
+    finishing right after a faster downstream PR landed), polls until `deadline` before failing
+    closed. Raises `StationError` immediately if a completed run failed/cancelled or if any
+    Station check ran and failed/cancelled. Returns whether all `STATION_CHECKS` also passed on
+    this commit (with `station_error` if they were omitted)."""
+    sleep, now = sleep or time.sleep, now or time.time
     repo = STATION_REPOSITORY
     workflow = WORKFLOW.rsplit("/", 1)[1]
     released = api(f"git/commits/{sha}")
@@ -761,13 +794,17 @@ def _verify_station_merge_group(sha):
                            "the merge queue is not published")
     listed_run = max(candidates, key=lambda run: run["run_number"])
     head = listed_run["head_sha"]
-    run = api(f"actions/runs/{listed_run['id']}")
-    attempt = field(run, "run_attempt")
-    if not (canonical(run) and run["id"] == listed_run["id"] and run["head_sha"] == head
-            and type(attempt) is int and attempt >= 1):
-        raise StationError(f"{WORKFLOW} run {listed_run['id']} is not the merge-group run it was listed as")
-    if head != sha and commit_tree(head) != tree:
-        raise StationError(f"merge group commit {head} does not have {sha}'s tree {tree}")
+    while True:
+        run = api(f"actions/runs/{listed_run['id']}")
+        attempt = field(run, "run_attempt")
+        if not (canonical(run) and run["id"] == listed_run["id"] and run["head_sha"] == head
+                and type(attempt) is int and attempt >= 1):
+            raise StationError(f"{WORKFLOW} run {listed_run['id']} is not the merge-group run it was listed as")
+        if head != sha and commit_tree(head) != tree:
+            raise StationError(f"merge group commit {head} does not have {sha}'s tree {tree}")
+        if field(run, "status") == "completed" or deadline is None or now() >= deadline:
+            break
+        sleep(CHECKS_POLL_SECONDS)
     if field(run, "status") != "completed" or field(run, "conclusion") != "success":
         raise StationError(f"the latest merge-group {WORKFLOW} run {run['id']} attempt {attempt} for {sha} is "
                            f"{field(run, 'status')}/{field(run, 'conclusion')}, not completed/success")
@@ -812,7 +849,7 @@ def _verify_station_merge_group(sha):
             "tree": tree, "first_parent": first_parent, "station_verified": False, "station_error": err}
 
 
-def station_merge_group(sha):
+def station_merge_group(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
     """The protected merge-group ci.yml run that validated the Linux Station bytes of main commit `sha`.
 
     Checks `sha`'s own canonical merge-group run first. When a mixed merge-queue batch landed a
@@ -820,7 +857,9 @@ def station_merge_group(sha):
     most `MAX_BATCH_STEPS` first-parent batch commits, requiring every step along the chain to pass
     a canonical merge-group run and carry bit-for-bit identical `STATION_INPUT_PATHS` trees until
     reaching the ancestor whose canonical merge-group run passed all `STATION_CHECKS`."""
-    current = _verify_station_merge_group(sha)
+    sleep, now = sleep or time.sleep, now or time.time
+    deadline = now() + wait
+    current = _verify_station_merge_group(sha, deadline=deadline, sleep=sleep, now=now)
     if current["station_verified"]:
         return {"run_id": current["run_id"], "run_attempt": current["run_attempt"], "head_sha": current["head_sha"]}
     first_parent = current["first_parent"]
@@ -832,7 +871,7 @@ def station_merge_group(sha):
         raise StationError(current["station_error"])
     step_sha = first_parent
     for _ in range(MAX_BATCH_STEPS - 1):
-        step = _verify_station_merge_group(step_sha)
+        step = _verify_station_merge_group(step_sha, deadline=deadline, sleep=sleep, now=now)
         if not _station_inputs_match(step["tree"], expected_inputs, entries):
             raise StationError(f"{current['station_error']} (Station inputs changed between {step_sha} and {sha})")
         if step["station_verified"]:
@@ -848,7 +887,7 @@ def station_protected_checks(sha, *, environ=None, wait=CHECKS_WAIT_SECONDS, sle
     group that validated exactly `sha` (station_merge_group) and ci.yml's own main push run of `sha`
     (main_push_checks). Read only: `actions: read`."""
     station_trusted_run(sha, environ)
-    group = station_merge_group(sha)
+    group = station_merge_group(sha, wait=wait, sleep=sleep, now=now)
     main_run = main_push_checks(sha, wait=wait, sleep=sleep, now=now)
     return {"main": main_run, "merge_group": group}
 
@@ -1013,15 +1052,23 @@ def station_publish(directory, sha, *, expected=None, environ=None):
     return digest
 
 
-def station_prunable(rows, history, protected):
+def station_prunable(rows, history, protected, *, now=None):
     """The Station pairs past the newest KEEP_BUILDS complete ones by main's first-parent history,
-    sidecar first. `history` is newest first. A commit not in it (a later push, or history this run
-    cannot see) and every `protected` commit is never pruned; neither is an incomplete pair."""
+    sidecar first, plus stale orphaned `starter` Station assets for unprotected commits. `history`
+    is newest first. A commit not in it (a later push, or history this run cannot see) and every
+    `protected` commit is never pruned as a complete pair."""
+    if now is None:
+        now = time.time()
     pairs = defaultdict(dict)
+    stale_starters = []
     for asset in rows:
-        match = STATION_ASSET.fullmatch(asset.get("name", ""))
-        if match and asset.get("state") == "uploaded":
+        match = STATION_ASSET.fullmatch(text(asset, "name"))
+        if not match:
+            continue
+        if asset.get("state") == "uploaded":
             pairs[match["commit"]][asset["name"]] = asset
+        elif match["commit"] not in protected and stale_starter(asset, now):
+            stale_starters.append(asset)
     rank = {commit: index for index, commit in enumerate(history)}
     complete = sorted((commit for commit, pair in pairs.items()
                        if set(pair) == set(station_names(commit)) and commit in rank), key=rank.get)
@@ -1029,6 +1076,8 @@ def station_prunable(rows, history, protected):
         if commit not in protected:
             archive, sidecar = station_names(commit)
             yield [pairs[commit][sidecar], pairs[commit][archive]]
+    for asset in stale_starters:
+        yield [asset]
 
 
 def first_parent_history(sha):

@@ -10,7 +10,7 @@ use super::{
 mod inner;
 mod relay;
 mod root;
-use crate::executor::instance_lock;
+use crate::executor::instance_lock::{self, Guard};
 use inner::{Side, Stage};
 use orbit_incus::{Local, PoolQuery, State, VolumeRequest};
 use orbit_proto::{
@@ -104,6 +104,7 @@ fn route(peer: Ipv4Addr, expected: Option<Ipv4Addr>) -> Result<Ipv4Addr, ActionE
 
 struct Store {
     local: Local,
+    socket: Option<String>,
     project: String,
     pool: String,
 }
@@ -124,6 +125,7 @@ impl Store {
     fn storage(ctx: &Context, nested: bool) -> Self {
         Self {
             local: Local::default(),
+            socket: None,
             project: if nested {
                 super::nested_project(&ctx.roles)
             } else {
@@ -223,7 +225,7 @@ impl Store {
         Ok(orbit_incus::pool_read(&PoolQuery {
             pool: self.pool.clone(),
             timeout_ms: 30_000,
-            socket: None,
+            socket: self.socket.clone(),
         })
         .map_err(incus_error)?
         .driver)
@@ -242,29 +244,38 @@ impl Store {
         )
     }
 
+    fn instance(&self, name: &str) -> Result<Option<incus::Present>, ActionError> {
+        #[cfg(test)]
+        if self.socket.is_some() {
+            return tests::staged_instance(self, name);
+        }
+        Ok(incus::instance(&self.project, name)?)
+    }
+
     fn owned(&self, name: &str, p: &Plan) -> Result<(), ActionError> {
-        let c = incus::instance(&self.project, name)?.ok_or_else(invalid)?;
+        let c = self.instance(name)?.ok_or_else(invalid)?;
         if c.status != "Stopped" || c.config.get(MARK) != Some(&p.generation.to_string()) {
             return Err(invalid());
         }
         Ok(())
     }
 
-    // Work on a stopped local clone. Never touch the live default or carry its host mounts.
-    fn stage(&self, ctx: &Context, p: &Plan, expected: &Identity) -> Result<(), ActionError> {
-        let name = replica::container(p.generation);
-        // Deploy and destroy take this same hold. Release it before scrubbing and all network I/O.
-        let mut hold = instance_lock::hold(p.instance_id);
-        hold.preserve_activity();
+    fn hold_source(&self, p: &Plan, expected: &Identity) -> Result<Guard, ActionError> {
+        let hold = instance_lock::hold_preserving_activity(p.instance_id);
         if self.source(p)? != *expected {
             return Err(invalid());
         }
-        self.clone_pair(p, &name)?;
-        drop(hold);
-        self.scrub_stage(ctx, p, &name)
+        Ok(hold)
     }
 
-    fn clone_pair(&self, p: &Plan, name: &str) -> Result<(), ActionError> {
+    fn stage_root(
+        &self,
+        p: &Plan,
+        expected: &Identity,
+        mode: Option<InnerTransfer>,
+    ) -> Result<String, ActionError> {
+        let hold = self.hold_source(p, expected)?;
+        let name = replica::container(p.generation);
         let source = super::container_name(p.instance_id);
         let root = self.read(Part::Container, &source, &p.snapshot)?;
         let mut devices = serde_json::Map::new();
@@ -289,33 +300,62 @@ impl Store {
                 deadline(600),
             )
             .map_err(incus_error)?;
-        self.owned(name, p)?;
-        if let Some(fleet) = &p.nested {
-            let volume = replica::volume(p.generation);
-            let mut config = super::nested::volume_config(&self.driver()?, fleet)?;
-            config.insert(MARK.into(), p.generation.to_string());
-            let snapshot = format!("{}/{}", nested_fleet::volume(p.instance_id), p.snapshot);
-            self.local.change("POST", &format!("/1.0/storage-pools/{}/volumes/custom?project={}", self.pool, self.project),
-                Some(&json!({"name":volume, "type":"custom","content_type":"filesystem","config":config,
-                     "source":{"type":"copy","pool":self.pool,"name":snapshot,"volume_only":true}})),
-                None, deadline(1800)).map_err(incus_error)?;
-            self.volume_owned(p, &volume)?;
+        self.owned(&name, p)?;
+        if p.nested.is_some() && mode != Some(InnerTransfer::ZfsRefresh) {
+            self.stage_inner(p, hold, Part::Container)?;
         }
+        Ok(name)
+    }
+
+    // Eager staging can release the source after the clone. Fallback holds it through the snapshot.
+    fn stage_inner(&self, p: &Plan, hold: Guard, part: Part) -> Result<(), ActionError> {
+        let fleet = p.nested.as_ref().ok_or_else(invalid)?;
+        let name = replica::volume(p.generation);
+        let mut config = super::nested::volume_config(&self.driver()?, fleet)?;
+        config.insert(MARK.into(), p.generation.to_string());
+        let snapshot = format!("{}/{}", nested_fleet::volume(p.instance_id), p.snapshot);
+        let body = json!({"name":name, "type":"custom","content_type":"filesystem","config":config,
+            "source":{"type":"copy","pool":self.pool,"name":snapshot,"volume_only":true}});
+        let path = format!(
+            "/1.0/storage-pools/{}/volumes/custom?project={}",
+            self.pool, self.project
+        );
+        self.local
+            .change("POST", &path, Some(&body), None, deadline(1800))
+            .map_err(incus_error)?;
+        self.volume_owned(p, &name)?;
+        if part == Part::Container {
+            drop(hold);
+        }
+        self.local
+            .volume_snapshot_create(&self.project, &self.pool, &name, &p.snapshot, deadline(600))
+            .map_err(incus_error)?;
         Ok(())
     }
 
-    fn scrub_stage(&self, ctx: &Context, p: &Plan, name: &str) -> Result<(), ActionError> {
-        if p.nested.is_some() {
-            self.local
-                .volume_snapshot_create(
-                    &self.project,
-                    &self.pool,
-                    &replica::volume(p.generation),
-                    &p.snapshot,
-                    deadline(600),
-                )
-                .map_err(incus_error)?;
+    fn inner_offer(
+        &self,
+        p: &Plan,
+        expected: &Identity,
+        refresh: Option<(InnerTransfer, Option<&str>)>,
+    ) -> Result<(String, Option<InnerTransfer>), ActionError> {
+        let stage = Stage::new(self, p, Side::Source)?;
+        let name = replica::volume(p.generation);
+        if let Some((InnerTransfer::ZfsRefresh, base)) = refresh {
+            if stage.source(expected.inner.as_deref().ok_or_else(invalid)?, base)? {
+                return Ok((stage.name, Some(InnerTransfer::ZfsRefresh)));
+            }
+            // An earlier source or Gateway may already have staged the snapshot.
+            if !self.has_volume(&name)? {
+                self.stage_inner(p, self.hold_source(p, expected)?, Part::Inner)?;
+                return Ok((name, None));
+            }
         }
+        self.volume_owned(p, &name)?;
+        Ok((name, None))
+    }
+
+    fn scrub_stage(&self, ctx: &Context, p: &Plan, name: &str) -> Result<(), ActionError> {
         let mut fs = copy::Container {
             project: &self.project,
             name,
@@ -370,8 +410,36 @@ impl Store {
     }
 
     fn finish(&self, ctx: &Context, p: &Plan, operation: &str) -> Result<(), ActionError> {
-        let result = self.local.finish_migration(operation, deadline(60));
+        self.finish_within(ctx, p, operation, Duration::from_secs(60))
+    }
+
+    fn finish_within(
+        &self,
+        ctx: &Context,
+        p: &Plan,
+        operation: &str,
+        wait: Duration,
+    ) -> Result<(), ActionError> {
+        let (result, receipt) = match relay::settled(p.generation, operation, wait)? {
+            // Never read a 404 here as success: the outcome is unknown.
+            relay::Source::Unwatched => (
+                self.local
+                    .finish_migration(operation, Instant::now() + wait),
+                None,
+            ),
+            relay::Source::Running => (
+                Err(orbit_incus::Failure {
+                    code: "incus.operation_timeout",
+                    detail: "snapshot migration failed (timeout)".into(),
+                }),
+                None,
+            ),
+            relay::Source::Finished(result, receipt) => (result, Some(receipt)),
+        };
         let relay_was_active = relay::close(&ctx.roles, p.generation, Some(operation))?;
+        if let Some(receipt) = receipt {
+            receipt.consume();
+        }
         result.map_err(|e| {
             tracing::warn!(
                 code = e.code,
@@ -458,6 +526,15 @@ impl Store {
         })
     }
 
+    fn has_volume(&self, name: &str) -> Result<bool, ActionError> {
+        Ok(self
+            .local
+            .volume_names(&self.project, &self.pool, deadline(30))
+            .map_err(incus_error)?
+            .iter()
+            .any(|v| v == name))
+    }
+
     fn volume_owned(&self, p: &Plan, v: &str) -> Result<(), ActionError> {
         let meta: Value = self
             .local
@@ -496,7 +573,7 @@ impl Store {
             Ok(())
         };
         let name = replica::container(p.generation);
-        let container = incus::instance(&self.project, &name)?;
+        let container = self.instance(&name)?;
         if let Some(c) = &container {
             self.owned(&name, p)?;
             verify(
@@ -507,12 +584,7 @@ impl Store {
             )?;
         }
         let v = replica::volume(p.generation);
-        let volume = p.nested.is_some()
-            && self
-                .local
-                .volume_names(&self.project, &self.pool, deadline(30))
-                .map_err(incus_error)?
-                .contains(&v);
+        let volume = p.nested.is_some() && self.has_volume(&v)?;
         if volume {
             self.volume_owned(p, &v)?;
             let snapshots = self
@@ -539,6 +611,7 @@ impl Store {
                 state: State::Absent,
                 timeout_ms: 600_000,
                 with_snapshots: true,
+                socket: self.socket.clone(),
                 ..Default::default()
             })
             .map_err(incus_error)?;
@@ -856,30 +929,17 @@ fn offer(
     part: Part,
     expected: &Identity,
     recipient: &str,
-    requested: Option<InnerTransfer>,
+    refresh: Option<(InnerTransfer, Option<&str>)>,
 ) -> Result<Value, ActionError> {
     let peer = p.destination_ip.ok_or_else(lan_error)?;
     route(peer, Some(p.source_ip))?;
-    let mut inner_transfer = None;
-    let name = match part {
+    let (name, inner_transfer) = match part {
         Part::Container => {
-            store.stage(ctx, p, expected)?;
-            replica::container(p.generation)
+            let name = store.stage_root(p, expected, refresh.map(|(mode, _)| mode))?;
+            store.scrub_stage(ctx, p, &name)?;
+            (name, None)
         }
-        Part::Inner if p.nested.is_some() => {
-            let stage = Stage::new(store, p, Side::Source)?;
-            if requested == Some(InnerTransfer::ZfsRefresh)
-                && stage.source(expected.inner.as_deref().ok_or_else(invalid)?)?
-            {
-                inner_transfer = requested;
-                stage.name
-            } else {
-                let name = replica::volume(p.generation);
-                store.volume_owned(p, &name)?;
-                name
-            }
-        }
-        Part::Inner => return Err(invalid()),
+        Part::Inner => store.inner_offer(p, expected, refresh)?,
     };
     let root = store.read(
         Part::Container,
@@ -921,6 +981,14 @@ fn offer(
         Some(&ctx.roles),
         &ctx.running,
     )?;
+    let (local, watched, until) = (
+        store.local.clone(),
+        operation.clone(),
+        Instant::now() + relay::TRANSFER,
+    );
+    relay::watch(p.generation, &operation, move || {
+        local.finish_migration(&watched, until)
+    });
     let ticket = Ticket {
         inner_transfer,
         port,
@@ -1017,7 +1085,11 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
             recipient,
             expected,
             inner_transfer,
-        } => return offer(ctx, &store, &p, part, &expected, &recipient, inner_transfer),
+            inner_base_snapshot,
+        } => {
+            let refresh = inner_transfer.map(|mode| (mode, inner_base_snapshot.as_deref()));
+            return offer(ctx, &store, &p, part, &expected, &recipient, refresh);
+        }
         Step::PullInnerRefresh { offer } => {
             let offer = offer.ok_or_else(invalid)?;
             let ticket = Ticket::open_refresh(ctx, &offer)?;

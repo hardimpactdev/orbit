@@ -7,7 +7,7 @@ sequenceDiagram
   %% deviation: Whole-action orders over NATS JetStream (instance.transfer_export, instance.transfer_import, instance.wake, route.caddy_converge, instance.destroy, instance.transfer_restore) replace Swamp child workflows and CSR signing
   %% deviation: Accepts Idempotency-Key via HTTP header (409 operation.idempotency_conflict on mismatch)
   %% deviation: production Instances move between app-prod nodes with the same orders (flavor production), carrying the live release container, the instance-{id}-shared volume and the release state in one export; old, preparation and built snapshots stay behind
-  %% deviation: split worker_node production Instances are refused (instance.transfer_split_unsupported) until their transfer is built
+  %% deviation: split worker_node production Instances move only their web release (split_web: true, with its workspace volume); the worker release, worker Processes and Schedules stay on worker_node, and moving onto worker_node is refused (instance.transfer_split_unsupported)
   %% not built yet: --name destination rename and --sqlite-source-path on transfer
   %% not built yet: pause and re-register Instance Schedules across transfer
   %% not built yet: signed orders
@@ -16,10 +16,12 @@ sequenceDiagram
   %% lane GW icon=gateway pill=intent tone=blue
   %% lane S icon=server pill=source tone=amber
   %% lane D icon=server pill=destination tone=purple
+  %% lane W icon=server pill=worker tone=green
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
   participant S as Source node<br/>orbit-agent
   participant D as Destination node<br/>orbit-agent
+  participant W as Worker node<br/>orbit-agent
   C->>GW: instance:transfer<br/>POST /api/v1/instances/{instance}/transfer {node}
   %%> Request:
   %%> - `POST /api/v1/instances/{instance}/transfer` with `{node}`, and optional `Idempotency-Key` header
@@ -34,9 +36,9 @@ sequenceDiagram
   %%> - each node with an active `app-dev` role (`409 instance.node_not_app_dev`)
   %%> - `active` Instance with a container (`409 instance.lifecycle_conflict`), no lifecycle Operation (`409 instance.lifecycle_busy`), no copies when it is a default or a default a promotion replaced (`409 instance.default_has_copies`), not nested, whose inner volume an export does not carry (`409 instance.nested_fleet_transfer_unsupported`), and, if Conn is attached, a destination with a private IPv4 host (`422 validation.failed`) and a free Conn Server port there (`409 conn.port_unavailable`), which admission holds until the transfer settles
   %%> Production Instance:
-  %%> - single-node: no `worker_node` (`409 instance.transfer_split_unsupported`)
-  %%> - each node with an active `app-prod` role (`409 instance.host_unavailable`), and no production Instance of the same Project on the destination (`409 instance.production_exists`)
-  %%> - `active` with a `live` release (`409 instance.lifecycle_conflict`), and no deploy (running or queued), rollback, other lifecycle Operation, or Process or Schedule Operation on it (`409 instance.lifecycle_busy`)
+  %%> - split: the destination is not the `worker_node` (`409 instance.transfer_split_unsupported`), and the destination and the `worker_node` reach each other over the LAN or WireGuard (`409 deployment.peer_unreachable`)
+  %%> - each node, and a split Instance's `worker_node`, with an active `app-prod` role (`409 instance.host_unavailable`) and online (`409 instance.node_inactive`); neither the destination nor the `worker_node` being removed (`409 node.removing`); and no production Instance of the same Project on the destination (`409 instance.production_exists`)
+  %%> - `active` with a `live` release (`409 instance.lifecycle_conflict`), and no deploy (running or queued), rollback, environment change, other lifecycle Operation, or Process or Schedule Operation on it (`409 instance.lifecycle_busy`)
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422
   else admitted
@@ -142,6 +144,69 @@ sequenceDiagram
         %%> What it does:
         %%> - starts the source `live` release at its recorded `address` (`instance.address_changed` when it comes up with another), checks readiness as the import does, points the `upstream` back at it, then starts its running Processes, enables its Schedule timers, and sets `boot.autostart=true`
         S-->>GW: Receipt · ready
+        Note over GW: Operation failed<br/>Instance stays on source
+      else a step after cutover kept failing
+        Note over GW: Operation failed<br/>instance.transfer_incomplete · runs on destination · source stays stopped
+      else only cleanup failed
+        Note over GW: Operation failed<br/>instance.transfer_cleanup_failed · runs on destination
+      end
+    else production Instance (split web)
+      GW->>W: instance.release_read order (role: worker)<br/><op>.instance.release-read.worker-read
+      W-->>GW: Receipt · live · exposed_services
+      %%> The worker's `live` must be the recorded commit (`deployment.selection_invalid`).
+      GW->>W: incus.peer_client_identity order<br/><op>.incus.peer-client-identity.peer-identity
+      W-->>GW: Receipt · client certificate
+      GW->>D: incus.peer_trust_ensure order<br/><op>.incus.peer-trust-ensure.peer-trust
+      D-->>GW: Receipt · server certificate
+      %%> The destination trusts the worker, so the next deploy pushes its staged workspace volume there.
+      GW->>W: instance.split_worker_cutover order (quiesce_previous, transfer)<br/><op>.instance.split-worker-cutover.worker-quiesce
+      %%> What it does:
+      %%> - records the live worker's running work once for this transfer (a repeat keeps that record)
+      %%> - disables its Schedule timers, waits for running Schedule runs and queues their reports, and stops its Processes other than SSR and Nightwatch, which keep serving
+      W-->>GW: Receipt · previous_work
+      GW->>S: instance.transfer_export order (flavor: production, split_web)<br/><op>.instance.transfer-export.0
+      %%> What it does:
+      %%> - checks the web release (staging and workspace volumes, workspace and shared mounts, no Processes or Schedules of its own), then drains it as for a single-node release
+      %%> - exports the release container, `instance-{id}-shared`, the writable `workspace-{id}-<short sha>` volume, and the release state as one object of at most 16 GiB
+      S-->>GW: Receipt · sha256 · bytes
+      Note over GW: Copy the export<br/>check its metadata, size and digest · copy to orbit-in-{dest} · record the copy · then drop the source copy
+      GW->>W: instance.split_worker_cutover order (quiesce_previous, exposed_services)<br/><op>.instance.split-worker-cutover.worker-rebind
+      %%> What it does:
+      %%> - binds the worker's SSR and Nightwatch proxy devices to its address toward the destination with the same host ports, and points their LAN firewall rules at the destination only
+      W-->>GW: Receipt
+      GW->>D: instance.transfer_import order (flavor: production, split_web)<br/><op>.instance.transfer-import.0
+      %%> What it does:
+      %%> - imports the shared volume, then the workspace volume, then the release, and mounts both as on the source
+      %%> - writes the web `.env` and access rendered for the destination with the worker's SSR and Nightwatch endpoints, and installs only the web server: no Process units, no Schedule timers
+      %%> - checks readiness as a single-node import does, then points the `upstream` at the release
+      D-->>GW: Receipt · container · address · artifact
+      Note over GW: Cutover<br/>one transaction: Instance node · web container · release · web Processes · Routes to destination · record forward.cutover
+      %%> `worker_node`, worker Processes and Schedules stay on the worker. `old` is cleared for both halves, so a paired rollback finds none until the next deploy.
+      GW->>D: route.caddy_converge<br/><op>.route.caddy-converge.0 · publish on destination
+      D-->>GW: Receipt
+      GW->>S: route.caddy_converge<br/><op>.route.caddy-converge.1 · withdraw on source
+      S-->>GW: Receipt
+      GW->>W: instance.split_worker_cutover order (restore_quiesced)<br/><op>.instance.split-worker-cutover.worker-restore
+      %%> What it does:
+      %%> - restarts, once, the units the quiesce stopped that were enabled or running before it
+      W-->>GW: Receipt · restored_work
+      GW->>S: instance.destroy order (flavor: production)<br/><op>.instance.destroy.0 · retire source web release state
+      S-->>GW: Receipt
+      alt every step succeeded
+        Note over GW: Operation succeeded<br/>web on destination · worker unchanged
+      else a step before cutover failed
+        Note over GW: Nothing moved<br/>rollback steps recorded · a restart resumes the rollback
+        opt the import made a container or volume
+          GW->>D: instance.destroy order (flavor: production)
+        end
+        GW->>S: instance.transfer_restore order (flavor: production)<br/>restart the source web release
+        S-->>GW: Receipt · ready
+        opt the worker was quiesced
+          GW->>W: instance.split_worker_cutover order (restore_quiesced, exposed_services)<br/><op>.instance.split-worker-cutover.rollback-worker-restore
+          %%> What it does:
+          %%> - binds the worker's services to the source again, then restarts its stopped work once
+          W-->>GW: Receipt
+        end
         Note over GW: Operation failed<br/>Instance stays on source
       else a step after cutover kept failing
         Note over GW: Operation failed<br/>instance.transfer_incomplete · runs on destination · source stays stopped

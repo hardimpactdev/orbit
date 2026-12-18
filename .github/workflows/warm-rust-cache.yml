@@ -1,0 +1,224 @@
+name: Warm Linux Rust CI caches
+
+# Non-required, read-only background workflow that keeps GitHub Actions Rust 1.100 caches warm on
+# `refs/heads/main`. Because pushes to `main` normally skip check jobs via `merge_group` tree
+# proofs (`proved=true`), and `clean=true` pushes skip `Swatinem/rust-cache`, default-branch
+# caches would otherwise stay empty or stale after `Cargo.lock`, `Cargo.toml`, toolchain, or
+# workflow updates.
+#
+# Never blocks PRs, merge queue, or deploys; holds only `contents: read`; compiles `--no-run` only
+# when the exact cache key is missing, using the exact same env, toolchains, and `shared-key`s as
+# `ci.yml` and `conn-checks.yml`.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - "crates/*/Cargo.toml"
+      - rust-toolchain.toml
+      - contracts/Cargo.lock
+      - contracts/Cargo.toml
+      - "contracts/*/Cargo.toml"
+      - contracts/rust-toolchain.toml
+      - conn/Cargo.lock
+      - conn/Cargo.toml
+      - conn/rust-toolchain.toml
+      - conn/apps/server/Cargo.lock
+      - conn/apps/server/crates/conn-gateway-api/Cargo.lock
+      - conn/apps/server/rust-toolchain.toml
+      - .github/workflows/ci.yml
+      - .github/workflows/conn-checks.yml
+      - .github/workflows/warm-rust-cache.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-rust-cache-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  rust-dev:
+    name: Warm Rust tests cache (${{ matrix.shard }})
+    if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [gateway, agent, crates]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: nextest,mold
+      - name: Configure fast linker (mold)
+        run: |
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+      - id: cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: ci-dev-${{ matrix.shard }}-v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Warm shard test build
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          pkgs="$(python3 -c '
+          import json, os, subprocess
+          out = subprocess.check_output(["python3", "tools/ci-plan/plan.py", "all"], text=True)
+          shards = json.loads(next(l.split("=", 1)[1] for l in out.splitlines() if l.startswith("rust_shards=")))
+          target = os.environ["SHARD"]
+          s = next(x for x in shards if x["cache_key"] == target and x["save_cache"])
+          print(s["packages"])
+          ')"
+          read -ra packages <<< "$pkgs"
+          affected=()
+          for package in "${packages[@]}"; do affected+=(-p "$package"); done
+          cargo nextest run --locked "${affected[@]}" --no-run --profile ci
+
+  rust-nats:
+    name: Warm NATS cache (${{ matrix.shard }})
+    if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [core, bins]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: mold
+      - name: Configure fast linker (mold)
+        run: |
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+      - id: cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: ci-nats-${{ matrix.shard }}-v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Warm NATS test build
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          pkgs="$(python3 -c '
+          import json, os, subprocess
+          out = subprocess.check_output(["python3", "tools/ci-plan/plan.py", "all"], text=True)
+          shards = json.loads(next(l.split("=", 1)[1] for l in out.splitlines() if l.startswith("nats_shards=")))
+          target = os.environ["SHARD"]
+          s = next(x for x in shards if x["id"] == target)
+          print(s["packages"])
+          ')"
+          read -ra packages <<< "$pkgs"
+          affected=()
+          for package in "${packages[@]}"; do affected+=(-p "$package"); done
+          cargo test --locked "${affected[@]}" --no-run
+
+  rust-clippy:
+    name: Warm Rust clippy cache
+    if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          persist-credentials: false
+      - run: rustup show active-toolchain
+      - id: cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: ci-clippy-v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Warm clippy metadata
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          pkgs="$(python3 -c '
+          import subprocess
+          out = subprocess.check_output(["python3", "tools/ci-plan/plan.py", "all"], text=True)
+          print(next(l.split("=", 1)[1] for l in out.splitlines() if l.startswith("packages=")))
+          ')"
+          read -ra packages <<< "$pkgs"
+          affected=()
+          for package in "${packages[@]}"; do affected+=(-p "$package"); done
+          cargo clippy --locked "${affected[@]}" --all-targets
+
+  gateway-api:
+    name: Warm Gateway API cache
+    if: github.repository == 'hardimpactdev/orbit' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # Same as `conn-checks.yml` so Swatinem/rust-cache computes the identical env hash.
+      RUST_TOOLCHAIN: "1.99.1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          clean: true
+          persist-credentials: false
+      - name: Install the pinned toolchains
+        run: |
+          set -euo pipefail
+          for dir in . contracts conn conn/apps/server; do
+            channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$dir/rust-toolchain.toml")
+            if ! rustup toolchain list | grep -q "^${channel}-"; then
+              rustup toolchain install "$channel" --profile minimal --no-self-update
+            fi
+            (cd "$dir" && rustup show active-toolchain)
+          done
+      - name: Install mold
+        uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        with:
+          tool: mold
+      - name: Configure fast linker (mold)
+        run: |
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
+      - id: cache
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: |
+            . -> target
+            contracts -> target
+            conn -> target
+            conn/apps/server/crates/conn-gateway-api -> target
+          shared-key: conn-gateway-api-v2
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Warm Gateway API workspaces
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p orbit-gateway --no-run
+          (cd contracts && cargo build --locked -p orbit-gateway-openapi)
+          (cd conn && cargo test --locked -p conn-orbit --lib --no-run)
+          (cd conn/apps/server/crates/conn-gateway-api && cargo test --locked --no-run)

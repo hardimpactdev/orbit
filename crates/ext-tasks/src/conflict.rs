@@ -8,7 +8,7 @@
 //! task, pull request, pinned head and pinned base in `task_conflict_rounds`, with the Operation that started it and its
 //! implementer turn's client request ID, so a repeat, a restart and a recovery find the same round.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::response::Response;
 use chrono::Utc;
@@ -30,6 +30,14 @@ use crate::{
 };
 
 pub(crate) const KIND: &str = "tasks.resolve_conflicts";
+
+/// How long an event that found mergeability unknown waits before each check again: GitHub computes it in the
+/// background and may send no event when it is done.
+const RECHECK: [Duration; 3] = [
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
 
 /// What started a round.
 #[derive(Debug, Clone, Copy)]
@@ -268,6 +276,13 @@ fn held(message: &'static str) -> Refusal {
     refuse("tasks.repair_held", message)
 }
 
+fn unknown() -> Refusal {
+    refuse(
+        "tasks.mergeability_unknown",
+        "GitHub has not computed mergeability for the current target yet. Nothing started; call Resolve conflicts again, or a later relevant event checks again.",
+    )
+}
+
 pub(crate) fn github_unavailable() -> Refusal {
     Refusal::new(
         503,
@@ -373,8 +388,16 @@ struct Plan {
 }
 
 /// The checks for a new round, local ones first, then GitHub's answer. `number` is the pull request an event names.
-async fn admissible(host: &dyn Host, task: &Row, number: Option<u64>) -> HostResult<Plan> {
-    if task.mode.is_interactive() || tasks::status_of(task)? != TaskStatus::WaitingForReview {
+/// Answers the live pull request when GitHub has not computed its mergeability for the live target (see [`unknown`]).
+async fn admissible(
+    host: &dyn Host,
+    task: &Row,
+    number: Option<u64>,
+) -> HostResult<Result<Plan, LivePullRequest>> {
+    // An interactive task takes a round only once `task:finish` handed its candidate to delivery.
+    if tasks::status_of(task)? != TaskStatus::WaitingForReview
+        || workflow::interactive_editing(task).await?
+    {
         return Err(unavailable());
     }
     let view = workflow::conflict_view(task.id)
@@ -385,7 +408,7 @@ async fn admissible(host: &dyn Host, task: &Row, number: Option<u64>) -> HostRes
         .await?
         .filter(|pr| pr.commit == approved)
         .ok_or_else(unavailable)?;
-    if number.is_some_and(|number| number != publication.number) || view.interactive {
+    if number.is_some_and(|number| number != publication.number) {
         return Err(unavailable());
     }
     // Only a verified approving receipt makes the published commit the current approval.
@@ -431,15 +454,12 @@ async fn admissible(host: &dyn Host, task: &Row, number: Option<u64>) -> HostRes
         .mergeable
         .filter(|clean| !clean || live.base == live.base_tip)
     {
-        None => Err(refuse(
-            "tasks.mergeability_unknown",
-            "GitHub has not computed mergeability for the current target yet. Nothing started; call Resolve conflicts again, or a later relevant event checks again.",
-        )),
+        None => Ok(Err(live)),
         Some(true) => Err(refuse(
             "tasks.no_conflict",
             "GitHub reports that the pull request merges cleanly. Nothing started.",
         )),
-        Some(false) => Ok(Plan {
+        Some(false) => Ok(Ok(Plan {
             project: task.project_id,
             number: publication.number,
             round: MergeRound {
@@ -449,7 +469,7 @@ async fn admissible(host: &dyn Host, task: &Row, number: Option<u64>) -> HostRes
             },
             implementer,
             queued: live.queued,
-        }),
+        })),
     }
 }
 
@@ -755,41 +775,118 @@ pub(crate) async fn request(host: Arc<dyn Host>, id: i64) -> HostResult<Response
             republish(host, lock, &task, record, approved).await
         }
         Saved::None => {
-            let plan = admissible(&*host, &task, None).await?;
+            let plan = admissible(&*host, &task, None)
+                .await?
+                .map_err(|_| unknown())?;
             start(host, lock, id, plan, Source::Request).await
         }
     }
 }
 
-/// A signed GitHub event that names, or may concern, the task's pull request `number`. Refusals change nothing.
+/// A signed GitHub event that names, or may concern, the task's pull request `number`. Refusals change nothing. An
+/// unknown mergeability is checked again in the background after each of [`RECHECK`], without the task lock.
 pub(crate) async fn event(host: Arc<dyn Host>, id: i64, number: u64) -> HostResult<ConflictCheck> {
+    rechecked(host, id, number, &RECHECK)
+        .await
+        .map(|(check, _)| check)
+}
+
+/// [`event`] with its re-check delays, and the background re-check it started, which answers how many checks ran.
+pub(crate) async fn rechecked(
+    host: Arc<dyn Host>,
+    id: i64,
+    number: u64,
+    delays: &'static [Duration],
+) -> HostResult<(ConflictCheck, Option<tokio::task::JoinHandle<usize>>)> {
+    // `check` lets go of the task lock before it answers.
+    Ok(match check(Arc::clone(&host), id, number).await? {
+        Ok(check) => (check, None),
+        Err(live) => {
+            let recheck = laravel::task::spawn(recheck(host, id, number, delays, live));
+            (ConflictCheck::None, Some(recheck))
+        }
+    })
+}
+
+/// Checks the event again after each delay, each time under the task lock and without running CI, and stops at the
+/// first answer that is not an unknown mergeability. One that stays unknown is logged for investigation.
+async fn recheck(
+    host: Arc<dyn Host>,
+    id: i64,
+    number: u64,
+    delays: &[Duration],
+    mut live: LivePullRequest,
+) -> usize {
+    for (attempt, delay) in (2..).zip(delays) {
+        tokio::time::sleep(*delay).await;
+        match check(Arc::clone(&host), id, number).await {
+            Ok(Err(unknown)) => live = unknown,
+            Ok(Ok(_)) => return attempt,
+            Err(error) => {
+                tracing::warn!(
+                    task = id,
+                    pr = number,
+                    code = error.code,
+                    "Could not check the task's pull request again"
+                );
+                return attempt;
+            }
+        }
+    }
+    let attempts = delays.len() + 1;
+    // Unknown is either no answer yet, or a clean answer computed against a base that is no longer the target's tip.
+    let reason = if live.mergeable.is_none() {
+        "not_computed"
+    } else {
+        "stale_base"
+    };
+    tracing::warn!(
+        task = id,
+        pr = number,
+        head = live.head.as_str(),
+        base = live.base.as_str(),
+        base_tip = live.base_tip.as_str(),
+        attempts,
+        reason,
+        "GitHub's mergeability for the task pull request stayed unknown; investigate"
+    );
+    attempts
+}
+
+/// One check of [`event`] under the task lock. Answers the live pull request when its mergeability is unknown.
+async fn check(
+    host: Arc<dyn Host>,
+    id: i64,
+    number: u64,
+) -> HostResult<Result<ConflictCheck, LivePullRequest>> {
     let lock = host.lock(SLUG, &id.to_string()).await?;
     if !host.extension_enabled(SLUG).await? {
-        return Ok(ConflictCheck::None);
+        return Ok(Ok(ConflictCheck::None));
     }
     let Ok(task) = tasks::find(id).await else {
-        return Ok(ConflictCheck::None);
+        return Ok(Ok(ConflictCheck::None));
     };
     if task.parent_id.is_some() {
-        return Ok(ConflictCheck::None);
+        return Ok(Ok(ConflictCheck::None));
     }
     let saved = saved(&task).await?;
     if let Some(record) = saved.record() {
         // A running round, or one that waits for an explicit recovery: the event changes nothing.
-        return Ok(if record.pull_request == number {
+        return Ok(Ok(if record.pull_request == number {
             ConflictCheck::Repairing
         } else {
             ConflictCheck::None
-        });
+        }));
     }
     let plan = match admissible(&*host, &task, Some(number)).await {
-        Ok(plan) => plan,
-        Err(refusal) if silent(&refusal) => return Ok(ConflictCheck::None),
+        Ok(Ok(plan)) => plan,
+        Ok(Err(live)) => return Ok(Err(live)),
+        Err(refusal) if silent(&refusal) => return Ok(Ok(ConflictCheck::None)),
         Err(error) => return Err(error),
     };
-    match start(host, lock, id, plan, Source::Event).await {
-        Ok(_) => Ok(ConflictCheck::Started),
-        Err(refusal) if silent(&refusal) => Ok(ConflictCheck::None),
-        Err(error) => Err(error),
-    }
+    Ok(Ok(match start(host, lock, id, plan, Source::Event).await {
+        Ok(_) => ConflictCheck::Started,
+        Err(refusal) if silent(&refusal) => ConflictCheck::None,
+        Err(error) => return Err(error),
+    }))
 }
