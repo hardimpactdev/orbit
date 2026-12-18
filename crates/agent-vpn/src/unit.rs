@@ -129,16 +129,32 @@ pub fn matches(host: &Host) -> bool {
         )
 }
 
-/// Disables and stops the boot unit and the legacy one, and deletes the unit file. Used when the interface goes away
-/// for good.
-pub fn remove(host: &Host) {
+/// Disables and stops the boot unit and the legacy one, keeping the unit file. Answers whether one was enabled or
+/// running.
+pub fn stop(host: &Host) -> bool {
+    let mut stopped = false;
     for service in [host.service(), host.legacy_service()] {
         if host.succeeds("systemctl", &["is-enabled", "--quiet", &service])
             || host.succeeds("systemctl", &["is-active", "--quiet", &service])
         {
             host.succeeds("systemctl", &["disable", "--now", &service]);
+            stopped = true;
         }
     }
+    stopped
+}
+
+/// Whether the boot unit is enabled or running.
+pub fn running(host: &Host) -> bool {
+    let service = host.service();
+    host.succeeds("systemctl", &["is-enabled", "--quiet", &service])
+        || host.succeeds("systemctl", &["is-active", "--quiet", &service])
+}
+
+/// Disables and stops the boot unit and the legacy one, and deletes the unit file. Used when the interface goes away
+/// for good.
+pub fn remove(host: &Host) {
+    stop(host);
     if path(host).exists() {
         let _ = host::remove(&path(host));
         host.succeeds("systemctl", &["daemon-reload"]);

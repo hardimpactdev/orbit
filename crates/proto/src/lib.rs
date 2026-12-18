@@ -614,6 +614,26 @@ pub mod action {
     /// null}`. A node's own tunnel to the hub and its split DNS, as a phase of node converge. Makes a new key pair when
     /// the private key is missing and answers only the public key.
     pub const NODE_WIREGUARD_CONVERGE: &str = "node.wireguard_converge";
+    /// Params [`super::hub_switch::HubSwitchPrepare`]. Persists an operation-bound staged switch of the node's hub
+    /// endpoints with everything a local switch and rollback need, rendered while the old control channel answers:
+    /// the prior endpoints and, when the tunnel moves, both WireGuard interface files. Changes no endpoint; with
+    /// `wireguard_hub` it stages the destination hub passively. Answers the phase and the node's WireGuard public key.
+    pub const HUB_SWITCH_PREPARE: &str = "hub_switch.prepare";
+    /// Params [`super::hub_switch::HubSwitchStep`]. Switches to the prepared destination while it is authorized:
+    /// persists the switch, then applies the NATS broker, the WireGuard interface, forwarding and the firewall.
+    pub const HUB_SWITCH_EXECUTE: &str = "hub_switch.execute";
+    /// Params [`super::hub_switch::HubSwitchStep`]. Confirms a switched step before its deadline; it never rolls
+    /// back afterwards.
+    pub const HUB_SWITCH_CONFIRM: &str = "hub_switch.confirm";
+    /// Params [`super::hub_switch::HubSwitchStep`]. Rolls an unconfirmed step back to the prior endpoints locally.
+    pub const HUB_SWITCH_ROLLBACK: &str = "hub_switch.rollback";
+    /// Params [`super::hub_switch::HubRetirement`]. On the former hub: marks the hub fenced first, then stops its boot
+    /// unit and deletes its interface, so no peer reaches its listener and no rollback, boot or `vpn.converge` brings
+    /// it back. Its files and its private DNS stay.
+    pub const VPN_HUB_FENCE: &str = "vpn.hub_fence";
+    /// Params [`super::hub_switch::HubRetirement`]. On the fenced former hub: deletes the hub interface, file,
+    /// forwarding and boot unit, verified gone, and leaves the private DNS zone and its server as they are.
+    pub const VPN_HUB_RETIRE: &str = "vpn.hub_retire";
     /// Params `{"pool"?, "size"}` ([`super::storage::PoolExpandRequest`]). Expands an Incus-managed
     /// file-backed Btrfs storage pool online and returns [`super::storage::PoolExpandResult`].
     pub const NODE_POOL_EXPAND: &str = "node.pool_expand";
@@ -753,6 +773,12 @@ pub mod action {
         TOOL_MANAGER_LIST,
         VPN_CONVERGE,
         NODE_WIREGUARD_CONVERGE,
+        HUB_SWITCH_PREPARE,
+        HUB_SWITCH_EXECUTE,
+        HUB_SWITCH_CONFIRM,
+        HUB_SWITCH_ROLLBACK,
+        VPN_HUB_FENCE,
+        VPN_HUB_RETIRE,
         NODE_POOL_EXPAND,
         INCUS_PEER_CLIENT_IDENTITY,
         INCUS_PEER_TRUST_ENSURE,

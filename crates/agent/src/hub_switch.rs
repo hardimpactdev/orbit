@@ -11,19 +11,27 @@
 //! On start, an active switch decides the NATS URL ([`startup`]); with none, `ORBIT_NATS_URL` stays in effect.
 //! Confirmation hands the destination over to the bootstrap configuration, which the relocation playbook rewrites
 //! before it confirms.
+//!
+//! A switch that moves the WireGuard tunnel ([`HubTarget`]) renders both interface files at prepare, while the old
+//! control channel answers, and persists them with the switch ([`WireGuardPlan`]) before the interface changes. The
+//! switch, the startup recovery, the broker-unreachable rollback and the deadline rollback then all apply one of those
+//! files locally, with forwarding and the firewall, and need no broker. A rollback never brings back a hub the
+//! relocation has fenced.
 
-// The Hub's prepare, switch and confirm orders arrive with the relocation playbooks (3J, 3J-4); until then only the
-// startup recovery and the deadline watch run in the daemon.
+// Some accessors serve only the tests.
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
+use orbit_agent_vpn::handoff;
 use orbit_proto::hub_switch::{
     HubEndpoints, HubSwitchError, HubSwitchPhase, HubSwitchPrepare, HubSwitchState, HubSwitchStep,
-    RollbackReason,
+    RollbackReason, WireGuardPlan,
 };
+
+use crate::executor::{firewall, roles};
 
 /// The state file's name in the agent's state folder.
 pub const STATE_FILE: &str = "hub-switch.json";
@@ -79,27 +87,133 @@ impl Store {
     }
 }
 
+/// Which side of a switch is put in effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Destination,
+    Prior,
+}
+
 /// Where endpoint settings are applied. Applying sets the endpoints to the given values, so applying the same ones
 /// again changes nothing; it must leave every other setting alone.
 pub trait Endpoints {
-    /// Puts `target` in effect.
+    /// Renders, without changing anything, the local WireGuard plan of a switch that moves the tunnel. Runs at
+    /// prepare, while the old control channel answers.
+    ///
+    /// # Errors
+    ///
+    /// The node's interface cannot be read or the destination cannot be rendered.
+    fn stage(&mut self, prepare: &HubSwitchPrepare) -> anyhow::Result<Option<WireGuardPlan>>;
+
+    /// Puts `side` in effect: `endpoints` and, when the switch moves the tunnel, that side of `wireguard`.
     ///
     /// # Errors
     ///
     /// The endpoints could not be applied.
-    fn apply(&mut self, target: &HubEndpoints) -> anyhow::Result<()>;
+    fn apply(
+        &mut self,
+        side: Side,
+        endpoints: &HubEndpoints,
+        wireguard: Option<&WireGuardPlan>,
+    ) -> anyhow::Result<()>;
 }
 
-/// The daemon's endpoints at start: the NATS URL it connects to. The VPN hub fields travel with the switch; moving
-/// the WireGuard peer belongs to the VPN relocation playbook.
-#[derive(Debug, Default)]
-pub struct BrokerTarget {
+/// Projects the firewall after the WireGuard listener changed.
+type FirewallSync = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// The node's real endpoints: the NATS URL the daemon connects to, and its WireGuard interface with forwarding and
+/// the firewall's listener rule.
+pub struct HubTarget {
+    /// The broker put in effect last; the daemon connects to it at its next start.
     pub nats_url: Option<String>,
+    host: orbit_agent_vpn::Host,
+    firewall: FirewallSync,
 }
 
-impl Endpoints for BrokerTarget {
-    fn apply(&mut self, target: &HubEndpoints) -> anyhow::Result<()> {
-        self.nats_url = Some(target.nats_url.clone());
+impl HubTarget {
+    /// Over `host`, syncing the firewall with `firewall` after each interface change.
+    pub fn new(
+        host: orbit_agent_vpn::Host,
+        firewall: impl Fn() -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            nats_url: None,
+            host,
+            firewall: Box::new(firewall),
+        }
+    }
+
+    /// The node's own interface and firewall.
+    pub fn system(roles: &roles::Settings) -> Self {
+        let host = orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix);
+        let roles = roles.clone();
+        Self::new(host, move || firewall::sync(&roles, None))
+    }
+
+    pub fn host(&self) -> &orbit_agent_vpn::Host {
+        &self.host
+    }
+}
+
+impl Endpoints for HubTarget {
+    fn stage(&mut self, prepare: &HubSwitchPrepare) -> anyhow::Result<Option<WireGuardPlan>> {
+        if !prepare.moves_wireguard() {
+            return Ok(None);
+        }
+        let prior = handoff::snapshot(&self.host).map_err(anyhow::Error::msg)?;
+        let destination = match (&prepare.wireguard_hub, &prepare.destination) {
+            (Some(hub), _) => handoff::render_hub(&self.host, hub).map(|(file, _)| file),
+            (
+                None,
+                HubEndpoints {
+                    vpn_hub_endpoint: Some(endpoint),
+                    vpn_hub_public_key: Some(key),
+                    ..
+                },
+            ) => handoff::render_peer_switch(&self.host, &prior, endpoint, key),
+            (None, _) => Err("wireguard.switch_invalid: no hub to switch to".into()),
+        }
+        .map_err(anyhow::Error::msg)?;
+        Ok(Some(WireGuardPlan {
+            interface: self.host.interface.clone(),
+            prior,
+            destination,
+        }))
+    }
+
+    fn apply(
+        &mut self,
+        side: Side,
+        endpoints: &HubEndpoints,
+        wireguard: Option<&WireGuardPlan>,
+    ) -> anyhow::Result<()> {
+        if let Some(plan) = wireguard {
+            anyhow::ensure!(
+                plan.interface == self.host.interface,
+                "the hub switch was planned for interface {}, not {}",
+                plan.interface,
+                self.host.interface
+            );
+            let file = match side {
+                Side::Destination => &plan.destination,
+                Side::Prior => &plan.prior,
+            };
+            if side == Side::Prior && handoff::is_hub(file) && handoff::is_fenced(&self.host) {
+                // The relocation fenced this hub: a rollback must never bring its listener back.
+                tracing::warn!(
+                    interface = %plan.interface,
+                    "the former hub is fenced; the rollback leaves its WireGuard interface down"
+                );
+            } else {
+                handoff::apply_switch(&self.host, file)
+                    .map_err(anyhow::Error::msg)
+                    .context("apply the WireGuard interface")?;
+                (self.firewall)()
+                    .map_err(anyhow::Error::msg)
+                    .context("sync the firewall with the WireGuard listener")?;
+            }
+        }
+        self.nats_url = Some(endpoints.nats_url.clone());
         Ok(())
     }
 }
@@ -164,7 +278,18 @@ impl<E: Endpoints> Stager<E> {
         }
         prepare.validate(now)?;
         current.validate()?;
-        let state = HubSwitchState::new(prepare, current.clone(), now);
+        // The whole local plan, rendered while the old control channel answers, is persisted in one write before
+        // any endpoint or interface changes.
+        let wireguard = self
+            .endpoints
+            .stage(&prepare)
+            .context("stage the WireGuard switch")?;
+        anyhow::ensure!(
+            wireguard.is_some() == prepare.moves_wireguard(),
+            "the hub switch's WireGuard plan does not match its prepare"
+        );
+        let mut state = HubSwitchState::new(prepare, current.clone(), now);
+        state.wireguard = wireguard;
         self.store.save(&state)?;
         Ok(Outcome::of(&state, false))
     }
@@ -191,8 +316,11 @@ impl<E: Endpoints> Stager<E> {
         state.observe(now);
         state.phase = HubSwitchPhase::Switched;
         self.store.save(&state)?;
-        if let Err(err) = self.endpoints.apply(&state.prepare.destination) {
-            tracing::warn!(%err, "apply the hub switch destination; rolling back");
+        if let Err(err) = apply(&mut self.endpoints, &state, Side::Destination) {
+            tracing::warn!(
+                err = format!("{err:#}"),
+                "apply the hub switch destination; rolling back"
+            );
             self.roll_back(state, RollbackReason::ApplyFailed)?;
             return Err(err.context("apply the hub switch destination"));
         }
@@ -288,9 +416,12 @@ impl<E: Endpoints> Stager<E> {
             return Ok(None);
         };
         if state.phase == HubSwitchPhase::Switched
-            && let Err(err) = self.endpoints.apply(&state.prepare.destination)
+            && let Err(err) = apply(&mut self.endpoints, &state, Side::Destination)
         {
-            tracing::warn!(%err, "apply the hub switch destination again; rolling back");
+            tracing::warn!(
+                err = format!("{err:#}"),
+                "apply the hub switch destination again; rolling back"
+            );
             self.roll_back(state, RollbackReason::ApplyFailed)?;
             return self.store.load();
         }
@@ -321,12 +452,24 @@ impl<E: Endpoints> Stager<E> {
         );
         // A switch that never left the prior endpoints has nothing to undo.
         if switched {
-            self.endpoints
-                .apply(&state.prior)
+            apply(&mut self.endpoints, &state, Side::Prior)
                 .context("apply the prior hub endpoints")?;
         }
         Ok(Outcome::of(&state, false))
     }
+}
+
+/// Puts one side of `state` in effect.
+fn apply<E: Endpoints>(
+    endpoints: &mut E,
+    state: &HubSwitchState,
+    side: Side,
+) -> anyhow::Result<()> {
+    let target = match side {
+        Side::Destination => &state.prepare.destination,
+        Side::Prior => &state.prior,
+    };
+    endpoints.apply(side, target, state.wireguard.as_ref())
 }
 
 fn rolled_back(state: &HubSwitchState) -> HubSwitchError {
@@ -349,13 +492,19 @@ pub struct Startup {
     pub active: Option<HubSwitchState>,
 }
 
-/// Settles the persisted switch in `store` at `now` and picks the NATS URL, with `bootstrap` as `ORBIT_NATS_URL`.
+/// Settles the persisted switch in `store` at `now` over `target` and picks the NATS URL, with `bootstrap` as
+/// `ORBIT_NATS_URL`.
 ///
 /// # Errors
 ///
-/// The state file is unreadable or inconsistent, or persisting failed.
-pub fn startup(store: &Store, bootstrap: &str, now: DateTime<Utc>) -> anyhow::Result<Startup> {
-    let mut stager = Stager::new(store.clone(), BrokerTarget::default());
+/// The state file is unreadable or inconsistent, or persisting or applying failed.
+pub fn startup<E: Endpoints>(
+    store: &Store,
+    target: E,
+    bootstrap: &str,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Startup> {
+    let mut stager = Stager::new(store.clone(), target);
     let state = stager.recover(now)?;
     let nats_url = effective_nats_url(bootstrap, state.as_ref()).to_owned();
     Ok(Startup {
@@ -368,8 +517,12 @@ pub fn startup(store: &Store, bootstrap: &str, now: DateTime<Utc>) -> anyhow::Re
 /// active while the daemon runs is enforced too. Ends with an error only when a switch rolled back, so the daemon
 /// restarts on the prior endpoints. An unreadable or inconsistent state file is logged and checked again on the next
 /// period, as at start: it never ends the watch, which would take the node off the order channel.
-pub async fn watch(store: Store, period: std::time::Duration) -> anyhow::Result<()> {
-    let mut stager = Stager::new(store, BrokerTarget::default());
+pub async fn watch<E: Endpoints>(
+    store: Store,
+    target: E,
+    period: std::time::Duration,
+) -> anyhow::Result<()> {
+    let mut stager = Stager::new(store, target);
     let mut last_error = None;
     let mut report = |result: anyhow::Result<()>| match result {
         Ok(()) => last_error = None,
@@ -440,6 +593,7 @@ mod tests {
                 vpn_hub_public_key: Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into()),
             },
             deadline: at(300),
+            wireguard_hub: None,
         }
     }
 
@@ -489,8 +643,30 @@ mod tests {
     }
 
     impl Endpoints for Synthetic {
-        fn apply(&mut self, target: &HubEndpoints) -> anyhow::Result<()> {
+        fn stage(&mut self, prepare: &HubSwitchPrepare) -> anyhow::Result<Option<WireGuardPlan>> {
+            use orbit_proto::hub_switch::WireGuardConfig;
+            let file = |config: Option<String>| WireGuardConfig {
+                config,
+                forwarding: false,
+            };
+            Ok(prepare.moves_wireguard().then(|| WireGuardPlan {
+                interface: "orbit".into(),
+                prior: file(self.settings().get("wireguard").cloned()),
+                destination: file(Some("destination tunnel".into())),
+            }))
+        }
+
+        fn apply(
+            &mut self,
+            side: Side,
+            target: &HubEndpoints,
+            wireguard: Option<&WireGuardPlan>,
+        ) -> anyhow::Result<()> {
             anyhow::ensure!(!self.fail, "synthetic apply failure");
+            let tunnel = wireguard.and_then(|plan| match side {
+                Side::Destination => plan.destination.config.clone(),
+                Side::Prior => plan.prior.config.clone(),
+            });
             let mut settings = self.settings();
             let mut put = |key: &str, value: Option<&String>| {
                 let before = settings.get(key).cloned();
@@ -504,6 +680,7 @@ mod tests {
                 put("nats_url", Some(&target.nats_url)),
                 put("vpn_hub_endpoint", target.vpn_hub_endpoint.as_ref()),
                 put("vpn_hub_public_key", target.vpn_hub_public_key.as_ref()),
+                put("wireguard", tunnel.as_ref()),
             ]
             .contains(&true);
             if changed {
@@ -536,6 +713,10 @@ mod tests {
         /// A fresh process: a new stager over the same files, as after a crash or restart.
         fn stager(&self) -> Stager<Synthetic> {
             Stager::new(self.store.clone(), Synthetic::open(self.settings.clone()))
+        }
+
+        fn synthetic(&self) -> Synthetic {
+            Synthetic::open(self.settings.clone())
         }
 
         fn phase(&self) -> Option<HubSwitchPhase> {
@@ -834,7 +1015,7 @@ mod tests {
     fn hub_switch_nats_url_precedence_across_restart() {
         let fx = Fixture::new();
         // No switch: ORBIT_NATS_URL decides, and nothing is written.
-        let start = startup(&fx.store, PRIOR, at(0)).unwrap();
+        let start = startup(&fx.store, fx.synthetic(), PRIOR, at(0)).unwrap();
         assert_eq!(
             (start.nats_url.as_str(), start.active.is_none()),
             (PRIOR, true)
@@ -843,23 +1024,23 @@ mod tests {
 
         let mut stager = fx.stager();
         stager.prepare(prepare(), &prior(), at(0)).unwrap();
-        let start = startup(&fx.store, PRIOR, at(5)).unwrap();
+        let start = startup(&fx.store, fx.synthetic(), PRIOR, at(5)).unwrap();
         assert_eq!(start.nats_url, PRIOR, "a prepared switch has not moved yet");
         stager.switch(&step(), at(10)).unwrap();
         // An active switch wins over the bootstrap URL at every restart while it is authorized.
         for now in [20, 100, 299] {
-            let start = startup(&fx.store, PRIOR, at(now)).unwrap();
+            let start = startup(&fx.store, fx.synthetic(), PRIOR, at(now)).unwrap();
             assert_eq!(start.nats_url, DEST);
             assert!(start.active.is_some());
         }
         // Past the deadline, a restart rolls back and ORBIT_NATS_URL decides again.
-        let start = startup(&fx.store, PRIOR, at(300)).unwrap();
+        let start = startup(&fx.store, fx.synthetic(), PRIOR, at(300)).unwrap();
         assert_eq!(
             (start.nats_url.as_str(), start.active.is_none()),
             (PRIOR, true)
         );
         assert_eq!(fx.phase(), Some(HubSwitchPhase::RolledBack));
-        let start = startup(&fx.store, PRIOR, at(10_000)).unwrap();
+        let start = startup(&fx.store, fx.synthetic(), PRIOR, at(10_000)).unwrap();
         assert_eq!(start.nats_url, PRIOR);
 
         // After confirmation the switch is no longer active: the bootstrap URL, rewritten by the playbook, decides.
@@ -868,7 +1049,7 @@ mod tests {
         stager.prepare(prepare(), &prior(), at(0)).unwrap();
         stager.switch(&step(), at(10)).unwrap();
         stager.confirm(&step(), at(20)).unwrap();
-        let start = startup(&fx.store, DEST, at(30)).unwrap();
+        let start = startup(&fx.store, fx.synthetic(), DEST, at(30)).unwrap();
         assert_eq!(
             (start.nats_url.as_str(), start.active.is_none()),
             (DEST, true)
@@ -925,7 +1106,12 @@ mod tests {
             Some(RollbackReason::BrokerUnreachable)
         );
         assert_eq!(stager.broker_unreachable().unwrap(), None);
-        assert_eq!(startup(&fx.store, PRIOR, at(20)).unwrap().nats_url, PRIOR);
+        assert_eq!(
+            startup(&fx.store, fx.synthetic(), PRIOR, at(20))
+                .unwrap()
+                .nats_url,
+            PRIOR
+        );
         assert_one_effective(&fx, PRIOR);
     }
 
@@ -955,13 +1141,17 @@ mod tests {
         assert_eq!(mode & 0o777, 0o600);
         std::fs::write(fx.store.path(), b"{").unwrap();
         assert!(fx.store.load().is_err());
-        assert!(startup(&fx.store, PRIOR, at(1)).is_err());
+        assert!(startup(&fx.store, fx.synthetic(), PRIOR, at(1)).is_err());
     }
 
     #[tokio::test(start_paused = true)]
     async fn hub_switch_watch_waits_while_idle() {
         let fx = Fixture::new();
-        let watch = watch(fx.store.clone(), std::time::Duration::from_secs(1));
+        let watch = watch(
+            fx.store.clone(),
+            fx.synthetic(),
+            std::time::Duration::from_secs(1),
+        );
         assert!(
             tokio::time::timeout(std::time::Duration::from_secs(60), watch)
                 .await
@@ -974,8 +1164,12 @@ mod tests {
         let fx = Fixture::new();
         for content in [&b"{"[..], br#"{"version": 2}"#] {
             std::fs::write(fx.store.path(), content).unwrap();
-            assert!(startup(&fx.store, PRIOR, at(0)).is_err());
-            let watch = watch(fx.store.clone(), std::time::Duration::from_secs(1));
+            assert!(startup(&fx.store, fx.synthetic(), PRIOR, at(0)).is_err());
+            let watch = watch(
+                fx.store.clone(),
+                fx.synthetic(),
+                std::time::Duration::from_secs(1),
+            );
             assert!(
                 tokio::time::timeout(std::time::Duration::from_secs(60), watch)
                     .await
@@ -990,6 +1184,7 @@ mod tests {
         let fx = Fixture::new();
         let watch = tokio::spawn(watch(
             fx.store.clone(),
+            fx.synthetic(),
             std::time::Duration::from_millis(50),
         ));
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1007,5 +1202,324 @@ mod tests {
             .unwrap();
         assert!(ended.unwrap_err().to_string().contains("rolled back"));
         assert_eq!(fx.phase(), Some(HubSwitchPhase::RolledBack));
+    }
+
+    /// The real target over the WireGuard sandbox (in-memory kernel, stub tools) and the netlink firewall over an
+    /// in-memory table that reads the sandbox's interface file for its listener rule.
+    mod wireguard {
+        use std::sync::{Arc, Mutex};
+
+        use orbit_agent_vpn::fixture::{Fixture, other_public, public};
+        use orbit_firewall::nft::Expr;
+        use orbit_proto::firewall::PolicyMode;
+        use orbit_proto::hub_switch::{WireGuardHubPeer, WireGuardHubPlan};
+        use serde_json::json;
+
+        use super::*;
+        use crate::executor::firewall::tests::TestKernel;
+
+        const OLD_HUB: &str = "HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHA=";
+        const NEW_HUB_ENDPOINT: &str = "203.0.113.9:51820";
+
+        struct Node {
+            vpn: Fixture,
+            _dir: tempfile::TempDir,
+            store: Store,
+            roles: roles::Settings,
+            firewall: Arc<Mutex<TestKernel>>,
+            syncs: Arc<Mutex<usize>>,
+        }
+
+        impl Node {
+            fn new() -> Self {
+                let vpn = Fixture::new("orbit");
+                let dir = tempfile::tempdir().unwrap();
+                let mut roles = roles::tests::settings("orbit");
+                roles.state = dir.path().to_str().unwrap().into();
+                let firewall = TestKernel::with_wireguard_config(vpn.host.config());
+                firewall
+                    .restore(&roles, || Ok(PolicyMode::Enforce))
+                    .unwrap();
+                Self {
+                    store: Store::in_state_dir(dir.path()),
+                    vpn,
+                    _dir: dir,
+                    roles,
+                    firewall: Arc::new(Mutex::new(firewall)),
+                    syncs: Arc::default(),
+                }
+            }
+
+            /// A node on the old hub, as `node.wireguard_converge` left it.
+            fn peer() -> Self {
+                let node = Self::new();
+                let params = json!({
+                    "address": "10.6.0.5/24",
+                    "hub": {"public_key": OLD_HUB, "endpoint": "198.51.100.1:51820", "allowed_ips": "10.6.0.0/24"},
+                    "dns": null,
+                });
+                let input = orbit_agent_vpn::parse_peer(&params).unwrap();
+                orbit_agent_vpn::converge_peer(&node.vpn.host, &input, &params).unwrap();
+                node
+            }
+
+            /// The old hub, as `vpn.converge` left it.
+            fn hub() -> Self {
+                let node = Self::new();
+                let input = orbit_agent_vpn::HubInput::parse(&json!({
+                    "address": "10.6.0.1/24", "listen_port": 51820,
+                    "peers": [{"name": "beast", "public_key": "EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEA=", "address": "10.6.0.5"}],
+                    "dns": {}, "transport_ports": {"nats": 4222, "agent_nats": 4223, "wireguard": 51820},
+                }))
+                .unwrap();
+                orbit_agent_vpn::converge_hub(&node.vpn.host, &input, |_| Ok(())).unwrap();
+                node.firewall
+                    .lock()
+                    .unwrap()
+                    .configure(&node.roles, None)
+                    .unwrap();
+                node
+            }
+
+            /// The target a fresh process builds, as at each of the daemon's three call sites.
+            fn target(&self) -> HubTarget {
+                let (roles, firewall, syncs) = (
+                    self.roles.clone(),
+                    self.firewall.clone(),
+                    self.syncs.clone(),
+                );
+                HubTarget::new(self.vpn.host.clone(), move || {
+                    *syncs.lock().unwrap() += 1;
+                    firewall.lock().unwrap().configure(&roles, None)
+                })
+            }
+
+            fn stager(&self) -> Stager<HubTarget> {
+                Stager::new(self.store.clone(), self.target())
+            }
+
+            fn syncs(&self) -> usize {
+                *self.syncs.lock().unwrap()
+            }
+
+            fn config(&self) -> String {
+                std::fs::read_to_string(self.vpn.host.config()).unwrap()
+            }
+
+            fn hub_keys(&self) -> Vec<String> {
+                self.vpn
+                    .live_peers()
+                    .into_iter()
+                    .map(|(key, _)| key)
+                    .collect()
+            }
+
+            /// Whether the firewall accepts the WireGuard listener on `port`.
+            fn listener_open(&self, port: u16) -> bool {
+                self.firewall.lock().unwrap().ruleset().rules.iter().any(|rule| {
+                    rule.chain == "input"
+                        && rule.comment == "floor:wireguard"
+                        && rule.exprs.iter().any(
+                            |expr| matches!(expr, Expr::Cmp { data, .. } if data == &port.to_be_bytes()),
+                        )
+                })
+            }
+        }
+
+        /// A VPN-only relocation: the broker stays, the tunnel moves to the new hub.
+        fn peer_move() -> HubSwitchPrepare {
+            HubSwitchPrepare {
+                destination: HubEndpoints {
+                    nats_url: PRIOR.into(),
+                    vpn_hub_endpoint: Some(NEW_HUB_ENDPOINT.into()),
+                    vpn_hub_public_key: Some(other_public()),
+                },
+                ..prepare()
+            }
+        }
+
+        #[test]
+        fn hub_switch_real_target_moves_the_tunnel_and_keeps_the_broker() {
+            let node = Node::peer();
+            let before = node.config();
+            let mut stager = node.stager();
+            stager.prepare(peer_move(), &prior(), at(0)).unwrap();
+            // The whole plan is persisted; the interface has not moved.
+            let state = node.store.load().unwrap().unwrap();
+            let plan = state.wireguard.as_ref().unwrap();
+            assert_eq!(plan.prior.config.as_deref(), Some(before.as_str()));
+            assert!(
+                plan.destination
+                    .config
+                    .as_deref()
+                    .unwrap()
+                    .contains(&format!("Endpoint = {NEW_HUB_ENDPOINT}\n"))
+            );
+            assert_eq!(node.hub_keys(), vec![OLD_HUB.to_owned()]);
+            assert_eq!(node.syncs(), 0);
+
+            stager.switch(&step(), at(10)).unwrap();
+            assert_eq!(node.hub_keys(), vec![other_public()]);
+            assert_eq!(node.vpn.kernel.addresses_of("orbit"), vec!["10.6.0.5/24"]);
+            assert_eq!(node.syncs(), 1, "the firewall follows the interface");
+            assert_eq!(stager.endpoints().nats_url.as_deref(), Some(PRIOR));
+            stager.confirm(&step(), at(20)).unwrap();
+            assert_eq!(stager.enforce(at(1000)).unwrap(), None);
+            assert_eq!(node.hub_keys(), vec![other_public()]);
+            let start = startup(&node.store, node.target(), PRIOR, at(1001)).unwrap();
+            assert_eq!(start.nats_url, PRIOR, "the broker never moved");
+        }
+
+        #[test]
+        fn hub_switch_real_target_rolls_back_offline_from_its_own_file() {
+            let node = Node::peer();
+            let before = node.config();
+            node.stager().prepare(peer_move(), &prior(), at(0)).unwrap();
+            node.stager().switch(&step(), at(10)).unwrap();
+            // From here on nothing resolves and no broker answers: the rollback runs from the persisted plan alone.
+            let offline = orbit_agent_vpn::Host {
+                resolver: Arc::new(|endpoint: &str| {
+                    endpoint
+                        .parse::<std::net::SocketAddr>()
+                        .map(|addr| vec![addr])
+                        .map_err(|_| std::io::Error::other("no DNS"))
+                }),
+                ..node.vpn.host.clone()
+            };
+            let (roles, firewall) = (node.roles.clone(), node.firewall.clone());
+            let target = HubTarget::new(offline, move || {
+                firewall.lock().unwrap().configure(&roles, None)
+            });
+            let rolled = Stager::new(node.store.clone(), target)
+                .broker_unreachable()
+                .unwrap()
+                .unwrap();
+            assert_eq!(rolled.phase, HubSwitchPhase::RolledBack);
+            assert_eq!(node.hub_keys(), vec![OLD_HUB.to_owned()]);
+            assert_eq!(node.config(), before, "the prior file, byte for byte");
+
+            // The deadline path rolls back the same way.
+            let node = Node::peer();
+            node.stager().prepare(peer_move(), &prior(), at(0)).unwrap();
+            node.stager().switch(&step(), at(10)).unwrap();
+            assert!(node.stager().enforce(at(300)).unwrap().is_some());
+            assert_eq!(node.hub_keys(), vec![OLD_HUB.to_owned()]);
+            assert_eq!(node.syncs(), 2);
+        }
+
+        #[test]
+        fn hub_switch_real_target_crash_before_interface_mutation() {
+            let node = Node::peer();
+            let before = node.config();
+            node.stager().prepare(peer_move(), &prior(), at(0)).unwrap();
+            // A crash right after the prepare: a restart touches nothing.
+            let start = startup(&node.store, node.target(), PRIOR, at(5)).unwrap();
+            assert!(start.active.is_some());
+            assert_eq!(node.config(), before);
+            assert_eq!(node.hub_keys(), vec![OLD_HUB.to_owned()]);
+            assert_eq!(node.syncs(), 0);
+
+            // A crash after the switch was persisted, before the interface changed: recovery applies it.
+            let mut state = node.store.load().unwrap().unwrap();
+            state.phase = HubSwitchPhase::Switched;
+            node.store.save(&state).unwrap();
+            assert_eq!(node.hub_keys(), vec![OLD_HUB.to_owned()]);
+            startup(&node.store, node.target(), PRIOR, at(20)).unwrap();
+            assert_eq!(node.hub_keys(), vec![other_public()]);
+            // Past the deadline, the next start rolls the tunnel back.
+            let start = startup(&node.store, node.target(), PRIOR, at(300)).unwrap();
+            assert!(start.active.is_none());
+            assert_eq!(node.config(), before);
+        }
+
+        #[test]
+        fn hub_switch_real_target_failed_apply_restores_the_prior_tunnel() {
+            let node = Node::peer();
+            node.stager().prepare(peer_move(), &prior(), at(0)).unwrap();
+            node.vpn.kernel.fail("configure");
+            assert!(node.stager().switch(&step(), at(10)).is_err());
+            node.vpn.kernel.unfail("configure");
+            assert_eq!(
+                node.store.load().unwrap().unwrap().rollback_reason,
+                Some(RollbackReason::ApplyFailed)
+            );
+            assert_eq!(node.hub_keys(), vec![OLD_HUB.to_owned()]);
+        }
+
+        #[test]
+        fn hub_switch_real_target_stages_the_destination_hub_passively_and_syncs_the_firewall() {
+            let node = Node::peer();
+            let staged = HubSwitchPrepare {
+                destination: HubEndpoints::nats(PRIOR),
+                wireguard_hub: Some(WireGuardHubPlan {
+                    address: "10.6.0.5/24".into(),
+                    listen_port: 51821,
+                    peers: vec![WireGuardHubPeer {
+                        name: "sabre".into(),
+                        public_key: "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFA=".into(),
+                        address: "10.6.0.6".parse().unwrap(),
+                    }],
+                }),
+                ..prepare()
+            };
+            let mut stager = node.stager();
+            stager.prepare(staged, &prior(), at(0)).unwrap();
+            assert_eq!(
+                node.hub_keys(),
+                vec![OLD_HUB.to_owned()],
+                "staging is passive"
+            );
+            assert!(!node.listener_open(51821));
+            assert_eq!(
+                orbit_agent_vpn::handoff::public_key(&node.vpn.host).unwrap(),
+                public()
+            );
+
+            stager.switch(&step(), at(10)).unwrap();
+            assert_eq!(node.vpn.kernel.listen_port("orbit"), Some(51821));
+            assert!(
+                node.listener_open(51821),
+                "the firewall opens the new listener"
+            );
+            stager.rollback(&step(), RollbackReason::Requested).unwrap();
+            assert_eq!(node.hub_keys(), vec![OLD_HUB.to_owned()]);
+            assert!(!node.listener_open(51821), "and closes it on rollback");
+        }
+
+        #[test]
+        fn hub_switch_fenced_former_hub_never_reactivates_on_an_expired_deadline() {
+            let node = Node::hub();
+            let hub_file = node.config();
+            assert!(node.listener_open(51820));
+            let mut stager = node.stager();
+            // The former hub becomes a peer of the new hub, then the relocation fences it before confirming.
+            stager.prepare(peer_move(), &prior(), at(0)).unwrap();
+            stager.switch(&step(), at(10)).unwrap();
+            assert_eq!(node.hub_keys(), vec![other_public()]);
+            assert!(!node.listener_open(51820));
+            orbit_agent_vpn::fence_hub(&node.vpn.host).unwrap();
+
+            // No confirmation arrives: the deadline rolls the switch back, but never to the fenced hub.
+            let rolled = node.stager().enforce(at(300)).unwrap().unwrap();
+            assert_eq!(rolled.phase, HubSwitchPhase::RolledBack);
+            assert_ne!(node.config(), hub_file);
+            assert_eq!(node.hub_keys(), vec![other_public()]);
+            assert!(!node.listener_open(51820));
+            // Nor does a restart, a replayed rollback or boot.
+            startup(&node.store, node.target(), PRIOR, at(400)).unwrap();
+            assert!(
+                node.stager()
+                    .rollback(&step(), RollbackReason::Requested)
+                    .unwrap()
+                    .replay
+            );
+            assert!(
+                orbit_agent_vpn::wireguard_up(&node.vpn.host).is_ok(),
+                "the peer file comes up"
+            );
+            assert_eq!(node.hub_keys(), vec![other_public()]);
+            assert!(!node.config().contains("ListenPort"));
+            assert!(!node.listener_open(51820));
+        }
     }
 }
