@@ -675,7 +675,7 @@ pub async fn take_put(
         let node = node.clone();
         laravel::task::spawn(async move {
             if linux_app_dev(&node).await {
-                crate::extensions::spawn_node_agent_returned(node);
+                crate::extensions::spawn_node_agent_returned(node).await;
             }
         });
     }
@@ -746,8 +746,8 @@ async fn ingress_came_online(state: &AppState, node: &str) {
 
 async fn linux_app_dev_came_online(node: &str) {
     if linux_app_dev(node).await {
-        crate::extensions::spawn_linux_task_capacity_signal();
-        crate::extensions::spawn_node_agent_returned(node.to_owned());
+        crate::extensions::spawn_linux_task_capacity_signal().await;
+        crate::extensions::spawn_node_agent_returned(node.to_owned()).await;
     }
 }
 

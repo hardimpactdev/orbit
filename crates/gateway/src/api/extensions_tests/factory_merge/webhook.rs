@@ -1310,7 +1310,7 @@ async fn round_settled(s: &TestState, task: i64) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
-    drop(host.lock("tasks", &task.to_string()).await.unwrap());
+    crate::api::tests::task_settled(&s.app, task).await;
 }
 
 /// The task's turns Conn accepted, once the round's work has ended.
