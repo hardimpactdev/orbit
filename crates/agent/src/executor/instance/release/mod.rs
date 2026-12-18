@@ -20,11 +20,14 @@
 //! - `instance.release_read`: what serves, checked against the link and Caddy's upstream.
 //! - `instance.capacity_read`: the figures the Gateway's capacity check needs.
 //! - `instance.destroy` (`"flavor": "production"`): every release container, the volume and the node's files.
+//! - `instance.transfer_export`, `instance.transfer_import` and `instance.transfer_restore` (`"flavor": "production"`):
+//!   the live release, the volume and the release state move to another node, or serve again on this one ([`transfer`]).
 
 mod flow;
 mod node;
 mod split;
 mod stability;
+mod transfer;
 
 use orbit_proto::ActionError;
 use orbit_proto::production::ReleaseRole;
@@ -40,6 +43,12 @@ use super::{in_workspace, parse, valid_branch};
 pub use node::{Lock, SHARED, capacity_read};
 use node::{Node, Paths};
 pub use split::{split_web_deploy, split_worker_cutover, split_worker_prepare};
+pub(super) use transfer::{
+    MANIFEST_LIMIT, Manifest, Part, RestoreParams as TransferRestoreParams,
+    StageParams as TransferStageParams, discard as transfer_discard, drain_live as transfer_drain,
+    present as transfer_present, release_container as transfer_container,
+    release_project as transfer_project, restore_live as transfer_restore, stage as transfer_stage,
+};
 
 /// Params of a production `instance.deploy` or `instance.rollback`. The `.env` content is a secret: it never reaches a
 /// log, a progress report, an error or the journal.
@@ -358,7 +367,10 @@ pub fn destroy(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     if p.flavor.as_deref() != Some("production") {
         return Err("params.flavor must be production".into());
     }
-    node::destroy(&ctx.roles, p.instance_id)
+    let removed = node::destroy(&ctx.roles, p.instance_id)?;
+    // A transfer's import claim or receipt goes with the Instance.
+    super::transfer::forget_import_state(&ctx.roles.state, p.instance_id);
+    Ok(removed)
 }
 
 #[cfg(test)]

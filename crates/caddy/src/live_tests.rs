@@ -414,6 +414,29 @@ async fn a_failed_state_write_patches_back_every_changed_release_route() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires ORBIT_TEST_CADDY"]
+async fn a_transferred_release_is_recorded_before_its_routes_and_served_once_they_publish() {
+    let live = Live::start().await;
+    let release = backend("release").await;
+    live.caddy.reconcile(Vec::new(), &[]).await.unwrap();
+    let dial = Dial::http(format!("127.0.0.1:{release}"));
+    // A switch refuses an Instance without Routes here; a transfer's import records it.
+    assert!(
+        live.caddy
+            .switch_release(12, Some(dial.clone()))
+            .await
+            .is_err()
+    );
+    live.caddy.record_release(12, dial.clone()).await.unwrap();
+    assert_eq!(live.caddy.release(12).await.unwrap(), Some(dial));
+    live.caddy
+        .reconcile(vec![production(8, "shop.orbit", 12)], &[])
+        .await
+        .unwrap();
+    serves(live.http, "shop.orbit", 200, "release").await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires ORBIT_TEST_CADDY"]
 async fn a_converge_during_sleep_keeps_the_wake_upstream_and_a_live_release() {

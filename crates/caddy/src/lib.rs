@@ -269,6 +269,24 @@ impl Caddy {
         instance_id: u64,
         release: Option<Dial>,
     ) -> Result<Applied, String> {
+        self.set_release(instance_id, release, Unrouted::Refuse)
+            .await
+    }
+
+    /// Records the upstream of an Instance whose Routes this node does not publish yet, such as a production
+    /// Instance that a transfer brings here: the Routes the Gateway publishes later serve it. Routes already published
+    /// switch as with [`Self::switch_release`].
+    pub async fn record_release(&self, instance_id: u64, release: Dial) -> Result<Applied, String> {
+        self.set_release(instance_id, Some(release), Unrouted::Record)
+            .await
+    }
+
+    async fn set_release(
+        &self,
+        instance_id: u64,
+        release: Option<Dial>,
+        unrouted: Unrouted,
+    ) -> Result<Applied, String> {
         let mut held = self.hold().await?;
         let mut next = held.state().clone();
         let serving = release.is_some();
@@ -283,7 +301,7 @@ impl Caddy {
 
         let config = build::config(&self.base(), &next);
         let routes = release_routes(&config, &next, instance_id);
-        if serving && routes.is_empty() {
+        if serving && routes.is_empty() && unrouted == Unrouted::Refuse {
             return Err("deployment.route_unavailable: no production route to switch".into());
         }
         self.patch_routes(&mut held, next, config, routes).await
@@ -563,6 +581,13 @@ impl std::fmt::Display for Object {
 }
 
 /// The HTTPS routes and coexistence twins of this production Instance.
+/// What a release change does when the node publishes none of the Instance's Routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unrouted {
+    Refuse,
+    Record,
+}
+
 fn release_routes(
     config: &config::Config,
     state: &State,

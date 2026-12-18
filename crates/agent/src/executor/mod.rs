@@ -189,18 +189,12 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::INSTANCE_WAKE => instance::wake(ctx, &req.params).map_err(ActionError::from),
         action::INSTANCE_DEV_ENV => instance::dev_env(ctx, &req.params).map_err(ActionError::from),
         action::INSTANCE_LOGS => logs::instance_logs(ctx, &req.params).map_err(ActionError::from),
-        action::INSTANCE_TRANSFER_EXPORT => {
-            instance::transfer_export(ctx, &req.params).map_err(ActionError::from)
-        }
-        action::INSTANCE_TRANSFER_IMPORT => {
-            instance::transfer_import(ctx, &req.params).map_err(ActionError::from)
-        }
+        action::INSTANCE_TRANSFER_EXPORT => instance::transfer_export(ctx, &req.params),
+        action::INSTANCE_TRANSFER_IMPORT => instance::transfer_import(ctx, &req.params),
         action::INSTANCE_TRANSFER_PUBLISH_CONN => {
             instance::transfer_publish_conn(ctx, &req.params).map_err(ActionError::from)
         }
-        action::INSTANCE_TRANSFER_RESTORE => {
-            instance::transfer_restore(ctx, &req.params).map_err(ActionError::from)
-        }
+        action::INSTANCE_TRANSFER_RESTORE => instance::transfer_restore(ctx, &req.params),
         action::LOG_STREAMS_APPLY => {
             logs::streams_apply(ctx, &req.params).map_err(ActionError::from)
         }
