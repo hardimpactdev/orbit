@@ -970,6 +970,11 @@ uint64_t uniffi_conn_ffi_fn_method_orbitcore_get_reservation(uint64_t ptr, RustB
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_github_auth_status_json(uint64_t ptr
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_LAST_PROJECT_SYNC
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_LAST_PROJECT_SYNC
+RustBuffer uniffi_conn_ffi_fn_method_orbitcore_last_project_sync(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_LIST_PULL_REQUESTS_JSON
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_LIST_PULL_REQUESTS_JSON
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_list_pull_requests_json(uint64_t ptr, RustBuffer state, RustBuffer project, RustBuffer query, RustBuffer limit, RustBuffer cursor
@@ -1063,6 +1068,11 @@ void uniffi_conn_ffi_fn_method_orbitcore_start_realtime(uint64_t ptr, uint64_t l
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_STOP_REALTIME
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_STOP_REALTIME
 void uniffi_conn_ffi_fn_method_orbitcore_stop_realtime(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_SYNC_PROJECTS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_SYNC_PROJECTS
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_sync_projects(uint64_t ptr
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_TASK_DETAIL
@@ -2296,6 +2306,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitcore_github_auth_status_json(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_LAST_PROJECT_SYNC
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_LAST_PROJECT_SYNC
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_last_project_sync(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_LIST_PULL_REQUESTS_JSON
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_LIST_PULL_REQUESTS_JSON
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_list_pull_requests_json(void
@@ -2407,6 +2423,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitcore_start_realtime(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_STOP_REALTIME
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_STOP_REALTIME
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_SYNC_PROJECTS
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_SYNC_PROJECTS
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_sync_projects(void
     
 );
 #endif

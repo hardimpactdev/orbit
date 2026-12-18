@@ -10,7 +10,8 @@
 //!    with the model environment and its own environment id.
 //! 4. `conn`: the guest's Conn Server answers on its port inside the guest, which names its environment id, and then
 //!    once through the host forward, which must name the same id: the forward reaches this clone and no other service.
-//! 5. `checkout`: with a `repository_url`, the base branch is checked out in `/srv/workspace` as the task branch.
+//! 5. `checkout`: join the host bundle preparation started after `network`, then check out the base branch in
+//!    `/srv/workspace` as the task branch. Skipped without a repository.
 //! 6. `project`: the workspace becomes Conn Server's project.
 //!
 //! All decisions live here against the [`Host`] trait, so Linux CI runs them with a fake host. VMPal addresses VMs by
@@ -28,7 +29,7 @@ use zeroize::Zeroizing;
 
 use super::cli::{GUEST_CONN_PORT, VmpalCommand};
 use super::done;
-use super::git::{FirstCheckout, Origin, first_checkout};
+use super::git::{FirstCheckout, Origin, apply_guest_bundle, prepare_host_bundle};
 use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GUEST_WORKSPACE, conn_cli};
 use super::names::{clone_name, orbit_clone_instance, validate_template_name};
 use super::parse::{VmEntry, is_vm_limit_error, orphans, parse_list, parse_status};
@@ -107,7 +108,7 @@ pub(crate) struct Services<'a> {
     /// Reads the Conn Server environment document once through the host port.
     pub(crate) environment: &'a dyn Fn(u16) -> Result<conn_guest::Environment, String>,
     /// The host mirror the checkout is fetched through.
-    pub(crate) origin: &'a dyn Origin,
+    pub(crate) origin: &'a (dyn Origin + Sync),
     /// The account that owns the VMs, which must read the host bundle.
     pub(crate) owner: Option<u32>,
 }
@@ -179,17 +180,9 @@ struct ConnParams {
     title: String,
 }
 
-/// What the checkout phase checks out.
-struct Checkout<'a> {
-    repository_url: &'a str,
-    token: Option<&'a str>,
-    base_branch: &'a str,
-    branch: &'a str,
-}
-
 impl CreateParams {
     /// The checkout the order asks for, or `None` without a repository.
-    fn checkout(&self) -> Result<Option<Checkout<'_>>, ActionError> {
+    fn checkout(&self) -> Result<Option<FirstCheckout<'_>>, ActionError> {
         let Some(repository_url) = self.repository_url.as_deref() else {
             return Ok(None);
         };
@@ -197,7 +190,7 @@ impl CreateParams {
             .base_branch
             .as_deref()
             .ok_or_else(|| invalid("base_branch is required with repository_url"))?;
-        Ok(Some(Checkout {
+        Ok(Some(FirstCheckout {
             repository_url,
             token: self.source_token.as_ref().map(SecretString::expose),
             base_branch,
@@ -296,12 +289,15 @@ pub(crate) fn create(
             .map_err(|e| failed("cleanup", format!("cannot clear an earlier clone: {e}")))?;
     }
 
-    let fail = |phase: &str, detail: String| -> ActionError {
-        let error = failed(phase, detail);
+    let rollback = |error: ActionError| {
         // The mirror holds the repository's data and outlives no failed create.
         services.origin.remove(params.instance_id);
         match remove_clone(host, &name) {
             Ok(()) => error,
+            Err(cleanup) if error.code() == INSTANCE_VM_LIMIT_REACHED => failed(
+                "cleanup",
+                format!("the host is at its VM limit and the clone is still there: {cleanup}"),
+            ),
             Err(cleanup) => failed(
                 "cleanup",
                 format!("{}; the clone is still there: {cleanup}", error.message()),
@@ -315,111 +311,55 @@ pub(crate) fn create(
         template: template.name.clone(),
         clone: name.clone(),
     };
-    if let Err(e) = checked(host, &clone) {
-        return Err(fail("clone", e));
-    }
+    checked(host, &clone).map_err(|e| rollback(failed("clone", e)))?;
     phases["clone"] = done(started.elapsed());
     let started = Instant::now();
     let configure = VmpalCommand::Configure {
         name: name.clone(),
         host_port,
     };
-    if let Err(e) = checked(host, &configure) {
-        return Err(fail("network", e));
-    }
+    checked(host, &configure).map_err(|e| rollback(failed("network", e)))?;
     phases["network"] = done(started.elapsed());
-    let started = Instant::now();
-    let start = VmpalCommand::Start { name: name.clone() };
-    match host.run(&start) {
-        Ok(output) if output.success => {}
-        Ok(output) if is_vm_limit_error(&output.stdout, &output.stderr) => {
-            return Err(match remove_clone(host, &name) {
-                Ok(()) => ActionError::from_parts(
-                    format!(
-                        "{INSTANCE_VM_LIMIT_REACHED}: the host is at its virtual machine limit"
-                    ),
-                    Some(INSTANCE_VM_LIMIT_REACHED.into()),
-                    Some("start".into()),
-                ),
-                Err(cleanup) => failed(
-                    "cleanup",
-                    format!("the host is at its VM limit and the clone is still there: {cleanup}"),
-                ),
-            });
-        }
-        Ok(output) => {
-            return Err(fail(
-                "start",
-                format!("vmpal start failed: {}", describe(&output)),
-            ));
-        }
-        Err(e) => return Err(fail("start", format!("vmpal start did not run: {e}"))),
-    }
 
-    let status = match checked(host, &VmpalCommand::Status { name: name.clone() }) {
-        Ok(output) => parse_status(&output.stdout),
-        Err(e) => return Err(fail("start", e)),
-    };
-    let address = match status {
-        Ok(status) if !status.running => {
-            return Err(fail(
-                "start",
-                "the VM is not running after vmpal start".into(),
-            ));
-        }
-        Ok(status) => status.address,
-        Err(e) => {
-            tracing::warn!(error = %e, vm = %name, "VM status unreadable");
-            None
-        }
-    };
+    let (address, environment, commit) = std::thread::scope(|scope| {
+        let worker = checkout
+            .as_ref()
+            .map(|source| {
+                let origin = services.origin;
+                let owner = services.owner;
+                let instance_id = params.instance_id;
+                std::thread::Builder::new()
+                    .name("vmpal-git".into())
+                    .spawn_scoped(scope, move || {
+                        prepare_host_bundle(origin, owner, instance_id, source)
+                    })
+            })
+            .transpose()
+            .map_err(|e| failed("checkout", e))?;
 
-    phases["start"] = done(started.elapsed());
-    let started = Instant::now();
-    if let Err(e) = install_home_files(host, &name, &params.agent_home_files) {
-        return Err(fail("home", e));
-    }
-    if !params.agent_home_files.is_empty() {
-        phases["home"] = done(started.elapsed());
-    }
-    let started = Instant::now();
-    if let Err(e) =
-        (services.model)(params.instance_id).and_then(|files| deliver_model(host, &name, &files))
-    {
-        return Err(fail("model", e));
-    }
-    phases["model"] = done(started.elapsed());
-    let started = Instant::now();
-    let environment = match start_conn(host, &name, host_port, services) {
-        Ok(environment) => environment,
-        Err(e) => return Err(fail("conn", e)),
-    };
-    phases["conn"] = done(started.elapsed());
-    let (branch, commit) = match &checkout {
-        Some(checkout) => {
-            let started = Instant::now();
-            let source = FirstCheckout {
-                repository_url: checkout.repository_url,
-                token: checkout.token,
-                base_branch: checkout.base_branch,
-                branch: checkout.branch,
-            };
-            match first_checkout(
-                host,
-                services.origin,
-                services.owner,
-                params.instance_id,
-                &source,
-            ) {
-                Ok(commit) => {
-                    phases["checkout"] = done(started.elapsed());
-                    (Some(checkout.branch), Some(commit))
-                }
-                Err(e) => return Err(fail("checkout", e)),
+        let guest = start_guest(host, services, &params, &name, &mut phases);
+        let started = Instant::now();
+        // Always join before rollback can remove the mirror. A guest failure takes precedence.
+        let prepared = worker.map(|handle| {
+            handle
+                .join()
+                .unwrap_or_else(|_| Err("host Git preparation panicked".into()))
+        });
+        let (address, environment) = guest?;
+        let commit = match prepared {
+            Some(bundle) => {
+                let commit = bundle
+                    .and_then(|bundle| apply_guest_bundle(host, bundle))
+                    .map_err(|e| failed("checkout", e))?;
+                phases["checkout"] = done(started.elapsed());
+                Some(commit)
             }
-        }
-        None => (None, None),
-    };
+            None => None,
+        };
+        Ok((address, environment, commit))
+    })
+    .map_err(rollback)?;
+    let branch = checkout.as_ref().map(|source| source.branch);
     if checkout.is_some() {
         let started = Instant::now();
         let add = conn_cli(
@@ -433,9 +373,7 @@ pub(crate) fn create(
                 &params.conn.title,
             ],
         );
-        if let Err(e) = add {
-            return Err(fail("project", format!("conn.project_failed: {e}")));
-        }
+        add.map_err(|e| rollback(failed("project", format!("conn.project_failed: {e}"))))?;
         phases["project"] = done(started.elapsed());
     }
 
@@ -455,6 +393,74 @@ pub(crate) fn create(
         "conn": conn,
         "phases": phases,
     }))
+}
+
+/// Boot and configure the guest while the host prepares the optional Git bundle.
+fn start_guest(
+    host: &dyn Host,
+    services: &Services<'_>,
+    params: &CreateParams,
+    name: &str,
+    phases: &mut Value,
+) -> Result<(Option<String>, conn_guest::Environment), ActionError> {
+    let started = Instant::now();
+    let start = VmpalCommand::Start {
+        name: name.to_owned(),
+    };
+    match host.run(&start) {
+        Ok(output) if output.success => {}
+        Ok(output) if is_vm_limit_error(&output.stdout, &output.stderr) => {
+            return Err(ActionError::coded(
+                INSTANCE_VM_LIMIT_REACHED,
+                "the host is at its virtual machine limit",
+            )
+            .with_step("start"));
+        }
+        Ok(output) => {
+            return Err(failed(
+                "start",
+                format!("vmpal start failed: {}", describe(&output)),
+            ));
+        }
+        Err(e) => return Err(failed("start", format!("vmpal start did not run: {e}"))),
+    }
+
+    let status = match checked(
+        host,
+        &VmpalCommand::Status {
+            name: name.to_owned(),
+        },
+    ) {
+        Ok(output) => parse_status(&output.stdout),
+        Err(e) => return Err(failed("start", e)),
+    };
+    let address = match status {
+        Ok(status) if !status.running => {
+            return Err(failed("start", "the VM is not running after vmpal start"));
+        }
+        Ok(status) => status.address,
+        Err(e) => {
+            tracing::warn!(error = %e, vm = %name, "VM status unreadable");
+            None
+        }
+    };
+
+    phases["start"] = done(started.elapsed());
+    let started = Instant::now();
+    install_home_files(host, name, &params.agent_home_files).map_err(|e| failed("home", e))?;
+    if !params.agent_home_files.is_empty() {
+        phases["home"] = done(started.elapsed());
+    }
+    let started = Instant::now();
+    (services.model)(params.instance_id)
+        .and_then(|files| deliver_model(host, name, &files))
+        .map_err(|e| failed("model", e))?;
+    phases["model"] = done(started.elapsed());
+    let started = Instant::now();
+    let environment =
+        start_conn(host, name, params.conn.port, services).map_err(|e| failed("conn", e))?;
+    phases["conn"] = done(started.elapsed());
+    Ok((address, environment))
 }
 
 /// One guest command, without a shell, in the guest account's home.
@@ -695,6 +701,8 @@ fn remove_clone(host: &dyn Host, name: &str) -> Result<(), String> {
 pub(crate) mod fake {
     use std::cell::RefCell;
     use std::collections::{BTreeSet, VecDeque};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::{Mutex, OnceLock};
 
     use super::super::git::MirrorOrigin;
     use super::*;
@@ -705,6 +713,7 @@ pub(crate) mod fake {
     #[derive(Default)]
     pub(crate) struct FakeHost {
         pub(crate) runs: RefCell<Vec<VmpalCommand>>,
+        pub(crate) during_start: Option<Receiver<Sender<()>>>,
         /// The VMs VMPal holds: templates and clones.
         pub(crate) vms: RefCell<BTreeSet<String>>,
         /// Answers by subcommand word; an empty queue falls back to the VM set.
@@ -727,7 +736,10 @@ pub(crate) mod fake {
     #[derive(Default)]
     pub(crate) struct FakeOrigin {
         pub(crate) missing: bool,
-        pub(crate) tokens: RefCell<Vec<Option<String>>>,
+        pub(crate) tokens: Mutex<Vec<Option<String>>>,
+        pub(crate) during_start: Option<Sender<Sender<()>>>,
+        pub(crate) bundle_path: OnceLock<std::path::PathBuf>,
+        pub(crate) bundle_error: Option<&'static str>,
         /// The state folder whose mirror a fetch fills and a removal deletes, through the real [`MirrorOrigin`].
         pub(crate) state: Option<std::path::PathBuf>,
     }
@@ -749,7 +761,7 @@ pub(crate) mod fake {
             _: &str,
             token: Option<&str>,
         ) -> Result<Option<String>, String> {
-            self.tokens.borrow_mut().push(token.map(str::to_owned));
+            self.tokens.lock().unwrap().push(token.map(str::to_owned));
             if let Some(state) = &self.state {
                 let mirror = Self::mirror_dir(state, instance_id);
                 std::fs::create_dir_all(&mirror).map_err(|e| e.to_string())?;
@@ -760,6 +772,16 @@ pub(crate) mod fake {
         }
 
         fn remove(&self, instance_id: u64) {
+            if self.during_start.is_some() {
+                let path = self
+                    .bundle_path
+                    .get()
+                    .expect("prep finished before rollback");
+                assert!(
+                    !path.parent().unwrap().exists(),
+                    "bundle survived until rollback"
+                );
+            }
             if let Some(state) = &self.state {
                 MirrorOrigin::new(state).remove(instance_id);
             }
@@ -770,7 +792,18 @@ pub(crate) mod fake {
         }
 
         fn bundle_head(&self, _: u64, _: &str, file: &std::path::Path) -> Result<(), String> {
-            std::fs::write(file, b"bundle").map_err(|e| e.to_string())
+            // Rendezvous inside both calls. The timeouts only bound a deadlock on regression.
+            if let Some(start) = &self.during_start {
+                let (ack, started) = mpsc::channel();
+                start.send(ack).unwrap();
+                started.recv_timeout(Duration::from_secs(10)).unwrap();
+            }
+            std::fs::write(file, b"bundle").map_err(|e| e.to_string())?;
+            self.bundle_path.set(file.to_owned()).unwrap();
+            if let Some(error) = self.bundle_error {
+                return Err(error.into());
+            }
+            Ok(())
         }
     }
 
@@ -865,6 +898,17 @@ pub(crate) mod fake {
         fn run(&self, command: &VmpalCommand) -> Result<CmdOutput, String> {
             let cloned_before = self.cloned();
             self.runs.borrow_mut().push(command.clone());
+            if matches!(command, VmpalCommand::Start { .. })
+                && let Some(preparing) = &self.during_start
+            {
+                let ack = preparing.recv_timeout(Duration::from_secs(10)).unwrap();
+                ack.send(()).unwrap();
+            }
+            if let VmpalCommand::Copy { from, .. } = command
+                && from != "<staged>"
+            {
+                assert_eq!(std::fs::read(from).unwrap(), b"bundle");
+            }
             let joined = command.args().join(" ");
             let planted = {
                 let mut fail_when = self.fail_when.borrow_mut();
@@ -1081,7 +1125,7 @@ mod tests {
         let at: Vec<usize> = order.iter().map(|needle| position(&host, needle)).collect();
         assert!(at.windows(2).all(|w| w[0] < w[1]), "{order:?} at {at:?}");
         assert_eq!(
-            origin.tokens.borrow().as_slice(),
+            origin.tokens.lock().unwrap().as_slice(),
             [Some("ghs_secrettoken123".to_owned())]
         );
         // The token reaches the host fetch only: no vmpal argument, copy or answer holds it.
@@ -1110,6 +1154,70 @@ mod tests {
                 orbit_git::DEFAULT_USER_NAME,
                 orbit_git::DEFAULT_USER_EMAIL,
             ]
+        );
+    }
+
+    #[test]
+    fn bundle_preparation_overlaps_start_and_the_guest_copies_that_bundle() {
+        let (during_start, preparing) = std::sync::mpsc::channel();
+        let mut host = FakeHost::with_template("mac-base");
+        host.during_start = Some(preparing);
+        let origin = FakeOrigin {
+            during_start: Some(during_start),
+            ..FakeOrigin::default()
+        };
+        let out = create(&host, &services(&origin), &task_order()).unwrap();
+        assert_eq!(out["commit"], BASE_COMMIT);
+        let file = origin.bundle_path.get().unwrap();
+        assert!(host.runs.borrow().iter().any(|cmd| matches!(
+            cmd, VmpalCommand::Copy { from, .. } if std::path::Path::new(from) == file
+        )));
+        assert!(!file.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn vm_limit_joins_preparation_and_removes_the_bundle_mirror_and_clone() {
+        let state = tempfile::tempdir().unwrap();
+        let (during_start, preparing) = std::sync::mpsc::channel();
+        let mut host = FakeHost::with_template("mac-base");
+        host.during_start = Some(preparing);
+        host.answer("start", exit_error("VZErrorVirtualMachineLimitExceeded"));
+        let origin = FakeOrigin {
+            during_start: Some(during_start),
+            state: Some(state.path().to_owned()),
+            ..FakeOrigin::default()
+        };
+        let error = create(&host, &services(&origin), &task_order()).unwrap_err();
+        assert_eq!(error.code(), INSTANCE_VM_LIMIT_REACHED);
+        assert_eq!(error.phase(), Some("start"));
+        assert!(!host.has_vm("orbit-task-7"));
+        assert!(!FakeOrigin::mirror_dir(state.path(), 7).exists());
+        assert!(!origin.bundle_path.get().unwrap().parent().unwrap().exists());
+    }
+
+    #[test]
+    fn host_bundle_failure_rolls_back_without_guest_checkout() {
+        let state = tempfile::tempdir().unwrap();
+        let host = FakeHost::with_template("mac-base");
+        let origin = FakeOrigin {
+            state: Some(state.path().to_owned()),
+            bundle_error: Some("git.bundle_failed: verification failed"),
+            ..FakeOrigin::default()
+        };
+        let error = create(&host, &services(&origin), &task_order()).unwrap_err();
+        assert_eq!(
+            error,
+            failed("checkout", "git.bundle_failed: verification failed")
+        );
+        assert!(!host.has_vm("orbit-task-7"));
+        assert!(!FakeOrigin::mirror_dir(state.path(), 7).exists());
+        assert!(!origin.bundle_path.get().unwrap().parent().unwrap().exists());
+        assert!(position(&host, "/usr/bin/curl") < position(&host, "delete"));
+        assert!(
+            !guest_commands(&host)
+                .iter()
+                .flatten()
+                .any(|arg| arg == GUEST_WORKSPACE)
         );
     }
 
@@ -1243,7 +1351,10 @@ mod tests {
     #[test]
     fn an_unreachable_host_forward_fails_the_conn_phase_and_removes_the_clone() {
         let host = FakeHost::with_template("mac-base");
-        let origin = FakeOrigin::default();
+        let origin = FakeOrigin {
+            bundle_error: Some("secondary Git failure"),
+            ..FakeOrigin::default()
+        };
         let unready = |_: u16| -> Result<conn_guest::Environment, String> {
             Err("conn.unready: connect 127.0.0.1:41000: refused".into())
         };
@@ -1255,9 +1366,13 @@ mod tests {
         assert_eq!(error.phase(), Some("conn"));
         assert!(error.message().contains("conn.unready"));
         assert!(!host.has_vm("orbit-task-7"));
+        assert!(!origin.bundle_path.get().unwrap().parent().unwrap().exists());
         assert!(
-            origin.tokens.borrow().is_empty(),
-            "no checkout after a failed conn phase"
+            !guest_commands(&host)
+                .iter()
+                .flatten()
+                .any(|arg| arg == GUEST_WORKSPACE),
+            "no guest checkout after a failed conn phase"
         );
     }
 
@@ -1447,8 +1562,11 @@ mod tests {
     #[test]
     fn a_missing_template_is_refused_after_one_list() {
         let host = FakeHost::with_template("mac-base");
-        let params = order(json!({"vm_template": {"name": "absent"}}));
-        let error = run(&host, &params).unwrap_err();
+        let origin = FakeOrigin::default();
+        let mut params = task_order();
+        params["vm_template"]["name"] = json!("absent");
+        let error = create(&host, &services(&origin), &params).unwrap_err();
+        assert!(origin.tokens.lock().unwrap().is_empty());
         assert_eq!(error.code(), "validation.failed");
         assert_eq!(host.words(), ["list"]);
     }
@@ -1457,7 +1575,9 @@ mod tests {
     fn a_failed_clone_leaves_no_vm() {
         let host = FakeHost::with_template("mac-base");
         host.answer("clone", exit_error("copy failed"));
-        let error = run(&host, &order(json!({}))).unwrap_err();
+        let origin = FakeOrigin::default();
+        let error = create(&host, &services(&origin), &task_order()).unwrap_err();
+        assert!(origin.tokens.lock().unwrap().is_empty());
         assert_eq!(error.phase(), Some("clone"));
         assert!(error.message().contains("copy failed"));
         assert!(!host.has_vm("orbit-task-7"));
@@ -1470,7 +1590,9 @@ mod tests {
         for word in ["set", "start", "status"] {
             let host = FakeHost::with_template("mac-base");
             host.answer(word, exit_error("boom"));
-            let error = run(&host, &order(json!({}))).unwrap_err();
+            let origin = FakeOrigin::default();
+            let error = create(&host, &services(&origin), &task_order()).unwrap_err();
+            assert_eq!(origin.tokens.lock().unwrap().is_empty(), word == "set");
             assert_ne!(error.code(), INSTANCE_VM_LIMIT_REACHED, "{word}");
             assert!(!host.has_vm("orbit-task-7"), "{word}");
             assert!(host.has_vm("mac-base"));

@@ -3372,6 +3372,86 @@
         "x-orbit-http-only": false
       }
     },
+    "/api/v1/project-sync": {
+      "get": {
+        "operationId": "project-sync",
+        "summary": "Read the bulk Project, icon and filing sync snapshot",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Returns one consistent snapshot, read in a single SQLite transaction, of everything the caller reaches: the Conn environments whose serving node is the caller or a node it holds a direct grant to (Gateway authority alone does not reach them); the Projects the caller reaches (Gateway authority, being or holding a grant to the Project's own node or a node hosting one of its Instances) plus every Project filed in a listed environment, each with its shared `icon` and `icon_revision`; and every General-thread filing in a listed environment. Every filing names a Project in the same snapshot, so a thread in a listed environment without a filing is unfiled, a filing whose `project_id` changed was moved, and an explicit `null` icon was cleared. WireGuard peers and the in-process MCP caller pass the same filter; no caller-supplied profile or environment identity counts as access. A snapshot over its row cap (5,000 Projects or 50,000 filings) is refused whole with `422 project_sync.too_large`, never truncated. Reads only: no Operation, no node contact. The path sits outside `/projects/{project}`, so no Project slug collides with it.",
+        "responses": {
+          "200": {
+            "description": "The caller's snapshot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectSyncSnapshot"
+                    }
+                  }
+                },
+                "examples": {
+                  "filed": {
+                    "summary": "One environment, one filed thread",
+                    "value": {
+                      "data": {
+                        "environments": [
+                          "env-acme-dev"
+                        ],
+                        "projects": [
+                          {
+                            "id": 1,
+                            "slug": "acme",
+                            "name": "Acme",
+                            "icon": {
+                              "kind": "lucide",
+                              "name": "rocket",
+                              "color": "sky"
+                            },
+                            "icon_revision": 1
+                          }
+                        ],
+                        "filings": [
+                          {
+                            "environment_id": "env-acme-dev",
+                            "thread_id": "thread-1",
+                            "project_id": 1,
+                            "updated_at": "2026-01-01T00:00:00Z"
+                          }
+                        ],
+                        "limits": {
+                          "projects": 5000,
+                          "filings": 50000
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "description": "The snapshot exceeds its row cap (`project_sync.too_large`); `details.kind` is `projects` or `filings` and `details.limit` the cap. Nothing is returned rather than a partial snapshot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/projects": {
       "get": {
         "operationId": "project-list",
@@ -35549,6 +35629,129 @@
             }
           }
         ]
+      },
+      "ProjectSyncSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "environments",
+          "projects",
+          "filings",
+          "limits"
+        ],
+        "description": "One consistent sync snapshot of what the caller reaches.",
+        "properties": {
+          "environments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Every Conn environment whose filings the snapshot holds in full, ordered. A thread in one of them without a filing is unfiled; an environment not listed says nothing about its threads."
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectSyncProject"
+            },
+            "description": "Projects ordered by id."
+          },
+          "filings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectSyncFiling"
+            },
+            "description": "Filings ordered by environment, then thread id."
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "projects",
+              "filings"
+            ],
+            "description": "The row caps the snapshot was read under.",
+            "properties": {
+              "projects": {
+                "type": "integer",
+                "const": 5000
+              },
+              "filings": {
+                "type": "integer",
+                "const": 50000
+              }
+            }
+          }
+        }
+      },
+      "ProjectSyncProject": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "icon",
+          "icon_revision"
+        ],
+        "description": "A Project's identity and shared icon in a sync snapshot.",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "icon": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectIcon"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The shared icon, or `null` when the Project has none or it was cleared."
+          },
+          "icon_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "How many icon changes the Project has accepted, clears included; an icon write names it as `expected_icon_revision`."
+          }
+        }
+      },
+      "ProjectSyncFiling": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "environment_id",
+          "thread_id",
+          "project_id",
+          "updated_at"
+        ],
+        "description": "A General-thread filing in a sync snapshot: the thread is filed under `project_id` in `environment_id`.",
+        "properties": {
+          "environment_id": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A Project listed in the same snapshot."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the thread was last filed or moved."
+          }
+        }
       },
       "ConnThreadFiling": {
         "type": "object",
