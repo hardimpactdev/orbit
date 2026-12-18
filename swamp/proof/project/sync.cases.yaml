@@ -1,0 +1,139 @@
+# Swamp proof cases for `project:sync`.
+# GET /api/v1/project-sync answers one snapshot, read in a single SQLite transaction, of the Conn environments, Projects
+# (with icon and icon_revision) and General-thread filings the caller reaches. A thread in a listed environment without
+# a filing is unfiled; a snapshot over its row cap is refused whole. A read: no Operation, no node contact.
+command: project:sync
+chart: project/sync
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: gateway-authority-snapshot
+    batch: fresh-fleet
+    covers: [main, read-only]
+    summary: >-
+      The Gateway caller reads a well-formed snapshot with its row caps; Gateway authority alone lists no other node's
+      environment. Nothing starts.
+    act:
+      - api:
+          method: GET
+          path: project-sync
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.environments, type: array}
+              - {path: data.projects, type: array}
+              - {path: data.filings, type: array}
+              - {path: data.limits.projects, equals: 5000}
+              - {path: data.limits.filings, equals: 50000}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: snapshot-follows-environment-access-icons-and-filings
+    batch: no-grant
+    covers: [main, refused, unfile, icon]
+    timeout: 900
+    summary: >-
+      Without a grant the Instance environment and its filing stay out of app-prod's snapshot; with a direct grant to
+      app-dev the snapshot lists the environment, the filed Project with its icon and revision, and the filing, and
+      after unfiling and clearing the icon it lists no filing and an explicit null icon. Losing the grant drops the
+      environment again.
+    setup:
+      - project_fixture: {as: proj}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - api:
+          method: GET
+          path: "instances/${inst.id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.conn.environment_id, type: string, min_len: 1}
+          save: {data.conn.environment_id: env_id}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {icon: {kind: lucide, name: rocket, color: sky}, expected_icon_revision: 0}
+          expect: {status: 200, json: [{path: data.icon_revision, equals: 1}]}
+      - api:
+          method: PUT
+          path: "nodes/app-dev/access/app-prod"
+          expect: {status: 200, request: none}
+      - api:
+          method: PUT
+          path: "conn/environments/${env_id}/thread-filings/thread-sync-proof"
+          as: app-prod
+          body: {project_id: "${proj.id}"}
+          expect: {status: 200, request: none}
+      - api:
+          method: DELETE
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, json: [{path: data.already_absent, equals: false}]}
+    act:
+      - api:
+          method: GET
+          path: project-sync
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.environments, not_contains: "${env_id}"}
+      - api:
+          method: PUT
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, request: none, json: [{path: data.already_exists, equals: false}]}
+      - api:
+          method: GET
+          path: project-sync
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.environments, contains: "${env_id}"}
+              - path: data.projects
+                contains: {id: "${proj.id}", slug: "${proj.slug}", name: "${proj.slug}", icon: {kind: lucide, name: rocket, color: sky}, icon_revision: 1}
+              - {path: data.filings, len: 1}
+              - {path: data.filings.0.environment_id, equals: "${env_id}"}
+              - {path: data.filings.0.thread_id, equals: thread-sync-proof}
+              - {path: data.filings.0.project_id, equals: "${proj.id}"}
+      - api:
+          method: DELETE
+          path: "conn/environments/${env_id}/thread-filings/thread-sync-proof"
+          as: app-prod
+          expect: {status: 200, request: none, json: [{path: data.removed, equals: true}]}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {icon: null, expected_icon_revision: 1}
+          expect: {status: 200, json: [{path: data.icon_revision, equals: 2}]}
+      - api:
+          method: GET
+          path: project-sync
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.environments, contains: "${env_id}"}
+              - path: data.projects
+                contains: {id: "${proj.id}", slug: "${proj.slug}", name: "${proj.slug}", icon: null, icon_revision: 2}
+              - {path: data.filings, len: 0}
+      - api:
+          method: DELETE
+          path: nodes/app-dev/access/app-prod
+          expect: {status: 200, json: [{path: data.already_absent, equals: false}]}
+    expect:
+      - api:
+          method: GET
+          path: project-sync
+          as: app-prod
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.environments, not_contains: "${env_id}"}
+              - {path: data.filings, len: 0}

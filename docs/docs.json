@@ -194,6 +194,7 @@
               "api/project/destroy",
               "api/project/source",
               "api/project/resolve-destination",
+              "api/project/sync",
               "api/project/dev-deploy-step-list",
               "api/project/dev-deploy-step-create",
               "api/project/dev-deploy-step-update",

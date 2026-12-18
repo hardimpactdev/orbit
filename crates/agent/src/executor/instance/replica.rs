@@ -856,7 +856,7 @@ fn offer(
     part: Part,
     expected: &Identity,
     recipient: &str,
-    requested: Option<InnerTransfer>,
+    refresh: Option<(InnerTransfer, Option<&str>)>,
 ) -> Result<Value, ActionError> {
     let peer = p.destination_ip.ok_or_else(lan_error)?;
     route(peer, Some(p.source_ip))?;
@@ -868,10 +868,13 @@ fn offer(
         }
         Part::Inner if p.nested.is_some() => {
             let stage = Stage::new(store, p, Side::Source)?;
-            if requested == Some(InnerTransfer::ZfsRefresh)
-                && stage.source(expected.inner.as_deref().ok_or_else(invalid)?)?
+            if let Some((InnerTransfer::ZfsRefresh, base_snapshot)) = refresh
+                && stage.source(
+                    expected.inner.as_deref().ok_or_else(invalid)?,
+                    base_snapshot,
+                )?
             {
-                inner_transfer = requested;
+                inner_transfer = Some(InnerTransfer::ZfsRefresh);
                 stage.name
             } else {
                 let name = replica::volume(p.generation);
@@ -1017,7 +1020,11 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
             recipient,
             expected,
             inner_transfer,
-        } => return offer(ctx, &store, &p, part, &expected, &recipient, inner_transfer),
+            inner_base_snapshot,
+        } => {
+            let refresh = inner_transfer.map(|mode| (mode, inner_base_snapshot.as_deref()));
+            return offer(ctx, &store, &p, part, &expected, &recipient, refresh);
+        }
         Step::PullInnerRefresh { offer } => {
             let offer = offer.ok_or_else(invalid)?;
             let ticket = Ticket::open_refresh(ctx, &offer)?;
