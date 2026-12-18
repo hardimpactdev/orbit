@@ -13,7 +13,7 @@ sequenceDiagram
     Note over G: Copy on a third Node, nested fleet, enabled replica, awake task copy, busy Instance, or no task slots
   else vpn hub cannot move
     G-->>C: 409 or 422 with no Operation
-    Note over G: Imported peers (vpn.imported_peers_present), no converged VPN, not the one active hub, offline or mixed-version peer, or a running VPN change
+    Note over G: Imported peers (vpn.imported_peers_present), keyed operator devices (vpn.unmanaged_peers_present), no converged VPN, not the one active hub, offline or mixed-version peer, or a running VPN change
   else database server cannot move
     G-->>C: 409 or 422 with no Operation
     Note over G: Inactive or busy server, offline Node, no private destination address, port in use, or busy Instance

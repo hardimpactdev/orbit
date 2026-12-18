@@ -61,6 +61,7 @@ If a server fails to move, the relocation stops there. A server that failed befo
 `vpn` is protected from `node:role:add` and `node:role:remove`. Relocation is the only way to move it. Orbit checks the whole move before it records the Operation, and refuses with no Operation when:
 
 - The VPN has imported peers, which are peers that are not Orbit Nodes (`vpn.imported_peers_present`). Orbit can't restage their configuration. Remove them first.
+- A Node that runs no managed Linux Technician, such as an operator Mac or a Conn device, has a WireGuard key and address and so is a hub peer (`vpn.unmanaged_peers_present`). Orbit can't restage its configuration either. Remove its WireGuard key or the Node first.
 - The VPN isn't configured and converged (`vpn.hub_missing`), or the source isn't its one active hub (`vpn.hub_ambiguous`).
 - The source, the destination or a managed peer is offline (`node.offline`, `vpn.peer_unavailable`), or a peer has no WireGuard key or address.
 - A Node runs a different Technician version from the destination (`vpn.technician_incompatible`).
@@ -107,6 +108,7 @@ Pass an [`Idempotency-Key`](/concepts/operations#safe-retries) to replay the sam
 | `409` | `database.server_port_in_use` | `database`: the destination already publishes a server's port. |
 | `409` | `instance.lifecycle_busy` | `database`: an Instance attached to a server runs an Operation. |
 | `409` | `vpn.imported_peers_present` | `vpn`: the VPN has imported peers that are not Orbit Nodes. |
+| `409` | `vpn.unmanaged_peers_present` | `vpn`: a Node without a managed Linux Technician, such as an operator device, is a hub peer. |
 | `409` | `vpn.hub_missing`, `vpn.hub_ambiguous`, `vpn.hub_address_mismatch`, `vpn.hub_address_invalid` | `vpn`: the VPN isn't converged, or its settings don't name the source as the one active hub at its address. |
 | `409` | `node.offline`, `vpn.peer_unavailable`, `vpn.technician_incompatible`, `vpn.endpoint_unreachable` | `vpn`: a Node is offline, a peer can't move, a Node runs another Technician version, or peers can't reach the destination's endpoint. |
 | `409` | `operation.idempotency_conflict` | The idempotency key belongs to a different request. |

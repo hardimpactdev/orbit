@@ -279,6 +279,61 @@ async fn moves_the_hub_with_one_active_holder_and_keeps_dns_and_the_broker(app: 
     );
 }
 
+/// An operator device (a Mac or a Conn device) with a WireGuard key is a hub peer that runs no Technician: Orbit cannot
+/// restage it, so the move is refused until it leaves the hub. One without a key is no hub peer and blocks nothing.
+#[laravel::test(app = app::<OK>)]
+async fn unmanaged_hub_peers_refuse_the_move_before_anything_changes(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    fleet(&agent).await;
+    online(
+        &agent,
+        "mac",
+        "10.0.0.13",
+        "10.44.0.77",
+        "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMA=",
+        &[],
+    )
+    .await;
+    db::node_settings::set_platform("mac", "macos")
+        .await
+        .unwrap();
+    let (status, reply) = relocate(&s, "dst").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "vpn.unmanaged_peers_present");
+    assert!(
+        reply["error"]["message"].as_str().unwrap().contains("mac"),
+        "{reply}"
+    );
+    assert_eq!(relocations().await, 0);
+    assert!(agent.runs().is_empty());
+    assert_eq!(role("src", "vpn").await.as_deref(), Some("active"));
+    assert_eq!(role("dst", "vpn").await, None);
+    assert_eq!(
+        store::settings()
+            .await
+            .unwrap()
+            .unwrap()
+            .hub_node
+            .as_deref(),
+        Some("src")
+    );
+
+    // Without its WireGuard address the device is no hub peer: the move goes ahead without it.
+    store::set_wireguard_ip("mac", None).await.unwrap();
+    let (status, reply) = relocate(&s, "dst").await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let peers: Vec<&str> = reply["data"]["input"]["vpn"]["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(peers, ["peer"]);
+    let done = finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+}
+
 #[laravel::test(app = app::<OK>)]
 async fn imported_peers_refuse_the_move_before_anything_changes(app: Application) {
     let s = state(&app).await;
