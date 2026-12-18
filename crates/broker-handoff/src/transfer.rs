@@ -1016,6 +1016,7 @@ impl Pull {
 
 /// The fixtures the handoff's tests share, here and in the Technician: an operation key, a populated store and a tree
 /// reader.
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 #[allow(clippy::unwrap_used, clippy::missing_panics_doc)]
 pub mod test_support {

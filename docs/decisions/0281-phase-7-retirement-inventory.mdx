@@ -1,0 +1,183 @@
+---
+title: "ADR 0281: Phase 7 retirement inventory and historical data disposition"
+sidebarTitle: "0281 Retirement inventory"
+description: "Accepted (record only). One list of the eight Station HTTP requests Phase 2 already removed, the numbered Phase 7 retirements still to run, and what happens to each historical Station and Hub table or file. This record changes no schema, deletes no data and removes no compatibility path."
+---
+
+This record lists, in one place, what Phase 7 still has to retire and what it must keep. It drops the eight Station HTTP requests that Phase 2 already removed, describes each remaining numbered retirement (`7D-6a` to `7D-10`) with its definition sites, callers, proof and data, and gives every historical Station and Hub table or file an explicit disposition: **retain**, **migrate** or **eligible for later deletion**.
+
+## Status
+
+Accepted (record only). The retirements themselves run in `7D-6a` to `7D-10`.
+
+Principle: [Lean](/mission#principles). Code that nothing calls goes, but stored data stays until a decision names it, and no record here approves a deletion.
+
+## Context
+
+- Phase 2 removed Station's peer-link pairing (`2B-7`), managed mode and attention push (`2D-3`), and the thread title upload (`2D-7`). Their requests no longer leave any Station.
+- Phase 2 also removed the iPhone's push registration pair (`2D-4`), and `3L` removed the test-only panels helper `OrbitProfileClient::list_panels`.
+- The tables and files those paths wrote are still on users' disks and in Hub databases. Several are still read, and several are kept on purpose so an older store opens unchanged.
+- No single document joined those facts before the Phase 7 retirements start.
+
+## Decision
+
+### Rules for every Phase 7 retirement
+
+- This record is the scope of each numbered retirement. A slice whose planned scope differs updates this record first, in its own pull request.
+- No slice drops a table, deletes rows or files, or backfills data unless this record gives that table or file the disposition **migrate** or **eligible for later deletion**, and the slice names the decision that approves it.
+- A disposition of **retain** means the schema, the rows and the code that creates the table at open stay byte for byte.
+- A table this tree does not define is never named, migrated or deleted from a guess. It needs its schema provenance first (see [Hub tables from before the Rust Gateway](#hub-tables-from-before-the-rust-gateway)).
+
+### Station HTTP requests already retired in Phase 2
+
+These eight requests leave the Phase 7 list. Each has no caller in the tree, and the [Gateway caller inventory](#affects) keeps the seven release 2214 ids among its `commander.station` entries.
+
+| Request | Release 2214 id | Removed by | Former caller |
+| --- | --- | --- | --- |
+| `POST /api/v1/conn/environments/{environment}/pairings` | `conn-pairing-create` | `2B-7` | `conn-server environment link-orbit` |
+| `GET /api/v1/conn/environments/{environment}/pairings/{pairing}` | `conn-pairing-show` | `2B-7` | `conn-server environment link-orbit` |
+| `POST /api/v1/conn/managed/realtime` | `conn-managed-realtime` | `2D-3` | `conn-server/src/managed/` |
+| `POST /api/v1/conn/managed/authority` | `conn-managed-authority` | `2D-3` | `conn-server/src/managed/` |
+| `POST /api/v1/conn/managed/introspect` | `conn-managed-introspect` | `2D-3` | `conn-server/src/managed/` |
+| `POST /api/v1/conn/managed/ack` | `conn-managed-ack` | `2D-3` | `conn-server/src/managed/` |
+| `POST /api/v1/conn/managed/attention` | none | `2D-3` | `conn-server/src/attention.rs` (managed sender) |
+| `POST /api/v1/conn/environments/{environment}/threads` | `conn-thread-record` | `2D-7` | `conn-server/src/thread_push.rs` |
+
+Two Commander removals leave the list for the same reason:
+
+- **iPhone push registration pair (`2D-4`):** `PUT /api/v1/conn/me/push-device` and `DELETE /api/v1/conn/me/push-device/{device_id}`, sent by `conn/apps/ios/Conn/PushRegistration.swift`, which is gone with the APNs entitlement. The Hub serves no push route.
+- **Test-only panels helper (`3L`):** `GET /api/v1/conn/panels`, sent only by tests through `OrbitProfileClient::list_panels`. Panels come from the profile settings `panels` section.
+
+The `unsupported` baseline in `contracts/gateway-inventory/callers.json` is empty, so none of these ten requests can return without a reviewed baseline entry.
+
+## Remaining Phase 7 retirements
+
+Paths in this section are relative to the repository root. Station paths start at `conn/apps/server/crates/`, written here as `…/`.
+
+### 7D-6a: Station title outbox table
+
+- **Owner:** Conn Server engine (`conn-engine`).
+- **Definition sites:** `…/conn-engine/src/thread_push.rs:10-18` (`SCHEMA`: `thread_push_outbox` and its `thread_push_outbox_due` index), run at open by `…/conn-engine/src/store/mod.rs:294`.
+- **Surviving callers:** the retention sweep keeps every thread with a row (`…/conn-engine/src/retention.rs:227` and `:345`), and offline compaction copies the table verbatim (`retention.rs:424`). Nothing writes, sends, retries or deletes a row.
+- **Replacement proof:** Orbit learns a thread needs the user from the Station event stream (`…/conn-server/src/orbit_events.rs`). `thread_push::tests::legacy_thread_push_outbox_rows_survive_open_and_retention_without_uploads` (`…/conn-engine/src/thread_push_tests.rs:134`) proves the rows, index and table SQL stay byte for byte across open, thread changes, retention and compaction.
+- **Known losses:** titles in unsent rows were never delivered and never will be. The Hub has no thread index to receive them.
+- **Stored data and rollback:** rows hold thread ids and titles in each Station's `engine.sqlite`. A Station rolled back to a release before `2D-7` would try to send them to a request the Hub does not serve.
+- **Disposition:** **retain** the table, its rows, the schema at open, the retention protection and the verbatim compaction copy.
+
+### 7D-6b: Station attention outbox tables
+
+- **Owner:** Conn Server engine (`conn-engine`).
+- **Definition sites:** `…/conn-engine/src/attention.rs:28-50` (`attention_outbox`, `attention_outbox_due`, `attention_sent`, `attention_sent_age`), run at open by `…/conn-engine/src/store/mod.rs:293`.
+- **Surviving callers:** offline compaction copies both tables verbatim (`…/conn-engine/src/retention.rs:421-422`). Retention no longer protects a thread for an `attention_outbox` row. The retained helpers `shell_need` and `ulid` in the same file stay in use.
+- **Replacement proof:** the Station event stream (`orbit_events.rs`). `attention::tests::historical_attention_rows_survive_restarts_unchanged` (`…/conn-engine/src/attention_tests.rs:314`) proves the rows stay byte for byte across approvals, turn ends and two restarts.
+- **Known losses:** unsent attention rows are never delivered.
+- **Stored data and rollback:** rows in each Station's `engine.sqlite`. A rollback to a release before `2D-3` would try to send them through managed mode, which the Hub no longer serves.
+- **Disposition:** **retain** both tables, their rows and the schema at open.
+
+### 7D-8a: Old peer-link file
+
+- **Owner:** Conn Server (`conn-server`, `peers.rs`).
+- **Definition sites:** `…/conn-server/src/peers.rs:5` (the module rule: an old `peer-links.json` and the secret-store entry it names are neither read nor changed). No shipped code opens the file. Its path appears only in tests (`peers.rs` test module, `t3_carry.rs:627`, `console/mod.rs:272`).
+- **Surviving callers:** none. `peerLinks.list` and the MCP tool `conn_environment_links` list environments from Orbit, not from the file.
+- **Replacement proof:** Orbit authorizes every outbound call through the held session (`GET /api/v1/conn/environments/{environment}/session`, `swamp/proof/conn/environment-session.cases.yaml`). `peers::tests::an_old_peer_links_file_is_ignored` proves a listing shows none of the file and leaves it and its secret unchanged.
+- **Known losses:** links created before `2B-7` no longer authorize anything.
+- **Stored data and rollback:** the file and its secret-store entry may hold a peer bearer. A rollback to a release before `2B-7` would read it again.
+- **Disposition:** **retain** the file and its secret unread and unchanged. The tests that guard the rule stay.
+
+### 7D-8b: Station pairing links
+
+- **Owner:** Conn Server (`conn-server`, `auth.rs`) and its app database (`conn-app-db`).
+- **Definition sites:** `…/conn-app-db/database/migrations/2026_12_01_000006_create_auth_tables.rs:34` (`pairing_links`), `…/conn-app-db/src/models/pairing_link.rs`.
+- **Surviving callers:** `AuthStore::pairing_links` (`…/conn-server/src/auth.rs:1622`), the access list (`…/conn-server/src/http.rs:1283`), `conn-server pair` (`…/conn-server/src/console/commands/pair.rs`, `cli.rs:297`) and `auth pairing list` (`cli.rs:909`). Codes are still minted and exchanged. Since `2B-4` an ordinary pairing session enters no incoming route.
+- **Replacement proof:** `http::tests::incoming_access_*`, `quic_refuses_an_ordinary_pairing_session` and `binary_ws_v3_refuses_an_ordinary_pairing_session` (Conn Server status, `2B-4`).
+- **Known losses:** none beyond `2B-4`.
+- **Stored data and rollback:** code hashes, scopes and expiry. The T3 import (`auth.rs:2180-2281`, `t3_carry.rs`) reads and writes the same table.
+- **Disposition:** **retain**. The table is active.
+
+### 7D-8c: Saved Gateway address file
+
+- **Owner:** Conn Server (`conn-server`, `orbit_link.rs`).
+- **Definition sites:** `…/conn-server/src/orbit_link.rs:32` (`GATEWAY_FILE`, `orbit-gateway-url`) and `:587` (`configured_gateway`, which prefers `ORBIT_GATEWAY_URL`).
+- **Surviving callers:** `configured_gateway` reads the file on every start. Nothing writes it since `2B-7`.
+- **Replacement proof:** `orbit_link::tests::the_configured_gateway_is_the_override_then_the_saved_address` and `a_gateway_saved_by_an_earlier_link_is_still_read`.
+- **Known losses:** none while the file is read.
+- **Stored data and rollback:** one address per Station state directory. A Station linked before `2B-7` finds its Gateway only through this file unless `ORBIT_GATEWAY_URL` is set.
+- **Disposition:** **retain** the file and the read.
+
+### 7D-8d: Filing ids from older Commanders
+
+- **Owner:** Conn Server engine (`conn-engine`) and the Conn contract (`conn-contract`).
+- **Definition sites:** `…/conn-engine/src/reads.rs:527-537` (`getOlderSettledThreads` accepts `orbitProjectIds` and ignores the ids) and `…/conn-contract/src/generated.rs:8316` (the optional field).
+- **Surviving callers:** Commanders released before `3H-5b` send the field.
+- **Replacement proof:** filings are read from the Hub (`conn-thread-filing-list`, `swamp/proof/conn/thread-filing.cases.yaml`). `cargo test -p conn-engine older_settled_threads_page_and_trim` covers requests with `[85]`, `[]` and no list.
+- **Known losses:** none. Removing the field would give an older Commander blank pages.
+- **Stored data and rollback:** none stored.
+- **Disposition:** the code is **eligible for later deletion** once no supported Commander sends the field. No data is involved.
+
+### 7D-9a: Commander thread-start and reservation exports
+
+- **Owner:** Conn shared core (`conn-orbit`, `conn-ffi`).
+- **Definition sites:** `conn/crates/conn-orbit/src/thread_start.rs:441-467` (`reserve`, `reservation`, `release_reservation`, `finalize_reservation`, which return `ProfileError::Unsupported` or do nothing), with their UniFFI exports.
+- **Surviving callers:** none in shipped Desktop or iPhone screens.
+- **Replacement proof:** `create_thread_instance` creates the Instance through `instance-create`, and the `commander` decisions in `callers.json` check each replacement.
+- **Known losses:** the pre-warmed Instance. These are `removal` decisions with `adopted: false`, not yet decided.
+- **Stored data and rollback:** none.
+- **Disposition:** **retain** until the `removal` decisions are adopted. Then the code is **eligible for later deletion**.
+
+### 7D-9b: Doc comments that name unserved routes
+
+- **Owner:** Conn shared core (`conn-orbit`, `conn-ffi`, the generated `conn_ffi.swift`).
+- **Definition sites:** `conn/crates/conn-orbit/src/thread_start.rs:31-135` (`/conn/projects`, `/instances/check`, `/branches`, reservations) and `conn/crates/conn-orbit/src/tasks.rs:284`, `:504`, `:682` (`/conn/tasks`).
+- **Surviving callers:** none. The code behind each comment calls the served routes.
+- **Replacement proof:** the `replaced` decisions in `callers.json`.
+- **Known losses, data and rollback:** none.
+- **Disposition:** the comments are **eligible for later deletion** or rewording.
+
+### 7D-10: Contract history of unserved ids
+
+- **Owner:** Conn Gateway client (`conn-gateway-api`) and the Gateway caller inventory.
+- **Definition sites:** `…/conn-gateway-api/operations.txt:42-77` (the 30 `unsupported` release 2214 ids, seven marked `RETIRED`), `…/conn-gateway-api/CONTRACT.md`, the frozen fixture `…/conn-gateway-api/tests/release-2214.txt`, and the 13 `commander.station` entries in `contracts/gateway-inventory/callers.json`.
+- **Surviving callers:** none. `callers.py check` and `gateway_inventory.py check` read these rows to fail on any return of an unserved call.
+- **Replacement proof:** the empty `unsupported` baseline and `test_callers.py`.
+- **Known losses:** none.
+- **Stored data and rollback:** none.
+- **Disposition:** **retain**. The rows are the guard, and the fixture is history, never coverage.
+
+## Historical data disposition
+
+### Station tables and files
+
+| Table or file | Definition | State | Disposition |
+| --- | --- | --- | --- |
+| `thread_push_outbox` | `…/conn-engine/src/thread_push.rs:10-18`; retention `retention.rs:227`, `:345`, `:424` | Kept byte for byte, protected by retention, copied verbatim | **retain** |
+| `attention_outbox`, `attention_sent` | `…/conn-engine/src/attention.rs:28-50`; compaction `retention.rs:421-422` | Kept byte for byte, copied verbatim | **retain** |
+| `peer-links.json` and its secret | `…/conn-server/src/peers.rs:5` | Unread and unchanged | **retain** |
+| `pairing_links` | `…/conn-app-db/database/migrations/2026_12_01_000006_create_auth_tables.rs:34`; `…/conn-server/src/auth.rs:1622` | Active | **retain** |
+| `orbit-gateway-url` | `…/conn-server/src/orbit_link.rs:32`, `:587` | Read at start | **retain** |
+| `projects`, `scratch_project`, `receipts` | `…/conn-engine/src/store/schema.rs:91`, `:122`, `:126` | Active engine tables. Filings live in the Hub, and no local filing is backfilled into the Hub. | **retain** |
+
+### Hub tables
+
+| Table | Definition | State | Disposition |
+| --- | --- | --- | --- |
+| `conn_environments` | `crates/gateway-core/database/migrations/2026_12_07_000000_schema.rs:415` | Active in `crates/gateway-core/src/db/conn.rs` (`reserve`, `get`, `by_environment`) | **retain** |
+| `conn_held_sessions` | `2026_12_07_000000_schema.rs:1014-1058` (`ensure_conn_held_sessions`) | Active in `db/conn.rs` (`open`, `insert_issuing`, `set_held`) | **retain** |
+| `conn_node_held_sessions` | `crates/gateway-core/database/migrations/2026_12_09_030000_conn_node_environments.rs:20` | Active in `db/conn.rs` | **retain** |
+| `project_thread_filings` | `crates/gateway-core/database/migrations/2026_12_18_090000_project_thread_filings.rs:14` | Authoritative filings, served by `conn-thread-filing-list`, `-put` and `-delete` | **retain** |
+
+### Hub tables from before the Rust Gateway
+
+The collapsed schema migration adopts only a database that its earlier chain built (`2026_12_07_000000_schema.rs:17-58`) and drops only what `LEFT_OUT` names (`:67-102`). This tree defines no other historical Hub table. A table that a Hub database still holds from the PHP Gateway has no definition here, so its disposition waits for its schema provenance from that repository. This record names no such table and approves no deletion.
+
+## Consequences
+
+- Each Phase 7 retirement starts from one list with its callers, proof and data.
+- No row, file, schema or compatibility path changes with this record.
+- Every table and file listed is retained, except that the `7D-8d` and `7D-9b` code and, once adopted, the `7D-9a` exports become eligible for later deletion.
+
+## Affects
+
+- **Components:** `docs`, `contracts/gateway-inventory`. No code.
+- **Related decisions:** [ADR 0279: Drive tasks from Conn Server events](/decisions/0279-drive-tasks-from-conn-server-events).
+- **Chart:** none.
+- **Owning documentation (on completion):** `contracts/gateway-inventory/README.md`, `contracts/gateway-inventory/callers.md` and the Conn Server status page (`conn/apps/server/docs/status.md`).

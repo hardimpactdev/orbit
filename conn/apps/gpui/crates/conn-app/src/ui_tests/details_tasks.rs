@@ -42,6 +42,24 @@ async fn reopened_thread_opens_older_task_from_details_after_disk_restore(cx: &m
     open_older_task(cx, Some(&dir.path().join("threads.sqlite3"))).await;
 }
 
+fn wait_until(
+    cx: &mut TestAppContext,
+    app: &gpui_kit::Entity<ConnApp>,
+    what: &str,
+    mut ready: impl FnMut(&ConnApp, &gpui_kit::App) -> bool,
+) {
+    // Under allow_parking(), cx.condition enforces a 3 s real-time deadline that flakes under
+    // parallel SQLite load. Pump the parked scheduler up to 15 s and name the timed-out wait.
+    for _ in 0..1500 {
+        cx.run_until_parked();
+        if cx.read(|cx| ready(app.read(cx), cx)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {what}");
+}
+
 async fn open_older_task(cx: &mut TestAppContext, db: Option<&std::path::Path>) {
     cx.executor().allow_parking();
     let older = receipt();
@@ -107,14 +125,14 @@ async fn open_older_task(cx: &mut TestAppContext, db: Option<&std::path::Path>) 
     if db.is_some() {
         // Let the first open finish before closing it. The next device read runs
         // after the snapshot write, even if the snapshot arrived during restore.
-        cx.condition(&app, |app, _| {
+        wait_until(cx, &app, "initial thread snapshot to load", |app, _| {
             app.selected_timeline()
                 .is_some_and(|t| !t.entries.is_empty())
-        })
-        .await;
+        });
         cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-failed", cx)));
-        cx.condition(&app, |app, _| app.thread("thread-failed").is_some())
-            .await;
+        wait_until(cx, &app, "thread-failed selection to open", |app, _| {
+            app.thread("thread-failed").is_some()
+        });
         // Commit the first engine's queued writes before the replacement drops it.
         cx.read(|cx| app.read(cx).flush_primary_engine_for_test());
     }
@@ -134,13 +152,17 @@ async fn open_older_task(cx: &mut TestAppContext, db: Option<&std::path::Path>) 
     });
     // Details can open from the shell while the engine is still buffering stream items.
     click_row(cx, window, "Toggle thread details panel", MouseButton::Left);
-    cx.condition(&app, |app, _| {
-        app.thread_connected_for_test(THREAD)
-            && app.selected_timeline().is_some_and(|t| {
-                t.thread_id == THREAD && t.sequence.is_some() && !t.entries.is_empty()
-            })
-    })
-    .await;
+    wait_until(
+        cx,
+        &app,
+        "reopened thread to restore from disk with sequence and entries",
+        |app, _| {
+            app.thread_connected_for_test(THREAD)
+                && app.selected_timeline().is_some_and(|t| {
+                    t.thread_id == THREAD && t.sequence.is_some() && !t.entries.is_empty()
+                })
+        },
+    );
     let recent = cx.read(|cx| {
         app.read(cx)
             .selected_timeline()
@@ -168,19 +190,27 @@ async fn open_older_task(cx: &mut TestAppContext, db: Option<&std::path::Path>) 
         "Check older messages for tasks",
         MouseButton::Left,
     );
-    cx.condition(&app, |app, _| next(app).as_deref() == Some("oldest"))
-        .await;
+    wait_until(
+        cx,
+        &app,
+        "older task scan to advance to oldest cursor",
+        |app, _| next(app).as_deref() == Some("oldest"),
+    );
     click_row(
         cx,
         window,
         "Check older messages for tasks",
         MouseButton::Left,
     );
-    cx.condition(&app, |app, _| {
-        app.selected_timeline()
-            .is_some_and(|state| state.task_links.links.contains_key(&482))
-    })
-    .await;
+    wait_until(
+        cx,
+        &app,
+        "older task link #482 to load into details panel",
+        |app, _| {
+            app.selected_timeline()
+                .is_some_and(|state| state.task_links.links.contains_key(&482))
+        },
+    );
     click_row(cx, window, LINK, MouseButton::Left);
     cx.read(|cx| {
         let app = app.read(cx);

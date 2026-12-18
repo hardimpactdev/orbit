@@ -18,7 +18,8 @@ fn has_vpn_role(ctx: &Context) -> bool {
     Path::new(&format!("{}/vpn", ctx.roles.role_marks())).exists()
 }
 
-/// `vpn.converge`: the hub and the private DNS, from the Gateway's whole peer list and zone.
+/// `vpn.converge`: the hub from the Gateway's whole peer list, and the private DNS zone when an older Hub (or a Hub
+/// that has not seen this agent report `dns.converge`) still sends it here.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let input = HubInput::parse(params)?;
     let _role_lock = role::lock(&ctx.roles)?;
@@ -30,8 +31,11 @@ pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     let wireguard = converge_hub(&host, &input, |ports| {
         firewall::sync(&ctx.roles, Some(ports))
     })?;
-    let dns = input.publish_dns(&ctx.dns)?;
-    Ok(json!({"wireguard": wireguard, "dns": dns}))
+    let mut out = json!({"wireguard": wireguard});
+    if let Some(dns) = input.publish_dns(&ctx.dns)? {
+        out["dns"] = dns;
+    }
+    Ok(out)
 }
 
 /// `node.wireguard_converge`: this node's tunnel to the hub and its split DNS.
@@ -111,11 +115,10 @@ fn wireguard_bootstrap_with(
         .map_err(|error| format!("write WireGuard bootstrap result: {error}"))
 }
 
-/// Stops the hub after the `vpn` role has been removed.
+/// Stops the hub after the `vpn` role has been removed. The private DNS stays: it belongs to the `dns` role.
 pub fn role_removed(ctx: &Context, purge: bool) -> Result<Value, String> {
     remove_hub(
         &host(ctx.roles.wireguard_interface(), &ctx.roles.prefix)?,
-        &ctx.dns,
         purge,
     )
 }

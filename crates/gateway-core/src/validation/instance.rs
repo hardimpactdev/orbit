@@ -43,6 +43,18 @@ pub fn serves_web_kind(kind: &str) -> bool {
     !matches!(kind, "laravel-package" | "node-package")
 }
 
+/// Whether an Instance of a Project of `kind` with effective root `root` (its own, else the Project's) runs FrankenPHP:
+/// a web type with a web root, so not the checkout root `.` ([`web_root`]).
+pub fn serves_web_at(kind: &str, root: Option<&str>) -> bool {
+    serves_web_kind(kind) && root.is_some_and(|r| r != ".")
+}
+
+/// [`serves_web_at`] for Instance `i` of Project `p`: whether it runs FrankenPHP, so it can take a Route and its wake
+/// waits for HTTP.
+pub fn instance_serves_web(i: &Instance, p: &Project) -> bool {
+    serves_web_at(&p.kind, i.root.as_deref().or(p.root.as_deref()))
+}
+
 /// Uses the Project types from `project.detect`. A monorepo's Composer manifest is checked in its checkout.
 pub fn php_index_policy(i: &Instance, p: &Project) -> &'static str {
     if !i.is_default() {

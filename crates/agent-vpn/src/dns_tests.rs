@@ -58,6 +58,7 @@ fn serves_the_zone_with_orbit_ttl_and_split_horizon() {
     let out = dns
         .apply(Published {
             listen: "127.0.0.1".parse().unwrap(),
+            lan: None,
             zone: zone(),
         })
         .unwrap();
@@ -87,6 +88,7 @@ fn serves_the_zone_with_orbit_ttl_and_split_horizon() {
     let out = dns
         .apply(Published {
             listen: "127.0.0.1".parse().unwrap(),
+            lan: None,
             zone: next,
         })
         .unwrap();
@@ -101,7 +103,7 @@ fn serves_the_zone_with_orbit_ttl_and_split_horizon() {
     drop(dns);
     let again = Dns::new(Some(runtime.handle().clone()), &dir, 0);
     let saved = again.saved().unwrap().unwrap();
-    again.listen(saved.listen).unwrap();
+    again.listen(&saved.listeners()).unwrap();
     *again.zone.write().unwrap() = Arc::new(saved.zone);
     let port2 = again.port().expect("listening");
     assert_eq!(
@@ -136,6 +138,7 @@ fn a_repeat_apply_reports_no_change_and_bad_zones_are_refused() {
     let dns = Dns::detached(&dir);
     let published = Published {
         listen: "10.6.0.1".parse().unwrap(),
+        lan: None,
         zone: zone(),
     };
     assert_eq!(dns.apply(published.clone()).unwrap()["changed"], true);
@@ -147,6 +150,7 @@ fn a_repeat_apply_reports_no_change_and_bad_zones_are_refused() {
     let err = dns
         .apply(Published {
             listen: "10.6.0.1".parse().unwrap(),
+            lan: None,
             zone: bad,
         })
         .unwrap_err();
@@ -167,14 +171,14 @@ fn upstreams_skip_loopback_and_the_hub_itself() {
     let listen: IpAddr = "10.6.0.1".parse().unwrap();
     let conf = "# resolv\nnameserver 127.0.0.53\nnameserver 10.6.0.1\nnameserver 192.0.2.53\nnameserver fe80::1%2\nsearch lan\n";
     assert_eq!(
-        upstreams(conf, listen),
+        upstreams(conf, &[listen]),
         vec![
             "192.0.2.53".parse::<IpAddr>().unwrap(),
             "fe80::1".parse().unwrap()
         ]
     );
     assert_eq!(
-        upstreams("nameserver 127.0.0.53\n", listen),
+        upstreams("nameserver 127.0.0.53\n", &[listen]),
         vec![
             "1.1.1.1".parse::<IpAddr>().unwrap(),
             "8.8.8.8".parse().unwrap()
@@ -233,6 +237,7 @@ fn an_invalid_saved_zone_is_refused_at_startup_and_left_on_disk() {
     let out = dns
         .apply(Published {
             listen: "127.0.0.1".parse().unwrap(),
+            lan: None,
             zone: zone(),
         })
         .unwrap();
@@ -261,6 +266,7 @@ fn an_invalid_apply_leaves_the_saved_file_and_the_served_zone_unchanged() {
     let dns = Dns::new(Some(runtime.handle().clone()), &dir, 0);
     let good = Published {
         listen: "127.0.0.1".parse().unwrap(),
+        lan: None,
         zone: zone(),
     };
     dns.apply(good.clone()).unwrap();
@@ -283,6 +289,7 @@ fn an_invalid_apply_leaves_the_saved_file_and_the_served_zone_unchanged() {
         let err = dns
             .apply(Published {
                 listen: "127.0.0.2".parse().unwrap(),
+                lan: None,
                 zone,
             })
             .unwrap_err();
@@ -315,6 +322,7 @@ fn stop_for_handover_releases_the_port_and_keeps_the_saved_zone() {
     let dns = Dns::new(Some(runtime.handle().clone()), &dir, 0);
     let published = Published {
         listen: "127.0.0.1".parse().unwrap(),
+        lan: None,
         zone: zone(),
     };
     dns.apply(published.clone()).unwrap();
@@ -344,6 +352,7 @@ fn stop_for_handover_releases_the_port_and_keeps_the_saved_zone() {
     let out = dns
         .apply(Published {
             listen: published.listen,
+            lan: None,
             zone: next.clone(),
         })
         .unwrap();
@@ -375,6 +384,7 @@ fn a_handed_over_start_loads_nothing_onto_the_port() {
     Dns::detached(&dir)
         .apply(Published {
             listen: "127.0.0.1".parse().unwrap(),
+            lan: None,
             zone: zone(),
         })
         .unwrap();
@@ -405,4 +415,151 @@ fn the_probe_wants_an_authoritative_answer_on_udp_and_tcp() {
     let err = probe(address, &zone(), Duration::from_secs(2)).unwrap_err();
     assert!(err.starts_with("dns.probe_udp"), "{err}");
     echo.join().unwrap();
+}
+
+/// Asks `name` from `from` over UDP at `to:port`.
+fn ask_at(from: &str, to: &str, port: u16, name: &str) -> Message {
+    let mut query = Message::new(4243, MessageType::Query, OpCode::Query);
+    query.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+    let socket = UdpSocket::bind((from, 0)).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket
+        .send_to(&query.to_vec().unwrap(), (to, port))
+        .unwrap();
+    let mut buffer = [0u8; 4096];
+    let read = socket.recv(&mut buffer).unwrap();
+    Message::from_vec(&buffer[..read]).unwrap()
+}
+
+#[test]
+fn the_fallback_serves_the_wireguard_and_lan_addresses_and_drops_a_removed_lan() {
+    // The in-process fallback of a node whose orbit-dns.service does not own port 53 yet: both addresses answer over
+    // UDP and TCP, and a zone without `lan` retires the LAN listener.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    let dns = Dns::new(Some(runtime.handle().clone()), &dir, 0);
+    let wireguard: IpAddr = "127.0.0.1".parse().unwrap();
+    let lan: IpAddr = "127.0.0.2".parse().unwrap();
+    let out = dns
+        .apply(Published {
+            listen: wireguard,
+            lan: Some(lan),
+            zone: zone(),
+        })
+        .unwrap();
+    assert_eq!(out["lan"], "127.0.0.2");
+    let (wg_port, lan_port) = (dns.port_of(wireguard).unwrap(), dns.port_of(lan).unwrap());
+    for (address, port) in [(wireguard, wg_port), (lan, lan_port)] {
+        probe(
+            SocketAddr::new(address, port),
+            &zone(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        addresses(&ask_at("127.0.0.3", "127.0.0.2", lan_port, "shop.test.")),
+        vec![("10.6.0.7".to_string(), TTL)]
+    );
+    assert!(dns.saved_zone().unwrap().unwrap().lan.is_some());
+
+    dns.apply(Published {
+        listen: wireguard,
+        lan: None,
+        zone: zone(),
+    })
+    .unwrap();
+    assert_eq!(dns.port_of(lan), None, "the LAN listener is retired");
+    assert_eq!(
+        dns.port_of(wireguard),
+        Some(wg_port),
+        "the WireGuard socket stays"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while std::net::TcpStream::connect(("127.0.0.2", lan_port)).is_ok() {
+        assert!(Instant::now() < deadline, "the LAN listener closed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_lan_bind_failure_keeps_the_previous_listeners_zone_and_file() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    // A fixed port another socket already listens on at the LAN address.
+    let held = std::net::TcpListener::bind("127.0.0.4:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let dns = Dns::new(Some(runtime.handle().clone()), &dir, port);
+    let wireguard: IpAddr = "127.0.0.1".parse().unwrap();
+    if dns
+        .apply(Published {
+            listen: wireguard,
+            lan: None,
+            zone: zone(),
+        })
+        .is_err()
+    {
+        // 127.0.0.1 at that port is taken by something else on this host: nothing to prove here.
+        return;
+    }
+    let mut changed = zone();
+    changed
+        .records
+        .insert("gateway.orbit".into(), "10.6.0.99".parse().unwrap());
+    let err = dns
+        .apply(Published {
+            listen: wireguard,
+            lan: Some("127.0.0.4".parse().unwrap()),
+            zone: changed,
+        })
+        .unwrap_err();
+    assert!(err.starts_with("vpn.dns_listen_failed"), "{err}");
+    let saved = dns.saved_zone().unwrap().unwrap();
+    assert_eq!(saved.lan, None, "the file is unchanged");
+    assert_eq!(saved.zone, zone());
+    probe(
+        SocketAddr::new(wireguard, port),
+        &zone(),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    drop(held);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_stale_answer_fails_verification_of_the_new_zone() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    let dns = Dns::new(Some(runtime.handle().clone()), &dir, 0);
+    let old = zone();
+    dns.apply(Published {
+        listen: "127.0.0.1".parse().unwrap(),
+        lan: None,
+        zone: old.clone(),
+    })
+    .unwrap();
+    let address = SocketAddr::new("127.0.0.1".parse().unwrap(), dns.port().unwrap());
+    let mut new = old.clone();
+    new.suffixes
+        .insert("test".into(), "10.6.0.70".parse().unwrap());
+    new.records
+        .insert("gateway.orbit".into(), "10.6.0.20".parse().unwrap());
+    // The server still answers the old zone: the changed names are asked first and refuse it.
+    let err = verify_answers(address, &new, Some(&old), Duration::from_secs(2)).unwrap_err();
+    assert!(err.contains("published zone answers"), "{err}");
+    verify_answers(address, &old, Some(&new), Duration::from_secs(2)).unwrap();
+    let mut grown = new.clone();
+    grown
+        .records
+        .insert("docs.orbit".into(), "10.6.0.3".parse().unwrap());
+    assert_eq!(
+        probe_names(&grown, Some(&old)),
+        ["docs.orbit", "gateway.orbit", "test"]
+    );
+    assert_eq!(probe_names(&grown, Some(&grown))[0], "docs.orbit");
+    let _ = fs::remove_dir_all(&dir);
 }

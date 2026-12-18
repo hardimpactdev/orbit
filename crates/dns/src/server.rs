@@ -1,12 +1,15 @@
 //! The DNS protocol side: Hickory's UDP and TCP server with Orbit's answer rules, and the upstream forwarding. These
 //! are the rules of `orbit-agent-vpn`'s in-process server, which keeps serving until the hub moves to this process.
 //!
+//! - One [`Listener`] per address (the `WireGuard` address and the optional LAN address), all answering from the one
+//!   shared zone. No address any of them listens on is ever an upstream.
 //! - Zone names answer from [`Zone`]: A records with TTL [`DNS_TTL`] and the AA flag, NODATA for other types.
 //! - Every other name goes as the raw query to the upstreams: by default the non-loopback servers in
 //!   `/run/systemd/resolve/resolv.conf` (read again for each question), else `1.1.1.1` and `8.8.8.8`. UDP with a 2 s
 //!   timeout, then TCP when the answer is truncated or UDP fails. When no upstream answers, the reply is SERVFAIL.
 
 use std::{
+    collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{Arc, RwLock},
@@ -27,6 +30,7 @@ use orbit_vpn_zone::{Answer, DNS_TTL, Zone};
 use rustix::net::SocketType;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
+    sync::oneshot,
     task::JoinHandle,
 };
 
@@ -41,6 +45,9 @@ const FALLBACK: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 
 /// The zone being served, swapped whole on a reload.
 pub(crate) type Shared = Arc<RwLock<Arc<Zone>>>;
 
+/// Every socket address the server currently listens on, replaced whole on a reload.
+pub(crate) type Locals = Arc<RwLock<BTreeSet<SocketAddr>>>;
+
 /// Where forwarded questions go.
 #[derive(Debug, Clone)]
 pub(crate) enum Upstreams {
@@ -51,37 +58,70 @@ pub(crate) enum Upstreams {
 }
 
 /// Answers questions from the shared zone, forwarding the rest.
+#[derive(Clone)]
 pub(crate) struct Handler {
     pub(crate) zone: Shared,
-    /// The address the server listens on, never used as an upstream.
-    pub(crate) listen: SocketAddr,
+    /// The addresses the server listens on, never used as upstreams.
+    pub(crate) locals: Locals,
     pub(crate) upstreams: Upstreams,
     pub(crate) timeout: Duration,
 }
 
-/// UDP and TCP on `address`, served by `handler`. Answers the task and the bound address (the kernel's port for 0).
-pub(crate) fn serve(
-    address: SocketAddr,
-    handler: Handler,
-) -> std::io::Result<(JoinHandle<()>, SocketAddr)> {
+/// UDP and TCP served on one address until stopped.
+pub(crate) struct Listener {
+    bound: SocketAddr,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+impl Listener {
+    /// The address it listens on (the kernel's port for 0).
+    pub(crate) fn bound(&self) -> SocketAddr {
+        self.bound
+    }
+
+    /// Whether it stopped on its own, after an error.
+    pub(crate) fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+
+    /// Stops it and waits until both its sockets are closed.
+    pub(crate) async fn stop(self) {
+        drop(self.stop);
+        if let Err(err) = self.task.await {
+            tracing::error!(%err, address = %self.bound, "private DNS listener failed");
+        }
+    }
+}
+
+/// UDP and TCP on `address`, served by `handler`.
+pub(crate) fn serve(address: SocketAddr, handler: Handler) -> std::io::Result<Listener> {
     let (udp, tcp) = bind(address)?;
     let bound = udp.local_addr()?;
     let udp = tokio::net::UdpSocket::from_std(udp)?;
     let tcp = tokio::net::TcpListener::from_std(tcp)?;
-    let handler = Handler {
-        listen: bound,
-        ..handler
-    };
     let timeout = handler.timeout;
+    let (stop, stopped) = oneshot::channel::<()>();
     let task = tokio::spawn(async move {
         let mut server = Server::new(handler);
         server.register_socket(udp);
         server.register_listener(tcp, timeout.max(UPSTREAM_TIMEOUT), 4096);
-        if let Err(err) = server.block_until_done().await {
-            tracing::error!(%err, "private DNS stopped");
+        let shutdown = server.shutdown_token().clone();
+        let done = server.block_until_done();
+        tokio::pin!(done);
+        // Dropping the sender is the stop: the sockets close when the server's tasks return.
+        let result = tokio::select! {
+            result = &mut done => result,
+            _ = stopped => {
+                shutdown.cancel();
+                done.await
+            }
+        };
+        if let Err(err) = result {
+            tracing::error!(%err, address = %bound, "private DNS stopped");
         }
     });
-    Ok((task, bound))
+    Ok(Listener { bound, stop, task })
 }
 
 /// How many ports a bind to port 0 tries before it gives up.
@@ -220,14 +260,23 @@ impl Handler {
     /// The servers a forwarded question goes to, in order.
     async fn targets(&self) -> Vec<SocketAddr> {
         match &self.upstreams {
-            Upstreams::Fixed(list) => list
-                .iter()
-                .copied()
-                .filter(|target| *target != self.listen)
-                .collect(),
+            Upstreams::Fixed(list) => {
+                let locals = self.locals.read().expect("locals lock");
+                list.iter()
+                    .copied()
+                    .filter(|target| !locals.contains(target))
+                    .collect()
+            }
             Upstreams::ResolvConf(path) => {
+                let local: Vec<IpAddr> = self
+                    .locals
+                    .read()
+                    .expect("locals lock")
+                    .iter()
+                    .map(SocketAddr::ip)
+                    .collect();
                 let conf = tokio::fs::read_to_string(path).await.unwrap_or_default();
-                upstreams(&conf, self.listen.ip())
+                upstreams(&conf, &local)
                     .into_iter()
                     .map(|ip| SocketAddr::new(ip, PORT))
                     .collect()
@@ -259,14 +308,14 @@ impl Handler {
     }
 }
 
-/// The resolvers the hub forwards to: `nameserver` lines that are not loopback and not the hub's own address, else
-/// [`FALLBACK`].
-pub(crate) fn upstreams(resolv_conf: &str, listen: IpAddr) -> Vec<IpAddr> {
+/// The resolvers the hub forwards to: `nameserver` lines that are not loopback and none of the addresses the hub
+/// listens on (`local`), else [`FALLBACK`].
+pub(crate) fn upstreams(resolv_conf: &str, local: &[IpAddr]) -> Vec<IpAddr> {
     let found: Vec<IpAddr> = resolv_conf
         .lines()
         .filter_map(|line| line.trim().strip_prefix("nameserver"))
         .filter_map(|rest| rest.trim().split('%').next()?.parse().ok())
-        .filter(|ip: &IpAddr| !ip.is_loopback() && !ip.is_unspecified() && *ip != listen)
+        .filter(|ip: &IpAddr| !ip.is_loopback() && !ip.is_unspecified() && !local.contains(ip))
         .collect();
     if found.is_empty() {
         FALLBACK.iter().map(|ip| IpAddr::V4(*ip)).collect()
@@ -306,18 +355,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn upstreams_skip_loopback_and_the_hub_itself() {
-        let listen: IpAddr = "10.6.0.1".parse().unwrap();
-        let conf = "# resolv\nnameserver 127.0.0.53\nnameserver 10.6.0.1\nnameserver 192.0.2.53\nnameserver fe80::1%2\n";
+    fn upstreams_skip_loopback_and_every_hub_address() {
+        let local: [IpAddr; 2] = ["10.6.0.1".parse().unwrap(), "192.168.6.10".parse().unwrap()];
+        let conf = "# resolv\nnameserver 127.0.0.53\nnameserver 10.6.0.1\nnameserver 192.168.6.10\nnameserver 192.0.2.53\nnameserver fe80::1%2\n";
         assert_eq!(
-            upstreams(conf, listen),
+            upstreams(conf, &local),
             vec![
                 "192.0.2.53".parse::<IpAddr>().unwrap(),
                 "fe80::1".parse().unwrap()
             ]
         );
         assert_eq!(
-            upstreams("nameserver 127.0.0.53\n", listen),
+            upstreams("nameserver 127.0.0.53\n", &local),
             vec![
                 "1.1.1.1".parse::<IpAddr>().unwrap(),
                 "8.8.8.8".parse().unwrap()

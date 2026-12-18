@@ -67,10 +67,10 @@ async fn seed_existing_vpn() {
 
 fn vpn_agent() -> Application {
     crate::app::testing_with(|state| {
-        let agent = Agent::new(|kind, _| match kind {
+        let agent = Agent::new(|kind, params| match kind {
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": key(1)},
-                "dns": {"digest": "a".repeat(64)}
+                "dns": {"digest": crate::vpn::zone::expected_digest(kind, params).unwrap_or_default()}
             })),
             action::NODE_WIREGUARD_CONVERGE => {
                 Ok(json!({"public_key": key(33), "key_created": true}))
@@ -286,7 +286,7 @@ fn resolver_agent() -> Application {
         let agent = Agent::new_with_node(|node, kind, params| match kind {
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": key(1)},
-                "dns": {"digest": "a".repeat(64)}
+                "dns": {"digest": crate::vpn::zone::expected_digest(kind, params).unwrap_or_default()}
             })),
             action::NODE_WIREGUARD_CONVERGE => {
                 let checked = !params["dns"]["check"].is_null();
@@ -615,5 +615,361 @@ async fn an_unanswered_lan_resolver_is_undone_and_the_restore_follows_the_order_
     assert_eq!(
         stored_override(&db::get_node("beast").await.unwrap().unwrap()),
         None
+    );
+}
+
+// The independent DNS publisher (`dns.converge`) and the older agent's `vpn.converge` fallback.
+
+/// While set, the hub named `darkhub` (one test's alone) refuses `vpn.converge`, as a hub that cannot take orders.
+static DARKHUB_OFFLINE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Every agent answers the digest of the zone it was sent, except `stale`, which answers another one.
+fn dns_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new_with_node(|node, kind, params| match kind {
+            action::VPN_CONVERGE
+                if node == "darkhub"
+                    && DARKHUB_OFFLINE.load(std::sync::atomic::Ordering::SeqCst) =>
+            {
+                Err(orbit_proto::ActionError::coded(
+                    "agent.offline",
+                    "the hub takes no orders",
+                ))
+            }
+            action::VPN_CONVERGE => {
+                let mut out = json!({"wireguard": {"public_key": key(1)}});
+                if let Some(digest) = vpn::zone::expected_digest(kind, params) {
+                    out["dns"] = json!({"digest": digest});
+                }
+                Ok(out)
+            }
+            action::DNS_CONVERGE => {
+                let digest = if node == "stale" {
+                    "0".repeat(64)
+                } else {
+                    vpn::zone::expected_digest(kind, params).unwrap()
+                };
+                Ok(json!({"digest": digest, "served_by": "orbit-dns"}))
+            }
+            action::NODE_WIREGUARD_CONVERGE => Ok(json!({"public_key": key(33)})),
+            _ => Ok(json!({})),
+        });
+        state.bus = std::sync::Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// `node`'s agent reports the `dns.converge` capability.
+fn upgraded(s: &crate::api::tests::TestState, node: &str) {
+    s.node_states.record_known_roles(
+        node,
+        orbit_proto::state::KnownRoles {
+            known_roles: Some(orbit_proto::ROLES.iter().map(|&r| r.to_owned()).collect()),
+            capabilities: orbit_proto::CAPABILITIES
+                .iter()
+                .map(|&c| c.to_owned())
+                .collect(),
+        },
+    );
+}
+
+/// The hub `hub` (`10.44.0.1`, holding only `vpn`) and `dns_holder` holding `dns` at `10.44.0.9`.
+async fn split_fleet(s: &crate::api::tests::TestState, hub: &str, dns_holder: &str) {
+    let agent = s.bus.agent().unwrap();
+    db::insert_node(hub, hub, &[], Utc::now()).await.unwrap();
+    store::set_wireguard_ip(hub, Some("10.44.0.1".parse().unwrap()))
+        .await
+        .unwrap();
+    db::set_role(hub, "vpn", "active", Utc::now())
+        .await
+        .unwrap();
+    node(dns_holder, "10.44.0.9", Some("dns")).await;
+    for name in [hub, dns_holder] {
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+    }
+    seed_existing_vpn().await;
+    if hub != "vpn" {
+        let mut settings = store::settings().await.unwrap().unwrap();
+        settings.hub_node = Some(hub.into());
+        store::set_settings(&settings, Utc::now()).await.unwrap();
+    }
+}
+
+async fn converge(s: &crate::api::tests::TestState) -> Value {
+    let (status, reply) = call(s, Method::POST, CONVERGE, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    finished(s, reply["data"]["id"].as_str().unwrap()).await
+}
+
+#[laravel::test(app = dns_agent)]
+async fn an_older_hub_agent_keeps_private_dns_inside_vpn_converge(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    node("vpn", "10.44.0.1", Some("vpn")).await;
+    db::record_seal_key("vpn", &agent.seal_key("vpn"))
+        .await
+        .unwrap();
+    seed_existing_vpn().await;
+    // No capability reported: an agent from before `dns.converge` during a rolling upgrade.
+    let outcome = converge(&s).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+    let runs = agent.runs();
+    assert!(
+        runs.iter().all(|r| r.kind != action::DNS_CONVERGE),
+        "{runs:?}"
+    );
+    let hub = runs
+        .iter()
+        .find(|r| r.kind == action::VPN_CONVERGE)
+        .unwrap();
+    assert_eq!(hub.params["dns"]["suffixes"]["test"], "10.44.0.5");
+    let settings = store::settings().await.unwrap().unwrap();
+    assert_eq!(
+        settings.zone_digest,
+        vpn::zone::expected_digest(action::VPN_CONVERGE, &hub.params)
+    );
+    assert_eq!(store::dns_applied().await.unwrap(), None);
+}
+
+#[laravel::test(app = dns_agent)]
+async fn an_upgraded_hub_gets_the_zone_in_dns_converge_and_a_vpn_converge_without_it(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    node("vpn", "10.44.0.1", Some("vpn")).await;
+    db::node_settings::set_lan_ip("vpn", Some("192.168.6.1".parse().unwrap()))
+        .await
+        .unwrap();
+    db::record_seal_key("vpn", &agent.seal_key("vpn"))
+        .await
+        .unwrap();
+    seed_existing_vpn().await;
+    upgraded(&s, "vpn");
+    let outcome = converge(&s).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+    let runs = agent.runs();
+    let hub = runs
+        .iter()
+        .find(|r| r.kind == action::VPN_CONVERGE)
+        .unwrap();
+    assert!(hub.params.get("dns").is_none(), "{}", hub.params);
+    let dns: Vec<_> = runs
+        .iter()
+        .filter(|r| r.kind == action::DNS_CONVERGE)
+        .collect();
+    assert_eq!(dns.len(), 1, "{runs:?}");
+    assert_eq!(dns[0].node, "vpn");
+    assert_eq!(dns[0].params["listen"], "10.44.0.1");
+    assert_eq!(dns[0].params["lan"], "192.168.6.1");
+    assert_eq!(dns[0].params["zone"]["suffixes"]["test"], "10.44.0.5");
+    let applied = store::dns_applied().await.unwrap();
+    assert!(applied.is_some());
+    assert_eq!(
+        store::settings().await.unwrap().unwrap().zone_digest,
+        vpn::zone::expected_digest(action::DNS_CONVERGE, &dns[0].params)
+    );
+
+    // Nothing changed: an automatic push sends no zone again.
+    let before = agent.runs().len();
+    vpn::refresh(&s).await;
+    let operations = db::list_operations(
+        &db::OperationFilter {
+            node: Some("vpn"),
+            kind: Some(vpn::KIND),
+            status: None,
+            before: None,
+        },
+        1,
+    )
+    .await
+    .unwrap();
+    finished(&s, &operations[0].1.id.to_string()).await;
+    assert!(
+        agent.runs()[before..]
+            .iter()
+            .all(|r| r.kind != action::DNS_CONVERGE)
+    );
+    assert_eq!(store::dns_applied().await.unwrap(), applied);
+}
+
+#[laravel::test(app = dns_agent)]
+async fn separate_vpn_and_dns_owners_each_get_only_their_own_order(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    split_fleet(&s, "vpn", "resolver").await;
+    // Even an older hub never serves the zone when it does not hold `dns`.
+    upgraded(&s, "resolver");
+    let outcome = converge(&s).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+    let runs = agent.runs();
+    let hub = runs
+        .iter()
+        .find(|r| r.kind == action::VPN_CONVERGE)
+        .unwrap();
+    assert_eq!(hub.node, "vpn");
+    assert!(hub.params.get("dns").is_none(), "{}", hub.params);
+    let dns: Vec<_> = runs
+        .iter()
+        .filter(|r| r.kind == action::DNS_CONVERGE)
+        .collect();
+    assert_eq!(dns.len(), 1);
+    assert_eq!(dns[0].node, "resolver");
+    assert_eq!(dns[0].params["listen"], "10.44.0.9");
+    assert!(dns[0].params.get("lan").is_none());
+
+    // The holder's `lan_ip` becomes a listen address, and clearing it removes it again.
+    let (status, reply) = patch_node(&s, "resolver", json!({"lan_ip": "192.168.6.9"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let lan = runs_after(agent, runs.len(), 1).await;
+    let lan: Vec<_> = lan
+        .iter()
+        .filter(|r| r.kind == action::DNS_CONVERGE)
+        .collect();
+    assert_eq!(lan[0].params["lan"], "192.168.6.9");
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "resolver", json!({"lan_ip": null})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let cleared = runs_after(agent, before, 1).await;
+    let cleared: Vec<_> = cleared
+        .iter()
+        .filter(|r| r.kind == action::DNS_CONVERGE)
+        .collect();
+    assert!(
+        cleared[0].params.get("lan").is_none(),
+        "{}",
+        cleared[0].params
+    );
+}
+
+#[laravel::test(app = dns_agent)]
+async fn an_older_dns_holder_that_is_not_the_hub_is_refused_not_given_to_the_hub(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    split_fleet(&s, "vpn", "resolver").await;
+    upgraded(&s, "vpn");
+    let outcome = converge(&s).await;
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert_eq!(outcome["error_code"], "dns.agent_unsupported", "{outcome}");
+    let runs = agent.runs();
+    assert!(
+        runs.iter().all(|r| r.kind != action::DNS_CONVERGE),
+        "{runs:?}"
+    );
+    let hub = runs
+        .iter()
+        .find(|r| r.kind == action::VPN_CONVERGE)
+        .unwrap();
+    assert!(
+        hub.params.get("dns").is_none(),
+        "the hub never takes the zone"
+    );
+}
+
+#[laravel::test(app = dns_agent)]
+async fn a_reply_with_another_digest_is_refused_and_nothing_is_recorded(app: Application) {
+    let s = state(&app).await;
+    split_fleet(&s, "vpn", "stale").await;
+    upgraded(&s, "stale");
+    upgraded(&s, "vpn");
+    let outcome = converge(&s).await;
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert_eq!(outcome["error_code"], "dns.digest_mismatch", "{outcome}");
+    assert_eq!(store::dns_applied().await.unwrap(), None);
+}
+
+#[laravel::test(app = dns_agent)]
+async fn cluster_dns_reaches_the_dns_holder_while_the_hub_takes_no_orders(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    split_fleet(&s, "darkhub", "resolver").await;
+    node("beast", "10.44.0.5", None).await;
+    upgraded(&s, "resolver");
+    upgraded(&s, "darkhub");
+    let outcome = converge(&s).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+
+    DARKHUB_OFFLINE.store(true, std::sync::atomic::Ordering::SeqCst);
+    let id = db::clusters::insert(
+        &db::clusters::Fields {
+            name: "Lab".into(),
+            tld: Some("test".into()),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let answer = ClusterAnswer {
+        cluster_id: id,
+        tld: Some("test".into()),
+        names: vec!["shop.example.com".into()],
+        router_address: "10.44.0.6".parse().unwrap(),
+        router_lan: Some("192.168.1.1".parse().unwrap()),
+        lan_members: vec!["beast".into()],
+    };
+    let before = agent.runs().len();
+    let switched = vpn::cluster_dns_switch(&s, &answer).await;
+    DARKHUB_OFFLINE.store(false, std::sync::atomic::Ordering::SeqCst);
+    switched.unwrap();
+    let sent = agent.runs()[before..].to_vec();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].kind, action::DNS_CONVERGE);
+    assert_eq!(sent[0].node, "resolver");
+    assert_eq!(sent[0].params["zone"]["suffixes"]["test"], "10.44.0.6");
+    assert_eq!(
+        sent[0].params["zone"]["overrides"]["beast"]["test"],
+        "192.168.1.1"
+    );
+    vpn::cluster_dns_withdraw(&s, id).await.unwrap();
+    let last = agent.runs().last().cloned().unwrap();
+    assert_eq!(last.kind, action::DNS_CONVERGE);
+    assert_eq!(last.params["zone"]["suffixes"]["test"], "10.44.0.5");
+}
+
+/// The binary's `dns_pin` hook, signing a pin for the node it is asked about.
+fn pinning_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new(|kind, params| match kind {
+            action::ROLE_ADD => Ok(json!({"role": params["role"], "pin": params["dns"]})),
+            _ => Ok(json!({})),
+        });
+        state.bus = std::sync::Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+        state.hooks.dns_pin = Some(|_, node| {
+            let node = node.to_owned();
+            Box::pin(async move {
+                Some(json!({"commit": "c".repeat(40), "url": format!("grant-for-{node}")}))
+            })
+        });
+    })
+}
+
+#[laravel::test(app = pinning_agent)]
+async fn a_cold_dns_only_install_carries_the_destinations_own_pin(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    node("resolver", "10.44.0.9", None).await;
+    node("beast", "10.44.0.5", None).await;
+    for name in ["resolver", "beast"] {
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+    }
+    crate::operations::node::install_role(&s, "resolver", "dns")
+        .await
+        .unwrap();
+    crate::operations::node::install_role(&s, "beast", "app-dev")
+        .await
+        .unwrap();
+    let runs = agent.runs();
+    assert_eq!(runs[0].params["role"], "dns");
+    assert_eq!(runs[0].params["dns"]["url"], "grant-for-resolver");
+    assert!(
+        runs[1].params.get("dns").is_none(),
+        "only the dns role carries a pin"
     );
 }

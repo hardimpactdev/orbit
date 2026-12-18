@@ -3234,6 +3234,7 @@ dependencies = [
  "orbit-agent-vpn",
  "orbit-ai-forwarder",
  "orbit-atomic-file",
+ "orbit-broker-handoff",
  "orbit-broker-inspect",
  "orbit-caddy",
  "orbit-command",
@@ -3249,6 +3250,7 @@ dependencies = [
  "orbit-proto",
  "orbit-proxy",
  "orbit-redact",
+ "orbit-vpn-zone",
  "rcgen",
  "regex",
  "reqwest",
@@ -3376,6 +3378,30 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "tempfile",
+]
+
+[[package]]
+name = "orbit-broker-handoff"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "hmac 0.12.1",
+ "orbit-atomic-file",
+ "orbit-broker-inspect",
+ "orbit-proto",
+ "rcgen",
+ "ring",
+ "rustix",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "tracing",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -3734,6 +3760,7 @@ dependencies = [
  "orbit-agent",
  "orbit-ai-forwarder",
  "orbit-atomic-file",
+ "orbit-broker-handoff",
  "orbit-ext-ai-router",
  "orbit-ext-analytics",
  "orbit-ext-conn",
@@ -4233,6 +4260,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

@@ -1,7 +1,8 @@
 //! The fleet's WireGuard network and private DNS (`docs/concepts/vpn.mdx`).
 //!
-//! - `vpn.converge`, on the node with the `vpn` role: the hub interface and every peer, and the private DNS zone the
-//!   agent serves itself ([`hub`], [`dns`], [`zone`]).
+//! - `vpn.converge`, on the node with the `vpn` role: the hub interface and every peer ([`hub`]). An older Hub, or a
+//!   Hub talking to an agent that does not report `dns.converge`, also sends the private DNS zone in it ([`dns`],
+//!   [`zone`]); otherwise the zone comes in `dns.converge`, on the `dns` role holder, independent of this crate's hub.
 //! - `node.wireguard_converge`, on every other node, as a phase of node converge: the node's own tunnel to the hub and
 //!   its split DNS ([`peer`], [`peer_dns`]). A node without its private key gets a new key pair and reports the public
 //!   key.
@@ -57,12 +58,16 @@ pub use host::Host;
 pub use peer::Input as PeerInput;
 use zone::Zone;
 
-/// The WireGuard peers, private DNS zone and transport ports for `vpn.converge`.
+/// The WireGuard peers, transport ports and, from a Hub that publishes DNS through the hub, the private DNS zone for
+/// `vpn.converge`.
 #[derive(Debug, Deserialize)]
 pub struct HubInput {
     #[serde(flatten)]
     wireguard: hub::Input,
-    dns: Zone,
+    /// The zone, when the Hub still publishes DNS inside `vpn.converge` (an agent it has not seen report
+    /// `dns.converge`). Absent, the hub converge leaves the private DNS as it is.
+    #[serde(default)]
+    dns: Option<Zone>,
     transport_ports: TransportPorts,
 }
 
@@ -74,17 +79,22 @@ impl HubInput {
         Ok(input)
     }
 
-    /// Checks the private DNS zone before any host changes.
+    /// Checks the private DNS zone, when one came, before any host changes.
     pub fn validate_dns(&self) -> Result<(), String> {
-        self.dns.validate()
+        self.dns.as_ref().map_or(Ok(()), Zone::validate)
     }
 
-    /// Publishes the private DNS zone on the hub address.
-    pub fn publish_dns(self, dns: &dns::Dns) -> Result<Value, String> {
-        dns.apply(dns::Published {
-            listen: IpAddr::V4(self.wireguard.address.ip),
-            zone: self.dns,
-        })
+    /// Publishes the private DNS zone, when one came, on the hub address. `None` when the order carried none.
+    pub fn publish_dns(self, dns: &dns::Dns) -> Result<Option<Value>, String> {
+        self.dns
+            .map(|zone| {
+                dns.apply(dns::Published {
+                    listen: IpAddr::V4(self.wireguard.address.ip),
+                    lan: None,
+                    zone,
+                })
+            })
+            .transpose()
     }
 }
 
@@ -163,16 +173,16 @@ pub fn wireguard_down(host: &Host) -> Result<Value, String> {
     boot::down(host)
 }
 
-/// Stops the hub and its DNS and deletes their files. The key stays unless `purge`. The `vpn` role leaves the node, so
-/// a relocation's fence goes too: a later `vpn` role may make a hub here again.
-pub fn remove_hub(host: &Host, dns: &dns::Dns, purge: bool) -> Result<Value, String> {
+/// Stops the hub and deletes its files. The key stays unless `purge`. The `vpn` role leaves the node, so a relocation's
+/// fence goes too: a later `vpn` role may make a hub here again. Takes no DNS: the private DNS belongs to the `dns`
+/// role, which retires it on its own removal.
+pub fn remove_hub(host: &Host, purge: bool) -> Result<Value, String> {
     let stopped = locked(host, || {
         let stopped = hub::remove(host, purge);
         host::remove(&host.fence()).map_err(|error| format!("vpn.hub_remove_failed: {error}"))?;
         Ok(stopped)
     })?;
-    let dns = dns.withdraw()?;
-    Ok(json!({"hub_stopped": stopped, "dns_withdrawn": dns}))
+    Ok(json!({"hub_stopped": stopped}))
 }
 
 /// Fences the former hub of a relocation: persists the fence, then stops its boot unit and deletes its interface,

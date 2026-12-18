@@ -109,7 +109,7 @@ final class OrbitState {
         } catch AgentClientError.endpointUnavailable {
             whoami = nil
             gatewayReachable = true
-            checkError = "Gateway doesn't support /nodes/whoami yet"
+            checkError = "The Hub doesn't support /nodes/whoami yet"
         } catch AgentClientError.unrecognizedIP(let msg) {
             whoami = nil
             gatewayReachable = true
@@ -278,7 +278,7 @@ final class OrbitState {
                 try await Task.sleep(for: pollInterval)
             } catch AgentClientError.socketUnavailable where external {
                 throw AgentClientError.daemonError(
-                    "The externally managed dev.hardimpact.orbit-agent daemon is not responding. Check that it is running, then try again."
+                    "The externally managed dev.hardimpact.orbit-agent Technician is not responding. Check that it is running, then try again."
                 )
             } catch AgentClientError.socketUnavailable where refusal != nil {
                 throw AgentClientError.daemonError(refusal ?? "")
