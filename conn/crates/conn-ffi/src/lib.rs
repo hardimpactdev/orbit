@@ -21,6 +21,11 @@ mod mcp_app;
 mod model_picker;
 pub use mcp_app::{FfiMcpToolInfo, ThreadMcpApp};
 mod offline;
+mod open_thread;
+pub use crate::open_thread::{
+    FfiOpenActivity, FfiOpenGoal, FfiOpenGoalStatus, FfiOpenRequest, FfiOpenRequestKind,
+    FfiOpenThreadState, connection_lost,
+};
 mod orbit;
 mod orbit_panels;
 mod outbox;
@@ -159,6 +164,7 @@ const _: () = {
     assert_send_sync::<FfiWorkGroupTiming>();
     assert_send_sync::<FfiTimelineEntry>();
     assert_send_sync::<FfiThreadSnapshot>();
+    assert_send_sync::<FfiOpenThreadState>();
     assert_send_sync::<FfiOrbitErrorReason>();
     assert_send_sync::<FfiError>();
     assert_send_sync::<FfiOrbitMe>();
