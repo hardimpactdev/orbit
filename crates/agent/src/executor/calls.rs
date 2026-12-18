@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use orbit_proto::rpc::{
-    CaddyMetricsDiscovery, CancelOrder, CancelOrderReply, DatabaseQuery, DatabaseSchema,
-    DatabaseTables, DependencyScan, DockerProcessState, FirewallList, Handler, NodeDoctor,
-    ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs, ScheduleLogsReply, SchemaTables,
-    TableNames, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply, ToolScan,
-    ToolScanReply, WebsocketHealth,
+    BrokerInspect, BrokerInspection, CaddyMetricsDiscovery, CancelOrder, CancelOrderReply,
+    DatabaseQuery, DatabaseSchema, DatabaseTables, DependencyScan, DockerProcessState,
+    FirewallList, Handler, NodeDoctor, ProcessLogs, ProcessLogsReply, QueryRows, ScheduleLogs,
+    ScheduleLogsReply, SchemaTables, TableNames, TaskMetrics, TaskMetricsReply, TaskReceipt,
+    TaskTurn, TaskTurnReply, ToolScan, ToolScanReply, WebsocketHealth,
 };
 
 use super::{Context, bus::Running, database, firewall, journal::Journal, processes, schedules};
@@ -91,6 +91,10 @@ impl Handler for Calls {
 
     fn tool_scan(&self, _: ToolScan) -> Result<ToolScanReply, String> {
         Ok(crate::observer::tool_scan(&self.0))
+    }
+
+    fn broker_inspect(&self, call: BrokerInspect) -> Result<BrokerInspection, String> {
+        redacted(super::roles::nats::inspect(&call))
     }
 
     fn database_tables(&self, call: DatabaseTables) -> Result<TableNames, String> {
