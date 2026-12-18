@@ -2111,3 +2111,31 @@ async fn answering_a_remote_childs_question_cancels_its_wake() {
     tokio::join!(follow, check);
     f.service.stop_remote_tasks().await;
 }
+
+/// This build says it can bind a forwarded launch to a folder on its host (Phase 2G-5), so a
+/// peer may send it one. The field stays optional in the catalog: an older peer leaves it out,
+/// and a sender reads that as no support.
+#[tokio::test(flavor = "current_thread")]
+async fn capabilities_advertise_existing_folder_launch_as_an_optional_feature() {
+    let f = fixture("peers-folder-capability");
+    let mut swamp = Client::open(&f.service, client(true)).await;
+    let capabilities = swamp.ok("orchestrator_capabilities", json!({})).await;
+    assert_eq!(
+        capabilities["features"][crate::peers::EXISTING_FOLDER_LAUNCH],
+        true,
+        "{capabilities}"
+    );
+    let entry: Value = include_str!("../catalog.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|tool| tool["name"] == "orchestrator_capabilities")
+        .unwrap();
+    let required = &entry["outputSchema"]["properties"]["features"]["required"];
+    assert!(
+        !required
+            .as_array()
+            .unwrap()
+            .contains(&json!(crate::peers::EXISTING_FOLDER_LAUNCH)),
+        "{required}"
+    );
+}
