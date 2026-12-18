@@ -18,9 +18,10 @@ use bollard::models::{
 };
 use bollard::query_parameters::{
     AttachContainerOptionsBuilder, CreateContainerOptionsBuilder, CreateImageOptionsBuilder,
-    InspectImageOptions, ListContainersOptionsBuilder, ListVolumesOptionsBuilder,
-    LogsOptionsBuilder, RemoveContainerOptionsBuilder, RemoveVolumeOptions,
-    RenameContainerOptionsBuilder, UploadToContainerOptionsBuilder, WaitContainerOptionsBuilder,
+    DownloadFromContainerOptionsBuilder, InspectImageOptions, ListContainersOptionsBuilder,
+    ListVolumesOptionsBuilder, LogsOptionsBuilder, RemoveContainerOptionsBuilder,
+    RemoveVolumeOptions, RenameContainerOptionsBuilder, UploadToContainerOptionsBuilder,
+    WaitContainerOptionsBuilder,
 };
 use bytes::Bytes;
 use futures::{Stream, TryFutureExt as _, TryStreamExt as _};
@@ -628,6 +629,15 @@ impl Client {
         Ok(())
     }
 
+    /// The labels of a named volume, or `None` when no volume has the name.
+    ///
+    /// # Errors
+    /// Returns an error when the daemon cannot inspect volumes.
+    pub async fn volume_labels(&self, name: &str) -> Result<Option<BTreeMap<String, String>>> {
+        Ok(optional(self.0.inspect_volume(name).await)?
+            .map(|volume| volume.labels.into_iter().collect()))
+    }
+
     /// Lists named volumes with the requested labels.
     ///
     /// # Errors
@@ -660,6 +670,46 @@ impl Client {
                 .await,
         )?
         .is_some())
+    }
+
+    /// Streams a tar archive of `path` in a container, running or stopped. The archive's entries are named from the
+    /// path's last component, and a volume mounted at `path` is read from the volume itself.
+    pub fn archive(&self, container: &str, path: &str) -> impl Stream<Item = Result<Bytes>> + '_ {
+        self.0
+            .download_from_container(
+                container,
+                Some(
+                    DownloadFromContainerOptionsBuilder::default()
+                        .path(path)
+                        .build(),
+                ),
+            )
+            .map_err(|e| container_error(e, "docker.archive_failed"))
+    }
+
+    /// Extracts a tar archive under the directory `path` of a created container, keeping each entry's owner and mode
+    /// as the archive records them. A volume mounted below `path` receives the entries under its mount point.
+    ///
+    /// # Errors
+    /// Returns an error when the archive cannot be read or the daemon refuses it.
+    pub async fn extract(
+        &self,
+        container: &str,
+        path: &str,
+        tar: impl Stream<Item = std::io::Result<Vec<u8>>> + Send + 'static,
+    ) -> Result<()> {
+        self.0
+            .upload_to_container(
+                container,
+                Some(
+                    UploadToContainerOptionsBuilder::default()
+                        .path(path)
+                        .build(),
+                ),
+                bollard::body_try_stream(tar.map_ok(Bytes::from)),
+            )
+            .await
+            .map_err(|e| container_error(e, "docker.extract_failed"))
     }
 
     /// Runs a command with optional stdin. Only the exit result is returned.

@@ -162,6 +162,18 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::DATABASE_SERVER_DESTROY => {
             database::server_destroy(ctx, &req.params).map_err(ActionError::from)
         }
+        action::DATABASE_SERVER_TRANSFER_EXPORT => {
+            database::server_transfer_export(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_SERVER_TRANSFER_IMPORT => {
+            database::server_transfer_import(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_SERVER_TRANSFER_RETIRE => {
+            database::server_transfer_retire(ctx, &req.params).map_err(ActionError::from)
+        }
+        action::DATABASE_SERVER_TRANSFER_RESTORE => {
+            database::server_transfer_restore(ctx, &req.params).map_err(ActionError::from)
+        }
         action::DATABASE_IMPORT => database::import(ctx, &req.params).map_err(ActionError::from),
         action::DATABASE_WRITE => database::read::write(&req.params).map_err(ActionError::from),
         action::WEBSOCKET_LISTENER => {
