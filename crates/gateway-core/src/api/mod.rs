@@ -214,6 +214,18 @@ impl ApiError {
         self
     }
 
+    /// The error with `key` set in its `details` object, keeping the details it already has.
+    #[must_use]
+    pub fn with_detail(mut self, key: &str, value: serde_json::Value) -> Self {
+        match &mut self.details {
+            Some(serde_json::Value::Object(details)) => {
+                details.insert(key.to_owned(), value);
+            }
+            _ => self.details = Some(json!({ key: value })),
+        }
+        self
+    }
+
     /// The HTTP status the error answers with.
     pub fn status(&self) -> StatusCode {
         self.status
