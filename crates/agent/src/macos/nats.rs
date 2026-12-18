@@ -252,6 +252,10 @@ impl rpc::Handler for MacRpcHandler {
         self.relay.task_metrics(call).await
     }
 
+    async fn task_history(&self, call: rpc::TaskHistory) -> Result<rpc::TaskHistoryReply, String> {
+        self.relay.task_history(call).await
+    }
+
     async fn task_receipt(
         &self,
         call: rpc::TaskReceipt,
