@@ -812,12 +812,13 @@ fn seed(
         named?;
         resumed?;
     }
+    // Nested replicas can skip deployments and still refresh from an older paired seed.
     for old in m
         .snapshots()?
         .into_iter()
         .rev()
         .filter(|n| n.starts_with("seed-") && *n != seed)
-        .skip(1)
+        .skip(if m.nested() { 4 } else { 1 })
     {
         m.snapshot_delete(&old)?;
     }
@@ -1526,7 +1527,7 @@ mod tests {
     }
 
     #[test]
-    fn pruning_keeps_the_newest_previous_pair_across_a_retake() {
+    fn seed_pruning_keeps_five_nested_pairs_and_two_plain_seeds_across_retakes() {
         let mut m = fresh();
         m.nested = true;
         let ordered = super::super::incus::ordered_snapshots(
@@ -1541,9 +1542,18 @@ mod tests {
         .unwrap();
         m.snapshots =
             super::super::nested::paired(ordered, &["seed-zzz".into(), "seed-aaa".into()]);
-        for _ in 0..2 {
-            seed(&mut m, "bbb", true, false, None).unwrap();
-            assert_eq!(m.snapshots, ["seed-aaa", "seed-bbb"]);
+        let mut plain = fresh();
+        plain.snapshots = m.snapshots.clone();
+        for commit in ["ccc", "ddd", "eee", "bbb", "bbb"] {
+            seed(&mut m, commit, true, false, None).unwrap();
+            seed(&mut plain, commit, true, false, None).unwrap();
+            if commit == "bbb" {
+                assert_eq!(
+                    m.snapshots,
+                    ["seed-aaa", "seed-ccc", "seed-ddd", "seed-eee", "seed-bbb"]
+                );
+                assert_eq!(plain.snapshots, ["seed-eee", "seed-bbb"]);
+            }
         }
         let at = |step: &str| m.calls.iter().position(|c| c == step).unwrap();
         assert!(at("snapshot_rename:next-bbb:seed-bbb") < at("snapshot_delete:seed-zzz"));

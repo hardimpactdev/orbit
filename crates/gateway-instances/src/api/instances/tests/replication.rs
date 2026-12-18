@@ -1571,6 +1571,53 @@ async fn deferred_wakeup_and_gateway_release_settlement_respect_non_readiness_an
 }
 
 #[laravel::test(app=replica_app)]
+async fn replica_inner_refresh_prefers_the_last_distinct_verified_commit(app: Application) {
+    let s = state(&app).await;
+    let (id, _, first) = nested_fixture(&s).await;
+    let offers = |generation: &Value| {
+        s.bus
+            .agent()
+            .unwrap()
+            .runs()
+            .into_iter()
+            .filter(|r| {
+                r.params["plan"]["generation"] == *generation
+                    && r.params["action"]["step"] == "offer"
+            })
+            .map(|r| r.params["action"].clone())
+            .collect::<Vec<_>>()
+    };
+    let initial = offers(&first);
+    assert_eq!(initial[1]["inner_transfer"], "zfs_refresh");
+    assert!(initial[1].get("inner_base_snapshot").is_none());
+
+    let a = "a".repeat(40);
+    let b = "b".repeat(40);
+    for (commit, base) in [
+        (a.as_str(), None), // The fixture's abbreviated version is not a full SHA.
+        (&a, None),         // Same-commit retake.
+        (&b, Some(format!("seed-{a}"))),
+        ("0000001", None), // Snapshot-only destination.
+    ] {
+        idb::set_seed(id, &format!("seed-{commit}"), commit, Utc::now())
+            .await
+            .unwrap();
+        let op = set(&s, id, "remote", true).await;
+        assert_eq!(done(&s, &op).await["status"], "succeeded");
+        let actions = offers(&op["id"]);
+        assert!(actions[0].get("inner_base_snapshot").is_none());
+        assert_eq!(
+            actions[1]["inner_transfer"] == "zfs_refresh",
+            commit != "0000001"
+        );
+        assert_eq!(
+            actions[1].get("inner_base_snapshot"),
+            base.map(Value::String).as_ref()
+        );
+    }
+}
+
+#[laravel::test(app=replica_app)]
 async fn replication_negotiates_each_inner_offer_without_remembering_node_capabilities(
     app: Application,
 ) {
