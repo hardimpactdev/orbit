@@ -838,6 +838,11 @@ pub(crate) async fn end(
         .bind(task)
         .statement()
         .await?;
+    // An ended task retries nothing.
+    sql("DELETE FROM task_retries WHERE task_id = ?1")?
+        .bind(task)
+        .statement()
+        .await?;
     Ok(())
 }
 
