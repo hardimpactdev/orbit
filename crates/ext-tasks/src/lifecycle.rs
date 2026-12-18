@@ -333,12 +333,7 @@ pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
         .await
         .map_err(crate::database_error)?
         .into();
-    if let Target::Mac(runner) = target(&*host, task).await? {
-        match runner::admit(&*host, &runner, task.project_id).await {
-            Err(refusal) if refusal.code == runner::NODE_UNAVAILABLE => {}
-            admitted => admitted?,
-        }
-    }
+    check_startable(&*host, task).await?;
     queue_start(task.id).await?;
     let id = task.id;
     laravel::db::after_commit(move || async move {
@@ -352,6 +347,17 @@ pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
     })
     .await
     .map_err(crate::database_error)
+}
+
+/// Refuses a task no wait can start (see [`enter_todo`]); an offline runner node is no refusal.
+async fn check_startable(host: &dyn Host, task: &Row) -> HostResult<()> {
+    if let Target::Mac(runner) = target(host, task).await? {
+        match runner::admit(host, &runner, task.project_id).await {
+            Err(refusal) if refusal.code == runner::NODE_UNAVAILABLE => {}
+            admitted => admitted?,
+        }
+    }
+    Ok(())
 }
 
 /// Reserves the task's Instance name, unless it has one, and records its requested start.
@@ -378,11 +384,29 @@ pub(crate) async fn starts_settled() {
 }
 
 /// The Gateway's start: queues every top-level `todo` task whose start is not queued, oldest ready first, so a task
-/// that entered `todo` just before a restart still starts. The resume that follows starts it.
-pub(crate) async fn queue_unqueued() -> HostResult<()> {
+/// that entered `todo` just before a restart still starts. The resume that follows starts it. A task no wait can start
+/// (a legacy one whose runner node is gone) is flagged `start_failed` instead, and its unused reservation goes.
+pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
     tasks::transaction(async {
-        for id in store::unqueued_todo().await? {
-            queue_start(id).await?;
+        for task in store::unqueued_todo().await? {
+            let Some(row) = store::get(task).await? else {
+                continue;
+            };
+            match check_startable(host, &row).await {
+                Ok(()) => queue_start(task).await?,
+                Err(refusal) if refusal.status < 500 => {
+                    store::release_reservation(task).await?;
+                    store::flag(
+                        task,
+                        AttentionReason::StartFailed,
+                        Some(&refusal.message),
+                        Utc::now(),
+                    )
+                    .await?;
+                    tasks::publish(tasks::UPDATED, task).await?;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(())
     })
@@ -590,11 +614,11 @@ pub(crate) async fn resume_waiting(
     project: Option<i64>,
     claim: Claim,
 ) -> HostResult<()> {
-    let resumes = store::requested_starts(project)
-        .await?
-        .into_iter()
-        .map(|id| resume_task(Arc::clone(host), id, claim));
-    futures::future::join_all(resumes).await;
+    // One at a time, oldest ready first: each resume waits only for core's admission decision, so an older start
+    // takes a free slot before a newer one asks.
+    for id in store::requested_starts(project).await? {
+        resume_task(Arc::clone(host), id, claim).await;
+    }
     Ok(())
 }
 
@@ -641,7 +665,10 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
     if !requested || tasks::status_of(&task)? != TaskStatus::Todo {
         return Ok(());
     }
-    start_resumed(&host, lock, id, Trigger::Resumed, None).await
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    start_resumed(&host, lock, id, Trigger::Resumed, Some(tx)).await?;
+    let _ = rx.await;
+    Ok(())
 }
 
 /// Starts the provisioning attempt of a resumed or queued start, holding the task's lock until it ends. It is the same
@@ -919,6 +946,9 @@ async fn provision(
     if runner.is_none()
         && trigger != Trigger::LinuxDrain
         && store::has_other_linux_queued_starts(id).await?
+        // A copy core already made under the reserved name (a restart cut its start off) holds its slot: the clone
+        // below replays it instead of queueing behind waiters it would block.
+        && host.restricted_instance(project, &name).await?.is_none()
     {
         let stored = start.stored_text();
         let message = binding

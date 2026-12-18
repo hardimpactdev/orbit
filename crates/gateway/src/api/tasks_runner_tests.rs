@@ -457,3 +457,33 @@ async fn entering_todo_refuses_a_structural_runner_problem_and_flags_an_offline_
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     created(&s, 1).await;
 }
+
+/// The Gateway's start checks each `todo` task it queues on its own: a legacy one whose runner node is gone is flagged
+/// `start_failed` and keeps no reservation, and the sweep goes on to start the next.
+#[laravel::test(app = mac_app)]
+async fn the_gateway_start_flags_a_todo_task_whose_runner_node_is_gone_and_starts_the_rest(
+    app: Application,
+) {
+    let (s, project) = ready(&app).await;
+    branch_from_main().await;
+    node(&s, MAC, "macos", true).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let legacy = todo(&s, project, json!({})).await;
+    let healthy = todo(&s, project, json!({"runner": runner(MAC, "mac-other")})).await;
+    db::sql("UPDATE task_project_runners SET node = 'ghost'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+
+    crate::extensions::reconcile_runtime("tasks").await;
+    crate::extensions::settle_background().await;
+    let shown = show(&s, &legacy["id"]).await;
+    assert_eq!(shown["status"], "todo");
+    assert_eq!(shown["attention"]["reason"], "start_failed", "{shown}");
+    assert_eq!(shown["start_waiting"], Value::Null);
+    assert_eq!(reserved(&legacy["id"]).await, None);
+    assert!(reserved(&healthy["id"]).await.is_some());
+    created(&s, 1).await;
+}

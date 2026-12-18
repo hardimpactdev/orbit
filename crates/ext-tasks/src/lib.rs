@@ -139,7 +139,7 @@ impl Extension for Tasks {
                 // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
                 merged::reconcile().await?;
                 // A task that entered `todo` just before a restart, before its start was queued, queues now.
-                lifecycle::queue_unqueued().await?;
+                lifecycle::queue_unqueued(&*host).await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
                 // whether they wait on.
                 lifecycle::resume_waiting(&host, None, lifecycle::Claim::Try).await?;

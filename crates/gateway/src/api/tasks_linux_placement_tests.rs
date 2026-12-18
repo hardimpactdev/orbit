@@ -1924,8 +1924,8 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
 }
 
 /// The Gateway's start queues every `todo` task whose start is not queued yet (one that entered `todo` just before a
-/// restart) and starts it, and skips a flagged one: on a full fleet both wait in the Linux queue. A second start
-/// queues nothing twice.
+/// restart) and starts it, oldest ready first, and skips a flagged one: on a full fleet both wait in the Linux queue in
+/// that order. A second start queues nothing twice.
 #[laravel::test(app = linux_app)]
 async fn the_gateway_start_queues_unqueued_todo_tasks_once(app: Application) {
     let (s, project) = ready(&app).await;
@@ -1966,17 +1966,15 @@ async fn the_gateway_start_queues_unqueued_todo_tasks_once(app: Application) {
             .unwrap();
     }
     settle_linux_wakeups().await;
-    let mut places = Vec::new();
-    for task in [&first, &second] {
+    // Oldest ready first: the first task to enter todo holds the first place.
+    for (place, task) in (1..).zip([&first, &second]) {
         let shown = show(&s, task).await;
         assert_eq!(
             shown["start_waiting"]["code"], INSTANCE_TASK_CAPACITY_REACHED,
             "{shown}"
         );
-        places.push(shown["start_waiting"]["position"].as_i64().unwrap());
+        assert_eq!(shown["start_waiting"]["position"], place, "{task}");
     }
-    places.sort_unstable();
-    assert_eq!(places, [1, 2]);
     assert_eq!(
         reserved(&flagged).await,
         None,
@@ -2002,4 +2000,84 @@ async fn the_gateway_start_queues_unqueued_todo_tasks_once(app: Application) {
         starts,
         "a waiting start is never queued twice"
     );
+}
+
+/// A restart cut off a start after core made its copy under the reserved name, which holds the last slot, and before the
+/// task recorded it, while another start waits. The resumed start replays its own copy instead of queueing behind the
+/// waiter, which that copy's slot would block for good.
+#[laravel::test(app = linux_app)]
+async fn a_resumed_start_whose_copy_holds_the_last_slot_replays_it_before_the_queue(
+    app: Application,
+) {
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+
+    // The copy is made and takes the slot; the start ends before the task records it (this Gateway has no AI Router
+    // guard), and the restart finds the request still open.
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let cut = todo_task(&s, project).await;
+    let (st, body) = call(&s, Method::POST, &format!("{T}/{cut}/start"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let first = host
+        .wait_operation(
+            body["data"]["id"].as_str().unwrap().parse().unwrap(),
+            std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        first.status,
+        orbit_extension::OperationStatus::Failed,
+        "{first:?}"
+    );
+    let copy = task_copy(project, &cut).await.expect("core made the copy");
+    assert_eq!(idb::awake_task_copy_count("beast").await.unwrap(), 1);
+    db::sql("UPDATE task_instances SET start_requested_at = ?2 WHERE task_id = ?1")
+        .unwrap()
+        .bind(cut.as_i64().unwrap())
+        .bind(db::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    let waiter = todo_task(&s, project).await;
+    let op = begin_start(&app, &s, &waiter).await;
+    assert_eq!(
+        op.result.as_ref().unwrap()["waiting"]["code"],
+        INSTANCE_TASK_CAPACITY_REACHED
+    );
+
+    crate::extensions::reconcile_runtime("tasks").await;
+    let resumed = super::last_provision().await;
+    assert_ne!(resumed.id, op.id, "the restart resumed the cut-off start");
+    let resumed = host
+        .wait_operation(resumed.id, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
+    // It reached its copy again (and the missing guard again), never the queue.
+    assert_eq!(
+        resumed.error_code.as_deref(),
+        Some("ai_router.guards_unavailable"),
+        "{resumed:?}"
+    );
+    settle_linux_wakeups().await;
+    let queued = db::sql("SELECT queued_at IS NOT NULL FROM task_instances WHERE task_id = ?1")
+        .unwrap()
+        .bind(cut.as_i64().unwrap())
+        .scalar::<bool>()
+        .await
+        .unwrap();
+    assert_eq!(queued, Some(false), "never queued behind the waiter");
+    assert_eq!(task_copy(project, &cut).await.map(|c| c.id), Some(copy.id));
+    let creates = s
+        .bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .filter(|r| r.kind == action::INSTANCE_CREATE && r.params["instance_id"] == copy.id)
+        .count();
+    assert_eq!(creates, 1, "the replay sent no second create order");
+    assert_eq!(show(&s, &waiter).await["start_waiting"]["position"], 1);
 }
