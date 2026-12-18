@@ -58,7 +58,7 @@ Conn prioritizes small binaries, low idle memory, shared typed contracts, and na
 
 | Crate | Purpose |
 | --- | --- |
-| `conn-server` | Server binary: Axum HTTP + `/ws`, `MethodTable`, pairing/auth (`auth.json`), settings, `PeerLinks`, `orbit_link`, `thread_push_outbox`, attention/APNs, worktree cleanup. |
+| `conn-server` | Server binary: Axum HTTP + `/ws`, `MethodTable`, pairing/auth (`auth.json`), settings, `PeerLinks`, `orbit_link`, attention/APNs, worktree cleanup. |
 | `conn-engine` | SQLite event store, shell/thread projections, turn queue/steer/interrupt, checkpoints, forks, merge-back, and sub-agent wake policy. |
 | `conn-ws` / `conn-contract` | Effect 4 RPC wire frames and canonical request/response/event schemas. |
 | `conn-mcp` | Streamable HTTP `/mcp` tool server, caller/sub-agent scoping, and remote task followers. |

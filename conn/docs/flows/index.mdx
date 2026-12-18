@@ -9,7 +9,7 @@ Click any step inside a diagram to inspect its exact payload, invariants, and fa
 
 <CardGroup cols={2}>
   <Card title="Thread Creation & Turn Lifecycle" icon="message-square" href="/flows/thread-lifecycle">
-    `orchestration.dispatchCommand` → SQLite event store → provider streaming → `FromClient::Ack` → async `thread_push_outbox`.
+    `orchestration.dispatchCommand` → SQLite event store → provider streaming → `FromClient::Ack`.
   </Card>
   <Card title="Live Streaming & vNext Fast Lane" icon="zap" href="/flows/live-streaming-and-vnext">
     0 ms local `outbox.sqlite3` → `WorkspaceDirtyTracker` → `WarmPool` → `LivePreviewHub` deltas → incremental `syntect` → Track 2 binary/QUIC transport.

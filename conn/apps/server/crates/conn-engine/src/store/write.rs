@@ -739,13 +739,6 @@ impl Tx<'_> {
                 }
                 limited_thread_changed |=
                     row["status"] == "failed" && row["lastErrorClass"] == "usage_limit";
-                if self.thread_push.is_some() {
-                    let before: Option<Value> = previous
-                        .as_deref()
-                        .and_then(|p| serde_json::from_str(p).ok());
-                    self.thread_push_written |=
-                        crate::thread_push::record(&self.tx, &thread_id, before.as_ref(), &row)?;
-                }
                 self.tx
                     .execute(
                         "UPDATE threads SET shell = ?2 WHERE id = ?1",
@@ -840,11 +833,6 @@ impl Tx<'_> {
             });
         }
         self.thread_wakes.raise(&self.appended, high);
-        if self.thread_push_written
-            && let Some(thread_push) = &self.thread_push
-        {
-            thread_push.notify_one();
-        }
         if self.effects_written {
             self.effects_wake.notify_one();
         }

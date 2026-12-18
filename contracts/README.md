@@ -190,10 +190,10 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
    `conn/apps/ios/scripts/thread-inventory-gateway.test.mjs`, on the `node` on `PATH`). The step
    prints how many ids are generated, defined in Rust and unsupported, checks that the `contract`
    ids are the four above, and counts and lists the historical GAP ids: release 2214 ids that
-   are unsupported and that Conn code still calls (1 at this tree, counted from `operations.txt`;
+   are unsupported and that Conn code still calls (0 at this tree, counted from `operations.txt`;
    it was 5 before `conn-thread-record` and `conn-pairing-show` were found, then 7 until 2B-7
    retired `conn-pairing-create` and `conn-pairing-show`, then 5 until 2D-3 removed managed mode's
-   four `conn-managed-*` calls). Release
+   four `conn-managed-*` calls, then 1 until 2D-7 removed the thread title upload). Release
    2214's 46 ids are a frozen regression fixture (`conn-gateway-api`'s `tests/release-2214.txt`,
    checked by `every_release_2214_operation_is_generated_or_unsupported`), not the active
    coverage, which is step 2's join.

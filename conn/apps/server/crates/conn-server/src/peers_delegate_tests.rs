@@ -181,7 +181,7 @@ impl Server {
                     .iter()
                     .map(|s| (*s).to_owned())
                     .collect(),
-                label: Some(crate::thread_push::REGISTRATION_LABEL.into()),
+                label: Some(crate::auth::ORBIT_GATEWAY_REGISTRATION_LABEL.into()),
                 subject: None,
                 ttl_ms: auth::SESSION_TTL_MS,
             })
