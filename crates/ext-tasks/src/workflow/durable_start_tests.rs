@@ -186,3 +186,188 @@ async fn task_start_records_the_task_id_as_its_operation_input(_app: Application
     let settled = fake.settle(*operation).await.unwrap();
     assert_eq!(settled.status, OperationStatus::Failed);
 }
+
+/// The AI Router is set up, so a task Instance on a Linux app-dev node needs its own Hub-issued credential.
+async fn ai_router_configured() {
+    tasks_store::sql("INSERT INTO ai_router_setups (id, client_key) VALUES (1, 'sealed')")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// Issues Instance `id` its credential as its node's first fetch does.
+async fn issue(host: &dyn Host, id: i64) {
+    let decision = orbit_ext_ai_router::InstanceCredentials::fetch(host, "dev", id)
+        .await
+        .unwrap();
+    let decision = format!("{decision:?}");
+    assert!(decision.starts_with("Issued"), "{decision}");
+    assert!(decision.contains("guarded: true"), "{decision}");
+}
+
+async fn credentials_sql(statement: &'static str) {
+    tasks_store::sql(statement)
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// A bound task whose pending first turn waits for its Instance's credential, and the turn's saved request ID.
+async fn bound() -> (i64, Uuid) {
+    let id = task("todo", NAME).await;
+    crate::lifecycle::bind(id, INSTANCE, "{}").await.unwrap();
+    (id, pending(id).await.0)
+}
+
+/// The turn was refused before it reached Conn: it stays pending under its request ID, flagged with `reason`.
+async fn held(fake: &wake_tests::Fake, id: i64, request_id: Uuid, reason: &str) {
+    assert!(!fake.calls().contains(&"task_turn"), "{:?}", fake.calls());
+    assert_eq!(pending(id).await.0, request_id);
+    let attention = tasks::find(id).await.unwrap().attention.expect("flagged");
+    assert_eq!(attention.reason, AttentionReason::TurnFailed);
+    let message = attention.message.unwrap();
+    assert!(message.starts_with(reason), "{message}");
+    assert!(
+        message.contains(&format!("Instance {INSTANCE}")),
+        "{message}"
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_first_turn_waits_for_the_instance_credential_and_its_retry_sends_it(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    ai_router_configured().await;
+    let (id, request_id) = bound().await;
+    // The guard tag landed before the node fetched a credential: a guarded record with no credential.
+    credentials_sql(
+        "INSERT INTO ai_router_instance_credentials (instance_id, guarded, updated_at) VALUES (41, 1, 'now')",
+    )
+    .await;
+
+    // A restart recovers the saved first turn, which is refused before it reaches Conn.
+    reconcile(&host).await.unwrap();
+    held(&fake, id, request_id, "credential_missing ").await;
+    // A node that fetches the credential later fixes it: the automatic retry is due.
+    assert!(
+        crate::retries::get(id, crate::retries::RetryKind::TurnDispatch)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    issue(&*host, INSTANCE).await;
+    crate::retries::tick_at(&host, Utc::now() + chrono::TimeDelta::days(1))
+        .await
+        .unwrap();
+    assert_eq!(*fake.request_ids.lock().unwrap(), [request_id]);
+    assert!(tasks::find(id).await.unwrap().attention.is_none());
+}
+
+#[laravel::test(app = app)]
+async fn a_revoked_credential_holds_the_first_turn_until_an_operator_reissues_it(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    ai_router_configured().await;
+    let (id, request_id) = bound().await;
+    issue(&*host, INSTANCE).await;
+    orbit_ext_ai_router::InstanceCredentials::revoke(&*host, INSTANCE)
+        .await
+        .unwrap();
+
+    let refused = dispatch_inner(&*host, Some(&host), id, None)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code, "ai_router.credential_revoked");
+    held(&fake, id, request_id, "credential_revoked ").await;
+    // No wait restores a revoked credential, and the dispatch never reissued it.
+    assert!(
+        crate::retries::get(id, crate::retries::RetryKind::TurnDispatch)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let revoked: Option<String> = tasks_store::sql(
+        "SELECT credential FROM ai_router_instance_credentials WHERE instance_id = 41 AND revoked_at IS NOT NULL",
+    )
+    .unwrap()
+    .scalar()
+    .await
+    .unwrap()
+    .flatten();
+    assert!(revoked.is_none());
+
+    // Once an operator reissues it, task:start sends the saved turn.
+    orbit_ext_ai_router::InstanceCredentials::reissue(&*host, INSTANCE)
+        .await
+        .unwrap();
+    start(&host, id, None).await.unwrap();
+    assert_eq!(*fake.request_ids.lock().unwrap(), [request_id]);
+    assert!(tasks::find(id).await.unwrap().attention.is_none());
+}
+
+#[laravel::test(app = app)]
+async fn an_instance_holding_another_instances_credential_cannot_dispatch(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    ai_router_configured().await;
+    let (id, request_id) = bound().await;
+    // The task Instance's record holds its source's credential, as a copy that kept it would.
+    issue(&*host, INSTANCE + 1).await;
+    credentials_sql(
+        "UPDATE ai_router_instance_credentials SET instance_id = 41 WHERE instance_id = 42",
+    )
+    .await;
+
+    let refused = dispatch_inner(&*host, Some(&host), id, None)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code, "ai_router.credential_mismatch");
+    held(&fake, id, request_id, "credential_mismatch ").await;
+    assert!(
+        crate::retries::get(id, crate::retries::RetryKind::TurnDispatch)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[laravel::test(app = app)]
+async fn a_task_instance_with_its_own_credential_dispatches_its_first_turn(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    ai_router_configured().await;
+    let (id, request_id) = bound().await;
+    issue(&*host, INSTANCE).await;
+
+    dispatch_with_host(&host, id).await.unwrap();
+    assert_eq!(*fake.request_ids.lock().unwrap(), [request_id]);
+    assert!(tasks::find(id).await.unwrap().attention.is_none());
+}
+
+#[laravel::test(app = app)]
+async fn a_restricted_task_instance_whose_credential_lost_its_guard_tag_cannot_dispatch(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    ai_router_configured().await;
+    let (id, request_id) = bound().await;
+    issue(&*host, INSTANCE).await;
+    // An untagged container could reach every model: a restricted task Instance must carry the guard tag.
+    credentials_sql("UPDATE ai_router_instance_credentials SET guarded = 0 WHERE instance_id = 41")
+        .await;
+
+    let refused = dispatch_inner(&*host, Some(&host), id, None)
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code, "ai_router.credential_mismatch");
+    held(&fake, id, request_id, "credential_mismatch ").await;
+}

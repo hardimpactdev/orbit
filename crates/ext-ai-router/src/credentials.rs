@@ -135,6 +135,128 @@ impl InstanceCredentials {
     pub async fn guarded(host: &dyn Host, id: i64) -> HostResult<bool> {
         Ok(read(host, id).await?.is_some_and(|row| row.guarded))
     }
+
+    /// Proves that the Instance holds its own active credential before a task agent's turn reaches models: the Hub's
+    /// record carries a non-empty credential that is bound to this Instance and matches its digest, is not revoked,
+    /// and is tagged with the guard the Instance must pass. Only Instances on Linux app-dev nodes hold Hub-issued
+    /// credentials; with the AI Router off or unconfigured, or on any other node (a macOS runner keeps its seed
+    /// placeholders), nothing is required. It never issues, reissues or reveals a credential.
+    ///
+    /// # Errors
+    ///
+    /// Refuses an Instance without a credential yet or with an empty record (`ai_router.credential_missing`, which a
+    /// later fetch by its node fixes), a revoked one (`ai_router.credential_revoked`, which only an explicit reissue
+    /// ends), one that is not the Instance's own or not served by its node (`ai_router.credential_mismatch`), and a
+    /// record that cannot be read (`ai_router.credentials_unavailable`).
+    pub async fn ready(host: &dyn Host, id: i64) -> HostResult<()> {
+        if !host.extension_enabled(crate::SLUG).await?
+            || !crate::forwarding::configured(host).await?
+        {
+            return Ok(());
+        }
+        let _lock = host.lock(crate::SLUG, &lock_key(id)).await?;
+        let Some(instance) = host.instance(id).await? else {
+            return Err(mismatch(id));
+        };
+        // The credential table has no node column: the Instance's own node decides who holds its credential.
+        let Some(node) = host.node(&instance.node).await? else {
+            return Err(mismatch(id));
+        };
+        if !crate::forwarding::receives_credentials(&node) {
+            return Ok(());
+        }
+        if !serves(&instance, &node.name) {
+            return Err(mismatch(id));
+        }
+        let guarded = assess(id, read_stored(host, id).await?)?;
+        if guarded != guard_tag(host, &instance).await? {
+            return Err(mismatch(id));
+        }
+        Ok(())
+    }
+}
+
+/// The Hub's record of one Instance's credential as [`InstanceCredentials::ready`] checks it.
+struct Stored {
+    credential: Option<String>,
+    digest: Option<String>,
+    revoked: bool,
+    guarded: bool,
+}
+
+async fn read_stored(host: &dyn Host, id: i64) -> HostResult<Option<Stored>> {
+    let Some(row) = host
+        .database()?
+        .query(
+            "SELECT credential, credential_sha256, revoked_at IS NOT NULL, guarded
+             FROM ai_router_instance_credentials WHERE instance_id = ?1",
+        )
+        .bind(id)
+        .select_one()
+        .await
+        .map_err(|_| unavailable())?
+    else {
+        return Ok(None);
+    };
+    let credential: Option<Encrypted<String>> = row.try_get(0).map_err(|_| unavailable())?;
+    Ok(Some(Stored {
+        credential: credential.map(Encrypted::into_inner),
+        digest: row.try_get(1).map_err(|_| unavailable())?,
+        revoked: row.try_get(2).map_err(|_| unavailable())?,
+        guarded: row.try_get(3).map_err(|_| unavailable())?,
+    }))
+}
+
+/// Checks that `stored` is Instance `id`'s own active credential, and answers the guard tag it carries.
+fn assess(id: i64, stored: Option<Stored>) -> HostResult<bool> {
+    let Some(stored) = stored else {
+        return Err(missing(id));
+    };
+    if stored.revoked {
+        return Err(Refusal::conflict(
+            "ai_router.credential_revoked",
+            format!(
+                "The AI Router credential of Instance {id} is revoked, so its agent cannot reach models. Orbit never reissues a revoked credential on its own: once an operator reissues it, use task:start to retry the turn."
+            ),
+        ));
+    }
+    // A guard tag written before the node fetched a credential leaves a record without one.
+    let Some(credential) = stored
+        .credential
+        .filter(|credential| !credential.is_empty())
+    else {
+        return Err(missing(id));
+    };
+    let credential = InstanceCredential::new(credential);
+    let own = credential.instance_id() == Some(id)
+        && orbit_ai_forwarder::is_placeholder_for(
+            credential.expose().as_bytes(),
+            &format!("instance-{id}"),
+        )
+        && stored.digest.as_deref() == Some(sha256(credential.expose()).as_str());
+    if !own {
+        return Err(mismatch(id));
+    }
+    Ok(stored.guarded)
+}
+
+fn missing(id: i64) -> Refusal {
+    Refusal::new(
+        503,
+        "ai_router.credential_missing",
+        format!(
+            "Instance {id} holds no active AI Router credential yet, so its agent cannot reach models. Its node fetches one when it next provisions or wakes the Instance; Orbit retries the turn."
+        ),
+    )
+}
+
+fn mismatch(id: i64) -> Refusal {
+    Refusal::conflict(
+        "ai_router.credential_mismatch",
+        format!(
+            "The AI Router credential recorded for Instance {id} is not bound to it, its node or its model guard, so its agent cannot reach models. Once an operator reissues it, use task:start to retry the turn."
+        ),
+    )
 }
 
 struct Record {
@@ -282,6 +404,107 @@ mod tests {
             ));
         }
         assert_ne!(sha256(first.expose()), sha256(second.expose()));
+    }
+
+    /// Instance `id`'s own active record, issued as the Hub issues one.
+    fn issued(id: i64) -> Stored {
+        let credential = generate(id).unwrap().expose().to_owned();
+        Stored {
+            digest: Some(sha256(&credential)),
+            credential: Some(credential),
+            revoked: false,
+            guarded: true,
+        }
+    }
+
+    fn code(result: HostResult<bool>) -> &'static str {
+        result.expect_err("a refusal").code
+    }
+
+    #[test]
+    fn readiness_accepts_the_instances_own_active_credential_and_answers_its_guard_tag() {
+        // `ready` compares the tag with the one the Instance's guard needs.
+        assert!(assess(7, Some(issued(7))).unwrap());
+        let untagged = Stored {
+            guarded: false,
+            ..issued(7)
+        };
+        assert!(!assess(7, Some(untagged)).unwrap());
+    }
+
+    #[test]
+    fn readiness_refuses_a_missing_record_and_an_empty_guarded_one() {
+        assert_eq!(code(assess(7, None)), "ai_router.credential_missing");
+        // What `retag` writes before the node fetches a credential.
+        let empty = Stored {
+            credential: None,
+            digest: None,
+            revoked: false,
+            guarded: true,
+        };
+        assert_eq!(code(assess(7, Some(empty))), "ai_router.credential_missing");
+        let blank = Stored {
+            credential: Some(String::new()),
+            digest: Some(sha256("")),
+            revoked: false,
+            guarded: true,
+        };
+        assert_eq!(code(assess(7, Some(blank))), "ai_router.credential_missing");
+    }
+
+    #[test]
+    fn readiness_refuses_a_revoked_credential() {
+        let revoked = Stored {
+            credential: None,
+            digest: None,
+            revoked: true,
+            guarded: true,
+        };
+        let refusal = assess(7, Some(revoked)).unwrap_err();
+        assert_eq!(refusal.code, "ai_router.credential_revoked");
+        assert_eq!(refusal.status, 409);
+        // Even a record that somehow kept its credential is refused once revoked.
+        let kept = Stored {
+            revoked: true,
+            ..issued(7)
+        };
+        assert_eq!(code(assess(7, Some(kept))), "ai_router.credential_revoked");
+    }
+
+    #[test]
+    fn readiness_refuses_another_instances_credential_and_a_digest_mismatch() {
+        // A copy that holds its source's credential.
+        assert_eq!(
+            code(assess(7, Some(issued(8)))),
+            "ai_router.credential_mismatch"
+        );
+        let swapped = Stored {
+            digest: issued(7).digest,
+            ..issued(7)
+        };
+        assert_eq!(
+            code(assess(7, Some(swapped))),
+            "ai_router.credential_mismatch"
+        );
+        let not_orbit = Stored {
+            digest: Some(sha256("instance-7.personal")),
+            credential: Some("instance-7.personal".into()),
+            revoked: false,
+            guarded: true,
+        };
+        assert_eq!(
+            code(assess(7, Some(not_orbit))),
+            "ai_router.credential_mismatch"
+        );
+    }
+
+    #[test]
+    fn readiness_refusals_never_carry_the_credential() {
+        let stored = issued(8);
+        let secret = stored.credential.clone().unwrap();
+        let refusal = assess(7, Some(stored)).unwrap_err();
+        assert!(!refusal.message.contains(&secret));
+        assert!(!refusal.message.contains(secret.split('.').nth(1).unwrap()));
     }
 
     #[test]
