@@ -517,10 +517,14 @@ test("station: the shared build reuses the release Linux job's pins and locked s
   const reproduce = buildJobs.reproduce;
   const linux = jobBlocks(release).linux;
   for (const line of ["targets: x86_64-unknown-linux-musl", "sudo apt-get update -q && sudo apt-get install -y -q musl-tools",
-    "/contracts/gateway-operations/", "/contracts/github-pr/", "/contracts/target-notices/", "/conn/apps/server/"]) {
+    "/contracts/gateway-operations/", "/contracts/github-pr/", "/conn/apps/server/"]) {
     NodeAssert.ok(archive.includes(line), line);
     NodeAssert.ok(reproduce.includes(line), line);
     NodeAssert.ok(linux.includes(line), line);
+  }
+  // conn-server no longer builds orbit-target-notices (managed mode removed in 2D-3).
+  for (const block of [archive, reproduce, linux]) {
+    NodeAssert.ok(!block.includes("/contracts/target-notices/"));
   }
   for (const action of ["actions/checkout@", "dtolnay/rust-toolchain@", "actions/setup-node@"]) {
     const pin = (text) => new RegExp(`uses: (${action.replace(/[/@]/g, "\\$&")}[0-9a-f]{40})`).exec(text)?.[1];
