@@ -471,6 +471,42 @@ revision (hook not wired), 7 of the 11 tests fail with "expected a refusal". The
 controls pass both ways: the bound, the removed instance, the admitted control and the
 unlisted case. Installed checks stay in 2Z and 2Z-2.
 
+## Grok and Antigravity in the provider admission check (Phase 2E-22, 2026-12-18)
+
+The engine's admission hook from 2E-4 now checks Grok CLI (`grok agent stdio`) and
+Antigravity selections too. The rule lives in `commands/acp_admission.rs`. `check_selection`
+picks it with one match arm by the listing entry's `driver` (`grok` or `antigravity`). The
+entry is found by the selection's `instanceId`, never by the model name. So the six paths of
+2E-4 are covered: thread create with its first message, a worktree launch before its worktree,
+`provider.switch`, `thread.model-selection.set` with or without a session, an idle thread's
+first run, and a message with a selection. Fork and restart are not checked: they carry a
+selection that was already accepted.
+
+An explicit model must be listed under its exact slug on the chosen instance. A tiered ID
+such as `gemini-3-pro-high` is checked as given and never mapped to another tier. Each explicit
+option must be one that the model advertises. A select value must be one of its choices, and
+a boolean option must be a boolean. Nothing is normalized beyond 2E-4's object-form step,
+defaulted or substituted. The refusal has 2E-4's shape: one line of at most 512 bytes that
+names the instance, the model, the refused value and the allowed choices (models or option
+values), never the prompt. It is not recorded, and it leaves no thread, worktree, session,
+message or run.
+
+Behavior stays as before when the instance advertises no list: no `models`, an empty list, an
+entry whose status is not `ready` (Grok's fallback list from settings while its probe is
+pending or failed), a model with no option descriptors, or a select with no choices. An omitted
+model, an omitted option and a blank or `null` value pass. An accepted receipt replays after
+the listing changes. The `folder_launch` switch stays off. Claude (2E-21) and MCP's per-path
+checks (2E-23) are untouched.
+
+Proof (synthetic, no model): `engine_tests::acp_selection` (10 tests), for both drivers. They
+cover the six paths, a model on one CLI version's list and not on another's, an unlisted tier,
+invalid and unknown options, object-form options, absent and empty lists, a list that changes
+after the selection, omitted and blank choices, lookup by instance and driver (an instance with
+ID `antigravity` on the Grok driver, a Grok model name on a Codex instance), replay of accepted
+receipts (a worktree launch included), the refusal bound, and no provider work or leftover
+records on refusal. With the match arm replaced by `Ok(())`, 9 of the 10 fail. The absent-list
+control passes both ways. Installed checks stay in 2Z and 2Z-2.
+
 ## Launch in an existing folder (Phase 2G-3, 2026-12-17)
 
 A thread can now start in a folder that already exists. `orchestration.launchThread` and the
