@@ -73,3 +73,8 @@ queued, no question or approval pending, no subagent still working or owing
 its result, and no background command or monitor you wait on still running.
 Then it reads the receipt and verifies the commit and checks itself. If it
 cannot use the receipt, its reminder says why.
+
+Before you write the receipt, end or wait out every background command you
+started: wait on it by the exact task ID its start returned, never a guessed
+one. Never poll with `pgrep -f` or `pkill -f`: the pattern matches the polling
+command itself, so the loop never ends.

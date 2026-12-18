@@ -3001,6 +3001,75 @@ enum TurnProbe {
     },
 }
 
+/// Decides an ended turn whose `WorkSettled` Orbit never observed, through the same `observe` path, when Conn reports
+/// no live run and either the work settled or a valid receipt of this turn already exists while a leftover background
+/// wait keeps Conn's settle open. Without such a receipt, unsettled work keeps the turn waiting. Only receipts named
+/// after this step's dispatched handoff IDs count, so no earlier turn's receipt is read.
+async fn settle_missed(
+    host: &Arc<dyn Host>,
+    task: i64,
+    coords: &ActiveTurnCoords,
+    work_settled: Option<bool>,
+) -> HostResult<bool> {
+    let Some(settled) = work_settled else {
+        return Ok(false);
+    };
+    let (Some(instance), Some((_, thread))) = (coords.instance_id, coords.conn_ref.as_ref()) else {
+        return Ok(false);
+    };
+    let Ok(instance) = u64::try_from(instance) else {
+        return Ok(false);
+    };
+    let Some(workflow) = store::workflow(task).await? else {
+        return Ok(false);
+    };
+    let mode = if workflow.is_interactive_editing() {
+        ObserveMode::InteractiveEditing
+    } else {
+        ObserveMode::Automated
+    };
+    let Step::Agent(active) = &workflow.step else {
+        return Ok(false);
+    };
+    if active.id != coords.agent_id
+        || !matches!(&active.turn, Turn::Accepted { run_id, ended: true, terminal: false, .. }
+            if *run_id == coords.run_id && !active.settled.contains(run_id))
+    {
+        return Ok(false);
+    }
+    if !settled {
+        let receipts = read_receipts(
+            &**host,
+            instance,
+            active.candidate.as_ref(),
+            mode,
+            active.handoffs.iter().rev(),
+        )
+        .await?;
+        if !receipts
+            .iter()
+            .any(|(id, file)| decide(active.candidate.as_ref(), mode, id, file).is_ok())
+        {
+            return Ok(false);
+        }
+    }
+    tracing::info!(task, run_id = %coords.run_id, settled, "Deciding a turn whose settle Orbit missed");
+    let observation = Observation {
+        instance_id: instance,
+        event_id: format!("reconcile-settle-{}", coords.run_id),
+        thread_id: thread.clone(),
+        project_id: String::new(),
+        delegated: false,
+        occurred_at: Utc::now(),
+        initial: false,
+        event: Event::WorkSettled {
+            run_id: coords.run_id.clone(),
+        },
+    };
+    Box::pin(observe(Arc::clone(host), &observation)).await?;
+    Ok(true)
+}
+
 /// Reads an active non-terminal turn's coordinates without taking the task lock.
 async fn read_active_turn_coords(task: i64) -> HostResult<Option<ActiveTurnCoords>> {
     let Some(workflow) = store::workflow(task).await? else {
@@ -3084,6 +3153,17 @@ pub(crate) async fn reconcile_active_turn(
             TaskTurnStatus::Unknown | _ => return Ok(false),
         },
     };
+
+    // A settle Orbit missed is decided as the settle would have been, outside the lock: `observe` takes it.
+    if let TurnProbe::Active {
+        activity: Some(activity),
+        ..
+    } = &probe
+        && !activity.live_run()
+        && Box::pin(settle_missed(host, task, &coords, activity.work_settled)).await?
+    {
+        return Ok(true);
+    }
 
     // 3. Short-lived task lock: re-read, verify the exact same active turn is still in flight, and commit.
     let _lock = match host.try_lock(SLUG, &task.to_string()) {
