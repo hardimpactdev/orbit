@@ -766,6 +766,23 @@ impl<'a> Node<'a> {
         Ok(())
     }
 
+    /// Waits for the Schedule runs that started in `sha` before its timers stopped, then queues the run reports it
+    /// still holds, without stopping the release: a quiesced worker keeps its exposed services serving.
+    pub(super) fn drain_schedule_runs(&mut self, sha: &str) -> Result<(), ActionError> {
+        let name = self.name(sha);
+        if self.status(&name)?.as_deref() == Some("Running") {
+            let pattern = format!("{}-schedule-*.service", self.s().prefix);
+            wait_schedule_runs(
+                &name,
+                SCHEDULE_DRAIN_TIMEOUT,
+                SCHEDULE_DRAIN_POLL,
+                || active_schedule_runs(&self.project, &name, &pattern),
+                &orbit_host::NodeSystem::new(),
+            )?;
+        }
+        self.queue_schedule_runs(&name)
+    }
+
     fn plan(&self) -> Result<&'a ReleaseParams, ActionError> {
         self.plan
             .ok_or_else(|| "this action has no release plan".into())

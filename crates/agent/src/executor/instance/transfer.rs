@@ -26,6 +26,11 @@
 //! release side (drain, import, readiness, restore) is [`super::release`]'s; the old release, preparation, its
 //! snapshots and the bare mirror stay on the source. A failed production import removes the volume, containers and
 //! folder it made; the claim and the receipt work as for a development import.
+//!
+//! A split web transfer (`"split_web": true`) moves the web release of a split production Instance. Its export has a
+//! fourth part, `workspace.tar.zst` (the Incus backup of the live release's writable `workspace-<id>-<short sha>`
+//! volume), between the shared volume and the release, under the same limit, digest, receipt and claim. Nothing is
+//! rebuilt from Git. Without `split_web` the export and its parser stay the three parts above.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -54,6 +59,9 @@ struct ExportParams {
     transfer: String,
     /// This node's out-bucket, which the Gateway made.
     bucket: String,
+    /// A production export of a split Instance's web release, with its workspace volume.
+    #[serde(default)]
+    split_web: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -337,6 +345,8 @@ fn development_export(ctx: &Context, params: &Value) -> Result<Value, String> {
 /// The parts of a production export, in order.
 const MANIFEST: &str = "manifest.json";
 const SHARED: &str = "shared.tar.zst";
+/// A split web export's live workspace volume, between [`SHARED`] and [`RELEASE`].
+const WORKSPACE_PART: &str = "workspace.tar.zst";
 const RELEASE: &str = "release.tar.zst";
 
 /// Writes a tar whose parts stream straight from Incus: each part's header is written once its size is known, so no
@@ -399,17 +409,36 @@ struct Span {
     size: u64,
 }
 
-/// The manifest, shared volume and release parts of a production export, refusing anything else.
-fn bundle_spans(file: &Path) -> Result<[Span; 3], String> {
+/// The parts of a received production export.
+#[derive(Debug, PartialEq, Eq)]
+struct Spans {
+    manifest: Span,
+    shared: Span,
+    /// A split web export's workspace volume.
+    workspace: Option<Span>,
+    release: Span,
+}
+
+/// The manifest, shared volume, (with `split_web`) workspace volume and release parts of a production export,
+/// refusing anything else.
+fn bundle_spans(file: &Path, split_web: bool) -> Result<Spans, String> {
+    let parts: &[&str] = if split_web {
+        &[MANIFEST, SHARED, WORKSPACE_PART, RELEASE]
+    } else {
+        &[MANIFEST, SHARED, RELEASE]
+    };
     let mut archive = tar::Archive::new(File::open(file).map_err(|e| format!("open export: {e}"))?);
     let mut spans = Vec::new();
     for entry in archive.entries().map_err(mismatch)? {
         let entry = entry.map_err(mismatch)?;
         let header = entry.header();
         let path = entry.path_bytes().into_owned();
-        let expected = [MANIFEST, SHARED, RELEASE]
-            .get(spans.len())
-            .ok_or_else(|| mismatch("the export holds more than three parts"))?;
+        let expected = parts.get(spans.len()).ok_or_else(|| {
+            mismatch(format_args!(
+                "the export holds more than {} parts",
+                parts.len()
+            ))
+        })?;
         let limit = if spans.is_empty() {
             release::MANIFEST_LIMIT
         } else {
@@ -429,9 +458,21 @@ fn bundle_spans(file: &Path) -> Result<[Span; 3], String> {
             size: entry.size(),
         });
     }
-    spans
-        .try_into()
-        .map_err(|_| mismatch("the export lacks a part"))
+    if spans.len() != parts.len() {
+        return Err(mismatch("the export lacks a part"));
+    }
+    let release = spans.pop();
+    let workspace = if split_web { spans.pop() } else { None };
+    let mut spans = spans.into_iter();
+    match (spans.next(), spans.next(), release) {
+        (Some(manifest), Some(shared), Some(release)) => Ok(Spans {
+            manifest,
+            shared,
+            workspace,
+            release,
+        }),
+        _ => Err(mismatch("the export lacks a part")),
+    }
 }
 
 /// The bytes of `span` in `file`.
@@ -446,7 +487,7 @@ fn span_reader(file: &Path, span: &Span) -> Result<std::io::Take<File>, String> 
 /// manifest, shared volume and container into one tar, sent as the development export is.
 fn production_export(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     let (p, nats) = export_params(ctx, params)?;
-    let drained = release::transfer_drain(ctx, p.instance_id, &p.transfer)?;
+    let drained = release::transfer_drain(ctx, p.instance_id, &p.transfer, p.split_web)?;
     let file = archive(ctx, &p.transfer)?;
     let _ = fs::remove_file(&file);
     let result = (|| {
@@ -467,6 +508,13 @@ fn production_export(ctx: &Context, params: &Value) -> Result<Value, ActionError
                 )
                 .map_err(incus::incus_error)
         })?;
+        if let Some(workspace) = &drained.workspace {
+            bundle.part(WORKSPACE_PART, |out| {
+                local
+                    .export_volume_zstd(&drained.project, &drained.pool, workspace, out, deadline())
+                    .map_err(incus::incus_error)
+            })?;
+        }
         bundle.part(RELEASE, |out| {
             local
                 .export_instance_zstd(&drained.project, &drained.container, out, deadline())
@@ -665,25 +713,26 @@ fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError
         if sha256 != p.sha256 || bytes != p.bytes {
             return Err(mismatch("the received export is not the one that was sent").into());
         }
-        let [manifest, shared, live] = bundle_spans(&file)?;
+        let spans = bundle_spans(&file, p.split_web)?;
         let mut text = Vec::new();
-        span_reader(&file, &manifest)?
+        span_reader(&file, &spans.manifest)?
             .read_to_end(&mut text)
             .map_err(|e| format!("read export: {e}"))?;
         let manifest: release::Manifest =
             serde_json::from_slice(&text).map_err(|e| mismatch(format_args!("manifest: {e}")))?;
-        manifest.check(id, &p.commit, &p.artifact)?;
+        manifest.check(id, &p.commit, &p.artifact, p.split_web)?;
+        let part = |span: &Span| -> Result<_, String> {
+            Ok(release::Part {
+                size: span.size,
+                content: span_reader(&file, span)?,
+            })
+        };
         let staged = release::transfer_stage(
             ctx,
             &p,
-            release::Part {
-                size: shared.size,
-                content: span_reader(&file, &shared)?,
-            },
-            release::Part {
-                size: live.size,
-                content: span_reader(&file, &live)?,
-            },
+            part(&spans.shared)?,
+            spans.workspace.as_ref().map(part).transpose()?,
+            part(&spans.release)?,
             &manifest.record,
         );
         let answer = staged.and_then(|answer| {
@@ -1212,7 +1261,13 @@ mod tests {
             .map(|e| e.unwrap().path().unwrap().display().to_string())
             .collect();
         assert_eq!(names, [MANIFEST, SHARED, RELEASE]);
-        let [manifest, shared_span, live_span] = bundle_spans(&path).unwrap();
+        let Spans {
+            manifest,
+            shared: shared_span,
+            workspace,
+            release: live_span,
+        } = bundle_spans(&path, false).unwrap();
+        assert!(workspace.is_none());
         let read = |span: &Span| {
             let mut out = Vec::new();
             span_reader(&path, span)
@@ -1251,14 +1306,81 @@ mod tests {
             vec![(MANIFEST, big.as_slice()), (SHARED, b"s"), (RELEASE, b"r")],
         ] {
             write_bundle(&path, &parts);
-            let err = bundle_spans(&path).unwrap_err();
+            let err = bundle_spans(&path, false).unwrap_err();
             assert!(
                 err.starts_with("instance.transfer_archive_mismatch"),
                 "{err}"
             );
         }
         fs::write(&path, b"not a tar at all").unwrap();
-        assert!(bundle_spans(&path).is_err());
+        assert!(bundle_spans(&path, false).is_err());
+    }
+
+    /// A split web export carries the live workspace volume between the shared volume and the release; the import
+    /// reads each of the four parts in place. A split web import refuses a three-part export, and a single-node import
+    /// refuses a four-part one, before anything is imported.
+    #[test]
+    fn a_split_web_export_carries_its_workspace_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("op-transfer-1.tar.zst");
+        let shared = vec![7u8; 700];
+        let workspace = vec![9u8; 1300];
+        let live = b"release".to_vec();
+        write_bundle(
+            &path,
+            &[
+                (MANIFEST, br#"{"split_web":true}"#),
+                (SHARED, &shared),
+                (WORKSPACE_PART, &workspace),
+                (RELEASE, &live),
+            ],
+        );
+        let spans = bundle_spans(&path, true).unwrap();
+        let read = |span: &Span| {
+            let mut out = Vec::new();
+            span_reader(&path, span)
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            out
+        };
+        assert_eq!(read(&spans.manifest), br#"{"split_web":true}"#);
+        assert_eq!(read(&spans.shared), shared);
+        assert_eq!(read(spans.workspace.as_ref().unwrap()), workspace);
+        assert_eq!(read(&spans.release), live);
+        let err = bundle_spans(&path, false).unwrap_err();
+        assert!(
+            err.starts_with("instance.transfer_archive_mismatch"),
+            "{err}"
+        );
+
+        for parts in [
+            vec![
+                (MANIFEST, b"{}".as_slice()),
+                (SHARED, b"s"),
+                (RELEASE, b"r"),
+            ],
+            vec![
+                (MANIFEST, b"{}".as_slice()),
+                (SHARED, b"s"),
+                (RELEASE, b"r"),
+                (WORKSPACE_PART, b"w"),
+            ],
+            vec![
+                (MANIFEST, b"{}".as_slice()),
+                (SHARED, b"s"),
+                (WORKSPACE_PART, b"w"),
+                (RELEASE, b"r"),
+                (RELEASE, b"r"),
+            ],
+        ] {
+            write_bundle(&path, &parts);
+            let err = bundle_spans(&path, true).unwrap_err();
+            assert!(
+                err.starts_with("instance.transfer_archive_mismatch"),
+                "{err}"
+            );
+        }
     }
 
     /// A redelivered production import answers the release's artifact from its receipt too.
