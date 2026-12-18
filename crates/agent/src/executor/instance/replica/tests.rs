@@ -20,7 +20,7 @@ fn direct_destination_pull_needs_no_lan_setting_and_refuses_tunnels_or_routing()
     }
 }
 
-fn plan() -> Plan {
+pub(super) fn plan() -> Plan {
     Plan {
         instance_id: 1,
         generation: Uuid::new_v4(),
@@ -179,7 +179,7 @@ fn a_different_certificate_for_the_same_address_is_rejected() {
     relay::open(
         listener,
         plan.source_ip,
-        plan.generation,
+        (plan.generation, Part::Container),
         &ticket.operation,
         &ticket.secrets,
         None,
@@ -520,7 +520,7 @@ fn migrate(store: &Store, src: &str, part: Part, target: &Plan) {
     let (certificate, port) = relay::open(
         listener,
         plan.source_ip,
-        plan.generation,
+        (plan.generation, Part::Container),
         &operation,
         &secrets,
         None,
@@ -556,7 +556,7 @@ fn migrate(store: &Store, src: &str, part: Part, target: &Plan) {
     relay::close(
         &crate::executor::tests::ctx().roles,
         plan.generation,
-        Some(&operation),
+        Some((Part::Container, &operation)),
     )
     .unwrap();
 }
@@ -588,16 +588,24 @@ fn two_relays_are_independent_and_interruption_leaves_existing_listener_alone() 
     let running = crate::executor::bus::Running::default();
     let open = |id| {
         let listener = relay::bind(ip, first, &[]).unwrap();
-        relay::open(listener, ip, id, &operation, &secrets, None, &running)
-            .unwrap()
-            .1
+        relay::open(
+            listener,
+            ip,
+            (id, Part::Container),
+            &operation,
+            &secrets,
+            None,
+            &running,
+        )
+        .unwrap()
+        .1
     };
     let a = Uuid::new_v4();
     let b = Uuid::new_v4();
     let one = open(a);
     let two = open(b);
     assert_ne!(one, two);
-    assert!(relay::close(&roles, a, Some("another part")).is_err());
+    assert!(relay::close(&roles, a, Some((Part::Container, "another part"))).is_err());
     assert!(std::net::TcpListener::bind((ip, one)).is_err());
     relay::close(&roles, a, None).unwrap();
     relay::close(&roles, a, None).unwrap();
@@ -618,7 +626,7 @@ fn a_relay_thread_releases_protection_on_panic_and_never_removes_another_session
     assert_eq!(running.relays_now(), 1);
     let id = Uuid::new_v4();
     let panicked = std::thread::spawn(move || {
-        let _live = relay::Live::new(id, hold);
+        let _live = relay::Live::new((id, Part::Container), hold);
         panic!("relay failed");
     })
     .join();
@@ -635,9 +643,21 @@ fn a_relay_thread_releases_protection_on_panic_and_never_removes_another_session
     let port = listener.local_addr().unwrap().port();
     let operation = format!("/1.0/operations/{}", Uuid::new_v4());
     let secrets = test_ticket(&plan(), Part::Container).secrets;
-    relay::open(listener, ip, id, &operation, &secrets, None, &running).unwrap();
+    relay::open(
+        listener,
+        ip,
+        (id, Part::Container),
+        &operation,
+        &secrets,
+        None,
+        &running,
+    )
+    .unwrap();
     assert_eq!(running.relays_now(), 1);
-    drop(relay::Live::new(id, running.hold_relay().unwrap()));
+    drop(relay::Live::new(
+        (id, Part::Container),
+        running.hold_relay().unwrap(),
+    ));
     assert_eq!(
         running.relays_now(),
         1,
@@ -663,6 +683,7 @@ fn sealed_ticket_and_pull_must_agree_on_the_inner_protocol() {
     let mode = Some(InnerTransfer::ZfsRefresh);
     ticket.inner_transfer = mode;
     let mut offer = Offer {
+        concurrent_parts: false,
         inner_transfer: mode,
         operation: ticket.operation.clone(),
         sealed: seal::seal(&key.public(), &serde_json::to_vec(&ticket).unwrap()).unwrap(),
@@ -707,7 +728,7 @@ pub(super) fn staged_instance(
     }))
 }
 
-fn source_pair(fake: &orbit_incus::fake::Fake, p: &Plan) -> (Store, Identity) {
+pub(super) fn source_pair(fake: &orbit_incus::fake::Fake, p: &Plan) -> (Store, Identity) {
     let store = stage_store(fake);
     fake.insert(
         "/1.0/storage-pools/pool",
@@ -823,7 +844,7 @@ fn volume_path(name: &str) -> String {
     format!("/1.0/storage-pools/pool/volumes/custom/{name}?project=nested")
 }
 
-fn put_receive(fake: &orbit_incus::fake::Fake, body: &Value, snapshots: &[(&str, u8)]) {
+pub(super) fn put_receive(fake: &orbit_incus::fake::Fake, body: &Value, snapshots: &[(&str, u8)]) {
     let mut meta = body.clone();
     meta["used_by"] = json!([]);
     let name = body["name"].as_str().unwrap();
@@ -1276,7 +1297,7 @@ fn finish_holds_the_relay_until_incus_answers_even_on_failure() {
         relay::open(
             listener,
             ip,
-            p.generation,
+            (p.generation, Part::Container),
             &ticket.operation,
             &ticket.secrets,
             None,
@@ -1284,7 +1305,7 @@ fn finish_holds_the_relay_until_incus_answers_even_on_failure() {
         )
         .unwrap();
         let result = std::thread::scope(|scope| {
-            let finish = scope.spawn(|| store.finish(&ctx, &p, &ticket.operation));
+            let finish = scope.spawn(|| store.finish(&ctx, &p, Part::Container, &ticket.operation));
             let (mut stream, _) = incus.accept().unwrap();
             let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
             assert!(
@@ -1341,9 +1362,9 @@ fn finish_reads_the_source_result_after_incus_forgot_the_operation() {
         let gone = store.local.finish_migration(&operation, deadline(5));
         assert_eq!(gone.unwrap_err().code, orbit_incus::OPERATION_GONE);
         let cached = outcome.clone();
-        relay::watch(p.generation, &operation, move || cached);
+        relay::watch((p.generation, Part::Container), &operation, move || cached);
         let before = waits(&fake);
-        let result = store.finish(&ctx, &p, &operation);
+        let result = store.finish(&ctx, &p, Part::Container, &operation);
         assert_eq!(waits(&fake), before);
         match outcome {
             Ok(()) => result.unwrap(),
@@ -1353,7 +1374,9 @@ fn finish_reads_the_source_result_after_incus_forgot_the_operation() {
             ),
         }
         // Consumed: a repeated or post-restart Finish asks Incus, and a 404 is no success.
-        let again = store.finish(&ctx, &p, &operation).unwrap_err();
+        let again = store
+            .finish(&ctx, &p, Part::Container, &operation)
+            .unwrap_err();
         assert_eq!(again.code(), orbit_incus::OPERATION_GONE);
         assert_eq!(waits(&fake), before + 1);
     }
@@ -1369,11 +1392,22 @@ fn finish_waits_for_a_running_source_then_closes_the_relay() {
     let ip = Ipv4Addr::LOCALHOST;
     let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
     let (op, secrets) = (&ticket.operation, &ticket.secrets);
-    relay::open(listener, ip, p.generation, op, secrets, None, &running).unwrap();
+    relay::open(
+        listener,
+        ip,
+        (p.generation, Part::Container),
+        op,
+        secrets,
+        None,
+        &running,
+    )
+    .unwrap();
     let (done, result) = std::sync::mpsc::channel();
-    relay::watch(p.generation, op, move || result.recv().unwrap());
+    relay::watch((p.generation, Part::Container), op, move || {
+        result.recv().unwrap()
+    });
     std::thread::scope(|scope| {
-        let finish = scope.spawn(|| store.finish(&ctx, &p, op));
+        let finish = scope.spawn(|| store.finish(&ctx, &p, Part::Container, op));
         assert!(!finish.is_finished());
         assert_eq!(running.relays_now(), 1);
         done.send(Err(orbit_incus::Failure {
@@ -1395,10 +1429,12 @@ fn finish_refuses_a_foreign_operation_and_keeps_the_wait() {
     let ctx = crate::executor::tests::ctx();
     let store = Store::storage(&ctx, false);
     let (p, operation) = (plan(), source_op());
-    relay::watch(p.generation, &operation, || Ok(()));
-    let foreign = store.finish(&ctx, &p, &source_op()).unwrap_err();
+    relay::watch((p.generation, Part::Container), &operation, || Ok(()));
+    let foreign = store
+        .finish(&ctx, &p, Part::Container, &source_op())
+        .unwrap_err();
     assert_eq!(foreign.code(), INVALID);
-    store.finish(&ctx, &p, &operation).unwrap();
+    store.finish(&ctx, &p, Part::Container, &operation).unwrap();
 }
 
 #[test]
@@ -1409,17 +1445,19 @@ fn a_timed_out_finish_keeps_the_wait_until_terminal_cleanup() {
     store.local = Local::at(&fake.socket());
     let (p, operation) = (plan(), source_op());
     let (done, result) = std::sync::mpsc::channel::<()>();
-    relay::watch(p.generation, &operation, move || {
+    relay::watch((p.generation, Part::Container), &operation, move || {
         result.recv().unwrap_err();
         Ok(())
     });
     let tiny = Duration::from_millis(10);
-    let error = store.finish_within(&ctx, &p, &operation, tiny).unwrap_err();
+    let error = store
+        .finish_within(&ctx, &p, Part::Container, &operation, tiny)
+        .unwrap_err();
     assert_eq!(error.code(), "incus.operation_timeout");
-    let kept = relay::settled(p.generation, &operation, Duration::ZERO).unwrap();
+    let kept = relay::settled((p.generation, Part::Container), &operation, Duration::ZERO).unwrap();
     assert!(matches!(kept, relay::Source::Running));
     relay::close(&ctx.roles, p.generation, None).unwrap();
-    let left = relay::settled(p.generation, &operation, Duration::ZERO).unwrap();
+    let left = relay::settled((p.generation, Part::Container), &operation, Duration::ZERO).unwrap();
     assert!(matches!(left, relay::Source::Unwatched));
     drop(done); // The source ends after cleanup and records nothing.
     assert_eq!(waits(&fake), 0);
@@ -1430,8 +1468,8 @@ fn source_waits_expire_and_stay_bounded() {
     let now = Instant::now();
     let entry = |state, started| relay::WaitEntry::test(&source_op(), state, started);
     let mut waiters = BTreeMap::new();
-    waiters.insert(Uuid::new_v4(), entry(Some(now), now));
-    let expired = Uuid::new_v4();
+    waiters.insert((Uuid::new_v4(), Part::Container), entry(Some(now), now));
+    let expired = (Uuid::new_v4(), Part::Container);
     waiters.insert(expired, entry(Some(now), now));
     relay::prune(&mut waiters, now + Duration::from_secs(3599));
     assert_eq!(waiters.len(), 2);
@@ -1439,18 +1477,26 @@ fn source_waits_expire_and_stay_bounded() {
     assert!(waiters.is_empty());
 
     let later = now + Duration::from_secs(1);
-    let (pending, oldest_done) = (Uuid::new_v4(), Uuid::new_v4());
+    let (pending, oldest_done) = (
+        (Uuid::new_v4(), Part::Container),
+        (Uuid::new_v4(), Part::Container),
+    );
     waiters.insert(pending, entry(None, now));
     waiters.insert(oldest_done, entry(Some(now), now));
     while waiters.len() < 256 {
-        waiters.insert(Uuid::new_v4(), entry(Some(later), now));
+        waiters.insert((Uuid::new_v4(), Part::Container), entry(Some(later), now));
     }
     relay::prune(&mut waiters, later);
     assert_eq!(waiters.len(), 255);
     assert!(!waiters.contains_key(&oldest_done) && waiters.contains_key(&pending));
 
     let mut waiters: BTreeMap<_, _> = (0..256)
-        .map(|i| (Uuid::new_v4(), entry(None, later + Duration::from_secs(i))))
+        .map(|i| {
+            (
+                (Uuid::new_v4(), Part::Container),
+                entry(None, later + Duration::from_secs(i)),
+            )
+        })
         .collect();
     waiters.insert(pending, entry(None, now));
     relay::prune(&mut waiters, later);
