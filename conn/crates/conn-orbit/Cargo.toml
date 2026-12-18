@@ -35,6 +35,11 @@ async-nats.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# `tests/restored_remote.rs`: a real client connection against the fake Station that
+# `conn-client`'s tests share.
+conn-client.workspace = true
+conn-ws.workspace = true
+tokio-tungstenite.workspace = true
 
 [lints]
 workspace = true

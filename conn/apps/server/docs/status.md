@@ -24,6 +24,22 @@ folder before it makes, claims or rebinds a thread. `engine_tests::existing_work
 
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
+**Withdrawn access is told apart from a dropped connection (2026-12-18, plan 227, 2B-8).**
+Revoking or expiring a session now closes its open `/ws` sockets (v2 and binary v3) with
+`1008 access revoked`. Before this, the socket was just dropped. Revocation closes the session's
+gate (`RevocationGate` in `http.rs`), so the session drops its calls and queued frames before
+the bounded close, as QUIC already did. `conn-client` treats exactly that close, `1008` with the
+reason `access revoked`, as a refused sign-in when `stop_on_auth_rejection` is set. It reports
+`Failed` with `AUTH_REJECTED_MESSAGE`, fails the calls in flight and makes no further attempt.
+Any other `1008`, and every other close, stays an ordinary disconnect and is retried. Proofs:
+`incoming_access_withdraws_revoked_hub_sessions_and_their_tickets` keeps two Hub sessions open,
+revokes A, sees A's `1008 access revoked`, and sees B's open socket keep answering. On the
+paused clock, `conn-client`'s `auth_rejection` and `reconnect` tests and `conn-orbit`'s
+`restored_remote` tests run Orbit's reauthorization policy: held-session read, then connect with
+`stop_on_auth_rejection`. They show that repeated 401s recover while the Hub still authorizes,
+that `403 node_access.required` or `1008 access revoked` ends all attempts, both on a live
+session and during backoff, and that drops and `1012` restarts recover.
+
 **Incoming access requires Hub authorization (2026-12-17, plan 227, 2B-4).** Station refuses
 two kinds of session on every incoming route: `/mcp`, native HTTP, `/ws` (bearer or ticket, v2
 and binary v3), the preview, tunnel and device-hub sockets, ticket issue and use, and the QUIC
