@@ -1189,7 +1189,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: tools/ci-plan
       - name: Verify every check
         id: verify_checks
         env:
@@ -1738,7 +1737,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: tools/ci-plan
       # Every selected job succeeded and every other job was skipped: a failed, cancelled,
       # skipped or absent selected job fails, and so does a job that ran unselected. Checks
       # verdict must have passed, and the release and Apple signing-input jobs ran exactly when

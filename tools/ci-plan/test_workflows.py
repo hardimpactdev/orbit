@@ -372,6 +372,17 @@ class WorkflowTests(unittest.TestCase):
         run = subprocess.run(["bash", "-c", step["run"]], cwd=tmp, env=env, capture_output=True, text=True)
         return run, tmp, sha
 
+    def test_gate_jobs_check_out_without_a_partial_clone(self):
+        # sparse-checkout makes actions/checkout clone with --filter=blob:none, so its un-retried
+        # `git checkout` fetches blobs from the promisor remote; one transient HTTPS error there
+        # failed Checks verdict and evicted a green pull request from the merge queue. A plain
+        # depth-1 checkout has only the retried fetch and no network traffic during checkout.
+        for name in ("verdict", "required"):
+            checkout = self.jobs[name]["steps"][0]
+            self.assertEqual(checkout["uses"],
+                             "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", name)
+            self.assertEqual(checkout["with"], {"persist-credentials": False}, name)
+
     def test_release_binaries_builds_and_smoke_checks_orbit_dns(self):
         job = self.jobs["release-binaries"]
         step = next(s for s in job["steps"] if s.get("id") == "build")
