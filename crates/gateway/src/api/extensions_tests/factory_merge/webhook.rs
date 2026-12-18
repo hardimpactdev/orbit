@@ -145,6 +145,13 @@ async fn factory_insights_records_a_signed_merge_with_project_auto_merge_off() {
     .await;
 }
 
+/// Why the task's pull request is not queued, as `task:show` shows it.
+pub(super) async fn admission_refusal(s: &TestState, task: i64) -> Value {
+    let (status, body) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["last_admission_refusal"].clone()
+}
+
 #[tokio::test]
 async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved_head() {
     let github = MockGitHub::default();
@@ -162,8 +169,12 @@ async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved
 
         let ready = completed_check("check_run", 61, HEAD);
         accepted(&s, "check_run", &ready, "ignored").await; // auto_merge is off
-        // Every check event on the published head reads its runs and statuses once for red CI; nothing more here.
+        // Every check event on the published head reads its runs and statuses once; nothing more here.
         assert_eq!(github.lock().unwrap().ci_reads, 2);
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.auto_merge_off"
+        );
         assert_eq!(
             patch_project(&s, json!({"auto_merge": "on"})).await.0,
             StatusCode::OK
@@ -173,6 +184,7 @@ async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved
             StatusCode::UNAUTHORIZED
         );
         accepted(&s, "push", &json!({"after": HEAD}), "ignored").await;
+        // Another author's pull request costs no CI read.
         accepted(
             &s,
             "check_run",
@@ -187,38 +199,43 @@ async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved
             "ignored",
         )
         .await;
+        assert_eq!(github.lock().unwrap().ci_reads, 2);
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["user"] =
             json!({"id": 19, "login": "alice", "type": "User"});
         accepted(&s, "check_run", &ready, "ignored").await;
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.outside_author"
+        );
         github.lock().unwrap().pulls.insert(61, pull.clone());
 
-        let status = json!({"state": "success", "sha": HEAD, "branches": [{"name": BRANCH}]});
-        accepted(
-            &s,
-            "status",
-            &json!({"state": "success", "sha": HEAD, "branches": [{"name": "main"}]}),
-            "ignored",
-        )
-        .await;
-        accepted(
-            &s,
-            "status",
-            &json!({"state": "failure", "sha": HEAD}),
-            "ignored",
-        )
-        .await;
-        assert_eq!(github.lock().unwrap().ci_reads, 8);
-
+        // Red CI on the head vetoes it for good: the check turning green on the same head changes nothing.
         github.lock().unwrap().failing_ci = true;
+        accepted(
+            &s,
+            "status",
+            &json!({"state": "failure", "sha": HEAD, "context": "test"}),
+            "ignored",
+        )
+        .await;
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.failed_check"
+        );
+        github.lock().unwrap().failing_ci = false;
+        let status = json!({"state": "success", "sha": HEAD, "branches": [{"name": BRANCH}]});
         accepted(&s, "status", &status, "ignored").await;
-        assert_eq!(github.lock().unwrap().ci_reads, 12);
-        {
-            let mut github = github.lock().unwrap();
-            github.failing_ci = false;
-            github.moved_green = true;
-            github.pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
-        }
         accepted(&s, "check_run", &ready, "ignored").await;
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.failed_check"
+        );
+        assert!(operations("tasks.pr_merge").await.is_empty());
+
+        // A new reviewed head clears the veto, and is admitted once its own CI is green.
+        approve(task, MOVED).await;
+        publication(task, 61, MOVED).await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
         accepted(
             &s,
             "pull_request",
@@ -226,20 +243,30 @@ async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved
             "ignored",
         )
         .await;
-        assert_eq!(github.lock().unwrap().ci_reads, 14);
-        assert!(operations("tasks.pr_merge").await.is_empty());
+        assert_eq!(
+            admission_refusal(&s, task).await,
+            "tasks.pr_merge.ci_not_green"
+        );
         assert!(github.lock().unwrap().queued.is_empty());
 
-        github.lock().unwrap().pulls.insert(61, pull);
-        accepted(&s, "status", &status, "scheduled").await;
+        github.lock().unwrap().moved_green = true;
+        accepted(
+            &s,
+            "status",
+            &json!({"state": "success", "sha": MOVED, "branches": [{"name": BRANCH}]}),
+            "scheduled",
+        )
+        .await;
         let op = operations("tasks.pr_merge").await.pop().unwrap();
         assert_eq!(
             settled(&app, op.id, task).await.status,
             db::Status::Succeeded
         );
         assert_eq!(github.lock().unwrap().queued, [61]);
-        assert_eq!(github.lock().unwrap().ci_reads, 18);
-        accepted(&s, "check_run", &ready, "ignored").await;
+        assert_eq!(admission_refusal(&s, task).await, Value::Null);
+        // A duplicate delivery finds the pull request queued and changes nothing.
+        let moved = completed_check("check_run", 61, MOVED);
+        accepted(&s, "check_run", &moved, "ignored").await;
         assert_eq!(operations("tasks.pr_merge").await.len(), 1);
     })
     .await;

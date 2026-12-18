@@ -8,7 +8,7 @@
 //! task, pull request, pinned head and pinned base in `task_conflict_rounds`, with the Operation that started it and its
 //! implementer turn's client request ID, so a repeat, a restart and a recovery find the same round.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use axum::response::Response;
 use chrono::Utc;
@@ -30,14 +30,6 @@ use crate::{
 };
 
 pub(crate) const KIND: &str = "tasks.resolve_conflicts";
-
-/// How long an event that found mergeability unknown waits before each check again: GitHub computes it in the
-/// background and may send no event when it is done.
-const RECHECK: [Duration; 3] = [
-    Duration::from_secs(2),
-    Duration::from_secs(4),
-    Duration::from_secs(8),
-];
 
 /// What started a round.
 #[derive(Debug, Clone, Copy)]
@@ -786,74 +778,25 @@ pub(crate) async fn request(host: Arc<dyn Host>, id: i64) -> HostResult<Response
     }
 }
 
-/// A signed GitHub event that names, or may concern, the task's pull request `number`. Refusals change nothing. An
-/// unknown mergeability is checked again in the background after each of [`RECHECK`], without the task lock.
+/// A signed GitHub event or the Factory's periodic reconciliation that names, or may concern, the task's pull request
+/// `number`. Refusals change nothing. An unknown mergeability starts nothing: the next event or reconciliation tick
+/// reads the pull request again.
 pub(crate) async fn event(host: Arc<dyn Host>, id: i64, number: u64) -> HostResult<ConflictCheck> {
-    rechecked(host, id, number, &RECHECK)
-        .await
-        .map(|(check, _)| check)
-}
-
-/// [`event`] with its re-check delays, and the background re-check it started, which answers how many checks ran.
-pub(crate) async fn rechecked(
-    host: Arc<dyn Host>,
-    id: i64,
-    number: u64,
-    delays: &'static [Duration],
-) -> HostResult<(ConflictCheck, Option<tokio::task::JoinHandle<usize>>)> {
     // `check` lets go of the task lock before it answers.
-    Ok(match check(Arc::clone(&host), id, number).await? {
-        Ok(check) => (check, None),
+    Ok(match check(host, id, number).await? {
+        Ok(check) => check,
         Err(live) => {
-            let recheck = laravel::task::spawn(recheck(host, id, number, delays, live));
-            (ConflictCheck::None, Some(recheck))
+            tracing::debug!(
+                task = id,
+                pr = number,
+                head = live.head.as_str(),
+                base = live.base.as_str(),
+                base_tip = live.base_tip.as_str(),
+                "GitHub's mergeability for the task pull request is unknown; the reconciler reads it again"
+            );
+            ConflictCheck::None
         }
     })
-}
-
-/// Checks the event again after each delay, each time under the task lock and without running CI, and stops at the
-/// first answer that is not an unknown mergeability. One that stays unknown is logged for investigation.
-async fn recheck(
-    host: Arc<dyn Host>,
-    id: i64,
-    number: u64,
-    delays: &[Duration],
-    mut live: LivePullRequest,
-) -> usize {
-    for (attempt, delay) in (2..).zip(delays) {
-        tokio::time::sleep(*delay).await;
-        match check(Arc::clone(&host), id, number).await {
-            Ok(Err(unknown)) => live = unknown,
-            Ok(Ok(_)) => return attempt,
-            Err(error) => {
-                tracing::warn!(
-                    task = id,
-                    pr = number,
-                    code = error.code,
-                    "Could not check the task's pull request again"
-                );
-                return attempt;
-            }
-        }
-    }
-    let attempts = delays.len() + 1;
-    // Unknown is either no answer yet, or a clean answer computed against a base that is no longer the target's tip.
-    let reason = if live.mergeable.is_none() {
-        "not_computed"
-    } else {
-        "stale_base"
-    };
-    tracing::warn!(
-        task = id,
-        pr = number,
-        head = live.head.as_str(),
-        base = live.base.as_str(),
-        base_tip = live.base_tip.as_str(),
-        attempts,
-        reason,
-        "GitHub's mergeability for the task pull request stayed unknown; investigate"
-    );
-    attempts
 }
 
 /// One check of [`event`] under the task lock. Answers the live pull request when its mergeability is unknown.
