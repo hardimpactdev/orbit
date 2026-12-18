@@ -1940,9 +1940,6 @@ async fn observe_with(
     {
         return Ok(false);
     }
-    if buffer_pending_observation(task, observation).await? {
-        return Ok(false);
-    }
     if let Some(missed) = missed {
         let Some(workflow) = store::workflow(task).await? else {
             return Ok(false);
@@ -1954,6 +1951,9 @@ async fn observe_with(
         {
             return Ok(false);
         }
+    }
+    if buffer_pending_observation(task, observation).await? {
+        return Ok(false);
     }
     let (advanced, park_attention) =
         if let Some(turn) = prepare(task, observation, SettleReceipts::of(&host, missed)).await? {

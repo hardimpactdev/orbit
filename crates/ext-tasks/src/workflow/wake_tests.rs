@@ -4317,3 +4317,35 @@ async fn the_watchdog_delivers_the_receipt_it_validated_without_reading_it_again
     assert_delivered(task, &fake).await;
     assert_eq!(*fake.receipt_reads.lock().unwrap(), [handoff]);
 }
+
+/// A live settle already left the agent a pending turn while the watchdog read the receipt: the stale missed settle is
+/// not buffered for that turn.
+#[laravel::test(app = app)]
+async fn the_watchdog_buffers_no_stale_settle_for_a_turn_left_pending(_app: Application) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, _) = missed_settle(
+        activity(1, 30, stamp, None, Some(false)),
+        Some(valid_delivery()),
+    )
+    .await;
+    let decided = reconcile_during_receipt_read(task, &fake, async || {
+        let mut workflow = store::workflow(task).await.unwrap().unwrap();
+        if let Step::Agent(active) = &mut workflow.step {
+            active.turn = Turn::Pending {
+                request_id: Uuid::now_v7(),
+                prompt: Some("Write the receipt.".into()),
+                event_id: None,
+                buffered: Vec::new(),
+            };
+        }
+        store::save(task, &workflow).await.unwrap();
+    })
+    .await;
+    assert!(!decided);
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    assert!(
+        matches!(&workflow.step, Step::Agent(ActiveAgent { turn: Turn::Pending { buffered, .. }, .. }) if buffered.is_empty()),
+        "{:?}",
+        workflow.step
+    );
+}
