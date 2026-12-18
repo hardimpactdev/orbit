@@ -40,6 +40,9 @@ sequenceDiagram
     G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
   else admitted
     G-->>C: 202 Accepted<br/>tasks.provision · or tasks.sync for a publication retry
+    %%> Result:
+    %%> - the Operation's `input` is `{ "task_id": <id> }`, as for every `tasks.*` Operation; it holds no other field and no secret
+    %%> - a Gateway restart while it runs ends it `failed` with `operation.interrupted`, and its error names the task and says Orbit reconciles it on its own, to read with `task:show`, instead of asking the caller to run it again
     alt waiting_for_review flagged wake_failed
       alt task instance awake and no Operation holds it
         G->>D: Clear the flag<br/>attention cleared
@@ -164,7 +167,10 @@ sequenceDiagram
             else clone succeeds
               H-->>I: VM running · Conn Server reachable
               I-->>G: Operation succeeded
-              G->>D: Apply the task model guard and mark running<br/>instance_id · running · started_at · slot kept
+              G->>D: Apply the task model guard, mark running and save the first turn<br/>instance_id · running · started_at · pending turn · slot kept
+              %%> What it does:
+              %%> - one transaction binds the Instance and saves the implementer's pending first turn with its `request_id`; a restart after it commits resends that turn with the same `request_id` at Gateway start, and one before it leaves the start requested, so it runs again
+              %%> - at Gateway start, a `running` task that has its Instance but no saved workflow (one a restart cut off before both shared one transaction) needs attention with reason `turn_failed`; `task:start` saves and sends its first turn
               G->>S: Start the implementer agent<br/>launch the thread · queue the first prompt
               %%> What it does:
               %%> - the Gateway saves the implementer's pending turn with its `request_id` before it asks; `orbit-agent` on the task Instance's node then asks that Instance's Conn Server to launch the implementer's thread with the task's model and effort (`conn_thread_launch`) and queues the first prompt on it (`conn_thread_send`, mode `queue`), both with the turn's `request_id` as `clientRequestId`
@@ -266,8 +272,9 @@ sequenceDiagram
             %%> - a preview Route the node refused fails the create too; core's rollback withdraws the copy's `pending` Route with the copy, so no preview outlives a failed create
             G--xC: Operation failed<br/>tasks.instance_operation_failed
           else copy succeeds
-            G->>D: Apply the task model guard and mark running<br/>instance_id · running · started_at · wait cleared
+            G->>D: Apply the task model guard, mark running and save the first turn<br/>instance_id · running · started_at · pending turn · wait cleared
             %%> What it does:
+            %%> - the same single transaction and the same recovery at Gateway start as on a macOS runner above
             %%> - an interactive web task shows `interactive.preview` (`url` `https://{reserved name}.{private suffix}`, `node` the copy runs on) only once the create succeeded and its Route is `active`; the copy is restricted, so the task gets no GitHub credentials
             G->>S: Start the implementer agent<br/>launch the thread · queue the first prompt
             %%> What it does:

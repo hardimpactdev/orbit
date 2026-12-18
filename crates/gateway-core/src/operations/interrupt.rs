@@ -24,6 +24,18 @@ pub const CODE: &str = "operation.interrupted";
 pub const ERROR: &str =
     "operation.interrupted: the Gateway restarted while this Operation ran; run it again";
 
+/// The error of an Operation a Gateway restart ended. A task's Operation (`tasks.*`, its input naming `task_id`) is
+/// not run again blindly: the tasks extension reconciles the task itself at the restart (it resends a saved turn,
+/// resumes a requested start or flags the task), so the error names the task and points at its state.
+pub fn error(op: &Operation) -> String {
+    match op.input["task_id"].as_i64() {
+        Some(task) if op.kind.starts_with("tasks.") => format!(
+            "{CODE}: the Gateway restarted while this Operation ran for task {task}; Orbit reconciles the task on its own, so check it with task:show before you run this again"
+        ),
+        _ => ERROR.to_owned(),
+    }
+}
+
 /// The error code of an Operation a Gateway database restore ended: the snapshot held it running, and no restored
 /// Gateway replays it.
 pub const RESTORE_CODE: &str = "operation.interrupted_by_database_restore";
@@ -311,6 +323,8 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 }
             }
         }
+        // A task's Operation (`tasks.*`) holds only its extension's in-memory lock, which the restart dropped; the tasks
+        // extension reconciles the task's own records (`reconcile_runtime`).
         _ => {}
     }
     Ok(())
@@ -342,6 +356,54 @@ async fn fail_removal_if_removing(node: &str, role: &str) -> db::Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn interrupted(kind: &str, input: serde_json::Value) -> Operation {
+        Operation {
+            id: uuid::Uuid::new_v4(),
+            node: "gw".into(),
+            kind: kind.into(),
+            input,
+            status: db::Status::Running,
+            result: None,
+            error: None,
+            error_code: None,
+            created_at: Utc::now(),
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn a_task_operation_names_its_task_instead_of_asking_for_a_rerun() {
+        let error = error(&interrupted("tasks.provision", json!({"task_id": 42})));
+        assert!(error.starts_with("operation.interrupted: "), "{error}");
+        assert!(error.contains("task 42"), "{error}");
+        assert!(error.contains("task:show"), "{error}");
+        assert_ne!(error, ERROR);
+        // Any other Operation, or a task Operation that names no task, keeps the generic error.
+        for op in [
+            interrupted("tasks.provision", json!({})),
+            interrupted("node.role_add", json!({"task_id": 42})),
+        ] {
+            assert_eq!(super::error(&op), ERROR);
+        }
+    }
+
+    /// A restart ends a running `tasks.provision` with the task-aware error and keeps its `task_id` input.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_restart_ends_a_task_operation_with_the_task_aware_error(app: laravel::Application) {
+        let state = crate::testing::state(&app).await;
+        db::insert_node("gw", "10.0.0.7", &[], Utc::now())
+            .await
+            .unwrap();
+        let op = interrupted("tasks.provision", json!({"task_id": 7}));
+        db::insert_operation(&op).await.unwrap();
+        super::super::resume(&state, |_, _| None).await.unwrap();
+        let ended = db::get_operation(op.id).await.unwrap().unwrap();
+        assert_eq!(ended.status, db::Status::Failed);
+        assert_eq!(ended.error_code.as_deref(), Some(CODE));
+        assert_eq!(ended.error, Some(error(&op)));
+        assert_eq!(ended.input, json!({"task_id": 7}));
+    }
 
     /// A route:destroy the snapshot held running ends with its Route `removing`. The first startup after the restore
     /// gives the Route back its previous status, so a retry is admitted, and records the release so no later

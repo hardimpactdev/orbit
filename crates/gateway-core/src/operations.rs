@@ -1072,8 +1072,9 @@ pub const DURABLE: [&str; 12] = [
 ];
 
 /// After a Gateway restart: every running durable Operation runs again and waits for the orders it already sent;
-/// every other one ends `failed` with [`interrupt::ERROR`], and its records take the state its failure path leaves
-/// ([`interrupt::release`]), so its caller runs it again.
+/// every other one ends `failed` with [`interrupt::error`], and its records take the state its failure path leaves
+/// ([`interrupt::release`]), so its caller runs it again, or, for a task's Operation, checks the task the tasks
+/// extension reconciles.
 pub async fn resume(
     state: &AppState,
     resumable: fn(&AppState, &Operation) -> Option<Resumed>,
@@ -1127,7 +1128,7 @@ pub async fn resume(
         } else {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation interrupted by the restart");
             op.status = Status::Failed;
-            op.error = Some(interrupt::ERROR.into());
+            op.error = Some(interrupt::error(&op));
             op.error_code = Some(interrupt::CODE.into());
             op.finished_at = Some(Utc::now());
             // Keep the Operation eligible for recovery until its records are out of their in-progress states.

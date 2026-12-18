@@ -599,8 +599,9 @@ pub(crate) async fn request(
         })
     });
     let worker = Arc::clone(&host);
-    host.start_admitted_operation(
+    host.start_admitted_operation_with_input(
         KIND,
+        crate::operation_input(id),
         lock,
         admit,
         Box::pin(async move {

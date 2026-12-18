@@ -551,8 +551,9 @@ async fn start(
         })
     });
     let worker = Arc::clone(&host);
-    host.start_admitted_operation(
+    host.start_admitted_operation_with_input(
         KIND,
+        crate::operation_input(task),
         lock,
         admit,
         Box::pin(async move {
@@ -596,8 +597,9 @@ async fn replay(host: &dyn Host, record: &Record) -> HostResult<Response> {
 
 /// An Operation that records an outcome decided under the lock.
 async fn settled(host: &dyn Host, lock: HostLock, output: Output) -> HostResult<Response> {
-    host.start_operation_with_output(
+    host.start_operation_with_input(
         KIND,
+        crate::operation_input(output.task_id),
         lock,
         Box::pin(async move { OperationOutput::new(output) }),
     )
@@ -745,8 +747,9 @@ async fn republish(
     let output = Output::new(task.id, record.pull_request, &record.round, "published");
     let worker = Arc::clone(&host);
     let id = task.id;
-    host.start_operation_with_output(
+    host.start_operation_with_input(
         KIND,
+        crate::operation_input(id),
         lock,
         Box::pin(async move {
             // The push is non-forced: it lands only over the pinned head, never over a racing push.
