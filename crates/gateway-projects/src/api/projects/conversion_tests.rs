@@ -139,7 +139,7 @@ async fn an_incomplete_or_mixed_conversion_changes_nothing(app: Application) {
     refused(&s, lone, unprocessable, "validation.failed", &before).await;
 
     let invalid = [
-        ("root", json!(".")),
+        ("root", json!("./Mac")),
         ("root", json!("../Mac")),
         ("repository_url", json!("ftp://example.com/vault.git")),
         ("source_access", json!("token")),
@@ -151,6 +151,11 @@ async fn an_incomplete_or_mixed_conversion_changes_nothing(app: Application) {
         body[field] = value;
         refused(&s, body, unprocessable, "validation.failed", &before).await;
     }
+    // The checkout root `.` is a package's or a monorepo's root only.
+    let mut app_root = conversion();
+    app_root["type"] = json!("laravel-app");
+    app_root["root"] = json!(".");
+    refused(&s, app_root, unprocessable, "validation.failed", &before).await;
     // GitHub CLI access needs a github.com repository, as on create.
     let mut gitlab = conversion();
     gitlab["repository_url"] = json!("https://gitlab.com/acme/vault.git");

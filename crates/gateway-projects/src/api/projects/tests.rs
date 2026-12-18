@@ -864,6 +864,70 @@ async fn update_checks_development_instances(app: Application) {
     );
 }
 
+/// A monorepo whose Instances that inherit its root are neither routed nor production may change
+/// its root, also to the checkout root `.`; a routed or production one still holds it, and another
+/// type still holds it and refuses `.`.
+#[laravel::test(app = crate::app::testing)]
+async fn update_moves_an_unrouted_monorepo_root(app: Application) {
+    let s = state(&app).await;
+    let monorepo = |slug: &str| {
+        let mut body = laravel(slug);
+        body["type"] = json!("monorepo");
+        body["root"] = json!("apps/hud/public");
+        body
+    };
+    let refused = |status: StatusCode, res: &Value, expected: &str, body: &Value| {
+        assert_eq!(
+            (status, code(res)),
+            (StatusCode::CONFLICT, expected),
+            "{body}: {res}"
+        );
+    };
+
+    // A new monorepo may start at the checkout root.
+    let mut root = monorepo("tree");
+    root["root"] = json!(".");
+    let (status, res) = create(&s, root).await;
+    assert_eq!(status, StatusCode::CREATED, "{res}");
+    assert_eq!(res["data"]["root"], ".");
+
+    create(&s, monorepo("orbit")).await;
+    held("orbit", "default", None, false, false).await;
+    for root in [".", "apps/web/public", "."] {
+        let (status, res) = patch(&s, "orbit", json!({"root": root})).await;
+        assert_eq!(status, StatusCode::OK, "{root}: {res}");
+        assert_eq!(res["data"]["root"], root);
+    }
+    // A production Instance that inherits the root holds it.
+    held("orbit", "prod", None, false, true).await;
+    for body in [
+        json!({"root": "apps/web/public"}),
+        json!({"root": "crates"}),
+    ] {
+        let (status, res) = patch(&s, "orbit", body.clone()).await;
+        refused(status, &res, "project.root_in_use", &body);
+    }
+
+    // A routed Instance that inherits the root holds it, and needs a web root.
+    create(&s, monorepo("site")).await;
+    held("site", "default", None, true, false).await;
+    let body = json!({"root": "."});
+    let (status, res) = patch(&s, "site", body.clone()).await;
+    refused(status, &res, "route.target_web_root_unsupported", &body);
+    let body = json!({"root": "apps/web/public"});
+    let (status, res) = patch(&s, "site", body.clone()).await;
+    refused(status, &res, "project.root_in_use", &body);
+
+    // Another type keeps its rules, unrouted too.
+    create(&s, laravel("shop")).await;
+    held("shop", "default", None, false, false).await;
+    let body = json!({"root": "apps/web/public"});
+    let (status, res) = patch(&s, "shop", body.clone()).await;
+    refused(status, &res, "project.root_in_use", &body);
+    let (status, res) = patch(&s, "shop", json!({"root": "."})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+}
+
 /// `nested_fleet` is set, shown, changed and cleared beside plain Instances, which stay plain; it is validated member by
 /// member; clearing it is refused while a nested Instance needs it.
 #[laravel::test(app = crate::app::testing)]

@@ -120,7 +120,7 @@ fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
         "url": url,
         "container": i.container,
         "address": i.address,
-        "web_port": ops::serves_web(p).then_some(8080),
+        "web_port": (ops::serves_web(p) && effective_root.as_deref() != Some(".")).then_some(8080),
         "checkout_path": WORKSPACE,
         "starting_commit": i.starting_commit,
         "source_instance_id": i.source_instance_id,
@@ -1312,6 +1312,13 @@ async fn create_instance(
                     "project {} serves no web pages, so its Instances have no Route",
                     p.slug
                 ),
+            ));
+        }
+        // The checkout root `.` is no web root ([`ops::web_root`]): send a web root of the Instance's own with a domain.
+        if c.domain.is_some() && c.root.as_deref().or(p.root.as_deref()) == Some(".") {
+            return Err(ApiError::validation(
+                "domain",
+                "the Instance's root . is the checkout root, which serves no web pages; send a web root with the domain",
             ));
         }
         if let Some(existing) = existing {
