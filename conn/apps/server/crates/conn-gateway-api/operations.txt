@@ -38,9 +38,6 @@ contract operation-show           # GET /api/v1/operations/{id} (a UUID); was {o
 contract instance-wake            # POST /api/v1/instances/{instance}/wake, as in release 2214
 contract conn-me                  # GET /api/v1/conn/me, as in release 2214
 
-# Not served by docs/openapi.json. Conn code still calls this: a real gap.
-unsupported conn-thread-record      # GAP: conn-server thread_push.rs posts /conn/environments/{id}/threads
-
 # Not served by docs/openapi.json. Conn code called these until slice 2B-7 and no longer does:
 unsupported conn-pairing-create     # RETIRED: conn-server no longer calls it; environment link-orbit was removed in 2B-7
 unsupported conn-pairing-show       # RETIRED: conn-server no longer calls it; environment link-orbit was removed in 2B-7
@@ -50,6 +47,9 @@ unsupported conn-managed-ack        # RETIRED: conn-server no longer calls it; m
 unsupported conn-managed-authority  # RETIRED: conn-server no longer calls it; managed mode was removed in 2D-3
 unsupported conn-managed-introspect # RETIRED: conn-server no longer calls it; managed mode was removed in 2D-3
 unsupported conn-managed-realtime   # RETIRED: conn-server no longer calls it; managed mode was removed in 2D-3
+
+# Not served by docs/openapi.json. Conn Server's thread title upload called this until slice 2D-7 removed it:
+unsupported conn-thread-record      # RETIRED: conn-server no longer calls it; thread title uploads were removed in 2D-7
 
 # Not served by docs/openapi.json. No Conn code calls these (the conn-orbit allowlist refuses them):
 unsupported conn-environment-cleanup      # no caller; Gateway-side session cleanup

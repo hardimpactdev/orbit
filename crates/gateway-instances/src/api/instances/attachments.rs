@@ -247,6 +247,13 @@ async fn attachable_address(
             format!("database {} is {}", d.slug, d.status),
         ));
     }
+    // A server that moves rebinds only the Instances attached when the move started.
+    if server.status == "transferring" {
+        return Err(ApiError::conflict(
+            "database.server_busy",
+            format!("database server {} is transferring", server.slug),
+        ));
+    }
     attach::database_address(&i.node, server, network).await?
     .ok_or_else(|| {
         ApiError::new(

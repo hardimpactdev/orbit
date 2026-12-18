@@ -6,7 +6,7 @@
 
 use serde_json::{Map, Value};
 
-pub use orbit_redact::{REDACTED, redact_values as redact};
+pub use orbit_redact::{REDACTED, redact_credentials, redact_values as redact};
 
 /// A shorter value would blank ordinary words, such as `true` or `local`, out of the log.
 const SHORTEST_VALUE: usize = 8;

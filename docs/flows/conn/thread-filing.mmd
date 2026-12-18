@@ -1,0 +1,47 @@
+sequenceDiagram
+  %% command: conn:thread-filing:put
+  %% kind: conn.thread_filing
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane GW icon=gateway pill=policy tone=blue
+  %% lane D icon=database pill=records tone=purple
+  participant C as HTTP<br/>calling node
+  participant GW as Gateway<br/>orbit-gateway
+  participant D as Database<br/>project_thread_filings · projects
+  C->>GW: File, move, list, or unfile<br/>/api/v1/conn/environments/{environment}/thread-filings[/{thread}]
+  %%> Requests:
+  %%> - `GET .../thread-filings` (`conn:thread-filing:list`): the environment's filings
+  %%> - `PUT .../thread-filings/{thread}` with `project_id` (`conn:thread-filing:put`): file the thread, or move it there
+  %%> - `DELETE .../thread-filings/{thread}` (`conn:thread-filing:delete`): unfile the thread; a repeat answers `removed: false`
+  %%> - HTTP only; a thread id is unique only within its environment, so `(environment_id, thread_id)` is the key
+  Note over GW: Check the environment<br/>Instance or host Node · serving node
+  %%> Requirements:
+  %%> - a registered WireGuard peer (`403 peer.identity_unknown`, `peer.origin_forbidden`)
+  %%> - the environment is an Instance's or a host Node's registered Conn Server, else `404 not_found` whoever asks; a caller without Gateway authority sees `403 node_access.required` first
+  %%> - the caller is the serving node or holds a direct grant to it, else `403 node_access.required`; Gateway authority alone does not reach it
+  alt PUT: file or move
+    Note over GW: Check the destination Project<br/>Gateway authority · its node · an Instance node
+    %%> Requirements:
+    %%> - access to the destination Project: Gateway authority, being or holding a grant to the Project's own node or a node hosting one of its Instances, else `403 node_access.required`
+    %%> - the Project a thread leaves is not checked, so a thread can move out of a Project its caller no longer reaches
+    %%> - a Project that does not exist: `422 validation.failed` for a caller with Gateway authority
+    GW->>D: Upsert the filing in one transaction<br/>environment_id · thread_id · project_id
+    D-->>GW: The filing with the live slug
+    GW-->>C: 200 OK<br/>environment_id · thread_id · project { id, slug } · updated_at
+    %%> Returns:
+    %%> - `project` is read by id at answer time, so a renamed Project answers its current slug
+  else DELETE: unfile
+    GW->>D: Delete the filing
+    GW-->>C: 200 OK<br/>removed
+  else GET: list
+    GW->>D: Read the environment's filings
+    GW-->>C: 200 OK<br/>filings with live project { id, slug }
+  end
+  %%> Never changes:
+  %%> - a Project, its Instances, a thread's working directory, worktree or history, a grant, or a held session
+  opt the Project is deleted, or the environment goes
+    Note over D: Drop the filings<br/>cascade · unregister · Instance destroy
+    %%> What happens:
+    %%> - deleting a Project deletes its filings (`ON DELETE CASCADE`)
+    %%> - unregistering a host Node's Conn Server, destroying an Instance, or a server re-registered under a new id drops that environment's filings
+  end

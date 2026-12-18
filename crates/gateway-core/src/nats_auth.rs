@@ -26,11 +26,11 @@ use sha2::{Digest, Sha256};
 use crate::{AppState, access, db};
 
 /// The account the Gateway and every node user join: the one that holds the streams.
-pub const ACCOUNT: &str = "ORBIT";
+pub const ACCOUNT: &str = orbit_proto::nats::ACCOUNT;
 
 /// The subject `nats-server` sends authorization requests on.
 const AUTH_SUBJECT: &str = "$SYS.REQ.USER.AUTH";
-const SERVER_REQUEST: &str = "$SYS.REQ.SERVER";
+const SERVER_REQUEST: &str = orbit_proto::nats::SERVER_REQUEST;
 
 /// How long a node's user JWT lasts. The server then disconnects it and its reconnect asks the
 /// callout again, so a removed node or a rotated key loses the bus within this time.
@@ -80,28 +80,17 @@ impl Keys {
         self.gateway.seed().expect("a derived key has its seed")
     }
 
-    /// The authorization part of `nats.conf`: public keys only.
+    /// The public keys a broker's authorization names.
+    pub fn authorization(&self) -> orbit_proto::nats::Authorization {
+        orbit_proto::nats::Authorization {
+            issuer: self.issuer.public_key(),
+            gateway: self.gateway.public_key(),
+        }
+    }
+
+    /// The authorization part of `nats.conf`: public keys only ([`orbit_proto::nats::authorization`]).
     pub fn server_config(&self) -> String {
-        let (issuer, gateway) = (self.issuer.public_key(), self.gateway.public_key());
-        format!(
-            "# Orbit NATS authorization, from `orbit-gateway nats-config`. Public keys only; the seed\n\
-             # stays in the Gateway's environment (ORBIT_NATS_SEED).\n\
-             system_account: SYS\n\
-             accounts {{\n\
-               SYS {{ exports: [\n\
-                 {{ service: \"{SERVER_REQUEST}.*.CONNZ\", accounts: [{ACCOUNT}] }}\n\
-                 {{ service: \"{SERVER_REQUEST}.*.KICK\", accounts: [{ACCOUNT}] }}\n\
-               ] }}\n\
-               {ACCOUNT} {{ jetstream: enabled, users: [ {{ nkey: {gateway}, allowed_connection_types: [ STANDARD ] }} ]\n\
-                 imports: [\n\
-                   {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.CONNZ\" }} }}\n\
-                   {{ service: {{ account: SYS, subject: \"{SERVER_REQUEST}.*.KICK\" }} }}\n\
-                 ]\n\
-               }}\n\
-             }}\n\
-             # The Gateway admits node nkeys and short-lived realtime WebSocket grants.\n\
-             authorization {{ auth_callout {{ issuer: {issuer}, account: {ACCOUNT}, auth_users: [ {gateway} ] }} }}\n"
-        )
+        orbit_proto::nats::authorization(&self.authorization())
     }
 }
 
@@ -873,6 +862,22 @@ pub mod tests {
         }
     }
     pub(super) const SEED: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    #[test]
+    fn server_config_renders_through_orbit_proto_byte_for_byte() {
+        let keys = keys();
+        let config = keys.server_config();
+        assert_eq!(
+            config.as_bytes(),
+            crate::nats_config::tests::GOLDEN_AUTHORIZATION.as_bytes()
+        );
+        assert_eq!(
+            config,
+            orbit_proto::nats::authorization(&keys.authorization())
+        );
+        let debug = format!("{keys:?}");
+        assert!(!debug.contains(&keys.gateway_seed()), "{debug}");
+    }
 
     pub fn keys() -> Keys {
         Keys::from_seed(SEED).expect("fixture seed creates NATS keys")

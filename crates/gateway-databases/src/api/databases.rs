@@ -14,6 +14,9 @@ pub mod import;
 mod lifecycle_tests;
 mod pool;
 mod sql;
+pub mod transfer;
+#[cfg(test)]
+mod transfer_tests;
 
 use std::time::Duration;
 
@@ -98,6 +101,11 @@ pub fn routes(route: &mut super::Api<'_>) {
         "database:server:destroy",
         "/database-servers/{server}",
         server_destroy,
+    );
+    route.post(
+        "database:server:transfer",
+        "/database-servers/{server}/transfer",
+        transfer::start,
     );
     route.get("database:list", "/database-connections", list);
     route.post("database:create", "/database-connections", create);
@@ -662,9 +670,20 @@ async fn server_create_params(
     address: &str,
     password: &str,
 ) -> Result<Value, orbit_proto::ActionError> {
+    server_params_on(server, &server.node, address, password).await
+}
+
+/// The `database_server.create` params of `server` running on `node`, published on `address` and on `node`'s private
+/// LAN address when it records one.
+async fn server_params_on(
+    server: &ddb::Server,
+    node: &str,
+    address: &str,
+    password: &str,
+) -> Result<Value, orbit_proto::ActionError> {
     let mut params = json!({"driver": server.driver, "slug": server.slug, "tag": server.tag, "port": server.port,
         "address": address, "password": password});
-    let node = db::get_node(&server.node).await.map_err(db_err)?;
+    let node = db::get_node(node).await.map_err(db_err)?;
     if let Some(lan_address) = node
         .as_ref()
         .and_then(|n| n.lan_ip.as_deref())
@@ -2155,6 +2174,7 @@ mod tests {
             kind::DESTROY,
             kind::USER_CREATE,
             kind::SERVER_DESTROY,
+            kind::SERVER_TRANSFER,
             kind::WRITE,
             kind::IMPORT,
             kind::TEST_POOL_RELEASE,

@@ -704,6 +704,54 @@ where
     R: Future<Output = crate::db::Result<()>> + Send,
 {
     let step = format!("instance-{}", change.instance_id);
+    run_step(state, change, summary, &step, record).await
+}
+
+/// Renders an attached Instance's `.env` keys and whole container access again for its own node from what it attaches
+/// now, and has its node apply them as [`run`] does, with the orders named after `step`: a database server it attaches
+/// moved to another node (`database:server:transfer`), so each attached database's host is the server's new address.
+/// Only keys whose value changed are written and stored. Answers as [`run`].
+pub async fn rerender(state: &AppState, instance_id: i64, step: &str) -> JobResult {
+    let i = idb::get(instance_id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("instance {instance_id} was removed"))?;
+    let (env, access) = for_node(&i, &i.node, &state.domain_suffix)
+        .await
+        .map_err(NodeRenderError::into_op_error)?;
+    let set: Map<String, Value> = env
+        .into_iter()
+        .filter(|(k, v)| i.environment.get(k) != Some(v))
+        .collect();
+    let application = super::instances::application_of(i.id)
+        .await
+        .map_err(db_err)?
+        .ok_or_else(|| format!("Instance {} has no Project", i.id))?;
+    let change = Change {
+        instance_id,
+        node: i.node.clone(),
+        production: i.is_production(),
+        application,
+        set,
+        forget: Vec::new(),
+        access,
+        restore_autostart: false,
+    };
+    let summary = json!({"instance_id": instance_id});
+    run_step(state.clone(), change, summary, step, || async { Ok(()) }).await
+}
+
+/// [`run`] with the orders named after `step`.
+async fn run_step<R>(
+    state: AppState,
+    change: Change,
+    summary: Value,
+    step: &str,
+    record: impl FnOnce() -> R + Send,
+) -> JobResult
+where
+    R: Future<Output = crate::db::Result<()>> + Send,
+{
     require_online(&state, &change.node).await?;
     let current = idb::get(change.instance_id)
         .await
@@ -750,7 +798,7 @@ where
             &state,
             &change.node,
             action::INSTANCE_CONNECTION_ENVIRONMENT,
-            &step,
+            step,
             change.params(&current.environment),
         )
         .await?;

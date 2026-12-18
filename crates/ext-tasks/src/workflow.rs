@@ -11,7 +11,7 @@ use orbit_extension::{
     AcceptedTaskTurn, Host, HostResult, OperationStatus, Refusal, ReviewedPullRequest,
     TaskTurnStatus,
     live::{self, Audience, LiveEvent, RecordId},
-    task_merge::{FeedbackAdmission, GitHubFeedback},
+    task_merge::{FeedbackAdmission, FeedbackSource, GitHubFeedback},
 };
 use orbit_proto::{
     conn::{Event, LineDiff, Observation, ReceiptFile, ThreadActivity, Usage},
@@ -1446,23 +1446,44 @@ pub(crate) async fn record_feedback(
     if !tasks::status_of(&group)?.active() {
         return Ok(FeedbackAdmission::Ignored);
     }
-    if let Some(completed) = feedback::completed(task, input.source).await? {
+    let checks = matches!(input.source, FeedbackSource::Checks(_));
+    // Red CI fixes only an automated task that only waits on its pull request, without an operator hold.
+    if checks
+        && (group.attention.is_some()
+            || group.mode.is_interactive()
+            || current.interactive.is_some()
+            || tasks::status_of(&group)? != TaskStatus::WaitingForReview)
+    {
+        return Ok(FeedbackAdmission::Ignored);
+    }
+    if let Some(completed) = feedback::completed(task, &input.source).await? {
         return Ok(if completed {
             FeedbackAdmission::Ignored
         } else {
             FeedbackAdmission::Pending
         });
     }
+    if checks && feedback::red_rounds(task).await? >= u32::from(REVIEW_LIMIT) {
+        crate::flag_attention(
+            task,
+            AttentionReason::CheckFailed,
+            Some(&format!(
+                "CI stayed red after {REVIEW_LIMIT} fix-up rounds on the open pull request.\n{}",
+                input.body
+            )),
+        )
+        .await?;
+        crate::park::schedule(task).await;
+        return Ok(FeedbackAdmission::Ignored);
+    }
     let source = input.source.key();
     let brief = feedback::brief(&input);
-    tasks::transaction(queue_feedback(
-        &group,
-        current,
-        &source,
-        "Address trusted GitHub feedback",
-        &brief,
-    ))
-    .await?;
+    let title = if checks {
+        "Fix red CI"
+    } else {
+        "Address trusted GitHub feedback"
+    };
+    tasks::transaction(queue_feedback(&group, current, &source, title, &brief)).await?;
     Ok(FeedbackAdmission::Recorded)
 }
 

@@ -548,7 +548,7 @@ async fn apply(
     out["status"] = json!("converged");
     let mut role_outcomes = None;
     if work.has_node_work() {
-        let params = role_params(
+        let mut params = role_params(
             target,
             &work.roles,
             full,
@@ -556,6 +556,9 @@ async fn apply(
             work.fleet_root_ca.as_deref(),
         )
         .await?;
+        if let Some(broker) = broker_params(state, &target.node, &work.roles).await? {
+            params["nats"] = broker;
+        }
         let res = send_order(
             state,
             &target.node,
@@ -708,6 +711,27 @@ pub(crate) async fn role_params(
         }
     }
     Ok(params)
+}
+
+/// The broker config ([`orbit_proto::nats::BrokerConfig`]) for a converge of `roles` on `node` that includes `nats`,
+/// prepared on the Hub ([`orbit_gateway_core::nats_config::broker_config`]). It goes only into the sealed `node.converge` params:
+/// the WebSocket leaf's key is in it, so it is never logged or recorded.
+pub(crate) async fn broker_params(
+    state: &AppState,
+    node: &str,
+    roles: &[String],
+) -> Result<Option<Value>, String> {
+    if !roles.iter().any(|r| r == "nats") {
+        return Ok(None);
+    }
+    let Some(record) = db::get_node(node).await.map_err(db_err)? else {
+        return Err("node was removed".into());
+    };
+    Ok(
+        orbit_gateway_core::nats_config::broker_config(state, &record)
+            .await?
+            .map(|broker| json!(broker)),
+    )
 }
 
 /// The PKI `node` holds when one of its roles serves sites ([`crate::pki::for_roles`]): the root and the node's

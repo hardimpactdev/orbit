@@ -3,7 +3,7 @@ sequenceDiagram
   %% internal: `tasks.park_and_wake` names the tasks extension's own reactions that put a waiting task's task instance to sleep and wake it before work resumes; it is not a public API command, HTTP endpoint or MCP tool. It uses core's `instance.sleep` and `instance.wake` Operations (see `instance/sleep` and `instance/wake`) and adds no endpoint
   %% not built yet: the finish below for `task:cancel` and a pull request closed without merging, where `task/cancel` still lists it; a merged pull request and `task:complete` end a parked task as below; the park and the wake are built, decided by the owner on 2026-12-16: a task whose agents are finished and that is only waiting must not hold room on its node
   %% not built yet: `parked_at` on `task:show` and `task:list`; today they show the task instance's power
-  %% not built yet: a third red CI round flagged `ci_failed` as a point that looks at parking (see `task/publish-and-merge`); today any flag keeps a task awake
+  %% not built yet: the `check_failed` flag after three red CI rounds as a point that looks at parking (see `task/publish-and-merge`); today any flag keeps a task awake
   %% not built yet: core's task liveness guard on `instance.sleep` (listed in `instance/sleep`), so the agent's idle sweep and `instance:sleep` refuse a task instance; only this reaction puts it to sleep, under the task lock
   %% not built yet: a task whose approval is held unpublished in today's `review_before_pr` mode parks too, decided on 2026-12-16; `task:complete` and `task:request-changes` wake it before they touch it
   autonumber

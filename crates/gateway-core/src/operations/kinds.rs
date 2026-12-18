@@ -65,6 +65,21 @@ pub fn websocket_rotate_keys(input: &Value) -> impl Iterator<Item = Key> {
         .map(instances::instance_key)
 }
 
+/// What a `database_server.transfer` holds, from its input: the server (`server_id`) and every Instance attached to it
+/// at admission (`instance_ids`), so no other change of the server, and no deploy, attachment change or other lifecycle
+/// change of those Instances, runs while the server moves and their `.env` and access are rendered again.
+pub fn server_transfer_keys(input: &Value) -> impl Iterator<Item = Key> {
+    input["server_id"]
+        .as_i64()
+        .map(|id| Key::new(ResourceKind::DatabaseServer, id.to_string()))
+        .into_iter()
+        .chain(
+            ids(input, "instance_ids")
+                .into_iter()
+                .map(instances::instance_key),
+        )
+}
+
 /// Operation kinds.
 pub mod databases {
     pub const SERVER_CREATE: &str = "database_server.create";
@@ -73,6 +88,9 @@ pub mod databases {
     pub const DESTROY: &str = "database.destroy";
     pub const USER_CREATE: &str = "database_user.create";
     pub const SERVER_DESTROY: &str = "database_server.destroy";
+    /// `database:server:transfer`: moves a server and its data volume to another database node. It holds the server
+    /// and every Instance attached to it (its input's `server_id` and `instance_ids`) while it runs.
+    pub const SERVER_TRANSFER: &str = "database_server.transfer";
     pub const WRITE: &str = "database.write";
     pub const IMPORT: &str = "database.import";
     pub const TEST_POOL_RELEASE: &str = "database.test_pool_release";
@@ -84,6 +102,7 @@ pub mod databases {
     pub const SERVER_FENCED: &[&str] = &[
         SERVER_CREATE,
         SERVER_DESTROY,
+        SERVER_TRANSFER,
         CREATE,
         REGISTER,
         DESTROY,
@@ -173,6 +192,7 @@ pub mod instances {
             super::NODE_SERVICE_ATTACH,
             super::NODE_SERVICE_DETACH,
             super::WEBSOCKET_APP_ROTATE,
+            super::databases::SERVER_TRANSFER,
         ];
         kinds.extend(crate::operations::attach::kind::ALL);
         kinds.extend(super::schedules::ALL);

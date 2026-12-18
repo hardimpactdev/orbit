@@ -421,10 +421,11 @@ class RealTree(unittest.TestCase):
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
-                         (330, 244, 83, 6, 46))
-        self.assertEqual(c["swamp_exercised"], 330)
+                         (334, 247, 83, 6, 46))
+        self.assertEqual(c["swamp_exercised"], 334)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
-        self.assertIn("conn-thread-record", gaps)
+        # 2D-7 removed Station's thread title upload, the last caller of an unserved id.
+        self.assertEqual(gaps, [])
         # 2B-7 retired Station's pairing calls: still historical ids, no longer GAPs.
         historical = {h["id"] for h in inventory["historical"]}
         for retired in ("conn-pairing-create", "conn-pairing-show"):
@@ -435,6 +436,7 @@ class RealTree(unittest.TestCase):
                         "conn-managed-realtime"):
             self.assertIn(retired, historical)
             self.assertNotIn(retired, gaps)
+        self.assertIn("conn-thread-record", historical)
 
     def test_the_checkout_joins_its_real_callers(self):
         """The callers' real data, joined: these counts are this tree's (callers.md, State at this tree), read from
@@ -444,8 +446,8 @@ class RealTree(unittest.TestCase):
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
                           k["allowlist_arms"]), (51, 47, 4, 2, 0, 37))
-        self.assertEqual(k["unserved"], {"retirement-candidate": 1, "deferred": 2, "repair": 0, "test-only": 0})
-        self.assertEqual(k["unserved_historical_gap"], 1)
+        self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 2, "repair": 0, "test-only": 0})
+        self.assertEqual(k["unserved_historical_gap"], 0)
         self.assertIsNone(k["non_calls"].get("inactive"))
         ops = {o["id"]: o for o in inventory["operations"]}
         self.assertEqual(sorted(i for i, o in ops.items() if "orbit" in o["use"]["products"]),
@@ -457,7 +459,7 @@ class RealTree(unittest.TestCase):
         self.assertTrue(all(ops[i]["use"]["in_tree"] == "shipped" for i in armed))
         self.assertEqual(sorted(i for i, o in ops.items() if o["use"]["in_tree"] == "declared"),
                          ["conn-environment-unregister", "operation-cancel"])
-        self.assertEqual(k["no_in_tree_client_ids"], 277)
+        self.assertEqual(k["no_in_tree_client_ids"], 281)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":
@@ -467,6 +469,7 @@ class RealTree(unittest.TestCase):
         push = [c for c in inventory["unserved_calls"] if c["path"] == "/api/v1/conn/me/push-device"]
         self.assertEqual([(c["status"], c["retirement"]["owner"]) for c in push], [("deferred", "Conn iPhone")])
         self.assertEqual([c for c in inventory["unserved_calls"] if "/conn/managed/" in (c["path"] or "")], [])
+        self.assertEqual([c for c in inventory["unserved_calls"] if (c["path"] or "").endswith("/threads")], [])
 
 
 if __name__ == "__main__":

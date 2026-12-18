@@ -54,17 +54,17 @@ use crate::db::{self, secrets};
 use crate::macos_signing::{LocalPrunePolicy, prune_retained};
 use crate::testing;
 
-const ACCESS_KEY: &str = "release-test-access-key";
-const SECRET_KEY: &str = "release-test-secret-key";
-const REGION: &str = "nl-ams1";
-const BUCKET: &str = "orbit-releases";
+pub(crate) const ACCESS_KEY: &str = "release-test-access-key";
+pub(crate) const SECRET_KEY: &str = "release-test-secret-key";
+pub(crate) const REGION: &str = "nl-ams1";
+pub(crate) const BUCKET: &str = "orbit-releases";
 
 #[derive(Clone)]
-struct StoredObject {
-    bytes: Bytes,
-    content_type: String,
-    etag: String,
-    last_modified: DateTime<Utc>,
+pub(crate) struct StoredObject {
+    pub(crate) bytes: Bytes,
+    pub(crate) content_type: String,
+    pub(crate) etag: String,
+    pub(crate) last_modified: DateTime<Utc>,
 }
 
 struct ActiveMultipart {
@@ -74,9 +74,9 @@ struct ActiveMultipart {
 }
 
 #[derive(Default)]
-struct MockState {
-    requests: Vec<(String, String, Option<String>)>,
-    objects: BTreeMap<String, StoredObject>,
+pub(crate) struct MockState {
+    pub(crate) requests: Vec<(String, String, Option<String>)>,
+    pub(crate) objects: BTreeMap<String, StoredObject>,
     multiparts: HashMap<String, ActiveMultipart>,
     aborted_uploads: Vec<String>,
     next_upload_seq: u64,
@@ -86,15 +86,15 @@ struct MockState {
     fixed_last_modified: Option<DateTime<Utc>>,
 }
 
-struct MockS3 {
-    endpoint: Url,
-    client: Client,
-    state: Arc<Mutex<MockState>>,
+pub(crate) struct MockS3 {
+    pub(crate) endpoint: Url,
+    pub(crate) client: Client,
+    pub(crate) state: Arc<Mutex<MockState>>,
     server: JoinHandle<()>,
 }
 
 impl MockS3 {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("test certificate");
         let client = http_client_builder()
@@ -135,7 +135,7 @@ impl MockS3 {
         }
     }
 
-    fn destination(&self) -> S3Destination {
+    pub(crate) fn destination(&self) -> S3Destination {
         S3Destination {
             endpoint: self.endpoint.clone(),
             region: REGION.into(),
@@ -143,7 +143,7 @@ impl MockS3 {
         }
     }
 
-    fn credentials(&self) -> S3Credentials<'static> {
+    pub(crate) fn credentials(&self) -> S3Credentials<'static> {
         S3Credentials {
             access_key_id: ACCESS_KEY,
             secret_access_key: SECRET_KEY,
@@ -523,7 +523,7 @@ fn commit_sha(n: u8) -> String {
     format!("{n:02x}").repeat(20)
 }
 
-fn test_app_in_memory() -> laravel::Application {
+pub(crate) fn test_app_in_memory() -> laravel::Application {
     testing::testing_with(|_| {})
 }
 
@@ -2066,6 +2066,125 @@ async fn pruner_fails_closed_on_db_pin_publication_and_config_read_errors() {
             assert!(local_ops.iter().all(|id| root.join(id.to_string()).exists()));
         })
         .await;
+}
+
+/// Seeds Hub backup objects next to stale release revisions, runs the full release prune, and
+/// proves the pruner neither listed nor deleted anything under `hub-backups/`.
+pub(crate) async fn assert_release_pruner_ignores_hub_backups() {
+    let mock = MockS3::start().await;
+    let app = test_app_in_memory();
+    app.scope(async || {
+        config::allow_loopback_for_test(async {
+            config::configure(
+                ReleaseStorageUpdate::parse(
+                    json!({
+                        "endpoint": mock.endpoint.as_str(),
+                        "region": REGION,
+                        "bucket": BUCKET,
+                        "access_key_id": ACCESS_KEY,
+                        "secret_access_key": SECRET_KEY,
+                        "max_releases_per_artifact": 1
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .expect("parse"),
+                None,
+                &mock.client,
+            )
+            .await
+            .expect("configure S3");
+
+            let base_time = Utc
+                .with_ymd_and_hms(2026, 12, 1, 8, 0, 0)
+                .single()
+                .expect("base");
+            let hub_keys = [
+                "hub-backups/latest.json".to_owned(),
+                "hub-backups/previous.json".to_owned(),
+                format!("hub-backups/gen/20261201T080000Z-{}.db.enc", "a".repeat(64)),
+                format!(
+                    "hub-backups/gen/20261201T080000Z-{}.manifest.enc",
+                    "a".repeat(64)
+                ),
+                format!("hub-backups/gen/20261201T070000Z-{}.db.enc", "b".repeat(64)),
+                format!("hub-backups/gen/20261201T060000Z-{}.db.enc", "c".repeat(64)),
+            ];
+            {
+                let mut st = mock.state.lock().expect("state");
+                let object = |t| StoredObject {
+                    bytes: Bytes::from_static(b"opaque"),
+                    content_type: "application/octet-stream".into(),
+                    etag: "\"e\"".into(),
+                    last_modified: t,
+                };
+                for key in &hub_keys {
+                    st.objects.insert(key.clone(), object(base_time));
+                }
+                for idx in 1u8..=3 {
+                    let sha = commit_sha(0x60 + idx);
+                    st.objects.insert(
+                        format!("macos/technician/{sha}/manifest.json"),
+                        object(base_time + TimeDelta::minutes(i64::from(idx))),
+                    );
+                }
+            }
+
+            let report = run_prune(
+                Some(&mock.client),
+                &PruneOptions {
+                    now: base_time + TimeDelta::days(3),
+                    ..PruneOptions::default()
+                },
+            )
+            .await;
+            assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+            let st = mock.state.lock().expect("state");
+            // The prune really ran: stale technician revisions beyond max=1 are gone.
+            assert_eq!(
+                st.objects
+                    .keys()
+                    .filter(|k| k.starts_with("macos/technician/"))
+                    .count(),
+                1
+            );
+            for key in &hub_keys {
+                assert!(
+                    st.objects.contains_key(key),
+                    "{key} must survive a release prune"
+                );
+            }
+            for (method, path, query) in &st.requests {
+                let query = query.as_deref().unwrap_or("");
+                assert!(
+                    !path.contains("hub-backups") && !query.contains("hub-backups"),
+                    "release pruner touched Hub backups: {method} {path}?{query}"
+                );
+                let lists_whole_bucket = method == "GET"
+                    && path == &format!("/{BUCKET}")
+                    && query.contains("list-type=2")
+                    && !query.contains("prefix=")
+                    && !query.contains("max-keys=1");
+                assert!(
+                    !lists_whole_bucket,
+                    "release pruner listed the whole bucket"
+                );
+            }
+        })
+        .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn pruner_never_lists_or_deletes_hub_backups() {
+    assert_release_pruner_ignores_hub_backups().await;
+}
+
+#[test]
+fn hub_backups_are_not_an_artifact_key() {
+    assert!(ArtifactKey::parse("hub-backups").is_err());
+    assert!(ArtifactKey::parse("hub-backups/gen").is_err());
 }
 
 #[tokio::test]

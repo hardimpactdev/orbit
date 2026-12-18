@@ -11,8 +11,8 @@ current operations, with their callers, are in the
 Summary: 12 generated, 4 Rust contract, 30 unsupported (46). Of the served 16, 14 keep their
 release 2214 route and 2 moved. The 4 Rust contract operations, `conn-environment-session`,
 `operation-show`, `instance-wake` and `conn-me`, are read with their definitions in
-`contracts/gateway-operations`, not generated (`contract` in `operations.txt`). Of the unsupported, 1 is still called by Conn code
-(marked GAP); 6 are retired (Conn stopped calling 2 in 2B-7 and 4 in 2D-3); 23 have no caller. No endpoint was added to Orbit's document for Conn, and no
+`contracts/gateway-operations`, not generated (`contract` in `operations.txt`). Of the unsupported, none is still called by Conn
+code; 7 are retired (Conn stopped calling 2 in 2B-7, 4 in 2D-3 and 1 in 2D-7); 23 have no caller. No endpoint was added to Orbit's document for Conn, and no
 permission changed. Every served route authenticates the WireGuard peer, as before.
 
 | operationId | Release 2214 route | Orbit route | Auth | Decision |
@@ -54,7 +54,7 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 | `conn-task-list` | `GET /api/v1/conn/tasks` | none | peer | unsupported: no caller; conn-orbit lists tasks with core GET /api/v1/tasks |
 | `conn-task-show` | `GET /api/v1/conn/tasks/{task}` | none | peer | unsupported: no caller; conn-orbit reads core GET /api/v1/tasks/{task} |
 | `conn-thread-list` | `GET /api/v1/conn/threads` | none | peer | unsupported: no caller |
-| `conn-thread-record` | `POST /api/v1/conn/environments/{environment}/threads` | none | peer | unsupported: GAP: conn-server thread_push.rs posts /conn/environments/{id}/threads |
+| `conn-thread-record` | `POST /api/v1/conn/environments/{environment}/threads` | none | peer | unsupported: RETIRED: conn-server no longer calls it; thread title uploads were removed in 2D-7 |
 | `instance-complete` | `POST /api/v1/instances/{instance}/complete` | none | peer | unsupported: no caller |
 | `instance-wake` | `POST /api/v1/instances/{instance}/wake` | same | peer → peer | Rust contract |
 | `operation-cancel` | `POST /api/v1/operations/{operation}/cancel` | same | peer → peer | generated |
@@ -138,7 +138,6 @@ No route was added to Orbit's document for either release.
 | --- | --- | --- |
 | `crates/conn-orbit` (desktop and iPhone; `gateway.rs` allowlist) | `GET /conn/me`, `PUT /conn/me/profile`, `GET`/`POST /conn/profiles`, `GET`/`PATCH /conn/profiles/{id}/settings`, `GET /conn/environments/{id}/session`; below `/api/v1`: `GET /projects`, `/nodes`, `/instances`, `/tasks`, `/tasks/{id}`, `/task-insights`, `/realtime`, `/operations/{uuid}`; `POST /instances`, `/instances/{id}/wake`, `/realtime/auth` | all served (`node-list`, `instance-list`, `instance-create`, `task-list` and `task-show` are not in `operations.txt`; `conn-orbit` decodes them by hand) |
 | `apps/server/crates/conn-server/src/orbit_link.rs` | `GET /api/v1/nodes`, `/api/v1/instances`, `/api/v1/conn/environments/{id}/session`, `/api/v1/operations/{id}` | all served (it called the two pairing routes until 2B-7) |
-| `apps/server/crates/conn-server/src/thread_push.rs` | `POST /api/v1/conn/environments/{id}/threads` (`conn:thread:record`) | not served: **GAP** |
 | `apps/server/orbit/t3-orbit-register` | `POST /api/v1/conn/environments` | served |
 
 Orbit's `GET /conn/me` names the node and its profile only. `conn-orbit` decodes the node `id`,

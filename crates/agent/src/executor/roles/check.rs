@@ -141,6 +141,9 @@ impl Facts {
                 Step::Service { unit, .. } => {
                     units.insert(unit.as_str());
                 }
+                Step::NatsBroker(_) => {
+                    units.insert(super::nats::UNIT);
+                }
                 Step::DatabaseServersRunning { prefix, active } => {
                     database_prefixes.insert(prefix.as_str(), active.as_str());
                 }
@@ -406,6 +409,7 @@ pub fn watched_paths(steps: &[Step]) -> Vec<String> {
             }
             Step::Link { path, .. } => vec![path.clone()],
             Step::InstanceHost(host) => host.egress.restart_paths("/etc/systemd/system"),
+            Step::NatsBroker(b) => vec![b.paths.config.clone(), b.paths.unit_file.clone()],
             _ => Vec::new(),
         })
         .collect()
@@ -629,6 +633,11 @@ fn in_place(step: &Step, facts: &Facts) -> bool {
         Step::RuntimeStation { root, id, .. } => {
             super::runtime::station_installed(Path::new(root), id)
         }
+        // The plan digest covers the config and binary; the broker must still run.
+        Step::NatsBroker(_) => facts
+            .units
+            .get(super::nats::UNIT)
+            .is_some_and(|u| u.running),
         // OS check, downloads, runtime and Caddy installs, container hosts, image build, database removal,
         // stock units and waits
         // are not read: the plan digest of the last apply covers them.

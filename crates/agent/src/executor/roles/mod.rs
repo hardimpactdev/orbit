@@ -16,6 +16,7 @@ pub mod egress;
 mod instance_image;
 pub mod instances;
 pub mod mailpit;
+pub mod nats;
 pub mod pins;
 mod prerequisites;
 pub(crate) mod runner;
@@ -131,6 +132,9 @@ pub struct Settings {
     /// (persisted under `<state>/pki.json`). Caddy issues the private sites' certificates with them, and the Instance
     /// images carry the root.
     pub pki: Option<orbit_proto::pki::NodePki>,
+    /// The broker config the Hub last sent a `nats` node (persisted under `<state>/nats.json`, mode 0600: it holds the
+    /// WebSocket leaf's key). `None` on every other node.
+    pub broker: Option<orbit_proto::nats::BrokerConfig>,
     /// The running agent binary, normally `<agent folder>/<version>/bin/orbit-agent`.
     pub agent: AgentBinary,
 }
@@ -250,6 +254,11 @@ impl Settings {
         if out.station.is_none() {
             out.station = self.read_persisted_station();
         }
+        if out.broker.is_none() {
+            out.broker = std::fs::read(self.broker_path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&zeroize::Zeroizing::new(bytes)).ok());
+        }
         if out.role_settings.is_some() {
             return out;
         }
@@ -286,6 +295,30 @@ impl Settings {
         }
         let mut out = self.clone();
         out.pki = pki;
+        Ok(out)
+    }
+
+    /// Where the agent persists the Hub's [`orbit_proto::nats::BrokerConfig`] (mode 0600: it holds the WebSocket leaf's
+    /// key).
+    pub fn broker_path(&self) -> String {
+        format!("{}/nats.json", self.state)
+    }
+
+    /// Records `broker` as the node's broker config, or keeps the recorded one when the Hub sent none: only orders
+    /// that include the `nats` role carry it.
+    pub fn with_broker(
+        &self,
+        broker: Option<orbit_proto::nats::BrokerConfig>,
+    ) -> Result<Self, String> {
+        let Some(broker) = broker else {
+            return Ok(self.effective());
+        };
+        let bytes = zeroize::Zeroizing::new(
+            serde_json::to_vec(&broker).map_err(|e| format!("encode the broker config: {e}"))?,
+        );
+        write_private(&self.state, &self.broker_path(), &bytes)?;
+        let mut out = self.clone();
+        out.broker = Some(broker);
         Ok(out)
     }
 
@@ -608,6 +641,8 @@ pub enum Step {
     RemoveUser {
         name: String,
     },
+    /// The fleet's NATS broker, installed or adopted in place and reloaded with SIGHUP only ([`nats::apply`]).
+    NatsBroker(Box<nats::Broker>),
 }
 
 /// A path with its owner, group and mode.
@@ -701,9 +736,8 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         // The hub itself comes with `vpn.converge`, which holds the peer list and zone. It drives the kernel's
         // WireGuard over netlink, so the role installs no package.
         "vpn" => Vec::new(),
-        // The broker keeps running next to the Gateway for now. Broker host installation and configuration
-        // rendering ship in `3D-3`, so the role installs nothing yet.
-        "nats" => Vec::new(),
+        // The fleet's broker from the Hub's sealed config, adopted in place when one already runs.
+        "nats" => nats::install(s),
         // The gateway node runs the Gateway from its own bootstrap; the role installs nothing.
         _ => return Vec::new(),
     };
@@ -972,6 +1006,7 @@ pub(crate) mod tests {
             runtimes: None,
             station: None,
             station_url: EphemeralUrl::none(),
+            broker: None,
             pki: None,
             agent: AgentBinary {
                 path: format!("/opt/{prefix}-agent/0123456789ab/bin/orbit-agent"),
@@ -1051,6 +1086,9 @@ pub(crate) mod tests {
             }
             Step::MailpitBind(b) => vec![b.file.path.clone(), b.database.clone()],
             Step::Caddy(c) => c.names(),
+            // The broker keeps nats-server's own names (`nats`, `/etc/nats`, `/var/lib/nats`, `nats-server.service`),
+            // which the Hub's broker already uses, so the role adopts it in place. Its binary and download use the prefix.
+            Step::NatsBroker(b) => vec![b.binary.clone(), b.archive.clone()],
         }
     }
 
@@ -1210,7 +1248,7 @@ pub(crate) mod tests {
         );
         assert!(
             packages("nats", &s).is_empty(),
-            "broker installation ships in 3D-3"
+            "the broker comes from its pinned release, not apt"
         );
         assert!(packages("gateway", &s).is_empty());
     }

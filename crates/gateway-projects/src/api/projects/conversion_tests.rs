@@ -273,6 +273,9 @@ async fn ordinary_generic_updates_are_unchanged(app: Application) {
     assert_eq!(shown["code"], "VNO");
     assert_eq!(shown["instructions"], Value::Null);
     assert_eq!(shown["repository_url"], Value::Null);
+    // Updates without `icon` need no icon revision and leave both as they were.
+    assert_eq!(shown["icon"], Value::Null);
+    assert_eq!(shown["icon_revision"], 0);
     // `type: "generic"` with a source field is still not a conversion.
     let (status, reply) = patch(&s, "vault", json!({"type": "generic", "root": "Mac"})).await;
     assert_eq!(

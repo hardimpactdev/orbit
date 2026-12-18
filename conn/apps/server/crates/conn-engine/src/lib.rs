@@ -119,7 +119,6 @@ pub use thread_actor::{
     SyncSubscription, TURN_STORE_ENV, ThreadActorHub, configured_draft_flush_interval,
     turn_store_enabled,
 };
-pub use thread_push::ThreadPushRow;
 pub use tool_tiering::{
     ColdFieldPayload, EMBEDDED_CARD_INLINE_CAP_BYTES, INLINE_PREVIEW_BYTES,
     INLINE_TOOL_THRESHOLD_BYTES, MAX_COLD_OUTPUT_BYTES, hydrate_turn_item_field,
@@ -1099,6 +1098,9 @@ pub struct ThreadReadPage {
     pub messages: Vec<Value>,
     pub has_more: bool,
     pub has_earlier: bool,
+    /// The stored shell's `pendingBackgroundTasks` and `blockedOnThreadWait`, as a thread list reads them.
+    pub pending_background_tasks: Value,
+    pub blocked_on_thread_wait: bool,
 }
 
 fn unsupported<T: Send + 'static, E: Send + 'static>(

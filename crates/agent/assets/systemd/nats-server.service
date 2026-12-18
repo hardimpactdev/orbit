@@ -1,0 +1,27 @@
+# Managed by Orbit. The nats role rewrites this file.
+# The fleet's NATS broker. It keeps nats-server's own names (the nats user, /etc/nats, /var/lib/nats), so the role
+# adopts a broker that already runs under them in place. A configuration change reaches the broker on SIGHUP only:
+# the role refuses any change that would need a restart (listeners, the JetStream store) rather than drop the
+# fleet's control channel.
+[Unit]
+Description=Orbit fleet broker: NATS Server
+Documentation=https://docs.nats.io/running-a-nats-service/introduction
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nats
+Group=nats
+ExecStart={{binary}} -c {{config}}
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+NoNewPrivileges=yes
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,75 @@
+---
+title: "database:server:transfer"
+sidebarTitle: "database:server:transfer"
+openapi: "/openapi.json POST /api/v1/database-servers/{database_server}/transfer"
+description: "Move a database server and its data to another database node."
+---
+
+<Note>This endpoint is being built.</Note>
+
+Moves one PostgreSQL, MySQL, or Valkey database server, with all its data, to another `database` node, and points every Instance attached to it at the new node. Use it to balance load or to empty a database node. The server is down from the moment its container stops until the destination serves it, and attached Instances lose their connection for that time.
+
+```sh
+curl -X POST -H "Content-Type: application/json" \
+  -d '{"node": "db-2"}' https://gateway.example/api/v1/database-servers/main-pg/transfer
+```
+
+## Request
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `node` | string | Required. The destination node: online, with an active `database` role and a private IPv4 `host`, not the server's own node. |
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and node access grants (see [Authentication](/api/overview#authentication)).
+- **Idempotency**: Accepts an optional `Idempotency-Key` header (1 to 128 characters from `A-Za-z0-9._:-`). Reusing the same key for `database_server.transfer` with the same target and input replays the stored Operation (`202 Accepted`); reusing it with a different target or input returns `409` (`operation.idempotency_conflict`). An invalid key returns `422` (`validation.failed`). See [Safe retries](/concepts/operations#safe-retries).
+- **Path parameter**: The server's `slug` (`{server}`).
+- **Tracking**: Poll [`operation:show`](/api/operation/show) with the returned Operation ID after `poll_after_seconds` (starts at `2` seconds, grows by `1` every `10` seconds after the first `10` seconds, capped at `15`, and `null` once finished) until `status` is `succeeded` or `failed`.
+
+### Admission
+
+The Gateway admits a transfer only when nothing else can write to the server or its attached Instances while it moves:
+
+- The server is `active` and no other Operation owns it.
+- Both nodes hold an active `database` role and are online. The destination is a different node, has a private IPv4 `host`, and does not publish the server's port yet.
+- No Instance attached to the server has a running Operation.
+
+In one transaction it claims the server, marks it `transferring`, and records its previous status. While the server is `transferring`, [`instance:transfer`](/api/instance/transfer) refuses every Instance attached to it with `409 database.server_busy`. It then starts a `database_server.transfer` Operation and returns `202 Accepted`.
+
+### Steps
+
+1. The source drops the server from its list of servers to start after a reboot and stops the server's container. This cold stop is the point after which no write reaches the data, for every engine. The source then archives the stopped data volume `<prefix>-<slug>-data` into its own out-bucket and leaves the volume itself untouched. The Gateway checks the archive's size and SHA-256, copies it into the destination's in-bucket, and drops the source's copy. See [NATS access and sealed orders](/concepts/nodes-and-roles#nats-access-and-sealed-orders).
+2. The destination refuses when it already has a container or volume for the slug. It reads the archive through the Gateway, checks its size and SHA-256, restores the volume, and starts the server on its private address and Instance bridge with the same image, port, and admin password. It verifies the admin login and the engine version and adds the server to its own reboot list. When any of this fails, it removes the container and volume it made.
+3. The Gateway switches ownership in one transaction: the server's `node`, `address`, and `bridge_address` move to the destination and its previous status comes back. From this point the destination is the only copy that takes writes, and the transfer never returns to the source.
+4. For each attached Instance, the Instance's node re-renders its `.env` and its container network access for the server's new address and reloads the Instance's units, as [`instance:database:add`](/api/instance/database-add) does.
+5. The source removes the stopped container and its data volume, so a later server with the same slug on that node starts empty.
+
+### Failures
+
+A failure before the ownership switch leaves the server on the source with no data lost. The Gateway drops the archive from both buckets, removes anything the import made on the destination, and has the source start its container again on the untouched volume, verify the admin login and engine version, and put the server back on its reboot list. The server gets back its previous status and the Operation fails.
+
+After the switch, each step is tried again with fresh order IDs. When rebinding an attached Instance keeps failing, the Operation fails with `database.server_transfer_incomplete`: the server runs on the destination and the source stays stopped. When only retiring the source fails, the Operation fails with `database.server_transfer_cleanup_failed` and the server runs on the destination.
+
+## Flow
+
+<div className="flow-at" data-chart="database/server-transfer"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
+| `404` | `not_found` | No database server has this slug, or its node does not exist. |
+| `409` | `database.same_node` | The destination is the server's own node. |
+| `409` | `database.server_inactive` | The server is not `active`. |
+| `409` | `database.node_role_missing` | The source or destination has no active `database` role. |
+| `409` | `database.node_offline` | The source or destination is offline. |
+| `409` | `database.server_port_in_use` | The destination already publishes the server's port. |
+| `409` | `instance.lifecycle_busy` | An Instance attached to the server has a running Operation. |
+| `409` | `operation.target_busy` | Another Operation owns this database server. |
+| `409` | `operation.idempotency_conflict` | This `Idempotency-Key` already belongs to another `database_server.transfer` request. |
+| `422` | `validation.failed` | `"The request data is invalid."`: the body is invalid, names an unknown node or a node without a private IPv4 `host`, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
+| `500` | `internal` | Internal database error. |
+
+On the node, a transfer can fail with `database.server_transfer_destination_exists` or `database.server_transfer_archive_mismatch`.

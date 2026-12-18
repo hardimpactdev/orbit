@@ -180,7 +180,14 @@ pub fn action_timeout(kind: &str) -> Duration {
         action::DATABASE_WRITE => DATABASE_SQL_ACTION_TIMEOUT,
         action::DATABASE_IMPORT => DATABASE_IMPORT_ACTION_TIMEOUT,
         action::DATABASE_USER_CREATE => DATABASE_USER_ACTION_TIMEOUT,
-        action::DATABASE_SERVER_DESTROY => DATABASE_SERVER_DESTROY_ACTION_TIMEOUT,
+        action::DATABASE_SERVER_DESTROY | action::DATABASE_SERVER_TRANSFER_RETIRE => {
+            DATABASE_SERVER_DESTROY_ACTION_TIMEOUT
+        }
+        action::DATABASE_SERVER_TRANSFER_RESTORE => DATABASE_SERVER_ACTION_TIMEOUT,
+        // The archive, its upload or download, and the restore each take up to their limit.
+        action::DATABASE_SERVER_TRANSFER_EXPORT | action::DATABASE_SERVER_TRANSFER_IMPORT => {
+            orbit_proto::database_limits::SERVER_TRANSFER * 2 + DATABASE_SERVER_ACTION_TIMEOUT
+        }
         action::DATABASE_CREATE
         | action::DATABASE_REGISTER
         | action::DATABASE_TEST_CLEAN
@@ -523,6 +530,7 @@ pub fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
     match kind {
         kinds::ROLE_RELOCATE => keys.extend(kinds::relocate_keys(input)),
         kinds::WEBSOCKET_APP_ROTATE => keys.extend(kinds::websocket_rotate_keys(input)),
+        kinds::databases::SERVER_TRANSFER => keys.extend(kinds::server_transfer_keys(input)),
         attach::kind::DATABASE_ADD => {
             keys.extend(input["slug"].as_str().map(database_key));
         }
@@ -849,11 +857,12 @@ pub fn conclude(op: &mut Operation, outcome: JobResult) {
 /// The Operation kinds a Gateway restart resumes. Agent jobs resend under the same order IDs and
 /// read the agent's journal. The Gateway release job reads the transient swap unit's journal.
 /// Every other kind ends at restart as `failed` ([`interrupt`]).
-pub const DURABLE: [&str; 11] = [
+pub const DURABLE: [&str; 12] = [
     kind::NODE_ADD,
     kinds::instances::CREATE,
     kinds::instances::DEPLOY,
     kinds::INSTANCE_TRANSFER,
+    kinds::databases::SERVER_TRANSFER,
     kind::NODE_CONVERGE,
     kinds::ROLE_RELOCATE,
     kinds::GATEWAY_RELEASE,
