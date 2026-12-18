@@ -258,6 +258,7 @@ fn install_shutdown_token() -> CancellationToken {
                 let _ = tokio::signal::ctrl_c().await;
             }
         }
+        host::cancel_running_commands();
         cancel.cancel();
     });
     token
