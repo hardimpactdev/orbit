@@ -47,6 +47,11 @@ class AutomationClient:
             raise AssertionError(f"automation error for {payload}: {reply['error']}")
         return reply["result"]
 
+    def connect_dev_server(self, url: str, token_file) -> None:
+        """Connect the window to a disposable dev server. The app has no direct-connect
+        setting or env var: only `automation` builds take this, and the bearer stays in its file."""
+        self.call({"cmd": "connect-dev-server", "url": url, "token_file": str(token_file)})
+
     def close(self) -> None:
         self.reader.close()
         self.sock.close()

@@ -5,13 +5,18 @@ sequenceDiagram
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane GW icon=gateway pill=intent tone=blue
-  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane; Swamp and Target Node lanes dropped because apps folder, lan_ip, reboot_hold, primary_agent, nested_fleet, instance_host, and ci were dropped with their features — record-only update
+  %% lane B icon=workflow pill=bus tone=green
+  %% lane N icon=server pill=target tone=amber
+  %% deviation: HTTP / MCP caller lane replaces CLI / MCP lane; Swamp lane dropped because apps folder, reboot_hold, primary_agent, nested_fleet, instance_host, and ci were dropped with their features. The Target Node lane is used only by a dns_server_override change, which re-converges that one node's WireGuard peer
   participant C as HTTP / MCP<br/>API · MCP tools
   participant GW as Gateway<br/>orbit-gateway
+  participant B as NATS<br/>message bus
+  participant N as Target node<br/>orbit-agent
   %% path: main
   C->>GW: node:update or node:settings<br/>PATCH /api/v1/nodes/{node} or /api/v1/nodes/{node}/settings
   %%> Input:
-  %%> - node:update takes at least one of `name`, `platform`, `wireguard_ip`, `wireguard_public_key`, or `settings`
+  %%> - node:update takes at least one of `name`, `platform`, `wireguard_ip`, `lan_ip`, `wireguard_public_key`, `settings`, or `dns_server_override`
+  %%> - `dns_server_override` is the node's private resolver: an IPv4 address, or `null` to clear it back to the active `dns` node's WireGuard address; omitting it keeps the stored value
   %%> - node:settings takes the role settings fields directly
   %%> - `settings` (and node:settings) may carry `max_concurrent_vms`, the most task VMs a macOS node runs at once, and `task_instances` / `task_slots`, which opt a Linux `app-dev` node into Orbit task Instances and set its ceiling of awake task Instances (feature Instances never count)
   Note over GW: Validate, lock the node
@@ -24,6 +29,10 @@ sequenceDiagram
   %%> - only an unmanaged node, whose agent never connected and that holds no role, takes a platform (`409 node.platform_managed`)
   %%> - only an operator device takes a WireGuard key (`409 node.wireguard_key_managed`); never the vpn node or the hub's key (`409 node.wireguard_key_hub`), never another node's (`409 node.wireguard_key_taken`)
   %%> - both requests are refused while another Operation holds the node (`409 operation.target_busy`)
+  %%> - a `dns_server_override` change needs Gateway authority (`403`). A malformed or public address, or one that is neither the active `dns` node's WireGuard address nor its recorded `lan_ip`, is `422 validation.failed`; there is no global resolver and no fallback resolver
+  %%> - a `dns_server_override` change needs exactly one node holding an `active` `dns` role (`409 dns.owner_missing` with none, `409 dns.owner_ambiguous` with several); the VPN hub's address is never used instead
+  %%> - only a managed Linux VPN peer takes a resolver, never the `vpn` or `dns` node, an operator device or an agentless node (`409 node.dns_server_override_unmanaged`); a `lan_ip` resolver is proven from the node, so the node must be online (`409 node.offline`)
+  %%> - the `dns` node keeps its `lan_ip` while a node resolves there (`409 node.dns_server_override_in_use`)
   %%> - a node whose agent has connected keeps its name (`409 node.rename_managed`)
   %%> - changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` while `app-dev` is `active`, `pending`, or `removing` is refused (`409 node.role_active`)
   %%> - turning `nested_fleet` off while `app-dev` is `active`, `pending`, or `removing` is refused (`409 node.role_active`); turning it on is not, and the next `node:converge` lets the node's Instance project hold nested containers (`restricted.containers.nesting` and `restricted.containers.interception` set to `allow`)
@@ -46,6 +55,35 @@ sequenceDiagram
       %%> - sent only after the transaction commits, and only when the new cap is above the cap in force before it (the stored value, else `2`); a lower or equal cap, or an update that skipped as `node.unchanged`, sends nothing
       %%> - the enabled tasks extension drains that host's FIFO task queue, oldest `queued_at` first (see `task/slot-release`); an in-process wake, never a `sleep` poll or a repeating tick (Hard Invariant 1)
       %%> - a lower cap only stops new admissions: it never stops a running VM
+    end
+    opt dns_server_override changed
+      %% path: resolver
+      GW->>B: Publish node.wireguard_converge order<br/>orbit.agent.{node}.orders
+      B->>N: Pull node.wireguard_converge order
+      %%> What it does:
+      %%> - sends only this node its full WireGuard peer input, as an explicit VPN converge does; its split DNS names the override, or the active `dns` node's WireGuard address after `null`
+      %%> - the fleet's shared peer policy and its digest, the hub's peer list and every other peer stay as they are; the hub hears only of a public key the node reported anew
+      %%> - a `lan_ip` resolver carries a check: the node resolves the `dns` node's name `<dns node>.<vpn domain>` at the new resolver on its WireGuard link, and a public name off the link
+      N-->>B: Publish receipt<br/>public key · dns.checked
+      B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
+      %%> - the send, the proof and any rollback run in a Gateway task of their own: a caller that disconnects, or a request the route's 120 s limit ends, never leaves an unproven resolver stored
+      alt lan_ip resolver unproven
+        %% path: resolver-unreachable
+        GW->>B: Restore the previous resolver<br/>node.wireguard_converge
+        %%> What it does:
+        %%> - a `lan_ip` resolver is unproven when the node's check fails, the node does not apply it, or no receipt arrives within 60 s
+        %%> - writes the previous `dns_server_override` back at once, unless a later change already replaced it, so no later converge resends the unproven resolver
+        %%> - sends the node its previous peer input after the order already in flight finishes: that order holds the node's peer claim, so the restore always comes after it and split DNS never stays on a resolver that does not answer
+        GW--xC: 502 node.dns_server_override_unreachable
+        %%> Result:
+        %%> - the stored resolver is the previous one; the other changes in the request stay saved
+      else applied or not needed
+        %% path: resolver-applied
+        Note over GW: Report the node's converge<br/>meta.dns_server_converge
+        %%> Result:
+        %%> - `meta.dns_server_converge` holds the node's reply, `skipped`, or `error`
+        %%> - a WireGuard-address resolver or `null` stays saved when the node missed it, and the node gets it at its next `node:converge`
+      end
     end
     GW-->>C: 200 OK<br/>the node
   end

@@ -684,6 +684,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 wireguard_public_key: None,
                 wireguard_ip: n.wireguard_ip.clone(),
                 lan_ip: n.lan_ip.clone(),
+                dns_server_override: None,
                 agent: n.agent != 0,
                 settings: Default::default(),
             };

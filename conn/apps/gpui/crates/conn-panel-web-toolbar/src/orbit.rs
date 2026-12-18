@@ -1,6 +1,16 @@
 //! The Orbit tool of the bar (`apps/web/src/laravelToolbar/ui/orbit.tsx`, `dependencies.tsx`,
 //! `useOrbit.ts`): the Instance behind the page, seen through the Orbit Gateway. The calls and
-//! their rules (allowlist, own-Instance write guard) live in `conn_web_toolbar::orbit`.
+//! their rules (shared Gateway client and allowlist, authorized environment, own-Instance write
+//! guard) live in `conn_web_toolbar::orbit`.
+//!
+//! Nothing here reaches Hub on its own. Navigation and captured responses only note the page's
+//! domain, and the bar shows an idle Orbit entry for it. The lookup runs when the user asks for
+//! Orbit controls, and each tab reads its own data when it opens: Processes, Logs, and the
+//! dependency tabs. Polling runs only while a polling tab is visible.
+//!
+//! Every reply carries the request generation it was asked under. A new domain, a new
+//! environment or a new lookup starts a new generation, so a late reply of an earlier one, even
+//! for the same domain (`A -> B -> A`), is dropped.
 //!
 //! The application log is a tail read every few seconds: Orbit's log stream is a Pusher channel
 //! the Gateway leases per call, and `conn-orbit`'s realtime follower covers the Tasks channel
@@ -13,8 +23,8 @@ use conn_theme::Tokens;
 use conn_web_toolbar::layout::{SortValue, next_table_sort, sort_table_rows};
 use conn_web_toolbar::model::format_bytes;
 use conn_web_toolbar::orbit::{
-    LogLine, OrbitDependencies, OrbitPage, OrbitProcess, OrbitToolClient, ProcessAction,
-    ProcessStatus, has_process_warning, parse_log_lines, split_log_levels,
+    LogLine, OrbitDependencies, OrbitPage, OrbitProcess, OrbitRefusal, OrbitToolClient,
+    ProcessAction, ProcessStatus, has_process_warning, parse_log_lines, split_log_levels,
 };
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::h_flex;
@@ -48,24 +58,41 @@ pub(crate) enum OrbitTab {
     Javascript,
 }
 
+impl OrbitTab {
+    /// Tabs whose data changes behind our back and is read again on a timer while visible.
+    const fn polls(self) -> bool {
+        matches!(self, Self::Processes | Self::Logs)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum OrbitState {
-    /// The page's domain is being resolved.
+    /// An eligible page: the entry shows, and nothing has been asked yet.
+    Idle,
+    /// The user asked: the authorized environment and the page's Instance are being matched.
     Loading,
-    /// Not an Orbit page, or Orbit is not reachable from this Mac: the tool stays hidden.
-    None,
+    /// No controls for this page; page diagnostics stay as they are.
+    Refused(OrbitRefusal),
+    /// The page is the thread's authorized environment's Instance.
     Ready {
         page: OrbitPage,
-        processes: Vec<OrbitProcess>,
         error: Option<String>,
     },
 }
 
+/// One tab's data: read only once the tab opens.
 #[derive(Clone, Debug, PartialEq)]
-enum Deps {
+pub(crate) enum Load<T> {
+    Idle,
     Loading,
-    Ready(OrbitDependencies),
+    Ready(T),
     Failed(String),
+}
+
+impl<T> Load<T> {
+    const fn wants_read(&self) -> bool {
+        matches!(self, Self::Idle | Self::Failed(_))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -76,7 +103,7 @@ enum ProcessLog {
 }
 
 /// The application log of the Instance.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct AppLog {
     text: String,
     refreshing: bool,
@@ -89,12 +116,18 @@ pub struct OrbitTool {
     /// Tests: any use of the Gateway client panics (see [`OrbitTool::panic_on_gateway_for_test`]).
     #[cfg(test)]
     gateway_tripwire: bool,
+    /// Tests: each Gateway use the tool asked for, in order.
+    #[cfg(test)]
+    pub(crate) calls_for_test: Vec<&'static str>,
+    /// The page's domain, when Orbit could serve it: the entry shows for it.
     domain: Option<String>,
-    pub(crate) state: OrbitState,
-    /// The Instance the thread's own server runs in: the only one the tool may change.
-    own_instance: Option<i64>,
+    /// The thread's Orbit environment: only its Instance gets controls.
     environment: Option<String>,
-    deps: Deps,
+    /// Bumped by every new domain, environment and lookup: replies of another one are dropped.
+    generation: u64,
+    pub(crate) state: OrbitState,
+    processes: Load<Vec<OrbitProcess>>,
+    deps: Load<OrbitDependencies>,
     pub(crate) tab: OrbitTab,
     selected: Option<i64>,
     follow_process: bool,
@@ -107,9 +140,11 @@ pub struct OrbitTool {
     last_processes: Option<Instant>,
     last_process_log: Option<Instant>,
     last_app_log: Option<Instant>,
+    reading_processes: bool,
     reading_process_log: bool,
     reading_app_log: bool,
-    polling: bool,
+    /// The generation a polling loop runs for, while one runs.
+    polling: Option<u64>,
     pub(crate) deps_sort: Option<conn_web_toolbar::layout::TableSort>,
 }
 
@@ -117,8 +152,9 @@ impl std::fmt::Debug for OrbitTool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OrbitTool")
             .field("domain", &self.domain)
-            .field("own_instance", &self.own_instance)
             .field("environment", &self.environment)
+            .field("generation", &self.generation)
+            .field("state", &self.state)
             .finish_non_exhaustive()
     }
 }
@@ -129,35 +165,36 @@ impl OrbitTool {
             client: OrbitToolClient::new().ok(),
             #[cfg(test)]
             gateway_tripwire: false,
+            #[cfg(test)]
+            calls_for_test: Vec::new(),
             domain: None,
-            state: OrbitState::None,
-            own_instance: None,
             environment: None,
-            deps: Deps::Loading,
+            generation: 0,
+            state: OrbitState::Idle,
+            processes: Load::Idle,
+            deps: Load::Idle,
             tab: OrbitTab::Instance,
             selected: None,
             follow_process: true,
             follow_app: true,
             busy: HashSet::new(),
             process_log: (None, ProcessLog::Reading),
-            app_log: AppLog {
-                text: String::new(),
-                refreshing: false,
-                error: None,
-            },
+            app_log: AppLog::default(),
             process_scroll: ScrollHandle::new(),
             app_scroll: ScrollHandle::new(),
             last_processes: None,
             last_process_log: None,
             last_app_log: None,
+            reading_processes: false,
             reading_process_log: false,
             reading_app_log: false,
-            polling: false,
+            polling: None,
             deps_sort: None,
         }
     }
 
-    /// Tests never reach the Gateway: the scheduler of a test cannot wait on Tokio.
+    /// Tests never reach the Gateway: the scheduler of a test cannot wait on Tokio. Uses are
+    /// still recorded in `calls_for_test`.
     #[cfg(test)]
     pub(super) fn offline_for_test(&mut self) {
         self.client = None;
@@ -172,49 +209,84 @@ impl OrbitTool {
         self.gateway_tripwire = true;
     }
 
-    /// Tests: the Orbit item's lookup of `url`'s domain has run and found nothing, as it does
-    /// while the Hub is unavailable. The guarded client stays untouched.
-    #[cfg(test)]
-    pub(super) fn lookup_failed_for_test(
-        bar: &mut WebToolbar,
-        url: &str,
-        cx: &mut Context<'_, WebToolbar>,
-    ) {
-        let tripwire = std::mem::replace(&mut bar.orbit.gateway_tripwire, false);
-        let client = bar.orbit.client.take();
-        bar.orbit_page_changed(url, cx);
-        bar.orbit.client = client;
-        bar.orbit.gateway_tripwire = tripwire;
-        assert!(!bar.orbit.is_ready());
-    }
-
-    /// The Gateway client, for a call about to be made.
-    fn gateway(&self) -> Option<OrbitToolClient> {
+    /// The Gateway client, for the call `what` about to be made.
+    fn gateway(&mut self, what: &'static str) -> Option<OrbitToolClient> {
         #[cfg(test)]
-        assert!(
-            !self.gateway_tripwire,
-            "the toolbar reached the Orbit Gateway (OrbitToolClient)"
-        );
+        {
+            assert!(
+                !self.gateway_tripwire,
+                "the toolbar reached the Orbit Gateway (OrbitToolClient): {what}"
+            );
+            self.calls_for_test.push(what);
+        }
+        let _ = what;
         self.client.clone()
     }
 
     #[cfg(test)]
     pub(super) fn set_dependencies_for_test(&mut self, data: OrbitDependencies) {
-        self.deps = Deps::Ready(data);
+        self.deps = Load::Ready(data);
     }
 
-    /// The bar shows the Orbit item once the page's Instance is known.
+    #[cfg(test)]
+    pub(super) fn set_processes_for_test(&mut self, processes: Vec<OrbitProcess>) {
+        self.processes = Load::Ready(processes);
+    }
+
+    #[cfg(test)]
+    pub(super) fn generation_for_test(&self) -> u64 {
+        self.generation
+    }
+
+    /// Forgets everything of the previous domain, environment or lookup, and starts a new
+    /// generation so its late replies are dropped.
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.state = OrbitState::Idle;
+        self.processes = Load::Idle;
+        self.deps = Load::Idle;
+        self.selected = None;
+        self.busy.clear();
+        self.process_log = (None, ProcessLog::Reading);
+        self.app_log = AppLog::default();
+        self.last_processes = None;
+        self.last_process_log = None;
+        self.last_app_log = None;
+        self.reading_processes = false;
+        self.reading_process_log = false;
+        self.reading_app_log = false;
+        self.polling = None;
+    }
+
+    /// The bar shows the idle Orbit entry for any page Orbit could serve.
+    pub(super) fn is_eligible(&self) -> bool {
+        self.domain.is_some()
+    }
+
+    /// Controls are loaded for the page.
     pub(super) fn is_ready(&self) -> bool {
         matches!(self.state, OrbitState::Ready { .. })
     }
 
     pub(super) fn has_warnings(&self) -> bool {
-        matches!(&self.state, OrbitState::Ready { processes, .. } if has_process_warning(processes))
+        self.is_ready() && has_process_warning(self.processes())
+    }
+
+    fn page(&self) -> Option<&OrbitPage> {
+        match &self.state {
+            OrbitState::Ready { page, .. } => Some(page),
+            _ => None,
+        }
+    }
+
+    /// Whether a reply asked under `generation` for `instance` is still the current one.
+    fn is_current(&self, generation: u64, instance: i64) -> bool {
+        self.generation == generation && self.page().is_some_and(|p| p.instance_id == instance)
     }
 
     fn processes(&self) -> &[OrbitProcess] {
-        match &self.state {
-            OrbitState::Ready { processes, .. } => processes,
+        match &self.processes {
+            Load::Ready(processes) => processes,
             _ => &[],
         }
     }
@@ -243,144 +315,201 @@ fn page_domain(url: &str) -> Option<String> {
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
-    let host = parsed.host_str()?.to_owned();
+    let host = parsed.host_str()?.to_ascii_lowercase();
     // Orbit serves dotted names; an address or `localhost` is never an Instance's domain.
-    (host.contains('.') && host.parse::<std::net::IpAddr>().is_err()).then_some(host)
+    (host.parse::<std::net::IpAddr>().is_err() && conn_web_toolbar::orbit::valid_domain(&host))
+        .then_some(host)
 }
 
 impl WebToolbar {
-    /// The Conn server this thread runs on: the Instance behind its Orbit environment is the only
-    /// one the tool may change. A self-registered server has none, so it changes nothing.
+    /// The Conn server this thread runs on: only the Instance behind its Orbit environment gets
+    /// controls. Nothing is asked here; the environment is matched when the user loads controls.
     pub fn set_environment(&mut self, environment_id: String, cx: &mut Context<'_, Self>) {
-        if self.orbit.environment.as_deref() == Some(environment_id.as_str()) {
+        let environment = Some(environment_id).filter(|id| !id.is_empty());
+        if self.orbit.environment == environment {
             return;
         }
-        self.orbit.environment = Some(environment_id.clone());
-        self.orbit.own_instance = None;
-        // GPUI tests have no backing Orbit Instance and must not wake the test scheduler from Tokio.
-        if cfg!(test) || conn_ui::in_test() || environment_id.is_empty() {
-            return;
-        }
-        let task = conn_ui::RT.spawn(async move {
-            let client = conn_desktop::orbit::client::OrbitTasksClient::live().ok()?;
-            let environments = client.environments().await.ok()?;
-            environments
-                .into_iter()
-                .find(|environment| environment.environment_id == environment_id)
-                .and_then(|environment| environment.instance_id)
-        });
-        cx.spawn(async move |this, cx| {
-            let instance = task.await.ok().flatten();
-            let _ = this.update(cx, |this, cx| {
-                this.orbit.own_instance = instance;
-                cx.notify();
-            });
-        })
-        .detach();
+        self.orbit.environment = environment;
+        self.orbit.reset();
+        cx.notify();
     }
 
-    /// The page moved to `url`: ask Orbit which Instance serves its domain, once per domain.
+    /// The page moved to `url`: a new domain clears the old controls. No request is made.
     pub(super) fn orbit_page_changed(&mut self, url: &str, cx: &mut Context<'_, Self>) {
         let domain = page_domain(url);
         if self.orbit.domain == domain {
             return;
         }
-        self.orbit.domain.clone_from(&domain);
-        self.orbit.state = OrbitState::None;
-        self.orbit.deps = Deps::Loading;
-        self.orbit.selected = None;
-        self.orbit.process_log = (None, ProcessLog::Reading);
-        self.orbit.app_log = AppLog {
-            text: String::new(),
-            refreshing: false,
-            error: None,
-        };
+        self.orbit.domain = domain;
+        self.orbit.reset();
         cx.notify();
-        let Some(domain) = domain else {
+    }
+
+    /// The user asked for Orbit controls: match the page's Instance to the thread's authorized
+    /// environment. Without a bound environment nothing is sent.
+    pub(crate) fn load_orbit_controls(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(domain) = self.orbit.domain.clone() else {
             return;
         };
-        let Some(client) = self.orbit.gateway() else {
+        if matches!(
+            self.orbit.state,
+            OrbitState::Loading | OrbitState::Ready { .. }
+        ) {
+            return;
+        }
+        self.orbit.reset();
+        let generation = self.orbit.generation;
+        let Some(environment) = self.orbit.environment.clone() else {
+            self.orbit.state = OrbitState::Refused(OrbitRefusal::NoEnvironment);
+            cx.notify();
             return;
         };
         self.orbit.state = OrbitState::Loading;
-        let lookup = domain.clone();
-        let task = conn_ui::RT.spawn({
-            async move {
-                let page = client.resolve_page(&lookup).await?;
-                match page {
-                    Some(page) => {
-                        let processes = client.processes(page.instance_id).await?;
-                        Ok::<_, conn_web_toolbar::orbit::OrbitToolError>(Some((page, processes)))
-                    }
-                    None => Ok(None),
-                }
+        cx.notify();
+        let Some(client) = self.orbit.gateway("resolve") else {
+            // Offline tests answer through `apply_orbit_authorization` themselves.
+            if !cfg!(test) {
+                self.orbit.state = OrbitState::Refused(OrbitRefusal::Unavailable(
+                    "the Orbit Gateway client could not start.".to_owned(),
+                ));
             }
+            return;
+        };
+        let task = conn_ui::RT.spawn(async move {
+            client
+                .authorize_page(&domain, Some(environment.as_str()))
+                .await
         });
         cx.spawn(async move |this, cx| {
-            let result: Option<(OrbitPage, Vec<OrbitProcess>)> = match task.await {
-                Ok(Ok(found)) => found,
-                // Orbit is not reachable from this machine; the tool stays hidden.
-                _ => None,
-            };
+            let result = task
+                .await
+                .unwrap_or_else(|error| Err(OrbitRefusal::Unavailable(error.to_string())));
             let _ = this.update(cx, |this, cx| {
-                if this.orbit.domain.as_deref() != Some(domain.as_str()) {
-                    return;
-                }
-                this.orbit.state = match result {
-                    Some((page, processes)) => OrbitState::Ready {
-                        page,
-                        processes,
-                        error: None,
-                    },
-                    None => OrbitState::None,
-                };
-                if this.orbit.is_ready() {
-                    this.load_dependencies(cx);
-                    this.start_orbit_polling(cx);
-                }
-                cx.notify();
+                this.apply_orbit_authorization(generation, result, cx);
             });
         })
         .detach();
+    }
+
+    /// The lookup's answer, if it is still the current generation's.
+    pub(crate) fn apply_orbit_authorization(
+        &mut self,
+        generation: u64,
+        result: Result<OrbitPage, OrbitRefusal>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.orbit.generation != generation
+            || !matches!(self.orbit.state, OrbitState::Loading)
+            || result
+                .as_ref()
+                .is_ok_and(|page| self.orbit.domain.as_deref() != Some(page.domain.as_str()))
+        {
+            return;
+        }
+        self.orbit.state = match result {
+            Ok(page) => OrbitState::Ready { page, error: None },
+            Err(refusal) => OrbitState::Refused(refusal),
+        };
+        if self.active() == Some(PanelId::Orbit) {
+            self.load_orbit_tab(cx);
+        }
+        cx.notify();
+    }
+
+    /// The user picked `tab`: it reads its own data now, and only it.
+    pub(crate) fn open_orbit_tab(&mut self, tab: OrbitTab, cx: &mut Context<'_, Self>) {
+        self.orbit.tab = tab;
+        self.orbit.last_process_log = None;
+        self.orbit.last_app_log = None;
+        self.load_orbit_tab(cx);
+        cx.notify();
+    }
+
+    /// Reads what the visible tab needs and has not read yet, and polls a polling tab.
+    fn load_orbit_tab(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.orbit.is_ready() {
+            return;
+        }
+        match self.orbit.tab {
+            OrbitTab::Instance => {}
+            OrbitTab::Processes => {
+                if self.orbit.processes.wants_read() {
+                    self.refresh_processes(cx);
+                } else {
+                    self.read_process_log(cx);
+                }
+            }
+            OrbitTab::Logs => self.read_app_log(cx),
+            OrbitTab::Composer | OrbitTab::Javascript => {
+                if self.orbit.deps.wants_read() {
+                    self.load_dependencies(cx);
+                }
+            }
+        }
+        self.ensure_orbit_polling(cx);
     }
 
     fn load_dependencies(&mut self, cx: &mut Context<'_, Self>) {
-        let OrbitState::Ready { page, .. } = &self.orbit.state else {
+        let Some(instance_id) = self.orbit.page().map(|p| p.instance_id) else {
             return;
         };
-        let Some(client) = self.orbit.gateway() else {
+        let generation = self.orbit.generation;
+        self.orbit.deps = Load::Loading;
+        let Some(client) = self.orbit.gateway("dependencies") else {
             return;
         };
-        let instance_id = page.instance_id;
         let task = conn_ui::RT.spawn(async move { client.dependencies(instance_id).await });
         cx.spawn(async move |this, cx| {
-            let deps = match task.await {
-                Ok(Ok(data)) => Deps::Ready(data),
-                Ok(Err(error)) => Deps::Failed(error.to_string()),
-                Err(error) => Deps::Failed(error.to_string()),
+            let result = match task.await {
+                Ok(Ok(data)) => Ok(data),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
             };
             let _ = this.update(cx, |this, cx| {
-                this.orbit.deps = deps;
-                cx.notify();
+                this.apply_dependencies(generation, instance_id, result, cx);
             });
         })
         .detach();
     }
 
-    /// Process states change behind our back (crashes, other clients): while the panel is open the
-    /// list, the selected process's log and the application log are read again on a timer.
-    fn start_orbit_polling(&mut self, cx: &mut Context<'_, Self>) {
-        if self.orbit.polling {
+    pub(crate) fn apply_dependencies(
+        &mut self,
+        generation: u64,
+        instance_id: i64,
+        result: Result<OrbitDependencies, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.orbit.is_current(generation, instance_id) {
             return;
         }
-        self.orbit.polling = true;
+        self.orbit.deps = match result {
+            Ok(data) => Load::Ready(data),
+            Err(error) => Load::Failed(error),
+        };
+        cx.notify();
+    }
+
+    /// Whether the visible panel shows a tab that is read again on a timer.
+    pub(crate) fn orbit_should_poll(&self) -> bool {
+        self.active() == Some(PanelId::Orbit) && self.orbit.is_ready() && self.orbit.tab.polls()
+    }
+
+    /// Process states change behind our back (crashes, other clients): while a polling tab is
+    /// visible, its data is read again on a timer. The loop ends once the tab is hidden or the
+    /// generation changes; opening the tab again starts a new one.
+    fn ensure_orbit_polling(&mut self, cx: &mut Context<'_, Self>) {
+        let generation = self.orbit.generation;
+        if self.orbit.polling == Some(generation) || !self.orbit_should_poll() {
+            return;
+        }
+        self.orbit.polling = Some(generation);
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
-                let alive = this.update(cx, |this, cx| this.orbit_tick(cx));
-                if alive.is_err() {
+                let alive = this.update(cx, |this, cx| this.orbit_tick(generation, cx));
+                if !matches!(alive, Ok(true)) {
                     break;
                 }
             }
@@ -388,17 +517,22 @@ impl WebToolbar {
         .detach();
     }
 
-    fn orbit_tick(&mut self, cx: &mut Context<'_, Self>) {
-        if self.active() != Some(PanelId::Orbit) || !self.orbit.is_ready() {
-            return;
+    /// One polling step; `false` ends the loop.
+    pub(crate) fn orbit_tick(&mut self, generation: u64, cx: &mut Context<'_, Self>) -> bool {
+        if self.orbit.polling != Some(generation) {
+            return false;
+        }
+        if self.orbit.generation != generation || !self.orbit_should_poll() {
+            self.orbit.polling = None;
+            return false;
         }
         let due =
             |last: Option<Instant>, every: Duration| last.is_none_or(|at| at.elapsed() >= every);
-        if due(self.orbit.last_processes, PROCESS_REFRESH) {
-            self.refresh_processes(cx);
-        }
         match self.orbit.tab {
             OrbitTab::Processes => {
+                if due(self.orbit.last_processes, PROCESS_REFRESH) {
+                    self.refresh_processes(cx);
+                }
                 let selected_up = self
                     .orbit
                     .selected_process()
@@ -422,54 +556,89 @@ impl WebToolbar {
             }
             _ => {}
         }
+        true
     }
 
     pub(crate) fn refresh_processes(&mut self, cx: &mut Context<'_, Self>) {
-        let OrbitState::Ready { page, .. } = &self.orbit.state else {
+        let Some(instance_id) = self.orbit.page().map(|p| p.instance_id) else {
             return;
         };
-        let Some(client) = self.orbit.gateway() else {
+        if self.orbit.reading_processes {
             return;
-        };
-        let instance_id = page.instance_id;
+        }
+        let generation = self.orbit.generation;
         self.orbit.last_processes = Some(Instant::now());
+        if self.orbit.processes.wants_read() {
+            self.orbit.processes = Load::Loading;
+        }
+        let Some(client) = self.orbit.gateway("processes") else {
+            return;
+        };
+        self.orbit.reading_processes = true;
         let task = conn_ui::RT.spawn(async move { client.processes(instance_id).await });
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(list)) = task.await {
-                let _ = this.update(cx, |this, cx| {
-                    if let OrbitState::Ready {
-                        page, processes, ..
-                    } = &mut this.orbit.state
-                        && page.instance_id == instance_id
-                    {
-                        *processes = list;
-                        cx.notify();
-                    }
-                });
-            }
+            let result = match task.await {
+                Ok(Ok(list)) => Ok(list),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.apply_processes(generation, instance_id, result, cx);
+            });
         })
         .detach();
+    }
+
+    /// A process list: a failed refresh keeps the list already shown.
+    pub(crate) fn apply_processes(
+        &mut self,
+        generation: u64,
+        instance_id: i64,
+        result: Result<Vec<OrbitProcess>, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.orbit.is_current(generation, instance_id) {
+            return;
+        }
+        self.orbit.reading_processes = false;
+        match result {
+            Ok(list) => self.orbit.processes = Load::Ready(list),
+            Err(error) if !matches!(self.orbit.processes, Load::Ready(_)) => {
+                self.orbit.processes = Load::Failed(error);
+            }
+            Err(_) => {}
+        }
+        if self.orbit.tab == OrbitTab::Processes
+            && self.orbit.selected_process().map(|p| p.id) != self.orbit.process_log.0
+        {
+            self.read_process_log(cx);
+        }
+        cx.notify();
     }
 
     /// The selected process's log: read again every few seconds while following, and on retry.
     /// A read that fails keeps the last tail while following, and ends in an error with Retry
     /// otherwise.
     pub(crate) fn read_process_log(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(process) = self.orbit.selected_process().cloned() else {
+        let Some(instance_id) = self.orbit.page().map(|p| p.instance_id) else {
             return;
         };
-        let Some(client) = self.orbit.gateway() else {
+        let Some(process) = self.orbit.selected_process().cloned() else {
             return;
         };
         if self.orbit.reading_process_log {
             return;
         }
-        self.orbit.reading_process_log = true;
+        let generation = self.orbit.generation;
         self.orbit.last_process_log = Some(Instant::now());
         if self.orbit.process_log.0 != Some(process.id) {
             self.orbit.process_log = (Some(process.id), ProcessLog::Reading);
             cx.notify();
         }
+        let Some(client) = self.orbit.gateway("process-log") else {
+            return;
+        };
+        self.orbit.reading_process_log = true;
         let id = process.id;
         let task = conn_ui::RT.spawn(async move {
             tokio::time::timeout(Duration::from_secs(35), client.process_logs(id, LOG_LINES)).await
@@ -482,39 +651,54 @@ impl WebToolbar {
                 Err(error) => Err(error.to_string()),
             };
             let _ = this.update(cx, |this, cx| {
-                this.orbit.reading_process_log = false;
-                if this.orbit.selected_process().map(|p| p.id) != Some(id) {
-                    return;
-                }
-                let keep_tail = this.orbit.follow_process
-                    && matches!(&this.orbit.process_log, (Some(p), ProcessLog::Ready(_)) if *p == id);
-                this.orbit.process_log = match result {
-                    Ok(text) => (Some(id), ProcessLog::Ready(text)),
-                    Err(_) if keep_tail => this.orbit.process_log.clone(),
-                    Err(error) => (Some(id), ProcessLog::Failed(error)),
-                };
-                if this.orbit.follow_process {
-                    this.orbit.process_scroll.scroll_to_bottom();
-                }
-                cx.notify();
+                this.apply_process_log(generation, instance_id, id, result, cx);
             });
         })
         .detach();
     }
 
-    fn read_app_log(&mut self, cx: &mut Context<'_, Self>) {
-        let OrbitState::Ready { page, .. } = &self.orbit.state else {
+    /// A process log tail, kept only for the generation, Instance and process it was read for.
+    pub(crate) fn apply_process_log(
+        &mut self,
+        generation: u64,
+        instance_id: i64,
+        process_id: i64,
+        result: Result<String, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.orbit.is_current(generation, instance_id) {
             return;
+        }
+        self.orbit.reading_process_log = false;
+        if self.orbit.selected_process().map(|p| p.id) != Some(process_id) {
+            return;
+        }
+        let keep_tail = self.orbit.follow_process
+            && matches!(&self.orbit.process_log, (Some(p), ProcessLog::Ready(_)) if *p == process_id);
+        self.orbit.process_log = match result {
+            Ok(text) => (Some(process_id), ProcessLog::Ready(text)),
+            Err(_) if keep_tail => self.orbit.process_log.clone(),
+            Err(error) => (Some(process_id), ProcessLog::Failed(error)),
         };
-        let Some(client) = self.orbit.gateway() else {
+        if self.orbit.follow_process {
+            self.orbit.process_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    fn read_app_log(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(instance_id) = self.orbit.page().map(|p| p.instance_id) else {
             return;
         };
         if self.orbit.reading_app_log {
             return;
         }
-        self.orbit.reading_app_log = true;
+        let generation = self.orbit.generation;
         self.orbit.last_app_log = Some(Instant::now());
-        let instance_id = page.instance_id;
+        let Some(client) = self.orbit.gateway("app-log") else {
+            return;
+        };
+        self.orbit.reading_app_log = true;
         let task =
             conn_ui::RT.spawn(async move { client.instance_logs(instance_id, LOG_LINES).await });
         cx.spawn(async move |this, cx| {
@@ -524,73 +708,82 @@ impl WebToolbar {
                 Err(error) => Err(error.to_string()),
             };
             let _ = this.update(cx, |this, cx| {
-                this.orbit.reading_app_log = false;
-                match result {
-                    Ok(text) => {
-                        this.orbit.app_log = AppLog {
-                            text,
-                            refreshing: true,
-                            error: None,
-                        };
-                    }
-                    Err(error) => {
-                        this.orbit.app_log.refreshing = true;
-                        this.orbit.app_log.error = Some(error);
-                    }
-                }
-                if this.orbit.follow_app {
-                    this.orbit.app_scroll.scroll_to_bottom();
-                }
-                cx.notify();
+                this.apply_app_log(generation, instance_id, result, cx);
             });
         })
         .detach();
     }
 
-    /// Starts, stops or restarts processes of the thread's own Instance.
+    /// An application log tail, kept only for the generation and Instance it was read for.
+    pub(crate) fn apply_app_log(
+        &mut self,
+        generation: u64,
+        instance_id: i64,
+        result: Result<String, String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.orbit.is_current(generation, instance_id) {
+            return;
+        }
+        self.orbit.reading_app_log = false;
+        match result {
+            Ok(text) => {
+                self.orbit.app_log = AppLog {
+                    text,
+                    refreshing: true,
+                    error: None,
+                };
+            }
+            Err(error) => {
+                self.orbit.app_log.refreshing = true;
+                self.orbit.app_log.error = Some(error);
+            }
+        }
+        if self.orbit.follow_app {
+            self.orbit.app_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    /// Starts, stops or restarts processes of the thread's own Instance: the page's Instance
+    /// once it matched the authorized environment. Each write reads that Instance's process list
+    /// again first and is refused for a process outside it.
     fn run_process_action(
         &mut self,
         targets: Vec<OrbitProcess>,
         action: ProcessAction,
         cx: &mut Context<'_, Self>,
     ) {
-        let OrbitState::Ready { page, .. } = &self.orbit.state else {
+        let Some(instance_id) = self.orbit.page().map(|p| p.instance_id) else {
             return;
         };
-        let Some(client) = self.orbit.gateway() else {
-            return;
-        };
-        let page_instance = page.instance_id;
-        let own = self.orbit.own_instance;
+        let generation = self.orbit.generation;
         if let OrbitState::Ready { error, .. } = &mut self.orbit.state {
             *error = None;
         }
         for process in targets {
+            let Some(client) = self.orbit.gateway("process-action") else {
+                continue;
+            };
             self.orbit.busy.insert(process.id);
-            let client = client.clone();
             let id = process.id;
-            let task =
-                conn_ui::RT.spawn(async move { client.act(page_instance, own, id, action).await });
+            let task = conn_ui::RT
+                .spawn(async move { client.act(instance_id, Some(instance_id), id, action).await });
             cx.spawn(async move |this, cx| {
-                let result = task.await;
+                let result = match task.await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(error.to_string()),
+                    Err(error) => Err(error.to_string()),
+                };
                 let _ = this.update(cx, |this, cx| {
-                    this.orbit.busy.remove(&process.id);
-                    let failure = match result {
-                        Ok(Ok(())) => None,
-                        Ok(Err(error)) => Some(error.to_string()),
-                        Err(error) => Some(error.to_string()),
-                    };
-                    if let (Some(message), OrbitState::Ready { error, .. }) =
-                        (failure, &mut this.orbit.state)
-                    {
-                        *error = Some(format!(
-                            "Could not {} {}: {message}",
-                            action.word(),
-                            process.name
-                        ));
-                    }
-                    this.refresh_processes(cx);
-                    cx.notify();
+                    this.apply_process_action(
+                        generation,
+                        instance_id,
+                        &process,
+                        action,
+                        result,
+                        cx,
+                    );
                 });
             })
             .detach();
@@ -598,7 +791,80 @@ impl WebToolbar {
         cx.notify();
     }
 
+    pub(crate) fn apply_process_action(
+        &mut self,
+        generation: u64,
+        instance_id: i64,
+        process: &OrbitProcess,
+        action: ProcessAction,
+        result: Result<(), String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.orbit.is_current(generation, instance_id) {
+            return;
+        }
+        self.orbit.busy.remove(&process.id);
+        if let (Err(message), OrbitState::Ready { error, .. }) = (result, &mut self.orbit.state) {
+            *error = Some(format!(
+                "Could not {} {}: {message}",
+                action.word(),
+                process.name
+            ));
+        }
+        self.refresh_processes(cx);
+        cx.notify();
+    }
+
     // ─── Render ─────────────────────────────────────────────────────────────
+
+    /// The panel before controls load: what Orbit said, and the one way to ask it.
+    fn render_orbit_gate(&mut self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let tokens = self.tokens.clone();
+        let header = self.panel_header_with_icon(
+            orbit_icon(&tokens),
+            "Orbit".to_owned(),
+            None,
+            None,
+            false,
+            cx,
+        );
+        let (message, button) = match &self.orbit.state {
+            _ if !self.orbit.is_eligible() => ("No Orbit Instance for this page".to_owned(), None),
+            OrbitState::Idle => (
+                "Orbit controls load only when you ask, for this thread's own Instance.".to_owned(),
+                Some("Load Orbit controls"),
+            ),
+            OrbitState::Loading => ("Checking this page with Orbit…".to_owned(), None),
+            OrbitState::Refused(refusal) => (refusal.message(), Some("Try again")),
+            OrbitState::Ready { .. } => (String::new(), None),
+        };
+        let muted = to_hsla(tokens.muted_foreground);
+        let body = h_flex()
+            .id("laravel-toolbar-orbit-gate")
+            .test_support()
+            .a11y_group("browser.laravel-toolbar.orbit.gate", message.clone())
+            .items_center()
+            .gap(px(12.0))
+            .px(px(12.0))
+            .py(px(10.0))
+            .text_size(px(TEXT_PX))
+            .child(div().text_color(muted).child(message))
+            .children(button.map(|label| {
+                chrome::text_button(
+                    "laravel-toolbar-orbit-load",
+                    Some("superhero/play.svg"),
+                    label,
+                    &tokens,
+                    cx.listener(|this, _: &ClickEvent, _window, cx| {
+                        this.load_orbit_controls(cx);
+                    }),
+                )
+                .test_support()
+                .a11y_button("browser.laravel-toolbar.orbit.load", label)
+            }))
+            .into_any_element();
+        self.panel_shell(PanelId::Orbit, header, false, body)
+    }
 
     pub(super) fn render_orbit_panel(
         &mut self,
@@ -606,18 +872,11 @@ impl WebToolbar {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let tokens = self.tokens.clone();
-        let OrbitState::Ready { page, error, .. } = self.orbit.state.clone() else {
-            let header = self.panel_header(
-                "superhero/globe.svg",
-                "Orbit".to_owned(),
-                None,
-                None,
-                false,
-                cx,
-            );
-            let body = empty_row(&tokens, "orbit-empty", "No Orbit Instance for this page");
-            return self.panel_shell(PanelId::Orbit, header, false, body);
+        let OrbitState::Ready { page, error } = self.orbit.state.clone() else {
+            return self.render_orbit_gate(cx);
         };
+        // Reopening the panel on a polling tab resumes its timer.
+        self.ensure_orbit_polling(cx);
         let processes = self.orbit.processes().to_vec();
         let tab = self.orbit.tab;
         let running = processes
@@ -683,7 +942,7 @@ impl WebToolbar {
         );
 
         let package_manager = match &self.orbit.deps {
-            Deps::Ready(data) => data.package_manager.clone(),
+            Load::Ready(data) => data.package_manager.clone(),
             _ => None,
         };
         let tabs = underline_tabs(
@@ -701,16 +960,7 @@ impl WebToolbar {
                     package_manager.unwrap_or_else(|| "JavaScript".to_owned()),
                 ),
             ],
-            |this, tab, cx| {
-                this.orbit.tab = tab;
-                this.orbit.last_process_log = None;
-                this.orbit.last_app_log = None;
-                if tab == OrbitTab::Processes {
-                    this.read_process_log(cx);
-                } else if tab == OrbitTab::Logs {
-                    this.read_app_log(cx);
-                }
-            },
+            |this, tab, cx| this.open_orbit_tab(tab, cx),
             cx,
         );
 
@@ -718,54 +968,59 @@ impl WebToolbar {
             OrbitTab::Instance => {
                 let count =
                     |status: ProcessStatus| processes.iter().filter(|p| p.status == status).count();
-                let mut stats = vec![
-                    stat(
-                        &tokens,
-                        "processes",
-                        "Processes",
-                        processes.len().to_string(),
-                        None,
-                        Tone::Default,
-                    ),
-                    stat(
-                        &tokens,
-                        "running",
-                        "Running",
-                        running.to_string(),
-                        None,
-                        Tone::Success,
-                    ),
-                    stat(
-                        &tokens,
-                        "stopped",
-                        "Stopped",
-                        count(ProcessStatus::Stopped).to_string(),
-                        None,
-                        Tone::Default,
-                    ),
-                    stat(
-                        &tokens,
-                        "crashed",
-                        "Crashed",
-                        count(ProcessStatus::Crashed).to_string(),
-                        None,
-                        if count(ProcessStatus::Crashed) > 0 {
-                            Tone::Danger
-                        } else {
-                            Tone::Default
-                        },
-                    ),
-                ];
-                if count(ProcessStatus::Unknown) > 0 {
-                    stats.push(stat(
-                        &tokens,
-                        "unknown",
-                        "Unknown",
-                        count(ProcessStatus::Unknown).to_string(),
-                        None,
-                        Tone::Default,
-                    ));
-                }
+                // Process counts come from the Processes tab's read; the Instance tab reads
+                // nothing of its own.
+                let stats = matches!(self.orbit.processes, Load::Ready(_)).then(|| {
+                    let mut stats = vec![
+                        stat(
+                            &tokens,
+                            "processes",
+                            "Processes",
+                            processes.len().to_string(),
+                            None,
+                            Tone::Default,
+                        ),
+                        stat(
+                            &tokens,
+                            "running",
+                            "Running",
+                            running.to_string(),
+                            None,
+                            Tone::Success,
+                        ),
+                        stat(
+                            &tokens,
+                            "stopped",
+                            "Stopped",
+                            count(ProcessStatus::Stopped).to_string(),
+                            None,
+                            Tone::Default,
+                        ),
+                        stat(
+                            &tokens,
+                            "crashed",
+                            "Crashed",
+                            count(ProcessStatus::Crashed).to_string(),
+                            None,
+                            if count(ProcessStatus::Crashed) > 0 {
+                                Tone::Danger
+                            } else {
+                                Tone::Default
+                            },
+                        ),
+                    ];
+                    if count(ProcessStatus::Unknown) > 0 {
+                        stats.push(stat(
+                            &tokens,
+                            "unknown",
+                            "Unknown",
+                            count(ProcessStatus::Unknown).to_string(),
+                            None,
+                            Tone::Default,
+                        ));
+                    }
+                    stat_strip(&tokens, stats)
+                });
                 let rows = vec![
                     (
                         "Instance ID".to_owned(),
@@ -782,7 +1037,7 @@ impl WebToolbar {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(stat_strip(&tokens, stats))
+                    .children(stats)
                     .child(key_value_rows(&tokens, "orbit-instance", rows, false))
                     .into_any_element()
             }
@@ -809,11 +1064,12 @@ impl WebToolbar {
     ) -> AnyElement {
         let tokens = self.tokens.clone();
         let Some(selected) = self.orbit.selected_process().cloned() else {
-            return empty_row(
-                &tokens,
-                "orbit-no-processes",
-                "This Orbit Instance runs no processes",
-            );
+            let note = match &self.orbit.processes {
+                Load::Idle | Load::Loading => "Reading the processes…".to_owned(),
+                Load::Failed(message) => message.clone(),
+                Load::Ready(_) => "This Orbit Instance runs no processes".to_owned(),
+            };
+            return empty_row(&tokens, "orbit-no-processes", &note);
         };
         let muted = to_hsla(tokens.muted_foreground);
         let hover = hsla_alpha(tokens.foreground, 0.04);
@@ -1315,9 +1571,9 @@ impl WebToolbar {
     ) -> AnyElement {
         let tokens = self.tokens.clone();
         let (packages, note) = match &self.orbit.deps {
-            Deps::Loading => (None, "Loading dependencies…".to_owned()),
-            Deps::Failed(message) => (None, message.clone()),
-            Deps::Ready(data) => {
+            Load::Idle | Load::Loading => (None, "Loading dependencies…".to_owned()),
+            Load::Failed(message) => (None, message.clone()),
+            Load::Ready(data) => {
                 let (list, error) = if tab == OrbitTab::Composer {
                     (data.composer.clone(), data.composer_error.clone())
                 } else {
@@ -1454,7 +1710,12 @@ impl WebToolbar {
 
 #[cfg(test)]
 mod tests {
-    use super::page_domain;
+    use conn_web_toolbar::orbit::{OrbitDependencies, OrbitPage, OrbitProcess, OrbitRefusal};
+    use gpui_kit::{AnyWindowHandle, Entity, TestAppContext};
+
+    use super::{Load, OrbitState, OrbitTab, page_domain};
+    use crate::render_tests::{has, mount, payload};
+    use crate::{PanelId, WebToolbar};
 
     #[test]
     fn only_dotted_names_can_be_orbit_domains() {
@@ -1462,9 +1723,316 @@ mod tests {
             page_domain("https://dlf.test/posts?x=1").as_deref(),
             Some("dlf.test")
         );
+        assert_eq!(
+            page_domain("https://DLF.test/").as_deref(),
+            Some("dlf.test")
+        );
         assert_eq!(page_domain("http://localhost:8000/"), None);
         assert_eq!(page_domain("http://127.0.0.1/"), None);
         assert_eq!(page_domain("about:blank"), None);
         assert_eq!(page_domain("file:///tmp/x.html"), None);
+    }
+
+    fn page(domain: &str, instance_id: i64) -> OrbitPage {
+        OrbitPage {
+            domain: domain.to_owned(),
+            instance_id,
+            node_name: Some("beast".to_owned()),
+        }
+    }
+
+    fn process(id: i64) -> OrbitProcess {
+        OrbitProcess {
+            id,
+            name: format!("p{id}"),
+            command: None,
+            status: conn_web_toolbar::orbit::ProcessStatus::Running,
+            cpu: None,
+            memory_bytes: None,
+        }
+    }
+
+    fn run<R>(
+        cx: &mut TestAppContext,
+        bar: &Entity<WebToolbar>,
+        f: impl FnOnce(&mut WebToolbar, &mut gpui_kit::Context<'_, WebToolbar>) -> R,
+    ) -> R {
+        cx.update(|cx| bar.update(cx, f))
+    }
+
+    fn generation(cx: &mut TestAppContext, bar: &Entity<WebToolbar>) -> u64 {
+        cx.update(|cx| bar.read(cx).orbit.generation_for_test())
+    }
+
+    fn calls(cx: &mut TestAppContext, bar: &Entity<WebToolbar>) -> Vec<&'static str> {
+        run(cx, bar, |bar, _| {
+            std::mem::take(&mut bar.orbit.calls_for_test)
+        })
+    }
+
+    fn state(cx: &mut TestAppContext, bar: &Entity<WebToolbar>) -> OrbitState {
+        cx.update(|cx| bar.read(cx).orbit.state.clone())
+    }
+
+    /// A page of `domain` with diagnostics, the thread on `env-27`, and the Orbit panel open.
+    fn on_page(cx: &mut TestAppContext, domain: &str) -> (AnyWindowHandle, Entity<WebToolbar>) {
+        let (window, bar) = mount(cx);
+        let url = format!("https://{domain}/");
+        run(cx, &bar, |bar, cx| {
+            bar.set_environment("env-27".to_owned(), cx);
+            bar.on_page_data(Some(payload()), &url, cx);
+            bar.toggle(PanelId::Orbit, cx);
+        });
+        assert!(calls(cx, &bar).is_empty(), "nothing asked before the user");
+        (window, bar)
+    }
+
+    /// Loads controls for Instance 27 as the user would, answering the lookup.
+    fn load_ready(cx: &mut TestAppContext, bar: &Entity<WebToolbar>, domain: &str) -> u64 {
+        run(cx, bar, |bar, cx| bar.load_orbit_controls(cx));
+        assert_eq!(calls(cx, bar), ["resolve"]);
+        assert_eq!(state(cx, bar), OrbitState::Loading);
+        let generation = generation(cx, bar);
+        let page = page(domain, 27);
+        run(cx, bar, |bar, cx| {
+            bar.apply_orbit_authorization(generation, Ok(page), cx);
+        });
+        assert!(matches!(state(cx, bar), OrbitState::Ready { .. }));
+        generation
+    }
+
+    #[gpui_kit::test]
+    fn each_tab_reads_only_its_own_data_when_it_opens(cx: &mut TestAppContext) {
+        let (window, bar) = on_page(cx, "dlf.test");
+        let generation = load_ready(cx, &bar, "dlf.test");
+        assert!(calls(cx, &bar).is_empty(), "the Instance tab reads nothing");
+        assert!(has(cx, window, "Instance ID"));
+
+        run(cx, &bar, |bar, cx| {
+            bar.open_orbit_tab(OrbitTab::Composer, cx)
+        });
+        assert_eq!(calls(cx, &bar), ["dependencies"]);
+        run(cx, &bar, |bar, cx| {
+            bar.open_orbit_tab(OrbitTab::Javascript, cx)
+        });
+        assert!(
+            calls(cx, &bar).is_empty(),
+            "one inventory read serves both tabs"
+        );
+        run(cx, &bar, |bar, cx| {
+            bar.apply_dependencies(generation, 27, Ok(OrbitDependencies::default()), cx);
+        });
+        run(cx, &bar, |bar, cx| {
+            bar.open_orbit_tab(OrbitTab::Composer, cx)
+        });
+        assert!(calls(cx, &bar).is_empty(), "read once");
+
+        run(cx, &bar, |bar, cx| bar.open_orbit_tab(OrbitTab::Logs, cx));
+        assert_eq!(calls(cx, &bar), ["app-log"]);
+
+        run(cx, &bar, |bar, cx| {
+            bar.open_orbit_tab(OrbitTab::Processes, cx)
+        });
+        assert_eq!(calls(cx, &bar), ["processes"]);
+        run(cx, &bar, |bar, cx| {
+            bar.apply_processes(generation, 27, Ok(vec![process(4)]), cx);
+        });
+        assert_eq!(
+            calls(cx, &bar),
+            ["process-log"],
+            "the selected process's tail"
+        );
+        assert!(has(cx, window, "Stop p4"));
+
+        run(cx, &bar, |bar, cx| {
+            bar.open_orbit_tab(OrbitTab::Instance, cx)
+        });
+        assert!(calls(cx, &bar).is_empty());
+        assert!(has(cx, window, "Timings"), "diagnostics stay");
+    }
+
+    #[gpui_kit::test]
+    fn polling_stops_once_its_tab_is_hidden(cx: &mut TestAppContext) {
+        let (_window, bar) = on_page(cx, "dlf.test");
+        let generation = load_ready(cx, &bar, "dlf.test");
+        assert!(
+            !run(cx, &bar, |bar, _| bar.orbit_should_poll()),
+            "Instance tab"
+        );
+        run(cx, &bar, |bar, cx| bar.open_orbit_tab(OrbitTab::Logs, cx));
+        assert!(run(cx, &bar, |bar, _| bar.orbit_should_poll()));
+        assert_eq!(run(cx, &bar, |bar, _| bar.orbit.polling), Some(generation));
+        // Another tab that does not poll: the loop ends at its next tick.
+        run(cx, &bar, |bar, cx| {
+            bar.open_orbit_tab(OrbitTab::Composer, cx)
+        });
+        assert!(!run(cx, &bar, |bar, cx| bar.orbit_tick(generation, cx)));
+        assert_eq!(run(cx, &bar, |bar, _| bar.orbit.polling), None);
+        // Back on Logs, then the panel closes: the loop ends and reads nothing more.
+        run(cx, &bar, |bar, cx| bar.open_orbit_tab(OrbitTab::Logs, cx));
+        calls(cx, &bar);
+        run(cx, &bar, |bar, cx| bar.toggle(PanelId::Orbit, cx));
+        assert!(!run(cx, &bar, |bar, _| bar.orbit_should_poll()));
+        assert!(!run(cx, &bar, |bar, cx| bar.orbit_tick(generation, cx)));
+        assert!(calls(cx, &bar).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_reply_from_before_a_b_a_domain_switch_is_dropped(cx: &mut TestAppContext) {
+        let (window, bar) = on_page(cx, "a.test");
+        run(cx, &bar, |bar, cx| bar.load_orbit_controls(cx));
+        let first = generation(cx, &bar);
+        calls(cx, &bar);
+        // A -> B -> A before the lookup answers.
+        run(cx, &bar, |bar, cx| {
+            bar.on_page_data(Some(payload()), "https://b.test/", cx);
+            bar.on_page_data(Some(payload()), "https://a.test/", cx);
+        });
+        assert_eq!(
+            state(cx, &bar),
+            OrbitState::Idle,
+            "the old lookup is forgotten"
+        );
+        run(cx, &bar, |bar, cx| {
+            bar.apply_orbit_authorization(first, Ok(page("a.test", 27)), cx);
+        });
+        assert_eq!(
+            state(cx, &bar),
+            OrbitState::Idle,
+            "the late answer is dropped"
+        );
+        // A failure from that lookup arriving late is dropped as well.
+        run(cx, &bar, |bar, cx| {
+            bar.apply_orbit_authorization(first, Err(OrbitRefusal::Denied), cx);
+        });
+        assert_eq!(state(cx, &bar), OrbitState::Idle);
+        // The new lookup is the only one that counts, and old reads cannot fill its tabs.
+        let current = load_ready(cx, &bar, "a.test");
+        assert_ne!(current, first);
+        run(cx, &bar, |bar, cx| {
+            bar.open_orbit_tab(OrbitTab::Processes, cx)
+        });
+        run(cx, &bar, |bar, cx| {
+            bar.apply_processes(first, 27, Ok(vec![process(9)]), cx);
+            bar.apply_dependencies(first, 27, Ok(OrbitDependencies::default()), cx);
+            bar.apply_app_log(first, 27, Ok("old".to_owned()), cx);
+        });
+        let tool = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                let orbit = &bar.read(cx).orbit;
+                (
+                    orbit.processes.clone(),
+                    orbit.deps.clone(),
+                    orbit.app_log.text.clone(),
+                )
+            })
+        };
+        let (processes, deps, app_log) = tool(cx);
+        assert_eq!(processes, Load::Loading);
+        assert_eq!(deps, Load::Idle);
+        assert_eq!(app_log, "");
+        // The current read lands; then a stale process log for the same process id is dropped.
+        run(cx, &bar, |bar, cx| {
+            bar.apply_processes(current, 27, Ok(vec![process(9)]), cx);
+            bar.apply_process_log(first, 27, 9, Ok("stale".to_owned()), cx);
+        });
+        assert_eq!(
+            cx.update(|cx| bar.read(cx).orbit.process_log.clone()),
+            (Some(9), super::ProcessLog::Reading)
+        );
+        run(cx, &bar, |bar, cx| {
+            bar.apply_process_log(current, 27, 9, Ok("fresh".to_owned()), cx);
+        });
+        assert_eq!(
+            cx.update(|cx| bar.read(cx).orbit.process_log.clone()),
+            (Some(9), super::ProcessLog::Ready("fresh".to_owned()))
+        );
+        assert!(has(cx, window, "Timings"));
+    }
+
+    #[gpui_kit::test]
+    fn a_new_environment_on_the_same_domain_clears_controls_and_late_replies(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, bar) = on_page(cx, "dlf.test");
+        let generation = load_ready(cx, &bar, "dlf.test");
+        run(cx, &bar, |bar, cx| {
+            bar.open_orbit_tab(OrbitTab::Processes, cx)
+        });
+        run(cx, &bar, |bar, cx| {
+            bar.apply_processes(generation, 27, Ok(vec![process(4)]), cx);
+        });
+        assert!(has(cx, window, "Stop p4"));
+        assert_eq!(calls(cx, &bar), ["processes", "process-log"]);
+        run(cx, &bar, |bar, cx| {
+            bar.set_environment("env-28".to_owned(), cx)
+        });
+        assert_eq!(state(cx, &bar), OrbitState::Idle);
+        assert!(!has(cx, window, "Stop p4"), "old actions are gone");
+        assert!(has(cx, window, "Load Orbit controls"));
+        let process = process(4);
+        run(cx, &bar, |bar, cx| {
+            bar.apply_processes(generation, 27, Ok(vec![process.clone()]), cx);
+            bar.apply_process_action(
+                generation,
+                27,
+                &process,
+                conn_web_toolbar::orbit::ProcessAction::Stop,
+                Err("refused".to_owned()),
+                cx,
+            );
+            bar.apply_app_log(generation, 27, Err("late failure".to_owned()), cx);
+        });
+        assert_eq!(state(cx, &bar), OrbitState::Idle);
+        assert_eq!(
+            cx.update(|cx| bar.read(cx).orbit.processes.clone()),
+            Load::Idle
+        );
+        assert_eq!(
+            cx.update(|cx| bar.read(cx).orbit.app_log.error.clone()),
+            None
+        );
+        assert!(
+            calls(cx, &bar).is_empty(),
+            "a stale write reply refreshes nothing"
+        );
+        assert!(has(cx, window, "Timings"));
+    }
+
+    #[gpui_kit::test]
+    fn every_refusal_keeps_diagnostics_and_offers_a_retry(cx: &mut TestAppContext) {
+        let (window, bar) = on_page(cx, "dlf.test");
+        for refusal in [
+            OrbitRefusal::EnvironmentWithoutInstance,
+            OrbitRefusal::NotServed,
+            OrbitRefusal::Denied,
+            OrbitRefusal::Mismatch,
+            OrbitRefusal::Unavailable("offline".to_owned()),
+        ] {
+            run(cx, &bar, |bar, cx| bar.load_orbit_controls(cx));
+            assert_eq!(calls(cx, &bar), ["resolve"]);
+            let generation = generation(cx, &bar);
+            let message = refusal.message();
+            run(cx, &bar, |bar, cx| {
+                bar.apply_orbit_authorization(generation, Err(refusal.clone()), cx);
+            });
+            assert_eq!(state(cx, &bar), OrbitState::Refused(refusal));
+            assert!(has(cx, window, &message), "{message}");
+            assert!(has(cx, window, "Try again"));
+            assert!(has(cx, window, "Orbit"), "the entry stays");
+            assert!(has(cx, window, "Timings"), "diagnostics stay");
+            assert!(!has(cx, window, "Instance ID"), "no controls");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_lookup_answered_for_another_domain_is_dropped(cx: &mut TestAppContext) {
+        let (_window, bar) = on_page(cx, "dlf.test");
+        run(cx, &bar, |bar, cx| bar.load_orbit_controls(cx));
+        let generation = generation(cx, &bar);
+        run(cx, &bar, |bar, cx| {
+            bar.apply_orbit_authorization(generation, Ok(page("other.test", 27)), cx);
+        });
+        assert_eq!(state(cx, &bar), OrbitState::Loading);
     }
 }

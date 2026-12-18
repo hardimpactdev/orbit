@@ -74,6 +74,8 @@ cases:
       - {name: invalid-platform, body: {platform: windows}}
       - {name: invalid-wireguard-key, body: {wireguard_public_key: "not-a-valid-key"}}
       - {name: invalid-name, body: {name: "bad name!"}}
+      - {name: malformed-dns-server-override, body: {dns_server_override: "not-an-ip"}}
+      - {name: public-dns-server-override, body: {dns_server_override: "8.8.8.8"}}
     summary: Empty bodies, dropped Orbit fields, or invalid values return 422 validation.failed with no Operation.
     act:
       - api:
@@ -119,5 +121,27 @@ cases:
             status: 200
             request: none
             json: [{path: data.lan_ip, is_null: true}]
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: dns-server-override-outside-the-dns-node-refused
+    batch: enrolled-nodes
+    covers: [refused, validation, resolver]
+    summary: >-
+      A dns_server_override that is neither the active dns node's WireGuard address nor its recorded lan_ip returns
+      422 validation.failed, writes nothing and sends the node no order.
+    act:
+      - api:
+          method: PATCH
+          path: nodes/app-dev
+          body: {dns_server_override: '192.168.250.250'}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: nodes/app-dev
+          expect:
+            status: 200
+            request: none
+            json: [{path: data.dns_server_override, equals: null}]
     expect:
       - unchanged: {since: act, what: [operations]}

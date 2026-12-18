@@ -508,6 +508,7 @@ impl RightPanel {
                         title: "Task agent".to_owned(),
                         detail: String::new(),
                         chat: Some(chat),
+                        error: None,
                     });
                 }
             }
@@ -517,6 +518,30 @@ impl RightPanel {
         }
         self.sync_surface_visibility(cx);
         cx.notify();
+    }
+
+    /// Ends the Tasks surface's agent overlay with a terminal `error` in place of its
+    /// conversation (`None` clears it). Nothing happens when no overlay is open.
+    pub(crate) fn set_task_agent_error(
+        &mut self,
+        error: Option<String>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(overlay) = &mut self.task_agent_overlay
+            && overlay.error != error
+        {
+            overlay.error = error;
+            cx.notify();
+        }
+    }
+
+    /// The Tasks surface's agent overlay as drawn now: its terminal error, and whether it
+    /// draws its conversation, for the automation hook and tests.
+    #[cfg(any(test, feature = "automation"))]
+    pub(crate) fn task_agent_overlay_state(&self) -> Option<(Option<String>, bool)> {
+        self.task_agent_overlay
+            .as_ref()
+            .map(|overlay| (overlay.error.clone(), overlay.shows_conversation()))
     }
 
     /// Creates a new [`RightPanel`] entity with the active theme [`Tokens`] and optional
@@ -3011,6 +3036,26 @@ impl RightPanel {
         self.pending_pr_command.as_ref().map(|(tool, _)| *tool)
     }
 
+    /// Test helper: the queued pull-request command with its arguments.
+    #[cfg(test)]
+    pub(crate) fn pending_pr_command_args_for_test(
+        &self,
+    ) -> Option<(&'static str, serde_json::Value)> {
+        self.pending_pr_command.clone()
+    }
+
+    /// Test helper: handles `action` as the shown thread's bridged panel sends it through
+    /// `POST /conn/host-action`.
+    #[cfg(test)]
+    pub(crate) fn dispatch_host_action_for_test(
+        &mut self,
+        action: &web_host_bridge::HostPanelAction,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let owner = self.owner.clone();
+        self.handle_web_panel_host_action(owner, action, cx);
+    }
+
     #[cfg(test)]
     pub(crate) fn handle_pr_host_action_for_test(
         &mut self,
@@ -3839,6 +3884,7 @@ impl RightPanel {
                         .unwrap_or_else(|| "Task agent".to_owned()),
                     detail: agent_role.clone().unwrap_or_default(),
                     chat: None,
+                    error: None,
                 });
                 self.sync_surface_visibility(cx);
                 cx.emit(RightPanelEvent::OpenTaskAgent {
@@ -3995,8 +4041,31 @@ impl RightPanel {
 
 /// Opens `url` in the default browser.
 fn open_external(url: &str) {
+    // Tests record the hand-off instead of opening the system browser.
+    #[cfg(test)]
+    external_opens::record(url);
+    #[cfg(not(test))]
     if let Err(err) = std::process::Command::new("open").arg(url).spawn() {
         log::warn!("could not open {url}: {err}");
+    }
+}
+
+/// Test seam: the URLs this test thread handed to the system browser.
+#[cfg(test)]
+pub(crate) mod external_opens {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn record(url: &str) {
+        OPENED.with(|opened| opened.borrow_mut().push(url.to_owned()));
+    }
+
+    /// The URLs handed to the system browser since the last call.
+    pub(crate) fn take() -> Vec<String> {
+        OPENED.with(|opened| std::mem::take(&mut *opened.borrow_mut()))
     }
 }
 
