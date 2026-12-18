@@ -65,6 +65,9 @@ class FakeFleet:
     def fingerprint(self):
         return {'gateway_url': self.gateway_url, 'nodes': []}
 
+    def attest_placement(self):
+        return {'ok': True, 'failure': None, 'problems': [], 'processes': [], 'participating': [], 'roles': {}}
+
 
 class CasesValidationTest(unittest.TestCase):
     def test_slice5_shards_cover_every_manifest_entry_once(self):
