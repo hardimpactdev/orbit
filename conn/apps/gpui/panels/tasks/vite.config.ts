@@ -17,5 +17,12 @@ export default defineConfig({
   build: {
     outDir: "dist",
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        // Third-party code (React, the Markdown stack) in its own chunk keeps each chunk under
+        // Vite's 500 kB warning; `base: "./"` loads it relative to `dist/index.html`.
+        manualChunks: (id) => (id.includes("/node_modules/") ? "vendor" : undefined),
+      },
+    },
   },
 });
