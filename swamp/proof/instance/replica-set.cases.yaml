@@ -183,6 +183,7 @@ cases:
             status: 202
             operation:
               - {path: status, equals: succeeded}
+              - {path: result.phases.root_pull.state, equals: done}
               - {path: result.phases.inner_pull.state, equals: done}
       - api:
           method: POST
@@ -216,9 +217,17 @@ cases:
           timeout: 30
           cmd: |
             python3 - <<'PY'
-            import json, subprocess
+            import hashlib, json, subprocess
             def read(name):
                 return json.loads(subprocess.check_output(["incus", "query", "/1.0/storage-pools/orbit-instances/volumes/custom/" + name + "?project=orbit-nested&recursion=1"]))
+            def container(name):
+                return json.loads(subprocess.check_output(["incus", "query", "/1.0/instances/" + name + "?project=orbit-nested&recursion=1"]))
+            source = hashlib.sha256(b"app-dev").hexdigest()[:12]
+            stage = f"replica-stage-${staged}-{source}-build"
+            root = container(stage)
+            assert root["status"] == "Stopped" and root["profiles"] == []
+            assert root["config"]["user.orbit.replica_stage"] and "user.orbit.replica_incomplete" not in root["config"]
+            assert container(stage + "/snapshots") == []
             base = "inner-stage-${staged}"
             assert read(base)["used_by"] == []
             cfg = read(base)["config"]
@@ -226,6 +235,11 @@ cases:
             names = [s["name"] for s in read(base + "/snapshots")]
             assert "seed-${seeded}" in names and len(names) <= 2 and all(s.startswith("seed-") for s in names)
             for generation in ["${first}", "${second}"]:
+                name = "replica-" + generation.replace("-", "") + "-build"
+                cfg = container(name)["config"]
+                assert cfg["user.orbit.replica"] == generation
+                assert not {"user.orbit.replica_stage", "user.orbit.replica_incomplete"}.intersection(cfg)
+                assert [s["name"] for s in container(name + "/snapshots")] == ["seed-${seeded}"]
                 volume = "inner-" + generation.replace("-", "")
                 config = read(volume)["config"]
                 assert config["user.orbit.replica"] == generation and "user.orbit.replica_stage" not in config

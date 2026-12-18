@@ -1,0 +1,23 @@
+[package]
+name = "orbit-dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The hub's private DNS server as its own process: answers the zone file orbit-vpn-zone defines, forwards the rest"
+
+[[bin]]
+name = "orbit-dns"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+hickory-server = { version = "0.26.4", default-features = false }
+orbit-vpn-zone = { path = "../vpn-zone" }
+rustix = { version = "1", features = ["fs", "net"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "sync"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

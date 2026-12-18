@@ -427,10 +427,11 @@ class ApiDrift(unittest.TestCase):
         self.assertIn("generated: 12; contract (contracts/gateway-operations): 4; unsupported: 30", out.getvalue())
         self.assertIn("listed: 46", out.getvalue())
         # Defined in contracts/gateway-operations; instance-resolve is called by Conn's web toolbar
-        # directly, not through conn-gateway-api, so operations.txt does not list it.
+        # directly, not through conn-gateway-api, and project-destination-resolve has no Conn caller
+        # yet (3H-2), so operations.txt lists neither.
         self.assertEqual(check.shared_operation_ids(),
                          {"conn-environment-session", "operation-show", "instance-wake", "conn-me",
-                          "instance-resolve"})
+                          "instance-resolve", "project-destination-resolve"})
         self.assertIn("CONTRACT instance-wake: POST /api/v1/instances/{instance}/wake", out.getvalue())
         self.assertIn("CONTRACT conn-me: GET /api/v1/conn/me", out.getvalue())
         self.assertNotIn("contract but not", out.getvalue())
@@ -1022,7 +1023,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
     def test_the_whole_import_as_a_main_push_publishes_only_after_the_reviewed_opt_in(self):
         """The import range from the Orbit pin, planned for real, then ci.yml's release jobs and
         Required checks simulated for a main push: with builds-main off nothing builds, and with the
-        checked-in switch (on, Orbit's existing main builds) both Orbit binaries build and publish."""
+        checked-in switch (on, Orbit's existing main builds) every Orbit binary builds and publishes."""
         import json as _json
         import tempfile
         from unittest.mock import patch
@@ -1033,8 +1034,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
         changed = plan.changed_paths(ROOT, base)
         self.assertGreater(len(changed), surfaces.LARGE_DIFF)
         orbit, selection = plan.plan_paths(ROOT, changed, base)
-        # The planner still describes what the import would release.
-        self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent"])
+        # The planner still describes what the import would release. orbit-dns is newer than the pin: the base
+        # has no such member, so it releases as a new one instead of being compared with base.
+        self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent", "orbit-dns"])
         self.assertTrue(selection.full and selection.clean)
         with tempfile.TemporaryDirectory() as directory:
             switches = Path(directory) / "publishing.json"

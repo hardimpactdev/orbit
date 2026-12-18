@@ -701,6 +701,9 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         // The hub itself comes with `vpn.converge`, which holds the peer list and zone. It drives the kernel's
         // WireGuard over netlink, so the role installs no package.
         "vpn" => Vec::new(),
+        // The broker keeps running next to the Gateway for now. Broker host installation and configuration
+        // rendering ship in `3D-3`, so the role installs nothing yet.
+        "nats" => Vec::new(),
         // The gateway node runs the Gateway from its own bootstrap; the role installs nothing.
         _ => return Vec::new(),
     };
@@ -1204,6 +1207,10 @@ pub(crate) mod tests {
         assert!(
             packages("vpn", &s).is_empty(),
             "the hub needs no wireguard-tools"
+        );
+        assert!(
+            packages("nats", &s).is_empty(),
+            "broker installation ships in 3D-3"
         );
         assert!(packages("gateway", &s).is_empty());
     }
