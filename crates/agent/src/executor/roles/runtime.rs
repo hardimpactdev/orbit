@@ -10,7 +10,10 @@
 //!   `grok/<version>/grok`, each with `current`
 //! - on `app-dev` only, `nats-server/<version>/nats-server` with `current`, the pinned `nats-server` release
 //!   ([`orbit_proto::nats::ServerBinary::pinned`]) for development Instances' live NATS tests, never run as a broker,
-//!   and `actionlint/<version>/actionlint` with `current`, the [`ACTIONLINT`] release CI lints its workflows with
+//!   `actionlint/<version>/actionlint` with `current`, the [`ACTIONLINT`] release CI lints its workflows with, and
+//!   `chrome-headless-shell/<version>/chrome-headless-shell` with `current`, the [`CHROME_HEADLESS_SHELL`] release
+//!   development Instances' annotation overlay browser tests run (`CONN_OVERLAY_TEST_CHROME`); it runs from its own
+//!   folder beside its libraries and resources, so `bin` has no link to it
 //! - `vite-plus/<vp-home-id>`, the read-only Vite+ home, and `vite-plus-home -> vite-plus/<vp-home-id>`
 //! - `bin/{agy,claude,codex,composer,grok,node,npm,npx,vp}` and, when the node serves the default Bun minor,
 //!   `bin/{bun,bunx}`, and on `app-dev` `bin/{actionlint,nats-server}`
@@ -74,6 +77,15 @@ pub(in crate::executor) const ACTIONLINT: pins::Artifact = pins::Artifact {
     sha256: "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8",
 };
 
+/// The Chrome for Testing `chrome-headless-shell` release Conn Server's preview browser pins
+/// (`conn/apps/server/crates/conn-preview/chrome.json`), installed on `app-dev` so a development Instance's task check
+/// runs the annotation overlay browser tests. A test holds the pin to that file's.
+pub(in crate::executor) const CHROME_HEADLESS_SHELL_VERSION: &str = "157.0.8103.78";
+pub(in crate::executor) const CHROME_HEADLESS_SHELL: pins::Artifact = pins::Artifact {
+    url: "https://storage.googleapis.com/chrome-for-testing-public/157.0.8103.78/linux64/chrome-headless-shell-linux64.zip",
+    sha256: "f90329720fb61e5a76da9b6b509b6ad12a484c9c5df0359403e935177c6d153a",
+};
+
 /// The Incus config keys that record the PHP and Bun minors a container runs with (`off` for none).
 pub const SELECTION_PHP_KEY: &str = "user.orbit.runtime.php";
 pub const SELECTION_BUN_KEY: &str = "user.orbit.runtime.bun";
@@ -90,7 +102,17 @@ pub enum Flavor {
 
 /// `/opt/<prefix>-runtime`.
 pub fn root(s: &Settings) -> String {
-    format!("/opt/{}-runtime", s.prefix)
+    root_for(&s.prefix)
+}
+
+/// `/opt/<prefix>-runtime`, where the node keeps the runtime folder and every container mounts it.
+pub(in crate::executor) fn root_for(prefix: &str) -> String {
+    format!("/opt/{prefix}-runtime")
+}
+
+/// The pinned `chrome-headless-shell` under the runtime folder `root`, through its `current` link (`app-dev` only).
+pub(in crate::executor) fn chrome_headless_shell(root: &str) -> String {
+    format!("{root}/chrome-headless-shell/current/chrome-headless-shell")
 }
 
 /// `<root>/php/<minor>/bin`: PHP and FrankenPHP of one minor.
@@ -221,6 +243,9 @@ pub struct Layout {
     /// The [`ACTIONLINT`] release development Instances' task checks lint workflows with, on `app-dev` nodes (`None` on
     /// `app-prod`).
     pub actionlint: Option<String>,
+    /// The [`CHROME_HEADLESS_SHELL`] release development Instances' overlay browser tests run, on `app-dev` nodes
+    /// (`None` on `app-prod`).
+    pub chrome_headless_shell: Option<String>,
     pub vp_home_id: String,
     pub view: String,
     /// The SHA-256 of every download the layout builds from, kept in the parts cache.
@@ -267,14 +292,15 @@ impl Layout {
             conn_server: None,
             nats_server: None,
             actionlint: None,
+            chrome_headless_shell: None,
             vp_home_id: vite_plus_home_id(),
             view: view(php.iter().map(|m| m.minor), pins::NODE_VERSION),
             cache_files,
         }
     }
 
-    /// The `app-dev` layout serving `runtimes` plus the pinned `nats-server` and `actionlint` and the active Station (`station`'s archive
-    /// digest folder when pinned, else the embedded `pins::CONN_SERVER` fallback that keeps existing Instances running).
+    /// The `app-dev` layout serving `runtimes` plus the pinned `nats-server`, `actionlint` and `chrome-headless-shell` and
+    /// the active Station (`station`'s archive digest folder when pinned, else the embedded `pins::CONN_SERVER` fallback that keeps existing Instances running).
     pub fn of_dev(
         runtimes: &NodeRuntimes,
         station: Option<&orbit_proto::station::StationIdentity>,
@@ -285,6 +311,10 @@ impl Layout {
         layout.cache_files.insert(nats.sha256);
         layout.actionlint = Some(ACTIONLINT_VERSION.to_owned());
         layout.cache_files.insert(ACTIONLINT.sha256.to_owned());
+        layout.chrome_headless_shell = Some(CHROME_HEADLESS_SHELL_VERSION.to_owned());
+        layout
+            .cache_files
+            .insert(CHROME_HEADLESS_SHELL.sha256.to_owned());
         match station {
             Some(identity) => {
                 layout.conn_server = Some(identity.sha256.clone());
@@ -521,6 +551,19 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
             link(format!("{root}/actionlint/current"), ACTIONLINT_VERSION),
             link(bin("actionlint"), "../actionlint/current/actionlint"),
         ]);
+        let chrome = cached(s, CHROME_HEADLESS_SHELL.sha256);
+        steps.extend([
+            fetch(&CHROME_HEADLESS_SHELL, chrome.clone()),
+            Step::RuntimeTool(Tool::ChromeHeadlessShell {
+                root: root.clone(),
+                version: CHROME_HEADLESS_SHELL_VERSION.into(),
+                archive: chrome,
+            }),
+            link(
+                format!("{root}/chrome-headless-shell/current"),
+                CHROME_HEADLESS_SHELL_VERSION,
+            ),
+        ]);
         match &s.station {
             // Keyed by the verified archive digest: two builds that share a version never share a folder.
             Some(identity) => {
@@ -675,7 +718,7 @@ pub fn uninstall_cache(s: &Settings) -> Vec<Step> {
 }
 
 /// The tool folders whose entries are named by version.
-const TOOL_DIRS: [&str; 13] = [
+const TOOL_DIRS: [&str; 14] = [
     "php",
     "bun",
     "node",
@@ -688,6 +731,7 @@ const TOOL_DIRS: [&str; 13] = [
     "grok",
     "nats-server",
     "actionlint",
+    "chrome-headless-shell",
     "conn-server",
 ];
 
@@ -1090,6 +1134,11 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
     let conn_server_desired = keep.conn_server.as_deref().map(single).unwrap_or_default();
     let nats_server_desired = keep.nats_server.as_deref().map(single).unwrap_or_default();
     let actionlint_desired = keep.actionlint.as_deref().map(single).unwrap_or_default();
+    let chrome_desired = keep
+        .chrome_headless_shell
+        .as_deref()
+        .map(single)
+        .unwrap_or_default();
     for (tool, desired, extra) in [
         ("php", keep.php.clone(), &none),
         ("bun", keep.bun.clone(), &none),
@@ -1103,6 +1152,7 @@ fn prune_runtime_tree(root: &Path, keep: &Layout, refs: &RuntimeRefs) -> bool {
         ("grok", single(&keep.grok), &none),
         ("nats-server", nats_server_desired, &none),
         ("actionlint", actionlint_desired, &none),
+        ("chrome-headless-shell", chrome_desired, &none),
         (station::DIR_NAME, conn_server_desired, &none),
     ] {
         changed |= prune_tool(&root.join(tool), tool, &desired, &refs.tool(tool), extra);
