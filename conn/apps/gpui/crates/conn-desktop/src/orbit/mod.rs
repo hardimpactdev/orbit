@@ -12,12 +12,12 @@ pub mod panel;
 pub mod storage;
 
 pub use conn_orbit::{
-    APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, GatewayError, GatewayRequest, GatewayResponse,
-    GatewayTransport, HubPullRequestEntry, HubPullRequestListResponse,
-    HubPullRequestLookupResponse, HubPullRequestRefreshResponse, HubPullRequestViewResponse,
-    HubPullRequestsSyncStatus, InsightsPeriod, MAX_PROFILE_PANELS, OrbitDocument,
-    OrbitDocumentBody, OrbitDocumentError, OrbitDocumentsClient, OrbitEnvironment, OrbitFleet,
-    OrbitFleetClient, OrbitGateway, OrbitHeldSession, OrbitInstanceRoute, OrbitNode,
+    APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, EnvironmentConnectPlan, GatewayError,
+    GatewayRequest, GatewayResponse, GatewayTransport, HubPullRequestEntry,
+    HubPullRequestListResponse, HubPullRequestLookupResponse, HubPullRequestRefreshResponse,
+    HubPullRequestViewResponse, HubPullRequestsSyncStatus, InsightsPeriod, MAX_PROFILE_PANELS,
+    OrbitDocument, OrbitDocumentBody, OrbitDocumentError, OrbitDocumentsClient, OrbitEnvironment,
+    OrbitFleet, OrbitFleetClient, OrbitGateway, OrbitHeldSession, OrbitInstanceRoute, OrbitNode,
     OrbitPairingTicket, OrbitPanelDescriptor, OrbitPanelPlatform, OrbitPanelTool, OrbitProfile,
     OrbitProfileClient, OrbitProfileSettings, OrbitProject, OrbitProjectsClient,
     OrbitPullRequestsClient, OrbitRealtimeEvent, OrbitServerTarget, OrbitSyncPrefs,

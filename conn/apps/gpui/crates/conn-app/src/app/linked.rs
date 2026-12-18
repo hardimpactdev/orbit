@@ -2199,33 +2199,7 @@ impl ConnApp {
             self.linked.save_settings();
             self.orbit.persist_sessions();
         }
-        for environment_id in &plan.connect {
-            let Some(target) = targets.iter().find(|t| &t.server_id == environment_id) else {
-                continue;
-            };
-            let Some(bearer) = self
-                .orbit
-                .sessions
-                .bearer_for(environment_id)
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-            let Ok(http_base_url) = url::Url::parse(&target.url) else {
-                continue;
-            };
-            self.connect_linked(
-                environment_id.clone(),
-                target.label.clone(),
-                ServerConfig {
-                    http_base_url,
-                    credential: Credential::Bearer(bearer),
-                },
-                false,
-                cx,
-            );
-            changed = true;
-        }
+        self.reconnect_saved_linked(&targets, &plan.connect, now, cx);
         for environment_id in &plan.pair {
             let Some(target) = targets.iter().find(|t| &t.server_id == environment_id) else {
                 continue;
@@ -2242,6 +2216,44 @@ impl ConnApp {
             self.sync_chat(cx);
             cx.notify();
         }
+    }
+
+    /// Reconnects the saved environments the plan names. Each opens only once the Hub confirms
+    /// its held session ([`crate::orbit_sync::orbit_confirmed_connect`]); its saved bearer opens
+    /// nothing. One whose last reads failed waits out its backoff.
+    fn reconnect_saved_linked(
+        &mut self,
+        targets: &[conn_desktop::orbit::OrbitServerTarget],
+        connect: &[String],
+        now: i64,
+        cx: &mut Context<'_, Self>,
+    ) {
+        for environment_id in connect {
+            let Some(target) = targets.iter().find(|t| &t.server_id == environment_id) else {
+                continue;
+            };
+            if self
+                .linked
+                .pair_failures
+                .get(environment_id)
+                .is_some_and(|failure| failure.retry_at_ms > now)
+            {
+                continue;
+            }
+            self.pair_linked(environment_id.clone(), target.label.clone(), cx);
+        }
+    }
+
+    /// Test helper: plans the linked environments as a fleet sync does and reconnects the saved
+    /// ones it names. Returns those names.
+    #[cfg(test)]
+    pub(crate) fn reconnect_planned_for_test(&mut self, cx: &mut Context<'_, Self>) -> Vec<String> {
+        let saved: HashSet<String> = self.orbit.sessions.sessions.keys().cloned().collect();
+        let targets = self.linked_targets();
+        let now = now_ms();
+        let plan = self.linked_plan(&targets, &self.primary_environment_id(), &saved, now);
+        self.reconnect_saved_linked(&targets, &plan.connect, now, cx);
+        plan.connect
     }
 
     /// Drops the environments the plan no longer wants: a pairing still reading is dropped, which
@@ -2376,7 +2388,7 @@ impl ConnApp {
         let generation = self.connection_gen;
         self.linked.pair_attempts = self.linked.pair_attempts.wrapping_add(1);
         let attempt = self.linked.pair_attempts;
-        let task = crate::live::RT.spawn(crate::orbit_sync::orbit_held_session(
+        let task = crate::live::RT.spawn(crate::orbit_sync::orbit_confirmed_connect(
             environment_id.clone(),
         ));
         // Replacing an older pairing of this environment drops it, which stops its read.
@@ -2405,8 +2417,8 @@ impl ConnApp {
                 if app.connection_gen != generation {
                     return;
                 }
-                let session = match outcome {
-                    Ok(Ok(session)) => session,
+                let (http_base_url, bearer) = match outcome {
+                    Ok(Ok(plan)) => plan.into_parts(),
                     Ok(Err(err)) => {
                         app.pairing_failed(&environment_id, &label, &err.to_string(), cx);
                         return;
@@ -2419,9 +2431,9 @@ impl ConnApp {
                 };
                 app.orbit.sessions.record_linked_bearer(
                     environment_id.clone(),
-                    session.url.to_string(),
+                    http_base_url.to_string(),
                     label.clone(),
-                    session.access_token.clone(),
+                    bearer.clone(),
                 );
                 if app
                     .orbit
@@ -2444,8 +2456,8 @@ impl ConnApp {
                     environment_id,
                     label,
                     ServerConfig {
-                        http_base_url: session.url,
-                        credential: Credential::Bearer(session.access_token),
+                        http_base_url,
+                        credential: Credential::Bearer(bearer),
                     },
                     true,
                     cx,
@@ -2600,11 +2612,8 @@ impl ConnApp {
             .sessions
             .remove(id)
             .ok_or_else(|| format!("Missing saved environment {id}"))?;
-        let config = ServerConfig {
-            http_base_url: url::Url::parse(&session.url).map_err(|e| e.to_string())?,
-            credential: Credential::Bearer(session.bearer),
-        };
-        self.connect_linked(id.to_owned(), session.label, config, false, cx);
+        // A saved environment opens only with the held session the Hub confirms now.
+        self.pair_linked(id.to_owned(), session.label, cx);
         Ok(())
     }
 

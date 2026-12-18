@@ -2,7 +2,9 @@
 // Scenarios: inventory (default), child-project, archived-child-project, sleeping, session-open.
 // session-open (testHeldSessionOpensLinkedThread) opens a linked Instance thread through the shared
 // client's held session: the Gateway refuses it, then cancels its hold, then holds it after a
-// pending read; the linked server accepts only that held bearer and reports what it served.
+// pending read; the linked server accepts only that held bearer and reports what it served. Then a
+// cold saved launch: the Gateway refuses again, the app relaunches with its saved sessions, and the
+// saved held bearer must open nothing until the Gateway holds the session again.
 // The Orbit Gateway it serves is thread-inventory-gateway.mjs. CONN_FIXTURE_GATEWAY selects its
 // version: orbit-held-session-v1 (default, the current contract) or legacy-pairing-v0 (the
 // retired environment list and pairing links, only to replay old builds).
@@ -25,7 +27,9 @@ const sleepingTest = scenario === "sleeping";
 const sessionTest = scenario === "session-open";
 // What the linked server saw in session-open. Bearers are compared, never stored or printed.
 const linkedSeen = { heldRequests: 0, refusedRequests: 0, heldSockets: 0, threads: [] };
-let linkedMode = "deny"; // session-open: deny, then cancel, then allow
+let linkedMode = "deny"; // session-open: deny, then cancel, then allow, then revoke and allow again
+// session-open: what the linked server had seen when the Gateway revoked the session.
+let revokedAt = null;
 const heldSockets = new Set();
 const releaseDiscovery = Promise.withResolvers();
 let sleepingServerAttempts = 0;
@@ -265,6 +269,12 @@ function sessionProof() {
     sleepingConnectionAttempts: sleepingServerAttempts + gateway.state.sleepingConnectionAttempts,
     fleetState: gateway.state.fleetState,
     linked: { ...linkedSeen, threads: [...linkedSeen.threads] },
+    // After the revoke: the session reads since, and what the linked server served since.
+    revoked: revokedAt && {
+      sessionReads: reads.slice(revokedAt.reads),
+      heldSockets: linkedSeen.heldSockets - revokedAt.heldSockets,
+      heldRequests: linkedSeen.heldRequests - revokedAt.heldRequests,
+    },
   };
 }
 // Waits until `ready(proof)` holds, then answers the proof; a timeout answers 504 with it.
@@ -358,6 +368,30 @@ const control = Bun.serve({
         break;
       case "session-opened":
         return awaitProof((p) => p.linked.threads.includes("old-linked"), 50);
+      case "session-revoke":
+        // The app is closed. The Gateway no longer holds the session; the app keeps its bearer.
+        linkedMode = "revoked";
+        gateway.refuse("linked", 403, ...DENIED);
+        revokedAt = {
+          reads: gateway.state.requests.filter((r) => r.path === SESSION_PATH).length,
+          heldSockets: linkedSeen.heldSockets,
+          heldRequests: linkedSeen.heldRequests,
+        };
+        break;
+      case "session-restore-refused": {
+        // The relaunched app asked the Gateway and was refused. A bearer fallback would follow
+        // the refusal at once, so wait a little longer before answering what it served.
+        const refused = await awaitProof((p) => p.revoked?.sessionReads.includes(403));
+        if (refused.status !== 200) return refused;
+        await Bun.sleep(3000);
+        return Response.json(sessionProof());
+      }
+      case "session-reallow":
+        linkedMode = "allow";
+        gateway.allow("linked");
+        break;
+      case "session-reopened":
+        return awaitProof((p) => p.revoked?.heldSockets > 0, 50);
       case "follow-up-project": return new Response(await followUp.promise);
       case "hold": held = Promise.all([primary.hold(), linked.hold()]); break;
       case "staged": await held; break;

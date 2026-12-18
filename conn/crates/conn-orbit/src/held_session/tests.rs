@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::client::OrbitErrorReason;
-use crate::fleet::{BearerCheckOutcome, EnvironmentConnectPlan, OrbitFleetClient};
+use crate::fleet::OrbitFleetClient;
 use crate::gateway::{BoxFuture, GatewayResponse, checked_url};
 
 const ENV: &str = "env-default";
@@ -714,42 +714,26 @@ async fn secrets_and_bodies_never_reach_errors() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn resolve_fills_the_instance_from_the_fleet_and_never_pairs() {
+async fn resolve_connects_only_with_the_hub_confirmed_session() {
     let contract = contract();
-    let rows = |data: Value| answer(200, &json!({ "data": data }));
-    let script = Script::new([
-        ("/nodes".to_owned(), rows(json!([]))),
-        (
-            "/instances".to_owned(),
-            rows(json!([{
-                "id": 7, "name": "default", "status": "active", "power": "awake",
-                "conn": {"environment_id": ENV, "url": "http://10.44.0.5:3800"}
-            }])),
-        ),
-        ("/projects".to_owned(), rows(json!([]))),
-        // The hold names Instance 1, the fleet says 7: a mismatch, not a pairing.
-        (SESSION.to_owned(), case(&contract, "pending")),
-    ]);
+    // The hold names Instance 1, the caller expects 7: a mismatch, not a connection.
+    let script = Script::new([(SESSION.to_owned(), case(&contract, "pending"))]);
     let error = client(&script)
-        .resolve_environment_connect(ENV, Some("stale"), |_, _| async {
-            BearerCheckOutcome::Rejected
-        })
+        .resolve_environment_connect_for(req().with_instance_id(Some(7)))
         .await
         .expect_err("mismatch");
     assert!(
         matches!(&error, ProfileError::Gateway { code, status: 202, .. } if code == "conn.session_mismatch"),
         "{error:?}"
     );
-    // Without a saved bearer the held session is read directly, and reused as a bearer.
+    // The held session the Hub confirms is the plan; nothing else is read.
     let script = Script::new([(SESSION.to_owned(), held("fresh"))]);
     let plan = client(&script)
-        .resolve_environment_connect(ENV, None, |_, _| async { BearerCheckOutcome::Valid })
+        .resolve_environment_connect(ENV)
         .await
         .expect("plan");
-    assert!(matches!(
-        plan,
-        EnvironmentConnectPlan::ReuseBearer { bearer, .. } if bearer == "fresh"
-    ));
+    assert_eq!((plan.environment_id(), plan.bearer()), (ENV, "fresh"));
+    assert_eq!(script.seen().len(), 1);
 }
 
 #[test]
