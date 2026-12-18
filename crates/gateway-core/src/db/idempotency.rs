@@ -263,17 +263,6 @@ pub fn rolled_back(op: Uuid) {
     });
 }
 
-/// Whether this task serves a keyed request that has yet to record its Operation.
-pub(super) fn awaits_operation() -> bool {
-    ADMISSION
-        .try_with(|admission| {
-            admission
-                .as_ref()
-                .is_some_and(|admission| admission.admitted().is_none())
-        })
-        .unwrap_or(false)
-}
-
 /// Gives the current request's receipt to `op`, which the caller just inserted. An error must
 /// roll that insert back: the Operation never runs without its key.
 pub(super) async fn admit(op: &Operation) -> Result<()> {

@@ -27,7 +27,8 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use chrono::{DateTime, TimeDelta, Utc};
 use orbit_gateway_core::db::{self, Status, activities::NewActivity};
-use orbit_gateway_core::locks::{Key, ResourceKind};
+#[cfg(test)]
+use orbit_gateway_core::locks::ResourceKind;
 use orbit_gateway_core::release_storage::{
     ArtifactKey, MULTIPART_CHUNK_BYTES, PruneOptions, PublicationRecord, PublishOutcome,
     PublishRequest, ReleaseStorageConfig, config, http_client, publish_artifact_with_options,
@@ -1084,10 +1085,7 @@ where
             continue;
         }
 
-        if gateway
-            .locks
-            .held(&Key::new(ResourceKind::Node, &node.name))
-        {
+        if gateway.locks.has_node_claim(&node.name) {
             report.skipped_busy.push(node.name);
             merge_retry(&mut report.retry_after, BUSY_RETRY_DELAY);
             continue;

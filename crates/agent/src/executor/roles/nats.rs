@@ -152,8 +152,8 @@ impl Broker {
                 &[("binary", &binary), ("config", &paths.config)],
             ),
             binary,
-            archive: format!("{}/nats-server-v{version}-linux-amd64.tar.gz", s.cache()),
-            source: format!("nats-server-v{version}-linux-amd64/nats-server"),
+            archive: format!("{}/{}.tar.gz", s.cache(), release_folder(version)),
+            source: format!("{}/nats-server", release_folder(version)),
             paths,
         }
     }
@@ -165,6 +165,12 @@ impl Broker {
             None => "nats broker".into(),
         }
     }
+}
+
+/// The one top folder of the `nats-server` release archive for Linux x86_64 ([`ServerBinary::pinned`]), which holds
+/// `nats-server` beside its license and readme.
+pub(in crate::executor::roles) fn release_folder(version: &str) -> String {
+    format!("nats-server-v{version}-linux-amd64")
 }
 
 pub fn install(s: &Settings) -> Vec<Step> {

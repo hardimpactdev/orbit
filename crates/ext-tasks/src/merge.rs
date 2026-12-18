@@ -135,6 +135,14 @@ impl TaskReviews for Reviews {
         Box::pin(conflict::event(host, task, number))
     }
 
+    fn admits_feedback<'a>(
+        &'a self,
+        task: i64,
+        feedback: &'a GitHubFeedback,
+    ) -> BoxFuture<'a, HostResult<bool>> {
+        Box::pin(workflow::admits_feedback(task, feedback))
+    }
+
     fn record_feedback(
         &self,
         task: i64,

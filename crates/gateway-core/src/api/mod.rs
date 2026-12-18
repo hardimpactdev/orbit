@@ -84,6 +84,20 @@ pub async fn refuse_app_dev_relocation(node: &str) -> ApiResult<()> {
     Ok(())
 }
 
+/// Refuses a production Instance placed on `node`, as web node or worker node, while a running `app-prod` relocation
+/// moves that node's production Instances (`409 operation.target_busy`): a create, clone, `worker_node` change or
+/// incoming transfer would land behind the relocation's inventory and strand on a node that loses its role. The
+/// relocation's own transfers run inside its job and never pass this check.
+pub async fn refuse_app_prod_relocation(node: &str) -> ApiResult<()> {
+    if crate::db::role_relocation_running("app-prod", Some(node)).await? {
+        return Err(ApiError::conflict(
+            "operation.target_busy",
+            format!("An app-prod relocation moves the production Instances of node {node}."),
+        ));
+    }
+    Ok(())
+}
+
 /// The node's private IPv4 address (its `host`), which the servers it runs for Instances publish on (Orbit's
 /// `Node::addresses`: "Database publication requires private IPv4 addresses").
 pub fn private_address(n: &crate::db::Node) -> ApiResult<std::net::Ipv4Addr> {

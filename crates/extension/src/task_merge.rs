@@ -222,6 +222,15 @@ pub trait TaskReviews: Send + Sync + 'static {
         number: u64,
     ) -> BoxFuture<'_, HostResult<ConflictCheck>>;
 
+    /// Whether [`TaskReviews::record_feedback`] would act on this feedback: record a fix-up, or flag the task at its
+    /// red CI limit. Changes nothing, so feedback the task ignores leaves the merge queue alone. The caller owns the
+    /// task lock.
+    fn admits_feedback<'a>(
+        &'a self,
+        task: i64,
+        feedback: &'a GitHubFeedback,
+    ) -> BoxFuture<'a, HostResult<bool>>;
+
     /// Appends a fix-up and holds merge eligibility. The caller owns the task lock.
     fn record_feedback(
         &self,

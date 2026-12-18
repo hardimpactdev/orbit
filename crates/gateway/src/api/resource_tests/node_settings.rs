@@ -308,7 +308,7 @@ async fn relocate_admits_vpn_only_through_its_playbook(app: Application) {
         assert_eq!(
             res["error"]["details"]["role"],
             json!([format!(
-                "Role [{role}] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database, vpn."
+                "Role [{role}] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, vpn."
             )]),
             "{role}"
         );
@@ -1182,7 +1182,7 @@ async fn hub_gateway_relocate_is_refused_with_or_without_force_before_any_operat
         assert_eq!(
             reply["error"]["details"]["role"],
             json!([
-                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database, vpn."
+                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, vpn."
             ]),
             "{body}"
         );

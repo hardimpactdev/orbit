@@ -283,12 +283,11 @@ async fn add(
         let Some(change) = access_change(&state, &i, &retained).await? else {
             return Ok((targets::insert(&selected).await?, true, None));
         };
-        let operation = operations::record(
-            &i.node,
-            ATTACH,
-            json!({"instance_id": i.id, "process": process.id}),
-        )
-        .await?;
+        let mut input = json!({"instance_id": i.id, "process": process.id});
+        if let Some(worker) = i.worker_node.as_deref() {
+            input["worker_node"] = json!(worker);
+        }
+        let operation = operations::record(&i.node, ATTACH, input).await?;
         Ok((selected, true, Some((operation, change))))
     })
     .await?;
@@ -356,12 +355,11 @@ async fn detach(
             })?;
         let target = retained.remove(index);
         let change = access_change(&state, &i, &retained).await?;
-        let operation = operations::record(
-            &i.node,
-            DETACH,
-            json!({"instance_id": i.id, "target": target.id}),
-        )
-        .await?;
+        let mut input = json!({"instance_id": i.id, "target": target.id});
+        if let Some(worker) = i.worker_node.as_deref() {
+            input["worker_node"] = json!(worker);
+        }
+        let operation = operations::record(&i.node, DETACH, input).await?;
         Ok((operation, change, target))
     })
     .await?;

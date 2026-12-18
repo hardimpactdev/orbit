@@ -3370,6 +3370,127 @@ fn relocate_resumes_cleanly_while_app_dev_instances_move() {
     }
 }
 
+/// A Gateway restart while an `app-prod` relocation prepares the target, moves its first or second production Instance,
+/// and retires the source: the restarted Gateway goes on with the Instance it was moving under the same order ids and
+/// its recorded transfer plan, moves every Instance once and in order, and ends with all of them and the role on the
+/// target.
+#[test]
+fn relocate_resumes_cleanly_while_app_prod_instances_move() {
+    const LIVE: &str = "1111111111111111111111111111111111111111";
+    const OLD: &str = "0000000000000000000000000000000000000000";
+    let cases = [
+        // Before the target's cutover.
+        (action::ROLE_ADD, 1),
+        // The first Instance's import, then the second Instance's export.
+        (action::INSTANCE_TRANSFER_IMPORT, 1),
+        (action::INSTANCE_TRANSFER_EXPORT, 2),
+        // The second Instance's import.
+        (action::INSTANCE_TRANSFER_IMPORT, 2),
+        // The source's retirement.
+        (action::ROLE_REMOVE, 1),
+    ];
+    for held in cases {
+        let label = format!("{} #{}", held.0, held.1);
+        restart(
+            After::Resumed,
+            Some(held),
+            async |agent, _| {
+                let now = Utc::now();
+                for (node, host) in [("src", "10.0.0.10"), ("dst", "10.0.0.11")] {
+                    db::insert_node(node, host, &[], now).await.unwrap();
+                    db::record_seal_key(node, &agent.seal_key(node))
+                        .await
+                        .unwrap();
+                    crate::presence::test_seen(node, "0.1.0", now)
+                        .await
+                        .unwrap();
+                }
+                db::set_role("src", "app-prod", "active", now)
+                    .await
+                    .unwrap();
+                let artifact = format!("sha256:{}", "c".repeat(64));
+                for slug in ["shop", "blog"] {
+                    let id = orbit_gateway_test_support::instance_on(
+                        "src",
+                        slug,
+                        "laravel-app",
+                        idb::status::ACTIVE,
+                    )
+                    .await;
+                    idb::set_production(id, id, "main", LIVE, now)
+                        .await
+                        .unwrap();
+                    idb::set_release(
+                        id,
+                        &idb::Release {
+                            container: Some("instance-1-111111111111"),
+                            address: Some("10.253.0.9"),
+                            live: Some(LIVE),
+                            old: Some(OLD),
+                            artifact: Some(&artifact),
+                        },
+                        now,
+                    )
+                    .await
+                    .unwrap();
+                    let route = rdb::insert(
+                        &rdb::NewRoute {
+                            domain: format!("{slug}.example.com"),
+                            publication: "public".into(),
+                            node: "src".into(),
+                            instance_id: Some(id),
+                            web_root: None,
+                            upstream: None,
+                        },
+                        now,
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    rdb::set_status(route, "active", now).await.unwrap();
+                }
+                (
+                    Method::POST,
+                    "/api/v1/nodes/dst/roles/app-prod/relocate".into(),
+                    Some(json!({"force": true})),
+                )
+            },
+            async |_| {
+                for node in ["src", "dst"] {
+                    crate::presence::test_seen(node, "0.1.0", Utc::now())
+                        .await
+                        .unwrap();
+                }
+            },
+            async |done, runs| {
+                assert_eq!(done["result"]["to"], "dst", "{label}: {done}");
+                for id in [1, 2] {
+                    assert_eq!(idb::get(id).await.unwrap().unwrap().node, "dst", "{label}");
+                }
+                assert_eq!(
+                    db::get_role("dst", "app-prod")
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    "active",
+                    "{label}"
+                );
+                assert!(
+                    db::get_role("src", "app-prod").await.unwrap().is_none(),
+                    "{label}"
+                );
+                let exports: Vec<&str> = runs
+                    .iter()
+                    .filter(|r| r.kind == action::INSTANCE_TRANSFER_EXPORT)
+                    .map(|r| r.order.rsplit('.').next().unwrap())
+                    .collect();
+                assert_eq!(exports, ["i1-export", "i2-export"], "{label}");
+            },
+        );
+    }
+}
+
 /// Every order a `vpn` relocation carries out, once each and in order, as `<node> <order id without the Operation id>`.
 const VPN_MOVED: &[&str] = &[
     "dst hub-switch.prepare.stage-dst",

@@ -2,7 +2,7 @@
 title: "node:role:relocate"
 sidebarTitle: "node:role:relocate"
 openapi: "/openapi.json POST /api/v1/nodes/{node}/roles/{role}/relocate"
-description: "Move a websocket, ingress, app-dev, database or vpn role to another Node."
+description: "Move a websocket, ingress, app-dev, app-prod, database or vpn role to another Node."
 ---
 
 Move a role to another Node. Orbit activates the destination before it retires the source.
@@ -19,6 +19,7 @@ The MCP tool is `node-role-relocate`. Set `force` to `true`. Give the source Nod
 | `websocket` | The Reverb listener. Orbit loads the app registry on the destination and updates the attached Instances that use the source before withdrawing its listener. |
 | `ingress` | Active public proxy Routes. The destination uses its own Caddy ports and bind addresses. |
 | `app-dev` | Every development Instance on the source, one at a time. Production Instances stay, also when the source holds `app-prod`. |
+| `app-prod` | The web release of every production Instance the source serves, one at a time. A split Instance keeps its worker Node. |
 | `database` | Every database server on the source, PostgreSQL, MySQL and Valkey alike, one at a time with its data. |
 | `vpn` | The WireGuard hub. The destination becomes the hub at its own WireGuard address, and every managed peer moves to it. The source keeps its `dns` role and resolver. |
 
@@ -42,6 +43,21 @@ Orbit checks every development Instance on the source before it records the Oper
 The destination takes `app-dev` first, before any Instance moves. If that fails, Orbit removes the role from the destination and the source keeps serving. Then each Instance moves like an [`instance:transfer`](/api/instance/transfer): feature copies first, and each default after its copies. A sleeping Instance moves too and wakes on the destination. While the move runs, Orbit refuses new development Instances, task copies and incoming Instance transfers on either Node with `409 operation.target_busy`.
 
 If an Instance fails to move, the relocation stops there. An Instance that failed before it switched goes back to the source. One that failed after it switched stays on the destination. The Operation fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every Instance that moved. Fix the cause, then send the same request again: Orbit continues the relocation, moves the remaining Instances and retires the source.
+
+## Move app-prod
+
+Orbit reads every production Instance placed on the source, whether the source runs its web release or its worker, before it records the Operation. Each one falls into one of four cases:
+
+- **Single-node:** its web runs on the source and it has no worker Node. It moves with its Processes and Schedules.
+- **Split web:** its web runs on the source and its worker runs on a third Node. Only its web release moves, and it keeps its worker Node.
+- **Consolidation:** its web and worker would end up on one Node. Either its web runs on the source and its worker on the destination, or its web runs on the destination and its worker on the source. Orbit refuses the whole move with `409 role.relocate_consolidation`.
+- **Worker host:** the source runs its worker and its web runs on another Node. A relocation moves only web releases, so Orbit refuses the whole move with `409 role.relocate_worker_host`. It never clears a `worker_node` to let the source retire. Move the worker first, by changing the Instance's worker Node before its next release or by moving its web release.
+
+Orbit also refuses the move with no Operation when an Instance cannot move like a production [`instance:transfer`](/api/instance/transfer): the destination already hosts a production Instance of its Project (`instance.production_exists`), it has no live release or is not active (`instance.lifecycle_conflict`), it runs an Operation or has a queued deploy (`instance.lifecycle_busy`), or its worker Node isn't an available `app-prod` Node that reaches the destination.
+
+The destination takes `app-prod` first, before any Instance moves. Then each Instance moves in id order like a production [`instance:transfer`](/api/instance/transfer). While the move runs, Orbit refuses production clones, `worker_node` changes and incoming production transfers onto either Node with `409 operation.target_busy`.
+
+If an Instance fails to move, the relocation stops there. The Operation fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-prod` and every Instance that moved. Fix the cause, then send the same request again: Orbit continues the relocation, moves the remaining Instances and retires the source.
 
 ## Move database
 
@@ -96,13 +112,16 @@ Pass an [`Idempotency-Key`](/concepts/operations#safe-retries) to replay the sam
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | The peer, origin, or access grant does not allow the request. |
 | `404` | `not_found` | The source or destination Node does not exist. |
-| `409` | `role.exists` | The destination already holds the role, and the request doesn't continue an `app-dev`, `database` or `vpn` relocation that failed after the destination took the role. |
+| `409` | `role.exists` | The destination already holds the role, and the request doesn't continue an `app-dev`, `app-prod`, `database` or `vpn` relocation that failed after the destination took the role. |
 | `409` | `operation.target_busy` | Another Operation holds a Node or changes the Routes, attachments, Instances or database servers involved, or an `app-dev` task copy is awake. |
 | `409` | `instance.default_has_copies` | `app-dev`: a copy of a default on the source runs on a third Node. |
 | `409` | `instance.nested_fleet_transfer_unsupported` | `app-dev`: an Instance has a nested-fleet inner volume. |
 | `409` | `instance.transfer_replica_active` | `app-dev`: an Instance seeds an enabled replica. |
 | `409` | `instance.no_eligible_task_node` | `app-dev`: the destination isn't opted in to host the source's sleeping task copies. |
 | `409` | `instance.lifecycle_conflict`, `env.configuration_missing`, `websocket.runtime_unavailable` | `app-dev`: an Instance isn't active, has no stored environment configuration, or uses a WebSocket app with no active listener. |
+| `409` | `role.relocate_consolidation` | `app-prod`: a split production Instance would run its web and worker on one Node. |
+| `409` | `role.relocate_worker_host` | `app-prod`: the source runs the worker of a split production Instance whose web runs on another Node. |
+| `409` | `instance.production_exists`, `instance.lifecycle_conflict`, `instance.lifecycle_busy`, `instance.host_unavailable`, `deployment.peer_unreachable` | `app-prod`: a production Instance can't move to the destination. |
 | `409` | `database.server_inactive` | `database`: a server on the source is not active. |
 | `409` | `database.node_offline` | `database`: the source or destination is offline. |
 | `409` | `database.server_port_in_use` | `database`: the destination already publishes a server's port. |

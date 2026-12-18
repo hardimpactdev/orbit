@@ -1678,7 +1678,11 @@ pub async fn destroy_instance(state: &AppState, id: i64) -> ApiResult<Option<db:
             crate::api::routes::guard_private_routing(&i.node).await?;
         }
         idb::set_status(i.id, status::DESTROYING, Utc::now()).await?;
-        let op = operations::record(&i.node, ops::DESTROY, json!({"instance_id": i.id})).await?;
+        let mut destroy_input = json!({"instance_id": i.id});
+        if let Some(worker) = &i.worker_node {
+            destroy_input["worker_node"] = json!(worker);
+        }
+        let op = operations::record(&i.node, ops::DESTROY, destroy_input).await?;
         Ok(Some(op))
     })
     .await?;

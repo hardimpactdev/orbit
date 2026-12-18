@@ -324,6 +324,9 @@ async fn database_add(
         if body.network == ddb::Network::Lan {
             input["network"] = json!(body.network);
         }
+        if let Some(worker) = i.worker_node.as_deref() {
+            input["worker_node"] = json!(worker);
+        }
         let op = operations::record(&i.node, kind::DATABASE_ADD, input).await?;
         Ok(Admit::Start(Box::new(Admitted {
             op,
@@ -443,7 +446,10 @@ async fn database_remove(
             ));
         }
         let plan = database_remove_change(&state, &i, application, &d, &prefix).await?;
-        let input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
+        let mut input = json!({"instance_id": i.id, "slug": d.slug, "prefix": prefix});
+        if let Some(worker) = i.worker_node.as_deref() {
+            input["worker_node"] = json!(worker);
+        }
         let op = operations::record(&i.node, kind::DATABASE_REMOVE, input).await?;
         Ok((op, plan, d.id))
     })
@@ -567,7 +573,10 @@ async fn websocket_add(
         }
         let listener = listener.ok_or_else(|| listener_unavailable(&a))?;
         let plan = websocket_add_change(&state, &i, application, &a, &listener).await?;
-        let input = json!({"instance_id": i.id, "name": a.name});
+        let mut input = json!({"instance_id": i.id, "name": a.name});
+        if let Some(worker) = i.worker_node.as_deref() {
+            input["worker_node"] = json!(worker);
+        }
         let op = operations::record(&i.node, kind::WEBSOCKET_ADD, input).await?;
         Ok(Admit::Start(Box::new(Admitted {
             op,
@@ -654,7 +663,10 @@ async fn websocket_remove(
             ));
         }
         let plan = websocket_remove_change(&state, &i, application, &a).await?;
-        let input = json!({"instance_id": i.id, "name": a.name});
+        let mut input = json!({"instance_id": i.id, "name": a.name});
+        if let Some(worker) = i.worker_node.as_deref() {
+            input["worker_node"] = json!(worker);
+        }
         let op = operations::record(&i.node, kind::WEBSOCKET_REMOVE, input).await?;
         Ok((op, plan, a.id))
     })

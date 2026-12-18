@@ -726,14 +726,14 @@ async fn retry_targets(
 }
 
 /// During a deferred rollout, watch the same lock map Operations wake as they finish.
+/// Only waits on synchronous node Claims or incompatible node lifecycle/role/converge Operations —
+/// never stalls waiting for Shared readers to vanish so the rollout can enqueue in Hub FIFO behind them.
 pub(super) async fn wait_until_available(gateway: &AppState, names: &[String]) -> Result<()> {
     let mut releases = gateway.locks.releases(None);
     loop {
         let mut busy = false;
         for name in names {
-            if gateway.locks.held(&Key::new(ResourceKind::Node, name))
-                || db::has_running_node_operation(name).await?
-            {
+            if gateway.locks.has_node_claim(name) || db::has_running_node_operation(name).await? {
                 busy = true;
                 break;
             }
@@ -744,9 +744,9 @@ pub(super) async fn wait_until_available(gateway: &AppState, names: &[String]) -
     }
 }
 
-/// Waits without polling for a deferred macOS rollout: wakes as soon as any blocking lock or
-/// active CI/signing/Polar/update operation clears on `nodes`, or any tracked macOS node changes
-/// presence/heartbeat posture.
+/// Waits without polling for a deferred macOS rollout: wakes as soon as any exclusive or non-FIFO
+/// blocking lock or active CI/signing/Polar/update operation clears on `nodes`, or any tracked
+/// macOS node changes presence/heartbeat posture. Shared Hub FIFO work does not hold back waking.
 pub(super) async fn wait_until_macos_ready(
     gateway: &AppState,
     nodes: &[String],
@@ -763,7 +763,15 @@ pub(super) async fn wait_until_macos_ready(
         }
         let mut any_busy = false;
         for name in nodes {
-            if macos_node_busy(gateway, name, NodeLockCheck::Include).await? {
+            if macos_node_busy_with(
+                gateway,
+                name,
+                NodeLockCheck::Include,
+                None,
+                MacosBusyScope::ExclusiveOnly,
+            )
+            .await?
+            {
                 any_busy = true;
                 break;
             }
@@ -823,8 +831,17 @@ pub(crate) enum NodeLockCheck {
     AlreadyHeld,
 }
 
-/// Returns `true` when `node` currently has any active node/tool operation, swap, CI Scale Set
-/// job, macOS signing run, actively locked Polar dispatch, or other open operation targeting `node`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MacosBusyScope {
+    /// Any exclusive/non-FIFO blocker or open non-Polar operation (health and app-delivery checks).
+    AnyOpen,
+    /// Only exclusive or non-FIFO blockers; Shared Hub FIFO work may be queued behind instead.
+    ExclusiveOnly,
+}
+
+/// Returns `true` when `node` currently has an exclusive node/tool lock or operation, swap, CI
+/// Scale Set job, macOS signing run, actively locked Polar dispatch, or other open non-Polar
+/// operation targeting `node`.
 ///
 /// Open `macos.polar_release` Operations intentionally release `polar_lock_key()` and
 /// `polar_node_lock_key()` between retries/phases so `nick` can update `orbit-agent` without
@@ -834,8 +851,17 @@ pub(crate) async fn macos_node_busy(
     node: &str,
     lock_check: NodeLockCheck,
 ) -> Result<bool> {
-    if (lock_check == NodeLockCheck::Include
-        && gateway.locks.held(&Key::new(ResourceKind::Node, node)))
+    macos_node_busy_with(gateway, node, lock_check, None, MacosBusyScope::AnyOpen).await
+}
+
+async fn macos_node_busy_with(
+    gateway: &AppState,
+    node: &str,
+    lock_check: NodeLockCheck,
+    except_op: Option<Uuid>,
+    scope: MacosBusyScope,
+) -> Result<bool> {
+    if (lock_check == NodeLockCheck::Include && gateway.locks.has_exclusive_node(node, except_op))
         || gateway
             .locks
             .held(&Key::new(ResourceKind::MacosSigning, node))
@@ -854,23 +880,26 @@ pub(crate) async fn macos_node_busy(
     {
         return Ok(true);
     }
-    if db::has_running_node_operation(node).await? {
-        return Ok(true);
-    }
-    let open_op: Option<i64> = db::sql(
-        "SELECT 1
-         FROM operations
-         WHERE node = ?1
-           AND status IN ('queued', 'running')
-           AND kind != ?2
-         LIMIT 1",
-    )?
-    .bind(node)
-    .bind(operations::kinds::MACOS_POLAR_RELEASE)
-    .scalar()
-    .await?;
-    if open_op.is_some() {
-        return Ok(true);
+    for (_, op) in db::open_operations_ordered().await? {
+        if Some(op.id) == except_op || op.kind == operations::kinds::MACOS_POLAR_RELEASE {
+            continue;
+        }
+        match operations::node_ownership(&op) {
+            Some((crate::locks::Mode::Exclusive, nodes))
+                if nodes.iter().any(|target| target == node) =>
+            {
+                return Ok(true);
+            }
+            Some((crate::locks::Mode::Shared, nodes))
+                if scope == MacosBusyScope::AnyOpen
+                    && nodes.iter().any(|target| target == node) =>
+            {
+                return Ok(true);
+            }
+            Some(_) => {}
+            None if op.node == node => return Ok(true),
+            None => {}
+        }
     }
     let active_ci_assignment: Option<i64> = db::sql(
         "SELECT 1
@@ -1236,7 +1265,14 @@ async fn plan_macos_node_action(
     binary_sha256: &str,
     migration_eligibility: MigrationEligibility,
 ) -> Result<MacosNodeAction> {
-    if macos_node_busy(gateway, &tool.node, NodeLockCheck::Include).await?
+    if macos_node_busy_with(
+        gateway,
+        &tool.node,
+        NodeLockCheck::Include,
+        None,
+        MacosBusyScope::ExclusiveOnly,
+    )
+    .await?
         || matches!(tool.status.as_str(), "updating" | "installing")
     {
         return Ok(MacosNodeAction::Busy);
@@ -1723,20 +1759,17 @@ where
                 record_presence(&agent.node);
             }
             MacosNodeAction::DispatchUpdate { pass2 } => {
-                let Ok(claim) = gateway
-                    .locks
-                    .try_claim_all(ResourceKind::Node, std::slice::from_ref(&agent.node))
-                else {
-                    if !busy_nodes.iter().any(|n| n == &agent.node) {
-                        busy_nodes.push(agent.node.clone());
-                    }
-                    record_presence(&agent.node);
-                    continue;
-                };
                 let release_pin = pin.release.clone();
                 let admitted = api::transaction(async || {
                     if !gate.open().await?
-                        || macos_node_busy(gateway, &agent.node, NodeLockCheck::AlreadyHeld).await?
+                        || macos_node_busy_with(
+                            gateway,
+                            &agent.node,
+                            NodeLockCheck::Include,
+                            None,
+                            MacosBusyScope::ExclusiveOnly,
+                        )
+                        .await?
                     {
                         return Ok(None);
                     }
@@ -1765,24 +1798,94 @@ where
                         Some(sha),
                         repository,
                         Some(&release_pin),
+                        None,
+                        false,
                     )
                     .await?;
-                    Ok(Some((tool.id, op)))
+                    let deferred = (op.status == db::Status::Queued).then(|| {
+                        operations::tools::DeferredUpdate {
+                            tool_id: tool.id,
+                            desired: Some(sha.to_owned()),
+                            repository_id: tool.apt_repository_id,
+                            release: Some(release_pin.clone()),
+                            pinned: None,
+                        }
+                    });
+                    Ok(Some((tool.id, op, deferred)))
                 })
                 .await;
                 match admitted {
-                    Ok(Some((id, op))) => {
-                        let held = claim.keys().to_vec();
-                        operations::run_held(gateway, op, claim, move |s| {
-                            operations::tools::write(s, id, "update", held)
-                        });
+                    Ok(Some((id, op, deferred))) => {
+                        let held = vec![Key::new(ResourceKind::Node, &agent.node)];
+                        if let Some(deferred) = deferred {
+                            let op_id = op.id;
+                            let node_name = agent.node.clone();
+                            let expected_sha = sha.to_owned();
+                            let expected_tarball = pin.release.sha256.clone();
+                            let expected_binary = expected_binary_sha256.to_owned();
+                            operations::run(gateway, op, move |s| async move {
+                                if macos_node_busy_with(
+                                    &s,
+                                    &node_name,
+                                    NodeLockCheck::Include,
+                                    Some(op_id),
+                                    MacosBusyScope::ExclusiveOnly,
+                                )
+                                .await
+                                .map_err(|err| operations::JobError::from(err.to_string()))?
+                                {
+                                    return Err(operations::JobError::coded(
+                                        "tool.agent_update_busy",
+                                        format!(
+                                            "node {node_name} is busy with signing, CI, or Polar work"
+                                        ),
+                                    ));
+                                }
+                                if pass2 {
+                                    let Some(tool) = tools::get(id).await.map_err(|err| {
+                                        operations::JobError::from(err.to_string())
+                                    })?
+                                    else {
+                                        return Err(operations::JobError::from(format!(
+                                            "tool {id} was removed"
+                                        )));
+                                    };
+                                    let still_pass2 = tool.desired_version.as_deref()
+                                        == Some(expected_sha.as_str())
+                                        && tool.release.as_ref().is_some_and(|r| {
+                                            eq_hex_digest(&r.sha256, &expected_tarball)
+                                        })
+                                        && tool
+                                            .confirmed_agent_binary()
+                                            .is_some_and(|b| eq_hex_digest(b, &expected_binary));
+                                    if !still_pass2 {
+                                        return Err(operations::JobError::coded(
+                                            "tool.state_invalid",
+                                            format!(
+                                                "tool {id} state changed before pass 2 update acquired node {node_name}"
+                                            ),
+                                        ));
+                                    }
+                                }
+                                operations::tools::write_deferred_update(s, deferred, held).await
+                            });
+                        } else {
+                            operations::run(gateway, op, move |s| {
+                                operations::tools::write(s, id, "update", held)
+                            });
+                        }
                         if !busy_nodes.iter().any(|n| n == &agent.node) {
                             busy_nodes.push(agent.node.clone());
                         }
                         record_presence(&agent.node);
                     }
                     Ok(None) => {
-                        drop(claim);
+                        if !busy_nodes.iter().any(|n| n == &agent.node) {
+                            busy_nodes.push(agent.node.clone());
+                        }
+                        record_presence(&agent.node);
+                    }
+                    Err(error) if error.code == "node.busy" => {
                         if !busy_nodes.iter().any(|n| n == &agent.node) {
                             busy_nodes.push(agent.node.clone());
                         }
@@ -1891,21 +1994,31 @@ where
             };
             Some(pin)
         };
-        let admitted = converge::admit_many(gateway, &rollout.nodes, full).await?;
-        if let Some(pin) = pin {
-            let pin = pin?;
-            for tool in &batch.repin {
-                tools::set_intent(
-                    tool.id,
-                    agent_sha,
-                    tool.apt_repository_id,
-                    Some(&pin),
-                    &tool.status,
-                    Utc::now(),
-                )
-                .await?;
+        let resolved_pin = match pin {
+            Some(Ok(release)) => {
+                agent_sha.map(|sha| crate::operations::converge::DeferredAgentPin {
+                    sha: sha.to_owned(),
+                    release,
+                })
             }
-        }
+            Some(Err(err)) => {
+                // Preserve `operation.target_busy` precedence before reporting a pin error.
+                crate::api::nodes::ensure_no_node_claim(gateway, &rollout.nodes)?;
+                for node in &rollout.nodes {
+                    crate::api::nodes::ensure_no_running_node_operation(node).await?;
+                }
+                return Err(err);
+            }
+            None => None,
+        };
+        let admitted = converge::admit_many_with_pin(
+            gateway,
+            &rollout.nodes,
+            full,
+            &batch.repin,
+            resolved_pin,
+        )
+        .await?;
         rollout.operation_id = Some(admitted.operation.id);
         save(&rollout).await?;
         Ok(Work::Fleet(admitted))

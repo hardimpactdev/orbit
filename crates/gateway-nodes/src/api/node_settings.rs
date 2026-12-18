@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ApiError, ApiResult,
     nodes::{
-        ViewContext, check_address_available, claim_node_operation,
+        ViewContext, check_address_available, claim_node_operation, ensure_no_node_claim,
         ensure_no_running_node_operation, find_node, valid_name, view,
     },
 };
@@ -452,21 +452,18 @@ async fn update_node(
     if let Some(new) = requested_name.filter(|name| *name != node) {
         names.push(new.to_owned());
     }
-    let _claim = claim_node_operation(state, &names)?;
-    // A rename, an address and a key are the node's identity: changing one ends the sessions bound to the old one.
-    let _access_claim = if requested_name.is_some()
-        || body.contains_key("wireguard_ip")
-        || body.contains_key("wireguard_public_key")
-    {
-        Some(
-            state
-                .locks
-                .claim_revoking(names.iter().map(String::as_str))
-                .await?,
-        )
+    let _claim = if requested_name.is_some() {
+        Some(claim_node_operation(state, &names)?)
     } else {
+        ensure_no_node_claim(state, &names)?;
         None
     };
+    // Serialize all settings/identity PATCHes with each other, grants, and credentials on
+    // `NodeAccess` without colliding with Shared `instance.create` work on `Node`.
+    let _access_claim = state
+        .locks
+        .claim_revoking(names.iter().map(String::as_str))
+        .await?;
     let current = find_node(node).await?;
     ensure_no_running_node_operation(node).await?;
     // A value equal to the stored one is no change.
@@ -641,26 +638,28 @@ async fn update_node(
         }
         access::revoke_identity(state, &current.name, access::Revocation::Identity).await?;
     }
-    let unchanged = name.is_none()
+    let renamed = name.unwrap_or(&current.name).to_owned();
+    let settings_patch = body.get("settings");
+    let mut unchanged = name.is_none()
         && platform.is_none()
         && key.is_none()
         && settings.is_none()
         && address.is_none()
         && lan_ip.is_none();
-    let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
-        if name.is_some() || platform.is_some() {
-            // Presence intake can record the first check-in after the request read the node.
-            let fresh = find_node(&current.name).await?;
-            if platform.is_some() {
-                check_platform_change(&fresh)?;
-            }
-            if name.is_some() {
-                check_rename(&fresh)?;
-            }
+        let fresh = find_node(&current.name).await?;
+        if requested_name.is_none() {
+            ensure_no_node_claim(state, &names)?;
+            ensure_no_running_node_operation(&fresh.name).await?;
+        }
+        if platform.is_some() {
+            check_platform_change(&fresh)?;
+        }
+        if name.is_some() {
+            check_rename(&fresh)?;
         }
         if let Some(p) = platform {
-            sdb::set_platform(&current.name, p).await?;
+            sdb::set_platform(&fresh.name, p).await?;
         }
         if let Some(k) = key {
             if db::vpn::peer_by_key(k).await?.is_some() {
@@ -669,16 +668,46 @@ async fn update_node(
                     "This WireGuard key belongs to a staged peer.",
                 ));
             }
-            sdb::set_wireguard_key(&current.name, k).await?;
+            sdb::set_wireguard_key(&fresh.name, k).await?;
         }
-        if let Some(next) = &settings {
-            sdb::set_settings(&current.name, next).await?;
+        let fresh_settings = match settings_patch {
+            None => None,
+            Some(raw) => {
+                let next = apply_settings_patch(&fresh, platform.unwrap_or(&fresh.platform), raw)?;
+                (next != fresh.settings).then_some(next)
+            }
+        };
+        let fresh_caddy_ports_changed = fresh_settings.as_ref().is_some_and(|next| {
+            next.caddy_http_port != fresh.settings.caddy_http_port
+                || next.caddy_https_port != fresh.settings.caddy_https_port
+        });
+        if (lan_ip.is_some() || address.is_some() || fresh_caddy_ports_changed)
+            && let Some(cluster) = db::clusters::for_member(&fresh.name).await?
+            && ((cluster.state == db::clusters::State::Active && cluster.has_router())
+                || cluster
+                    .router_status
+                    .as_deref()
+                    .is_some_and(|status| status != "active"))
+        {
+            return Err(ApiError::conflict(
+                "cluster.router_change_required",
+                "Deactivate the Cluster and finish its Router changes before changing a member's addresses or Caddy ports.",
+            ));
+        }
+        unchanged = name.is_none()
+            && platform.is_none()
+            && key.is_none()
+            && fresh_settings.is_none()
+            && address.is_none()
+            && lan_ip.is_none();
+        if let Some(next) = &fresh_settings {
+            sdb::set_settings(&fresh.name, next).await?;
             // A higher cap lets queued task starts run: the signal goes out once this transaction commits. A lower or
             // equal cap sends none.
-            if next.concurrent_vms() > current.settings.concurrent_vms() {
-                crate::extensions::vm_capacity_raised(&current.name).await?;
+            if next.concurrent_vms() > fresh.settings.concurrent_vms() {
+                crate::extensions::vm_capacity_raised(&fresh.name).await?;
             }
-            if linux_task_settings_changed(&current.settings, next) {
+            if linux_task_settings_changed(&fresh.settings, next) {
                 crate::extensions::linux_task_capacity_changed().await?;
             }
         }

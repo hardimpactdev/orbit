@@ -129,6 +129,53 @@ async fn resolve_conflicts_refuses_unsafe_rounds_on_request_and_event_without_st
     .await;
 }
 
+/// An interactive task takes no conflict round while its own turns still edit it, on request or event, and once
+/// `task:finish` handed its candidate to delivery a signed event starts the round exactly as on an automated task.
+#[tokio::test]
+async fn resolve_conflicts_waits_for_finish_on_an_interactive_task_then_starts_the_automated_round()
+{
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), conflict_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        assert_eq!(patch_project(&s, json!({"auto_merge": "off"})).await.0, StatusCode::OK);
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        let interactive = |state: Value| async move {
+            db::sql("UPDATE task_workflows SET state = json_set(state, '$.interactive', json(?2)) WHERE task_id = ?1")
+                .unwrap().bind(task).bind(state.to_string()).statement().await.unwrap();
+        };
+
+        // Before `task:finish`, with or without interactive state yet, nothing starts.
+        db::sql("UPDATE tasks SET mode = 'interactive' WHERE id = ?1").unwrap().bind(task).statement().await.unwrap();
+        refused(&s, task, "tasks.merge_round_unavailable").await;
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+        interactive(json!({"turns": 1})).await;
+        refused(&s, task, "tasks.merge_round_unavailable").await;
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
+        assert!(operations(KIND).await.is_empty());
+        assert!(webhook::runs(&s, rpc::kind::TASK_TURN).is_empty());
+
+        // After `task:finish` the signed event starts one round on the published head, against the live tip.
+        interactive(json!({"turns": 1, "finished_commit": HEAD})).await;
+        assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "scheduled");
+        let rounds = operations(KIND).await;
+        assert_eq!(rounds.len(), 1);
+        let started = settled(&app, rounds[0].id, task).await;
+        assert_eq!(started.status, db::Status::Succeeded, "{:?}", started.error);
+        let result = started.result.unwrap();
+        assert_eq!((&result["head"], &result["base"], &result["outcome"]), (&json!(HEAD), &json!(BASE), &json!("started")));
+        assert_eq!(webhook::runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 1);
+        assert_eq!(webhook::runs(&s, rpc::kind::TASK_TURN).len(), 1);
+        // The round keeps the finished interactive state.
+        let finished = db::sql("SELECT json_extract(state, '$.interactive.finished_commit') FROM task_workflows WHERE task_id = ?1")
+            .unwrap().bind(task).scalar::<String>().await.unwrap();
+        assert_eq!(finished.as_deref(), Some(HEAD));
+        assert!(github.lock().unwrap().queued.is_empty());
+    })
+    .await;
+}
+
 /// The conflict fixture's node, which also wakes a sleeping task instance.
 fn waking_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {
