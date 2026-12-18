@@ -20,8 +20,8 @@ use std::{
 
 use anyhow::Context as _;
 use orbit_ai_forwarder::{
-    CredentialClient, Forwarder, PORT, PeerIdentity, TaskGuardClient, connection_options, follow,
-    node_proof,
+    CredentialClient, Forwarder, PORT, PeerIdentity, PermissionRefresh, TaskGuardClient,
+    connection_options, follow, node_proof,
 };
 use orbit_proto::subject;
 use serde_json::Value;
@@ -58,11 +58,14 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
         &config.node,
     )?;
     // The seed authenticates the node to NATS and signs its proof; it never admits a container.
-    let (options, connection) = connection_options(seed, subject::inbox(&config.node));
+    let refresh = Arc::<PermissionRefresh>::default();
+    let (options, connection) =
+        connection_options(seed, subject::inbox(&config.node), Arc::clone(&refresh));
     let client = options
         .connect(&config.nats_url)
         .await
         .context("connect the model forwarder to NATS")?;
+    refresh.attach(&client);
     let (current, snapshot) = watch::channel(None);
     let task_guards = TaskGuardClient::new(client.clone(), &config.subject_prefix, &config.node);
     let credentials = CredentialClient::new(client.clone(), &config.subject_prefix, &config.node);
