@@ -692,7 +692,8 @@ cases:
     setup:
       - project_fixture: {as: lproj, type: laravel-app, root: public}
       - instance_fixture: {as: linst, project: "${lproj.slug}"}
-      - project_fixture: {as: sproj, type: laravel-app, root: public}
+      # A second Project needs its own repository identity; the fixture app replaces the checkout either way.
+      - project_fixture: {as: sproj, type: laravel-app, repository_url: "https://github.com/laravel/pint.git", default_branch: main, root: public}
       - instance_fixture: {as: sinst, project: "${sproj.slug}"}
       - php_bridge_app_fixture: {on: app-dev, app: laravel, container: "${linst.container}"}
       - php_bridge_app_fixture: {on: app-dev, app: symfony, container: "${sinst.container}"}

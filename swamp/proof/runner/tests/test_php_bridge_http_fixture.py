@@ -190,6 +190,17 @@ class Fixture(unittest.TestCase):
             self.assertIn('public/index.php', fx.app_files(app))
             self.assertFalse([f for f in fx.app_files(app) if f.startswith(('vendor/', 'var/'))])
 
+    def test_the_case_projects_have_distinct_repository_identities(self):
+        # The Gateway refuses a second Project with a repository another Project holds (409
+        # project.repository_identity_conflict); project_fixture defaults every URL to laravel/prompts.
+        import yaml
+        cases = yaml.safe_load((REPO / 'swamp/proof/instance/create.cases.yaml').read_text())['cases']
+        case = next(c for c in cases if c['id'] == 'php-data-bridge-real-framework-responses')
+        urls = [s['project_fixture'].get('repository_url', 'https://github.com/laravel/prompts.git')
+                for s in case['setup'] if 'project_fixture' in s]
+        self.assertEqual(len(urls), 2)
+        self.assertEqual(len(set(urls)), len(urls), urls)
+
     def test_the_bridge_pin_matches_core_yaml(self):
         core = (REPO / 'crates/core-yaml/core.yaml').read_text()
         section = core[core.index('  php-data-bridge:'):]
