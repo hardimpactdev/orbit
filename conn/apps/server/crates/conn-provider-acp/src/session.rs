@@ -2500,6 +2500,13 @@ impl Inner {
         result: &Result<Value, CallError>,
     ) {
         let delivery = state.take_delivery(Some(request_id));
+        // Only an `end_turn` reply proves a superseded steer prompt read.
+        let finished = result
+            .as_ref()
+            .is_ok_and(|reply| reply["stopReason"].as_str().unwrap_or("end_turn") == "end_turn");
+        if !finished {
+            state.mapper.steer_prompt_unfinished(request_id);
+        }
         let Ok(reply) = result else {
             state.incomplete_turn_usage = true;
             return;
@@ -2549,7 +2556,9 @@ impl Inner {
         state.mapper.resume_deferred_turn();
         state.active_prompt = Some((state.generation, String::new()));
         state.set_delivery(steer.request, std::mem::take(&mut steer.delivery));
-        state.mapper.mark_steer_accepted(&steer.message_id);
+        state
+            .mapper
+            .mark_steer_accepted(&steer.message_id, steer.request);
         self.arm_inactivity(state);
         if let Some(accepted) = steer.accepted.take() {
             let _ = accepted.send(Ok(()));

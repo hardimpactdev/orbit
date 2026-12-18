@@ -80,9 +80,9 @@ struct Segment {
 #[derive(Clone, Debug)]
 struct PendingPromptSteer {
     message_id: String,
-    /// agy took the steer's `session/prompt` (echo, execution evidence or its reply), so a
-    /// turn that completes normally has read it.
-    accepted: bool,
+    /// The steer `session/prompt` agy took (echo, execution evidence or its reply). A turn
+    /// that completes normally has read it, unless that prompt then ended without `end_turn`.
+    accepted: Option<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -1052,7 +1052,7 @@ impl<E: Env> Mapper<E> {
                 if let Some(turn) = self.turn.as_mut() {
                     turn.pending_prompt_steers.push(PendingPromptSteer {
                         message_id: message_id.to_owned(),
-                        accepted: false,
+                        accepted: None,
                     });
                 }
                 self.emit_steer_updated(message_id, "pending", false, &mut out);
@@ -1065,13 +1065,25 @@ impl<E: Env> Mapper<E> {
     /// Called when agy accepted a steer's `session/prompt`. The steer stays deferred for
     /// display, but a turn that completes normally now marks it read (see
     /// [`Self::complete_accepted_steers`]).
-    pub(crate) fn mark_steer_accepted(&mut self, message_id: &str) {
+    pub(crate) fn mark_steer_accepted(&mut self, message_id: &str, request: i64) {
         if let Some(steer) = self.turn.as_mut().and_then(|turn| {
             turn.pending_prompt_steers
                 .iter_mut()
                 .find(|s| s.message_id == message_id)
         }) {
-            steer.accepted = true;
+            steer.accepted = Some(request);
+        }
+    }
+
+    /// A steer prompt that ended without `end_turn` (cancelled, refused, failed, cut off) did
+    /// not prove the steer read: it stays `pending`, so the engine queues it after the run.
+    pub(crate) fn steer_prompt_unfinished(&mut self, request: i64) {
+        if let Some(turn) = self.turn.as_mut() {
+            for steer in &mut turn.pending_prompt_steers {
+                if steer.accepted == Some(request) {
+                    steer.accepted = None;
+                }
+            }
         }
     }
 
@@ -1085,7 +1097,7 @@ impl<E: Env> Mapper<E> {
         };
         let (accepted, unread): (Vec<_>, Vec<_>) = std::mem::take(&mut turn.pending_prompt_steers)
             .into_iter()
-            .partition(|s| s.accepted);
+            .partition(|s| s.accepted.is_some());
         turn.pending_prompt_steers = unread;
         for steer in accepted {
             self.emit_steer_updated(&steer.message_id, "completed", false, out);
@@ -4125,8 +4137,8 @@ mod tests {
                 "{id} must be deferred: {events:?}"
             );
         }
-        mapper.mark_steer_accepted("accepted");
-        mapper.mark_steer_accepted("not-a-deferred-steer");
+        mapper.mark_steer_accepted("accepted", 2);
+        mapper.mark_steer_accepted("not-a-deferred-steer", 3);
 
         let events = events_of(&mapper.finalize("completed", None));
         let steers: Vec<_> = events
@@ -4160,7 +4172,7 @@ mod tests {
             }
         }));
         let _ = mapper.on_steer_dispatched("accepted");
-        mapper.mark_steer_accepted("accepted");
+        mapper.mark_steer_accepted("accepted", 2);
         let events = events_of(&mapper.finalize("interrupted", None));
         assert!(
             !events

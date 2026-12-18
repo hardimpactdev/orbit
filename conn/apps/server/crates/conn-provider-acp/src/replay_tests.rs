@@ -10177,6 +10177,78 @@ async fn antigravity_accepted_steer_without_reply_boundary_completes_with_the_tu
     assert!(declined_steers(&harness).is_empty());
 }
 
+/// Two mid-reply steers: the second queues behind the first. agy answers the first steer's
+/// prompt `cancelled` without a local Stop, which still dispatches the second; the second
+/// ends `end_turn`. Only the second was read: the first stays `pending`, so the engine queues
+/// it after the run instead of losing it.
+#[tokio::test(start_paused = true)]
+async fn antigravity_cancelled_steer_prompt_stays_unread_when_a_later_steer_completes_the_turn() {
+    let mut harness = MockAgyHarness::open("1.5.25").await;
+    harness
+        .session
+        .start_turn(harness.turn_input("initial prompt", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+    tokio::task::yield_now().await;
+    let turn_id = harness.current_provider_turn_id();
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Working on it."}
+                }
+            }
+        }))
+        .await;
+    tokio::task::yield_now().await;
+
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "steer-cancelled", "first", Vec::new()))
+        .await
+        .expect("first steer dispatches");
+    let p2 = harness.next_outbound().await;
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "steer-read", "second", Vec::new()))
+        .await
+        .expect("second steer queues");
+
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "cancelled"}}))
+        .await;
+    let p3 = harness.next_outbound().await;
+    assert_eq!(p3["method"], "session/prompt");
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p3["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    harness.drain().await;
+    assert!(!harness.session.has_turn().await);
+
+    let events = crate::lock(&harness.events).clone();
+    let terminal = events
+        .iter()
+        .find(|e| e["type"] == "turn.terminal")
+        .expect("turn.terminal");
+    assert_eq!(terminal["status"], "completed");
+    let completed: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "steer.updated" && e["status"] == "completed")
+        .map(|e| e["messageId"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(completed, ["steer-read"]);
+}
+
 fn declined_steers(harness: &MockAgyHarness) -> Vec<String> {
     crate::lock(&harness.events)
         .iter()
