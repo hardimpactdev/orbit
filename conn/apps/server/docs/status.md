@@ -424,6 +424,23 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Launch in an existing folder on by default (Phase 2G-8, 2026-12-18)
+
+Station now launches threads in an existing folder. `EngineConfig::new` sets `folder_launch` to
+`true`, and `conn-server` (`serve.rs`) uses that default. A launch, a batch child or a shared
+child can bind a new thread to a folder through `orchestration.launchThread` and `/mcp`. Both
+admission guards (`directory::FOLDER_LAUNCH_OFF`) stay: an embedder that sets
+`folder_launch = false` still refuses new bindings with "Launching a thread in an existing folder
+is turned off on this server." Remote capability checks (2G-5) are unchanged. GPUI, iPhone,
+schema and Gateway code are unchanged.
+
+Proof (synthetic, no model): `engine_tests::folder_launch::the_default_config_launches_into_a_folder_and_refuses_a_missing_one`
+opens an engine from an untouched `EngineConfig::new`. The launch binds the folder and the
+provider runs there. A missing folder is refused with "does not exist", with no thread, run,
+session or folder made and no fallback to the project root. The engine and conn-mcp fixtures now
+set the switch explicitly, so every switch-off test still runs with the switch off. Left:
+the installed Mac and iPhone check (checkpoint 4) is in 2Z.
+
 ## Thread filings in the Orbit Hub (Phase 3H-5a, 2026-12-18)
 
 `conn_thread_organize`'s `file_project` and `unfile_project` now write the Hub's filing:
@@ -555,7 +572,7 @@ worktree or project root. `directory::refuse_bound` and `directory::unsupported`
 A malformed binding, or a folder that is gone or now resolves to another path, refuses the call
 with the folder's error: a defect in Files and `409` in definitions. Nothing falls back to a
 worktree or the project root. An archived legacy thread now also gets definitions from its
-projection, as Files already did. Launching in an existing folder stays off until 2G-8. Mac
+projection, as Files already did. Launching in an existing folder is on since 2G-8. Mac
 Commander Files relative links are in 2G-7 Part 2.
 
 Proof: `folder_binding_files_resolve_current_and_archived_threads` and
@@ -586,7 +603,7 @@ A malformed binding, or a folder that is gone, unreadable or now resolves to ano
 or `/`, and nothing recreates the folder.
 
 Station Files and HTTP definitions serve bound threads since 2G-7 Part 1 (see its section).
-Launching in an existing folder stays off until 2G-8. The Mac GPUI terminal target and the local
+Launching in an existing folder is on since 2G-8. The Mac GPUI terminal target and the local
 PTY fallback fix are in 2G-6 Part 2 (see the next section).
 
 Proof: `folder_binding_terminals_bind_to_thread_folder` (conn-server), and
@@ -649,9 +666,9 @@ thread or run. Each attempt asks again, so a retry after the peer was downgraded
 before it is sent. A launch without a folder is forwarded as before, without the question.
 
 This build advertises `existingFolderLaunch: true` from `orchestrator_capabilities`. The field is
-not in the catalog's `required` list. The engine switch `folder_launch` stays off, so this server
-still refuses a folder launch until 2G-8. That is also the answer when support changes between
-the question and the launch: the peer refuses. The path is never resolved or checked on the
+not in the catalog's `required` list. The engine switch `folder_launch` was off at this step and
+is on since 2G-8. A peer with the switch off refuses a folder launch. That is also the answer
+when support changes between the question and the launch: the peer refuses. The path is never resolved or checked on the
 sending side. The destination resolves and checks it on its own host, even when a folder here
 has the same path.
 
@@ -737,7 +754,7 @@ shared `ProviderSet`, so `conn-server`'s host needs no change, and the `conn-mcp
 `conn-server` fixtures compile unchanged. Their fake providers list nothing, so the check
 does nothing there. MCP's own checks in `tools/threads.rs` and `tools/manage.rs` still run
 first. They go in 2E-23. Claude moves here in 2E-21, ACP providers in 2E-22. The
-`folder_launch` switch stays off.
+`folder_launch` switch stayed off at this step; it is on since 2G-8.
 
 Proof (synthetic, no model): `engine_tests::codex_selection` (11 tests). They cover the six
 paths, explicit, omitted and object-form efforts, a custom instance ID, a capability change
@@ -782,7 +799,7 @@ the provider. Accepted receipts still replay after the listing changes. A fork a
 continuation reuse the source run's accepted selection, so the hook does not check them.
 MCP's own Claude checks still run first and go in 2E-23. MCP's `conn_thread_configure`
 does not check newer-CLI models, but the engine does. The `conn-mcp` fixtures give the engine
-no Claude listing, so their tests do not see this difference. `folder_launch` stays off.
+no Claude listing, so their tests do not see this difference. `folder_launch` stayed off at this step (on since 2G-8).
 
 Proof (synthetic, no model): `engine_tests::claude_selection` (10 tests). They cover the six
 paths, explicit and object-form efforts, a capped effort on the custom instance `claude-work`,
@@ -821,7 +838,7 @@ Behavior stays as before when the instance advertises no list: no `models`, an e
 entry whose status is not `ready` (Grok's fallback list from settings while its probe is
 pending or failed), a model with no option descriptors, or a select with no choices. An omitted
 model, an omitted option and a blank or `null` value pass. An accepted receipt replays after
-the listing changes. The `folder_launch` switch stays off. Claude (2E-21) and MCP's per-path
+the listing changes. The `folder_launch` switch stayed off at this step (on since 2G-8). Claude (2E-21) and MCP's per-path
 checks (2E-23) are untouched.
 
 Proof (synthetic, no model): `engine_tests::acp_selection` (11 tests), for both drivers. They
@@ -843,10 +860,10 @@ rejects the unknown option, so a new client cannot start a thread in the wrong p
 Only the launch input takes it (`OrchestrationV2ThreadLaunchInputWorkspaceStrategy`): commands,
 runs and scheduled tasks keep the shared strategy and refuse it, and `folderPath` beside any
 other strategy is refused.
-The engine switch `EngineConfig.folder_launch` guards every new directory-bound thread. It is off
-by default and the server leaves it off. Activation is 2G-8. While it is off, a launch or batch
-child that needs a folder is refused with "Launching a thread in an existing folder is turned off
-on this server." Saved bindings still resolve.
+The engine switch `EngineConfig.folder_launch` guards every new directory-bound thread. It is on
+by default since activation (2G-8), and the server uses the default. An embedder can set it to
+`false`. While it is off, a launch or batch child that needs a folder is refused with "Launching a
+thread in an existing folder is turned off on this server." Saved bindings still resolve.
 
 `directory::canonical_destination` checks the destination, with the same canonical form as 2G-2.
 The path must be absolute. Trailing separators are stripped. A symlink resolves to its target, and
@@ -906,7 +923,7 @@ the switch off, a folder beside `root` ignored). The passes are the root, worktr
 controls. The review-round-4 regressions fail in behavior on 8d440fc9 (with only the test pause
 point added): the pre-warmed session replacement, the overlapping launch, the child ownership
 check, and both retargeted subagent launches. `tools/check.sh` passes all steps, including
-`cargo deny` and instances-flow. Left: remote checks (2G-5), Mac Files (2G-7 Part 2) and activation (2G-8);
+`cargo deny` and instances-flow. Remote checks (2G-5), Mac Files (2G-7 Part 2) and activation (2G-8) have their own sections;
 2G-6 Parts 1 and 2 (Station and Mac terminals, panel tools, thread details) and 2G-7 Part 1
 (Station Files and definitions) are in their sections above. Checkpoints and
 cleanup are in the 2G-10 section below. Nothing proves the option on an installed server yet
@@ -941,8 +958,8 @@ that names another folder. Nothing is created, restored or owned, and nothing fa
 the project root. A bound folder takes no checkpoints yet. Station terminals and the panel path tools
 serve bound threads since 2G-6 Part 1, and Station Files (live and archived) and HTTP
 definitions since 2G-7 Part 1 (see their sections). `thread.create` with
-`folderPath` is still refused for clients. 2G-3 adds the launch option behind a switch that is
-off (see the section above). Proof:
+`folderPath` is still refused for clients. 2G-3 adds the launch option behind a switch, on by
+default since 2G-8 (see the sections above). Proof:
 `engine_tests::directory_binding` (fails on the base with the provider in the project root and
 the binding lost) and the `folder_binding_` tests in conn-server and conn-mcp. Mac terminals
 serve bound threads since 2G-6 Part 2. Left: Mac Files (2G-7 Part 2), checkpoints and cleanup
