@@ -109,14 +109,14 @@ cases:
       # Populate the server, then record its row count and content digest as the continuity baseline.
       - node_sh:
           on: app-dev
-          cmd: docker exec -i "${pg_container}" psql -U postgres -v ON_ERROR_STOP=1 -q
+          cmd: docker exec -i --user postgres "${pg_container}" psql -X -U postgres -v ON_ERROR_STOP=1 -q
           stdin: |
             CREATE TABLE proof_transfer (id integer PRIMARY KEY, payload text NOT NULL);
             INSERT INTO proof_transfer SELECT i, md5(i::text) FROM generate_series(1, 20000) AS i;
       - node_sh:
           on: app-dev
           cmd: >-
-            docker exec "${pg_container}" psql -U postgres -tAc
+            docker exec --user postgres "${pg_container}" psql -X -U postgres -tAc
             "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
           contains: ["20000:"]
           save_stdout: pg_digest
@@ -186,7 +186,7 @@ cases:
             set -e
             c=$(docker ps --filter status=running --format '{{.Names}}' | grep -x -- '.*-db-proof-xfer-pg')
             docker volume ls -q | grep -x -- '.*-proof-xfer-pg-data' >/dev/null
-            docker exec "$c" psql -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
+            docker exec --user postgres "$c" psql -X -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
           contains: ["${pg_digest}"]
       # Single owner on the nodes: app-dev keeps neither the container nor the data volume of the slug.
       - node_sh:
@@ -328,8 +328,8 @@ cases:
             printf '%s\n' \
               'CREATE TABLE proof_transfer (id integer PRIMARY KEY, payload text NOT NULL);' \
               'INSERT INTO proof_transfer SELECT i, md5(i::text) FROM generate_series(1, 5000) AS i;' |
-              docker exec -i "$c" psql -U postgres -v ON_ERROR_STOP=1 -q
-            docker exec "$c" psql -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
+              docker exec -i --user postgres "$c" psql -X -U postgres -v ON_ERROR_STOP=1 -q
+            docker exec --user postgres "$c" psql -X -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
           contains: ["5000:"]
           save_stdout: rb_digest
       - api:
@@ -378,7 +378,7 @@ cases:
               cmd: |
                 set -e
                 c=$(docker ps --filter status=running --format '{{.Names}}' | grep -x -- '.*-db-proof-xfer-rb')
-                docker exec "$c" psql -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
+                docker exec --user postgres "$c" psql -X -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
               contains: ["${rb_digest}"]
           # The destination keeps the volume it held before and runs nothing for the slug.
           - node_sh:
@@ -423,7 +423,7 @@ cases:
               cmd: |
                 set -e
                 c=$(docker ps --filter status=running --format '{{.Names}}' | grep -x -- '.*-db-proof-xfer-rb')
-                docker exec "$c" psql -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
+                docker exec --user postgres "$c" psql -X -U postgres -tAc "SELECT count(*) || ':' || md5(string_agg(id || '=' || payload, ',' ORDER BY id)) FROM proof_transfer"
               contains: ["${rb_digest}"]
           - node_sh:
               on: app-dev

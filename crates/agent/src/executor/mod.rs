@@ -166,7 +166,8 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             database::server_transfer_export(ctx, &req.params).map_err(ActionError::from)
         }
         action::DATABASE_SERVER_TRANSFER_IMPORT => {
-            database::server_transfer_import(ctx, &req.params).map_err(ActionError::from)
+            database::server_transfer_import(ctx, &req.params)
+                .map_err(database::transfer_import_error)
         }
         action::DATABASE_SERVER_TRANSFER_RETIRE => {
             database::server_transfer_retire(ctx, &req.params).map_err(ActionError::from)

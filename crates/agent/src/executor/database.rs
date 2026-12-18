@@ -6,6 +6,7 @@ use std::path::Path;
 
 use orbit_agent_database::{LanListener, Settings, import::ImportNode};
 use orbit_firewall::policy::LanDatabase;
+use orbit_proto::ActionError;
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
 
@@ -108,6 +109,27 @@ pub fn server_transfer_import(ctx: &Context, params: &Value) -> Result<Value, St
     )
 }
 
+/// The node refusals of `database_server.transfer_import` the Gateway and its clients branch on: a slug the node already
+/// holds, which the Gateway's rollback must leave alone, and an archive that is not the one sent.
+const TRANSFER_IMPORT_CODES: &[&str] = &[
+    "database.server_transfer_destination_exists",
+    "database.server_transfer_archive_mismatch",
+];
+
+/// Classifies a failed `database_server.transfer_import`: a message that starts with `<code>: ` for a code in
+/// [`TRANSFER_IMPORT_CODES`] carries that code, and any other failure stays `operation.failed`.
+pub fn transfer_import_error(message: String) -> ActionError {
+    let code = TRANSFER_IMPORT_CODES.iter().find(|code| {
+        message
+            .strip_prefix(**code)
+            .is_some_and(|rest| rest.starts_with(": "))
+    });
+    match code {
+        Some(code) => ActionError::from_parts(message, Some((*code).to_owned()), None),
+        None => ActionError::from(message),
+    }
+}
+
 pub fn server_transfer_retire(ctx: &Context, params: &Value) -> Result<Value, String> {
     orbit_agent_database::server_transfer_retire(&settings(ctx), params, |slug| {
         set_lan(ctx, slug, None).map(drop)
@@ -168,4 +190,37 @@ pub fn import(ctx: &Context, params: &Value) -> Result<Value, String> {
         },
         params,
     )
+}
+
+#[cfg(test)]
+mod transfer_import_error_tests {
+    use super::transfer_import_error;
+
+    #[test]
+    fn a_known_refusal_keeps_its_code_and_message() {
+        for code in [
+            "database.server_transfer_destination_exists",
+            "database.server_transfer_archive_mismatch",
+        ] {
+            let message =
+                format!("{code}: the node already holds orbit-db-main or orbit-main-data");
+            let error = transfer_import_error(message.clone());
+            assert_eq!(error.code(), code);
+            assert_eq!(error.message(), message);
+        }
+    }
+
+    #[test]
+    fn any_other_failure_stays_operation_failed() {
+        for message in [
+            "database.server_transfer_receive_failed: the download exceeded its deadline",
+            "database.server_transfer_destination_existsx: not the code",
+            "docker: volume create failed",
+        ] {
+            assert_eq!(
+                transfer_import_error(message.to_owned()).code(),
+                orbit_proto::ACTION_FAILED
+            );
+        }
+    }
 }
