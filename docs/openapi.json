@@ -5241,7 +5241,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `operation.target_busy`, `database.environment_conflict`, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`env.owner_unavailable`, `instance.lifecycle_busy`, `process.target_inactive` for a sleeping development Instance, `operation.target_busy`, `database.server_busy` while the server transfers, `database.environment_conflict`, `websocket.runtime_unavailable`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7482,6 +7482,75 @@
           },
           "409": {
             "description": "Conflict (`database.server_in_use`, `database.server_busy`, `database.node_role_missing`, `database.node_offline`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/database-servers/{database_server}/transfer": {
+      "post": {
+        "operationId": "database-server-transfer",
+        "summary": "Move a database server to another database node",
+        "tags": [
+          "Databases"
+        ],
+        "description": "Starts a `database_server.transfer` Operation: the source stops the server's container (the cold write boundary for PostgreSQL, MySQL, and Valkey) and exports its data volume, the destination imports the verified archive and starts the server, the server switches to the destination, every attached Instance's `.env` and container access point at the new address, and the source removes its stopped container and volume. A failure before the switch starts the server again on the source with no data lost. While the server is `transferring`, `instance:transfer` refuses every Instance attached to it with `409 database.server_busy`.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/DatabaseServerSlug"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "node"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "node": {
+                    "type": "string",
+                    "description": "The destination node's name: an online node with an active `database` role and a private IPv4 `host`, not the server's own."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Accepted. Returns the running `database_server.transfer` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict (`database.same_node`, `database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.server_port_in_use`, `instance.lifecycle_busy`, `operation.target_busy`, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -19048,7 +19117,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), the destination is not opted in to host Linux task Instances for a restricted task copy (`instance.no_eligible_task_node`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), the destination is not opted in to host Linux task Instances for a restricted task copy (`instance.no_eligible_task_node`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), an attached database server is transferring (`database.server_busy`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {

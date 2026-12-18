@@ -59,6 +59,19 @@ async fn start(
 ) -> ApiResult<Response> {
     let Json(body) = body?;
     let (plan, op) = transaction(async || {
+        // A server this Instance attaches is moving (`database:server:transfer`), which holds the Instance until its
+        // `.env` points at the new node.
+        let i = super::find(&id).await?;
+        if let Some(slug) = crate::db::databases::transferring_servers_of(i.id)
+            .await?
+            .into_iter()
+            .next()
+        {
+            return Err(ApiError::conflict(
+                "database.server_busy",
+                format!("database server {slug}, attached to the Instance, is transferring"),
+            ));
+        }
         let i = settled(&id, "instance.lifecycle_conflict").await?;
         if i.node == body.node {
             return Err(ApiError::conflict(

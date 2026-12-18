@@ -59,6 +59,9 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
             job.into()
         }
         kinds::MACOS_POLAR_RELEASE => return crate::gateway_release::polar::resume(state, op),
+        kinds::databases::SERVER_TRANSFER => {
+            orbit_gateway_databases::api::databases::transfer::resume(state, op)?.into()
+        }
         _ => return orbit_gateway_instances::operations::resumable(state, op).map(Resumed::from),
     })
 }

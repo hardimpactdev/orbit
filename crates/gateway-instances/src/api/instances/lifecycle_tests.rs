@@ -165,6 +165,69 @@ async fn transfer_admits_a_distinct_online_app_dev_node(app: Application) {
     super::tests::settle(&s, &res["data"]).await;
 }
 
+/// A database server the Instance attaches is moving (`database:server:transfer`): the Instance stays where it is until
+/// the server settles, also when the transfer no longer holds it.
+#[laravel::test(app = crate::app::testing)]
+async fn an_instance_with_a_transferring_server_does_not_transfer(app: Application) {
+    let s = state(&app).await;
+    dev_node("a", "10.9.0.5", true).await;
+    dev_node("b", "10.9.0.6", true).await;
+    let id = instance_on("a", "shop", "laravel-app", "active").await;
+    let now = Utc::now();
+    let server = db::databases::upsert_server("pg", "pgsql", "a", "18", 5432, now)
+        .await
+        .unwrap()
+        .unwrap();
+    db::databases::set_server_active(server, "10.9.0.5", None, now)
+        .await
+        .unwrap();
+    let database = db::databases::insert_database(
+        &db::databases::NewDatabase {
+            slug: "shop",
+            driver: "pgsql",
+            server_id: server,
+            database: "shop",
+            locale: None,
+            username: "shop",
+            password: "shop-secret",
+            acl_rules: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    db::databases::set_database_status(database, "active", now)
+        .await
+        .unwrap();
+    db::databases::set_target(id, "DB", database, now)
+        .await
+        .unwrap();
+    db::databases::begin_server_transfer(server, now)
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "b"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "database.server_busy");
+    // Nor does another Instance attach a database on the moving server: the move rebinds only those attached before.
+    let other = instance_on("a", "blog", "laravel-app", "active").await;
+    let (status, res) = call(
+        &s,
+        Method::PUT,
+        &format!("/api/v1/instances/{other}/database-connections/shop"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{res}");
+    assert_eq!(code(&res), "database.server_busy");
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn a_default_with_copies_does_not_transfer(app: Application) {
     let s = state(&app).await;

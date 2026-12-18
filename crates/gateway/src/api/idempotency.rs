@@ -410,6 +410,11 @@ pub(crate) const ENDPOINTS: &[Endpoint] = &[
         "/api/v1/database-servers/{}",
         "database_server.destroy",
     ),
+    endpoint(
+        "POST",
+        "/api/v1/database-servers/{}/transfer",
+        "database_server.transfer",
+    ),
     endpoint("POST", "/api/v1/database-connections", "database.create"),
     secret_endpoint(
         "POST",

@@ -1,0 +1,77 @@
+# Swamp proof cases for the `database` family: `database:server:transfer`.
+# POST /api/v1/database-servers/{slug}/transfer moves one database server, cold, with its data volume, to another
+# database node, rebinds every attached Instance, and retires the source.
+command: database:server:transfer
+chart: database/server-transfer
+target: app-dev
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: unknown-server-and-bad-body-refused
+    batch: standing-fixture
+    covers: [refused, not-found, validation]
+    summary: Transferring an unknown server returns 404 not_found; a missing or unknown destination node returns 422 validation.failed. No Operation starts.
+    act:
+      - api:
+          method: POST
+          path: database-servers/no-such-server/transfer
+          body: {node: app-prod}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: POST
+          path: database-servers/app-dev-pg/transfer
+          body: {}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: POST
+          path: database-servers/app-dev-pg/transfer
+          body: {node: no-such-node}
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: same-node-and-non-database-destination-refused
+    batch: standing-fixture
+    covers: [refused, conflict]
+    summary: Transferring a server to its own node returns 409 database.same_node; to app-prod (no database role) returns 409 database.node_role_missing. The server stays active where it is.
+    act:
+      - api:
+          method: POST
+          path: database-servers/app-dev-pg/transfer
+          body: {node: app-dev}
+          expect: {status: 409, code: database.same_node, request: none}
+      - api:
+          method: POST
+          path: database-servers/app-dev-pg/transfer
+          body: {node: app-prod}
+          expect: {status: 409, code: database.node_role_missing, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: database-servers/app-dev-pg
+          expect:
+            status: 200
+            json:
+              - {path: data.node, equals: app-dev}
+              - {path: data.status, equals: active}
+
+  - id: transfer-between-two-database-nodes
+    batch: service-fleet
+    pending: "the fan-out clone has a single database node; an end-to-end transfer needs a second online node with an active database role"
+    exclusive: true
+    covers: [main, succeeded]
+    summary: Transferring a populated server to a second database node keeps its data, points attached Instances at the new address, and removes the source container and volume.
+    act:
+      - api:
+          method: POST
+          path: database-servers/app-dev-pg/transfer
+          body: {node: database-2}
+          expect: {status: 202}
+    expect:
+      - api:
+          method: GET
+          path: database-servers/app-dev-pg
+          expect: {status: 200}
