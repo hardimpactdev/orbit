@@ -1,0 +1,40 @@
+# Managed by Orbit. The dns role's handover rewrites this file.
+# The fleet's private DNS on the dns role owner: answers the zone in {{zone}} (the agent's vpn/dns.json, which
+# vpn.converge writes) and forwards every other name to the hub's upstream resolvers. It reads the file again when it
+# changes, so no query and no zone reload needs orbit-agent, NATS or the Gateway: the unit has no dependency on any of
+# them and keeps serving while they are down, and boots on its own.
+#
+# The sockets are the process's own (no socket unit), bound with SO_REUSEADDR and IP_FREEBIND and never SO_REUSEPORT:
+# a second server can never share port 53 with it and split the queries.
+[Unit]
+Description=Orbit private DNS ({{prefix}})
+After=network-online.target
+Wants=network-online.target
+# A zone the server could not bind yet (a late WireGuard address binds with IP_FREEBIND) is retried by restarts, and no
+# start limit ever stops those restarts.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart={{binary}} --zone {{zone}}
+Restart=always
+RestartSec=1
+# Root owns the agent's state folder; the bounding set leaves the server only the right to bind port 53.
+User=root
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+[Install]
+WantedBy=multi-user.target
