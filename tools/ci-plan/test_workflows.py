@@ -437,7 +437,10 @@ class WorkflowTests(unittest.TestCase):
     def test_main_deploy_ready_results(self):
         job = self.jobs["main-deploy-ready"]
         self.assertEqual(set(job["needs"]), {"required", "verdict", "publish"})
-        step, = job["steps"]
+        step, checkout, assets = job["steps"]
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertEqual(checkout["with"], {"fetch-depth": 200, "persist-credentials": False})
+        self.assertEqual(assets["run"], "python3 tools/main_deploy_ready.py")
         for results in product(("success", "failure", "cancelled", "skipped"), repeat=3):
             with self.subTest(results=results):
                 required, verdict, publish = results
@@ -449,7 +452,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(run.returncode == 0, ready, run.stderr)
 
     def test_main_deploy_ready_is_downstream_only(self):
-        self.assertEqual(self.jobs["main-deploy-ready"]["permissions"], {})
+        self.assertEqual(self.jobs["main-deploy-ready"]["permissions"],
+                         {"contents": "read", "actions": "read"})
         graph = TopologicalSorter()
         for name, job in self.jobs.items():
             needs = job.get("needs", [])
