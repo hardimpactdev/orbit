@@ -426,6 +426,53 @@ fn refuse_sources(ranges: Vec<String>, status_code: Option<u16>) -> Route {
     }
 }
 
+/// The direct clients admitted to private `site`, or `None` when no Cluster names a direct-client policy for its exact
+/// domain. Only this site's own entries count, never another site's. Any empty or invalid entry admits nobody.
+fn direct_clients(state: &State, site: &Site) -> Option<Vec<String>> {
+    let policies: Vec<_> = state
+        .clusters
+        .values()
+        .flat_map(|cluster| &cluster.direct_clients)
+        .filter(|policy| policy.domain == site.domain)
+        .collect();
+    if policies.is_empty() {
+        return None;
+    }
+    let mut admitted = Vec::new();
+    for policy in policies {
+        let ranges = policy.admitted();
+        if ranges.is_empty() {
+            return Some(Vec::new());
+        }
+        for range in ranges {
+            if !admitted.contains(&range) {
+                admitted.push(range);
+            }
+        }
+    }
+    Some(admitted)
+}
+
+/// Refuses every connection whose own address, never a forwarded one, is outside `ranges`, with a marked 403.
+fn refuse_direct(ranges: Vec<String>) -> Route {
+    use orbit_proto::cluster::{DIRECT_ACCESS_DENIED, DIRECT_ACCESS_HEADER};
+    let mut route = refuse_sources(ranges, Some(403));
+    route.handle = vec![Handler::StaticResponse {
+        status_code: Some(403),
+        abort: false,
+        headers: BTreeMap::from([
+            (
+                DIRECT_ACCESS_HEADER.into(),
+                vec![DIRECT_ACCESS_DENIED.into()],
+            ),
+            ("Cache-Control".into(), vec!["no-store".into()]),
+        ]),
+        body: None,
+    }];
+    route.terminal = true;
+    route
+}
+
 /// The top-level routes of site `id` in `config`, by `@id`: the HTTPS route, its loopback HTTP twin,
 /// and its edge-cache origin twin when present.
 pub fn site_objects(config: &Config, id: i64) -> Vec<(String, Route)> {
@@ -549,7 +596,17 @@ fn site_routes(base: &Base, state: &State, site: &Site) -> Vec<Route> {
         } else {
             Vec::new()
         };
-        if !sources.is_empty() {
+        if let Some(direct) = direct_clients(state, site) {
+            // Router-only proxy trust stays with `member_sources`: direct clients only pass this matcher on their own
+            // connection address and never in `trusted_proxies`.
+            for client in direct {
+                if !sources.contains(&client) {
+                    sources.push(client);
+                }
+            }
+            sources.extend(["127.0.0.0/8".into(), "::1".into()]);
+            routes.push(refuse_direct(sources));
+        } else if !sources.is_empty() {
             // The release switch probes the same HTTPS site from its own node.
             sources.extend(["127.0.0.0/8".into(), "::1".into()]);
             routes.push(refuse_sources(sources, Some(421)));
