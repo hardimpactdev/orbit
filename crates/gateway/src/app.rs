@@ -941,6 +941,8 @@ mod tests {
             "DROP TABLE pull_requests".to_owned(),
             "DROP TABLE pr_sources".to_owned(),
             "ALTER TABLE projects DROP COLUMN pr_actor".to_owned(),
+            "ALTER TABLE projects DROP COLUMN icon_revision".to_owned(),
+            "ALTER TABLE projects DROP COLUMN icon".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_route_id".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_configured_at".to_owned(),
