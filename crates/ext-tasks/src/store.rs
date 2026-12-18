@@ -84,8 +84,8 @@ pub(crate) struct Row {
     pub admission_refusal: Option<String>,
     /// When `task:archive` deleted the task's temporary conversation history. Orbit never sets it by itself.
     pub archived_at: Option<DateTime<Utc>>,
-    /// Post-merge deployment verification (`crate::merged`).
-    pub deploy: Deploy,
+    /// Post-merge deployment verification (`crate::merged`), boxed so a task row stays small.
+    pub deploy: Box<Deploy>,
 }
 
 /// What became of a merged task's commit in its Project's live release (`crate::merged`).
@@ -145,13 +145,13 @@ fn row(r: &SqlRow) -> Result<Row> {
         merged_at: opt_time(r, 21)?,
         admission_refusal: r.try_get(22)?,
         archived_at: opt_time(r, 23)?,
-        deploy: Deploy {
+        deploy: Box::new(Deploy {
             merge_commit_sha: r.try_get(24)?,
             deployed_at: opt_time(r, 25)?,
             commit: r.try_get(26)?,
             release_id: r.try_get(27)?,
             outcome: r.try_get(28)?,
-        },
+        }),
     })
 }
 

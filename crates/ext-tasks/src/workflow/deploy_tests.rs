@@ -105,7 +105,7 @@ async fn merged_task(merge_commit_sha: Option<&str>) -> i64 {
 }
 
 async fn deploy_state(task: i64) -> tasks_store::Deploy {
-    tasks::find(task).await.unwrap().deploy
+    *tasks::find(task).await.unwrap().deploy
 }
 
 async fn settle(host: &Arc<dyn Host>, event: &DeploymentSettled) {
