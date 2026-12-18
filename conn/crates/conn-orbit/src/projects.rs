@@ -348,6 +348,454 @@ fn decode_project(value: &Value) -> Option<OrbitProject> {
     })
 }
 
+/// The Gateway path of the bulk Project, icon and filing snapshot (`project:sync`).
+pub const PROJECT_SYNC_PATH: &str = "/project-sync";
+
+/// A Project's shared icon, exactly as `project:update` writes it and `project:sync` returns it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum OrbitProjectIcon {
+    /// A Lucide icon name, such as `rocket`, in one of the Project icon colors.
+    Lucide {
+        name: String,
+        color: ProjectIconColor,
+    },
+    /// A single emoji.
+    Emoji { emoji: String },
+    /// One or two characters in one of the Project icon colors.
+    Monogram {
+        text: String,
+        color: ProjectIconColor,
+    },
+}
+
+pub use conn_gateway_api::types::ProjectIconColor;
+
+/// A Project in a [`ProjectSyncSnapshot`]: its identity, and its icon with the revision an icon
+/// write names as `expected_icon_revision`. `icon` is `None` when the Project has no icon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSyncProject {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    #[serde(deserialize_with = "required_nullable")]
+    pub icon: Option<OrbitProjectIcon>,
+    pub icon_revision: i64,
+}
+
+/// A General thread filed into a Project. `updated_at` moves on with every file or move.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSyncFiling {
+    pub environment_id: String,
+    pub thread_id: String,
+    pub project_id: i64,
+    pub updated_at: String,
+}
+
+/// The row caps the Gateway read the snapshot under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSyncLimits {
+    pub projects: usize,
+    pub filings: usize,
+}
+
+/// One authoritative `GET /api/v1/project-sync` snapshot, validated as a whole.
+///
+/// `environments` lists every Conn environment whose filings the snapshot holds in full: a thread
+/// in a listed environment without a filing is unfiled. An unlisted environment says nothing about
+/// its threads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectSyncSnapshot {
+    pub environments: Vec<String>,
+    pub projects: Vec<ProjectSyncProject>,
+    pub filings: Vec<ProjectSyncFiling>,
+    pub limits: ProjectSyncLimits,
+}
+
+/// Where a General thread is filed according to a [`ProjectSyncSnapshot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadFiling {
+    /// Filed into the Project with this id.
+    Filed(i64),
+    /// The thread's environment is listed and holds no filing for it.
+    Unfiled,
+    /// The snapshot does not cover the thread's environment.
+    Unknown,
+}
+
+impl ProjectSyncSnapshot {
+    /// Where `thread_id` in `environment_id` is filed.
+    #[must_use]
+    pub fn filing_of(&self, environment_id: &str, thread_id: &str) -> ThreadFiling {
+        if !self.environments.iter().any(|env| env == environment_id) {
+            return ThreadFiling::Unknown;
+        }
+        self.filings
+            .iter()
+            .find(|f| f.environment_id == environment_id && f.thread_id == thread_id)
+            .map_or(ThreadFiling::Unfiled, |f| ThreadFiling::Filed(f.project_id))
+    }
+
+    /// The Project with `id`.
+    #[must_use]
+    pub fn project(&self, id: i64) -> Option<&ProjectSyncProject> {
+        self.projects.iter().find(|p| p.id == id)
+    }
+}
+
+/// Why a `project:sync` response was refused whole.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProjectSyncInvalid {
+    #[error("the response is not a project:sync snapshot: {0}")]
+    Shape(String),
+    #[error("{0} is empty")]
+    Empty(&'static str),
+    #[error("{0} {1} appears twice")]
+    Duplicate(&'static str, String),
+    #[error("{0} must be positive, got {1}")]
+    NotPositive(&'static str, i64),
+    #[error(
+        "filing {environment_id}/{thread_id} names Project {project_id}, which is not in the snapshot"
+    )]
+    UnknownProject {
+        environment_id: String,
+        thread_id: String,
+        project_id: i64,
+    },
+    #[error("filing {environment_id}/{thread_id} is in an environment the snapshot does not list")]
+    UnlistedEnvironment {
+        environment_id: String,
+        thread_id: String,
+    },
+    #[error("the snapshot holds {count} {kind}, over its cap of {limit}")]
+    OverLimit {
+        kind: &'static str,
+        count: usize,
+        limit: usize,
+    },
+}
+
+fn required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
+/// Decodes and validates a whole `project:sync` envelope (`{ "data": { ... } }`).
+///
+/// Every field is required (an icon is an explicit `null` when cleared), ids are positive,
+/// projects, environments and `(environment, thread)` filings are unique, every filing names a
+/// listed environment and a Project in the same snapshot, and no list exceeds its cap. Any
+/// violation refuses the whole snapshot, so a partial one is never applied.
+///
+/// # Errors
+/// Returns the first [`ProjectSyncInvalid`] found.
+pub fn decode_project_sync(json: &Value) -> Result<ProjectSyncSnapshot, ProjectSyncInvalid> {
+    let data = json
+        .get("data")
+        .ok_or_else(|| ProjectSyncInvalid::Shape("missing data".to_owned()))?;
+    let snapshot: ProjectSyncSnapshot = serde_path_to_error::deserialize(data)
+        .map_err(|e| ProjectSyncInvalid::Shape(e.to_string()))?;
+    validate_project_sync(&snapshot)?;
+    Ok(snapshot)
+}
+
+fn validate_project_sync(snapshot: &ProjectSyncSnapshot) -> Result<(), ProjectSyncInvalid> {
+    use std::collections::HashSet;
+    let ProjectSyncLimits {
+        projects: max_projects,
+        filings: max_filings,
+    } = snapshot.limits;
+    if snapshot.projects.len() > max_projects {
+        return Err(ProjectSyncInvalid::OverLimit {
+            kind: "projects",
+            count: snapshot.projects.len(),
+            limit: max_projects,
+        });
+    }
+    if snapshot.filings.len() > max_filings {
+        return Err(ProjectSyncInvalid::OverLimit {
+            kind: "filings",
+            count: snapshot.filings.len(),
+            limit: max_filings,
+        });
+    }
+    let mut environments = HashSet::with_capacity(snapshot.environments.len());
+    for env in &snapshot.environments {
+        if env.trim().is_empty() {
+            return Err(ProjectSyncInvalid::Empty("environment id"));
+        }
+        if !environments.insert(env.as_str()) {
+            return Err(ProjectSyncInvalid::Duplicate("environment", env.clone()));
+        }
+    }
+    let mut projects = HashSet::with_capacity(snapshot.projects.len());
+    for project in &snapshot.projects {
+        if project.id <= 0 {
+            return Err(ProjectSyncInvalid::NotPositive("project id", project.id));
+        }
+        if project.icon_revision < 0 {
+            return Err(ProjectSyncInvalid::Shape(format!(
+                "project {} has a negative icon_revision",
+                project.id
+            )));
+        }
+        if project.slug.trim().is_empty() {
+            return Err(ProjectSyncInvalid::Empty("project slug"));
+        }
+        if !projects.insert(project.id) {
+            return Err(ProjectSyncInvalid::Duplicate(
+                "project",
+                project.id.to_string(),
+            ));
+        }
+    }
+    let mut threads = HashSet::with_capacity(snapshot.filings.len());
+    for filing in &snapshot.filings {
+        if filing.thread_id.trim().is_empty() {
+            return Err(ProjectSyncInvalid::Empty("thread id"));
+        }
+        if filing.updated_at.trim().is_empty() {
+            return Err(ProjectSyncInvalid::Empty("filing updated_at"));
+        }
+        if !environments.contains(filing.environment_id.as_str()) {
+            return Err(ProjectSyncInvalid::UnlistedEnvironment {
+                environment_id: filing.environment_id.clone(),
+                thread_id: filing.thread_id.clone(),
+            });
+        }
+        if !projects.contains(&filing.project_id) {
+            return Err(ProjectSyncInvalid::UnknownProject {
+                environment_id: filing.environment_id.clone(),
+                thread_id: filing.thread_id.clone(),
+                project_id: filing.project_id,
+            });
+        }
+        if !threads.insert((filing.environment_id.as_str(), filing.thread_id.as_str())) {
+            return Err(ProjectSyncInvalid::Duplicate(
+                "filing",
+                format!("{}/{}", filing.environment_id, filing.thread_id),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A General thread, by environment and thread id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SyncedThread {
+    pub environment_id: String,
+    pub thread_id: String,
+}
+
+/// A thread whose filing moved from one Project to another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadReassignment {
+    pub thread: SyncedThread,
+    pub from_project_id: i64,
+    pub to_project_id: i64,
+}
+
+/// A Project whose icon changed; `icon` is `None` when it was cleared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectIconChange {
+    pub project_id: i64,
+    pub icon: Option<OrbitProjectIcon>,
+    pub icon_revision: i64,
+}
+
+/// What a new snapshot changed against the last applied one.
+///
+/// Unfilings are reported only for environments both snapshots list; a thread in an environment
+/// the new snapshot no longer lists is neither filed nor unfiled by it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectSyncChanges {
+    /// Threads filed into a Project that were not filed before, with the Project id.
+    pub filed: Vec<(SyncedThread, i64)>,
+    pub reassigned: Vec<ThreadReassignment>,
+    pub unfiled: Vec<SyncedThread>,
+    pub icons: Vec<ProjectIconChange>,
+    /// Projects in the new snapshot that the last one did not hold.
+    pub added_projects: Vec<i64>,
+    /// Projects the last snapshot held and the new one does not.
+    pub removed_projects: Vec<i64>,
+}
+
+impl ProjectSyncChanges {
+    /// True when the new snapshot changed nothing a client shows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.filed.is_empty()
+            && self.reassigned.is_empty()
+            && self.unfiled.is_empty()
+            && self.icons.is_empty()
+            && self.added_projects.is_empty()
+            && self.removed_projects.is_empty()
+    }
+}
+
+/// Compares `next` with the last applied snapshot (`None` on the first sync, when every filing and
+/// set icon counts as new).
+#[must_use]
+pub fn reconcile_project_sync(
+    previous: Option<&ProjectSyncSnapshot>,
+    next: &ProjectSyncSnapshot,
+) -> ProjectSyncChanges {
+    use std::collections::{BTreeMap, BTreeSet};
+    let filings = |s: &ProjectSyncSnapshot| -> BTreeMap<SyncedThread, i64> {
+        s.filings
+            .iter()
+            .map(|f| {
+                (
+                    SyncedThread {
+                        environment_id: f.environment_id.clone(),
+                        thread_id: f.thread_id.clone(),
+                    },
+                    f.project_id,
+                )
+            })
+            .collect()
+    };
+    let projects = |s: &ProjectSyncSnapshot| -> BTreeMap<i64, ProjectSyncProject> {
+        s.projects.iter().map(|p| (p.id, p.clone())).collect()
+    };
+    let empty = ProjectSyncSnapshot {
+        environments: Vec::new(),
+        projects: Vec::new(),
+        filings: Vec::new(),
+        limits: next.limits,
+    };
+    let previous = previous.unwrap_or(&empty);
+    let (before, after) = (filings(previous), filings(next));
+    let (old_projects, new_projects) = (projects(previous), projects(next));
+    let listed: BTreeSet<&str> = next.environments.iter().map(String::as_str).collect();
+    let was_listed: BTreeSet<&str> = previous.environments.iter().map(String::as_str).collect();
+
+    let mut changes = ProjectSyncChanges::default();
+    for (thread, &project_id) in &after {
+        match before.get(thread) {
+            None => changes.filed.push((thread.clone(), project_id)),
+            Some(&from) if from != project_id => changes.reassigned.push(ThreadReassignment {
+                thread: thread.clone(),
+                from_project_id: from,
+                to_project_id: project_id,
+            }),
+            Some(_) => {}
+        }
+    }
+    for thread in before.keys() {
+        let env = thread.environment_id.as_str();
+        if !after.contains_key(thread) && listed.contains(env) && was_listed.contains(env) {
+            changes.unfiled.push(thread.clone());
+        }
+    }
+    for (id, project) in &new_projects {
+        match old_projects.get(id) {
+            None => {
+                changes.added_projects.push(*id);
+                if project.icon.is_some() {
+                    changes.icons.push(icon_change(project));
+                }
+            }
+            Some(old) if old.icon != project.icon || old.icon_revision != project.icon_revision => {
+                changes.icons.push(icon_change(project));
+            }
+            Some(_) => {}
+        }
+    }
+    changes.removed_projects = old_projects
+        .keys()
+        .filter(|id| !new_projects.contains_key(id))
+        .copied()
+        .collect();
+    changes
+}
+
+fn icon_change(project: &ProjectSyncProject) -> ProjectIconChange {
+    ProjectIconChange {
+        project_id: project.id,
+        icon: project.icon.clone(),
+        icon_revision: project.icon_revision,
+    }
+}
+
+/// The result of one applied [`OrbitProjectSync::sync`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectSyncOutcome {
+    pub snapshot: Arc<ProjectSyncSnapshot>,
+    pub changes: ProjectSyncChanges,
+}
+
+/// Bulk Project, icon and filing sync over `GET /api/v1/project-sync`.
+///
+/// Each [`Self::sync`] sends exactly one request, never one per thread or Project, and follows no
+/// cursor. It applies a snapshot only once the whole response validated; on a transport, Gateway
+/// or decode error it keeps the last valid snapshot.
+#[derive(Clone)]
+pub struct OrbitProjectSync {
+    transport: Arc<dyn GatewayTransport>,
+    /// One sync at a time, so an older response never replaces a newer snapshot.
+    in_flight: Arc<tokio::sync::Mutex<()>>,
+    last: Arc<std::sync::Mutex<Option<Arc<ProjectSyncSnapshot>>>>,
+}
+
+impl std::fmt::Debug for OrbitProjectSync {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OrbitProjectSync").finish_non_exhaustive()
+    }
+}
+
+impl OrbitProjectSync {
+    /// Builds a sync reader over `transport`, with no snapshot yet.
+    #[must_use]
+    pub fn new(transport: Arc<dyn GatewayTransport>) -> Self {
+        Self {
+            transport,
+            in_flight: Arc::default(),
+            last: Arc::default(),
+        }
+    }
+
+    /// The last snapshot applied, if any.
+    #[must_use]
+    pub fn last_snapshot(&self) -> Option<Arc<ProjectSyncSnapshot>> {
+        self.last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Reads one snapshot, validates it whole, applies it and reports what changed.
+    ///
+    /// # Errors
+    /// Returns [`ProfileError::Unreachable`] on transport failures, [`ProfileError::Gateway`] on a
+    /// non-2xx status (such as `422 project_sync.too_large`), or [`ProfileError::InvalidResponse`]
+    /// when the response is not a valid snapshot. The last snapshot stays applied in every case.
+    pub async fn sync(&self) -> ProfileResult<ProjectSyncOutcome> {
+        let _in_flight = self.in_flight.lock().await;
+        let response = self
+            .transport
+            .send(GatewayRequest::get("/project-sync").at_root())
+            .await
+            .map_err(|error| ProfileError::Unreachable(error.to_string()))?;
+        let envelope = super::thread_start::parse_response_envelope(PROJECT_SYNC_PATH, response)?;
+        let snapshot = Arc::new(decode_project_sync(&envelope).map_err(|_| {
+            ProfileError::InvalidResponse {
+                path: PROJECT_SYNC_PATH.to_owned(),
+            }
+        })?);
+        let mut last = self
+            .last
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changes = reconcile_project_sync(last.as_deref(), &snapshot);
+        *last = Some(Arc::clone(&snapshot));
+        Ok(ProjectSyncOutcome { snapshot, changes })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
@@ -690,5 +1138,289 @@ mod tests {
         assert_eq!(instances[1].url, "https://alpha-fix.orbit-panel.test");
         assert_eq!(instances[2].name, "zeta-feature");
         assert_eq!(instances[2].url, "https://zeta-feature.orbit-panel.test");
+    }
+
+    fn sync_body(projects: Value, filings: Value) -> Value {
+        json!({
+            "data": {
+                "environments": ["env-a", "env-b"],
+                "projects": projects,
+                "filings": filings,
+                "limits": { "projects": 5000, "filings": 50000 }
+            }
+        })
+    }
+
+    fn base_sync() -> Value {
+        sync_body(
+            json!([
+                { "id": 1, "slug": "acme", "name": "Acme",
+                  "icon": { "kind": "lucide", "name": "rocket", "color": "sky" }, "icon_revision": 1 },
+                { "id": 2, "slug": "orbit", "name": "Orbit", "icon": null, "icon_revision": 0 }
+            ]),
+            json!([
+                { "environment_id": "env-a", "thread_id": "t1", "project_id": 1,
+                  "updated_at": "2026-01-01T00:00:00Z" },
+                { "environment_id": "env-a", "thread_id": "t2", "project_id": 1,
+                  "updated_at": "2026-01-01T00:00:00Z" },
+                { "environment_id": "env-b", "thread_id": "t3", "project_id": 2,
+                  "updated_at": "2026-01-01T00:00:00Z" }
+            ]),
+        )
+    }
+
+    /// A mock that answers each request with the next queued reply and counts the requests.
+    fn queued(
+        replies: Vec<Result<GatewayResponse, GatewayError>>,
+    ) -> (Arc<MockGateway>, Arc<Mutex<Vec<GatewayRequest>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        let mut replies = replies.into_iter();
+        let transport = MockGateway::new(move |req| {
+            log.lock().expect("log").push(req);
+            replies.next().expect("an unexpected extra request")
+        });
+        (transport, seen)
+    }
+
+    fn ok(body: &Value) -> Result<GatewayResponse, GatewayError> {
+        Ok(GatewayResponse {
+            status: 200,
+            body: body.to_string(),
+        })
+    }
+
+    #[test]
+    fn decodes_a_project_sync_snapshot_with_exact_icons() {
+        let snapshot = decode_project_sync(&base_sync()).expect("valid snapshot");
+        assert_eq!(snapshot.environments, ["env-a", "env-b"]);
+        assert_eq!(
+            snapshot.project(1).and_then(|p| p.icon.clone()),
+            Some(OrbitProjectIcon::Lucide {
+                name: "rocket".to_owned(),
+                color: ProjectIconColor::Sky,
+            })
+        );
+        assert_eq!(snapshot.project(2).map(|p| p.icon.clone()), Some(None));
+        assert_eq!(snapshot.filing_of("env-a", "t1"), ThreadFiling::Filed(1));
+        assert_eq!(snapshot.filing_of("env-a", "t9"), ThreadFiling::Unfiled);
+        assert_eq!(snapshot.filing_of("env-z", "t1"), ThreadFiling::Unknown);
+        assert_eq!(
+            snapshot.limits,
+            ProjectSyncLimits {
+                projects: 5000,
+                filings: 50000
+            }
+        );
+
+        let emoji: OrbitProjectIcon =
+            serde_json::from_value(json!({ "kind": "emoji", "emoji": "🚀" })).expect("emoji");
+        assert_eq!(
+            emoji,
+            OrbitProjectIcon::Emoji {
+                emoji: "🚀".to_owned()
+            }
+        );
+        let monogram = OrbitProjectIcon::Monogram {
+            text: "AC".to_owned(),
+            color: ProjectIconColor::Rose,
+        };
+        assert_eq!(
+            serde_json::to_value(&monogram).expect("serialize"),
+            json!({ "kind": "monogram", "text": "AC", "color": "rose" })
+        );
+    }
+
+    #[test]
+    fn refuses_a_project_sync_snapshot_that_is_not_whole() {
+        let mut cases: Vec<(&str, Value)> = Vec::new();
+        let mut missing_icon = base_sync();
+        missing_icon["data"]["projects"][1]
+            .as_object_mut()
+            .expect("project")
+            .remove("icon");
+        cases.push(("missing icon key", missing_icon));
+        let mut favicon = base_sync();
+        favicon["data"]["projects"][0]["icon"] = json!({ "kind": "favicon", "path": "/x.ico" });
+        cases.push(("unknown icon kind", favicon));
+        let mut bad_color = base_sync();
+        bad_color["data"]["projects"][0]["icon"]["color"] = json!("chartreuse");
+        cases.push(("unknown icon color", bad_color));
+        let mut extra = base_sync();
+        extra["data"]["projects"][0]["icon"]["extra"] = json!(1);
+        cases.push(("extra icon field", extra));
+        let mut orphan = base_sync();
+        orphan["data"]["filings"][0]["project_id"] = json!(99);
+        cases.push(("filing names a missing project", orphan));
+        let mut unlisted = base_sync();
+        unlisted["data"]["filings"][0]["environment_id"] = json!("env-z");
+        cases.push(("filing in an unlisted environment", unlisted));
+        let mut dup_filing = base_sync();
+        dup_filing["data"]["filings"][1]["thread_id"] = json!("t1");
+        cases.push(("duplicate filing", dup_filing));
+        let mut dup_project = base_sync();
+        dup_project["data"]["projects"][1]["id"] = json!(1);
+        cases.push(("duplicate project", dup_project));
+        let mut over = base_sync();
+        over["data"]["limits"]["filings"] = json!(2);
+        cases.push(("over the filing cap", over));
+        let mut no_limits = base_sync();
+        no_limits["data"]
+            .as_object_mut()
+            .expect("data")
+            .remove("limits");
+        cases.push(("missing limits", no_limits));
+        let mut no_filings = base_sync();
+        no_filings["data"]
+            .as_object_mut()
+            .expect("data")
+            .remove("filings");
+        cases.push(("missing filings", no_filings));
+        cases.push(("missing data", json!({ "projects": [] })));
+        let mut zero = base_sync();
+        zero["data"]["projects"][1]["id"] = json!(0);
+        zero["data"]["filings"][2]["project_id"] = json!(0);
+        cases.push(("non-positive project id", zero));
+        for (name, body) in cases {
+            assert!(decode_project_sync(&body).is_err(), "{name} was accepted");
+        }
+    }
+
+    #[test]
+    fn reconciles_filings_reassignments_unfilings_and_icons() {
+        let before = decode_project_sync(&base_sync()).expect("before");
+        let first = reconcile_project_sync(None, &before);
+        assert_eq!(first.filed.len(), 3);
+        assert_eq!(first.added_projects, [1, 2]);
+        assert_eq!(first.icons.len(), 1, "only the set icon is new");
+
+        let after = decode_project_sync(&json!({
+            "data": {
+                "environments": ["env-a"],
+                "projects": [
+                    { "id": 1, "slug": "acme", "name": "Acme", "icon": null, "icon_revision": 2 },
+                    { "id": 2, "slug": "orbit", "name": "Orbit", "icon": null, "icon_revision": 0 },
+                    { "id": 3, "slug": "new", "name": "New",
+                      "icon": { "kind": "emoji", "emoji": "✨" }, "icon_revision": 1 }
+                ],
+                "filings": [
+                    { "environment_id": "env-a", "thread_id": "t1", "project_id": 2,
+                      "updated_at": "2026-01-02T00:00:00Z" },
+                    { "environment_id": "env-a", "thread_id": "t4", "project_id": 3,
+                      "updated_at": "2026-01-02T00:00:00Z" }
+                ],
+                "limits": { "projects": 5000, "filings": 50000 }
+            }
+        }))
+        .expect("after");
+        let changes = reconcile_project_sync(Some(&before), &after);
+        let thread = |env: &str, id: &str| SyncedThread {
+            environment_id: env.to_owned(),
+            thread_id: id.to_owned(),
+        };
+        assert_eq!(changes.filed, [(thread("env-a", "t4"), 3)]);
+        assert_eq!(
+            changes.reassigned,
+            [ThreadReassignment {
+                thread: thread("env-a", "t1"),
+                from_project_id: 1,
+                to_project_id: 2,
+            }]
+        );
+        // t2 is unfiled; t3's environment env-b is no longer listed, so it says nothing.
+        assert_eq!(changes.unfiled, [thread("env-a", "t2")]);
+        assert_eq!(
+            changes.icons,
+            [
+                ProjectIconChange {
+                    project_id: 1,
+                    icon: None,
+                    icon_revision: 2,
+                },
+                ProjectIconChange {
+                    project_id: 3,
+                    icon: Some(OrbitProjectIcon::Emoji {
+                        emoji: "✨".to_owned()
+                    }),
+                    icon_revision: 1,
+                },
+            ]
+        );
+        assert_eq!(changes.added_projects, [3]);
+        assert!(changes.removed_projects.is_empty());
+        assert!(reconcile_project_sync(Some(&after), &after).is_empty());
+    }
+
+    #[tokio::test]
+    async fn project_sync_sends_one_request_and_keeps_the_last_valid_snapshot() {
+        let mut invalid = base_sync();
+        invalid["data"]["filings"][0]["project_id"] = json!(99);
+        let mut moved = base_sync();
+        moved["data"]["filings"][0]["project_id"] = json!(2);
+        let (transport, seen) = queued(vec![
+            ok(&base_sync()),
+            Err(GatewayError::Timeout),
+            ok(&invalid),
+            Ok(GatewayResponse {
+                status: 422,
+                body:
+                    json!({ "error": { "code": "project_sync.too_large", "message": "too large" } })
+                        .to_string(),
+            }),
+            Ok(GatewayResponse {
+                status: 200,
+                body: "{not json".to_owned(),
+            }),
+            ok(&moved),
+        ]);
+        let sync = OrbitProjectSync::new(transport);
+        assert!(sync.last_snapshot().is_none());
+
+        let first = sync.sync().await.expect("first sync");
+        assert_eq!(first.changes.filed.len(), 3);
+        let applied = sync.last_snapshot().expect("applied");
+
+        assert!(matches!(
+            sync.sync().await,
+            Err(ProfileError::Unreachable(_))
+        ));
+        assert_eq!(
+            sync.sync().await,
+            Err(ProfileError::InvalidResponse {
+                path: PROJECT_SYNC_PATH.to_owned()
+            })
+        );
+        assert!(matches!(
+            sync.sync().await,
+            Err(ProfileError::Gateway { status: 422, ref code, .. }) if code == "project_sync.too_large"
+        ));
+        assert!(matches!(
+            sync.sync().await,
+            Err(ProfileError::InvalidResponse { .. })
+        ));
+        assert_eq!(sync.last_snapshot(), Some(Arc::clone(&applied)));
+
+        let last = sync.sync().await.expect("last sync");
+        assert_eq!(last.changes.reassigned.len(), 1);
+        assert_eq!(
+            last.snapshot.filing_of("env-a", "t1"),
+            ThreadFiling::Filed(2)
+        );
+
+        let seen = seen.lock().expect("log");
+        assert_eq!(seen.len(), 6, "one request per sync, none per thread");
+        for request in seen.iter() {
+            assert_eq!(request.method, GatewayMethod::Get);
+            assert!(request.root);
+            assert_eq!(request.path, PROJECT_SYNC_PATH);
+            assert!(request.query.is_empty());
+            assert!(
+                crate::gateway::resolve_root_url_with_base(
+                    &url::Url::parse("https://gateway.orbit").expect("url"),
+                    request
+                )
+                .is_some()
+            );
+        }
     }
 }

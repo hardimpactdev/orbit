@@ -149,6 +149,23 @@ fn main() -> ExitCode {
             }
         };
     }
+    // `orbit-gateway broker-probe` checks an installed NATS broker read-only; it starts no worker and writes nothing.
+    if std::env::args().nth(1).as_deref() == Some("broker-probe") {
+        return match broker_probe(std::env::args().skip(2).collect()) {
+            Ok((report, secrets)) => {
+                print!("{}", report.render(&secrets));
+                if report.passed {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("orbit-gateway: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (config, release_source, asset_origin) = match Config::from_env().and_then(|c| {
         let source = gateway_release::source_from_env()?;
         let asset_origin = std::env::var("ORBIT_GATEWAY_RELEASE_URL")
@@ -285,6 +302,58 @@ fn actions_preflight(args: Vec<String>) -> anyhow::Result<github::actions::prefl
             Ok::<_, laravel::Error>(preflight::run(&api, &expected).await)
         }))
         .map_err(|err| anyhow::anyhow!("{err}"))
+}
+
+/// `broker-probe --node <name> [--owner hub|external] [--ca <root.pem>]` or `broker-probe --legacy-colocated`: the
+/// read-only installed-broker probe ([`orbit_gateway_core::broker_probe`]). It reads `ORBIT_DB` read-only, the broker
+/// URLs as the Gateway resolves them, `ORBIT_NATS_SEED` for the Gateway's nkey, `ORBIT_SUBJECT_PREFIX` and
+/// `ORBIT_REALTIME_URL`, and connects with its own bounded client: no `Bus`, no migrations, no config render.
+fn broker_probe(
+    mut args: Vec<String>,
+) -> anyhow::Result<(orbit_gateway_core::broker_probe::Report, Vec<String>)> {
+    use orbit_gateway_core::broker_probe::{Inputs, Target, run};
+
+    let root_certificate = match args.iter().position(|a| a == "--ca") {
+        Some(at) => {
+            anyhow::ensure!(at + 1 < args.len(), Target::USAGE);
+            let path = args.remove(at + 1);
+            args.remove(at);
+            Some(std::path::PathBuf::from(path))
+        }
+        None => None,
+    };
+    let target = Target::parse(&args).map_err(|usage| anyhow::anyhow!(usage))?;
+    let seed = zeroize::Zeroizing::new(
+        std::env::var("ORBIT_NATS_SEED").context("ORBIT_NATS_SEED is required")?,
+    );
+    let keys = nats_auth::Keys::from_seed(&seed)?;
+    let db_path =
+        std::path::PathBuf::from(std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into()));
+    let broker = orbit_gateway_core::EffectiveBroker::resolve(
+        &db_path,
+        std::env::var("ORBIT_NATS_URL").ok(),
+        std::env::var("ORBIT_AGENT_NATS_URL").ok(),
+    )?;
+    let subject_prefix = std::env::var("ORBIT_SUBJECT_PREFIX")
+        .unwrap_or_else(|_| orbit_proto::DEFAULT_SUBJECT_PREFIX.to_owned());
+    anyhow::ensure!(
+        orbit_proto::is_subject_token(&subject_prefix),
+        "ORBIT_SUBJECT_PREFIX must be a single NATS subject token"
+    );
+    let secrets = vec![seed.to_string(), keys.gateway_seed()];
+    let inputs = Inputs {
+        db_path,
+        broker,
+        keys,
+        subject_prefix,
+        realtime_url: nats_config::realtime_url()?,
+        root_certificate,
+    };
+    let report = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(&inputs, &target));
+    Ok((report, secrets))
 }
 
 #[cfg(test)]

@@ -24,7 +24,10 @@ use zeroize::Zeroizing;
 use super::{JobResult, db_err, instances::instance_key, send_step};
 use crate::{
     AppState,
-    access::{AccessRemovalHook, HookFuture, Revocation},
+    access::{
+        AccessRemovalHook, HookFuture, Revocation, RevokeFailure, RevokeFailureCode as Code,
+        RevokeFuture, RevokeTargetKind as Kind,
+    },
     db::{self, conn as cdb, instances as idb},
     locks::{Key, ResourceKind},
 };
@@ -366,28 +369,77 @@ pub async fn issue_host_held_session(
     Ok((session_id, token))
 }
 
+/// A failed step against one revocation target: its code for clients, and text for the log only.
+#[derive(Debug)]
+pub struct TargetError {
+    pub code: Code,
+    message: String,
+}
+
+impl TargetError {
+    fn new(code: Code, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// A request that never got an answer: it timed out or never reached the server.
+    fn sent(error: &reqwest::Error, message: String) -> Self {
+        let code = if error.is_timeout() {
+            Code::Timeout
+        } else {
+            Code::Unreachable
+        };
+        Self::new(code, message)
+    }
+
+    fn db(err: laravel::Error) -> Self {
+        Self::new(Code::Internal, db_err(err))
+    }
+}
+
+impl std::fmt::Display for TargetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl From<TargetError> for String {
+    fn from(error: TargetError) -> Self {
+        error.message
+    }
+}
+
 async fn lookup_host_session_id(
     client: &reqwest::Client,
     url: &str,
     admin_session: &str,
     label: &str,
-) -> Result<Option<String>, String> {
+) -> Result<Option<String>, TargetError> {
     let resp = client
         .get(host_url(url, "/api/auth/clients"))
         .header(reqwest::header::ACCEPT, "application/json")
         .bearer_auth(admin_session)
         .send()
         .await
-        .map_err(|e| format!("failed to list client sessions at {url}: {e}"))?;
+        .map_err(|e| {
+            TargetError::sent(&e, format!("failed to list client sessions at {url}: {e}"))
+        })?;
     if !resp.status().is_success() {
-        return Err(format!(
-            "/api/auth/clients at {url} returned HTTP {}",
-            resp.status()
+        return Err(TargetError::new(
+            Code::Rejected,
+            format!("/api/auth/clients at {url} returned HTTP {}", resp.status()),
         ));
     }
     let list: Vec<Value> = orbit_http::read_bounded_json(resp, HOST_BODY_LIMIT)
         .await
-        .map_err(|e| format!("invalid /api/auth/clients JSON at {url}: {e}"))?;
+        .map_err(|e| {
+            TargetError::new(
+                Code::Rejected,
+                format!("invalid /api/auth/clients JSON at {url}: {e}"),
+            )
+        })?;
     Ok(list
         .iter()
         .find(|entry| entry["client"]["label"].as_str() == Some(label))
@@ -399,7 +451,7 @@ async fn revoke_host_session_id(
     url: &str,
     admin_session: &str,
     session_id: &str,
-) -> Result<(), String> {
+) -> Result<(), TargetError> {
     let resp = client
         .post(host_url(url, "/api/auth/clients/revoke"))
         .header(reqwest::header::ACCEPT, "application/json")
@@ -407,11 +459,19 @@ async fn revoke_host_session_id(
         .json(&json!({ "sessionId": session_id }))
         .send()
         .await
-        .map_err(|e| format!("failed to revoke session {session_id} at {url}: {e}"))?;
+        .map_err(|e| {
+            TargetError::sent(
+                &e,
+                format!("failed to revoke session {session_id} at {url}: {e}"),
+            )
+        })?;
     if !resp.status().is_success() {
-        return Err(format!(
-            "/api/auth/clients/revoke at {url} returned HTTP {}",
-            resp.status()
+        return Err(TargetError::new(
+            Code::Rejected,
+            format!(
+                "/api/auth/clients/revoke at {url} returned HTTP {}",
+                resp.status()
+            ),
         ));
     }
     Ok(())
@@ -426,10 +486,18 @@ pub async fn revoke_node_sessions_locked(
     env: &cdb::NodeEnvironment,
     rows: &[cdb::NodeHeld],
 ) -> Result<(), String> {
+    revoke_host_sessions(env, rows).await.map_err(String::from)
+}
+
+/// [`revoke_node_sessions_locked`], whose error keeps the first failure's code.
+async fn revoke_host_sessions(
+    env: &cdb::NodeEnvironment,
+    rows: &[cdb::NodeHeld],
+) -> Result<(), TargetError> {
     if rows.is_empty() {
         return Ok(());
     }
-    let client = host_http_client()?;
+    let client = host_http_client().map_err(|e| TargetError::new(Code::Internal, e))?;
     let mut deleted = Vec::with_capacity(rows.len());
     let mut errors = Vec::new();
     for row in rows {
@@ -455,13 +523,19 @@ pub async fn revoke_node_sessions_locked(
         deleted.push(row.id);
     }
     if !deleted.is_empty() {
-        cdb::delete_node_held(&deleted).await.map_err(db_err)?;
+        cdb::delete_node_held(&deleted)
+            .await
+            .map_err(TargetError::db)?;
     }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors.join("; "))
-    }
+    let Some(code) = errors.first().map(|e| e.code) else {
+        return Ok(());
+    };
+    let message = errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ");
+    Err(TargetError::new(code, message))
 }
 
 /// Revokes one session just minted on `env`'s server that no row tracks any more: by its id, or else by its unique
@@ -477,7 +551,7 @@ pub async fn revoke_minted_host_session(
         None => lookup_host_session_id(&client, &env.url, &env.admin_session, label).await?,
     };
     match sid {
-        Some(sid) => revoke_host_session_id(&client, &env.url, &env.admin_session, &sid).await,
+        Some(sid) => Ok(revoke_host_session_id(&client, &env.url, &env.admin_session, &sid).await?),
         None => Ok(()),
     }
 }
@@ -487,7 +561,7 @@ pub async fn revoke_node_edge(
     state: &AppState,
     consumer: &str,
     serving: &str,
-) -> Result<(), String> {
+) -> Result<(), TargetError> {
     let _claim = state
         .locks
         .claim([node_session_key(serving, consumer)], None)
@@ -495,16 +569,16 @@ pub async fn revoke_node_edge(
         .expect("an untimed node session claim waits until free");
     let rows = cdb::revoking_node_sessions(consumer, serving)
         .await
-        .map_err(db_err)?;
+        .map_err(TargetError::db)?;
     if rows.is_empty() {
         return Ok(());
     }
-    let Some(env) = cdb::node_env(serving).await.map_err(db_err)? else {
+    let Some(env) = cdb::node_env(serving).await.map_err(TargetError::db)? else {
         let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-        cdb::delete_node_held(&ids).await.map_err(db_err)?;
+        cdb::delete_node_held(&ids).await.map_err(TargetError::db)?;
         return Ok(());
     };
-    revoke_node_sessions_locked(&env, &rows).await
+    revoke_host_sessions(&env, &rows).await
 }
 
 /// The label the server shows for a held session: the node that holds it.
@@ -650,15 +724,17 @@ async fn revoke_instance_step(
     step: &str,
     except: Option<i64>,
 ) -> JobResult {
-    let mut rows = cdb::revoking(instance_id, consumer).await.map_err(db_err)?;
+    let mut rows = cdb::revoking(instance_id, consumer)
+        .await
+        .map_err(internal)?;
     rows.retain(|row| Some(row.id) != except);
     if rows.is_empty() {
         return Ok(json!({"instance_id": instance_id, "revoked": [], "absent": []}));
     }
     let ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let Some(instance) = idb::get(instance_id).await.map_err(db_err)? else {
+    let Some(instance) = idb::get(instance_id).await.map_err(internal)? else {
         // The Instance and its container are gone, and every session with them.
-        cdb::delete_held(&ids).await.map_err(db_err)?;
+        cdb::delete_held(&ids).await.map_err(internal)?;
         return Ok(json!({"instance_id": instance_id, "revoked": [], "absent": []}));
     };
     let subjects: Vec<&str> = rows.iter().map(|r| r.subject.as_str()).collect();
@@ -670,7 +746,7 @@ async fn revoke_instance_step(
         json!({"instance_id": instance_id, "subjects": subjects}),
     )
     .await?;
-    cdb::delete_held(&ids).await.map_err(db_err)?;
+    cdb::delete_held(&ids).await.map_err(internal)?;
     Ok(json!({
         "instance_id": instance_id,
         "revoked": out["revoked"],
@@ -678,35 +754,44 @@ async fn revoke_instance_step(
     }))
 }
 
-/// conn.pairing_revoke: every session `consumer` holds on Instances of `serving` that is `revoking`, revoked there.
-pub async fn pairing_revoke(state: AppState, consumer: String, serving: String) -> JobResult {
-    let instances = cdb::revoking_instances(&consumer, &serving)
-        .await
-        .map_err(db_err)?;
+/// conn.pairing_revoke: every session `consumer` holds on `instances` of `serving` that is `revoking`, revoked there.
+/// Answers each Instance's outcome, and each failed Instance with its error.
+async fn pairing_revoke(
+    state: &AppState,
+    consumer: &str,
+    instances: &[i64],
+) -> (Vec<Value>, Vec<(i64, super::JobError)>) {
     // A server that cannot be reached must not leave the consumer connected on other Instances.
     let mut results = Vec::new();
     let mut errors = Vec::new();
-    for result in join_all(
+    for (id, result) in join_all(
         instances
-            .into_iter()
-            .map(|id| revoke_instance(&state, id, &consumer)),
+            .iter()
+            .map(|&id| async move { (id, revoke_instance(state, id, consumer).await) }),
     )
     .await
     {
         match result {
             Ok(result) => results.push(result),
-            Err(error) => errors.push(error),
+            Err(error) => errors.push((id, error)),
         }
     }
-    if !errors.is_empty() {
-        let message = errors
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(message.into());
+    (results, errors)
+}
+
+/// A database failure in an Instance revocation step, coded so its target reports it as the Gateway's own.
+fn internal(err: laravel::Error) -> super::JobError {
+    super::JobError::coded("internal", db_err(err))
+}
+
+/// The client code for an Instance revocation that failed with `error`.
+fn instance_failure_code(error: &super::JobError) -> Code {
+    match error.code() {
+        "operation.timed_out" => Code::Timeout,
+        "conn.environment_asleep" | "node.offline" | "node.not_found" => Code::Unreachable,
+        "internal" => Code::Internal,
+        _ => Code::Rejected,
     }
-    Ok(json!({"consumer": consumer, "serving": serving, "instances": results}))
 }
 
 /// In the access removal's transaction: the consumer's sessions on the serving node's Instances turn `revoking` and lose
@@ -820,55 +905,103 @@ pub async fn retry_revocations_after_restart(state: &AppState) -> db::Result<()>
 }
 
 /// After the access removal: revokes the sessions [`access_removed`] marked, on both Instances and host Conn Servers,
-/// and waits for them. Nothing to revoke starts no Operation. Answers the error when revocation failed; running it
+/// and waits for them. Nothing to revoke starts no Operation. Answers each target whose revocation failed; running it
 /// again revokes what is left.
-pub async fn revoke_access(state: &AppState, consumer: &str, serving: &str) -> Result<(), String> {
-    let mut errors = Vec::new();
+pub async fn revoke_access(
+    state: &AppState,
+    consumer: &str,
+    serving: &str,
+) -> Result<(), Vec<RevokeFailure>> {
+    let mut failures = Vec::new();
     if let Err(err) = revoke_node_edge(state, consumer, serving).await {
-        errors.push(err);
+        tracing::warn!(consumer, serving, error = %orbit_redact::redact_credentials(&err.to_string()), "host Conn revocation failed");
+        failures.push(RevokeFailure::new(Kind::ConnHost, serving, None, err.code));
     }
-    if !cdb::revoking_instances(consumer, serving)
-        .await
-        .map_err(db_err)?
-        .is_empty()
-    {
+    let instances = match cdb::revoking_instances(consumer, serving).await {
+        Ok(instances) => instances,
+        Err(err) => {
+            db_err(err);
+            failures.push(RevokeFailure::new(
+                Kind::ConnInstance,
+                serving,
+                None,
+                Code::Internal,
+            ));
+            return Err(failures);
+        }
+    };
+    if !instances.is_empty() {
         let wait = super::action_timeout(action::CONN_SESSION_REVOKE) + Duration::from_secs(30);
         // An internal Operation of the caller's request (a role removal, a node access change): it never takes
         // the request's Idempotency-Key.
-        let mut op = crate::db::idempotency::unkeyed(super::record(
+        let recorded = crate::db::idempotency::unkeyed(super::record(
             serving,
             REVOKE,
             json!({"consumer": consumer, "serving": serving}),
         ))
-        .await
-        .map_err(db_err)?;
+        .await;
+        let mut op = match recorded {
+            Ok(op) => op,
+            Err(err) => {
+                db_err(err);
+                failures.extend(instances.iter().map(|&id| {
+                    RevokeFailure::new(Kind::ConnInstance, serving, Some(id), Code::Internal)
+                }));
+                return Err(failures);
+            }
+        };
         let steps = super::Steps {
             operation: op.id,
             sent: Default::default(),
             run: Default::default(),
         };
-        let result = super::STEPS
+        let outcome = super::STEPS
             .scope(steps, async {
-                tokio::time::timeout(
-                    wait,
-                    pairing_revoke(state.clone(), consumer.into(), serving.into()),
-                )
-                .await
-                .unwrap_or_else(|_| {
-                    Err(format!("Conn revocation exceeded {}s", wait.as_secs()).into())
-                })
+                tokio::time::timeout(wait, pairing_revoke(state, consumer, &instances)).await
             })
             .await;
+        let reported = failures.len();
+        let result = match outcome {
+            Ok((results, errors)) if errors.is_empty() => {
+                Ok(json!({"consumer": consumer, "serving": serving, "instances": results}))
+            }
+            Ok((_, errors)) => {
+                let message = errors
+                    .iter()
+                    .map(|(_, error)| error.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                failures.extend(errors.iter().map(|(id, error)| {
+                    RevokeFailure::new(
+                        Kind::ConnInstance,
+                        serving,
+                        Some(*id),
+                        instance_failure_code(error),
+                    )
+                }));
+                Err(message.into())
+            }
+            Err(_) => {
+                failures.extend(instances.iter().map(|&id| {
+                    RevokeFailure::new(Kind::ConnInstance, serving, Some(id), Code::Timeout)
+                }));
+                Err(format!("Conn revocation exceeded {}s", wait.as_secs()).into())
+            }
+        };
         super::conclude(&mut op, result);
-        db::finish_operation(&op).await.map_err(db_err)?;
-        if let Some(err) = op.error {
-            errors.push(err);
+        let finished = db::finish_operation(&op).await.map_err(db_err);
+        // An Operation that ends failed (also cancelled) or cannot record its end fails the revocation, as before:
+        // name its Instances if no step failure did.
+        if (op.error.is_some() || finished.is_err()) && failures.len() == reported {
+            failures.extend(instances.iter().map(|&id| {
+                RevokeFailure::new(Kind::ConnInstance, serving, Some(id), Code::Internal)
+            }));
         }
     }
-    if errors.is_empty() {
+    if failures.is_empty() {
         Ok(())
     } else {
-        Err(errors.join("; "))
+        Err(failures)
     }
 }
 
@@ -885,20 +1018,27 @@ impl AccessRemovalHook for AccessRemoval {
         state: &'a AppState,
         node: &'a str,
         change: Revocation<'a>,
-    ) -> HookFuture<'a> {
+    ) -> RevokeFuture<'a> {
         Box::pin(async move {
             let edges = match change {
                 Revocation::Grant { serving } => vec![(node.to_owned(), serving.to_owned())],
-                Revocation::Identity | Revocation::Removal { .. } => {
-                    db::transaction(async |_| {
-                        let edges = cdb::identity_session_edges(node).await?;
-                        for (consumer, serving) in &edges {
-                            cdb::mark_revoking(consumer, serving, Utc::now()).await?;
-                        }
-                        Ok(edges)
-                    })
-                    .await?
-                }
+                Revocation::Identity | Revocation::Removal { .. } => db::transaction(async |_| {
+                    let edges = cdb::identity_session_edges(node).await?;
+                    for (consumer, serving) in &edges {
+                        cdb::mark_revoking(consumer, serving, Utc::now()).await?;
+                    }
+                    Ok(edges)
+                })
+                .await
+                .map_err(|err| {
+                    db_err(err);
+                    vec![RevokeFailure::new(
+                        Kind::ConnHost,
+                        node,
+                        None,
+                        Code::Internal,
+                    )]
+                })?,
             };
             // An offline removal cannot reach the node's own Conn Server. Its sessions there are marked revoking, so
             // the Gateway never hands their tokens out again, and their rows go with the node. The node's sessions on
@@ -916,11 +1056,15 @@ impl AccessRemovalHook for AccessRemoval {
                     .map(|(consumer, serving)| revoke_access(state, consumer, serving)),
             )
             .await;
-            let errors: Vec<_> = results.into_iter().filter_map(Result::err).collect();
-            if errors.is_empty() {
+            let failures: Vec<_> = results
+                .into_iter()
+                .filter_map(Result::err)
+                .flatten()
+                .collect();
+            if failures.is_empty() {
                 Ok(())
             } else {
-                Err(laravel::Error::msg(errors.join("; ")))
+                Err(failures)
             }
         })
     }

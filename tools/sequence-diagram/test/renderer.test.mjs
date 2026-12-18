@@ -37,6 +37,8 @@ test('committed assets match the sources and checks never repair bad copies', (t
     'conn/docs/flow.css is missing',
     'tools/sequence-diagram/dist/diagram.js is stale',
     'tools/sequence-diagram/dist/diagram.css is missing',
+    'conn/apps/gpui/crates/conn-panel-files/assets/diagram.js is missing',
+    'conn/apps/gpui/crates/conn-panel-files/assets/diagram.css is missing',
   ]);
   assert.deepEqual(readdirSync(join(dir, 'docs')), ['flow.css']);
   assert.deepEqual(readdirSync(join(dir, 'conn/docs')), ['sequence-diagram.js']);
@@ -46,11 +48,16 @@ test('committed assets match the sources and checks never repair bad copies', (t
   assert.equal(readFileSync(distJs, 'utf8'), 'stale');
 });
 
-test('both docs sites ship the same generated bundle and stylesheet', (t) => {
+test('every copy ships the same generated bundle and stylesheet', (t) => {
+  const files = 'conn/apps/gpui/crates/conn-panel-files/assets/';
   const generated = ['docs/sequence-diagram.js', 'docs/flow.css', 'conn/docs/sequence-diagram.js', 'conn/docs/flow.css',
-    'tools/sequence-diagram/dist/diagram.js', 'tools/sequence-diagram/dist/diagram.css'];
+    'tools/sequence-diagram/dist/diagram.js', 'tools/sequence-diagram/dist/diagram.css',
+    `${files}diagram.js`, `${files}diagram.css`];
   assert.equal(read('conn/docs/sequence-diagram.js'), read('docs/sequence-diagram.js'));
   assert.equal(read('conn/docs/flow.css'), read('docs/flow.css'));
+  // Conn Desktop's Files panel embeds its own copy of the full bundle.
+  assert.equal(read(`${files}diagram.js`), read('tools/sequence-diagram/dist/diagram.js'));
+  assert.equal(read(`${files}diagram.css`), read('tools/sequence-diagram/dist/diagram.css'));
   // One changed byte in any single copy is reported for that copy alone and left as it is.
   for (const changed of generated) {
     const dir = mkdtempSync(join(tmpdir(), 'sequence-diagram-'));

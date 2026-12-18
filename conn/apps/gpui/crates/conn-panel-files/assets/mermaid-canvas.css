@@ -23,8 +23,10 @@ body {
 }
 /* The Files panel draws the chart's title natively, over the canvas. */
 .flow-head { display: none; }
-/* The dot grid is the whole canvas. The chart's own card (its fill and its dots) is hidden. */
-.flow-inline svg > .canvas, .flow-inline svg > rect[fill="url(#dots)"] { display: none; }
+/* The dot grid is the whole canvas. The chart's own card (its fill and its dots) is hidden.
+   A flowchart names its dot pattern `fc-dots-<n>`. */
+.flow-inline svg > .canvas, .flow-inline svg > rect[fill="url(#dots)"],
+.flow-inline svg > rect[fill^="url(#fc-dots-"] { display: none; }
 .flow-inline {
   position: relative;
   flex: 1;
@@ -40,7 +42,8 @@ body {
                                     transparent calc(100% / 9 + 0.5px));
 }
 .flow-inline.dragging, .flow-inline.dragging * { cursor: grabbing; }
-.flow-inline svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+/* Outranks the flowchart stylesheet's `.flow .fc-svg { height: auto }`. */
+.flow.flow-inline > svg { position: absolute; inset: 0; width: 100%; height: 100%; }
 .flow-panel { max-height: 30%; overflow: auto; margin: 4px 12px 8px; }
 .flow-panel:has(> .flow-muted:only-child) { display: none; }
 /* Annotation mode: a click on the chart annotates the step under it. */

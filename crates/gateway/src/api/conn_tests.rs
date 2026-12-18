@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::access::{RevokeFailure, RevokeFailureCode, RevokeTargetKind};
 use crate::api::tests::GatewayRequests;
 use axum::http::{Method, StatusCode, header};
 use chrono::Utc;
@@ -81,6 +82,37 @@ fn first_revoke_fails(kind: &str, params: &Value) -> Result<Value, orbit_proto::
         ));
     }
     answer(kind, params)
+}
+
+/// One expected entry of a 502 `node_access.revoke_failed` response's `details.failures`.
+fn failure(
+    kind: RevokeTargetKind,
+    serving: &str,
+    instance_id: Option<i64>,
+    code: RevokeFailureCode,
+) -> Value {
+    serde_json::to_value(RevokeFailure::new(kind, serving, instance_id, code)).unwrap()
+}
+
+/// Asserts a 502 `node_access.revoke_failed` names exactly `expected` targets, in any order, and none of `secrets`
+/// (tokens, admin sessions, upstream bodies) or a URL.
+fn assert_revoke_failures(body: &Value, mut expected: Vec<Value>, secrets: &[&str]) {
+    assert_eq!(body["error"]["code"], "node_access.revoke_failed", "{body}");
+    let mut failures = body["error"]["details"]["failures"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no failures: {body}"))
+        .clone();
+    let key = |v: &Value| v.to_string();
+    failures.sort_by_key(key);
+    expected.sort_by_key(key);
+    assert_eq!(failures, expected, "{body}");
+    let text = body.to_string();
+    for secret in secrets
+        .iter()
+        .chain(&["http://", "https://", "Bearer", "tok-"])
+    {
+        assert!(!text.contains(secret), "{secret:?} leaked: {body}");
+    }
 }
 
 /// Runs `test` on a Gateway with a file database and the fake agent answering with `answer`.
@@ -234,7 +266,16 @@ fn retrying_node_removal_finishes_revoking_sessions_after_the_grant_is_gone() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{failed}");
-        assert_eq!(failed["error"]["code"], "node_access.revoke_failed");
+        assert_revoke_failures(
+            &failed,
+            vec![failure(
+                RevokeTargetKind::ConnInstance,
+                "sabre",
+                Some(id),
+                RevokeFailureCode::Rejected,
+            )],
+            &["server temporarily unavailable"],
+        );
         // The removal never started, so it released its claim; the grants it removed stay removed.
         assert!(!db::node_removal::claimed("phone").await.unwrap());
         assert!(db::get_node("phone").await.unwrap().is_some());
@@ -777,7 +818,25 @@ fn removal_revokes_reachable_sessions_when_another_instance_is_asleep() {
         let (status, body) =
             call(&s, Method::DELETE, "/api/v1/nodes/sabre/access/shark", None).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-        assert_eq!(body["error"]["code"], "node_access.revoke_failed");
+        // Only the asleep Instance is named: the revoked one is not.
+        assert_revoke_failures(
+            &body,
+            vec![failure(
+                RevokeTargetKind::ConnInstance,
+                "sabre",
+                Some(unavailable),
+                RevokeFailureCode::Unreachable,
+            )],
+            &["fixture-token", "frozen"],
+        );
+        assert_eq!(
+            body["error"]["details"]["consumer_node"],
+            json!({"name": "shark"})
+        );
+        assert_eq!(
+            body["error"]["details"]["serving_node"],
+            json!({"name": "sabre"})
+        );
         assert!(!db::access::has_grant("shark", "sabre").await.unwrap());
         assert_eq!(of(&agent.runs(), action::CONN_SESSION_REVOKE).len(), 2);
         assert!(cdb::revoking(active, "shark").await.unwrap().is_empty());
@@ -1738,7 +1797,16 @@ fn a_removal_whose_revocation_fails_releases_its_claim() {
         )
         .await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-        assert_eq!(body["error"]["code"], "node_access.revoke_failed");
+        assert_revoke_failures(
+            &body,
+            vec![failure(
+                RevokeTargetKind::ConnHost,
+                "mini",
+                None,
+                RevokeFailureCode::Rejected,
+            )],
+            &["admin-mini", "unavailable", "127.0.0.1"],
+        );
         assert!(db::get_node("nick").await.unwrap().is_some());
         assert!(!db::node_removal::claimed("nick").await.unwrap());
 
@@ -1748,5 +1816,100 @@ fn a_removal_whose_revocation_fails_releases_its_claim() {
         let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         assert!(mini.lock().unwrap().held_sessions.is_empty());
+    });
+}
+
+/// One removal whose host and Instance targets both fail names each, and only those: the revoked sibling Instance is
+/// not named, stays revoked and is never revoked again; the failed ones stay `revoking` without a token, and a repeat
+/// names only what is still left.
+#[test]
+fn a_removal_names_each_failed_host_and_instance_target_and_retries_only_those() {
+    with_agent(one_conn_server_is_unavailable, async |s, agent| {
+        let (_nick, mini) = nick_serves_polar_and_holds_on_mini(&s).await;
+        let unavailable = fleet(&agent).await;
+        let active = orbit_gateway_test_support::instance_on(
+            "sabre",
+            "other",
+            "laravel-app",
+            idb::status::ACTIVE,
+        )
+        .await;
+        let now = Utc::now();
+        db::access::add_grant("nick", "sabre", now).await.unwrap();
+        for (instance, subject) in [
+            (unavailable, "orbit-held-unavailable"),
+            (active, "orbit-held-active"),
+        ] {
+            let held = cdb::insert_issuing(instance, "nick", subject, now)
+                .await
+                .unwrap();
+            cdb::set_held(
+                held,
+                "34b47148-e42d-4eb9-ba80-136a207be51f",
+                "fixture-token",
+                now,
+            )
+            .await
+            .unwrap();
+        }
+        mini.lock().unwrap().fail_revoke = true;
+        let removal = json!({"offline": true, "force": true});
+
+        let (status, body) = call(
+            &s,
+            Method::DELETE,
+            "/api/v1/nodes/nick",
+            Some(removal.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        let instance_failure = failure(
+            RevokeTargetKind::ConnInstance,
+            "sabre",
+            Some(unavailable),
+            RevokeFailureCode::Unreachable,
+        );
+        assert_revoke_failures(
+            &body,
+            vec![
+                failure(
+                    RevokeTargetKind::ConnHost,
+                    "mini",
+                    None,
+                    RevokeFailureCode::Rejected,
+                ),
+                instance_failure.clone(),
+            ],
+            &[
+                "fixture-token",
+                "admin-mini",
+                "admin-nick",
+                "frozen",
+                "127.0.0.1",
+            ],
+        );
+        assert!(!db::node_removal::claimed("nick").await.unwrap());
+        assert!(cdb::revoking(active, "nick").await.unwrap().is_empty());
+        let pending = cdb::revoking(unavailable, "nick").await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].token.is_none());
+        assert_eq!(mini.lock().unwrap().held_sessions.len(), 1);
+
+        // The host answers again; the asleep Instance still does not. Only it is named, and the revoked sibling is
+        // not revoked a second time.
+        mini.lock().unwrap().fail_revoke = false;
+        let (status, body) = call(&s, Method::DELETE, "/api/v1/nodes/nick", Some(removal)).await;
+        assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        assert_revoke_failures(
+            &body,
+            vec![instance_failure],
+            &["fixture-token", "admin-mini"],
+        );
+        assert!(mini.lock().unwrap().held_sessions.is_empty());
+        let revoked_active = of(&agent.runs(), action::CONN_SESSION_REVOKE)
+            .iter()
+            .filter(|run| run["subjects"][0] == "orbit-held-active")
+            .count();
+        assert_eq!(revoked_active, 1);
     });
 }

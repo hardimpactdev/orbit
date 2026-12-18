@@ -1451,11 +1451,11 @@
             }
           },
           "502": {
-            "description": "The existing node identity could not be revoked during re-enrollment (`node_access.revoke_failed`). Retry the request to finish.",
+            "description": "The existing node identity could not be revoked during re-enrollment (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Retry the request to finish.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/NodeAccessRevokeFailedResponse"
                 }
               }
             }
@@ -1583,11 +1583,11 @@
             }
           },
           "502": {
-            "description": "The node identity could not be revoked (`node_access.revoke_failed`). Its grants are removed and the node stays claimed for removal. Retry the request to finish.",
+            "description": "The node identity could not be revoked (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Its grants stay removed, the removal does not start and its claim is released, so the node stays usable. Retry the request to finish.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/NodeAccessRevokeFailedResponse"
                 }
               }
             }
@@ -1701,11 +1701,11 @@
             "$ref": "#/components/responses/ValidationFailed"
           },
           "502": {
-            "description": "The existing node identity could not be revoked and the requested identity change was not applied (`node_access.revoke_failed`). Retry the request to finish.",
+            "description": "The existing node identity could not be revoked and the requested identity change was not applied (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Retry the request to finish.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/NodeAccessRevokeFailedResponse"
                 }
               }
             }
@@ -2497,11 +2497,11 @@
             "$ref": "#/components/responses/NotFound"
           },
           "502": {
-            "description": "The grant was deleted, but revoking dependent access failed (`node_access.revoke_failed`). Retry the removal to finish.",
+            "description": "The grant was deleted, but revoking dependent access failed (`node_access.revoke_failed`). `details` names the grant's `consumer_node` and `serving_node`, and `failures` each target that still holds credentials. Retry the removal to finish: it revokes only what is left.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/NodeAccessRevokeFailedResponse"
                 }
               }
             }
@@ -3350,6 +3350,86 @@
           }
         },
         "x-orbit-http-only": false
+      }
+    },
+    "/api/v1/project-sync": {
+      "get": {
+        "operationId": "project-sync",
+        "summary": "Read the bulk Project, icon and filing sync snapshot",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Returns one consistent snapshot, read in a single SQLite transaction, of everything the caller reaches: the Conn environments whose serving node is the caller or a node it holds a direct grant to (Gateway authority alone does not reach them); the Projects the caller reaches (Gateway authority, being or holding a grant to the Project's own node or a node hosting one of its Instances) plus every Project filed in a listed environment, each with its shared `icon` and `icon_revision`; and every General-thread filing in a listed environment. Every filing names a Project in the same snapshot, so a thread in a listed environment without a filing is unfiled, a filing whose `project_id` changed was moved, and an explicit `null` icon was cleared. WireGuard peers and the in-process MCP caller pass the same filter; no caller-supplied profile or environment identity counts as access. A snapshot over its row cap (5,000 Projects or 50,000 filings) is refused whole with `422 project_sync.too_large`, never truncated. Reads only: no Operation, no node contact. The path sits outside `/projects/{project}`, so no Project slug collides with it.",
+        "responses": {
+          "200": {
+            "description": "The caller's snapshot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectSyncSnapshot"
+                    }
+                  }
+                },
+                "examples": {
+                  "filed": {
+                    "summary": "One environment, one filed thread",
+                    "value": {
+                      "data": {
+                        "environments": [
+                          "env-acme-dev"
+                        ],
+                        "projects": [
+                          {
+                            "id": 1,
+                            "slug": "acme",
+                            "name": "Acme",
+                            "icon": {
+                              "kind": "lucide",
+                              "name": "rocket",
+                              "color": "sky"
+                            },
+                            "icon_revision": 1
+                          }
+                        ],
+                        "filings": [
+                          {
+                            "environment_id": "env-acme-dev",
+                            "thread_id": "thread-1",
+                            "project_id": 1,
+                            "updated_at": "2026-01-01T00:00:00Z"
+                          }
+                        ],
+                        "limits": {
+                          "projects": 5000,
+                          "filings": 50000
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "description": "The snapshot exceeds its row cap (`project_sync.too_large`); `details.kind` is `projects` or `filings` and `details.limit` the cap. Nothing is returned rather than a partial snapshot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/projects": {
@@ -7403,7 +7483,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.node_role_missing`, `database.node_offline`, `database.server_slug_conflict`, `database.server_port_in_use`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.node_role_missing`, `database.node_offline`, `database.server_slug_conflict`, `database.server_port_in_use`, `operation.target_busy`, also while a `database` role relocation moves the servers of the node, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7639,7 +7719,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.same_node`, `database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.server_port_in_use`, `instance.lifecycle_busy`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.same_node`, `database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.server_port_in_use`, `instance.lifecycle_busy`, `operation.target_busy`, also while a `database` role relocation moves the servers of the source or destination node, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -14252,7 +14332,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Moves `websocket`, `ingress` or `app-dev` to `{node}`. Hub (`gateway`) stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation. `app-dev` moves every development Instance the source owns, and no production Instance. It refuses before anything changes when an Instance cannot move. The destination takes `app-dev` before any Instance moves. Then the Instances move one at a time, feature copies first and each default after its copies. A default moves only with all of its copies. When an Instance fails to move, its own move is undone if the failure came before that Instance switched over. Otherwise its move goes forward. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every moved Instance. A new request for the same source and destination continues that relocation: it moves the remaining Instances and retires the source, without adding the role again. While an `app-dev` relocation runs, a new development Instance, task copy or incoming Instance transfer on either node is refused with `409 operation.target_busy`.",
+        "description": "Moves `websocket`, `ingress`, `app-dev` or `database` to `{node}`. Hub (`gateway`) stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation. `app-dev` moves every development Instance the source owns, and no production Instance. It refuses before anything changes when an Instance cannot move. The destination takes `app-dev` before any Instance moves. Then the Instances move one at a time, feature copies first and each default after its copies. A default moves only with all of its copies. When an Instance fails to move, its own move is undone if the failure came before that Instance switched over. Otherwise its move goes forward. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every moved Instance. A new request for the same source and destination continues that relocation: it moves the remaining Instances and retires the source, without adding the role again. While an `app-dev` relocation runs, a new development Instance, task copy or incoming Instance transfer on either node is refused with `409 operation.target_busy`. `database` moves every database server the source runs, PostgreSQL, MySQL and Valkey alike, one at a time in slug order, each like `database:server:transfer`, then retires the source. A source with no server hands over only the role. It refuses before anything changes when a server is not active (`database.server_inactive`), another Operation holds a server (`operation.target_busy`), a node is offline (`database.node_offline`), the destination has no private IPv4 address (`validation.failed`) or already publishes a server's port (`database.server_port_in_use`), or an attached Instance runs an Operation (`instance.lifecycle_busy`). The destination takes `database` before any server moves. A server that fails before its ownership switch runs on the source again; one that fails after it stays on the destination and never goes back. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_server_ids`, `remaining_server_ids`, `failed_server_id`, `failed_server`, `failed_code` (such as `database.server_transfer_incomplete` or `database.server_transfer_cleanup_failed`), `failed_error` and, for a server that switched, `switched`. A new request for the same source and destination continues: it finishes a switched server without exporting it again, moves the remaining servers and retires the source, without adding the role again. While a `database` relocation runs, a new database server or an independent `database:server:transfer` into or out of either node is refused with `409 operation.target_busy`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -14266,7 +14346,8 @@
               "enum": [
                 "websocket",
                 "ingress",
-                "app-dev"
+                "app-dev",
+                "database"
               ]
             }
           },
@@ -14316,7 +14397,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`{node}` already has the role (`role.exists`) and the request does not continue an `app-dev` relocation that failed after the destination took the role, another Operation holds either node or changes the Routes, attachments or Instances involved, an `app-dev` relocation already runs on either node, or an awake task copy runs a task's work (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`). For `app-dev`: a default has a copy on a third node (`instance.default_has_copies`), an Instance has a nested-fleet inner volume (`instance.nested_fleet_transfer_unsupported`), an Instance seeds an enabled replica (`instance.transfer_replica_active`), an Instance is not active (`instance.lifecycle_conflict`), the destination is not opted in to host Linux task Instances for a sleeping task copy (`instance.no_eligible_task_node`), stored environment configuration is missing (`env.configuration_missing`), or an attached WebSocket app has no active listener (`websocket.runtime_unavailable`).",
+            "description": "`{node}` already has the role (`role.exists`) and the request does not continue an `app-dev` or `database` relocation that failed after the destination took the role, another Operation holds either node or changes the Routes, attachments, Instances or database servers involved, an `app-dev` relocation already runs on either node, or an awake task copy runs a task's work (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`). For `app-dev`: a default has a copy on a third node (`instance.default_has_copies`), an Instance has a nested-fleet inner volume (`instance.nested_fleet_transfer_unsupported`), an Instance seeds an enabled replica (`instance.transfer_replica_active`), an Instance is not active (`instance.lifecycle_conflict`), the destination is not opted in to host Linux task Instances for a sleeping task copy (`instance.no_eligible_task_node`), stored environment configuration is missing (`env.configuration_missing`), or an attached WebSocket app has no active listener (`websocket.runtime_unavailable`). For `database`: a server on the source is not active (`database.server_inactive`), a node is offline (`database.node_offline`), the destination already publishes a server's port (`database.server_port_in_use`), or an Instance attached to a server runs an Operation (`instance.lifecycle_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -14336,7 +14417,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including Hub (`gateway`) and the protected `vpn` and `nats` roles even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, or an ineligible ingress Route or destination), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
+            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including Hub (`gateway`) and the protected `vpn` and `nats` roles even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, an ineligible ingress Route or destination, or a `database` destination without a private IPv4 address), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -28765,6 +28846,110 @@
         },
         "description": "The Gateway's error body, `{\"error\": {...}}`."
       },
+      "NodeAccessRevokeFailedResponse": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message",
+              "details"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "node_access.revoke_failed"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "description": "Human-readable error description."
+              },
+              "details": {
+                "type": "object",
+                "required": [
+                  "failures"
+                ],
+                "properties": {
+                  "consumer_node": {
+                    "$ref": "#/components/schemas/NodeAccessRevokeNode"
+                  },
+                  "serving_node": {
+                    "$ref": "#/components/schemas/NodeAccessRevokeNode"
+                  },
+                  "failures": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/NodeAccessRevokeFailure"
+                    },
+                    "description": "One entry per target that still holds credentials. Targets that were revoked are not listed, and a repeat of the request does not revoke them again."
+                  }
+                },
+                "description": "A grant removal also names its `consumer_node` and `serving_node`."
+              }
+            }
+          }
+        },
+        "description": "A revocation that failed for one or more targets."
+      },
+      "NodeAccessRevokeNode": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "NodeAccessRevokeFailure": {
+        "type": "object",
+        "required": [
+          "kind",
+          "serving_node",
+          "code",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "conn_host",
+              "conn_instance",
+              "nats"
+            ],
+            "description": "The target: a host Conn Server, an Instance's Conn Server, or the NATS server's connections."
+          },
+          "serving_node": {
+            "type": "string",
+            "description": "The node whose server holds the credentials. For `nats`, the grant's serving node, or the revoked node for an identity change or removal."
+          },
+          "instance_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The Instance, on `conn_instance` targets only. Absent when the Gateway could not read which Instances were affected."
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "unreachable",
+              "rejected",
+              "timeout",
+              "internal"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "description": "A fixed summary for a human reader. It never holds a token, credential, upstream body or URL."
+          }
+        }
+      },
       "ProjectType": {
         "type": "string",
         "enum": [
@@ -35423,6 +35608,129 @@
             }
           }
         ]
+      },
+      "ProjectSyncSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "environments",
+          "projects",
+          "filings",
+          "limits"
+        ],
+        "description": "One consistent sync snapshot of what the caller reaches.",
+        "properties": {
+          "environments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Every Conn environment whose filings the snapshot holds in full, ordered. A thread in one of them without a filing is unfiled; an environment not listed says nothing about its threads."
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectSyncProject"
+            },
+            "description": "Projects ordered by id."
+          },
+          "filings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectSyncFiling"
+            },
+            "description": "Filings ordered by environment, then thread id."
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "projects",
+              "filings"
+            ],
+            "description": "The row caps the snapshot was read under.",
+            "properties": {
+              "projects": {
+                "type": "integer",
+                "const": 5000
+              },
+              "filings": {
+                "type": "integer",
+                "const": 50000
+              }
+            }
+          }
+        }
+      },
+      "ProjectSyncProject": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "icon",
+          "icon_revision"
+        ],
+        "description": "A Project's identity and shared icon in a sync snapshot.",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "icon": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectIcon"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The shared icon, or `null` when the Project has none or it was cleared."
+          },
+          "icon_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "How many icon changes the Project has accepted, clears included; an icon write names it as `expected_icon_revision`."
+          }
+        }
+      },
+      "ProjectSyncFiling": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "environment_id",
+          "thread_id",
+          "project_id",
+          "updated_at"
+        ],
+        "description": "A General-thread filing in a sync snapshot: the thread is filed under `project_id` in `environment_id`.",
+        "properties": {
+          "environment_id": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A Project listed in the same snapshot."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the thread was last filed or moved."
+          }
+        }
       },
       "ConnThreadFiling": {
         "type": "object",

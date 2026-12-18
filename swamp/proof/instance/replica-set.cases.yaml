@@ -207,9 +207,15 @@ cases:
           cmd: |
             suffix=$(printf %s app-dev-2 | sha256sum | cut -c1-12)
             incus query "/1.0/storage-pools/orbit-instances/volumes/custom/inner-stage-src-${staged}-$suffix/snapshots?project=orbit-nested&recursion=1" |
-              python3 -c 'import json,sys
+              python3 -c 'import json,subprocess,sys
+            def seeds(path):
+                data = subprocess.check_output(["incus", "query", path + "/snapshots?project=orbit-nested&recursion=1"])
+                return {s["name"] for s in json.loads(data) if s["name"].startswith("seed-")}
+            paired = seeds("/1.0/instances/instance-${staged}")
+            assert paired == seeds("/1.0/storage-pools/orbit-instances/volumes/custom/inner-${staged}")
+            assert "seed-${seeded}" in paired and len(paired) <= 5
             names = [s["name"] for s in json.load(sys.stdin)]
-            assert "seed-${seeded}" in names and len(names) <= 2 and all(s.startswith("seed-") for s in names)
+            assert "seed-${seeded}" in names and len(names) <= 2 and set(names) <= paired
             print("source sanitized")'
           contains: ["source sanitized"]
       - node_sh:

@@ -5,7 +5,7 @@
 //! the guest with `vmpal cp` and unpacks it there, so the token never reaches the guest. Both orders keep the Linux
 //! executor's error codes (`executor/instance/publish.rs`).
 //!
-//! `instance.create`'s first checkout ([`first_checkout`]) takes the same path: the base branch is fetched into the host
+//! `instance.create`'s first checkout ([`prepare_host_bundle`]) takes the same path: the base branch is fetched into the host
 //! mirror, bundled whole, and checked out in the guest's `/srv/workspace` as the task branch. The guest's `origin` is
 //! the plain repository URL.
 
@@ -346,20 +346,25 @@ fn plain_https(url: &str) -> bool {
         && !url.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-/// `instance.create`'s checkout: `base_branch` is fetched into the host mirror with the token, bundled whole, and
-/// checked out in the guest's workspace as `branch`. Answers the commit the workspace holds.
-///
-/// The host bundle and the guest copy are removed on every path. No error names the token.
-///
-/// # Errors
-/// A branch or the URL is invalid, the origin has no such branch, or the guest could not check it out.
-pub(crate) fn first_checkout(
-    host: &dyn Host,
+/// Owns the private scratch directory until the guest has consumed the bundle or setup fails.
+/// The per-Instance mirror is separate and survives a successful create for later merge-base fetches.
+pub(super) struct HostBundle<'a> {
+    scratch: Scratch,
+    file: GuestFile,
+    commit: String,
+    instance_id: u64,
+    repository_url: &'a str,
+    base_branch: &'a str,
+    branch: &'a str,
+}
+
+/// Fetch and verify the full base branch on the host. Only this step needs the token.
+pub(super) fn prepare_host_bundle<'a>(
     origin: &dyn Origin,
     owner: Option<u32>,
     instance_id: u64,
-    source: &FirstCheckout<'_>,
-) -> Result<String, String> {
+    source: &FirstCheckout<'a>,
+) -> Result<HostBundle<'a>, String> {
     if !plain_https(source.repository_url) {
         return Err("repository_url must be a plain https URL".into());
     }
@@ -383,6 +388,32 @@ pub(crate) fn first_checkout(
     origin.bundle_head(instance_id, source.base_branch, &bundle)?;
     scratch.share(&bundle)?;
 
+    Ok(HostBundle {
+        scratch,
+        file,
+        commit,
+        instance_id,
+        repository_url: source.repository_url,
+        base_branch: source.base_branch,
+        branch: source.branch,
+    })
+}
+
+/// Copy the prepared bundle into the running guest and check out its pinned commit.
+pub(super) fn apply_guest_bundle(
+    host: &dyn Host,
+    prepared: HostBundle<'_>,
+) -> Result<String, String> {
+    let HostBundle {
+        scratch,
+        file,
+        commit,
+        instance_id,
+        repository_url,
+        base_branch,
+        branch,
+    } = prepared;
+    let bundle = scratch.file(file.name());
     let guest = GuestVm::new(host, instance_id);
     let made = guest.exec_in_home(
         vec![
@@ -403,10 +434,10 @@ pub(crate) fn first_checkout(
             FIRST_CHECKOUT_SCRIPT,
             &[
                 file.name(),
-                source.base_branch,
-                source.branch,
+                base_branch,
+                branch,
                 &commit,
-                source.repository_url,
+                repository_url,
                 orbit_git::DEFAULT_USER_NAME,
                 orbit_git::DEFAULT_USER_EMAIL,
             ],
@@ -686,6 +717,17 @@ mod tests {
                 .is_none()
         );
         assert!(!origin.bundles.borrow()[0].exists());
+    }
+
+    fn first_checkout(
+        host: &dyn Host,
+        origin: &dyn Origin,
+        owner: Option<u32>,
+        instance_id: u64,
+        source: &FirstCheckout<'_>,
+    ) -> Result<String, String> {
+        let bundle = prepare_host_bundle(origin, owner, instance_id, source)?;
+        apply_guest_bundle(host, bundle)
     }
 
     fn first(url: &str) -> FirstCheckout<'_> {

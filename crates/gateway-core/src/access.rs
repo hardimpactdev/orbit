@@ -606,6 +606,9 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         "project-destinations/resolve" if matches!(*method, Method::GET | Method::HEAD) => {
             Scope::Collection
         }
+        // The bulk sync snapshot holds only what the caller reaches: the handler filters every row by the caller's own
+        // node and grants, so admission needs only an authenticated peer.
+        "project-sync" if matches!(*method, Method::GET | Method::HEAD) => Scope::Peer,
         "conn/environments" if *method == Method::POST => Scope::Peer,
         "conn/environments/{environment}" if *method == Method::DELETE => Scope::Peer,
         // Thread filings act on one environment: admission needs its serving node, and the handler also checks the
@@ -854,24 +857,97 @@ pub trait AccessRemovalHook: Send + Sync {
     /// Record the end of a grant in the same transaction that deletes it.
     fn removed<'a>(&'a self, consumer: &'a str, serving: &'a str) -> HookFuture<'a>;
 
-    /// Finish revocation while the caller still owns the access claim.
+    /// Finish revocation while the caller still owns the access claim. A failure names each target that still holds
+    /// credentials; the targets it does not name are revoked.
     fn revoke<'a>(
         &'a self,
         state: &'a AppState,
         node: &'a str,
         change: Revocation<'a>,
-    ) -> HookFuture<'a>;
+    ) -> RevokeFuture<'a>;
+}
+
+/// A future a hook's [`AccessRemovalHook::revoke`] returns.
+pub type RevokeFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(), Vec<RevokeFailure>>> + Send + 'a>>;
+
+/// Where a revocation failed: a host Conn Server, an Instance's Conn Server, or the NATS server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokeTargetKind {
+    ConnHost,
+    ConnInstance,
+    Nats,
+}
+
+/// Why a revocation target failed, for clients to branch on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokeFailureCode {
+    /// The target could not be reached.
+    Unreachable,
+    /// The target answered and refused, or answered something unusable.
+    Rejected,
+    /// The target did not answer in time.
+    Timeout,
+    /// The Gateway failed on its own side, such as in its database.
+    Internal,
+}
+
+/// One target whose credentials are not revoked yet: one entry of `error.details.failures[]`. Its `reason` is a fixed
+/// text chosen by kind and code, so it never carries a token, credential, upstream body or URL.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RevokeFailure {
+    pub kind: RevokeTargetKind,
+    pub serving_node: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<i64>,
+    pub code: RevokeFailureCode,
+    pub reason: &'static str,
+}
+
+impl RevokeFailure {
+    pub fn new(
+        kind: RevokeTargetKind,
+        serving_node: &str,
+        instance_id: Option<i64>,
+        code: RevokeFailureCode,
+    ) -> Self {
+        use RevokeFailureCode as C;
+        use RevokeTargetKind as K;
+        let reason = match (kind, code) {
+            (K::ConnHost, C::Unreachable) => "The host Conn Server could not be reached.",
+            (K::ConnHost, C::Rejected) => "The host Conn Server refused the revocation.",
+            (K::ConnHost, C::Timeout) => "The host Conn Server did not answer in time.",
+            (K::ConnInstance, C::Unreachable) => "The Instance's Conn Server could not be reached.",
+            (K::ConnInstance, C::Rejected) => "The Instance's Conn Server refused the revocation.",
+            (K::ConnInstance, C::Timeout) => "The Instance's Conn Server did not answer in time.",
+            (K::Nats, C::Unreachable) => "The NATS server could not be reached.",
+            (K::Nats, C::Rejected) => "The NATS server refused to end the connections.",
+            (K::Nats, C::Timeout) => "The NATS server did not end the connections in time.",
+            (_, C::Internal) => "The Gateway failed while revoking. See its log.",
+        };
+        Self {
+            kind,
+            serving_node: serving_node.to_owned(),
+            instance_id,
+            code,
+            reason,
+        }
+    }
 }
 
 pub type AccessRemovalHooks = Arc<Vec<Arc<dyn AccessRemovalHook>>>;
 
-/// Runs every hook outside the transaction while the caller holds the node access claim.
+/// Runs every hook outside the transaction while the caller holds the node access claim. A failure answers 502
+/// `node_access.revoke_failed` with `details.failures[]`, one entry per target that still holds credentials.
 pub async fn revoke_identity(
     state: &AppState,
     node: &str,
     change: Revocation<'_>,
 ) -> Result<(), crate::api::ApiError> {
-    let failures: Vec<_> = futures::future::join_all(
+    let mut failures: Vec<RevokeFailure> = Vec::new();
+    for failure in futures::future::join_all(
         state
             .access_hooks
             .iter()
@@ -880,14 +956,20 @@ pub async fn revoke_identity(
     .await
     .into_iter()
     .filter_map(Result::err)
-    .collect();
+    .flatten()
+    {
+        if !failures.contains(&failure) {
+            failures.push(failure);
+        }
+    }
     if failures.is_empty() {
         return Ok(());
     }
-    tracing::warn!(%node, ?change, failed_hooks = failures.len(), "node identity revocation failed");
+    tracing::warn!(%node, ?change, ?failures, "node identity revocation failed");
     Err(crate::api::ApiError::new(
         axum::http::StatusCode::BAD_GATEWAY,
         "node_access.revoke_failed",
         "Revoking the node's credentials failed. Repeat the request to finish revocation.",
-    ))
+    )
+    .with_details(serde_json::json!({ "failures": failures })))
 }

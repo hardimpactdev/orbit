@@ -35,7 +35,7 @@ const SECOND: &str = "sequenceDiagram
     A->>B: Ping <b>&amp;</b>\t tab
     B-->>A: Pong";
 
-const FLOWCHART: &str = "flowchart TD\n    A --> B";
+const UNSUPPORTED: &str = "classDiagram\n    A <|-- B";
 
 fn fence(body: &str) -> String {
     format!("```mermaid\n{body}\n```")
@@ -149,7 +149,7 @@ fn two_diagram_blocks_toggle_on_their_own_and_copy_their_exact_bodies(cx: &mut T
         "Two flows:\n\n{}\n\nAnd another:\n\n{}\n\nNot drawn:\n\n{}",
         fence(FIRST),
         fence(SECOND),
-        fence(FLOWCHART)
+        fence(UNSUPPORTED)
     );
     show(
         cx,
@@ -174,12 +174,12 @@ fn two_diagram_blocks_toggle_on_their_own_and_copy_their_exact_bodies(cx: &mut T
     assert_eq!(count(cx, window, "Expand diagram"), 2);
     assert_eq!(count(cx, window, "Open diagram viewer"), 2);
     assert_eq!(count(cx, window, "Show diagram"), 0);
-    // A drawn chart has no lines to wrap; only the flowchart's code card has Wrap.
+    // A drawn chart has no lines to wrap; only the class diagram's code card has Wrap.
     assert_eq!(count(cx, window, "Toggle word wrap"), 1);
     assert_eq!(
         count(cx, window, "Code block (mermaid)"),
         1,
-        "the flowchart"
+        "the class diagram"
     );
 
     // The second block's Copy (the second of three cards) copies its body as written.

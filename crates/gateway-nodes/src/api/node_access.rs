@@ -83,9 +83,10 @@ async fn remove(
     )
     .await
     .map_err(|error| {
-        error.with_details(
-            json!({"consumer_node": {"name": consumer}, "serving_node": {"name": serving}}),
-        )
+        // Keep the hooks' `failures` next to the grant's two nodes.
+        error
+            .with_detail("consumer_node", json!({"name": consumer}))
+            .with_detail("serving_node", json!({"name": serving}))
     })?;
     Ok(data(json!({
         "consumer_node": {"name": consumer},

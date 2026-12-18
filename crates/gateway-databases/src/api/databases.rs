@@ -440,20 +440,48 @@ async fn database_node(state: &AppState, node: &str) -> ApiResult<db::Node> {
     let n = db::get_node(node)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("node {node} not found")))?;
-    if !n
-        .roles
+    require_database_role(&n)?;
+    require_database_online(state, &n)?;
+    Ok(n)
+}
+
+/// `409 database.node_role_missing` unless node `n` holds an active `database` role. A relocation target takes the role
+/// only while it prepares, so its admission checks the rest first ([`require_database_online`]) and this once the role
+/// is there.
+pub fn require_database_role(n: &db::Node) -> ApiResult<()> {
+    if n.roles
         .iter()
         .any(|r| r.role == "database" && r.status == "active")
     {
+        return Ok(());
+    }
+    Err(ApiError::conflict(
+        "database.node_role_missing",
+        format!("node {} has no active database role", n.name),
+    ))
+}
+
+/// `409 database.node_offline` unless node `n` is online, whatever roles it holds.
+pub fn require_database_online(state: &AppState, n: &db::Node) -> ApiResult<()> {
+    super::require_online_at_request(state, n, || {
+        ApiError::conflict(
+            "database.node_offline",
+            format!("node {} is offline", n.name),
+        )
+    })
+}
+
+/// `409 operation.target_busy` while a `database` role relocation moves the servers of `node`, as its source or its
+/// target: no new server lands there and no independent transfer moves one in or out until it ends. The relocation's
+/// own transfers run inside its Operation and pass no admission.
+pub(super) async fn refuse_during_relocation(node: &str) -> ApiResult<()> {
+    if db::role_relocation_running("database", Some(node)).await? {
         return Err(ApiError::conflict(
-            "database.node_role_missing",
-            format!("node {node} has no active database role"),
+            "operation.target_busy",
+            format!("A database role relocation moves the database servers of node {node}."),
         ));
     }
-    super::require_online_at_request(state, &n, || {
-        ApiError::conflict("database.node_offline", format!("node {node} is offline"))
-    })?;
-    Ok(n)
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -553,6 +581,7 @@ async fn server_create(
     let address = private_address(&database_node(&state, &body.node).await?)?;
     let password = admin_password()?;
     let (op, claim) = super::transaction(async || {
+        refuse_during_relocation(&body.node).await?;
         let id = ddb::upsert_server_in_tx(&body.slug, driver, &body.node, tag, port, Utc::now())
             .await?
             .map_err(|taken| match taken {

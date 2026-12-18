@@ -555,6 +555,7 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
             Get,
             Some(["projects" | "nodes" | "instances" | "tasks" | "task-insights" | "realtime"]),
         )
+        | (Get, Some(["project-sync"]))
         | (Get, Some(["pull-requests"]))
         | (Get, Some(["pull-requests", "lookup"]))
         | (Get, Some(["github", "oauth", "status"]))
@@ -697,6 +698,7 @@ mod tests {
             GatewayRequest::post("/instances").at_root(),
             GatewayRequest::post("/instances/42/wake").at_root(),
             GatewayRequest::get("/projects").at_root(),
+            GatewayRequest::get("/project-sync").at_root(),
             GatewayRequest::get(operation).at_root(),
             GatewayRequest::get("/realtime").at_root(),
             GatewayRequest::post("/realtime/auth").at_root(),
@@ -746,6 +748,12 @@ mod tests {
             GatewayRequest::post("/tasks").at_root(),
             GatewayRequest::get("/environments"),
             GatewayRequest::get("/projects/42/branches"),
+            GatewayRequest::post("/project-sync").at_root(),
+            GatewayRequest::put("/project-sync").at_root(),
+            GatewayRequest::delete("/project-sync").at_root(),
+            GatewayRequest::get("/project-sync"),
+            GatewayRequest::get("/project-sync/1").at_root(),
+            GatewayRequest::get("/projects/sync").at_root(),
             GatewayRequest::post("/environments/example/pairings"),
             GatewayRequest::get("/environments/%2f/session"),
             GatewayRequest::get("/environments/%2e%2e/session"),
@@ -774,6 +782,9 @@ mod tests {
                 .at_root()
                 .with_query("period", "all"),
             GatewayRequest::get("/profiles").with_query("token", "value"),
+            GatewayRequest::get("/project-sync")
+                .at_root()
+                .with_query("limit", "200"),
         ] {
             assert_eq!(
                 checked_url(&request),
