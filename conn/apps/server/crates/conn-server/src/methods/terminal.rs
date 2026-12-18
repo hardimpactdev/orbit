@@ -506,6 +506,44 @@ mod tests {
             .collect()
     }
 
+    /// Request `id` started no shell and failed naming `why` and `folder`. Other requests share
+    /// the socket, so a running terminal's output may come in between.
+    fn refused(frames: &[Value], id: i64, why: &str, folder: &str, what: &str) {
+        assert!(
+            !frames
+                .iter()
+                .any(|f| f["_tag"] == "Chunk" && f["requestId"] == id),
+            "{what}: no shell output: {frames:#?}"
+        );
+        let exit = frames
+            .iter()
+            .find(|f| is_exit(f, id))
+            .unwrap_or_else(|| panic!("{what}: no exit: {frames:#?}"));
+        assert_eq!(exit["exit"]["_tag"], "Failure", "{what}: {exit}");
+        let text = exit.to_string();
+        assert!(text.contains(why), "{what}: {text}");
+        assert!(text.contains(folder), "{what}: {text}");
+    }
+
+    fn refusal_frames(chunk: i64) -> Vec<Value> {
+        vec![
+            json!({"_tag": "Chunk", "requestId": chunk, "values": [{"data": "$ "}]}),
+            json!({"_tag": "Exit", "requestId": 42, "exit": {"_tag": "Failure",
+                "cause": [{"_tag": "Fail", "error": {"message": "/f is another path"}}]}}),
+        ]
+    }
+
+    #[test]
+    fn a_refusal_ignores_another_terminals_output() {
+        refused(&refusal_frames(30), 42, "another path", "/f", "interleaved");
+    }
+
+    #[test]
+    #[should_panic(expected = "no shell output")]
+    fn a_refusal_with_its_own_output_fails() {
+        refused(&refusal_frames(42), 42, "another path", "/f", "own output");
+    }
+
     /// The text a fresh terminal prints for `$AUDIT_PROFILE`, opened for `instance`.
     async fn profile_marker(
         client: &mut Client,
@@ -1074,17 +1112,6 @@ mod tests {
         let moved = b.dir.join("moved");
         std::fs::rename(&b.folder, &moved).unwrap();
         std::os::unix::fs::symlink(&b.project, &b.folder).unwrap();
-        let refused = |frames: &[Value], why: &str, what: &str| {
-            assert!(
-                frames.iter().all(|f| f["_tag"] != "Chunk"),
-                "{what}: no shell output: {frames:#?}"
-            );
-            let exit = frames.last().unwrap();
-            assert_eq!(exit["exit"]["_tag"], "Failure", "{what}: {exit}");
-            let text = exit.to_string();
-            assert!(text.contains(why), "{what}: {text}");
-            assert!(text.contains(&b.folder), "{what}: {text}");
-        };
         id = 40;
         for (why, tag, cwd) in [
             ("another path", "terminal.open", b.folder.clone()),
@@ -1093,7 +1120,13 @@ mod tests {
             id += 1;
             client.request(id, tag, launch(&format!("r{id}"), &cwd));
             let frames = client.until(|f| is_exit(f, id)).await;
-            refused(&frames, why, &format!("retargeted {tag} {cwd}"));
+            refused(
+                &frames,
+                id,
+                why,
+                &b.folder,
+                &format!("retargeted {tag} {cwd}"),
+            );
         }
         // A reconnect joins the running shell as it is.
         client.request(
@@ -1120,7 +1153,8 @@ mod tests {
                 id += 1;
                 client.request(id, tag, launch(&format!("m{id}"), cwd));
                 let frames = client.until(|f| is_exit(f, id)).await;
-                refused(&frames, "no longer exists", &format!("missing {tag} {cwd}"));
+                let what = format!("missing {tag} {cwd}");
+                refused(&frames, id, "no longer exists", &b.folder, &what);
             }
         }
         assert!(
