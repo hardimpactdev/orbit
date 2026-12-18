@@ -996,6 +996,7 @@ mod tests {
             "CREATE INDEX capacity_reservations_node ON capacity_reservations (node)".to_owned(),
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),
+            "DROP TABLE ai_router_instance_credentials".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
             "DROP TABLE task_agent_turns".to_owned(),
             "DROP TABLE task_role_models".to_owned(),
@@ -1365,6 +1366,9 @@ mod tests {
                 "ALTER TABLE projects DROP COLUMN mail",
                 "DROP INDEX routes_mailpit_node",
                 "ALTER TABLE routes DROP COLUMN mailpit",
+                // A Gateway from before per-Instance AI Router credentials: the extension's earlier tables only.
+                "DROP TABLE ai_router_instance_credentials",
+                "DELETE FROM migrations WHERE migration = '2026_12_18_000000_ai_router_instance_credentials'",
                 "UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'",
             ] {
                 db::sql(statement).unwrap().statement().await.unwrap();

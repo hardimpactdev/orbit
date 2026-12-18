@@ -29,7 +29,8 @@ pub use http::{
 #[cfg(feature = "guard-store")]
 pub use store::GuardStore;
 pub use task_guard::{
-    TaskGuard, TaskGuardClient, TaskGuardDecision, TaskGuardRequest, task_guard_subject,
+    CredentialDecision, CredentialRequest, InstanceCredential, TaskGuard, TaskGuardClient,
+    TaskGuardDecision, TaskGuardRequest, credential_subject, task_guard_subject,
 };
 pub use watch::{Connection, connection_options, follow, track_connection};
 
