@@ -519,40 +519,56 @@ impl NodeSystem {
 
     /// [`NodeSystem::wait`], answering the finished operation's metadata.
     pub(crate) fn finished(&self, operation: &str) -> Result<Value, Failure> {
+        self.wait_result(operation).map_err(|error| match error {
+            WaitError::Transport(e) | WaitError::Response(e) => e,
+            WaitError::Operation(metadata) => Failure::new(
+                API_FAILED,
+                format!(
+                    "{operation}: {} {}",
+                    metadata["status"].as_str().unwrap_or("failed"),
+                    metadata["err"].as_str().unwrap_or("")
+                ),
+            ),
+        })
+    }
+
+    /// Keep the cause separate until the caller chooses what is safe to report.
+    pub(crate) fn wait_result(&self, operation: &str) -> Result<Value, WaitError> {
         loop {
             let path = format!("{operation}/wait?timeout={}", self.seconds_left());
-            let metadata = match self.request("GET", &path, None)? {
+            let raw = self
+                .exchange("GET", &path, None, None)
+                .map_err(WaitError::Transport)?;
+            let response = |code, detail: String| {
+                WaitError::Response(Failure::new(code, format!("GET {path}: {detail}")))
+            };
+            let (answer, _) = parse(&raw).map_err(|e| response(API_FAILED, e))?;
+            let metadata = match answer {
                 Answer::Sync(metadata) => metadata,
-                answer @ Answer::Error(404, _) => {
-                    return Err(Failure::new(
-                        crate::OPERATION_GONE,
-                        format!("GET {path}: {answer:?}"),
-                    ));
+                Answer::Error(404, _) => {
+                    return Err(response(crate::OPERATION_GONE, format!("{answer:?}")))
                 }
-                answer => return Err(Failure::new(API_FAILED, format!("GET {path}: {answer:?}"))),
+                _ => return Err(response(API_FAILED, format!("{answer:?}"))),
             };
             match metadata["status_code"].as_u64() {
                 Some(200) => return Ok(metadata),
                 // Created, started, running, pending: not finished within this wait.
                 Some(100..=106) => {
                     if self.remaining().is_none() {
-                        return Err(Failure::new(
+                        return Err(WaitError::Transport(Failure::new(
                             TIMEOUT,
                             format!("{operation} still runs at the deadline"),
-                        ));
+                        )));
                     }
                 }
-                _ => {
-                    return Err(Failure::new(
-                        API_FAILED,
-                        format!(
-                            "{operation}: {} {}",
-                            metadata["status"].as_str().unwrap_or("failed"),
-                            metadata["err"].as_str().unwrap_or("")
-                        ),
-                    ));
-                }
+                _ => return Err(WaitError::Operation(metadata)),
             }
         }
     }
+}
+
+pub(crate) enum WaitError {
+    Transport(Failure),
+    Response(Failure),
+    Operation(Value),
 }
