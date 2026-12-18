@@ -81,8 +81,10 @@ jobs:
       tooling_checks: ${{ steps.plan.outputs.tooling_checks }}
       rust: ${{ steps.plan.outputs.rust }}
       packages: ${{ steps.plan.outputs.packages }}
+      rust_shards: ${{ steps.plan.outputs.rust_shards }}
       macos_agent: ${{ steps.plan.outputs.macos_agent }}
       nats_packages: ${{ steps.plan.outputs.nats_packages }}
+      nats_shards: ${{ steps.plan.outputs.nats_shards }}
       doctests: ${{ steps.plan.outputs.doctests }}
       core_yaml_nightly: ${{ steps.plan.outputs.core_yaml_nightly }}
       docs: ${{ steps.plan.outputs.docs }}
@@ -504,9 +506,13 @@ jobs:
           fi
 
   rust:
-    name: Rust tests
+    name: Rust tests (${{ matrix.shard.id }})
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'rust') && needs.plan.outputs.proved != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON((needs.plan.outputs.rust_shards != '' && needs.plan.outputs.rust_shards != '[]') && needs.plan.outputs.rust_shards || '[{"id":"none","packages":"","doctests":"","partition":"","nightly":false,"cache_key":"crates","save_cache":false}]') }}
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
     # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
@@ -644,28 +650,40 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
           rustup show active-toolchain
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        if: runner.environment == 'github-hosted'
+        with:
+          tool: nextest,mold
+      - name: Configure fast linker (mold)
+        if: runner.environment == 'github-hosted'
+        run: |
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
-          shared-key: ci-dev
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@0cccd59f03b32c54f0db097c518c320bfc8c73b3 # v2.71.1
-        if: runner.environment == 'github-hosted'
-        with:
-          tool: nextest
+          shared-key: ci-dev-${{ matrix.shard.cache_key }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard.save_cache == true }}
       - name: Nextest and doctests
         # A plan with only the nightly updater lists no package (an empty list would mean all of them).
-        if: needs.plan.outputs.packages != ''
+        if: matrix.shard.packages != ''
         env:
-          PACKAGES: ${{ needs.plan.outputs.packages }}
-          DOCTEST_PACKAGES: ${{ needs.plan.outputs.doctests }}
+          PACKAGES: ${{ matrix.shard.packages }}
+          DOCTEST_PACKAGES: ${{ matrix.shard.doctests }}
+          SHARD_PARTITION: ${{ matrix.shard.partition }}
           PROFILE: ${{ needs.plan.outputs.proof == 'true' && 'default' || 'ci' }}
         run: |
           set -euo pipefail
           read -ra packages <<< "$PACKAGES"
           affected=()
           for package in "${packages[@]}"; do affected+=(-p "$package"); done
-          cargo nextest run --locked "${affected[@]}" --profile "$PROFILE"
+          partition_args=()
+          if [[ -n "$SHARD_PARTITION" ]]; then
+            partition_args=(--partition "$SHARD_PARTITION")
+          fi
+          cargo nextest run --locked "${affected[@]}" "${partition_args[@]}" --profile "$PROFILE"
           if [[ -n "$DOCTEST_PACKAGES" ]]; then
             read -ra packages <<< "$DOCTEST_PACKAGES"
             affected=()
@@ -675,7 +693,7 @@ jobs:
       # The Core YAML nightly updater builds only with its `nightly` feature, so the step above never
       # compiles it. Test it here; nothing runs the updater itself.
       - name: Core YAML nightly updater tests
-        if: needs.plan.outputs.core_yaml_nightly == 'true'
+        if: matrix.shard.nightly == true
         run: |
           set -euo pipefail
           cargo test --locked -p orbit-core-yaml --features nightly --bin core-yaml-nightly
@@ -689,9 +707,13 @@ jobs:
           fi
 
   nats:
-    name: NATS integration
+    name: NATS integration (${{ matrix.shard.id }})
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.selected || '[]'), 'nats') && needs.plan.outputs.proved != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON((needs.plan.outputs.nats_shards != '' && needs.plan.outputs.nats_shards != '[]') && needs.plan.outputs.nats_shards || '[{"id":"none","packages":""}]') }}
     # Reviewed self-hosted opt-in for this job: fixed label `orbit-linux` when enabled on
     # hardimpactdev/orbit, leased by `plan`, and trusted (same predicate as `orbit-nick`); hosted `ubuntu-24.04` otherwise.
     runs-on: >-
@@ -823,10 +845,21 @@ jobs:
             mkdir -p "$warm_dir"
           fi
           echo "CARGO_TARGET_DIR=$warm_dir" >> "$GITHUB_ENV"
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
+        if: runner.environment == 'github-hosted'
+        with:
+          tool: mold
+      - name: Configure fast linker (mold)
+        if: runner.environment == 'github-hosted'
+        run: |
+          if command -v clang >/dev/null 2>&1 && command -v mold >/dev/null 2>&1; then
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+            echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
+          fi
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
-          shared-key: ci-nats
+          shared-key: ci-nats-${{ matrix.shard.id }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install nats-server
         working-directory: ${{ runner.temp }}
@@ -843,7 +876,7 @@ jobs:
           echo "ORBIT_TEST_NATS_SERVER=$PWD/$archive/nats-server" >> "$GITHUB_ENV"
       - name: Run live NATS tests
         env:
-          NATS_PACKAGES: ${{ needs.plan.outputs.nats_packages }}
+          NATS_PACKAGES: ${{ matrix.shard.packages }}
         run: |
           if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
             export PATH="$HOME/.cargo/bin:$PATH"
