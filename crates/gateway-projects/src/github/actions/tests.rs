@@ -600,3 +600,89 @@ async fn the_checks_reader_still_reads_every_page_and_refuses_a_changing_count()
     );
     drop(http);
 }
+
+const JOB_LOG: &str = "api.github.com/repositories/1486801149/actions/jobs/77/logs";
+
+#[test]
+fn a_log_tail_keeps_whole_lines_of_the_end_and_redacts_credentials() {
+    let log = "first line\nsecond line\nexport GITHUB_TOKEN=ghs_0123456789abcdefghij\nerror: lint failed\n";
+    let tail = log_tail(log.as_bytes(), 70, log.len());
+    // The cut lands inside the second line, so the tail starts on the next whole line.
+    assert_eq!(tail, "export GITHUB_TOKEN=[REDACTED]\nerror: lint failed\n");
+    // A log shorter than the tail is kept whole.
+    assert_eq!(log_tail(b"ok\n", 60, 3), "ok\n");
+    // Redaction that lengthens the text still keeps it within the bound, ending on the last line.
+    let tokens = "TOKEN=x\n".repeat(512) + "error: last line\n";
+    let tail = log_tail(tokens.as_bytes(), 4096, tokens.len());
+    assert!(tail.len() <= 4096, "{}", tail.len());
+    assert!(tail.starts_with("TOKEN=[REDACTED]\n") && tail.ends_with("error: last line\n"));
+    // A last line longer than the bound keeps its end, on a character boundary.
+    let long = "ü".repeat(100);
+    let tail = log_tail(long.as_bytes(), 21, long.len());
+    assert!(tail.len() <= 21 && tail.chars().all(|c| c == 'ü'), "{tail}");
+    // Bytes cut mid-character are read lossily, never as an error.
+    let cut = "ü\nend\n".as_bytes();
+    assert_eq!(log_tail(&cut[1..], 60, cut.len()), "end\n");
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_job_log_tail_is_bounded_redacted_and_refused_cleanly() {
+    let actions = client().await;
+    assert_eq!(
+        actions.job_log_tail(0, 1024).await,
+        Err(ReadError::Unavailable)
+    );
+    let mut log: String = (0..2000).map(|line| format!("step {line} ok\n")).collect();
+    log.push_str("Authorization: Bearer ghs_secret_token_value_123\nerror: test failed\n");
+    let http = client::fake()
+        .with(
+            JOB_LOG,
+            client::sequence()
+                .push(client::response().body(log.clone()))
+                .push(client::response().body(log))
+                .push(
+                    client::response()
+                        .status(404)
+                        .json(json!({"message": "Not Found"})),
+                )
+                .push(client::response().status(410)),
+        )
+        .prevent_stray_requests();
+    let tail = actions.job_log_tail(77, 200).await.unwrap();
+    assert!(tail.len() <= 200, "{tail}");
+    assert!(tail.starts_with("step "), "{tail}");
+    assert!(tail.ends_with("error: test failed\n"), "{tail}");
+    assert!(!tail.contains("ghs_secret"), "{tail}");
+    assert!(tail.contains("[REDACTED]"), "{tail}");
+    // A request past the bound is clamped to it.
+    assert!(actions.job_log_tail(77, usize::MAX).await.unwrap().len() <= MAX_LOG_TAIL);
+    assert_eq!(
+        actions.job_log_tail(77, 200).await,
+        Err(ReadError::NotAuthorized(Denial::NotFound))
+    );
+    assert_eq!(
+        actions.job_log_tail(77, 200).await,
+        Err(ReadError::Unavailable)
+    );
+    http.assert_sent(|r| {
+        r.url().contains("/actions/jobs/77/logs")
+            && r.has_header("authorization", "Bearer ghs_actions")
+    });
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn a_job_log_stops_downloading_at_its_limit() {
+    let actions = client().await;
+    let line = format!("{}\n", "x".repeat(1023));
+    let mut log = line.repeat(LOG_DOWNLOAD_LIMIT / line.len() + 10);
+    log.push_str("never read\n");
+    let _http = client::fake()
+        .with(JOB_LOG, client::response().body(log))
+        .prevent_stray_requests();
+    let tail = actions.job_log_tail(77, 4096).await.unwrap();
+    assert!(
+        tail.starts_with("[The log passed 8 MiB: this is the end of its first 8 MiB.]\n"),
+        "{tail}"
+    );
+    assert!(!tail.contains("never read"));
+}

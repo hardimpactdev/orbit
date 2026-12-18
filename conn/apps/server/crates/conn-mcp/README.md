@@ -115,9 +115,10 @@ Where they differ, because the engine does not do it yet:
   `conn_thread_send_attachments` sends as `auto`.
 - `conn_thread_launch`: `root`, `existing_folder`, `existing_worktree` and `worktree` (the engine
   makes the worktree through the server's host before the thread exists). `existing_folder` takes
-  an absolute `folderPath`; the thread works there, no folder is created, and the engine refuses
-  it while the server's folder-launch switch is off. `existing_worktree` binds only the
-  project's root or one of its git worktrees (`conn_vcs::worktree::is_project_worktree`). The
+  an absolute `folderPath`; the thread works there and no folder is created. The engine's
+  folder-launch switch is on by default; an engine with it set off refuses the option.
+  `existing_worktree` binds only the project's root or one of its git worktrees
+  (`conn_vcs::worktree::is_project_worktree`). The
   engine's launch applies the same rule to every client, `orchestration.launchThread` included. No
   `scratch`, no attachments on launch (the three attachment tools are served). The thread
   is recorded as `createdBy: user` (the engine's `launch` sets it). Without `modelSelection`

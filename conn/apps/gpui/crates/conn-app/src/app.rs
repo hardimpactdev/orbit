@@ -39,7 +39,7 @@ mod events;
 mod held_session_tests;
 mod hover_prefetch;
 #[cfg(test)]
-mod late_connect_cache_tests;
+pub(crate) mod late_connect_cache_tests;
 mod linked;
 mod messages;
 mod navigation;
@@ -301,9 +301,6 @@ pub(crate) struct ConnApp {
     /// Messages sent but not yet taken by the server, and the ids of messages that came back
     /// to the composer, for a resend that must not post them twice.
     sends: send_pending::PendingSends,
-    /// True when the active connection came from `CONN_GPUI_*` env vars (skip overwriting
-    /// persisted user `server.json`).
-    env_pinned_server: bool,
     /// Thread state: each environment's engine, and what is open in it (`app/threads.rs`).
     threads: threads::Threads,
     chat: Entity<crate::chat::ChatView>,
@@ -695,7 +692,6 @@ impl ConnApp {
         if let Some(width) = saved_panel_width {
             layout.set_right_panel_width(width);
         }
-        let env_pinned_server = crate::live::server_config_from_env().is_some();
         let server_url = server.as_ref().map(|s| s.config.http_base_url.to_string());
         let server_label = server.as_ref().and_then(|s| s.label.clone());
         let initial_orbit_server_id = server.as_ref().and_then(|s| s.orbit_server_id.clone());
@@ -711,7 +707,9 @@ impl ConnApp {
                 (ShellState::default(), Some(connection))
             }
             // A saved Orbit session waits for the Hub: no fixture, and no connection yet.
-            None if crate::live::awaits_orbit_restore() => (ShellState::default(), None),
+            None if crate::live::launch() == crate::live::Launch::AwaitOrbit => {
+                (ShellState::default(), None)
+            }
             None => {
                 let shell = demo_shell_state();
                 let restored_demo = pending_restore_thread_id
@@ -1108,7 +1106,6 @@ impl ConnApp {
             status: None,
             connection_watch: offline::ConnectionWatch::default(),
             sends: send_pending::PendingSends::with_path(device_db),
-            env_pinned_server,
             threads,
             chat,
             right_panel,

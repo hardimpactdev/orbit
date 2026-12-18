@@ -134,14 +134,6 @@ private struct SettingsEnvironmentsDetailView: View {
     @Bindable var store: CoreStore
     @Environment(\.connTheme) private var theme
 
-    #if DEBUG && targetEnvironment(simulator)
-    @State private var adding = false
-    @State private var pairingURL = ""
-    private var allowsTestManualPairing: Bool {
-        ProcessInfo.processInfo.arguments.contains("--manual-pairing")
-    }
-    #endif
-
     private var linkedNodeScopes: [String] {
         store.linked.keys.sorted {
             (store.linked[$0]?.displayName.lowercased() ?? $0) < (store.linked[$1]?.displayName.lowercased() ?? $1)
@@ -199,11 +191,6 @@ private struct SettingsEnvironmentsDetailView: View {
                     ForEach(store.disabledOrbitLinks, id: \.self) { id in
                         SettingsActionRow(title: "Reconnect " + id) { store.enableOrbitLink(id) }
                     }
-                    #if DEBUG && targetEnvironment(simulator)
-                    if allowsTestManualPairing {
-                        SettingsActionRow(title: "Link environment") { pairingURL = ""; adding = true }
-                    }
-                    #endif
                 }
                 SettingsSection("Active instances") {
                     if activeInstanceScopes.isEmpty {
@@ -220,13 +207,6 @@ private struct SettingsEnvironmentsDetailView: View {
             .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 32)
         }
         .background(theme.background.ignoresSafeArea())
-        #if DEBUG && targetEnvironment(simulator)
-        .alert("Link environment", isPresented: $adding) {
-            TextField("Pairing URL", text: $pairingURL).textInputAutocapitalization(.never)
-            Button("Cancel", role: .cancel) {}
-            Button("Connect") { store.addLinked(pairingURL) }
-        }
-        #endif
         .settingsSheetTitle("Environments")
     }
 }

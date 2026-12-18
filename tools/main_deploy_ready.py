@@ -14,6 +14,7 @@ import github
 import publishing
 
 DEPTH = 200
+KEYED_LOOKUPS = 5
 BINARIES = ("orbit-gateway", "orbit-agent")
 
 
@@ -58,13 +59,44 @@ def github_read(read, arg):
         return read(arg)
 
 
-def active_runs():
-    active = set()
-    for status in ("queued", "in_progress"):
-        path = f"actions/workflows/ci.yml/runs?branch=main&event=push&status={status}&per_page=100"
-        for page in github_read(github.pages, path):
-            active.update(run["head_sha"] for run in page["workflow_runs"])
-    return active
+def is_active_run(run):
+    """Any workflow run that has not reached `completed` can still publish assets."""
+    return run.get("status") != "completed"
+
+
+def recent_push_runs():
+    """Fetch the latest unfiltered main push runs to avoid status-filter listing gaps."""
+    page = github_read(
+        github.api,
+        "actions/workflows/ci.yml/runs?branch=main&event=push&per_page=100",
+    )
+    by_sha = {}
+    for run in page.get("workflow_runs", []):
+        by_sha.setdefault(run["head_sha"], []).append(run)
+    return by_sha
+
+
+def runs_for_sha(sha):
+    """Look up push CI runs for one exact commit SHA without status filters."""
+    page = github_read(
+        github.api,
+        f"actions/workflows/ci.yml/runs?head_sha={sha}&event=push&per_page=100",
+    )
+    return page.get("workflow_runs", [])
+
+
+def has_active_ancestor(candidates, recent, keyed_cache):
+    """Return True if any compatible ancestor has a non-completed main push CI run."""
+    if any(any(is_active_run(run) for run in recent.get(sha, ())) for sha in candidates):
+        return True
+    # Before declaring a terminal failure, directly verify the closest compatible
+    # ancestors by exact head_sha in case the branch listing lagged or omitted them.
+    for sha in candidates[:KEYED_LOOKUPS]:
+        if sha not in keyed_cache:
+            keyed_cache[sha] = runs_for_sha(sha)
+        if any(is_active_run(run) for run in keyed_cache[sha]):
+            return True
+    return False
 
 
 def missing_pairs(chain, assets):
@@ -99,11 +131,13 @@ def wait_for_builds(chain):
     deadline = time.monotonic() + 900
     missing = missing_pairs(chain, published_assets())
     while missing:
-        active = active_runs()
+        recent = recent_push_runs()
+        keyed_cache = {}
         blockers = []
         for binary, limit in missing.items():
             # Only a newer compatible first parent can supersede an unusable pair.
-            if not any(sha in active and binary not in releases(sha) for sha in chain[1:limit]):
+            candidates = [sha for sha in chain[1:limit] if binary not in releases(sha)]
+            if not has_active_ancestor(candidates, recent, keyed_cache):
                 blockers.append(binary)
         remaining = deadline - time.monotonic()
         if blockers or remaining <= 0:

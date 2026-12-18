@@ -237,7 +237,7 @@ async fn ordered(host: &dyn Host, reviews: &dyn TaskReviews, tasks: &[i64]) -> H
 
 pub(super) struct Repository {
     pub(super) github: RepositoryClient,
-    project: i64,
+    pub(super) project: i64,
     pub(super) name: String,
     app_slug: String,
 }

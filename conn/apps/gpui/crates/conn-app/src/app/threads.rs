@@ -73,6 +73,10 @@ pub(super) struct Threads {
     generation: u64,
     /// Threads no engine holds.
     local: HashMap<String, ThreadState>,
+    /// The Tasks panel's agent thread, held by a plain stream of an environment other than the
+    /// one its id resolves to (a same-id thread lists on the primary environment): keyed by
+    /// environment and id so the two never share rows.
+    scoped_local: HashMap<(String, String), ThreadState>,
     /// The threads open now (the selected one and the children asking for approval), by
     /// environment and id.
     open: HashMap<(String, String), Opened>,
@@ -238,6 +242,34 @@ impl ConnApp {
             .as_ref()
             .filter(|s| s.thread_id == id)
             .or_else(|| self.threads.local.get(id))
+    }
+
+    /// `id` as `env`'s stream holds it, whatever environment the id alone resolves to. The
+    /// Tasks panel's agent page reads its thread this way, so a same-id thread of another
+    /// environment never shows in its place.
+    pub(super) fn thread_in(&self, env: &str, id: &str) -> Option<&ThreadState> {
+        if self.thread_env(id) == Some(env) {
+            return self.thread(id);
+        }
+        self.threads
+            .engines
+            .get(env)
+            .and_then(|slot| slot.engine.thread(id))
+            .or_else(|| {
+                self.threads
+                    .scoped_local
+                    .get(&(env.to_owned(), id.to_owned()))
+            })
+    }
+
+    /// Whether a plain stream item of `id` from `env` belongs in [`Threads::scoped_local`]: it is
+    /// the agent page's thread and its id resolves to another environment.
+    fn plain_item_is_scoped(&self, env: Option<&str>, id: &str) -> bool {
+        env.is_some_and(|env| {
+            self.task_agent_key()
+                .is_some_and(|(agent_env, agent_id)| agent_env == env && agent_id == id)
+                && self.thread_env(id) != Some(env)
+        })
     }
 
     /// Where a thread in memory got its first rows: `device` or `server`.
@@ -517,25 +549,36 @@ impl ConnApp {
                     slot.engine.handle_for_subagents(id, generation, item);
                 live_changed
             } else {
+                let scoped = self
+                    .plain_item_is_scoped(env, id)
+                    .then(|| (env.unwrap_or_default().to_owned(), id.to_owned()));
                 let before: Option<HashMap<String, conn_state::SubagentRecord>> =
                     touches_sub.then(|| {
-                        self.threads
-                            .local
-                            .get(id)
-                            .map(|state| {
-                                state
-                                    .current_subagents()
-                                    .filter(|r| r.live())
-                                    .map(|r| (r.id.clone(), r.clone()))
-                                    .collect()
-                            })
-                            .unwrap_or_default()
+                        match &scoped {
+                            Some(key) => self.threads.scoped_local.get(key),
+                            None => self.threads.local.get(id),
+                        }
+                        .map(|state| {
+                            state
+                                .current_subagents()
+                                .filter(|r| r.live())
+                                .map(|r| (r.id.clone(), r.clone()))
+                                .collect()
+                        })
+                        .unwrap_or_default()
                     });
-                let state = self
-                    .threads
-                    .local
-                    .entry(id.to_owned())
-                    .or_insert_with(|| ThreadState::new(id));
+                let state = match scoped {
+                    Some(key) => self
+                        .threads
+                        .scoped_local
+                        .entry(key)
+                        .or_insert_with(|| ThreadState::new(id)),
+                    None => self
+                        .threads
+                        .local
+                        .entry(id.to_owned())
+                        .or_insert_with(|| ThreadState::new(id)),
+                };
                 state.apply(item);
                 before.is_some_and(|before| {
                     let after: HashMap<String, conn_state::SubagentRecord> = state
@@ -680,7 +723,13 @@ impl ConnApp {
             slot.engine.forget_missing(id, generation);
             return;
         }
-        self.threads.local.remove(id);
+        if self.plain_item_is_scoped(env, id) {
+            self.threads
+                .scoped_local
+                .remove(&(env.unwrap_or_default().to_owned(), id.to_owned()));
+        } else {
+            self.threads.local.remove(id);
+        }
         if let Some(env) = env
             && let Some(Opened::Plain(connection)) =
                 self.threads.open.remove(&(env.to_owned(), id.to_owned()))
@@ -780,7 +829,7 @@ impl ConnApp {
     }
 
     #[cfg(test)]
-    pub(super) fn has_engine_for_test(&self, env: &str) -> bool {
+    pub(crate) fn has_engine_for_test(&self, env: &str) -> bool {
         self.threads.engines.contains_key(env)
     }
 
@@ -790,15 +839,40 @@ impl ConnApp {
     }
 
     #[cfg(test)]
-    pub(super) fn engine_stored_for_test(&self, env: &str, id: &str) -> bool {
+    pub(crate) fn engine_stored_for_test(&self, env: &str, id: &str) -> bool {
         self.threads
             .engines
             .get(env)
             .is_some_and(|slot| slot.engine.stored(id))
     }
 
+    /// Test helper: the device database a launch with `CONN_GPUI_CONFIG_DIR=<config_dir>`
+    /// uses, resolved as the app does (`None` in demo mode). Tests pass the directory rather
+    /// than set the variable, which would move every parallel test's stores.
     #[cfg(test)]
-    pub(super) fn device_db_for_test(&self) -> Option<&std::path::Path> {
+    pub(crate) fn device_db_in_config_dir_for_test(
+        config_dir: &std::path::Path,
+    ) -> Option<PathBuf> {
+        Threads::resolve_device_db_from(
+            crate::live::demo_mode_enabled(),
+            Some(config_dir.join("orbit-sessions.json")),
+        )
+    }
+
+    /// Test helper: `id` as `env`'s stream holds it ([`Self::thread_in`]).
+    #[cfg(test)]
+    pub(crate) fn thread_in_for_test(&self, env: &str, id: &str) -> Option<&ThreadState> {
+        self.thread_in(env, id)
+    }
+
+    /// Test helper: whether `id` is open on `env`.
+    #[cfg(test)]
+    pub(crate) fn thread_open_in_env_for_test(&self, env: &str, id: &str) -> bool {
+        self.is_thread_open_in_env(env, id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn device_db_for_test(&self) -> Option<&std::path::Path> {
         self.threads.db.as_deref()
     }
 
@@ -832,7 +906,7 @@ impl ConnApp {
         {
             return true;
         }
-        if let Some(connection) = self.connection_for_thread(id) {
+        if let Some(connection) = self.connection_for_env(env) {
             connection.refresh_thread(id);
             return true;
         }
@@ -846,7 +920,7 @@ impl ConnApp {
             slot.engine.resubscribe(id);
             return;
         }
-        if let Some(connection) = self.connection_for_thread(id) {
+        if let Some(connection) = self.connection_for_env(env) {
             connection.refresh_thread(id);
         }
     }
@@ -971,11 +1045,15 @@ impl ConnApp {
             .into_iter()
             .chain(self.child_approvals.open_children())
             .chain(self.speculative.thread())
-            .chain(self.task_agent_thread())
         {
             if let Some(env) = self.thread_env(id) {
                 want.insert((env.to_owned(), id.to_owned()));
             }
+        }
+        // The Tasks panel's agent page opens its thread on its own environment, never on the
+        // one its id alone resolves to.
+        if let Some(key) = self.task_agent_key() {
+            want.insert(key);
         }
 
         let plan = self.sidebar_agent_parents_plan();
@@ -1043,6 +1121,7 @@ impl ConnApp {
                 }
                 Some(Opened::Plain(connection)) => {
                     connection.unsubscribe_thread(&key.1);
+                    self.threads.scoped_local.remove(&key);
                     if self.threads.cold_plain_probes.remove(&key)
                         && !self.thread_has_live_subagent(&key.1)
                     {
@@ -1063,11 +1142,18 @@ impl ConnApp {
                     self.finish_open_later(key.clone(), generation, pending, cx);
                 }
                 self.threads.open.insert(key, Opened::Engine(generation));
-            } else if let Some(connection) = self.connection_for_thread(&key.1) {
-                self.threads
-                    .local
-                    .entry(key.1.clone())
-                    .or_insert_with(|| ThreadState::new(key.1.clone()));
+            } else if let Some(connection) = self.connection_for_env(&key.0) {
+                if self.plain_item_is_scoped(Some(&key.0), &key.1) {
+                    self.threads
+                        .scoped_local
+                        .entry(key.clone())
+                        .or_insert_with(|| ThreadState::new(key.1.clone()));
+                } else {
+                    self.threads
+                        .local
+                        .entry(key.1.clone())
+                        .or_insert_with(|| ThreadState::new(key.1.clone()));
+                }
                 connection.subscribe_thread(&key.1);
                 self.threads.open.insert(key, Opened::Plain(connection));
             }

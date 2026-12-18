@@ -15,12 +15,8 @@ use super::*;
 const OFF: &str = "Launching a thread in an existing folder is turned off on this server.";
 const NO_WORKTREE: &str = "A thread bound to its own folder cannot delegate into a new worktree.";
 
-/// The one place that turns the switch on.
-fn folder_launch_on(config: &mut conn_engine::EngineConfig) {
-    config.folder_launch = true;
-}
-
-/// A fixture like `build_fixture`, with the switch set by [`folder_launch_on`] when `on`, and
+/// A fixture like `build_fixture`, with the switch set to `on` explicitly (the engine's
+/// default is on since 2G-8), and
 /// the fake provider kept so a test can read what it opened.
 struct Rig {
     f: Fixture,
@@ -61,9 +57,7 @@ fn rig_linked(
     }];
     config.providers = vec![dynamic];
     config.host = host.or_else(|| Some(Arc::new(super::threads_handoff::FilesHost(files.clone()))));
-    if on {
-        folder_launch_on(&mut config);
-    }
+    config.folder_launch = on;
     let engine = Arc::new(SqliteEngine::open(config).unwrap());
     let panels = super::feature_ports::FakePanelsPort::default();
     let test_logins = super::feature_ports::FakeTestLoginsPort::default();

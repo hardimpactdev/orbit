@@ -23,7 +23,7 @@ fn data(value: Value) -> ToolbarData {
     }
 }
 
-fn payload() -> ToolbarData {
+pub(crate) fn payload() -> ToolbarData {
     data(json!({
         "request_id": "r1",
         "profiler": {
@@ -75,7 +75,7 @@ fn payload() -> ToolbarData {
     }))
 }
 
-fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<WebToolbar>) {
+pub(crate) fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<WebToolbar>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         let theme = conn_theme::theme_by_id("dark-ocean").expect("built-in theme");
@@ -113,7 +113,7 @@ fn mount(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<WebToolbar>) {
     })
 }
 
-fn has(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) -> bool {
+pub(crate) fn has(cx: &mut TestAppContext, window: AnyWindowHandle, label: &str) -> bool {
     cx.update_window(window, |_, window, cx| {
         window.render_frame(cx);
         window.try_find_by_label(label).is_some()
@@ -299,8 +299,13 @@ fn the_orbit_panel_renders_every_tab_for_a_known_instance(cx: &mut TestAppContex
     });
     assert!(
         !has(cx, window, "Orbit"),
-        "the item stays hidden until Orbit knows the page"
+        "no Orbit entry for a host Orbit cannot serve"
     );
+    cx.update(|cx| {
+        bar.update(cx, |bar, cx| {
+            bar.on_page_data(Some(payload()), "https://dlf.test/", cx)
+        })
+    });
     let process = |id, name: &str, status| OrbitProcess {
         id,
         name: name.to_owned(),
@@ -317,13 +322,13 @@ fn the_orbit_panel_renders_every_tab_for_a_known_instance(cx: &mut TestAppContex
                     instance_id: 27,
                     node_name: Some("beast".to_owned()),
                 },
-                processes: vec![
-                    process(1, "vite", ProcessStatus::Running),
-                    process(2, "queue", ProcessStatus::Crashed),
-                    process(3, "cache", ProcessStatus::Unknown),
-                ],
                 error: Some("Could not stop queue: refused".to_owned()),
             };
+            bar.orbit.set_processes_for_test(vec![
+                process(1, "vite", ProcessStatus::Running),
+                process(2, "queue", ProcessStatus::Crashed),
+                process(3, "cache", ProcessStatus::Unknown),
+            ]);
             bar.orbit.set_dependencies_for_test(OrbitDependencies {
                 composer: Some(vec![Dependency {
                     id: "laravel/framework".to_owned(),
@@ -438,8 +443,6 @@ mod bridge {
     use super::*;
     use conn_web::ToolbarResponse;
 
-    use crate::OrbitTool;
-
     macro_rules! fixture {
         ($name:literal) => {
             include_str!(concat!(
@@ -510,9 +513,8 @@ mod bridge {
     }
 
     /// A page load as the browser panel reports it: load start, the document's headers, then
-    /// DOMContentLoaded with the inline data or without. The Orbit item looks the page's domain
-    /// up once per domain change (2C-5 owns that lookup); here it has already found nothing, as
-    /// it does when the Hub is unavailable, so only the diagnostics paths remain to run.
+    /// DOMContentLoaded with the inline data or without. The Orbit entry makes no request of its
+    /// own: with the Gateway fake armed, any eager lookup would panic here.
     fn load_page(
         cx: &mut TestAppContext,
         bar: &Entity<WebToolbar>,
@@ -525,7 +527,6 @@ mod bridge {
             bar.update(cx, |bar, cx| {
                 bar.on_response(response, cx);
                 bar.on_load_start(cx);
-                OrbitTool::lookup_failed_for_test(bar, &page, cx);
                 bar.on_page_data(inline_data, &page, cx);
             });
         });
@@ -657,7 +658,6 @@ mod bridge {
             cx.update(|cx| {
                 bar.update(cx, |bar, cx| {
                     bar.set_tab_key(&format!("api:{}", url(&forced)), cx);
-                    OrbitTool::lookup_failed_for_test(bar, &url(&forced), cx);
                     bar.receive_http_response("GET", &url(&forced), &response, cx);
                 });
             });
@@ -735,7 +735,6 @@ mod bridge {
                 bar.update(cx, |bar, cx| {
                     bar.on_response(response, cx);
                     bar.on_load_start(cx);
-                    OrbitTool::lookup_failed_for_test(bar, &page, cx);
                     bar.on_page_data(None, &page, cx);
                 });
             });
@@ -787,10 +786,66 @@ mod bridge {
     #[gpui_kit::test]
     #[should_panic(expected = "reached the Orbit Gateway")]
     fn the_gateway_fake_panics_when_anything_reaches_it(cx: &mut TestAppContext) {
-        // The fake is live: the Orbit item's lookup of a new domain reaches it.
+        // The fake is live: only the user's explicit request reaches it.
         let (_window, bar) = mount_without_hub(cx);
         let html = load(fixture!("laravel-html"));
-        cx.update(|cx| bar.update(cx, |bar, cx| bar.on_page_data(None, &url(&html), cx)));
+        cx.update(|cx| {
+            bar.update(cx, |bar, cx| {
+                bar.set_environment("env-27".to_owned(), cx);
+                bar.on_page_data(None, &url(&html), cx);
+                bar.load_orbit_controls(cx);
+            });
+        });
+    }
+
+    #[gpui_kit::test]
+    fn navigation_and_responses_show_an_idle_orbit_entry_without_any_request(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::orbit::OrbitState;
+        let (window, bar) = mount_without_hub(cx);
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.set_environment("env-27".to_owned(), cx)));
+        let html = load(fixture!("laravel-html"));
+        load_page(cx, &bar, &html, None);
+        let xhr = load(fixture!("laravel-xhr"));
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.on_response(native(&xhr, false), cx)));
+        assert!(has(cx, window, "Timings"));
+        assert!(has(cx, window, "Orbit"), "the idle entry");
+        // Opening the panel (hover or click) is not a request either: it offers the load.
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.toggle(PanelId::Orbit, cx)));
+        assert!(has(cx, window, "orbit panel"));
+        assert!(has(cx, window, "Load Orbit controls"));
+        assert_eq!(
+            cx.update(|cx| bar.read(cx).orbit.state.clone()),
+            OrbitState::Idle
+        );
+        // Another domain: still nothing asked.
+        let symfony = load(fixture!("symfony-html"));
+        load_page(cx, &bar, &symfony, None);
+        assert!(has(cx, window, "Orbit"));
+    }
+
+    #[gpui_kit::test]
+    fn an_unbound_thread_refuses_controls_without_a_request_and_keeps_diagnostics(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::orbit::OrbitState;
+        use conn_web_toolbar::orbit::OrbitRefusal;
+        let (window, bar) = mount_without_hub(cx);
+        let html = load(fixture!("laravel-html"));
+        load_page(cx, &bar, &html, None);
+        cx.update(|cx| {
+            bar.update(cx, |bar, cx| {
+                bar.toggle(PanelId::Orbit, cx);
+                bar.load_orbit_controls(cx);
+            });
+        });
+        assert_eq!(
+            cx.update(|cx| bar.read(cx).orbit.state.clone()),
+            OrbitState::Refused(OrbitRefusal::NoEnvironment)
+        );
+        assert!(has(cx, window, "Timings"), "diagnostics stay");
+        assert!(has(cx, window, "Try again"));
     }
 
     fn base64_decode(text: &str) -> Vec<u8> {

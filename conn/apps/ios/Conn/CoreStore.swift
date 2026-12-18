@@ -453,7 +453,9 @@ final class CoreStore {
         } catch {
             lastError = error.localizedDescription
         }
-        let saved = KeychainStore.loadSession(scope: scope).map {
+        // A session saved by the removed manual pairing (no Orbit server id) is discarded: it
+        // neither reconnects nor draws its old Station's threads at launch.
+        let saved = KeychainStore.loadSession(scope: scope).flatMap { $0.orbitServerId == nil ? nil : $0 }.map {
             FfiSavedSession(
                 serverUrl: $0.serverURL,
                 bearer: $0.bearerToken,
@@ -464,11 +466,13 @@ final class CoreStore {
         }
         fleetID = saved?.orbitServerId
         if scope.isEmpty {
-            guard !arguments.contains("--manual-pairing") else { return }
             session?.launch(saved: saved)
             linkedOrder = UserDefaults.standard.stringArray(forKey: "linkedSessions") ?? []
             for id in linkedOrder {
-                guard let savedChild = KeychainStore.loadSession(scope: id) else { continue }
+                // A session saved by the removed manual pairing has no Orbit server id: Rust
+                // discards it, so it gets no scope here either.
+                guard let savedChild = KeychainStore.loadSession(scope: id), savedChild.orbitServerId != nil
+                else { continue }
                 let child = CoreStore(scope: id, deferOrbit: true, publications: publications)
                 child.isOrbitInstance = savedChild.orbitInstanceId != nil
                 child.onThreadActivity = { [weak self] in self?.scheduleDemandRefresh() }
@@ -686,22 +690,6 @@ final class CoreStore {
     /// "Try again" on the Orbit screen: repeats the failed attempt's target.
     func retry() {
         session?.retry()
-    }
-
-    func showManualPairing() {
-        discardComposerDrafts()
-        session?.connectManually()
-    }
-
-    func connectWithPairingURL(_ raw: String) {
-        lastError = nil
-        do {
-            let parsed = try PairingURLParser.parse(raw)
-            discardComposerDrafts()
-            session?.pairManual(serverUrl: parsed.serverURL, pairingCode: parsed.pairingCode)
-        } catch {
-            lastError = error.localizedDescription
-        }
     }
 
     func assetURL(id: String, name: String, mime: String, mcp: Bool = false) async throws -> URL {
@@ -1175,20 +1163,6 @@ final class CoreStore {
         } catch {
             lastError = error.localizedDescription
         }
-    }
-
-    func addLinked(_ raw: String) {
-        do {
-            let parsed = try PairingURLParser.parse(raw)
-            guard !([self] + Array(linked.values)).contains(where: { $0.serverURL == parsed.serverURL }) else {
-                lastError = "This environment is already linked."
-                return
-            }
-            let id = UUID().uuidString
-            let child = CoreStore(scope: id, publications: publications)
-            child.connectWithPairingURL(raw)
-            registerLinked(child)
-        } catch { lastError = error.localizedDescription }
     }
 
     var disabledOrbitLinks: [String] {

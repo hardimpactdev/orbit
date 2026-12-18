@@ -4,17 +4,12 @@
 //! after a restart (cold resume), and a shared child inherits it. A removed or retargeted folder
 //! stops the turn and keeps the binding. A refusal makes no thread, run, folder or project.
 //!
-//! Everything goes through JSON commands and projections, so the only new Rust symbol is the
-//! switch set in [`folder_launch_on`].
+//! Everything goes through JSON commands and projections. The switch is on by default since
+//! activation (2G-8); `Rig::open(false)` sets it off to prove the opt-out still refuses.
 
 use std::sync::atomic::Ordering;
 
 use super::*;
-
-/// The 2G-3 switch. The base-revision proof replaces this body with nothing.
-fn folder_launch_on(config: &mut EngineConfig) {
-    config.folder_launch = true;
-}
 
 /// Two registered projects (each a git repository), a host and a fake provider, in one temp
 /// folder. `open` makes an engine on the same store, so a second call is a restart.
@@ -45,6 +40,12 @@ impl Rig {
 
     /// An engine on this rig's store with the switch `on` or off, and its provider.
     fn open(&self, on: bool) -> (SqliteEngine, Arc<FakeProvider>) {
+        self.open_with(Some(on))
+    }
+
+    /// An engine on this rig's store, and its provider. `None` leaves the switch as
+    /// [`EngineConfig::new`] sets it.
+    fn open_with(&self, on: Option<bool>) -> (SqliteEngine, Arc<FakeProvider>) {
         let provider = Arc::new(FakeProvider::new("claudeAgent"));
         let mut config = EngineConfig::new(self.db.path());
         config.home = Some(self.base.join("home"));
@@ -57,8 +58,8 @@ impl Rig {
             .collect();
         config.providers = vec![provider.clone()];
         config.host = Some(self.host.clone());
-        if on {
-            folder_launch_on(&mut config);
+        if let Some(on) = on {
+            config.folder_launch = on;
         }
         (SqliteEngine::open(config).unwrap(), provider)
     }
@@ -223,6 +224,43 @@ async fn lifecycle(rig: &Rig, id: &str, folder: &str) {
     assert_bound(&p, folder, &rig.project);
     engine.shutdown().await;
     drop(engine);
+}
+
+/// Activation (2G-8): an engine made by an untouched [`EngineConfig::new`] launches into an
+/// existing folder, and a missing folder is still refused with no thread and no fallback to
+/// the project root.
+#[tokio::test(flavor = "current_thread")]
+async fn the_default_config_launches_into_a_folder_and_refuses_a_missing_one() {
+    assert!(
+        EngineConfig::new("unused.sqlite").folder_launch,
+        "on by default"
+    );
+    let rig = Rig::new("default-on");
+    let folder = rig.dir("default");
+    let (engine, provider) = rig.open_with(None);
+    let launched = accepted(&engine, rig.launch("d-ok", &folder)).await;
+    assert_eq!(launched["threadId"], "d-ok");
+    let p = run_to_end(&engine, "d-ok", "run:d-ok:1").await;
+    assert_bound(&p, &folder, &rig.project);
+    assert_eq!(
+        cwds(&provider),
+        [json!(folder)],
+        "the turn runs in the folder"
+    );
+    engine.shutdown().await;
+    drop(engine);
+
+    let (engine, provider) = rig.open_with(None);
+    let missing = rig.path("never/made");
+    refused_launch(
+        &engine,
+        &provider,
+        "default-missing",
+        rig.launch("d-missing", &missing),
+        "does not exist",
+    )
+    .await;
+    assert!(!Path::new(&missing).exists(), "the refusal made no folder");
 }
 
 /// Two different plain folders: each launch stays in its own folder through every phase, and
@@ -808,7 +846,7 @@ async fn another_projects_folder_is_found_through_its_link() {
     ];
     config.providers = vec![provider.clone()];
     config.host = Some(rig.host.clone());
-    folder_launch_on(&mut config);
+    config.folder_launch = true;
     let engine = SqliteEngine::open(config).unwrap();
     let projects = world(&engine).await["projects"].as_array().unwrap().len();
     assert_eq!(projects, 2);

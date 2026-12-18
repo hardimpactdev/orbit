@@ -131,6 +131,9 @@ async fn update_validates_its_fields(app: Application) {
         json!({"platform": "windows"}),
         json!({"platform": "macos", "wireguard_public_key": "abc"}),
         json!({"platform": "macos", "wireguard_public_key": STANDARD.encode([1u8; 31])}),
+        json!({"dns_server_override": 5}),
+        json!({"dns_server_override": "not-an-ip"}),
+        json!({"dns_server_override": "8.8.8.8"}),
     ] {
         let (status, res) = patch(&state, "n1", body.clone()).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {res}");

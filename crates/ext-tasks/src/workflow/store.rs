@@ -113,22 +113,41 @@ pub(crate) async fn agents(task: i64, work: Option<i64>) -> HostResult<Vec<Agent
     .collect()
 }
 
+/// Stores the metrics Conn reported for exactly `agent`'s conversation `conversation` on `environment`, on the agent's
+/// row and on that conversation's own record. A reply about a conversation the agent no longer holds is stale, from an
+/// earlier attempt, and changes neither.
 pub(crate) async fn save_metrics(
     agent: i64,
+    (environment, conversation): (&str, &str),
     usage: Option<&Usage>,
     diff: Option<&LineDiff>,
 ) -> HostResult<()> {
-    sql("UPDATE task_agents SET usage = coalesce(?2, usage), line_diff = coalesce(?3, line_diff) WHERE id = ?1")?
-        .bind(agent)
-        .bind(usage.map(encode).transpose()?)
-        .bind(diff.map(encode).transpose()?)
-        .statement()
-        .await
-        .map_err(crate::database_error)?;
+    let usage = usage.map(encode).transpose()?;
+    let diff = diff.map(encode).transpose()?;
+    crate::conversations::save_metrics(
+        agent,
+        environment,
+        conversation,
+        usage.as_deref(),
+        diff.as_deref(),
+    )
+    .await?;
+    sql(
+        "UPDATE task_agents SET usage = coalesce(?4, usage), line_diff = coalesce(?5, line_diff)
+         WHERE id = ?1 AND environment_id = ?2 AND conversation_id = ?3",
+    )?
+    .bind(agent)
+    .bind(environment)
+    .bind(conversation)
+    .bind(usage)
+    .bind(diff)
+    .statement()
+    .await
+    .map_err(crate::database_error)?;
     Ok(())
 }
 
-pub(super) fn metric<T: DeserializeOwned>(
+pub(crate) fn metric<T: DeserializeOwned>(
     row: &laravel::db::Row,
     column: usize,
 ) -> HostResult<Option<T>> {
@@ -138,6 +157,7 @@ pub(super) fn metric<T: DeserializeOwned>(
         .transpose()
 }
 
+/// Records `agent`'s accepted turn: its current conversation, and that conversation's lasting record.
 pub(super) async fn accept(agent: i64, accepted: &AcceptedTaskTurn) -> HostResult<()> {
     sql("UPDATE task_agents SET state = 'working', environment_id = ?2, conversation_id = ?3 WHERE id = ?1")?
         .bind(agent)
@@ -145,7 +165,7 @@ pub(super) async fn accept(agent: i64, accepted: &AcceptedTaskTurn) -> HostResul
         .bind(&accepted.thread_id)
         .statement()
         .await.map_err(crate::database_error)?;
-    Ok(())
+    crate::conversations::accept(agent, &accepted.environment_id, &accepted.thread_id).await
 }
 
 /// Sets the selection an agent without a conversation launches with. No turn ran on its earlier selection.

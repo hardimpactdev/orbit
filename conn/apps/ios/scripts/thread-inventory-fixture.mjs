@@ -5,6 +5,9 @@
 // pending read; the linked server accepts only that held bearer and reports what it served. Then a
 // cold saved launch: the Gateway refuses again, the app relaunches with its saved sessions, and the
 // saved held bearer must open nothing until the Gateway holds the session again.
+// Every environment connects through the Gateway's held sessions, as the app has no other way in:
+// the primary Node is the fleet's primary agent, and the linked server is a Node that discovery
+// connects (inventory) or an Instance that thread links open (sleeping, session-open).
 // The Orbit Gateway it serves is thread-inventory-gateway.mjs. CONN_FIXTURE_GATEWAY selects its
 // version: orbit-held-session-v1 (default, the current contract) or legacy-pairing-v0 (the
 // retired environment list and pairing links, only to replay old builds).
@@ -236,13 +239,18 @@ const heldSecret = randomBytes(16).toString("hex");
 const heldToken = (id) => "synthetic-held-" + id + "-" + heldSecret;
 const DENIED = ["node_access.required", "Node access is required.",
   { consumer_node: { name: "phone" }, serving_node: { name: NODE } }];
+// The child-project scenario serves only the primary's threads.
+const linkedServer = childProjectTest ? {}
+  : sleepingTest || sessionTest
+    ? { linked: { kind: "instance", instanceId: 19, label: "Linked instance", url: linked.url } }
+    : { linked: { kind: "node", label: "Linked machine", url: linked.url } };
 const gateway = createGateway({
   version: process.env.CONN_FIXTURE_GATEWAY || CURRENT,
   servers: {
-    primary: { kind: "node", url: primary.url },
+    primary: { kind: "node", primary: true, url: primary.url },
     ...(witness ? { witness: { kind: "node", url: witness.url },
       "witness-alias": { kind: "node", url: witness.url } } : {}),
-    linked: { kind: "instance", instanceId: 19, label: "Linked instance", url: linked.url },
+    ...linkedServer,
   },
   token: heldToken,
   // Two operation:show reads per hold, so the app polls a running hold before it ends.
@@ -442,8 +450,6 @@ const child = spawn("xcodebuild", ["test", "-project", "apps/ios/Conn.xcodeproj"
   "CODE_SIGN_IDENTITY=-"], { cwd: root, stdio: "inherit", env: { ...process.env,
     TEST_RUNNER_CONN_ARCHIVED_CHILD: archivedChild ? "1" : "0",
     TEST_RUNNER_CONN_INVENTORY_FIXTURE: control.url.href,
-    TEST_RUNNER_CONN_PAIRING_URL: primary.url + "#token=test",
-    TEST_RUNNER_CONN_LINKED_PAIRING_URL: linked.url + "#token=test",
   } });
 child.on("exit", (code) => {
   if (gateway.state.retiredCalls.length) {
