@@ -65,6 +65,12 @@ packages:
   orbit-agent:
     proofs: [vpn-peers, agent-execution]
   # Each development Instance runs this Conn Server. The archive includes conn-server and sdk-host for Claude’s Agent SDK.
+  # This pin predates the saved-folder reader, so it is only the legacy restart fallback. Hub's verified Linux Station
+  # release is the only Station a new Instance runs: Hub pins and rolls back only to commits at or above the
+  # reader-capable floor `a89625ca6d5dfee7b1d223e574b3644ee67f89e4` (PR #540, `STATION_FLOOR_COMMIT` in
+  # `crates/gateway/src/gateway_release/station.rs`). It checks commit ancestry on `main`, never this version and never
+  # Conn Server's Cargo version. Without such a release, creating a new Instance fails with `conn.station_release_missing`.
+  # Only an existing Instance's restart may install this pin, on a node that has no complete Station active.
   conn-server:
     proofs: [agent-execution]
     version: "0.7.5"
