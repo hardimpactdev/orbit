@@ -130,8 +130,8 @@ pub(super) async fn observe(project: i64, pull: u64, head: &Commit) -> HostResul
     read(project, pull).await
 }
 
-/// Records `check` as the red check on `head`. The first failure on a head stays: a later one on the same head, or a
-/// rerun, changes nothing. A failure on another head replaces the earlier head's.
+/// Records `check` as the red check on `head`. The first failure stays: a later one, or a rerun, changes nothing, and
+/// neither does a failure on another head. Only [`observe`] of a new live head clears it.
 pub(super) async fn record_failure(
     project: i64,
     pull: u64,
@@ -149,7 +149,7 @@ pub(super) async fn record_failure(
                     failed_sha = excluded.failed_sha, failed_check = excluded.failed_check,
                     failed_check_id = excluded.failed_check_id, failed_run_id = excluded.failed_run_id,
                     failed_at = excluded.failed_at
-                 WHERE factory_pull_state.failed_sha IS NOT excluded.failed_sha",
+                 WHERE factory_pull_state.failed_sha IS NULL",
             )
             .bind(project)
             .bind(number(pull)?)
@@ -241,7 +241,23 @@ pub(super) async fn record_group(
     .await
 }
 
-/// Forgets a pull request that merged or closed.
+/// Ends a manual dequeue's hold: the pull request was reopened, a fresh request to queue it. A failure veto stays.
+pub(super) async fn release_dequeue(project: i64, pull: u64) -> HostResult<()> {
+    execute(
+        default_connection()
+            .map_err(database_error)?
+            .query(
+                "UPDATE factory_pull_state SET dequeued_sha = NULL, dequeued_reason = NULL, dequeued_group_sha = NULL,
+                    dequeued_at = NULL
+                 WHERE project_id = ?1 AND pull_request = ?2",
+            )
+            .bind(project)
+            .bind(number(pull)?),
+    )
+    .await
+}
+
+/// Forgets a pull request that merged. One closed unmerged keeps its row, so reopening the same head keeps its veto.
 pub(super) async fn remove(project: i64, pull: u64) -> HostResult<()> {
     execute(
         default_connection()
@@ -291,6 +307,8 @@ mod tests {
         record_failure(project, 5, &x, &check("test"))
             .await
             .unwrap();
+        // A late failure of another head never replaces the live head's.
+        record_failure(project, 5, &y, &check("old")).await.unwrap();
         let state = observe(project, 5, &x).await.unwrap();
         assert_eq!(state.failed_check.as_deref(), Some("lint"));
         assert_eq!(state.hold(&x).unwrap().code, "tasks.pr_merge.failed_check");

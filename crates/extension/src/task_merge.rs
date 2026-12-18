@@ -170,6 +170,8 @@ pub enum MergeEvent {
         number: u64,
         /// Head at delivery time.
         head: Commit,
+        /// The pull request was reopened: a fresh request to queue it, which ends a manual dequeue's hold.
+        reopened: bool,
     },
     /// A pull request closed as merged and may unblock its dependency group.
     Merged {

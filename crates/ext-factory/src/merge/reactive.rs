@@ -99,13 +99,22 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
         standalone.clear();
     }
     record(&*host, project, &event, &published, &standalone).await?;
+    let named = match &event {
+        MergeEvent::Checks {
+            head,
+            failed: Some(failed),
+            ..
+        } => Some((head, failed)),
+        _ => None,
+    };
 
     let mut acted = 0;
     for &(task, number) in &published {
-        acted += usize::from(reconcile_pull(&host, &reviews, project, Some(task), number).await?);
+        acted +=
+            usize::from(reconcile_pull(&host, &reviews, project, Some(task), number, named).await?);
     }
     for &number in &standalone {
-        acted += usize::from(reconcile_pull(&host, &reviews, project, None, number).await?);
+        acted += usize::from(reconcile_pull(&host, &reviews, project, None, number, named).await?);
     }
     Ok(acted)
 }
@@ -118,15 +127,26 @@ async fn concerned(
     event: &MergeEvent,
 ) -> HostResult<(Vec<(i64, u64)>, Vec<u64>)> {
     Ok(match event {
-        MergeEvent::Checks { head, pulls, .. } => {
+        MergeEvent::Checks {
+            head,
+            pulls,
+            failed,
+            ..
+        } => {
             let published: Vec<_> = reviews
                 .published_tasks(project, TaskPublicationMatch::Commit(head.clone()))
                 .await?
                 .into_iter()
                 .filter(|(_, number)| pulls.is_empty() || pulls.contains(number))
                 .collect();
+            let mut numbers = pulls.clone();
+            // A commit status names no pull request: a red one concerns every open pull request at its head, so its
+            // failure is kept however quickly a rerun turns it green.
+            if pulls.is_empty() && failed.is_some() && settings::auto_merge(project).await? {
+                numbers = open_at(host, project, head).await?;
+            }
             let mut standalone = Vec::new();
-            for &number in pulls {
+            for number in numbers {
                 if !published.iter().any(|&(_, published)| published == number)
                     && unpublished(reviews, project, number).await?
                 {
@@ -167,8 +187,25 @@ async fn concerned(
     })
 }
 
-/// Records what the delivery itself says before anything reads GitHub: a red check, which a rerun may turn green before
-/// the read, and a dequeue, which GitHub shows nowhere else.
+/// The Project's open pull requests whose head is `head`.
+async fn open_at(host: &dyn Host, project: i64, head: &Commit) -> HostResult<Vec<u64>> {
+    let repository = match connected_repository(host, project).await {
+        Err(refusal) if IDLE.contains(&refusal.code) => return Ok(Vec::new()),
+        repository => repository?,
+    };
+    Ok(repository
+        .github
+        .list_open_pulls()
+        .await
+        .map_err(github_error)?
+        .into_iter()
+        .filter(|pull| pull.head.sha == head.as_str())
+        .map(|pull| pull.number)
+        .collect())
+}
+
+/// Records what the delivery itself says and GitHub shows nowhere else, before anything reads GitHub: a dequeue, a
+/// destroyed merge group, and a reopening, which ends a manual dequeue's hold.
 async fn record(
     host: &dyn Host,
     project: i64,
@@ -183,14 +220,12 @@ async fn record(
             .chain(standalone.iter().copied())
     };
     match event {
-        MergeEvent::Checks {
-            head,
-            failed: Some(failed),
+        MergeEvent::PullRequest {
+            number,
+            reopened: true,
             ..
-        } => {
-            for number in numbers() {
-                state::record_failure(project, number, head, failed).await?;
-            }
+        } if numbers().next().is_some() => {
+            state::release_dequeue(project, *number).await?;
         }
         MergeEvent::Dequeued {
             number,
@@ -232,7 +267,7 @@ pub(super) async fn task_published(task: i64) -> HostResult<()> {
     let Some(TaskPullRequest { number, .. }) = target.pull_request else {
         return Ok(());
     };
-    reconcile_pull(&host, &reviews, target.project, Some(task), number)
+    reconcile_pull(&host, &reviews, target.project, Some(task), number, None)
         .await
         .map(drop)
 }
@@ -272,7 +307,7 @@ async fn reconcile_project(
         .published_tasks(project, TaskPublicationMatch::Any)
         .await?;
     for &(task, number) in &published {
-        if let Err(error) = reconcile_pull(host, reviews, project, Some(task), number).await {
+        if let Err(error) = reconcile_pull(host, reviews, project, Some(task), number, None).await {
             tracing::warn!(
                 project,
                 task,
@@ -300,7 +335,7 @@ async fn reconcile_project(
             && ((pull.user.kind == "User" && pull.user.id == TRUSTED_AUTHOR_ID)
                 || repository.looks_like_app(pull))
     }) {
-        if let Err(error) = reconcile_pull(host, reviews, project, None, pull.number).await {
+        if let Err(error) = reconcile_pull(host, reviews, project, None, pull.number, None).await {
             tracing::warn!(
                 project,
                 pr = pull.number,
@@ -315,16 +350,35 @@ async fn reconcile_project(
 /// Reconciles pull request `number` of Project `project` with what GitHub shows now. `task` is the top-level task that
 /// published it, or `None` for a pull request no task published. Idempotent: a duplicate webhook or a tick that finds
 /// nothing new changes nothing. Answers whether it started something: a queue admission, a conflict or a red CI round.
+/// `named` is a red check a delivery named on a commit: it is recorded only when that commit is the live head.
 pub(super) async fn reconcile_pull(
     host: &Arc<dyn Host>,
     reviews: &Arc<dyn TaskReviews>,
     project: i64,
     task: Option<i64>,
     number: u64,
+    named: Option<(&Commit, &FailedCheck)>,
 ) -> HostResult<bool> {
     match task {
-        Some(task) => reconcile_task(host, reviews, project, task, number).await,
-        None => reconcile_standalone(host, reviews, project, number).await,
+        Some(task) => reconcile_task(host, reviews, project, task, number, named).await,
+        None => reconcile_standalone(host, reviews, project, number, named).await,
+    }
+}
+
+/// Records the red check a delivery named on `head` once the live read confirmed `head` is the pull request's head. A
+/// rerun does not move the head, so the failure is kept however quickly the rerun turns green; a late delivery for an
+/// earlier head records nothing.
+async fn record_named(
+    project: i64,
+    number: u64,
+    head: &Commit,
+    named: Option<(&Commit, &FailedCheck)>,
+) -> HostResult<()> {
+    match named {
+        Some((commit, failed)) if commit == head => {
+            state::record_failure(project, number, head, failed).await
+        }
+        _ => Ok(()),
     }
 }
 
@@ -334,6 +388,7 @@ async fn reconcile_task(
     project: i64,
     task: i64,
     number: u64,
+    named: Option<(&Commit, &FailedCheck)>,
 ) -> HostResult<bool> {
     if !conflicts_enabled(&**host).await?
         || publication(&**reviews, project, task)
@@ -359,12 +414,13 @@ async fn reconcile_task(
         // A merge may let the next task of a dependency group into the queue.
         return admit_task(host, reviews, project, task, pull, None).await;
     }
+    // A pull request closed unmerged keeps its veto: reopened on the same head, it stays out.
     if pull.state != "open" {
-        state::remove(project, number).await?;
         return Ok(false);
     }
     let head = commit(&pull.head.sha)?;
     state::observe(project, number, &head).await?;
+    record_named(project, number, &head, named).await?;
 
     // A confirmed conflict comes first, with or without `auto_merge`, and needs no CI read: a task under repair is
     // never admitted, and its repaired head clears what was recorded for this one.
@@ -590,6 +646,7 @@ async fn reconcile_standalone(
     reviews: &Arc<dyn TaskReviews>,
     project: i64,
     number: u64,
+    named: Option<(&Commit, &FailedCheck)>,
 ) -> HostResult<bool> {
     if !enabled(&**host, project).await? || !unpublished(&**reviews, project, number).await? {
         return Ok(false);
@@ -606,8 +663,11 @@ async fn reconcile_standalone(
         Err(refusal) if refusal.code == outside_task().code => return Ok(false),
         pull => pull?,
     };
-    if pull.merged || pull.state != "open" {
+    if pull.merged {
         state::remove(project, number).await?;
+    }
+    // A pull request closed unmerged keeps its veto: reopened on the same head, it stays out.
+    if pull.merged || pull.state != "open" {
         return Ok(false);
     }
     let Some(default) = default_branch(&**host, project).await? else {
@@ -622,6 +682,7 @@ async fn reconcile_standalone(
     }
     let head = commit(&pull.head.sha)?;
     state::observe(project, number, &head).await?;
+    record_named(project, number, &head, named).await?;
     let ci = Ci::read(&repository, head.clone()).await?;
     if let Some(failed) = ci.failure() {
         state::record_failure(project, number, &head, &failed).await?;

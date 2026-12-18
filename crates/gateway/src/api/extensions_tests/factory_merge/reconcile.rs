@@ -232,6 +232,62 @@ async fn dequeues_and_red_checks_hold_a_head_until_a_new_commit() {
     .await;
 }
 
+/// A red commit status names no pull request, yet vetoes the open pull request at its head even when it is green again
+/// before any read; a late failure of an earlier head never replaces the live head's; closing and reopening the same
+/// head keeps its veto, while reopening ends a manual dequeue's hold.
+#[tokio::test]
+async fn statuses_late_failures_and_reopening_keep_the_veto_of_the_live_head() {
+    let github = MockGitHub::default();
+    let app = factory_app(Arc::clone(&github));
+    app.scope(async || {
+        let s = state(&app).await;
+        auto_merge_project(&s).await;
+        github.lock().unwrap().pulls.insert(76, standalone(76, owner()));
+
+        // GitHub's own read is green throughout: only the delivery shows the failure.
+        let red = json!({"state": "failure", "sha": HEAD, "context": "test"});
+        assert_eq!(handled(&s, "status", &red).await, "ignored");
+        assert_eq!(pull_state("failed_sha").await.as_deref(), Some(HEAD));
+        assert_eq!(pull_state("failed_check").await.as_deref(), Some("test"));
+        let green = json!({"state": "success", "sha": HEAD, "branches": [{"name": "feature"}]});
+        assert_eq!(handled(&s, "status", &green).await, "ignored");
+
+        // A late failure of an earlier head neither replaces nor clears the live head's veto.
+        let late = json!({"action": "completed", "check_run": {
+            "head_sha": MOVED, "conclusion": "failure", "id": 3, "name": "old",
+            "pull_requests": [{"number": 76}]
+        }});
+        assert_eq!(handled(&s, "check_run", &late).await, "ignored");
+        assert_eq!(pull_state("failed_sha").await.as_deref(), Some(HEAD));
+        assert_eq!(pull_state("failed_check").await.as_deref(), Some("test"));
+        tick().await;
+        assert!(github.lock().unwrap().queued.is_empty());
+
+        // Closed unmerged and reopened on the same head: still out.
+        github.lock().unwrap().pulls.get_mut(&76).unwrap()["state"] = json!("closed");
+        assert_eq!(handled(&s, "pull_request", &opened(76, HEAD)).await, "ignored");
+        github.lock().unwrap().pulls.get_mut(&76).unwrap()["state"] = json!("open");
+        let reopened = |head: &str| {
+            json!({"action": "reopened", "pull_request": {"number": 76, "head": {"sha": head}}})
+        };
+        assert_eq!(handled(&s, "pull_request", &reopened(HEAD)).await, "ignored");
+        assert_eq!(pull_state("failed_check").await.as_deref(), Some("test"));
+
+        // A manual dequeue of a new head holds it until the pull request is reopened.
+        {
+            let mut github = github.lock().unwrap();
+            github.moved_green = true;
+            github.pulls.get_mut(&76).unwrap()["head"]["sha"] = json!(MOVED);
+        }
+        assert_eq!(handled(&s, "pull_request", &dequeued(76, MOVED, "MANUAL")).await, "ignored");
+        assert_eq!(pull_state("failed_sha").await, None);
+        assert!(github.lock().unwrap().queued.is_empty());
+        assert_eq!(handled(&s, "pull_request", &reopened(MOVED)).await, "scheduled");
+        assert_eq!(github.lock().unwrap().queued, [76]);
+    })
+    .await;
+}
+
 fn merge_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {
         action::INSTANCE_DESTROY => Ok(json!({"removed": true})),

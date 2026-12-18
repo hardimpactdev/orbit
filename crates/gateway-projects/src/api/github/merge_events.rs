@@ -288,13 +288,18 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
             Some(MergeEvent::PullRequest {
                 number: pull.number,
                 head: pull.head.sha,
+                reopened: false,
             })
         }
-        ("pull_request", Some("opened" | "reopened" | "ready_for_review" | "synchronize")) => {
+        (
+            "pull_request",
+            Some(action @ ("opened" | "reopened" | "ready_for_review" | "synchronize")),
+        ) => {
             let pull = delivery.pull_request?;
             Some(MergeEvent::PullRequest {
                 number: pull.number,
                 head: pull.head.sha,
+                reopened: action == "reopened",
             })
         }
         ("pull_request", Some("dequeued")) => {
@@ -529,6 +534,18 @@ mod tests {
             "{destroyed:?}"
         );
 
+        let reopened = parse(
+            "pull_request",
+            json!({"action": "reopened", "pull_request": pull}),
+        );
+        assert!(matches!(
+            reopened,
+            Some(MergeEvent::PullRequest {
+                number: 7,
+                reopened: true,
+                ..
+            })
+        ));
         let retitled = parse(
             "pull_request",
             json!({"action": "edited", "pull_request": pull, "changes": {"title": {"from": "x"}}}),
