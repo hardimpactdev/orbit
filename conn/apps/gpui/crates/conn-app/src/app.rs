@@ -411,9 +411,10 @@ pub(crate) struct ConnApp {
     /// The connected primary confirmed `primary_environment` since it (re)connected. Until
     /// then an agent's panel request is refused: its thread could be another server's.
     primary_confirmed: bool,
-    /// The window opened on the offline demo fixture (`Launch::Demo`), with no server. Only then,
-    /// and only while no server is chosen, does the terminal run a local shell; a launch that
-    /// awaits Orbit waits for the Hub-confirmed server's `terminal.attach` instead.
+    /// The window opened on the offline demo fixture (`Launch::Demo`), with no server and no Orbit
+    /// sync that could connect one. Only then, and only while no server is chosen, does the
+    /// terminal run a local shell; any launch Orbit may still connect waits for the Hub-confirmed
+    /// server's `terminal.attach` instead.
     offline_demo: bool,
     /// App-owned Orbit Tasks client & shared NATS follower (`EVENTS` + `PROFILE_NOTICES`),
     /// independent of whether the Tasks panel is mounted.
@@ -718,22 +719,23 @@ impl ConnApp {
                 Self::pump_events(1, startup.orbit_server_id, events, cx);
                 (ShellState::default(), Some(connection), false)
             }
-            // A saved Orbit session waits for the Hub: no fixture, and no connection yet.
-            None if crate::live::launch() == crate::live::Launch::AwaitOrbit => {
-                (ShellState::default(), None, false)
-            }
-            None => {
-                let shell = demo_shell_state();
-                let restored_demo = pending_restore_thread_id
-                    .as_deref()
-                    .and_then(|id| shell.find_thread(id))
-                    .or_else(|| shell.threads.first());
-                if let Some(thread) = restored_demo {
-                    layout.selected_project_id = Some(thread.project_id.clone());
-                    layout.selected_thread_id = Some(thread.id.clone());
+            None => match crate::live::launch() {
+                // A saved Orbit session waits for the Hub: no fixture, and no connection yet.
+                crate::live::Launch::AwaitOrbit => (ShellState::default(), None, false),
+                // The fixture is offline only in demo mode; otherwise Orbit may still connect.
+                launch => {
+                    let shell = demo_shell_state();
+                    let restored_demo = pending_restore_thread_id
+                        .as_deref()
+                        .and_then(|id| shell.find_thread(id))
+                        .or_else(|| shell.threads.first());
+                    if let Some(thread) = restored_demo {
+                        layout.selected_project_id = Some(thread.project_id.clone());
+                        layout.selected_thread_id = Some(thread.id.clone());
+                    }
+                    (shell, None, launch == crate::live::Launch::Demo)
                 }
-                (shell, None, true)
-            }
+            },
         };
 
         let chat = cx.new(|cx| {

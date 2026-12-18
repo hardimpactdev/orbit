@@ -14,8 +14,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{
-    linked_mini_shell, make_thread_shell, mount_app, mount_two_thread_app, render_frames,
-    two_project_shell,
+    linked_mini_shell, make_thread_shell, mount_two_thread_app, render_frames, two_project_shell,
 };
 use crate::live::RT;
 use crate::panels::terminal::TerminalPanel;
@@ -586,6 +585,75 @@ fn a_remote_thread_waits_for_its_connection_instead_of_opening_on_this_mac(
     assert!(cx.read(|cx| panel.read(cx).waiting_for_connection_for_test()));
 }
 
+/// Opens the app as a launch with Orbit sync on and no saved session (`Launch::DemoUntilOrbit`,
+/// as after a first run or a rejected bearer), restoring `session`. The demo fixture shows, but
+/// Orbit may still connect a Node, so it is not the offline demo.
+fn mount_with_orbit_sync(
+    cx: &mut TestAppContext,
+    session: crate::session_state::SessionState,
+) -> (gpui_kit::AnyWindowHandle, Entity<crate::app::ConnApp>) {
+    crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(true);
+    let mounted = cx.update(|cx| {
+        gpui_kit::init(cx);
+        let theme = conn_theme::theme_by_id("dark-ocean").expect("dark-ocean is built in");
+        let tokens = Tokens::derive(&theme);
+        crate::theme::apply_kit_theme(&tokens, cx);
+        crate::app::register_keybindings(cx);
+        let bounds = gpui_kit::Bounds::new(
+            gpui_kit::Point::default(),
+            gpui_kit::size(gpui_kit::px(1440.0), gpui_kit::px(900.0)),
+        );
+        let options = gpui_kit::WindowOptions {
+            window_bounds: Some(gpui_kit::WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, move |window, cx| {
+            cx.new(|cx| {
+                crate::app::ConnApp::new_with_session_state_for_test(
+                    theme.id, tokens, session, None, None, window, cx,
+                )
+            })
+        })
+        .expect("a headless test window opens")
+    });
+    crate::live::ORBIT_SYNC_AT_LAUNCH_FOR_TEST.set(false);
+    mounted
+}
+
+/// With Orbit sync on and no saved session the window opens on the demo fixture with its saved
+/// Terminal tab, while Orbit may still connect a Node. That fixture is not the offline demo: the
+/// terminal starts no shell on this Mac and waits for a Hub-confirmed connection.
+#[gpui_kit::test]
+fn a_restored_terminal_waits_while_orbit_may_still_connect(cx: &mut TestAppContext) {
+    let session = crate::session_state::SessionState {
+        right_panel_open: true,
+        right_panel_tab: Some(conn_state::RightPanelTab::Terminal),
+        ..Default::default()
+    };
+    let (window, app) = mount_with_orbit_sync(cx, session);
+    render_frames(cx, window);
+    let (open, tab) = cx.read(|cx| {
+        let layout = app.read(cx).layout();
+        (layout.right_panel_open, layout.right_panel_tab.clone())
+    });
+    assert!(open, "the saved right panel is restored");
+    assert_eq!(tab, conn_state::RightPanelTab::Terminal);
+    let terminal = cx.read(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .terminal_entity()
+    });
+    let shown = cx.read(|cx| terminal.read(cx).target_for_test().clone());
+    assert!(shown.key.thread.is_some(), "a demo fixture thread is shown");
+    assert!(shown.remote);
+    assert!(
+        sessions(cx, &terminal).is_empty(),
+        "no local shell starts before Orbit confirms a server"
+    );
+    assert!(cx.read(|cx| terminal.read(cx).waiting_for_connection_for_test()));
+}
+
 /// A launch that awaits Orbit (a saved session, no server confirmed yet) with the Terminal open
 /// starts no shell on this Mac: it waits. Once the confirmed server connects, here on this Mac at
 /// a loopback address, the thread's terminal attaches there; after a dropped connection it
@@ -596,7 +664,7 @@ fn awaiting_orbit_the_terminal_waits_then_attaches_to_the_confirmed_server(
 ) {
     cx.executor().allow_parking();
     let mut server = ScriptedServer::start();
-    let (window, app) = mount_app(cx);
+    let (window, app) = mount_with_orbit_sync(cx, crate::session_state::SessionState::default());
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.await_orbit_launch_for_test(cx);

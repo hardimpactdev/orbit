@@ -59,10 +59,9 @@ impl ConnApp {
             })
     }
 
-    /// Starts as a launch with a saved Orbit session (`Launch::AwaitOrbit`): no demo fixture, no
-    /// server and nothing selected until the Hub confirms one.
+    /// Shows what a launch with a saved Orbit session (`Launch::AwaitOrbit`) shows: no demo
+    /// fixture, no server and nothing selected until the Hub confirms one.
     pub(crate) fn await_orbit_launch_for_test(&mut self, cx: &mut Context<'_, Self>) {
-        self.offline_demo = false;
         self.reset_environment_state();
         cx.notify();
     }
