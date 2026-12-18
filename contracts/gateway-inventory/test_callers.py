@@ -109,9 +109,14 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (38, 82, 0))
-        self.assertEqual(counts["served_ids_called"], 52)
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 48, "orbit": 4, "orbit_local": 2})
+                          counts["use_records_test_only"]), (38, 85, 0))
+        self.assertEqual(counts["served_ids_called"], 55)
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 51, "orbit": 4, "orbit_local": 2})
+        # 3H-5a: Station files threads and reads their filings on the Hub, all three served.
+        filings = sorted((c["method"], c["id"]) for c in self.calls
+                         if c["client"] == "conn-server thread_filings")
+        self.assertEqual(filings, [("DELETE", "conn-thread-filing-delete"), ("GET", "conn-thread-filing-list"),
+                                   ("PUT", "conn-thread-filing-put")])
 
     def test_the_known_gaps_and_their_states(self):
         state = {(c["method"], c["path"]): (c["status"], c["id"]) for c in self.calls

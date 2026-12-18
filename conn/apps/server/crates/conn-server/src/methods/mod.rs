@@ -71,6 +71,9 @@ pub struct Deps {
     pub oauth: Option<Arc<crate::oauth::McpOAuth>>,
     /// Links to other environments through Orbit (`crate::peers`), for `/mcp`.
     pub peers: Option<Arc<crate::peers::PeerLinks>>,
+    /// The Orbit Hub's thread filings (`crate::thread_filings`), for `/mcp`'s
+    /// `file_project`, `unfile_project` and the `orbitProject` of thread lists and reads.
+    pub thread_filings: Option<Arc<dyn conn_mcp::ThreadFilings>>,
     /// `provider.auth.*` flows (`provider_auth`).
     pub provider_auth: provider_auth::AuthFlows,
     /// Embedded `laravel-rust` application backed by `<state-dir>/app.sqlite`.

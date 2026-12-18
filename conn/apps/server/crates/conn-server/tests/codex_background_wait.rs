@@ -283,6 +283,7 @@ impl Fixture {
             settings: None,
             pull_requests: None,
             clone_repository: None,
+            thread_filings: None,
             features: Features::default(),
             engine: engine.clone(),
             environment_id: "env-test".into(),
