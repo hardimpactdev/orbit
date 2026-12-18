@@ -55,10 +55,10 @@ workspace's locked crates are on disk (`cargo fetch --locked` from `contracts/`)
 whose derived slots are emptied it writes the same bytes on every run, and running it on its own
 output changes nothing.
 
-The published digest of `docs/openapi.json` at this tree is
-`aaf58104016366dd838284e4c7dba47a8e625bbc760ce9ae52938d898d9b90f8`. `openapi.source` and
+The published digest of `docs/openapi.json` is its sha256. Conn's `openapi.source`
+(`conn/apps/server/crates/conn-gateway-api/openapi.source`) and
 `typescript/gateway-bridge.export.ts` pin it, and the Gateway serves it in
-`X-Orbit-OpenAPI-SHA256`. Any later change to the document changes all four together.
+`X-Orbit-OpenAPI-SHA256`. Any later change to the document changes the document and both pins together.
 
 To change one of these operations:
 
@@ -67,7 +67,7 @@ To change one of these operations:
 2. From `contracts/`, run `cargo run --locked -p orbit-gateway-openapi -- --write`. Then repin
    the consumers to the new sha256 with `dev/regenerate-gateway-api-pins.sh` (see
    [Gateway API pins](../AGENTS.orbit.md#gateway-api-pins)): it updates `openapi.source` and
-   regenerates `conn-gateway-api`'s `src/`, the TypeScript export and the digest quoted here.
+   regenerates `conn-gateway-api`'s `src/` and the TypeScript export.
 3. Run `contracts/check-gateway-api.sh`. That one command runs the export check, the Gateway,
    both clients and every negative proof. `contracts/gateway-openapi/check-shape.sh` (step 5g)
    proves that a deliberate wire change reaches exactly its slots in the document.
