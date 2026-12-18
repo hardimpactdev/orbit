@@ -102,7 +102,7 @@ A change to an API route, schema, error code or attention reason changes `docs/o
 dev/regenerate-gateway-api-pins.sh
 ```
 
-It sets the new sha256 in `openapi.source`, runs `cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen` in `conn/apps/server/`, runs `bun install --frozen-lockfile` and `node export.mjs` in `contracts/typescript/`, and updates the digest quoted in `contracts/README.md` and `monorepo/README.md`. Commit what it changes, then run `contracts/check-gateway-api.sh`, `contracts/typescript/check.sh` and `conn/apps/server/tools/check.sh --group rust`.
+It sets the new sha256 in `openapi.source`, runs `cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen` in `conn/apps/server/`, and runs `bun install --frozen-lockfile` and `node export.mjs` in `contracts/typescript/`. No README quotes the digest: read it from `openapi.source`. Commit what it changes, then run `contracts/check-gateway-api.sh`, `contracts/typescript/check.sh` and `conn/apps/server/tools/check.sh --group rust`.
 
 `contracts/check-gateway-api.sh` runs only on Linux, as the [cross-product verification guide](monorepo/README.md#checks) says. On macOS, report it as `INAPPLICABLE (platform)`.
 
