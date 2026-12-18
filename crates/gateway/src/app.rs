@@ -203,6 +203,10 @@ pub fn serve(
             services.singleton(move |_| {
                 let config = Arc::clone(&config);
                 async move {
+                    // A broker handoff whose source is this Hub serves the store the broker it dials needs.
+                    crate::operations::relocate::nats::resume_local_source(std::path::Path::new(
+                        &config.db_path,
+                    ));
                     let state = AppState::connect(&config)
                         .await
                         .map_err(|err| laravel::Error::msg(format!("{err:#}")))?;

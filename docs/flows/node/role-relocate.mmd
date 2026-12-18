@@ -14,11 +14,14 @@ sequenceDiagram
   else database server cannot move
     G-->>C: 409 or 422 with no Operation
     Note over G: Inactive or busy server, offline Node, no private destination address, port in use, or busy Instance
+  else nats from an agentless Node that is not the serving Hub
+    G-->>C: 422 role.relocate_agentless_remote with no Operation
+    Note over G: Only the local serving Hub runs its side in-process
   else other refusal
     G-->>C: 403, 404, 409, or 422
   else admitted
     G-->>C: 202 Accepted with Operation ID
-    opt app-dev or database continues a relocation that failed after its cutover
+    opt app-dev, database or nats continues a relocation that failed after its cutover
       Note over G,T: Destination keeps the role and what moved
       G->>G: Skip to finishing a switched server and moving what is still on the source
     end
@@ -37,6 +40,12 @@ sequenceDiagram
       T-->>G: Role ready, no Instance moved yet
     else database
       T-->>G: Role ready, no server moved yet
+    else nats
+      T->>T: Install the broker passively and leave it stopped
+      G->>S: Stage the source's WireGuard HTTPS listener, in-process on the local agentless Hub
+      G->>T: Stage the pull pinned to the source's certificate
+      G->>G: Prepare every agent's switch to the new broker, then switch all but a managed source
+      T-->>G: Broker staged while the old broker still serves
     end
     alt destination ready
       G->>G: Activate destination and transfer Route ownership
@@ -84,11 +93,24 @@ sequenceDiagram
           end
         end
       end
-      G->>S: Remove role
+      opt nats
+        Note over G: The cutover commits the new broker row and moves the role's one row to the destination
+        G->>S: Fence the source broker, export its store and switch its agent
+        Note over S: The fenced broker never starts again
+        T->>S: Pull the archive over WireGuard HTTPS, import it and start the broker
+        G->>G: Restart through the Gateway unit and resume the Operation on the new broker
+        G->>G: Confirm every agent's switch
+        G->>G: Converge gateway firewalls without nats-agent and nats-ws
+        alt fails after the cutover
+          G-->>C: Operation fails with no rollback
+          Note over T: A new request names the source with from and continues forward
+        end
+      end
+      G->>S: Remove role, or retire the fenced broker for nats
       S-->>G: Removal result
     else preparation fails
       G->>T: Clean up destination preparation
-      Note over S: Source role stays active
+      Note over S: Source role stays active, and every agent's nats switch rolls back
     end
     C->>G: GET /api/v1/operations/{id}
     G-->>C: Operation status and result

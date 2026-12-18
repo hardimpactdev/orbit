@@ -54,7 +54,9 @@ async fn relocate(
             ),
         ));
     };
-    check_role_mutable(&role)?;
+    if !playbook.overrides_immutability() {
+        check_role_mutable(&role)?;
+    }
     if !force {
         return Err(ApiError::validation(
             "force",
@@ -71,7 +73,9 @@ async fn relocate(
     let source = match from {
         Some(f) => {
             find_node(f).await?;
-            if !holders.iter().any(|(n, _)| n == f) {
+            if !holders.iter().any(|(n, _)| n == f)
+                && !continues_moved_row(playbook, &target, f, &role).await?
+            {
                 return Err(ApiError::validation(
                     "from",
                     format!("The source does not own this transfer: node {f} has no role {role}."),
@@ -111,16 +115,13 @@ async fn relocate(
         ));
     }
     let source_node = find_node(&source).await?;
-    check_managed_node_eligible(
-        &source_node,
-        "Role relocation requires two managed Linux Nodes.",
-    )?;
+    check_source(playbook, &state, &source_node)?;
     check_managed_node_eligible(&target, "Role relocation requires two managed Linux Nodes.")?;
     let status = holders
         .iter()
         .find(|(n, _)| *n == source)
         .map(|(_, s)| s.as_str());
-    if !relocatable_from(status, continuation) {
+    if !relocatable_from(playbook, status, continuation) {
         return Err(ApiError::validation(
             "role",
             format!(
@@ -135,10 +136,7 @@ async fn relocate(
         ensure_no_running_node_operation(&node).await?;
         let current_source = find_node(&source).await?;
         let current_target = find_node(&node).await?;
-        check_managed_node_eligible(
-            &current_source,
-            "Role relocation requires two managed Linux Nodes.",
-        )?;
+        check_source(playbook, &state, &current_source)?;
         check_managed_node_eligible(
             &current_target,
             "Role relocation requires two managed Linux Nodes.",
@@ -159,7 +157,7 @@ async fn relocate(
             .iter()
             .find(|r| r.role == role)
             .map(|r| r.status.as_str());
-        if !relocatable_from(source_status, continuing) {
+        if !relocatable_from(playbook, source_status, continuing) {
             return Err(ApiError::validation(
                 "role",
                 format!(
@@ -182,7 +180,9 @@ async fn relocate(
             relocate::record_continued(&op).await?;
             return Ok(op);
         }
-        db::set_role(&node, &role, "pending", chrono::Utc::now()).await?;
+        if !playbook.moves_row() {
+            db::set_role(&node, &role, "pending", chrono::Utc::now()).await?;
+        }
         Ok(operations::record(&node, relocate::KIND, input).await?)
     })
     .await?;
@@ -211,10 +211,59 @@ async fn continues(
     ))
 }
 
-/// A relocation leaves an `active` source. A continuing one also leaves a source whose earlier retirement failed.
-fn relocatable_from(status: Option<&str>, continuing: bool) -> bool {
-    matches!(
-        (status, continuing),
-        (Some("active"), _) | (Some("failed"), true)
-    )
+/// A relocation's source is a managed Linux node. A playbook that runs the source's side in-process
+/// ([`relocate::Playbook::local_agentless_source`]) also takes the local agentless serving Hub, and refuses any other
+/// agentless source with `422 role.relocate_agentless_remote`: no Technician there could carry out its side.
+fn check_source(
+    playbook: &'static dyn relocate::Playbook,
+    state: &AppState,
+    source: &db::Node,
+) -> ApiResult<()> {
+    if source.agent || !playbook.local_agentless_source() {
+        return check_managed_node_eligible(
+            source,
+            "Role relocation requires two managed Linux Nodes.",
+        );
+    }
+    if state.serving_node.as_deref() == Some(source.name.as_str()) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "role.relocate_agentless_remote",
+        format!(
+            "Node [{}] runs no Technician and is not the serving Hub; only the local serving Hub can be an agentless source.",
+            source.name
+        ),
+    ))
+}
+
+/// Whether `source`, which no longer holds `role`, is the source of a relocation the request continues: the playbook
+/// [moves the row](relocate::Playbook::moves_row) at the cutover, so after it only the target holds the role.
+async fn continues_moved_row(
+    playbook: &'static dyn relocate::Playbook,
+    target: &db::Node,
+    source: &str,
+    role: &str,
+) -> ApiResult<bool> {
+    Ok(playbook.moves_row()
+        && target
+            .roles
+            .iter()
+            .any(|r| r.role == role && r.status == "active")
+        && relocate::continuing(playbook, source, &target.name).await?)
+}
+
+/// A relocation leaves an `active` source. A continuing one also leaves a source whose earlier retirement failed, or
+/// one whose row its cutover moved to the target.
+fn relocatable_from(
+    playbook: &'static dyn relocate::Playbook,
+    status: Option<&str>,
+    continuing: bool,
+) -> bool {
+    match (status, continuing) {
+        (Some("active"), _) | (Some("failed"), true) => true,
+        (None, true) => playbook.moves_row(),
+        _ => false,
+    }
 }
