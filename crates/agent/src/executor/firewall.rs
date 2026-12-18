@@ -115,6 +115,13 @@ pub fn host_policy_for(
         roles::access::INSTANCE_REVERB_PORT,
     ];
     let installed_roles = role::installed_roles(&effective.role_marks());
+    // The `dns` role answers on the WireGuard interface, which the floor admits whole, and on the LAN address its
+    // published zone names: only that address's /24 reaches port 53 there.
+    let lan_dns = if installed_roles.iter().any(|role| role == "dns") {
+        roles::dns::published_lan(&effective).into_iter().collect()
+    } else {
+        Vec::new()
+    };
     if roles::ai_forwarder::enabled(&effective)
         && installed_roles.iter().any(|role| role == "app-dev")
     {
@@ -174,6 +181,7 @@ pub fn host_policy_for(
         role_ports,
         lan_databases: Vec::new(),
         lan_peers: Vec::new(),
+        lan_dns,
     }
 }
 
@@ -1509,6 +1517,48 @@ Port invalid
             assert!(!policy.role_ports.iter().any(|p| p.port == 53), "{held:?}");
             assert_eq!(policy.wireguard_interface.as_deref(), Some("orbit"));
             assert_eq!(policy.wireguard_ports, vec![51821]);
+            assert_eq!(
+                policy.lan_dns,
+                Vec::<std::net::Ipv4Addr>::new(),
+                "no LAN listener published"
+            );
+
+            // A zone published with a LAN address opens port 53 there for its subnet only, still no WAN role port;
+            // `vpn` alone never does.
+            fs::create_dir_all(dir.path().join("vpn")).unwrap();
+            fs::write(
+                dir.path().join("vpn/dns.json"),
+                r#"{"listen":"10.6.0.1","lan":"192.168.6.10","zone":{}}"#,
+            )
+            .unwrap();
+            let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports());
+            assert_eq!(policy.role_ports, Vec::new(), "{held:?}");
+            let expected: Vec<std::net::Ipv4Addr> = if held.contains(&"dns") {
+                vec!["192.168.6.10".parse().unwrap()]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(policy.lan_dns, expected, "{held:?}");
+            let input = orbit_firewall::policy::floor_after("input", &policy);
+            assert!(
+                input
+                    .iter()
+                    .filter(|(comment, _, _)| comment.starts_with("floor:role"))
+                    .all(|(_, exprs, _)| !exprs.iter().any(|e| matches!(
+                        e,
+                        orbit_firewall::nft::Expr::Cmp { data, .. } if data == &53u16.to_be_bytes()
+                    ))),
+                "{held:?}"
+            );
+
+            // LAN removal: a zone without `lan` closes it again.
+            fs::write(
+                dir.path().join("vpn/dns.json"),
+                r#"{"listen":"10.6.0.1","zone":{}}"#,
+            )
+            .unwrap();
+            let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports());
+            assert_eq!(policy.lan_dns, Vec::<std::net::Ipv4Addr>::new(), "{held:?}");
         }
     }
 }

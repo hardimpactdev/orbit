@@ -258,6 +258,10 @@ pub struct HostPolicy {
     /// Host TCP ports reachable from specific private IPv4 peer nodes (`/32`).
     #[serde(default)]
     pub lan_peers: Vec<LanPeerPort>,
+    /// Private IPv4 LAN addresses the `dns` role's private DNS answers on: UDP and TCP port 53 to that address, only
+    /// from the /24 of that address. Port 53 stays closed to every other source, WAN included.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lan_dns: Vec<std::net::Ipv4Addr>,
 }
 
 impl HostPolicy {
@@ -281,6 +285,7 @@ impl HostPolicy {
             role_ports: Vec::new(),
             lan_databases: Vec::new(),
             lan_peers: Vec::new(),
+            lan_dns: Vec::new(),
         }
     }
 
@@ -655,6 +660,13 @@ const DOCKER_PRIVATE_DROPS: [&str; 9] = [
     "::1/128",
 ];
 
+/// Source in `subnet`, destination `address`.
+fn address_rule(subnet: &str, address: std::net::Ipv4Addr) -> Vec<Expr> {
+    let mut e = ip_address(subnet, Side::Source);
+    e.extend(ip_address(&address.to_string(), Side::Destination));
+    e
+}
+
 fn not_from_docker() -> Vec<Expr> {
     DOCKER_BRIDGES
         .into_iter()
@@ -803,6 +815,20 @@ pub fn floor_after(chain: &str, host: &HostPolicy) -> Vec<(String, Vec<Expr>, Ac
                 e.extend(l4(Protocol::Tcp.number()));
                 e.extend(port(&peer.port.to_string(), 2));
                 out.push(accept("lan-peer".into(), e));
+            }
+            let lan_dns: BTreeSet<_> = host
+                .lan_dns
+                .iter()
+                .filter(|address| address.is_private())
+                .collect();
+            for address in lan_dns {
+                let [a, b, c, _] = address.octets();
+                for protocol in [Protocol::Udp, Protocol::Tcp] {
+                    let mut e = address_rule(&format!("{a}.{b}.{c}.0/24"), *address);
+                    e.extend(l4(protocol.number()));
+                    e.extend(port("53", 2));
+                    out.push(accept("lan-dns".into(), e));
+                }
             }
         }
         "forward" => {
