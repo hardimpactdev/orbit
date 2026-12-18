@@ -152,7 +152,7 @@ async fn remove(host: &dyn Host) -> HostResult<()> {
     Ok(())
 }
 
-async fn encrypt(plain: String) -> HostResult<Encrypted<String>> {
+pub(crate) async fn encrypt(plain: String) -> HostResult<Encrypted<String>> {
     FillValue::<Encrypted<String>>::fill(plain)
         .await
         .map_err(database_error)

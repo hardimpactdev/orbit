@@ -64,12 +64,12 @@ TRUSTED_EXCLUDED = _trusted_excluded()
 TRUSTED_EXCLUDED_TEST_PREFIXES = _trusted_excluded_test_prefixes()
 # Bumped whenever a proof's meaning changes, so proofs from older CI never match.
 PROOF_VERSION = "v3"
-# Only Linux publishes a Gateway. The agent also builds for Apple silicon Macs, whose pre-signing
+# Only Linux publishes a Gateway or orbit-dns. The agent also builds for Apple silicon Macs, whose pre-signing
 # `Orbit Agent.app` ZIP is validated as a release input and consumed by apple-signing-inputs.yml
 # rather than uploaded publicly to builds-main (historical Darwin assets on builds-main stay within retention).
 ASSET = re.compile(
-    r"(?!orbit-gateway-[0-9a-f]{40}-darwin)"
-    r"(?P<binary>orbit-gateway|orbit-agent)-(?P<commit>[0-9a-f]{40})"
+    r"(?!orbit-(?:gateway|dns)-[0-9a-f]{40}-darwin)"
+    r"(?P<binary>orbit-gateway|orbit-agent|orbit-dns)-(?P<commit>[0-9a-f]{40})"
     r"-(?P<platform>linux-x86_64|darwin-arm64)(?:\.tar\.gz|\.zip)?(?:\.sha256)?"
 )
 PUBLIC_PLATFORMS = frozenset({"linux-x86_64"})
@@ -467,7 +467,7 @@ def prunable_builds(rows, published_commit):
                 yield pair
 
 
-NOTES = ("Commit-keyed Orbit Gateway and agent builds, and Linux Agent Station archives, from main. "
+NOTES = ("Commit-keyed Orbit Gateway, agent and DNS builds, and Linux Agent Station archives, from main. "
          "Not versioned releases.")
 
 
@@ -523,7 +523,7 @@ def publish(directory, sha, packages):
         checksum = next(file for file in files if file.name == f"{binary}.sha256")
         subprocess.run(["sha256sum", "--check", "--strict", checksum.name], cwd=checksum.parent, check=True)
 
-    # Only Linux Agent/Gateway binaries and checksums upload publicly to builds-main.
+    # Only Linux Agent/Gateway/DNS binaries and checksums upload publicly to builds-main.
     # The pre-signing Darwin Agent archive is validated above and consumed by apple-signing-inputs.yml.
     public_binaries = sorted(
         binary for binary in binaries if ASSET.fullmatch(binary)["platform"] in PUBLIC_PLATFORMS
@@ -705,7 +705,6 @@ STATION_INPUT_PATHS = (
     "conn/apps/server",
     "contracts/gateway-operations",
     "contracts/github-pr",
-    "contracts/target-notices",
     ".github/workflows/station-linux-build.yml",
 )
 

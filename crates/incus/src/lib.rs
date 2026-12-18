@@ -153,6 +153,10 @@ impl Failure {
     }
 }
 
+/// The code for a wait on an operation Incus no longer holds: it answered 404, as it does a few seconds after the operation
+/// ended. The operation's outcome is then unknown.
+pub const OPERATION_GONE: &str = "incus.operation_gone";
+
 /// The Incus daemon's own socket when the input names none.
 pub const DEFAULT_SOCKET: &str = "/var/lib/incus/unix.socket";
 

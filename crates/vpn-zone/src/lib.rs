@@ -15,7 +15,8 @@
 //!
 //! The serialized form is the `dns` part of `vpn.converge` and the `zone` of the agent's `vpn/dns.json`: compact JSON
 //! with the fields in this order, every map ordered by key. The agent digests those bytes, so the field order, the map
-//! types and the derived serialization are part of the wire format.
+//! types and the derived serialization are part of the wire format. [`Published`] is that file's whole envelope, which
+//! the agent and the standalone `orbit-dns` server both read.
 
 use std::{
     collections::BTreeMap,
@@ -26,6 +27,20 @@ use serde::{Deserialize, Serialize};
 
 /// At most this many entries per map, so a zone stays a small file.
 pub const MAX_ENTRIES: usize = 100_000;
+
+/// TTL in seconds of every answer from the zone (`PrivateDnsAnswerExpiry`). `orbit-proto`'s `cluster::DNS_TTL` is the
+/// same value; `orbit-agent-vpn`'s tests pin the two together.
+pub const DNS_TTL: u32 = 30;
+
+/// The listen address and zone a converge last applied: the agent's `vpn/dns.json`, and the file `orbit-dns` serves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Published {
+    /// The address the server answers on.
+    pub listen: IpAddr,
+    /// The zone it answers from.
+    pub zone: Zone,
+}
 
 /// The private DNS zone: exact records, suffixes, and per-requester overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

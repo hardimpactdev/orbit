@@ -15,9 +15,11 @@ use super::{
 };
 use crate::a11y::ConnA11yExt as _;
 
-/// Fast check for whether user message text may contain an inline thread or file link.
+/// Fast check for whether user message text may contain an inline thread, Orbit document or
+/// file link.
 fn may_have_inline_links(text: &str) -> bool {
     text.contains("conn://thread/")
+        || text.contains("://document/")
         || text.contains("t3-thread://")
         || text.contains("file://")
         || text.contains("](")

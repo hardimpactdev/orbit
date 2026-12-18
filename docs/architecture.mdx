@@ -148,6 +148,6 @@ A node is any Linux machine enrolled in an Orbit fleet. Roles are assigned durin
 | `vpn` | Runs the fleet's WireGuard hub and private DNS server. |
 | `ingress` | Runs the public edge web proxy for Routes. |
 
-Each role assignment on a node tracks its own status: `pending`, `active`, `removing`, or `failed`. See [Nodes and roles](/concepts/nodes-and-roles#role-compatibility-and-admission) for role conflicts, fleet-wide singleton roles (`gateway`, `vpn`, `websocket`), protected `vpn` rules, and node removal guards.
+Each role assignment on a node tracks its own status: `pending`, `active`, `removing`, or `failed`. See [Nodes and roles](/concepts/nodes-and-roles#role-compatibility-and-admission) for role conflicts, fleet-wide singleton roles (`gateway`, `vpn`, `websocket`, `nats`), protected `vpn` and `nats` rules, and node removal guards.
 
 Next, read [Tech stack](/tech-stack) for the languages, crates, and runtime tools Orbit uses.

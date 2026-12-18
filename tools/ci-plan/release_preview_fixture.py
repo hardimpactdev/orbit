@@ -27,6 +27,7 @@ import release_preview as rp
 
 HUB = "hub-linux-x86_64"
 TECHNICIANS = ["technician-darwin-arm64", "technician-linux-x86_64"]
+DNS = "dns-linux-x86_64"
 STATIONS = ["station-darwin-arm64", "station-linux-x86_64"]
 COMMANDERS = ["commander-darwin-arm64", "commander-ios-arm64"]
 ORBIT_APP = "orbit-darwin-arm64"
@@ -34,7 +35,7 @@ VERSION = "0.0.0-preview.4"
 # The versions each artifact last changed in, in the fictional previous release 0.0.0-fixture.3.
 LAST_CHANGED = {
     HUB: "0.0.0-fixture.3", "technician-linux-x86_64": "0.0.0-fixture.3",
-    "technician-darwin-arm64": "0.0.0-fixture.3", "station-linux-x86_64": "0.0.0-fixture.2",
+    "technician-darwin-arm64": "0.0.0-fixture.3", DNS: "0.0.0-fixture.3", "station-linux-x86_64": "0.0.0-fixture.2",
     "station-darwin-arm64": "0.0.0-fixture.2", "commander-darwin-arm64": "0.0.0-fixture.1",
     "commander-ios-arm64": "0.0.0-fixture.2", ORBIT_APP: "0.0.0-fixture.2",
 }
@@ -66,11 +67,21 @@ def caddy_pin(old: bytes) -> bytes:
                         hashlib.sha256(b"synthetic caddy 2.12.0").hexdigest().encode()))
 
 
+CONN_SERVER_PIN = re.compile(
+    rb'(\n  conn-server:\n(?:    .*\n)*?    version: ")([^"]+)("\n(?:    .*\n)*?'
+    rb'        url: \S*?conn-server-v)\2(/conn-server-)\2(-\S*\n        sha256: )([0-9a-f]{64})')
+
+
 def conn_server_pin(old: bytes) -> bytes:
-    return (old.replace(b'version: "0.7.3"', b'version: "0.7.4"')
-               .replace(b"conn-server-v0.7.3/conn-server-0.7.3-", b"conn-server-v0.7.4/conn-server-0.7.4-")
-               .replace(b"9191c6445cf1c6e17b4557d176139294a154e5b076964f0933cf80ec70433d08",
-                        hashlib.sha256(b"synthetic conn-server 0.7.4").hexdigest().encode()))
+    """Bump whichever conn-server release the base pins to the next patch, with a synthetic digest."""
+    match = CONN_SERVER_PIN.search(old)
+    assert match, "conn-server pin"
+    head, pinned, mid, sep, tail, _ = match.groups()
+    major, minor, patch = pinned.split(b".")
+    new = b"%s.%s.%d" % (major, minor, int(patch) + 1)
+    digest = hashlib.sha256(b"synthetic conn-server " + new).hexdigest().encode()
+    return (old[:match.start()] + head + new + mid + new + sep + new + tail + digest
+            + old[match.end():])
 
 
 GATEWAY_MANIFEST = "crates/gateway/Cargo.toml"
@@ -164,6 +175,16 @@ SCENARIOS = {
         # conn-gateway-api, into Conn Server, conn-ffi (iPhone) and the desktop app.
         "today": [HUB, *TECHNICIANS, *STATIONS, *COMMANDERS],
     },
+    "dns-only": {
+        # orbit-dns's own server: no other binary links it.
+        "commits": [("orbit-dns server", {"crates/dns/src/server.rs": appended("// preview\n")})],
+        "today": [DNS],
+    },
+    "vpn-zone-shared": {
+        # The private DNS zone: built by the Gateway (gateway-core), served by the agent (agent-vpn) and by orbit-dns.
+        "commits": [("private DNS zone", {"crates/vpn-zone/src/lib.rs": appended("// preview\n")})],
+        "today": [HUB, *TECHNICIANS, DNS],
+    },
     "exporter-unchanged-output": {
         "commits": [("OpenAPI exporter helper", {
             "contracts/gateway-openapi/src/components.rs": appended("// preview\n")})],
@@ -210,11 +231,11 @@ SCENARIOS = {
     },
     "workspace-version-and-caddy-pin": {
         # The root workspace version: every member's Cargo.lock entry and inherited version move, which
-        # plan.py sees only by comparing the resolved inputs with base. Both binaries keep rebuilding.
+        # plan.py sees only by comparing the resolved inputs with base. Every binary keeps rebuilding.
         "commits": [("workspace version and Caddy pin", {
             "Cargo.toml": workspace_version, "Cargo.lock": workspace_lock, rp.RECIPE: caddy_pin})],
-        "today": [HUB, *TECHNICIANS],
-        "phase7-simulated": [HUB, *TECHNICIANS],
+        "today": [HUB, *TECHNICIANS, DNS],
+        "phase7-simulated": [HUB, *TECHNICIANS, DNS],
     },
     "embedded-font": {
         # Embedded by conn-assets' RustEmbed folder (no build script, outside src): only the Mac client,

@@ -34,11 +34,12 @@ sequenceDiagram
       %%> Use the route-selected private address for this transfer only. A recorded destination address must match. Neither Node changes Cluster settings.
       T->>T: Check free pool space and nested memory against host RAM
       %%> Require 40 GiB plus the inner volume alongside retained generations. For a nested replica use the smaller of the Project memory request and the destination's applied nested_memory_cap_gib, or the request alone when unset. Refuse missing RAM, a limit at or above host RAM or insufficient space (instance.replica_capacity). Refuse address conflicts. A stale settings report blocks admission (instance.nested_fleet_unavailable).
-      opt Nested default
-        T-->>G: Report ZFS support for this transfer when requested
-      end
+      T-->>G: When requested, report root refresh support and independently report nested volume refresh support
       N->>S: Identify the container snapshot and its attached inner snapshot when nested
       G->>D: Record generation, source and destination for cleanup before allocating storage
+      opt Destination supports root refresh
+        G->>D: Claim the pair and record the destination root stage before allocation
+      end
       G->>S: Hold the source against deployment while cloning both halves locally
       S->>S: Release the hold, scrub and snapshot the stopped staging pair
       loop Container and, for nested defaults, inner volume
@@ -57,9 +58,19 @@ sequenceDiagram
           G->>S: Offer the exact Incus snapshot via sealed order
         end
         S-->>G: Pinned server certificate and single-use secrets sealed to destination
-        G->>T: Pull with the sealed transfer mode
+        G->>T: Pull the sealed offer with the negotiated order
+        opt Container and destination supports root refresh
+          T->>T: Check stopped ownership, isolation and disk geometry. Replace an incomplete owned stage
+          %%> Refuse a foreign, running or incompatible stage. Mark the stage incomplete before refresh. A destination without support receives the scrubbed snapshot directly into the generation.
+        end
         S->>T: One-use TLS relay for this destination and offer only
         %%> Check the LAN route on both Nodes. Strip identity and credentials on a stopped source copy. No shared mounts, running source or destructive receive.
+        opt Root refresh
+          T->>T: Receive only the scrubbed snapshot into the private root stage and check it again
+          T->>T: Snapshot the stage and clone that named snapshot into a stopped generation without history or stage markers
+          T->>T: Remove the temporary snapshot and clear the incomplete marker
+          %%> Keep the source bridge on the stage. Rebind only the generation during verification. Keep published and previous generations on failure.
+        end
         opt Inner volume refresh
           T->>T: Receive into the private ZFS base marked incomplete
           T->>T: Check the requested seed, clear the marker and clone that named snapshot into a generation without history
@@ -89,8 +100,8 @@ sequenceDiagram
       G->>D: After completion or Gateway restart, recover tracked work for terminal Operations
       G->>S: Revoke access and remove only the owned staging pair
       opt Disabled or source removed and no open transfer for the pair
-        G->>S: Remove the unused owned source stage for this destination
-        G->>T: Remove the unused owned destination base
+        G->>S: Remove the owned inner source stage when tracked
+        G->>T: Remove the owned root and inner destination stages independently when tracked
         G->>D: Forget each side only after its stage removal receipt
       end
       opt Unpublished, retired, disabled or source removed

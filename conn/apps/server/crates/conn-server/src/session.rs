@@ -182,7 +182,8 @@ pub enum GateState {
 }
 
 /// A check the session runs at every inbound dispatch and every outbound frame part, and a
-/// signal that ends the session at once. Managed access (`managed/`) is the one gate today.
+/// signal that ends the session at once. No ingress sets a gate since managed access was
+/// removed (plan 227, 2D-3); the hook and its tests stay.
 pub trait Gate: Send + Sync {
     fn state(&self) -> GateState;
     /// Resolves when the session must end.

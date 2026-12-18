@@ -667,7 +667,7 @@ class GitHubTests(unittest.TestCase):
                 upload.assert_called_once_with("example/orbit", checksum, None)
                 self.assertEqual(checksum.read_text(), f"{digest}  {name}\n")
 
-    def test_asset_names_accept_agent_darwin_and_reject_gateway_darwin(self):
+    def test_asset_names_accept_agent_darwin_and_reject_gateway_and_dns_darwin(self):
         sha = "a" * 40
         for name, platform in [
             (f"orbit-gateway-{sha}-linux-x86_64", "linux-x86_64"),
@@ -677,6 +677,8 @@ class GitHubTests(unittest.TestCase):
             (f"orbit-agent-{sha}-darwin-arm64.tar.gz.sha256", "darwin-arm64"),
             (f"orbit-agent-{sha}-darwin-arm64.zip", "darwin-arm64"),
             (f"orbit-agent-{sha}-darwin-arm64.zip.sha256", "darwin-arm64"),
+            (f"orbit-dns-{sha}-linux-x86_64", "linux-x86_64"),
+            (f"orbit-dns-{sha}-linux-x86_64.sha256", "linux-x86_64"),
         ]:
             with self.subTest(name):
                 self.assertEqual(github.ASSET.fullmatch(name)["platform"], platform)
@@ -684,6 +686,9 @@ class GitHubTests(unittest.TestCase):
             f"orbit-gateway-{sha}-darwin-arm64",
             f"orbit-gateway-{sha}-darwin-arm64.sha256",
             f"orbit-agent-{sha}-darwin-x86_64.tar.gz",
+            f"orbit-dns-{sha}-darwin-arm64",
+            f"orbit-dns-{sha}-darwin-arm64.sha256",
+            f"orbit-dns-{sha}-darwin-arm64.zip",
         ]:
             with self.subTest(name):
                 self.assertIsNone(github.ASSET.fullmatch(name))
@@ -713,6 +718,63 @@ class GitHubTests(unittest.TestCase):
             (directory / name).write_bytes(payload)
             digest = github.hashlib.sha256(payload).hexdigest()
             (directory / f"{name}.sha256").write_text(f"{digest}  {name}\n")
+
+    def test_a_dns_only_publish_uploads_its_linux_pair_and_keeps_its_own_retention(self):
+        sha = "a" * 40
+        dns = f"orbit-dns-{sha}-linux-x86_64"
+
+        def pair(name, created_at, asset_id):
+            return [
+                {"id": asset_id, "name": name, "created_at": created_at, "state": "uploaded"},
+                {"id": asset_id + 1, "name": f"{name}.sha256", "created_at": created_at, "state": "uploaded"},
+            ]
+
+        # KEEP_BUILDS + 1 older DNS pairs, and a full window of Gateway pairs that DNS never prunes.
+        historical, next_id = [], 100
+        for i in range(github.KEEP_BUILDS + 1):
+            historical.extend(pair(f"orbit-dns-{i:040x}-linux-x86_64", f"2026-12-{i + 1:02}", next_id))
+            next_id += 2
+        for i in range(github.KEEP_BUILDS):
+            historical.extend(pair(f"orbit-gateway-{i:040x}-linux-x86_64", f"2026-11-{i + 1:02}", next_id))
+            next_id += 2
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            self.publish_directory(directory, sha, [dns])
+            with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                  patch.object(github, "rolling_release", return_value=1),
+                  patch.object(github, "assets", side_effect=[[], historical]),
+                  patch.object(github, "upload") as upload,
+                  patch.object(github, "gh") as gh):
+                github.publish(directory, sha, ["orbit-dns"])
+            self.assertEqual([call.args[1].name for call in upload.call_args_list], [dns, f"{dns}.sha256"])
+            self.assertEqual([call.args[3] for call in gh.call_args_list], [
+                "repos/example/orbit/releases/assets/101", "repos/example/orbit/releases/assets/100"])
+
+    def test_a_dns_publish_refuses_darwin_extra_missing_or_mismatched_assets(self):
+        sha = "a" * 40
+        dns = f"orbit-dns-{sha}-linux-x86_64"
+        cases = [
+            ("darwin dns asset", [dns, f"orbit-dns-{sha}-darwin-arm64"], None, ValueError),
+            ("an agent asset nobody selected", [dns, f"orbit-agent-{sha}-linux-x86_64.tar.gz"], None, ValueError),
+            ("no dns asset", [f"orbit-gateway-{sha}-linux-x86_64"], None, ValueError),
+            ("a dns archive, not the binary", [f"{dns}.tar.gz"], None, ValueError),
+            ("missing checksum", [dns], lambda d: (d / f"{dns}.sha256").unlink(), ValueError),
+            ("mismatched checksum", [dns], lambda d: (d / f"{dns}.sha256").write_text(f"{'0' * 64}  {dns}\n"),
+             subprocess.CalledProcessError),
+        ]
+        for label, names, mutate, exc_type in cases:
+            with self.subTest(label), tempfile.TemporaryDirectory() as directory:
+                directory = Path(directory)
+                self.publish_directory(directory, sha, names)
+                if mutate:
+                    mutate(directory)
+                with (patch.dict(os.environ, {"GITHUB_REPOSITORY": "example/orbit"}),
+                      patch.object(github, "rolling_release") as release,
+                      patch.object(github, "upload") as upload):
+                    with self.assertRaises(exc_type):
+                        github.publish(directory, sha, ["orbit-dns"])
+                    release.assert_not_called()
+                    upload.assert_not_called()
 
     def test_publishing_the_agent_needs_linux_and_darwin_pairs(self):
         sha = "a" * 40
@@ -1563,7 +1625,7 @@ class StationProtectedChecksTests(unittest.TestCase):
         self.assertEqual(result["merge_group"], {"run_id": 520, "run_attempt": 1, "head_sha": station_sha})
 
         # 3. Any drifted Station input between station_sha and MAIN_SHA fails closed.
-        for drift in ({"server": "s2"}, {"gw_ops": "g2"}, {"notices": "n2"}, {"wf": "w2"}):
+        for drift in ({"server": "s2"}, {"gw_ops": "g2"}, {"github_pr": "p2"}, {"wf": "w2"}):
             with self.subTest(drift=drift):
                 queue = self.queue()
                 queue.commit(station_sha, station_tree)

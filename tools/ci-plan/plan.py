@@ -19,7 +19,9 @@ import surfaces
 
 TARGET = "x86_64-unknown-linux-gnu"
 PROOF = "orbit-slice6-proof"
-BINARIES = ("orbit-gateway", "orbit-agent")
+# The Linux binaries ci.yml's release-binaries builds. orbit-dns, the hub's standalone private DNS server, reads no
+# NATS and stays out of NATS_PACKAGES and the agent shard.
+BINARIES = ("orbit-gateway", "orbit-agent", "orbit-dns")
 NATS_PACKAGES = {
     "orbit-agent", "orbit-gateway", "orbit-gateway-core", "orbit-gateway-projects",
     "orbit-gateway-schedules", "orbit-gateway-websockets",
@@ -366,6 +368,7 @@ class Plan:
             "releases": json.dumps(self.releases, separators=(",", ":")),
             "gateway_changed": "orbit-gateway" in self.releases,
             "agent_changed": "orbit-agent" in self.releases,
+            "dns_changed": "orbit-dns" in self.releases,
             "docs": self.docs,
             "proof": self.proof,
             "swamp": self.swamp,
@@ -410,6 +413,10 @@ def plan(current, base, changed, full=False):
         if root_release_config(old_root) != root_release_config(new_root):
             release.update(current.paths)
         for binary in BINARIES:
+            # A binary the base does not have yet (the change that introduces it) has nothing to compare
+            # with: the member loop below releases it as a new member.
+            if binary not in base.paths or binary not in current.paths:
+                continue
             if current.release_inputs(binary) != base.release_inputs(binary):
                 release.add(binary)
 

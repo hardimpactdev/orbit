@@ -2181,6 +2181,12 @@ async fn retained_signing_refuses_unsafe_storage_roots_and_settles_failed_withou
 async fn retained_signing_fails_closed_on_tamper_symlinks_permissions_hardlinks_missing_files_and_swaps(
     app: Application,
 ) {
+    // The test thread's runtime holds its future on the 2 MiB test stack; this one's state machine outgrows it
+    // inside laravel-rust 0.4.0's application scope, so it runs from the heap.
+    Box::pin(retained_signing_tamper_cases(app)).await;
+}
+
+async fn retained_signing_tamper_cases(app: Application) {
     let agent = make_unified_agent(happy_unified_mini_handler(
         "orbit",
         SIGNED_ZIP,

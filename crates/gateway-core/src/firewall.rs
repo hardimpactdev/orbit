@@ -277,6 +277,9 @@ pub fn protected(
         out.push(entry("ssh", None, ports.ssh, "tcp"));
     }
     out.push(entry("wireguard", None, gateway.wireguard.get(), "udp"));
+    // Broker transport ports already protected on this node. `gateway` keeps its broker ports until the
+    // broker cutover, so a node holding both `gateway` and `nats` protects each port once.
+    let mut transport = std::collections::BTreeSet::new();
     for role in roles {
         let role = role.as_str();
         let tcp = |name, port| entry(name, Some(role), port, "tcp");
@@ -285,14 +288,25 @@ pub fn protected(
         }
         match role {
             "gateway" => {
-                let mut seen = std::collections::BTreeSet::new();
                 for (name, port) in [
                     ("nats", Some(gateway.nats)),
                     ("gateway-api", NonZeroU16::new(gateway.api)),
                     ("nats-agent", Some(gateway.agent_nats)),
                     ("nats-ws", gateway.realtime),
                 ] {
-                    if let Some(port) = port.filter(|&p| seen.insert(p)) {
+                    if let Some(port) = port.filter(|&p| transport.insert(p)) {
+                        out.push(tcp(name, port.get()));
+                    }
+                }
+            }
+            // The broker owner: transport only, never `gateway-api` or application HTTP/HTTPS.
+            "nats" => {
+                for (name, port) in [
+                    ("nats", Some(gateway.nats)),
+                    ("nats-agent", Some(gateway.agent_nats)),
+                    ("nats-ws", gateway.realtime),
+                ] {
+                    if let Some(port) = port.filter(|&p| transport.insert(p)) {
                         out.push(tcp(name, port.get()));
                     }
                 }
@@ -649,7 +663,7 @@ mod tests {
         assert_eq!(hit("15000:16000"), Some("database-server"));
         assert_eq!(hit("1:65535"), Some("ssh"));
         assert_eq!(hit("8443"), None);
-        // NATS is protected only where the gateway role is.
+        // NATS is protected only where the gateway or nats role is.
         assert_eq!(
             guard(
                 &protected(&[], GatewayPorts::default(), NodePorts::default(), &[]),
@@ -657,6 +671,58 @@ mod tests {
             ),
             None
         );
+        // A standalone broker node protects the transport ports, never the API or HTTP/HTTPS.
+        let gateway = GatewayPorts::from_config(
+            "127.0.0.1:8080",
+            "nats://127.0.0.1:4252",
+            "nats://127.0.0.1:4253",
+            Some("wss://127.0.0.1:4254"),
+            51821,
+        )
+        .unwrap();
+        let broker = protected(&["nats".into()], gateway, NodePorts::default(), &[]);
+        let names = |p: &[Protected]| {
+            p.iter()
+                .filter(|e| e.role.is_some())
+                .map(|e| (e.name, e.port.clone()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&broker),
+            [
+                ("nats", "4252".to_owned()),
+                ("nats-agent", "4253".to_owned()),
+                ("nats-ws", "4254".to_owned())
+            ]
+        );
+        for port in ["8080", "80", "443"] {
+            assert_eq!(guard(&broker, port), None, "{port}");
+        }
+        // Co-located with the Gateway, each transport port stays protected once and `gateway` keeps it.
+        for roles in [["gateway", "nats"], ["nats", "gateway"]] {
+            let roles: Vec<String> = roles.iter().map(|&r| r.to_owned()).collect();
+            let both = protected(&roles, gateway, NodePorts::default(), &[]);
+            let mut ports: Vec<_> = both
+                .iter()
+                .filter(|e| e.role.is_some())
+                .map(|e| e.port.clone())
+                .collect();
+            ports.sort();
+            assert_eq!(ports, ["4252", "4253", "4254", "8080"]);
+            let gateway_only = protected(&["gateway".into()], gateway, NodePorts::default(), &[]);
+            for port in ["4252", "4253", "4254", "8080"] {
+                assert!(guard(&both, port).is_some(), "{port}");
+                assert!(guard(&gateway_only, port).is_some(), "{port}");
+            }
+            assert_eq!(
+                both.iter()
+                    .find(|e| e.name == "gateway-api")
+                    .unwrap()
+                    .role
+                    .as_deref(),
+                Some("gateway")
+            );
+        }
         // The node's SSH port from node:add and live Caddy ports from nodes.settings.
         let settings = orbit_proto::RoleSettings {
             caddy_http_port: Some(8480),

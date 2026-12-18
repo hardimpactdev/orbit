@@ -78,6 +78,21 @@ impl GuardStore {
         node: &str,
         models: BTreeMap<String, BTreeSet<String>>,
     ) -> anyhow::Result<()> {
+        self.replace_tagged(node, models, BTreeSet::new()).await
+    }
+
+    /// Atomically replaces a node's container rules and the Hub's guarded-container tags, then publishes the
+    /// committed revision. An untagged container without a rule keeps every model.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::replace`].
+    pub async fn replace_tagged(
+        &self,
+        node: &str,
+        models: BTreeMap<String, BTreeSet<String>>,
+        guarded: BTreeSet<String>,
+    ) -> anyhow::Result<()> {
         let key = format!("state.{node}");
         let entry = self.0.entry(&key).await?;
         let (previous, expected) = match entry {
@@ -90,7 +105,11 @@ impl GuardStore {
         let revision = previous
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("model guard revision overflow"))?;
-        let payload = Bytes::from(serde_json::to_vec(&Guards { revision, models })?);
+        let payload = Bytes::from(serde_json::to_vec(&Guards {
+            revision,
+            models,
+            guarded,
+        })?);
         // A live Core subscriber can see a CAS attempt before JetStream accepts it.
         // Publish to the node's push key only after the authoritative write succeeds.
         self.0.update(&key, payload.clone(), expected).await?;

@@ -170,14 +170,8 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
         .collect();
     assert_eq!(
         gaps,
-        [
-            "conn-managed-ack",
-            "conn-managed-authority",
-            "conn-managed-introspect",
-            "conn-managed-realtime",
-            "conn-thread-record",
-        ],
-        "Conn code still calls these; CONTRACT.md lists them"
+        ["conn-thread-record"],
+        "Conn code still calls this; CONTRACT.md lists it"
     );
     let retired: Vec<&str> = UNSUPPORTED_OPERATION_IDS
         .iter()
@@ -186,8 +180,15 @@ fn every_release_2214_operation_is_generated_or_unsupported() {
         .collect();
     assert_eq!(
         retired,
-        ["conn-pairing-create", "conn-pairing-show"],
-        "Conn code no longer calls these (2B-7 removed environment link-orbit)"
+        [
+            "conn-managed-ack",
+            "conn-managed-authority",
+            "conn-managed-introspect",
+            "conn-managed-realtime",
+            "conn-pairing-create",
+            "conn-pairing-show",
+        ],
+        "Conn code no longer calls these (2B-7 removed environment link-orbit, 2D-3 managed mode)"
     );
 }
 

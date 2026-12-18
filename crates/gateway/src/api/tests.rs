@@ -1959,6 +1959,26 @@ async fn role_add_refuses_singleton_role_held_by_another_node(app: Application) 
         db::delete_role("holder", role).await.unwrap();
     }
 
+    // `nats` is a singleton too, but generic role:add refuses it as protected before the singleton check.
+    db::set_role("holder", "nats", "active", Utc::now())
+        .await
+        .unwrap();
+    let (status, res) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes/candidate/roles",
+        Some(json!({"role": "nats"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
+    assert_eq!(res["error"]["code"], "validation.failed");
+    assert_eq!(
+        res["error"]["details"]["role"],
+        json!(["Role [nats] is protected from generic mutation."])
+    );
+    assert!(db::list_roles("candidate").await.unwrap().is_empty());
+    db::delete_role("holder", "nats").await.unwrap();
+
     // Non-singleton roles remain assignable on a second node.
     for role in ["app-dev", "app-prod", "database", "ingress"] {
         db::set_role("holder", role, "active", Utc::now())
@@ -2036,50 +2056,64 @@ async fn node_add_refuses_singleton_role_held_by_another_node(app: Application) 
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn role_add_and_remove_refuse_immutable_vpn_role_after_enrollment(app: Application) {
+async fn role_add_and_remove_refuse_immutable_roles_after_enrollment(app: Application) {
     let state = state(&app).await;
     db::insert_node("n1", "10.0.0.34", &[], Utc::now())
         .await
         .unwrap();
 
-    // Generic role:add refuses vpn with Orbit's validation.failed message.
-    let (status, res) = call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes/n1/roles",
-        Some(json!({"role": "vpn"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-    assert_eq!(res["error"]["code"], "validation.failed");
-    assert_eq!(res["error"]["message"], "The request data is invalid.");
-    assert_eq!(
-        res["error"]["details"]["role"],
-        json!(["Role [vpn] is protected from generic mutation."])
-    );
-    assert!(db::list_roles("n1").await.unwrap().is_empty());
+    for (i, &role) in orbit_proto::IMMUTABLE_ROLES.iter().enumerate() {
+        let protected = json!([format!("Role [{role}] is protected from generic mutation.")]);
+        // Generic role:add refuses the role with Orbit's validation.failed message.
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes/n1/roles",
+            Some(json!({"role": role})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{role}: {res}");
+        assert_eq!(res["error"]["code"], "validation.failed");
+        assert_eq!(res["error"]["message"], "The request data is invalid.");
+        assert_eq!(res["error"]["details"]["role"], protected, "{role}");
+        assert!(db::list_roles("n1").await.unwrap().is_empty());
 
-    // Generic role:remove refuses vpn even when the node already holds it, and also validates unknown roles.
-    db::set_role("n1", "vpn", "active", Utc::now())
-        .await
-        .unwrap();
-    let (status, res) = call(
-        &state,
-        Method::DELETE,
-        "/api/v1/nodes/n1/roles/vpn",
-        Some(json!({"force": true})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-    assert_eq!(res["error"]["code"], "validation.failed");
-    assert_eq!(
-        res["error"]["details"]["role"],
-        json!(["Role [vpn] is protected from generic mutation."])
-    );
-    assert_eq!(
-        db::get_role("n1", "vpn").await.unwrap().unwrap().status,
-        "active"
-    );
+        // Generic role:remove refuses the role even when the node already holds it.
+        db::set_role("n1", role, "active", Utc::now())
+            .await
+            .unwrap();
+        let (status, res) = call(
+            &state,
+            Method::DELETE,
+            &format!("/api/v1/nodes/n1/roles/{role}"),
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{role}: {res}");
+        assert_eq!(res["error"]["code"], "validation.failed");
+        assert_eq!(res["error"]["details"]["role"], protected, "{role}");
+        assert_eq!(
+            db::get_role("n1", role).await.unwrap().unwrap().status,
+            "active"
+        );
+        db::delete_role("n1", role).await.unwrap();
+
+        // Enrollment (node:add) still allows the role when no other node holds it.
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": format!("enrolled-{i}"),
+                "host": format!("10.0.0.{}", 40 + i),
+                "wireguard_ip": format!("10.44.0.{}", 40 + i),
+                "ssh_host_fingerprint": FP,
+                "roles": [role],
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{role}: {res}");
+    }
 
     let (status, res) = call(
         &state,
@@ -2104,23 +2138,6 @@ async fn role_add_and_remove_refuse_immutable_vpn_role_after_enrollment(app: App
         .unwrap()
         .is_empty()
     );
-
-    // Enrollment (node:add) still allows vpn when no other node holds it.
-    db::delete_role("n1", "vpn").await.unwrap();
-    let (status, res) = call(
-        &state,
-        Method::POST,
-        "/api/v1/nodes",
-        Some(json!({
-            "name": "hub",
-            "host": "10.0.0.35",
-            "wireguard_ip": "10.44.0.35",
-            "ssh_host_fingerprint": FP,
-            "roles": ["vpn"],
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
 }
 
 #[laravel::test(app = crate::app::testing)]

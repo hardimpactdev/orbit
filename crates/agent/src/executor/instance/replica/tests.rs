@@ -545,7 +545,7 @@ fn migrate(store: &Store, src: &str, part: Part, target: &Plan) {
     };
     assert!(ticket.source(&plan, other, &operation).is_err());
     let (path, body) = store
-        .pull_request(&plan, part, &ticket, &operation)
+        .pull_request(&plan, part, &ticket, &operation, &store.driver().unwrap())
         .unwrap();
     store.receive(&ticket, &path, &body, deadline(35)).unwrap();
     store
@@ -901,4 +901,200 @@ fn foreign_attached_or_uncertain_stages_are_never_changed_or_removed() {
         assert!(stage.remove().is_err());
     }
     assert!(fake.calls().iter().all(|c| c.method == "GET"));
+}
+
+const ROOT_STAGE: &str = "replica-stage-1-7692c3ad3540-build"; // SHA-256 prefix of "one"
+
+fn root_request(store: &Store, p: &Plan) -> Value {
+    let ticket = test_ticket(p, Part::Container);
+    store
+        .pull_request(p, Part::Container, &ticket, &ticket.operation, "zfs")
+        .unwrap()
+        .1
+}
+
+#[test]
+fn root_refresh_recovers_interruption_and_clones_only_the_explicit_snapshot() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let mut p = plan();
+    p.nested = None;
+    let path = &format!("/1.0/instances/{ROOT_STAGE}?project=nested");
+    let owner = "user.orbit.replica_stage";
+    let incomplete = "user.orbit.replica_incomplete";
+    for (refresh, interrupt) in [(false, false), (true, true), (false, false), (true, false)] {
+        p.generation = Uuid::new_v4();
+        let name = replica::container(p.generation);
+        let snap = format!("replica-{}", p.generation.simple());
+        let target = format!("/1.0/instances/{name}?project=nested");
+        let stage = root::Stage::new(&store, &p);
+        let receive = |body: &Value| {
+            assert_eq!(body["source"]["refresh"], refresh);
+            assert_eq!(body["source"]["instance_only"], true);
+            assert_eq!(body["architecture"], std::env::consts::ARCH);
+            assert_eq!(body["config"][incomplete], "true");
+            assert!(body["config"].get(MARK).is_none());
+            assert_eq!(fake.doc(path).is_some(), refresh);
+            if refresh {
+                assert_eq!(fake.doc(path).unwrap()["config"][incomplete], "true");
+            }
+            if interrupt {
+                return Err(invalid());
+            }
+            let mut actual = body.clone();
+            actual["status"] = json!("Stopped");
+            actual["config"].as_object_mut().unwrap().remove(incomplete);
+            fake.insert(path, actual);
+            Ok(())
+        };
+        let clone_snapshot = |body: &Value| {
+            let expected = json!({
+                "type": "copy",
+                "source": format!("{ROOT_STAGE}/{snap}"),
+                "instance_only": true
+            });
+            assert_eq!(body["source"], expected);
+            assert!(
+                fake.doc(&store.path(Part::Container, ROOT_STAGE, &snap))
+                    .is_some()
+            );
+            let stage = fake.doc(path).unwrap();
+            assert_eq!(stage["config"][incomplete], "true");
+            let mut clone = body.clone();
+            clone["status"] = json!("Stopped");
+            for key in [owner, incomplete] {
+                clone["config"][key] = stage["config"][key].clone();
+            }
+            fake.insert(&target, clone);
+            fake.insert(
+                &format!("/1.0/instances/{name}/snapshots?project=nested"),
+                json!([]),
+            );
+            Ok(())
+        };
+        let result = stage.receive(root_request(&store, &p), receive, clone_snapshot);
+        assert_eq!(result.is_err(), interrupt, "{result:?}");
+        let base = fake.doc(path).unwrap();
+        assert_eq!(base["config"].get(incomplete).is_some(), interrupt);
+        assert!(
+            fake.doc(&store.path(Part::Container, ROOT_STAGE, &snap))
+                .is_none()
+        );
+        if !interrupt {
+            let clone = fake.doc(&target).unwrap();
+            assert_eq!(clone["config"][MARK], p.generation.to_string());
+            assert_eq!(clone["config"][BRIDGE], "10.23.1.1");
+            assert_eq!(base["config"][BRIDGE], clone["config"][BRIDGE]);
+            assert!(
+                clone["config"].get(owner).is_none() && clone["config"].get(incomplete).is_none()
+            );
+        }
+    }
+    let stage = root::Stage::new(&store, &p);
+    stage.remove().unwrap();
+    stage.remove().unwrap();
+    assert!(fake.doc(path).is_none());
+}
+
+#[test]
+fn root_stage_never_changes_a_foreign_running_or_incompatible_container() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let p = plan();
+    let stage = root::Stage::new(&store, &p);
+    let path = &format!("/1.0/instances/{ROOT_STAGE}?project=nested");
+    for (pointer, value) in [
+        ("/config/user.orbit.replica_stage", json!("foreign")),
+        ("/status", json!("Running")),
+        ("/profiles", json!(["default"])),
+        ("/devices/root/pool", json!("other")),
+        ("/devices/root/size", json!("2GiB")),
+        ("/config/security.idmap.isolated", json!("false")),
+        ("/config/boot.autostart", json!("true")),
+        (
+            "/devices",
+            json!({"root":{"type":"disk","path":"/","pool":"pool","size":"40GiB"},"host":{"type":"disk"}}),
+        ),
+    ] {
+        let mut meta = root_request(&store, &p);
+        meta["name"] = json!(ROOT_STAGE);
+        meta["status"] = json!("Stopped");
+        meta["config"].as_object_mut().unwrap().remove(MARK);
+        meta["config"]["user.orbit.replica_stage"] =
+            json!(json!(["destination", 1, "one", "two"]).to_string());
+        meta["config"]["user.orbit.replica_incomplete"] = json!("true");
+        *meta.pointer_mut(pointer).unwrap() = value;
+        fake.insert(path, meta.clone());
+        assert!(
+            stage
+                .receive(
+                    root_request(&store, &p),
+                    |_| panic!("unexpected receive"),
+                    |_| panic!("unexpected clone")
+                )
+                .is_err()
+        );
+        assert!(stage.remove().is_err());
+        assert_eq!(fake.doc(path).unwrap(), meta);
+    }
+    assert!(fake.calls().iter().all(|c| c.method == "GET"));
+}
+
+#[test]
+fn root_stages_from_different_sources_coexist_until_move_cleanup() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let mut before = plan();
+    before.instance_id = u64::MAX;
+    let mut after = before.clone();
+    after.source = "three".into();
+    after.generation = Uuid::new_v4();
+    let allocate = |p: &Plan| {
+        let mut path = String::new();
+        root::Stage::new(&store, p)
+            .receive(
+                root_request(&store, p),
+                |body| {
+                    let name = body["name"].as_str().unwrap();
+                    assert!(name.len() <= 63 && name.ends_with("-build"));
+                    let middle = name
+                        .strip_prefix("replica-")
+                        .unwrap()
+                        .strip_suffix("-build")
+                        .unwrap();
+                    assert!(Uuid::parse_str(middle).is_err());
+                    assert_eq!(body["source"]["refresh"], false);
+                    path = format!("/1.0/instances/{name}?project=nested");
+                    let mut meta = body.clone();
+                    meta["status"] = json!("Stopped");
+                    fake.insert(&path, meta);
+                    Err(invalid()) // Leave the owned receiver behind, as on interruption.
+                },
+                |_| unreachable!(),
+            )
+            .unwrap_err();
+        assert!(fake.doc(&path).is_some());
+        path
+    };
+    let old = allocate(&before);
+    let new = allocate(&after);
+    assert_ne!(old, new);
+    root::Stage::new(&store, &before).remove().unwrap();
+    assert!(fake.doc(&old).is_none());
+    assert!(fake.doc(&new).is_some());
+    root::Stage::new(&store, &after).remove().unwrap();
+}
+
+#[test]
+fn a_failed_finish_keeps_the_code_but_not_incus_detail_in_the_receipt() {
+    for code in [orbit_incus::OPERATION_GONE, "incus.api_failed"] {
+        let raw = orbit_incus::Failure {
+            code,
+            detail: "GET /1.0/operations/op-1/wait?timeout=60: Error(404, \"Operation not found\")"
+                .into(),
+        };
+        let receipt = finish_error("/1.0/operations/op-1", false, &raw);
+        assert_eq!(receipt, format!("{code}: snapshot migration failed"));
+        assert!(!receipt.contains("/1.0/") && !receipt.contains("not found"));
+    }
 }

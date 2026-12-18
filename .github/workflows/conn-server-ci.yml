@@ -138,12 +138,11 @@ jobs:
         with:
           clean: true
           persist-credentials: false
-          # conn-server builds orbit-target-notices and (through conn-gateway-api) orbit-gateway-operations from contracts/.
+          # conn-server builds orbit-gateway-operations (through conn-gateway-api) and orbit-github-pr from contracts/.
           sparse-checkout: |
             /conn/apps/server/
             /contracts/gateway-operations/
             /contracts/github-pr/
-            /contracts/target-notices/
           sparse-checkout-cone-mode: false
 
       - name: Isolate self-hosted work and temp directories

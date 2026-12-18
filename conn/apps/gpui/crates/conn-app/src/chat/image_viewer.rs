@@ -69,6 +69,19 @@ pub(crate) struct ViewerItem {
     id: String,
     name: String,
     mime_type: String,
+    /// The picture's bytes when the app already holds them (an Orbit document's image): the
+    /// viewer decodes them instead of downloading an attachment.
+    preloaded: Option<Preloaded>,
+}
+
+/// Bytes the viewer already holds. Its debug output gives only their length.
+#[derive(Clone, PartialEq, Eq)]
+struct Preloaded(Arc<[u8]>);
+
+impl std::fmt::Debug for Preloaded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Preloaded({} bytes)", self.0.len())
+    }
 }
 
 impl ViewerItem {
@@ -77,6 +90,18 @@ impl ViewerItem {
             id: id.to_owned(),
             name: name.to_owned(),
             mime_type: mime_type.to_owned(),
+            preloaded: None,
+        }
+    }
+
+    /// A picture whose bytes the app already holds, such as an Orbit document image. It shows
+    /// without a connection.
+    pub(crate) fn preloaded(name: &str, mime_type: &str, bytes: Arc<[u8]>) -> Self {
+        Self {
+            id: format!("preloaded:{name}"),
+            name: name.to_owned(),
+            mime_type: mime_type.to_owned(),
+            preloaded: Some(Preloaded(bytes)),
         }
     }
 }
@@ -377,6 +402,29 @@ impl ImageViewer {
             return;
         };
         if !matches!(slot.picture, Picture::Idle) {
+            return;
+        }
+        if let Some(Preloaded(bytes)) = item.preloaded.clone() {
+            slot.picture = Picture::Loading;
+            let mime_type = item.mime_type.clone();
+            let cancel = self.cancel.clone();
+            let svg_renderer = cx.svg_renderer();
+            cx.spawn(async move |this, cx| {
+                let decoded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        load_viewer_image(
+                            &mime_type,
+                            bytes.to_vec(),
+                            PICTURE_MAX_BYTES,
+                            svg_renderer,
+                            &cancel,
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |viewer, cx| viewer.finish_load(index, decoded, cx));
+            })
+            .detach();
             return;
         }
         let Some(connection) = self.connection.clone() else {

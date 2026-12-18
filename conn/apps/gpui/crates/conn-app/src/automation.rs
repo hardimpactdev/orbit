@@ -20,6 +20,7 @@
 //! - `{"cmd":"approve"}`, `{"cmd":"deny"}`: answer every pending approval in the selected thread
 //! - `{"cmd":"sidebar"}`, `{"cmd":"panel","tab":"files"}`, `{"cmd":"close-panel"}`
 //! - `{"cmd":"resize","width":1440,"height":900}`
+//! - `{"cmd":"deep-link","url":"conn://document/orbit/341"}`: open a deep link as macOS would
 
 use conn_state::RightPanelTab;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
@@ -657,6 +658,11 @@ pub(crate) async fn run(
                 json!("ok")
             })
             .map_err(|e| err(e.into()))
+        }
+        "deep-link" => {
+            let url = text(cmd, "url").to_owned();
+            app.update(cx, |app, cx| json!(app.handle_deep_link(&url, cx)))
+                .map_err(|e| err(e.into()))
         }
         "close-panel" => app
             .update(cx, |app, cx| {

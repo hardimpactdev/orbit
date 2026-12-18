@@ -523,6 +523,12 @@ impl NodeSystem {
             let path = format!("{operation}/wait?timeout={}", self.seconds_left());
             let metadata = match self.request("GET", &path, None)? {
                 Answer::Sync(metadata) => metadata,
+                answer @ Answer::Error(404, _) => {
+                    return Err(Failure::new(
+                        crate::OPERATION_GONE,
+                        format!("GET {path}: {answer:?}"),
+                    ));
+                }
                 answer => return Err(Failure::new(API_FAILED, format!("GET {path}: {answer:?}"))),
             };
             match metadata["status_code"].as_u64() {

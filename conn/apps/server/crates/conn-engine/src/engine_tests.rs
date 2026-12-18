@@ -16336,27 +16336,18 @@ async fn upload_feedback_needs_a_running_session_that_supports_it() {
     );
 }
 
-/// Attention events (`attention.rs`) through real commands and the fake provider.
+/// Attention push was removed (plan 227, 2D-3): approvals, answers and turn ends write no
+/// `attention_outbox` or `attention_sent` row, and the tables stay in the schema.
 #[tokio::test(flavor = "current_thread")]
-async fn attention_events_follow_approvals_and_turn_ends() {
-    let db = TempDb::new("attention");
-    let provider = Arc::new(FakeProvider::new("claudeAgent"));
-    let mut config = EngineConfig::new(db.path());
-    config.projects = vec![ProjectConfig {
-        title: "Project".into(),
-        workspace_root: ROOT.into(),
-    }];
-    config.providers = vec![provider.clone()];
-    config.attention = true;
-    let engine = SqliteEngine::open(config).unwrap();
-    let signal = engine.attention_signal().expect("attention on");
+async fn approvals_and_turn_ends_write_no_attention_rows() {
+    let db = TempDb::new("attention-gone");
+    let (engine, _) = open(&db);
     dispatch(&engine, create("t1", "c1")).await;
     let mut thread = engine
         .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
         .await
         .unwrap();
     next(&mut thread).await;
-
     dispatch(&engine, message("t1", "c2", "ask")).await;
     loop {
         let item = next(&mut thread).await;
@@ -16364,9 +16355,6 @@ async fn attention_events_follow_approvals_and_turn_ends() {
             break;
         }
     }
-    timeout(Duration::from_secs(5), signal.notified())
-        .await
-        .expect("the commit that wrote the event raises the signal");
     dispatch(
         &engine,
         json!({"type": "runtime-request.respond", "commandId": "c3", "threadId": "t1",
@@ -16376,51 +16364,22 @@ async fn attention_events_follow_approvals_and_turn_ends() {
     until_run_ends(&mut thread).await;
     dispatch(&engine, message("t1", "c4", "fail")).await;
     until_run_ends(&mut thread).await;
-
-    let rows = engine.attention_due(u64::MAX >> 2, 100).await.unwrap();
-    let seen: Vec<(String, Option<&str>, Option<&str>)> = rows
-        .iter()
-        .map(|row| {
-            (
-                row.event_type.as_str().to_owned(),
-                row.kind.map(|k| k.as_str()),
-                row.request_id.as_deref(),
-            )
+    let counts = engine
+        .inner()
+        .read(|store| {
+            let count = |table: &str| -> rusqlite::Result<i64> {
+                store
+                    .raw()
+                    .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+            };
+            Ok((
+                count("attention_outbox").map_err(crate::store::err)?,
+                count("attention_sent").map_err(crate::store::err)?,
+            ))
         })
-        .collect();
-    assert_eq!(
-        seen,
-        vec![
-            ("attention".into(), Some("approval"), Some("request:1")),
-            ("attention_cleared".into(), None, Some("request:1")),
-            ("attention".into(), Some("turn_finished"), None),
-            ("attention".into(), Some("turn_failed"), None),
-        ]
-    );
-    assert!(rows.iter().all(|row| row.thread_id == "t1"));
-    assert_eq!(rows[0].thread_title.as_deref(), Some("New thread"));
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn attention_is_off_by_default() {
-    let db = TempDb::new("attention-off");
-    let (engine, _) = open(&db);
-    assert!(engine.attention_signal().is_none());
-    dispatch(&engine, create("t1", "c1")).await;
-    let mut thread = engine
-        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
         .await
         .unwrap();
-    next(&mut thread).await;
-    dispatch(&engine, message("t1", "c2", "fail")).await;
-    until_run_ends(&mut thread).await;
-    assert!(
-        engine
-            .attention_due(u64::MAX >> 2, 100)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert_eq!(counts, (0, 0));
 }
 
 /// T3's `defer_start` with a workspace and `prepared-run.release`/`fail`: the run waits in

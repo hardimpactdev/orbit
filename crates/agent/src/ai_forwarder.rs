@@ -2,9 +2,12 @@
 //!
 //! # Identity
 //!
-//! A container's placeholder names the container, and its HMAC is stateless, so a placeholder alone does not tell which
-//! container sent it. The forwarder binds every request to the container that holds the bridge peer address in live
-//! Incus state ([`Owners`]) and admits it only when the placeholder names that same container. A peer address no live
+//! A container holds a random AI Router credential the Hub issued for its Instance and records; the node's NATS seed
+//! never admits a request. The forwarder asks the Hub on every request, so a revoked credential is refused at once and
+//! stays refused after a restart, a wake or a seed rotation. A credential names its container, but it is a bearer
+//! secret, so the forwarder also binds every request to the container that holds the bridge peer address in live
+//! Incus state ([`Owners`]) and admits it only when the credential names that same container (`403
+//! model_key_mismatch`). A peer address no live
 //! container holds, or that two containers claim, is refused. A remembered owner is checked against Incus again before
 //! each use, so a container that receives the address of a destroyed one never inherits the old container's identity.
 
@@ -17,7 +20,8 @@ use std::{
 
 use anyhow::Context as _;
 use orbit_ai_forwarder::{
-    Forwarder, PORT, PeerIdentity, TaskGuardClient, connection_options, follow, node_proof,
+    CredentialClient, Forwarder, PORT, PeerIdentity, TaskGuardClient, connection_options, follow,
+    node_proof,
 };
 use orbit_proto::subject;
 use serde_json::Value;
@@ -53,16 +57,18 @@ pub(crate) async fn serve() -> anyhow::Result<()> {
         &config.subject_prefix,
         &config.node,
     )?;
-    let (options, connection) = connection_options(seed.clone(), subject::inbox(&config.node));
+    // The seed authenticates the node to NATS and signs its proof; it never admits a container.
+    let (options, connection) = connection_options(seed, subject::inbox(&config.node));
     let client = options
         .connect(&config.nats_url)
         .await
         .context("connect the model forwarder to NATS")?;
     let (current, snapshot) = watch::channel(None);
     let task_guards = TaskGuardClient::new(client.clone(), &config.subject_prefix, &config.node);
+    let credentials = CredentialClient::new(client.clone(), &config.subject_prefix, &config.node);
     let owners = Arc::new(Owners::new(Incus, subnet, gateway));
-    let forwarder =
-        Forwarder::new(seed, &proof, snapshot, task_guards)?.with_peer_identity(move |peer| {
+    let forwarder = Forwarder::issued(credentials, &proof, snapshot, task_guards)?
+        .with_peer_identity(move |peer| {
             let owners = Arc::clone(&owners);
             Box::pin(async move {
                 let IpAddr::V4(peer) = peer else {

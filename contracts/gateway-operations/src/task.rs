@@ -108,7 +108,8 @@ pub enum TaskAction {
     Complete,
     /// Cancel the task.
     Cancel,
-    /// Send an approved task held before publication back for one correction round with task:request-changes.
+    /// Send an approved task back for one round with task:request-changes: a correction round before publication, or a
+    /// fixup round on its open pull request.
     RequestChanges,
     /// Wake the sleeping task instance with task:wake, without starting or advancing the task.
     Wake,

@@ -345,6 +345,78 @@ class WorkflowTests(unittest.TestCase):
         self.ci = load("ci.yml")
         self.jobs = self.ci["jobs"]
 
+    def run_linux_release_build(self, releases, *, embed=True):
+        """The real `release-binaries` build step, with a `cargo` stub that writes each requested binary as a script
+        answering `--version` with the commit CI embedded (ORBIT_*_BUILD_COMMIT) or else the package version."""
+        step = next(s for s in self.jobs["release-binaries"]["steps"] if s.get("id") == "build")
+        sha = "c" * 40
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        bin_dir, target = tmp / "bin", tmp / "target"
+        bin_dir.mkdir()
+        (bin_dir / "cargo").write_text(
+            "#!/bin/bash\nset -euo pipefail\necho \"$*\" >> \"$CARGO_LOG\"\nmkdir -p \"$CARGO_TARGET_DIR/release\"\n"
+            "while (( $# )); do\n  if [[ $1 == --bin ]]; then\n    shift\n"
+            "    var=ORBIT_${1#orbit-}_BUILD_COMMIT; var=${var^^}; commit=${!var:-0.1.0}\n"
+            "    printf '#!/bin/bash\\necho \"%s %s\"\\n' \"$1\" \"$commit\" > \"$CARGO_TARGET_DIR/release/$1\"\n"
+            "    chmod +x \"$CARGO_TARGET_DIR/release/$1\"\n  fi\n  shift\ndone\n")
+        (bin_dir / "jq").write_text(
+            "#!/bin/bash\nexec python3 -c 'import json,sys; [print(x) for x in json.load(sys.stdin)]'\n")
+        for tool in ("cargo", "jq"):
+            (bin_dir / tool).chmod(0o755)
+        env = {"PATH": f"{bin_dir}:/usr/bin:/bin", "RELEASES": json.dumps(releases), "GITHUB_SHA": sha,
+               "GITHUB_RUN_ATTEMPT": "1", "GITHUB_OUTPUT": str(tmp / "output"), "CARGO_TARGET_DIR": str(target),
+               "CARGO_LOG": str(tmp / "cargo.log")}
+        if embed:
+            env |= {name: sha for name in step["env"] if name.endswith("_BUILD_COMMIT")}
+        run = subprocess.run(["bash", "-c", step["run"]], cwd=tmp, env=env, capture_output=True, text=True)
+        return run, tmp, sha
+
+    def test_release_binaries_builds_and_smoke_checks_orbit_dns(self):
+        job = self.jobs["release-binaries"]
+        step = next(s for s in job["steps"] if s.get("id") == "build")
+        self.assertEqual(step["env"]["ORBIT_DNS_BUILD_COMMIT"], "${{ github.sha }}")
+        self.assertEqual(step["env"]["ORBIT_GATEWAY_BUILD_COMMIT"], "${{ github.sha }}")
+        self.assertIn('./assets/orbit-dns --version | grep -Fx "orbit-dns $GITHUB_SHA"', step["run"])
+        self.assertEqual(self.jobs["plan"]["outputs"]["dns_changed"], "${{ steps.plan.outputs.dns_changed }}")
+        for name in ("release-binaries", "publish"):
+            self.assertIn("needs.plan.outputs.dns_changed == 'true'", self.jobs[name]["if"], name)
+        # The macOS agent build follows the agent alone: orbit-dns has no Darwin build.
+        self.assertNotIn("dns_changed", self.jobs["release-agent-darwin"]["if"])
+        verify = next(s for s in self.jobs["required"]["steps"] if s.get("name") == "Verify every stage")
+        self.assertEqual(verify["env"]["DNS_CHANGED"], "${{ needs.plan.outputs.dns_changed }}")
+
+        run, tmp, sha = self.run_linux_release_build(["orbit-dns"])
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual((tmp / "cargo.log").read_text(), "build --locked --release -p orbit-dns --bin orbit-dns\n")
+        asset = f"orbit-dns-{sha}-linux-x86_64"
+        self.assertEqual(sorted(p.name for p in (tmp / "assets").iterdir()), [asset, f"{asset}.sha256"])
+        self.assertEqual(subprocess.run(["sha256sum", "--check", "--strict", f"{asset}.sha256"],
+                                        cwd=tmp / "assets", capture_output=True).returncode, 0)
+        # The Gateway and orbit-dns in one build: one asset and checksum each.
+        run, tmp, sha = self.run_linux_release_build(["orbit-gateway", "orbit-dns"])
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertEqual(len(list((tmp / "assets").iterdir())), 4)
+        # A binary without the commit embedded fails the smoke check.
+        run, _, _ = self.run_linux_release_build(["orbit-dns"], embed=False)
+        self.assertNotEqual(run.returncode, 0)
+
+    def test_a_dns_only_main_push_builds_and_publishes_linux_only(self):
+        from test_publishing import required, simulate_ci
+        out = {"selected": json.dumps(["lint", "rust", "rust-clippy"]), "releases": '["orbit-dns"]',
+               "gateway_changed": False, "agent_changed": False, "dns_changed": True, "publish": True,
+               "apple_sign_technician": True}
+        needs = simulate_ci(out)
+        self.assertEqual({job: needs[job]["result"] for job in (*gate.RELEASE_JOBS, *gate.APPLE_SIGNING_JOBS)},
+                         {"release-binaries": "success", "release-agent-darwin": "skipped", "publish": "success",
+                          "apple-signing-inputs": "skipped"})
+        self.assertEqual(required(needs, out), [])
+        # Without dns_changed nothing builds; a pull request never builds.
+        quiet = simulate_ci(out | {"dns_changed": False})
+        self.assertTrue(all(quiet[job]["result"] == "skipped" for job in gate.RELEASE_JOBS))
+        pr = simulate_ci(out, event="pull_request", ref="refs/pull/1/merge")
+        self.assertTrue(all(pr[job]["result"] == "skipped" for job in gate.RELEASE_JOBS))
+
     def test_triggers(self):
         self.assertEqual(set(self.ci["on"]), {"pull_request", "merge_group", "push", "workflow_dispatch"})
         self.assertEqual(self.ci["on"]["push"], {"branches": ["main"]})
@@ -4348,8 +4420,10 @@ class StationWorkflowTests(unittest.TestCase):
             self.assertEqual(archive[name]["uses"] if "uses" in archive[name] else archive[name]["run"],
                              release_linux[name]["uses"] if "uses" in release_linux[name] else release_linux[name]["run"], name)
         sparse = archive["Checkout"]["with"]["sparse-checkout"]
-        for folder in ("/conn/apps/server/", "/contracts/gateway-operations/", "/contracts/github-pr/", "/contracts/target-notices/"):
+        for folder in ("/conn/apps/server/", "/contracts/gateway-operations/", "/contracts/github-pr/"):
             self.assertIn(folder, sparse)
+        # conn-server no longer builds orbit-target-notices (managed mode removed in 2D-3).
+        self.assertNotIn("/contracts/target-notices/", sparse)
         self.assertEqual(archive["Setup Rust"]["with"]["targets"], "x86_64-unknown-linux-musl")
         self.assertIn("cargo metadata --locked", archive["Version and commit epoch"]["run"])
         self.assertIn("git log -1 --format=%ct HEAD", archive["Version and commit epoch"]["run"])

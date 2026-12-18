@@ -246,6 +246,13 @@ impl ConnApp {
         self.handle_annotation_action(action, owner, cx);
     }
 
+    /// Test helper: shows no thread at all, as the app does before one is picked.
+    pub(crate) fn clear_thread_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.layout.selected_thread_id = None;
+        self.sync_chat(cx);
+        cx.notify();
+    }
+
     /// Test helper: injects a synthetic [`ThreadState`], selects it, and syncs the chat timeline.
     pub(crate) fn set_thread_for_test(
         &mut self,

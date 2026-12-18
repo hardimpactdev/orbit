@@ -26,8 +26,9 @@ use tokio::{
 };
 
 use crate::{
-    NODE_PROOF, PORT, RELAY_PATH, Route, Snapshot, TaskGuardClient, TaskGuardDecision,
-    authenticate, route,
+    CredentialClient, CredentialDecision, InstanceCredential, NODE_PROOF, PORT, RELAY_PATH, Route,
+    Snapshot, TaskGuardClient, TaskGuardDecision, authenticate, route,
+    task_guard::{CredentialVerifier, TaskGuards},
 };
 
 const MAX_JSON: usize = 32 * 1024 * 1024;
@@ -159,6 +160,21 @@ fn admitted<'a>(
         .filter(|container| live.is_none_or(|live| live(container)))
 }
 
+/// How a forwarder tells which Instance a presented model key belongs to.
+enum Authentication {
+    /// macOS: a stateless placeholder, an HMAC of the container under the node's NATS seed.
+    Seed(String),
+    /// Linux: a random per-Instance credential the Hub issued and records, so the Hub alone admits or revokes it.
+    Issued(Arc<dyn CredentialVerifier>),
+}
+
+/// The Instance an issued credential claims to belong to, before the Hub confirms it.
+fn claimed(headers: &HeaderMap) -> Option<(InstanceCredential, String)> {
+    let credential = InstanceCredential::new(authorization(headers)?.to_owned());
+    let container = format!("instance-{}", credential.instance_id()?);
+    Some((credential, container))
+}
+
 /// The `model` of a JSON inference request body.
 ///
 /// The relay forwards the body as it came, and an upstream may match JSON keys case-insensitively (Go's
@@ -232,10 +248,10 @@ fn filter_models(body: &[u8], allowed: impl Fn(&str) -> bool) -> Option<Vec<u8>>
 
 /// The bridge HTTP server. The published policy is withdrawn on NATS disconnect.
 pub struct Forwarder {
-    seed: String,
+    authentication: Authentication,
     proof: HeaderValue,
     snapshot: watch::Receiver<Option<Snapshot>>,
-    task_guards: TaskGuardClient,
+    task_guards: Arc<dyn TaskGuards>,
     relay: Client<HttpConnector, Full<Bytes>>,
     body_read_timeout: Duration,
     live: Option<IdentityCheck>,
@@ -283,7 +299,7 @@ impl std::fmt::Debug for Forwarder {
 }
 
 impl Forwarder {
-    /// Constructs the node HTTP forwarder.
+    /// Constructs a node HTTP forwarder that admits seed placeholders ([`crate::placeholder`]), as macOS clones hold.
     ///
     /// # Errors
     ///
@@ -294,13 +310,48 @@ impl Forwarder {
         snapshot: watch::Receiver<Option<Snapshot>>,
         task_guards: TaskGuardClient,
     ) -> Result<Self> {
+        Self::with(
+            Authentication::Seed(seed),
+            proof,
+            snapshot,
+            Arc::new(task_guards),
+        )
+    }
+
+    /// Constructs a Linux node's HTTP forwarder that admits only the Hub-issued per-Instance credentials the Hub
+    /// confirms on each request, so a revoked credential is refused at once, also after the forwarder restarts or the
+    /// node's NATS seed changes. The node's seed never admits a request.
+    ///
+    /// # Errors
+    ///
+    /// The node proof must be a valid HTTP header.
+    pub fn issued(
+        credentials: CredentialClient,
+        proof: &str,
+        snapshot: watch::Receiver<Option<Snapshot>>,
+        task_guards: TaskGuardClient,
+    ) -> Result<Self> {
+        Self::with(
+            Authentication::Issued(Arc::new(credentials)),
+            proof,
+            snapshot,
+            Arc::new(task_guards),
+        )
+    }
+
+    fn with(
+        authentication: Authentication,
+        proof: &str,
+        snapshot: watch::Receiver<Option<Snapshot>>,
+        task_guards: Arc<dyn TaskGuards>,
+    ) -> Result<Self> {
         let mut proof = HeaderValue::from_str(proof).context("invalid model forwarder proof")?;
         proof.set_sensitive(true);
         let mut connector = HttpConnector::new();
         connector.set_connect_timeout(Some(Duration::from_secs(5)));
         let relay = Client::builder(TokioExecutor::new()).build(connector);
         Ok(Self {
-            seed,
+            authentication,
             proof,
             snapshot,
             task_guards,
@@ -312,7 +363,8 @@ impl Forwarder {
     }
 
     /// Refuses a placeholder whose Instance `live` no longer accepts, even though its HMAC is valid. A node that
-    /// registers its Instances uses this to revoke a placeholder when the Instance is destroyed.
+    /// registers its Instances uses this to revoke a placeholder when the Instance is destroyed. An issued credential
+    /// needs no such check: the Hub refuses it once the Instance is gone or revoked.
     #[must_use]
     pub fn with_identity_check(
         mut self,
@@ -366,16 +418,55 @@ impl Forwarder {
         .await
     }
 
-    async fn forward(&self, request: Request<Incoming>, peer: IpAddr) -> Response<Body> {
-        let (parts, body) = request.into_parts();
-        let Some(container) = admitted(&self.seed, self.live.as_ref(), &parts.headers) else {
-            return refusal(StatusCode::UNAUTHORIZED, "invalid_model_key");
+    /// The container a request's key belongs to and whether the Hub tagged it as guarded. A key that names another
+    /// container than the one holding the peer address is refused before the Hub is asked (`#418`).
+    async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        peer: IpAddr,
+    ) -> Result<(String, bool), Response<Body>> {
+        let invalid = || refusal(StatusCode::UNAUTHORIZED, "invalid_model_key");
+        let (container, credential) = match &self.authentication {
+            Authentication::Seed(seed) => {
+                let container = admitted(seed, self.live.as_ref(), headers).ok_or_else(invalid)?;
+                (container.to_owned(), None)
+            }
+            Authentication::Issued(hub) => {
+                let (credential, container) = claimed(headers).ok_or_else(invalid)?;
+                (container, Some((hub, credential)))
+            }
         };
         if let Some(resolve) = &self.peers
-            && let Some(refused) = bind_peer(container, &resolve(peer).await)
+            && let Some(refused) = bind_peer(&container, &resolve(peer).await)
         {
-            return refused;
+            return Err(refused);
         }
+        let Some((hub, credential)) = credential else {
+            return Ok((container, false));
+        };
+        match hub.verify(&credential).await {
+            CredentialDecision::Verified {
+                instance_id,
+                guarded,
+            } if container == format!("instance-{instance_id}") => Ok((container, guarded)),
+            CredentialDecision::Revoked => {
+                Err(refusal(StatusCode::UNAUTHORIZED, "model_key_revoked"))
+            }
+            CredentialDecision::Unavailable => Err(refusal(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "model_credentials_unavailable",
+            )),
+            _ => Err(invalid()),
+        }
+    }
+
+    async fn forward(&self, request: Request<Incoming>, peer: IpAddr) -> Response<Body> {
+        let (parts, body) = request.into_parts();
+        let (container, verified_tag) = match self.authenticate(&parts.headers, peer).await {
+            Ok(admitted) => admitted,
+            Err(refused) => return refused,
+        };
+        let container = container.as_str();
         let Some(route) = route(&parts.method, &parts.uri) else {
             return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
         };
@@ -397,11 +488,12 @@ impl Forwarder {
                 Some(model)
             }
         };
-        let target = {
+        let (target, guarded) = {
             let current = self.snapshot.borrow();
             let Some(snapshot) = current.as_ref() else {
                 return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable");
             };
+            let guarded = verified_tag || snapshot.guards.tagged(container);
             if model
                 .as_ref()
                 .is_some_and(|model| !snapshot.guards.allows(container, model))
@@ -414,9 +506,13 @@ impl Forwarder {
             let Some(path) = parts.uri.path_and_query() else {
                 return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
             };
-            format!("http://{origin}{RELAY_PATH}{path}")
+            (format!("http://{origin}{RELAY_PATH}{path}"), guarded)
         };
         let task_models = match self.task_guards.check(container, model.as_deref()).await {
+            // A guarded container never sees an unfiltered model list: its guard is missing, so nothing is known.
+            TaskGuardDecision::Allow if guarded && route == Route::Models => {
+                return refusal(StatusCode::SERVICE_UNAVAILABLE, "model_guards_unavailable");
+            }
             TaskGuardDecision::Allow => None,
             TaskGuardDecision::Filter { models } if route == Route::Models => Some(models),
             TaskGuardDecision::ModelDenied => {
@@ -810,3 +906,7 @@ mod tests {
         assert_eq!(filter_models(b"not json", |_| true), None);
     }
 }
+
+#[cfg(test)]
+#[path = "http_issued_tests.rs"]
+mod issued_tests;

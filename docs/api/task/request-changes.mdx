@@ -1,14 +1,16 @@
 ---
 title: "task:request-changes"
 sidebarTitle: "task:request-changes"
-description: "Send an approved task that is held before publication back for one correction round on the same copy and branch."
+description: "Send an approved task back for one round on the same copy and branch, before or after its pull request is published."
 ---
 
-Request a specific correction on an approved task that is still held for review before publication. The Gateway revokes the approval at once, keeps the task, its Instance, branch and history, and runs one correction round with the usual Project check and a fresh independent reviewer. The new approved candidate is held again for a separate decision: [`task:complete`](/api/task/complete), [`task:cancel`](/api/task/cancel) or another `task:request-changes`.
+Request a specific correction on an approved task. When the approval is still held for review before publication, the Gateway revokes the approval at once, keeps the task, its Instance, branch and history, and runs one correction round with the usual Project check and a fresh independent reviewer. The new approved candidate is held again for a separate decision: [`task:complete`](/api/task/complete), [`task:cancel`](/api/task/cancel) or another `task:request-changes`.
 
 <Note>This endpoint is being built.</Note>
 
-`task:request-changes` works with the Project's `review_before_pr` publish mode, the default today, in which an approved task waits in `waiting_for_review` without a pull request until `task:complete` publishes it. When every approval publishes at once (see [task lifecycle](/concepts/tasks#task-lifecycle)), no task is held unpublished, so reads never offer `request_changes`, and this command goes away with `pr_mode`.
+When the approval is already the head of the task's open pull request, the request runs a fixup round on that pull request instead, exactly as trusted GitHub feedback does (see [On a published pull request](#on-a-published-pull-request)).
+
+Before publication, `task:request-changes` works with the Project's `review_before_pr` publish mode, the default today, in which an approved task waits in `waiting_for_review` without a pull request until `task:complete` publishes it. When every approval publishes at once (see [task lifecycle](/concepts/tasks#task-lifecycle)), no task is held unpublished, so the request always takes the published path.
 
 Read the task first. When the correction is possible, [`task:show`](/api/task/show) lists `request_changes` in `hub.available_actions` and names the current approval in `hub.review_approval_id`:
 
@@ -34,7 +36,7 @@ The MCP tool `task-request-changes` takes the same fields with `task`.
 
 ## Who can request changes
 
-The caller needs Gateway access, as for the other task lifecycle commands (see [Authentication](/api/overview#authentication)). An orchestrator with that access can use it. A restricted guest, such as a task's own copy, and an MCP caller without task access are refused with `403` and never see the action on a read. This is a task-level action for a task that has no pull request yet; review feedback on a published pull request goes through GitHub (see [While the pull request is open](/concepts/tasks#while-the-pull-request-is-open)).
+The caller needs Gateway access, as for the other task lifecycle commands (see [Authentication](/api/overview#authentication)). An orchestrator with that access can use it. A restricted guest, such as a task's own copy, and an MCP caller without task access are refused with `403` and never see the action on a read. On a published pull request it does what review feedback through GitHub does (see [While the pull request is open](/concepts/tasks#while-the-pull-request-is-open)), without a GitHub account.
 
 ## Which tasks qualify
 
@@ -42,17 +44,18 @@ The Gateway checks every condition again under the task lock, so a concurrent co
 
 - The record is a top-level task with `mode: automated`. A task with subtasks qualifies as a whole, after all its subtasks completed.
 - The task is `waiting_for_review` with an approved candidate commit.
-- The approval is held for review before publication: no pull request, no published branch, no recorded merge, and no publication that is still pending or ended without a known outcome.
+- Either the approval is held for review before publication: no pull request, no published branch, no recorded merge, and no publication that is still pending or ended without a known outcome. Or the approval is the head of the task's recorded pull request, and nothing else holds the task: no publication runs, no conflict round runs, no merge is recorded, and the task has no `needs_attention` flag.
+- No trusted feedback waits for its fixup round.
 - The task's Instance is its own active restricted copy in the task's Project.
 - `review_approval_id` is the current approval. Each approval gets a new identifier, even when a later review approves the same commit, so an older identifier never matches.
 
 ## What stays and what changes
 
-The request revokes the approval in the same step that records it. From then on [`task:complete`](/api/task/complete) refuses the task and nothing can publish the revoked candidate. The task moves to `running`.
+The request revokes the approval in the same step that records it. From then on [`task:complete`](/api/task/complete) refuses the task and nothing can publish the revoked candidate again. The task moves to `running`.
 
-Everything private stays private and in place. The task keeps its Instance, branch, agents, receipts, completed subtasks and earlier correction rounds, and nothing is pushed, published, merged or removed. Completed subtasks are not reopened or run again.
+Everything stays in place. The task keeps its Instance, branch, agents, receipts, completed subtasks and earlier correction rounds. Before publication nothing is pushed, published, merged or removed. Completed subtasks are not reopened or run again.
 
-## The correction round
+## The correction round before publication
 
 The round runs on the parent task over the whole combined candidate:
 
@@ -62,6 +65,16 @@ The round runs on the parent task over the whole combined candidate:
 4. When the reviewer requests changes, the implementer reworks in the same round. When the reviewer approves, the task returns to `waiting_for_review` with a new `review_approval_id`.
 
 The new approval is held even if the Project switched to `pr_when_done` during the round, and waits for a separate explicit decision: `task:complete`, which publishes a held approval, `task:cancel`, or another `task:request-changes`. A second `task:request-changes` with the new identifier starts round two on the same copy and branch.
+
+## On a published pull request
+
+When the approval is the head of the task's recorded pull request, the Gateway first reads the pull request from GitHub, as trusted GitHub feedback does. A pull request that is closed, merged or on another head is refused with `409 tasks.publication_started`. A queued pull request leaves GitHub's merge queue before anything is recorded: when GitHub cannot be read or refuses the dequeue, the reply is `503 github.unavailable`, nothing is recorded, and the same `request_id` can be sent again. Then the request revokes the approval in the same step and appends a fixup subtask that carries the exact feedback, the round number and the prior candidate commit. From there the round is the one trusted GitHub feedback starts:
+
+1. The Gateway sends the implementer turn, waking the sleeping task instance first.
+2. The Project check and an independent reviewer check the new commit, as for any fixup round.
+3. When the reviewer approves, the task returns to `waiting_for_review` with a new `review_approval_id`, and the new commit is published to the same pull request.
+
+The correction history on [`task:show`](/api/task/show) records the round like any other, with its new candidate once it is approved.
 
 ## Retries and recovery
 
@@ -91,8 +104,9 @@ When the task instance sleeps, the round wakes it before its first turn. When th
 | `409` | `extension.busy` | Another start, cancel, complete, finish, publication, merge step or correction request holds the task. |
 | `409` | `tasks.subtask_lifecycle` | The record is a subtask; request changes on its top-level task. |
 | `409` | `tasks.not_correctable` | The task is interactive, or not `waiting_for_review` with an approved candidate. |
-| `409` | `tasks.publication_started` | The task has a pull request, a published branch, a recorded merge, or a publication that is pending or has no known outcome. |
+| `409` | `tasks.publication_started` | Before publication: a published branch or a publication that is pending or has no known outcome. After publication: the approval is not the pull request's head, GitHub shows the pull request closed, merged or on another head, a publication or conflict round runs, a merge is recorded, or the task needs attention. Either way: trusted feedback waits for its fixup round. |
 | `409` | `tasks.instance_unavailable` | The task has no active restricted copy of its own. |
 | `409` | `tasks.approval_stale` | `review_approval_id` is not the task's current approval. |
 | `409` | `tasks.idempotency_conflict` | `request_id` was already used with a different `feedback` or `review_approval_id`. |
 | `422` | `validation_failed` | Invalid task ID, `feedback`, `review_approval_id` or `request_id`. |
+| `503` | `github.unavailable` | On a published pull request, GitHub could not be read or did not dequeue it; nothing was recorded. |
