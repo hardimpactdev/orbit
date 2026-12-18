@@ -99,10 +99,11 @@ class TaskCheckTests(unittest.TestCase):
         self.git("commit", "-qm", text)
         return self.git("rev-parse", "HEAD")
 
-    def run_check(self, *args, base=None, mac=False, nats=None):
+    def run_check(self, *args, base=None, mac=False, nats=None, tmpdir=None):
         # The documented command, started from a `docs` application folder.
         command = " ".join(["cd", shlex.quote(str(self.repo)), "&&"]
                            + ([f"TASK_CHECK_BASE={shlex.quote(base)}"] if base is not None else [])
+                           + ([f"TMPDIR={shlex.quote(tmpdir)}"] if tmpdir is not None else [])
                            + ["monorepo/task-check.sh", *map(shlex.quote, args)])
         folder = str(self.repo / "docs")
         if mac:
@@ -325,6 +326,25 @@ class TaskCheckTests(unittest.TestCase):
         self.assertEqual(code, 2, out)
         self.assertIn("without writing the report", out)
         self.assertEqual(json.loads(report.read_text())["failures"], {"check": 0, "setup": 1})
+
+    def test_an_unusable_tmpdir_is_a_setup_failure_with_a_report(self):
+        # A missing or unwritable TMPDIR (or a full disk) stops the private python3 link: infrastructure, not a check.
+        self.git("update-ref", "refs/remotes/origin/main", self.first)
+        report = self.tmp / "report.json"
+        for mac in (False, True):
+            with self.subTest(mac=mac):
+                report.write_text("stale")
+                code, out, seen = self.run_check("--report", str(report), mac=mac, tmpdir=str(self.tmp / "no-such/x"))
+                self.assertEqual((code, seen), (2, None), out)
+                self.assertIn("cannot create a temporary folder", out)
+                document = json.loads(report.read_text())
+                self.assertEqual({k: document[k] for k in ("head", "status", "exit_code", "failures")},
+                                 {"head": self.second, "status": "setup_failure", "exit_code": 2,
+                                  "failures": {"check": 0, "setup": 1}})
+                self.assertIn("cannot create a temporary folder", document["steps"][0]["message"])
+        # Without --report the code is the same.
+        code, out, _ = self.run_check(tmpdir=str(self.tmp / "no-such/x"))
+        self.assertEqual(code, 2, out)
 
     def test_setup_failures_before_check_py_write_a_report(self):
         report = self.tmp / "report.json"

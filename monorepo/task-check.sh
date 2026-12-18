@@ -38,7 +38,8 @@ esac
 # The report path is the caller's: a relative one is resolved against the folder the script started in.
 case "$report" in
   "" | /*) ;;
-  *) report=$(pwd -P)/$report ;;
+  *) here=$(pwd -P) || { printf 'task-check: cannot resolve the current folder for the report %s\n' "$report" >&2; exit 2; }
+     report=$here/$report ;;
 esac
 
 head=""
@@ -59,8 +60,9 @@ fail() {
 }
 
 unset CDPATH
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
-cd "$root"
+# Every setup step fails through `fail` (exit 2, with its report), never through `set -e` (exit 1, no report).
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P) || fail "cannot resolve the checkout from $0"
+cd "$root" || fail "cannot change to the checkout $root"
 
 case "${HOME:-}" in
   /*) ;;
@@ -112,9 +114,9 @@ merge=$(git merge-base "$base" "$head") || fail "HEAD $head shares no history wi
 [ "$merge" != "$head" ] || fail "HEAD $head is already in $source ($base): no commit to check"
 
 # Steps and the tools they start call `python3` by name: a private link makes that the selected Python.
-shim=$(mktemp -d "${TMPDIR:-/tmp}/task-check.XXXXXX")
+shim=$(mktemp -d "${TMPDIR:-/tmp}/task-check.XXXXXX") || fail "cannot create a temporary folder in ${TMPDIR:-/tmp}"
 trap 'rm -rf "$shim"' EXIT
-ln -s "$python" "$shim/python3"
+ln -s "$python" "$shim/python3" || fail "cannot link python3 to $python in $shim"
 export PATH="$shim:$PATH"
 
 printf 'task-check: %s..%s (merge base of %s %s and HEAD; %s)\n' "$merge" "$head" "$source" "$base" "$python"
