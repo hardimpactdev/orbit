@@ -144,6 +144,9 @@ impl ConnApp {
             "sidebarOpen": self.layout.sidebar_open,
             "rightPanel": self.layout.right_panel_open.then(|| format!("{:?}", self.layout.right_panel_tab)),
             "timeline": timeline,
+            // The Tasks panel's read-only agent page: its own machine and thread, the messages
+            // it draws, and the terminal error it ended with.
+            "taskAgent": self.task_agent_snapshot(cx),
             "chatMetrics": chat_metrics,
             "palette": self.command_palette.is_some(),
             "settings": self.settings_modal.is_some(),

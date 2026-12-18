@@ -39,7 +39,7 @@ mod events;
 mod held_session_tests;
 mod hover_prefetch;
 #[cfg(test)]
-mod late_connect_cache_tests;
+pub(crate) mod late_connect_cache_tests;
 mod linked;
 mod messages;
 mod navigation;
