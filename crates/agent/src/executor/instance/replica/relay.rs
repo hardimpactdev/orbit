@@ -111,11 +111,12 @@ impl Drop for Permit {
 }
 
 /// A finish must match the specific part's operation. Terminal cleanup may stop either part.
+/// Answers whether a relay session was still open and had to be stopped.
 pub(super) fn close(
     roles: &Settings,
     id: Uuid,
     operation: Option<&str>,
-) -> Result<(), ActionError> {
+) -> Result<bool, ActionError> {
     let mut active = ACTIVE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -126,12 +127,13 @@ pub(super) fn close(
     }
     let session = active.remove(&id);
     drop(active);
+    let was_active = session.is_some();
     if let Some(session) = session {
         let _ = session.stop.send(());
         let _ = session.thread.join();
     }
     firewall::remove_lan_peer(roles, &grant(id))?;
-    Ok(())
+    Ok(was_active)
 }
 
 pub(super) fn open(
