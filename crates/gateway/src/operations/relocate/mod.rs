@@ -1,0 +1,376 @@
+//! Moves a node role from its source to a target as one durable Operation. The shared engine here owns the lifecycle:
+//! it prepares the target, commits the handoff, then retires the source; on a failure before the handoff it rolls the
+//! target back. Each movable role adds a [`Playbook`] in its own file and one line in [`PLAYBOOKS`]; the engine calls
+//! its hooks at fixed points. The cutover is recorded with its database changes, and agent orders have stable IDs
+//! across a Gateway restart.
+//!
+//! Recorded steps, in order: `target.preparing`, the playbook's own steps, `cutover` (or `target.rollback` when the
+//! preparation failed), the playbook's fence steps, then `source.removed`.
+
+mod ingress;
+mod websocket;
+
+use chrono::{DateTime, Utc};
+use futures::future::BoxFuture;
+use orbit_proto::action;
+use serde_json::{Map, Value, json};
+
+use super::{
+    JobError, JobResult, Resumed, cancel, db_err, install_role, load_step, record_step,
+    require_online, role_remove_params, role_remove_unchanged_refusal, send_step,
+};
+use crate::{
+    AppState,
+    api::{ApiError, ApiResult},
+    db::{self, Operation},
+    locks::ResourceKind,
+};
+
+pub use orbit_gateway_core::operations::kinds::ROLE_RELOCATE as KIND;
+
+/// Every role a relocation knows, one line per playbook. A role whose playbook [admits](Playbook::admits) nothing only
+/// finishes relocations admitted before.
+static PLAYBOOKS: &[&dyn Playbook] = &[&websocket::Websocket, &ingress::Ingress, &Hub];
+
+const CUTOVER: &str = "cutover";
+const PREPARING: &str = "target.preparing";
+const ROLLBACK: &str = "target.rollback";
+const REMOVED: &str = "source.removed";
+
+/// What one role does at each point of the shared relocation lifecycle. Every hook but [`Self::role`] has a default
+/// that does nothing role-specific, so a playbook implements only what its role needs.
+///
+/// The engine runs, in order: [`Self::admit`] at the request; `role.add` on the target, then [`Self::transfer`] and
+/// [`Self::verify`]; [`Self::cutover`] inside the cutover transaction; then [`Self::retire`], which runs
+/// [`Self::fence`] before it removes the role from the source. A failure before the cutover runs [`Self::rollback`]
+/// before the role leaves the target. Each hook may run again after a Gateway restart, so it records its own steps and
+/// sends orders with stable step names.
+pub(crate) trait Playbook: Sync {
+    /// The role this playbook moves.
+    fn role(&self) -> &'static str;
+
+    /// Whether a new request may move this role. A playbook that admits nothing only resumes relocations admitted
+    /// before.
+    fn admits(&self) -> bool {
+        true
+    }
+
+    /// Checks the role-specific preconditions inside the admission transaction and answers the fields it adds to the
+    /// Operation's input.
+    fn admit<'a>(
+        &'a self,
+        _admission: Admission<'a>,
+    ) -> BoxFuture<'a, ApiResult<Map<String, Value>>> {
+        Box::pin(async { Ok(Map::new()) })
+    }
+
+    /// Moves the role's work to the target once the target has the role. Answers the result's `registry`.
+    fn transfer<'a>(&'a self, _movement: &'a Movement) -> BoxFuture<'a, JobResult> {
+        Box::pin(async { Ok(Value::Null) })
+    }
+
+    /// Proves the target serves the role before the cutover. Answers the result's `watch`, or null for none.
+    fn verify<'a>(&'a self, _movement: &'a Movement) -> BoxFuture<'a, JobResult> {
+        Box::pin(async { Ok(Value::Null) })
+    }
+
+    /// The role's own database changes, committed with the cutover.
+    fn cutover<'a>(
+        &'a self,
+        _movement: &'a Movement,
+        _now: DateTime<Utc>,
+    ) -> BoxFuture<'a, laravel::Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Takes the source out of service after the cutover, while its role is still active.
+    fn fence<'a>(&'a self, _movement: &'a Movement) -> BoxFuture<'a, Result<(), JobError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Removes the role from the source after the cutover. Answers the result's `source`.
+    fn retire<'a>(&'a self, movement: &'a Movement) -> BoxFuture<'a, JobResult> {
+        Box::pin(movement.retire_source())
+    }
+
+    /// Undoes [`Self::transfer`] after a failure before the cutover, before the role leaves the target.
+    fn rollback<'a>(&'a self, _movement: &'a Movement) -> BoxFuture<'a, Result<(), JobError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Hub (`gateway`) stays on its serving host: no new request moves it. A relocation admitted before Hub moves were
+/// refused still finishes its handoff after a Gateway restart instead of failing mid-cutover.
+struct Hub;
+
+impl Playbook for Hub {
+    fn role(&self) -> &'static str {
+        "gateway"
+    }
+
+    fn admits(&self) -> bool {
+        false
+    }
+}
+
+/// What a playbook's [`Playbook::admit`] reads: the current source and target, inside the admission transaction.
+#[derive(Clone, Copy)]
+pub(crate) struct Admission<'a> {
+    pub state: &'a AppState,
+    pub source: &'a db::Node,
+    pub target: &'a db::Node,
+}
+
+fn playbook(role: &str) -> Option<&'static dyn Playbook> {
+    PLAYBOOKS.iter().copied().find(|p| p.role() == role)
+}
+
+/// The playbook of a role a new `node:role:relocate` request may move.
+pub(crate) fn admitting(role: &str) -> Option<&'static dyn Playbook> {
+    playbook(role).filter(|p| p.admits())
+}
+
+/// The roles a new `node:role:relocate` request may move, in registry order.
+pub(crate) fn relocatable() -> Vec<&'static str> {
+    PLAYBOOKS
+        .iter()
+        .filter(|p| p.admits())
+        .map(|p| p.role())
+        .collect()
+}
+
+/// The Operation input of an admitted relocation of `playbook`'s role: `role`, `from` and the playbook's own fields.
+pub(crate) async fn input(
+    playbook: &'static dyn Playbook,
+    admission: Admission<'_>,
+) -> ApiResult<Value> {
+    let mut input = json!({"role": playbook.role(), "from": admission.source.name});
+    for (field, value) in playbook.admit(admission).await? {
+        input[field] = value;
+    }
+    Ok(input)
+}
+
+/// Another Operation owns what the relocation would move.
+pub(crate) fn busy() -> ApiError {
+    ApiError::conflict(
+        "operation.target_busy",
+        "Another Operation owns this target.",
+    )
+}
+
+pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
+    let role = op.input["role"].as_str()?;
+    let from = op.input["from"].as_str()?;
+    if playbook(role).is_none() || from == op.node {
+        return None;
+    }
+    let claim = state
+        .locks
+        .try_claim_all(ResourceKind::Node, &[from.to_owned(), op.node.clone()])
+        .ok()?;
+    Some(Resumed::held(
+        claim,
+        Box::pin(job(state.clone(), op.clone())),
+    ))
+}
+
+/// The calling Operation holds the source and target nodes ([`crate::operations::run_held`]).
+pub async fn job(state: AppState, op: Operation) -> JobResult {
+    let movement = Movement::of(state, &op)?;
+    let mut result = match load_step(CUTOVER).await? {
+        Some(result) => result,
+        None => {
+            if let Some(rollback) = load_step(ROLLBACK).await? {
+                let error: JobError = serde_json::from_value(rollback)
+                    .map_err(|_| "invalid recorded relocation failure")?;
+                return movement.rollback(error).await;
+            }
+            match movement.prepare().await {
+                Ok(result) => result,
+                Err(error) => {
+                    let redacted = error
+                        .clone()
+                        .map_message(|text| orbit_redact::redact_credentials(&text));
+                    record_step(ROLLBACK, &json!(redacted)).await?;
+                    return movement.rollback(error).await;
+                }
+            }
+        }
+    };
+    result["source"] = cancel::settling(movement.playbook.retire(&movement)).await?;
+    Ok(result)
+}
+
+/// One relocation, rebuilt from its Operation's input.
+pub(crate) struct Movement {
+    playbook: &'static dyn Playbook,
+    state: AppState,
+    role: &'static str,
+    from: String,
+    to: String,
+    route_ids: Vec<i64>,
+    instance_ids: Vec<i64>,
+}
+
+impl Movement {
+    fn of(state: AppState, op: &Operation) -> Result<Self, JobError> {
+        let role = op.input["role"].as_str().ok_or("relocation has no role")?;
+        let playbook = playbook(role).ok_or("relocation role has no playbook")?;
+        let from = op.input["from"]
+            .as_str()
+            .ok_or("relocation has no source")?;
+        Ok(Self {
+            playbook,
+            state,
+            role: playbook.role(),
+            from: from.to_owned(),
+            to: op.node.clone(),
+            route_ids: ids(&op.input, "route_ids"),
+            instance_ids: ids(&op.input, "instance_ids"),
+        })
+    }
+
+    async fn prepare(&self) -> JobResult {
+        let Self {
+            state,
+            role,
+            from,
+            to,
+            ..
+        } = self;
+        if load_step(PREPARING).await?.is_none() {
+            require_online(state, from).await?;
+            require_online(state, to).await?;
+        }
+        record_step(PREPARING, &json!({})).await?;
+        let mut target = install_role(state, to, role).await?;
+        orbit_redact::redact_command_output(action::ROLE_ADD, &mut target);
+        let registry = self.playbook.transfer(self).await?;
+        let watch = self.playbook.verify(self).await?;
+        let mut result =
+            json!({"role": role, "from": from, "to": to, "target": target, "registry": registry});
+        if !watch.is_null() {
+            result["watch"] = watch;
+        }
+        db::transaction(async |_| {
+            let now = Utc::now();
+            self.playbook.cutover(self, now).await?;
+            db::set_role(to, role, "active", now).await?;
+            record_step(CUTOVER, &result)
+                .await
+                .map_err(laravel::Error::msg)
+        })
+        .await
+        .map_err(db_err)?;
+        Ok(result)
+    }
+
+    async fn rollback(&self, mut error: JobError) -> JobResult {
+        let rollback = cancel::settling(async {
+            if load_step(PREPARING).await?.is_none() {
+                return Ok(());
+            }
+            self.playbook.rollback(self).await?;
+            send_step(
+                &self.state,
+                &self.to,
+                action::ROLE_REMOVE,
+                "rollback-target",
+                role_remove_params(self.role, false),
+            )
+            .await?;
+            Ok::<(), JobError>(())
+        })
+        .await;
+        // The target held no role before the relocation. A clean rollback leaves nothing on it, so its pending row
+        // goes: a `failed` row left behind would block `node:converge` and a retry. Only a rollback that may have
+        // left the role on the host keeps it, `failed`, for an operator to remove.
+        match rollback {
+            Ok(()) => db::delete_role(&self.to, self.role).await.map_err(db_err)?,
+            Err(cleanup) => {
+                error =
+                    error.map_message(|text| format!("{text}. Target cleanup failed: {cleanup}"));
+                db::fail_role_removal(&self.to, self.role, Utc::now())
+                    .await
+                    .map_err(db_err)?;
+            }
+        }
+        Err(error)
+    }
+
+    /// The shared source retirement every playbook's [`Playbook::retire`] runs by default.
+    async fn retire_source(&self) -> JobResult {
+        let Self {
+            state, role, from, ..
+        } = self;
+        if let Some(done) = load_step(REMOVED).await? {
+            return Ok(done);
+        }
+        let source = db::get_role(from, role).await.map_err(db_err)?;
+        if let Some(refused) = db::node_removal::role_refusal(from, role)
+            .await
+            .map_err(db_err)?
+        {
+            return Err(JobError::coded(refused.code, refused.message));
+        }
+        self.playbook.fence(self).await?;
+        if !source.is_some_and(|r| r.status == "removing") {
+            require_online(state, from).await?;
+            if !matches!(
+                db::node_seal_key(from).await.map_err(db_err)?,
+                Some(Some(_))
+            ) {
+                return Err(JobError::coded(
+                    "node.seal_key_missing",
+                    "The source has no agent seal key.",
+                ));
+            }
+            db::set_role(from, role, "removing", Utc::now())
+                .await
+                .map_err(db_err)?;
+        }
+        let mut out = match send_step(
+            state,
+            from,
+            action::ROLE_REMOVE,
+            "retire-source",
+            role_remove_params(role, false),
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(error) => {
+                if role_remove_unchanged_refusal(error.message()) {
+                    db::set_role(from, role, "active", Utc::now())
+                        .await
+                        .map_err(db_err)?;
+                } else {
+                    db::fail_role_removal(from, role, Utc::now())
+                        .await
+                        .map_err(db_err)?;
+                }
+                return Err(error);
+            }
+        };
+        orbit_redact::redact_command_output(action::ROLE_REMOVE, &mut out);
+        db::transaction(async |_| {
+            db::delete_role(from, role).await?;
+            record_step(REMOVED, &out)
+                .await
+                .map_err(laravel::Error::msg)
+        })
+        .await
+        .map_err(db_err)?;
+        Ok(out)
+    }
+}
+
+fn ids(input: &Value, field: &str) -> Vec<i64> {
+    input[field]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_i64)
+        .collect()
+}
