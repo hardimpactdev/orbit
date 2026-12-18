@@ -1451,11 +1451,11 @@
             }
           },
           "502": {
-            "description": "The existing node identity could not be revoked during re-enrollment (`node_access.revoke_failed`). Retry the request to finish.",
+            "description": "The existing node identity could not be revoked during re-enrollment (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Retry the request to finish.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/NodeAccessRevokeFailedResponse"
                 }
               }
             }
@@ -1583,11 +1583,11 @@
             }
           },
           "502": {
-            "description": "The node identity could not be revoked (`node_access.revoke_failed`). Its grants are removed and the node stays claimed for removal. Retry the request to finish.",
+            "description": "The node identity could not be revoked (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Its grants stay removed, the removal does not start and its claim is released, so the node stays usable. Retry the request to finish.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/NodeAccessRevokeFailedResponse"
                 }
               }
             }
@@ -1701,11 +1701,11 @@
             "$ref": "#/components/responses/ValidationFailed"
           },
           "502": {
-            "description": "The existing node identity could not be revoked and the requested identity change was not applied (`node_access.revoke_failed`). Retry the request to finish.",
+            "description": "The existing node identity could not be revoked and the requested identity change was not applied (`node_access.revoke_failed`). `details.failures` names each target that still holds credentials. Retry the request to finish.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/NodeAccessRevokeFailedResponse"
                 }
               }
             }
@@ -2497,11 +2497,11 @@
             "$ref": "#/components/responses/NotFound"
           },
           "502": {
-            "description": "The grant was deleted, but revoking dependent access failed (`node_access.revoke_failed`). Retry the removal to finish.",
+            "description": "The grant was deleted, but revoking dependent access failed (`node_access.revoke_failed`). `details` names the grant's `consumer_node` and `serving_node`, and `failures` each target that still holds credentials. Retry the removal to finish: it revokes only what is left.",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/NodeAccessRevokeFailedResponse"
                 }
               }
             }
@@ -28845,6 +28845,110 @@
           }
         },
         "description": "The Gateway's error body, `{\"error\": {...}}`."
+      },
+      "NodeAccessRevokeFailedResponse": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message",
+              "details"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "node_access.revoke_failed"
+                ]
+              },
+              "message": {
+                "type": "string",
+                "description": "Human-readable error description."
+              },
+              "details": {
+                "type": "object",
+                "required": [
+                  "failures"
+                ],
+                "properties": {
+                  "consumer_node": {
+                    "$ref": "#/components/schemas/NodeAccessRevokeNode"
+                  },
+                  "serving_node": {
+                    "$ref": "#/components/schemas/NodeAccessRevokeNode"
+                  },
+                  "failures": {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/components/schemas/NodeAccessRevokeFailure"
+                    },
+                    "description": "One entry per target that still holds credentials. Targets that were revoked are not listed, and a repeat of the request does not revoke them again."
+                  }
+                },
+                "description": "A grant removal also names its `consumer_node` and `serving_node`."
+              }
+            }
+          }
+        },
+        "description": "A revocation that failed for one or more targets."
+      },
+      "NodeAccessRevokeNode": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "NodeAccessRevokeFailure": {
+        "type": "object",
+        "required": [
+          "kind",
+          "serving_node",
+          "code",
+          "reason"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "conn_host",
+              "conn_instance",
+              "nats"
+            ],
+            "description": "The target: a host Conn Server, an Instance's Conn Server, or the NATS server's connections."
+          },
+          "serving_node": {
+            "type": "string",
+            "description": "The node whose server holds the credentials. For `nats`, the grant's serving node, or the revoked node for an identity change or removal."
+          },
+          "instance_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The Instance, on `conn_instance` targets only. Absent when the Gateway could not read which Instances were affected."
+          },
+          "code": {
+            "type": "string",
+            "enum": [
+              "unreachable",
+              "rejected",
+              "timeout",
+              "internal"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "description": "A fixed summary for a human reader. It never holds a token, credential, upstream body or URL."
+          }
+        }
       },
       "ProjectType": {
         "type": "string",
