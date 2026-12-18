@@ -31,12 +31,12 @@ async fn load(id: i64) -> Result<Instance, String> {
         .ok_or_else(|| format!("instance {id} was removed"))
 }
 
-/// Whether the Instance's Project serves web pages, so the wake waits for FrankenPHP.
+/// Whether the Instance runs FrankenPHP, so the wake waits for it: a web type with a web root, not the checkout root `.`.
 async fn serves_web(i: &Instance) -> Result<bool, String> {
     Ok(pdb::get_project_by_id(i.project_id)
         .await
         .map_err(db_err)?
-        .is_some_and(|p| super::instances::serves_web(&p)))
+        .is_some_and(|p| super::instances::instance_serves_web(i, &p)))
 }
 
 /// The agent's `instance.wake` params. `address` is the container's recorded upstream: a wake that boots the container
@@ -461,5 +461,33 @@ pub async fn follow_node(
         PowerState::Asleep => idb::set_power(id, power::ASLEEP, Utc::now())
             .await
             .map_err(db_err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A wake waits for FrankenPHP only where it runs: a monorepo Instance at the checkout root `.` has none.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_wake_waits_for_the_web_only_at_a_web_root() {
+        crate::db::insert_node("web", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        let id = crate::testing::instance_on("web", "mono", "monorepo", "active").await;
+        let web = || async {
+            let i = load(id).await.unwrap();
+            wake_params(&i, "orbit", READY_SECONDS, None).await.unwrap()["web"].clone()
+        };
+        assert_eq!(web().await, json!(true));
+        crate::db::sql(
+            "UPDATE projects SET root = '.' WHERE id = (SELECT project_id FROM instances WHERE id = ?1)",
+        )
+        .unwrap()
+        .bind(id)
+        .update()
+        .await
+        .unwrap();
+        assert_eq!(web().await, json!(false));
     }
 }
