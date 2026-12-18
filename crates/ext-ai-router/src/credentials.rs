@@ -216,7 +216,7 @@ fn assess(id: i64, stored: Option<Stored>) -> HostResult<bool> {
         return Err(Refusal::conflict(
             "ai_router.credential_revoked",
             format!(
-                "The AI Router credential of Instance {id} is revoked, so its agent cannot reach models. Orbit never reissues a revoked credential on its own: once an operator reissues it, use task:start to retry the turn."
+                "The AI Router credential of Instance {id} is revoked, so its agent cannot reach models. Orbit never reissues a revoked credential on its own; an operator must reissue it."
             ),
         ));
     }
@@ -245,7 +245,7 @@ fn missing(id: i64) -> Refusal {
         503,
         "ai_router.credential_missing",
         format!(
-            "Instance {id} holds no active AI Router credential yet, so its agent cannot reach models. Its node fetches one when it next provisions or wakes the Instance; Orbit retries the turn."
+            "Instance {id} holds no active AI Router credential yet, so its agent cannot reach models. Its node fetches one when it next provisions or wakes the Instance."
         ),
     )
 }
@@ -254,7 +254,7 @@ fn mismatch(id: i64) -> Refusal {
     Refusal::conflict(
         "ai_router.credential_mismatch",
         format!(
-            "The AI Router credential recorded for Instance {id} is not bound to it, its node or its model guard, so its agent cannot reach models. Once an operator reissues it, use task:start to retry the turn."
+            "The AI Router credential recorded for Instance {id} is not bound to it, its node or its model guard, so its agent cannot reach models. An operator must reissue it."
         ),
     )
 }

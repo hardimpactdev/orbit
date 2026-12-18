@@ -9,7 +9,7 @@ use laravel::Application;
 use serde_json::json;
 
 use super::{
-    wake_tests::{INSTANCE, NAME, app, fake},
+    wake_tests::{INSTANCE, NAME, app, edit, fake, interactive_idle},
     *,
 };
 
@@ -250,6 +250,11 @@ async fn a_first_turn_waits_for_the_instance_credential_and_its_retry_sends_it(_
     // A restart recovers the saved first turn, which is refused before it reaches Conn.
     reconcile(&host).await.unwrap();
     held(&fake, id, request_id, "credential_missing ").await;
+    assert!(
+        turn_failed(id)
+            .await
+            .ends_with("Orbit retries the agent prompt automatically; task:start retries it now.")
+    );
     // A node that fetches the credential later fixes it: the automatic retry is due.
     assert!(
         crate::retries::get(id, crate::retries::RetryKind::TurnDispatch)
@@ -285,6 +290,11 @@ async fn a_revoked_credential_holds_the_first_turn_until_an_operator_reissues_it
         .unwrap_err();
     assert_eq!(refused.code, "ai_router.credential_revoked");
     held(&fake, id, request_id, "credential_revoked ").await;
+    assert!(
+        turn_failed(id)
+            .await
+            .ends_with("Use task:start to retry the agent prompt.")
+    );
     // No wait restores a revoked credential, and the dispatch never reissued it.
     assert!(
         crate::retries::get(id, crate::retries::RetryKind::TurnDispatch)
@@ -370,4 +380,70 @@ async fn a_restricted_task_instance_whose_credential_lost_its_guard_tag_cannot_d
         .unwrap_err();
     assert_eq!(refused.code, "ai_router.credential_mismatch");
     held(&fake, id, request_id, "credential_mismatch ").await;
+}
+
+/// The task's `turn_failed` message.
+async fn turn_failed(id: i64) -> String {
+    let attention = tasks::find(id).await.unwrap().attention.expect("flagged");
+    assert_eq!(attention.reason, AttentionReason::TurnFailed);
+    attention.message.unwrap()
+}
+
+#[laravel::test(app = app)]
+async fn a_follow_up_turn_refused_for_its_credential_is_sent_by_replaying_task_turn(
+    _app: Application,
+) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    ai_router_configured().await;
+    let group = interactive_idle().await;
+    let request = Uuid::new_v4();
+
+    // No credential yet: the follow-up's prompt is not saved, so no automatic retry or task:start sends it.
+    let refused = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "ai_router.credential_missing");
+    let message = turn_failed(group.id).await;
+    assert!(message.starts_with("credential_missing "), "{message}");
+    assert!(
+        message.ends_with("Replay task:turn with the same request_id and prompt to send the turn."),
+        "{message}"
+    );
+    assert!(!message.contains("task:start"), "{message}");
+    assert!(!message.contains("automatically"), "{message}");
+    assert!(
+        crate::retries::get(group.id, crate::retries::RetryKind::TurnDispatch)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Revoked: still the replay, never task:start.
+    issue(&*host, INSTANCE).await;
+    orbit_ext_ai_router::InstanceCredentials::revoke(&*host, INSTANCE)
+        .await
+        .unwrap();
+    let refused = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "ai_router.credential_revoked");
+    let message = turn_failed(group.id).await;
+    assert!(message.starts_with("credential_revoked "), "{message}");
+    assert!(
+        message.ends_with("Replay task:turn with the same request_id and prompt to send the turn."),
+        "{message}"
+    );
+    assert!(!fake.calls().contains(&"task_turn"), "{:?}", fake.calls());
+
+    // Once an operator reissues it, the replay sends the same turn.
+    orbit_ext_ai_router::InstanceCredentials::reissue(&*host, INSTANCE)
+        .await
+        .unwrap();
+    let outcome = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert_eq!(outcome.request_id, request);
+    assert_eq!(*fake.request_ids.lock().unwrap(), [request]);
+    assert!(fake.prompts.lock().unwrap()[0].starts_with("PROOF-EDIT-B"));
 }

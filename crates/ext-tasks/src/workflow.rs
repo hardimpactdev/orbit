@@ -1777,7 +1777,17 @@ fn dispatch_inner<'a>(
                         "Conn did not acknowledge the interactive follow-up prompt. Replay task:turn with the same request_id and prompt to reconcile it."
                     };
                     let refused = conn_refusal(&error).or_else(|| guard_refusal(&error));
-                    let credential = credential_refusal(&error);
+                    let credential = credential_refusal(&error, |retryable| {
+                        if conflict_round {
+                            "Use task:resolve-conflicts to resume the conflict round's prompt."
+                        } else if !has_saved_prompt {
+                            "Replay task:turn with the same request_id and prompt to send the turn."
+                        } else if retryable {
+                            "Orbit retries the agent prompt automatically; task:start retries it now."
+                        } else {
+                            "Use task:start to retry the agent prompt."
+                        }
+                    });
                     let message = refused
                         .as_deref()
                         .or(credential.as_ref().map(|c| c.message.as_str()))
@@ -2436,15 +2446,21 @@ fn guard_refusal(refusal: &Refusal) -> Option<String> {
 
 /// Why the task Instance's AI Router credential kept a turn from going out ([`crate::lifecycle::allow_dispatch`]).
 struct CredentialRefusal {
-    /// The `turn_failed` attention message: the refusal's short code, one space and its text, which never holds the
-    /// credential.
+    /// The `turn_failed` attention message: the refusal's short code, one space, its reason, which never holds the
+    /// credential, and how this turn is sent again.
     message: String,
     /// Whether a later attempt may find the credential ready: a node that has not fetched it yet. A revoked or
     /// mismatched credential waits for an operator; Orbit never reissues it.
     retryable: bool,
 }
 
-fn credential_refusal(error: &Refusal) -> Option<CredentialRefusal> {
+/// The credential refusal of `error`, if it is one. `retry` says how the turn goes out again: by its automatic retry
+/// or `task:start` only for a saved prompt outside a conflict round, else by `task:resolve-conflicts` or a replay of
+/// `task:turn`; it is told whether a wait may fix the credential.
+fn credential_refusal(
+    error: &Refusal,
+    retry: impl FnOnce(bool) -> &'static str,
+) -> Option<CredentialRefusal> {
     let (code, retryable) = match error.code {
         "ai_router.credential_missing" => ("credential_missing", true),
         "ai_router.credentials_unavailable" => ("credential_unavailable", true),
@@ -2453,7 +2469,7 @@ fn credential_refusal(error: &Refusal) -> Option<CredentialRefusal> {
         _ => return None,
     };
     Some(CredentialRefusal {
-        message: format!("{code} {}", error.message),
+        message: format!("{code} {} {}", error.message, retry(retryable)),
         retryable,
     })
 }
