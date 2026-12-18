@@ -482,7 +482,7 @@ class CredentialGuard(unittest.TestCase):
     on the introducing PR without fanning out to macOS GPUI builds.
     """
 
-    GUARD_SRC = "conn/apps/gpui/crates/conn-panel-browser/src/api_send_guard.rs"
+    GUARD_SRC = "conn/crates/conn-orbit/src/panels/bridge_guard.rs"
     GUARD_TESTS_SRC = "conn/apps/gpui/crates/conn-panel-browser/src/api_send_guard_tests.rs"
     INTEGER_TOKEN_NAMES = frozenset({
         "tokens",

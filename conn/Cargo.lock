@@ -578,6 +578,7 @@ dependencies = [
  "conn-ws",
  "futures",
  "indexmap",
+ "log",
  "orbit-github-pr",
  "reqwest",
  "rustls",

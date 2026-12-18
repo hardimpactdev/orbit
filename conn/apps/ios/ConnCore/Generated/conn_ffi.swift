@@ -487,6 +487,22 @@ fileprivate struct FfiConverterUInt8: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
+    typealias FfiType = UInt16
+    typealias SwiftType = UInt16
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt16 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     typealias FfiType = UInt32
     typealias SwiftType = UInt32
@@ -4025,6 +4041,22 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func me() async throws  -> FfiOrbitMe
     
     /**
+     * Sends one request for an Orbit panel page through the panel bridge.
+     *
+     * The request is bound to the panel's registration ID, the profile bound to this device now,
+     * the route that registration selects and the page's committed origin, then screened by the
+     * shared `2P-2` guard (`conn_orbit::panels::bridge_guard`) before it is sent with no
+     * redirects, cookies or proxy. Only the status, allowlisted response headers and the body
+     * come back; credentials and transport errors stay in Rust.
+     *
+     * # Errors
+     *
+     * Returns the [`FfiPanelBridgeError`] for a request outside the bridge's bounds, a page the
+     * guard refuses, or a request that got no answer.
+     */
+    func panelBridgeSend(request: FfiPanelBridgeRequest) async throws  -> FfiPanelBridgeResponse
+    
+    /**
      * Executes a pull request write mutation (`actions`, `comment`, `review`, `reply`,
      * `resolution`, `reaction`, `edit`) via Orbit Hub (`POST /api/v1/pull-requests/{project}/{number}/{endpoint}`).
      *
@@ -4546,6 +4578,36 @@ open func me()async throws  -> FfiOrbitMe  {
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFfiOrbitMe_lift,
             errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Sends one request for an Orbit panel page through the panel bridge.
+     *
+     * The request is bound to the panel's registration ID, the profile bound to this device now,
+     * the route that registration selects and the page's committed origin, then screened by the
+     * shared `2P-2` guard (`conn_orbit::panels::bridge_guard`) before it is sent with no
+     * redirects, cookies or proxy. Only the status, allowlisted response headers and the body
+     * come back; credentials and transport errors stay in Rust.
+     *
+     * # Errors
+     *
+     * Returns the [`FfiPanelBridgeError`] for a request outside the bridge's bounds, a page the
+     * guard refuses, or a request that got no answer.
+     */
+open func panelBridgeSend(request: FfiPanelBridgeRequest)async throws  -> FfiPanelBridgeResponse  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_panel_bridge_send(
+                        self.uniffiCloneHandle(),FfiConverterTypeFfiPanelBridgeRequest_lower(request)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiPanelBridgeResponse_lift,
+            errorHandler: FfiConverterTypeFfiPanelBridgeError_lift
         )
 }
     
@@ -9935,6 +9997,277 @@ public func FfiConverterTypeFfiOutboxRow_lift(_ buf: RustBuffer) throws -> FfiOu
 #endif
 public func FfiConverterTypeFfiOutboxRow_lower(_ value: FfiOutboxRow) -> RustBuffer {
     return FfiConverterTypeFfiOutboxRow.lower(value)
+}
+
+
+/**
+ * One request or response header.
+ */
+public struct FfiPanelBridgeHeader: Equatable, Hashable {
+    public var name: String
+    public var value: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, value: String) {
+        self.name = name
+        self.value = value
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPanelBridgeHeader: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPanelBridgeHeader: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPanelBridgeHeader {
+        return
+            try FfiPanelBridgeHeader(
+                name: FfiConverterString.read(from: &buf), 
+                value: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPanelBridgeHeader, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.value, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeHeader_lift(_ buf: RustBuffer) throws -> FfiPanelBridgeHeader {
+    return try FfiConverterTypeFfiPanelBridgeHeader.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeHeader_lower(_ value: FfiPanelBridgeHeader) -> RustBuffer {
+    return FfiConverterTypeFfiPanelBridgeHeader.lower(value)
+}
+
+
+/**
+ * One request a panel page asks the bridge to send.
+ */
+public struct FfiPanelBridgeRequest: Equatable, Hashable {
+    /**
+     * The panel's registration ID (`FfiOrbitPanel::id`).
+     */
+    public var registrationId: String
+    /**
+     * The profile the panel list came from; the bridge refuses once another profile is bound.
+     */
+    public var profileId: Int64
+    /**
+     * The route the page was loaded at (`FfiOrbitPanel::url`).
+     */
+    public var route: String
+    /**
+     * The origin the web view committed for the page (`scheme://host[:port]`).
+     */
+    public var committedOrigin: String
+    /**
+     * 1 to 16 ASCII letters; sent upper-cased.
+     */
+    public var method: String
+    /**
+     * An absolute `http` or `https` URL.
+     */
+    public var url: String
+    public var headers: [FfiPanelBridgeHeader]
+    /**
+     * Ignored for GET and HEAD.
+     */
+    public var body: Data?
+    /**
+     * 1 to [`MAX_BRIDGE_TIMEOUT_MS`]; [`DEFAULT_BRIDGE_TIMEOUT_MS`] when unset.
+     */
+    public var timeoutMs: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The panel's registration ID (`FfiOrbitPanel::id`).
+         */registrationId: String, 
+        /**
+         * The profile the panel list came from; the bridge refuses once another profile is bound.
+         */profileId: Int64, 
+        /**
+         * The route the page was loaded at (`FfiOrbitPanel::url`).
+         */route: String, 
+        /**
+         * The origin the web view committed for the page (`scheme://host[:port]`).
+         */committedOrigin: String, 
+        /**
+         * 1 to 16 ASCII letters; sent upper-cased.
+         */method: String, 
+        /**
+         * An absolute `http` or `https` URL.
+         */url: String, headers: [FfiPanelBridgeHeader], 
+        /**
+         * Ignored for GET and HEAD.
+         */body: Data?, 
+        /**
+         * 1 to [`MAX_BRIDGE_TIMEOUT_MS`]; [`DEFAULT_BRIDGE_TIMEOUT_MS`] when unset.
+         */timeoutMs: UInt64?) {
+        self.registrationId = registrationId
+        self.profileId = profileId
+        self.route = route
+        self.committedOrigin = committedOrigin
+        self.method = method
+        self.url = url
+        self.headers = headers
+        self.body = body
+        self.timeoutMs = timeoutMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPanelBridgeRequest: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPanelBridgeRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPanelBridgeRequest {
+        return
+            try FfiPanelBridgeRequest(
+                registrationId: FfiConverterString.read(from: &buf), 
+                profileId: FfiConverterInt64.read(from: &buf), 
+                route: FfiConverterString.read(from: &buf), 
+                committedOrigin: FfiConverterString.read(from: &buf), 
+                method: FfiConverterString.read(from: &buf), 
+                url: FfiConverterString.read(from: &buf), 
+                headers: FfiConverterSequenceTypeFfiPanelBridgeHeader.read(from: &buf), 
+                body: FfiConverterOptionData.read(from: &buf), 
+                timeoutMs: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPanelBridgeRequest, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.registrationId, into: &buf)
+        FfiConverterInt64.write(value.profileId, into: &buf)
+        FfiConverterString.write(value.route, into: &buf)
+        FfiConverterString.write(value.committedOrigin, into: &buf)
+        FfiConverterString.write(value.method, into: &buf)
+        FfiConverterString.write(value.url, into: &buf)
+        FfiConverterSequenceTypeFfiPanelBridgeHeader.write(value.headers, into: &buf)
+        FfiConverterOptionData.write(value.body, into: &buf)
+        FfiConverterOptionUInt64.write(value.timeoutMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeRequest_lift(_ buf: RustBuffer) throws -> FfiPanelBridgeRequest {
+    return try FfiConverterTypeFfiPanelBridgeRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeRequest_lower(_ value: FfiPanelBridgeRequest) -> RustBuffer {
+    return FfiConverterTypeFfiPanelBridgeRequest.lower(value)
+}
+
+
+/**
+ * What a page gets back: no cookies, credentials or transport details.
+ */
+public struct FfiPanelBridgeResponse: Equatable, Hashable {
+    public var status: UInt16
+    public var statusText: String
+    /**
+     * Lower-case names from the returned-header allowlist, sorted.
+     */
+    public var headers: [FfiPanelBridgeHeader]
+    public var body: Data
+    /**
+     * True when the server sent more than [`MAX_BRIDGE_RESPONSE_BODY`] bytes.
+     */
+    public var truncated: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(status: UInt16, statusText: String, 
+        /**
+         * Lower-case names from the returned-header allowlist, sorted.
+         */headers: [FfiPanelBridgeHeader], body: Data, 
+        /**
+         * True when the server sent more than [`MAX_BRIDGE_RESPONSE_BODY`] bytes.
+         */truncated: Bool) {
+        self.status = status
+        self.statusText = statusText
+        self.headers = headers
+        self.body = body
+        self.truncated = truncated
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPanelBridgeResponse: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPanelBridgeResponse: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPanelBridgeResponse {
+        return
+            try FfiPanelBridgeResponse(
+                status: FfiConverterUInt16.read(from: &buf), 
+                statusText: FfiConverterString.read(from: &buf), 
+                headers: FfiConverterSequenceTypeFfiPanelBridgeHeader.read(from: &buf), 
+                body: FfiConverterData.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPanelBridgeResponse, into buf: inout [UInt8]) {
+        FfiConverterUInt16.write(value.status, into: &buf)
+        FfiConverterString.write(value.statusText, into: &buf)
+        FfiConverterSequenceTypeFfiPanelBridgeHeader.write(value.headers, into: &buf)
+        FfiConverterData.write(value.body, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeResponse_lift(_ buf: RustBuffer) throws -> FfiPanelBridgeResponse {
+    return try FfiConverterTypeFfiPanelBridgeResponse.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeResponse_lower(_ value: FfiPanelBridgeResponse) -> RustBuffer {
+    return FfiConverterTypeFfiPanelBridgeResponse.lower(value)
 }
 
 
@@ -18222,6 +18555,172 @@ public func FfiConverterTypeFfiOutboxState_lower(_ value: FfiOutboxState) -> Rus
 
 
 
+/**
+ * Why the bridge sent nothing or got no answer. Messages are written here, never copied from a
+ * transport error.
+ */
+public 
+enum FfiPanelBridgeError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * The request is outside the bridge's bounds.
+     */
+    case InvalidRequest(message: String
+    )
+    /**
+     * The bound profile lists no mobile panel with this registration ID.
+     */
+    case NotRegistered
+    /**
+     * Another profile (or none) is bound to this device now.
+     */
+    case ProfileChanged
+    /**
+     * The grant, numeric source, selected route or origin check refused the page.
+     */
+    case BindingRefused(message: String
+    )
+    /**
+     * The request names a Hub endpoint whose answer can carry a credential.
+     */
+    case HubCredentialRefused(operation: String
+    )
+    /**
+     * A host name other than the Hub's own resolves to a Hub address.
+     */
+    case HubAliasRefused(message: String
+    )
+    case Timeout
+    case Unreachable
+    /**
+     * Orbit could not be asked which panels this profile registers.
+     */
+    case Unavailable
+    case Closed
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension FfiPanelBridgeError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPanelBridgeError: FfiConverterRustBuffer {
+    typealias SwiftType = FfiPanelBridgeError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPanelBridgeError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .InvalidRequest(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 2: return .NotRegistered
+        case 3: return .ProfileChanged
+        case 4: return .BindingRefused(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 5: return .HubCredentialRefused(
+            operation: try FfiConverterString.read(from: &buf)
+            )
+        case 6: return .HubAliasRefused(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 7: return .Timeout
+        case 8: return .Unreachable
+        case 9: return .Unavailable
+        case 10: return .Closed
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiPanelBridgeError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case let .InvalidRequest(message):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case .NotRegistered:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .ProfileChanged:
+            writeInt(&buf, Int32(3))
+        
+        
+        case let .BindingRefused(message):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .HubCredentialRefused(operation):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(operation, into: &buf)
+            
+        
+        case let .HubAliasRefused(message):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case .Timeout:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .Unreachable:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .Unavailable:
+            writeInt(&buf, Int32(9))
+        
+        
+        case .Closed:
+            writeInt(&buf, Int32(10))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeError_lift(_ buf: RustBuffer) throws -> FfiPanelBridgeError {
+    return try FfiConverterTypeFfiPanelBridgeError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeError_lower(_ value: FfiPanelBridgeError) -> RustBuffer {
+    return FfiConverterTypeFfiPanelBridgeError.lower(value)
+}
+
+
 
 public enum FfiPullRequestOperation: Equatable, Hashable {
     
@@ -22810,6 +23309,31 @@ fileprivate struct FfiConverterSequenceTypeFfiOutboxRow: FfiConverterRustBuffer 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiPanelBridgeHeader: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiPanelBridgeHeader]
+
+    public static func write(_ value: [FfiPanelBridgeHeader], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiPanelBridgeHeader.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiPanelBridgeHeader] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiPanelBridgeHeader]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiPanelBridgeHeader.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiPatchLine: FfiConverterRustBuffer {
     typealias SwiftType = [FfiPatchLine]
 
@@ -24374,6 +24898,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_me() != 57472) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_panel_bridge_send() != 54904) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_post_pull_request_write_json() != 43306) {
