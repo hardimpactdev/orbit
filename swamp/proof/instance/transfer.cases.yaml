@@ -1,8 +1,10 @@
 # Swamp proof cases for `instance` family: `instance:transfer`.
-# POST /api/v1/instances/{id}/transfer moves a development Instance between app-dev nodes, or a single-node
-# production Instance (web, Processes and Schedules on one node) between app-prod nodes: active release only,
-# the shared volume instance-<id>-shared, one export of at most 16 GiB, a drain before cutover, and a rollback
-# to the source on any failure before cutover. A production Instance with a worker_node is refused.
+# POST /api/v1/instances/{id}/transfer moves a development Instance between app-dev nodes, or a production
+# Instance's web release between app-prod nodes: a single-node one with its Processes and Schedules, a split one
+# with its worker_node kept (worker Processes and Schedules stay). Active release only, the shared volume
+# instance-<id>-shared (and a split web release's workspace volume), one export of at most 16 GiB, a drain before
+# cutover, and a rollback to the source on any failure before cutover. A split Instance never moves onto its
+# worker_node (instance.transfer_split_unsupported).
 command: instance:transfer
 chart: instance/transfer
 target: app-dev
@@ -274,7 +276,7 @@ cases:
           path: "instances/${prod_id}/rollback"
           expect: {status: 409, code: rollback.release_not_retained, request: none}
 
-  - id: production-same-project-destination-and-split-worker-refused
+  - id: production-same-project-destination-and-split-consolidation-refused
     batch: prod-fleet
     pending: "the fan-out clone has one app-prod node; both refusals need a second active app-prod node app-prod-2"
     exclusive: true
@@ -282,9 +284,9 @@ cases:
     covers: [production, refused, conflict, split-worker]
     summary: >-
       Transferring a production Instance to an app-prod node that already hosts a production Instance of the same
-      Project returns 409 instance.production_exists; transferring a production Instance whose worker_node is
-      another app-prod node returns 409 instance.transfer_split_unsupported. Neither starts an Operation and both
-      Instances keep serving where they were.
+      Project returns 409 instance.production_exists; transferring a split production Instance onto its own
+      worker_node (consolidating web and worker) returns 409 instance.transfer_split_unsupported. Neither starts an
+      Operation and both Instances keep serving where they were.
     setup:
       - prod_candidate_fixture: {as: cand}
       - api:
@@ -353,6 +355,127 @@ cases:
           path: /up
           expect_status: 200
           contains: ["release=${cand.commit0}"]
+
+  - id: split-production-transfer-moves-web-release-and-keeps-worker
+    batch: prod-fleet
+    pending: >-
+      the fan-out clone has one app-prod node; a split web transfer needs three distinct active app-prod nodes
+      (web source app-prod, destination app-prod-2, retained worker app-prod-3) on one LAN and the fixtures
+      prod_shared_marker, transfer_client_loop_start, transfer_client_loop_stop and prod_job_effect
+    exclusive: true
+    timeout: 2400
+    covers: [production, split-worker, main, succeeded, shared-data, single-job-effect, client-continuity]
+    summary: >-
+      A split production Instance (web on app-prod, worker_node app-prod-3) with an SSR Process, a worker Process
+      and a minutely Schedule transfers to app-prod-2: the worker is quiesced once, the web release moves with its
+      shared and workspace volumes, the worker's SSR keeps its host port and admits only app-prod-2, and the worker
+      work restarts once after the Route switches. worker_node stays app-prod-3 with its Processes and Schedule
+      timer, each Schedule tick runs once, the source web node keeps nothing, and instance:rollback answers 409
+      rollback.release_not_retained for both halves until the next deploy.
+    setup:
+      - prod_candidate_fixture: {as: cand}
+      - api:
+          method: POST
+          path: "projects/${cand.project}/processes"
+          body:
+            name: prod-worker
+            environments: [production]
+            spec:
+              runtime: systemd
+              command: [/bin/sh, -c, "while true; do echo \"prod-worker $(date +%s)\" >> /srv/shared/effects.log; sleep 5; done"]
+              restart_policy: always
+          expect: {status: [200, 201]}
+      - api:
+          method: POST
+          path: "projects/${cand.project}/schedules"
+          body:
+            name: prod-tick
+            environments: [production]
+            spec: {command: "echo \"prod-tick $(date +%s)\" >> /srv/shared/effects.log", calendar: minutely, timeout_seconds: 30}
+          expect: {status: 201}
+      - api:
+          method: POST
+          path: "instances/${cand.id}/clone"
+          body: {node: app-prod, worker_node: app-prod-3, name: production, domain: "${cand.domain}"}
+          operation_seconds: 300
+          save:
+            data.input.instance_id: prod_id
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - prod_app_step: {instance_id: "${prod_id}", mode: ok}
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {}
+          operation_seconds: 900
+          expect:
+            status: 202
+            operation: [{path: status, equals: succeeded}]
+      - api:
+          method: POST
+          path: "instances/${prod_id}/deploy"
+          body: {commit: "${cand.commit1}"}
+          operation_seconds: 900
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.live, equals: "${cand.commit1}"}
+      - prod_shared_marker: {on: app-prod, instance_id: "${prod_id}", marker: before-transfer}
+    act:
+      - transfer_client_loop_start:
+          as: tl
+          domain: "${cand.domain}"
+          source: app-prod
+          destination: app-prod-2
+          path: /up
+          interval_ms: 100
+      - api:
+          method: POST
+          path: "instances/${prod_id}/transfer"
+          body: {node: app-prod-2}
+          operation_seconds: 1200
+          expect:
+            status: 202
+            json:
+              - {path: data.input.worker_node, equals: app-prod-3}
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.worker_node, equals: app-prod-3}
+      - transfer_client_loop_stop:
+          loop: tl
+          max_drain_seconds: 300
+          expect_bodies: ["release=${cand.commit1}"]
+    expect:
+      - api:
+          method: GET
+          path: "instances/${prod_id}"
+          expect:
+            status: 200
+            json:
+              - {path: data.node, equals: app-prod-2}
+              - {path: data.worker_node, equals: app-prod-3}
+              - {path: data.release.live, equals: "${cand.commit1}"}
+              - {path: data.release.old, is_null: true}
+      - prod_route_probe:
+          on: app-prod-2
+          domain: "${cand.domain}"
+          path: /up
+          expect_status: 200
+          contains: ["release=${cand.commit1}"]
+      - prod_shared_marker: {on: app-prod-2, instance_id: "${prod_id}", marker: before-transfer}
+      - prod_shared_marker: {on: app-prod, instance_id: "${prod_id}", marker: before-transfer, absent: true}
+      - prod_job_effect:
+          instance_id: "${prod_id}"
+          nodes: [app-prod-3]
+          ends_on: app-prod-3
+          schedule: prod-tick
+          process: prod-worker
+      - api:
+          method: POST
+          path: "instances/${prod_id}/rollback"
+          expect: {status: 409, code: rollback.release_not_retained, request: none}
 
   - id: production-failure-before-cutover-restores-source
     batch: prod-fleet
