@@ -114,6 +114,13 @@ fn serves_the_zone_with_orbit_ttl_and_split_horizon() {
 }
 
 #[test]
+fn the_zone_ttl_is_the_cluster_ttl() {
+    // orbit-vpn-zone (and orbit-dns) cannot depend on orbit-proto; this keeps the two TTLs one value.
+    assert_eq!(TTL, orbit_proto::cluster::DNS_TTL);
+    assert_eq!(orbit_vpn_zone::DNS_TTL, orbit_proto::cluster::DNS_TTL);
+}
+
+#[test]
 fn port_0_binds_udp_and_tcp_to_one_port_the_kernel_picks() {
     for _ in 0..200 {
         let (udp, tcp) = bind("127.0.0.1:0".parse().unwrap()).unwrap();

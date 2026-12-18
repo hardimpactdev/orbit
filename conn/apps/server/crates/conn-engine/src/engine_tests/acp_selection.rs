@@ -213,7 +213,14 @@ impl Station {
     async fn send(&self, command: Value) -> Result<bool, String> {
         match self.engine.inner().dispatch_value(command).await {
             Ok((_, replayed)) => Ok(replayed),
-            Err(DispatchError::Rejected(m) | DispatchError::ThreadArchived(m)) => Err(m),
+            Err(
+                DispatchError::Rejected(m)
+                | DispatchError::ThreadArchived(m)
+                | DispatchError::SelectionRefused(crate::commands::SelectionRefusal {
+                    message: m,
+                    ..
+                }),
+            ) => Err(m),
             Err(DispatchError::Internal(m) | DispatchError::StoreBusy(m)) => {
                 panic!("internal: {m}")
             }
@@ -983,7 +990,9 @@ fn acp_selection_refusal_is_bounded() {
     models.push(grok_model(GROK_BUILD, &["low"]));
     let listing = vec![entry(GROK, "grok", "1.0.0", models)];
     let long = selection(GROK, &format!("m\n{}", "€".repeat(400)), None);
-    let refusal = crate::commands::check_selection(&listing, &long).unwrap_err();
+    let refusal = crate::commands::check_selection(&listing, &long)
+        .unwrap_err()
+        .message;
     assert!(refusal.len() <= 512, "{}", refusal.len());
     assert!(!refusal.chars().any(char::is_control), "{refusal}");
     assert!(refusal.contains("Grok instance grok"), "{refusal}");
@@ -992,11 +1001,36 @@ fn acp_selection_refusal_is_bounded() {
         GROK_BUILD,
         opt(EFFORT, &format!("v\n{}", "€".repeat(400))),
     );
-    let refusal = crate::commands::check_selection(&listing, &value).unwrap_err();
+    let refusal = crate::commands::check_selection(&listing, &value)
+        .unwrap_err()
+        .message;
     assert!(refusal.len() <= 512, "{}", refusal.len());
     assert!(!refusal.chars().any(char::is_control), "{refusal}");
     assert!(
         refusal.contains(GROK_BUILD) && refusal.contains("low"),
         "{refusal}"
     );
+}
+
+/// Each refusal names the refused part: a model the instance does not list, the model's
+/// reasoning option (Antigravity's reasoning-role select, Grok's `reasoningEffort`), or any
+/// other option.
+#[test]
+fn acp_selection_refusal_kinds() {
+    use crate::SelectionRefusalKind::{Effort, Model, Option as Other};
+    let mut listing = listing();
+    listing[0]["models"][0]["capabilities"]["optionDescriptors"]
+        .as_array_mut()
+        .unwrap()
+        .push(select("mode", &["fast"]));
+    for (target, kind) in [
+        (selection(GROK, "grok-unlisted", None), Model),
+        (selection(GROK, GROK_BUILD, opt(EFFORT, "xhigh")), Effort),
+        (selection(GROK, GROK_BUILD, opt("mode", "slow")), Other),
+        (selection(GROK, GROK_BUILD, opt("unknown", "x")), Other),
+        (selection(AGY, TIERED, opt(THOUGHT, "medium")), Effort),
+    ] {
+        let refusal = crate::commands::check_selection(&listing, &target).unwrap_err();
+        assert_eq!(refusal.kind, kind, "{target}: {}", refusal.message);
+    }
 }

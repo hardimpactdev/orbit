@@ -332,6 +332,7 @@ fn configured_gateway() -> Application {
 async fn configured_service_ports_are_managed_and_block_denies(app: Application) {
     let state = state(&app).await;
     node("gw", &["gateway"]).await;
+    node("broker", &["nats"]).await;
     node("ingress", &["ingress"]).await;
     node("vpn", &["vpn"]).await;
     node("reverb", &["websocket"]).await;
@@ -361,6 +362,14 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
             "gw",
             &[
                 ("gateway-api", "8452", "tcp"),
+                ("nats", "4252", "tcp"),
+                ("nats-agent", "4253", "tcp"),
+                ("nats-ws", "443", "tcp"),
+            ],
+        ),
+        (
+            "broker",
+            &[
                 ("nats", "4252", "tcp"),
                 ("nats-agent", "4253", "tcp"),
                 ("nats-ws", "443", "tcp"),
@@ -435,6 +444,9 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
     for (node, port) in [
         ("gw", "4222"),
         ("gw", "8080"),
+        // The broker node never protects the Gateway API or application HTTP.
+        ("broker", "8452"),
+        ("broker", "80"),
         ("dev", "4252"),
         ("dev", "1025"),
     ] {
@@ -525,7 +537,7 @@ async fn an_allow_inside_orbits_own_access_records_no_rule(app: Application) {
     let state = state(&app).await;
     online_firewall_node(&state, "web").await;
     let now = Utc::now();
-    for role in ["app-dev", "gateway", "database", "vpn"] {
+    for role in ["app-dev", "gateway", "database", "vpn", "nats"] {
         db::set_role("web", role, "active", now).await.unwrap();
     }
     let _server = db::databases::upsert_server("pg", "pgsql", "web", "18", 5432, now)

@@ -18,15 +18,15 @@ sequenceDiagram
   %% path: main
   C->>GW: node:role:add<br/>POST /api/v1/nodes/{node}/roles
   %%> Request:
-  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, or `ingress`) and optional per-node `settings` patch
+  %%> - `POST /api/v1/nodes/{node}/roles` with `role` (`gateway`, `app-dev`, `app-prod`, `database`, `websocket`, `vpn`, `ingress`, or `nats`) and optional per-node `settings` patch
   Note over GW: Check recorded state<br/>WireGuard peer · role · settings · lock
   %%> Requirements:
   %%> - checks WireGuard peer identity and node access (`403`) and validates optional `Idempotency-Key` (`422 validation.failed` if malformed; replays `202` on match or refuses `409 operation.idempotency_conflict` on mismatch)
   %%> - validates `role`, optional `settings` (including platform guards for `max_concurrent_vms`, `task_instances`, and `task_slots`), and JSON body (`422 validation.failed` with message `The request data is invalid.` and per-field `details`), and confirms the node exists in SQLite (`404 not_found`)
   %%> - refuses changing `instance_project`, `instance_pool`, or `zfs_parent_dataset` in `settings` while `app-dev` is `active`, `pending`, or `removing` (`409 node.role_active`)
-  %%> - refuses protected role `vpn` (`422 validation.failed`, `details.role`: `Role [vpn] is protected from generic mutation.`); `vpn` can still be given at `node:add`
+  %%> - refuses protected roles `vpn` and `nats` (`422 validation.failed`, `details.role`: `Role [<role>] is protected from generic mutation.`); both can still be given at `node:add`, and `nats` moves only through dedicated broker adoption and relocation (later work)
   %%> - role work runs only on managed Linux nodes (`422 operation.kind_unavailable` for macOS or iPadOS)
-  %%> - checks singleton ownership (`gateway`, `vpn`, `websocket` already assigned to another node in any status, not counting a `failed` role on a node that never checked in -> `422 validation.failed`, `details.role`: `Role [<role>] is already assigned to node [<holder>].`), role compatibility (conflicting assigned roles in any status -> `422 validation.failed`), and current role state (`active` -> `409 role.exists`; `pending` or `removing` -> `409 node_role.claim_busy`; `failed` can be retried) before and inside the admission transaction
+  %%> - checks singleton ownership (`gateway`, `vpn`, `websocket`, `nats` already assigned to another node in any status, not counting a `failed` role on a node that never checked in -> `422 validation.failed`, `details.role`: `Role [<role>] is already assigned to node [<holder>].`), role compatibility (conflicting assigned roles in any status -> `422 validation.failed`), and current role state (`active` -> `409 role.exists`; `pending` or `removing` -> `409 node_role.claim_busy`; `failed` can be retried) before and inside the admission transaction
   %%> - claims the node lock and verifies no running node lifecycle, role or converge Operation (`node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.converge`) holds the node (`409 operation.target_busy`)
   %%> - returns `500` (`internal`) on a database error
   alt caller refused
@@ -38,7 +38,7 @@ sequenceDiagram
     %% path: role-refused
     GW--xC: 422 validation.failed
     %%> When:
-    %%> - `validation.failed` (`The request data is invalid.`, per-field `details`) when the role name is unknown, is protected (`vpn`), is a singleton already held by another node, conflicts with an assigned role on the node, `Idempotency-Key` is invalid, or the JSON body is invalid
+    %%> - `validation.failed` (`The request data is invalid.`, per-field `details`) when the role name is unknown, is protected (`vpn` or `nats`), is a singleton already held by another node, conflicts with an assigned role on the node, `Idempotency-Key` is invalid, or the JSON body is invalid
   else unknown node
     %% path: node-not-found
     GW--xC: 404 not_found

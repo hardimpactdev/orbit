@@ -630,8 +630,9 @@ async fn idle_configure_refuses_claude_effort_forms() {
 
 /// Every other idle Claude configure is saved as given: listed efforts, a later `effort` entry
 /// behind a listed first one, omitted, blank, custom and prompt efforts, Ultracode, unrelated
-/// options, unlisted and upgrade-only models, and listings without usable choices. A Codex
-/// selection that names Claude's effort ID is Codex's to check.
+/// options, unlisted models, and listings without usable choices. A Codex selection that names
+/// Claude's effort ID is Codex's to check. An upgrade-only model is the engine's to refuse, with
+/// the dispatch's own refusal.
 #[tokio::test(flavor = "current_thread")]
 async fn idle_configure_keeps_other_claude_selections() {
     let s = station(
@@ -691,7 +692,6 @@ async fn idle_configure_keeps_other_claude_selections() {
             claude(CLAUDE_MODEL, json!([{"id": "thinking", "value": true}])),
         ),
         ("unlisted-model", claude("unlisted", claude_effort("high"))),
-        ("upgrade-only", claude("claude-next", claude_effort("high"))),
         ("no-descriptor", claude("legacy", claude_effort("high"))),
         ("empty-select", claude("empty", claude_effort("high"))),
         ("blank-choices", claude("blank-ids", claude_effort("high"))),
@@ -722,6 +722,22 @@ async fn idle_configure_keeps_other_claude_selections() {
         }
         assert_eq!(s.work(&thread).await, IDLE, "{key}");
     }
+
+    let launched = claude("plain", claude_effort("low"));
+    let thread = idle_launch(&mut c, "upgrade-only", launched.clone()).await;
+    let (code, message, marker) = s
+        .refused_call(
+            &mut c,
+            "conn_thread_configure",
+            json!({"threadId": thread,
+                "modelSelection": claude("claude-next", claude_effort("high"))}),
+        )
+        .await;
+    assert_eq!(code, "orchestration_error", "{message}");
+    assert!(message.contains("requires Claude Code 9.9.0"), "{message}");
+    assert!(marker.is_null(), "{marker}");
+    assert_eq!(s.saved(&mut c, &thread).await, stored(&launched));
+    assert_eq!(s.work(&thread).await, IDLE);
 }
 
 /// Authorization and the target come first: a caller that may not write the thread, or a
@@ -885,8 +901,8 @@ async fn idle_configure_keeps_other_codex_selections() {
 }
 
 /// A thread that has done work keeps its configure path, on Codex and on Claude: a delegated
-/// child, and threads with a completed or failed run. Each saves an effort its model no longer
-/// lists, as before, and its runs keep the selection they ran with. The fake provider's `fail`
+/// child, and threads with a completed or failed run. The engine refuses an effort its model no
+/// longer lists with the dispatch's own refusal, and its runs keep the selection they ran with. The fake provider's `fail`
 /// opens a session before its turn fails; a failed run without a session is excluded by the
 /// same rule, since any run leaves the idle check (`before_first_prompt`).
 #[tokio::test(flavor = "current_thread")]
@@ -968,12 +984,23 @@ async fn idle_configure_leaves_threads_with_work() {
     *s.codex.lock().unwrap() = vec![codex_model(MODEL, Some(&["low", "medium"]))];
     *s.claude.lock().unwrap() = vec![claude_model(CLAUDE_MODEL, Some(&["low", "medium"]), false)];
     for (key, thread, low, high, ran) in &threads {
-        c.ok(
-            "conn_thread_configure",
-            json!({"threadId": thread, "modelSelection": high}),
-        )
-        .await;
-        assert_eq!(s.saved(&mut c, thread).await, *high, "{key}");
+        // The engine's admission hook refuses the effort on every thread. Such a thread keeps
+        // the dispatch's own refusal: no idle wording, no `task_refusal`.
+        let (code, message, marker) = s
+            .refused_call(
+                &mut c,
+                "conn_thread_configure",
+                json!({"threadId": thread, "modelSelection": high}),
+            )
+            .await;
+        assert_eq!(code, "orchestration_error", "{key}: {message}");
+        assert!(message.contains("\"high\""), "{key}: {message}");
+        assert!(
+            !message.contains("keeps its saved selection"),
+            "{key}: {message}"
+        );
+        assert!(marker.is_null(), "{key}: {marker}");
+        assert_eq!(s.saved(&mut c, thread).await, *low, "{key}");
         if *ran {
             // The earlier run keeps the selection it ran with.
             let p = s.projection(thread).await;

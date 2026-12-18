@@ -44,19 +44,21 @@ import surfaces
 HUB = "hub-linux-x86_64"
 TECHNICIAN_LINUX = "technician-linux-x86_64"
 TECHNICIAN_DARWIN = "technician-darwin-arm64"
+DNS_LINUX = "dns-linux-x86_64"
 STATION_LINUX = "station-linux-x86_64"
 STATION_DARWIN = "station-darwin-arm64"
 COMMANDER_MACOS = "commander-darwin-arm64"
 COMMANDER_IOS = "commander-ios-arm64"
 ORBIT_MACOS = "orbit-darwin-arm64"
 
-# Every shipped artifact, by stable ID. Hub is the Orbit Gateway, Technician the Orbit agent, Agent
-# Station the Conn Server, Commander Conn Desktop (GPUI, macOS) and Conn for iPhone, and Orbit the
+# Every shipped artifact, by stable ID. Hub is the Orbit Gateway, Technician the Orbit agent, DNS the
+# hub's standalone private DNS server (orbit-dns, Linux only), Agent Station the Conn Server, Commander Conn Desktop (GPUI, macOS) and Conn for iPhone, and Orbit the
 # macOS menu-bar app (Orbit.app).
 COMPONENTS = {
     HUB: {"component": "hub", "platform": "linux-x86_64"},
     TECHNICIAN_LINUX: {"component": "technician", "platform": "linux-x86_64"},
     TECHNICIAN_DARWIN: {"component": "technician", "platform": "darwin-arm64"},
+    DNS_LINUX: {"component": "dns", "platform": "linux-x86_64"},
     STATION_LINUX: {"component": "station", "platform": "linux-x86_64"},
     STATION_DARWIN: {"component": "station", "platform": "darwin-arm64"},
     COMMANDER_MACOS: {"component": "commander", "platform": "darwin-arm64"},
@@ -66,10 +68,12 @@ COMPONENTS = {
 STATION = (STATION_LINUX, STATION_DARWIN)
 
 # plan.BINARIES -> artifacts. ci.yml builds orbit-agent for Linux (release-binaries) and macOS
-# (release-agent-darwin) from the same `agent_changed`, so both follow the agent.
+# (release-agent-darwin) from the same `agent_changed`, so both follow the agent. orbit-dns builds for
+# Linux only (release-binaries, `dns_changed`).
 BINARY_ARTIFACTS = {
     "orbit-gateway": (HUB,),
     "orbit-agent": (TECHNICIAN_LINUX, TECHNICIAN_DARWIN),
+    "orbit-dns": (DNS_LINUX,),
 }
 assert set(BINARY_ARTIFACTS) == set(plan.BINARIES)
 
@@ -121,7 +125,7 @@ PACKAGING_TREES = {
 # The release workflows' build jobs (and everything above `jobs:`, such as `env:`).
 RELEASE_WORKFLOWS = {
     ".github/workflows/ci.yml": {
-        "release-binaries": (HUB, TECHNICIAN_LINUX), "release-agent-darwin": (TECHNICIAN_DARWIN,)},
+        "release-binaries": (HUB, TECHNICIAN_LINUX, DNS_LINUX), "release-agent-darwin": (TECHNICIAN_DARWIN,)},
     ".github/workflows/conn-server-release.yml": {"linux": (STATION_LINUX,), "macos": (STATION_DARWIN,)},
     ".github/workflows/apple-signing-inputs.yml": {
         "build-station": (STATION_DARWIN,),

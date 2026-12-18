@@ -11,14 +11,6 @@ const PUBLISHED: &str = r#"{"listen":"10.6.0.1","zone":{"records":{"app.test":"1
 /// moved here (captured from `orbit-gateway-core` at 91abb4f2).
 const HUB_DNS: &str = r#"{"records":{"dev.orbit":"10.44.0.3","docs.example.com":"10.44.0.3","gateway.orbit":"10.44.0.2","gw.orbit":"10.44.0.2","member.orbit":"10.44.0.5","reverb.orbit":"10.44.0.3","router.orbit":"10.44.0.4","shop.alt":"10.44.0.3","shop.example.net":"10.44.0.4"},"suffixes":{"dev":"10.44.0.3","member":"10.44.0.5","router":"10.44.0.4","test":"10.44.0.4"},"requesters":{"10.44.0.2":"gw","10.44.0.3":"dev","10.44.0.4":"router","10.44.0.5":"member","10.44.0.9":"prod-1"},"overrides":{"member":{"shop.example.net":"192.168.6.20","test":"192.168.6.20"}}}"#;
 
-/// The agent's `vpn/dns.json` envelope (`orbit-agent-vpn`'s `dns::Published`).
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Published {
-    listen: IpAddr,
-    zone: Zone,
-}
-
 fn published() -> Published {
     serde_json::from_str(PUBLISHED).unwrap()
 }
