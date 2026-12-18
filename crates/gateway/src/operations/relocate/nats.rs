@@ -128,7 +128,7 @@ impl Playbook for Nats {
             // Only a pending handoff: the stored broker stays the old one until it is fenced and the destination
             // accepts connections ([`retire`]).
             let settings = destination(m).map_err(laravel::Error::msg)?;
-            bdb::begin_handoff(m.operation, &settings).await
+            bdb::begin_handoff(m.id, &settings).await
         })
     }
 
@@ -223,14 +223,14 @@ async fn admit(a: Admission<'_>) -> ApiResult<Map<String, Value>> {
 
 fn handoff_step(m: &Movement) -> BrokerHandoffStep {
     BrokerHandoffStep {
-        operation_id: m.operation,
+        operation_id: m.id,
         step_id: STEP_ID.into(),
     }
 }
 
 fn switch_step(m: &Movement) -> HubSwitchStep {
     HubSwitchStep {
-        operation_id: m.operation,
+        operation_id: m.id,
         step_id: STEP_ID.into(),
     }
 }
@@ -242,7 +242,7 @@ fn handoff_key(m: &Movement) -> HandoffKey {
     let mut mac = <hmac::Hmac<sha2::Sha256> as hmac::Mac>::new_from_slice(seed.as_bytes())
         .expect("HMAC takes any key length");
     mac.update(b"orbit broker handoff v1:");
-    mac.update(m.operation.as_bytes());
+    mac.update(m.id.as_bytes());
     let bytes = zeroize::Zeroizing::new(mac.finalize().into_bytes());
     HandoffKey::new(base64::engine::general_purpose::STANDARD.encode(bytes.as_slice()))
 }
@@ -275,7 +275,7 @@ async fn install(m: &Movement) -> JobResult {
                 )
             })?;
         let order = BrokerPassiveInstall {
-            operation_id: m.operation,
+            operation_id: m.id,
             step_id: STEP_ID.into(),
             config,
             server_name: None,
@@ -310,7 +310,7 @@ async fn transfer(m: &Movement) -> JobResult {
         .ok_or("the relocation names no broker URL")?;
     let deadline = deadline().await?;
     let stage = |side| BrokerHandoffStage {
-        operation_id: m.operation,
+        operation_id: m.id,
         step_id: STEP_ID.into(),
         key: handoff_key(m),
         deadline,
@@ -363,7 +363,7 @@ async fn transfer(m: &Movement) -> JobResult {
     .await?;
     once(PREPARED, async {
         let prepare = HubSwitchPrepare {
-            operation_id: m.operation,
+            operation_id: m.id,
             step_id: STEP_ID.into(),
             destination: HubEndpoints::nats(url.clone()),
             deadline,

@@ -54,6 +54,8 @@ async fn relocate(
             ),
         ));
     };
+    // A role protected from generic mutation moves only through its own playbook: `node:role:add` and
+    // `node:role:remove` still refuse it.
     if !playbook.overrides_immutability() {
         check_role_mutable(&role)?;
     }
@@ -258,15 +260,16 @@ async fn continues_moved_row(
         && relocate::continuing(playbook, source, &target.name).await?)
 }
 
-/// A relocation leaves an `active` source. A continuing one also leaves a source whose earlier retirement failed, or
-/// one whose row its cutover moved to the target.
+/// A relocation leaves an `active` source. A continuing one also leaves a source whose earlier retirement failed, one
+/// its cutover left `removing` (an exclusive role such as `vpn`, whose source stops being `active` at the cutover), or
+/// one whose row its cutover moved to the target ([`relocate::Playbook::moves_row`], such as `nats`).
 fn relocatable_from(
     playbook: &'static dyn relocate::Playbook,
     status: Option<&str>,
     continuing: bool,
 ) -> bool {
     match (status, continuing) {
-        (Some("active"), _) | (Some("failed"), true) => true,
+        (Some("active"), _) | (Some("failed" | "removing"), true) => true,
         (None, true) => playbook.moves_row(),
         _ => false,
     }

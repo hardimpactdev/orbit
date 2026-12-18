@@ -6,12 +6,16 @@
 //!
 //! Recorded steps, in order: `target.preparing`, the playbook's own steps, `cutover` (or `target.rollback` when the
 //! preparation failed), the playbook's fence steps, then `source.removed`.
+//!
+//! An [exclusive](Playbook::exclusive) role never has two `active` holders: its cutover takes the source out of
+//! `active` in the same transaction that makes the target `active`, and the transaction checks it.
 
 mod app_dev;
 mod app_prod;
 mod database;
 mod ingress;
 pub(crate) mod nats;
+mod vpn;
 mod websocket;
 
 use chrono::{DateTime, Utc};
@@ -28,6 +32,7 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult},
     db::{self, Operation},
+    locks::Claim,
 };
 
 pub use orbit_gateway_core::operations::kinds::ROLE_RELOCATE as KIND;
@@ -41,6 +46,7 @@ static PLAYBOOKS: &[&dyn Playbook] = &[
     &app_prod::AppProd,
     &database::Database,
     &nats::Nats,
+    &vpn::Vpn,
     &Hub,
 ];
 
@@ -73,8 +79,9 @@ pub(crate) trait Playbook: Sync {
         false
     }
 
-    /// Whether a new request may move this role although it is protected from generic mutation
-    /// ([`orbit_proto::IMMUTABLE_ROLES`]): the playbook is the role's one controlled way to move.
+    /// Whether this relocation is the one way to move a role protected from generic mutation
+    /// ([`orbit_proto::IMMUTABLE_ROLES`]). `node:role:relocate` skips the generic refusal for it only; `node:role:add`
+    /// and `node:role:remove` still refuse the role.
     fn overrides_immutability(&self) -> bool {
         false
     }
@@ -90,6 +97,27 @@ pub(crate) trait Playbook: Sync {
     /// side in-process there. Any other agentless source is refused.
     fn local_agentless_source(&self) -> bool {
         false
+    }
+
+    /// Whether the engine puts the role on the target with [`Self::install`] (by default `role.add`) while it prepares,
+    /// and takes it off with `role.remove` in a rollback. A playbook that stages its target itself answers false: the engine then never
+    /// sends either order, so a rollback cannot remove what the target held before.
+    fn installs_role(&self) -> bool {
+        true
+    }
+
+    /// Whether the role never has two `active` holders, not even for the cutover: the playbook's [`Self::cutover`]
+    /// takes the source out of `active`, and the cutover transaction fails when more than one holder is `active`.
+    fn exclusive(&self) -> bool {
+        false
+    }
+
+    /// What the relocation holds besides both nodes for its whole run, such as the sends of a fleet-wide record.
+    fn claim<'a>(
+        &'a self,
+        _movement: &'a Movement,
+    ) -> BoxFuture<'a, Result<Option<Claim>, JobError>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Checks the role-specific preconditions inside the admission transaction and answers the fields it adds to the
@@ -264,6 +292,8 @@ pub async fn job(state: AppState, op: Operation) -> JobResult {
                 .map_err(db_err)?;
         }
     }
+    // What the playbook holds besides both nodes, such as every VPN send while the hub moves.
+    let _held = movement.playbook.claim(&movement).await?;
     let mut result = match load_step(CUTOVER).await? {
         Some(result) => result,
         None => {
@@ -292,6 +322,10 @@ pub async fn job(state: AppState, op: Operation) -> JobResult {
 pub(crate) struct Movement {
     playbook: &'static dyn Playbook,
     state: AppState,
+    /// The relocation's Operation.
+    id: uuid::Uuid,
+    /// The Operation's whole input, with the fields the playbook's [`Playbook::admit`] added.
+    input: Value,
     role: &'static str,
     from: String,
     to: String,
@@ -305,9 +339,6 @@ pub(crate) struct Movement {
     /// The source is the local agentless serving Hub: it has no agent to be online, and the playbook acts on it
     /// in-process.
     local_source: bool,
-    /// The Operation's id and whole input, for the fields only one playbook reads.
-    operation: uuid::Uuid,
-    input: Value,
 }
 
 impl Movement {
@@ -320,6 +351,8 @@ impl Movement {
         Ok(Self {
             playbook,
             state,
+            id: op.id,
+            input: op.input.clone(),
             role: playbook.role(),
             from: from.to_owned(),
             to: op.node.clone(),
@@ -328,8 +361,6 @@ impl Movement {
             server_ids: ids(&op.input, "server_ids"),
             switched: op.input["switched"].clone(),
             local_source: op.input["local_source"].as_bool().unwrap_or(false),
-            operation: op.id,
-            input: op.input.clone(),
         })
     }
 
@@ -348,7 +379,11 @@ impl Movement {
             require_online(state, to).await?;
         }
         record_step(PREPARING, &json!({})).await?;
-        let target = self.playbook.install(self).await?;
+        let target = if self.playbook.installs_role() {
+            self.playbook.install(self).await?
+        } else {
+            Value::Null
+        };
         let registry = self.playbook.transfer(self).await?;
         let watch = self.playbook.verify(self).await?;
         let mut result =
@@ -363,6 +398,9 @@ impl Movement {
                 db::delete_role(from, role).await?;
             }
             db::set_role(to, role, "active", now).await?;
+            if self.playbook.exclusive() {
+                ensure_one_active(role).await?;
+            }
             record_step(CUTOVER, &result)
                 .await
                 .map_err(laravel::Error::msg)
@@ -392,6 +430,9 @@ impl Movement {
                 return Ok(());
             }
             self.playbook.rollback(self).await?;
+            if !self.playbook.installs_role() {
+                return Ok(());
+            }
             let mut out = send_step(
                 &self.state,
                 &self.to,
@@ -495,6 +536,21 @@ impl Movement {
         rebind_bridge_into(state, from, role, &mut out).await?;
         Ok(out)
     }
+}
+
+/// Fails the cutover transaction when more than one node holds `role` `active`.
+async fn ensure_one_active(role: &str) -> laravel::Result<()> {
+    let active = db::sql("SELECT COUNT(*) FROM node_roles WHERE role = ?1 AND status = 'active'")?
+        .bind(role)
+        .scalar::<i64>()
+        .await?
+        .unwrap_or(0);
+    if active > 1 {
+        return Err(laravel::Error::msg(format!(
+            "role.relocate_overlap: {active} nodes would hold role {role} active"
+        )));
+    }
+    Ok(())
 }
 
 fn ids(input: &Value, field: &str) -> Vec<i64> {
