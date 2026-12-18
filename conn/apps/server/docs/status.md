@@ -465,6 +465,17 @@ session or folder made and no fallback to the project root. The engine and conn-
 set the switch explicitly, so every switch-off test still runs with the switch off. Left:
 the installed Mac and iPhone check (checkpoint 4) is in 2Z.
 
+## Commander reads filings from the Hub; `filedCounts` retired (Phase 3H-5b, 2026-12-18)
+
+Bounded shells no longer carry `olderSettled.filedCounts`: Station counts older settled threads
+by Conn project only (`reads.rs`). `getOlderSettledThreads` accepts `orbitProjectIds` and
+ignores the ids. When an older Commander sends a non-empty list, Station also drops that
+request's `projectIds` filter: that Commander sent the rest of its scope there, often empty,
+and would otherwise get blank pages. Both contract fields stay optional, so old and new
+Commanders and Stations validate each other. No SQLite filings are imported. Proof:
+`cargo test -p conn-engine older_settled_threads_page_and_trim` (no `filedCounts`; requests
+with `orbitProjectIds` `[85]`, `[]` and none all succeed).
+
 ## Thread filings in the Orbit Hub (Phase 3H-5a, 2026-12-18)
 
 `conn_thread_organize`'s `file_project` and `unfile_project` now write the Hub's filing:
@@ -485,9 +496,8 @@ read. When the Hub does not answer, or Orbit has not registered this server, bot
 nothing (no configured Gateway address and no registration session). An inert copy gets no
 filings client.
 
-Kept for rollout: `conn-engine` still emits `olderSettled.filedCounts` and filters by
-`orbitProjectIds` from local metadata, so installed Commanders keep working until 3H-5b
-moves them to the Hub. No legacy SQLite filings are imported. Proof: `cargo test -p conn-mcp
+Kept for rollout until 3H-5b: `conn-engine` emitted `olderSettled.filedCounts` and filtered
+by `orbitProjectIds` from local metadata (both retired in 3H-5b, below). No legacy SQLite filings are imported. Proof: `cargo test -p conn-mcp
 tools::manage view::` (fake Hub: canonical project, refusals without local change, linked
 destination id, one GET per list, omitted on outage) and `cargo test -p conn-server
 thread_filings` (URLs, bodies, status mapping, registration gate, the Laravel HTTP client).

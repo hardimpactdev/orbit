@@ -31,6 +31,11 @@ impl ChatView {
         self.ready_tiles.get()
     }
 
+    /// Test helper: the question and secret cards that keep their state (and drafts).
+    pub(crate) fn pending_card_ids_for_test(&self) -> Vec<String> {
+        self.pending_card_ids.clone()
+    }
+
     /// Test helper: the goal strip above the composer, if shown.
     pub(crate) fn goal_banner_for_test(&self) -> Option<super::GoalBanner> {
         self.goal.banner().cloned()

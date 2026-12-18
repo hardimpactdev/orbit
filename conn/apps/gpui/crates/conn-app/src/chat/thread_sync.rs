@@ -218,6 +218,8 @@ impl ChatView {
         self.user_input_cards
             .retain(|id, _| self.pending_card_ids.contains(id));
         self.incoming_approvals = thread.pending_approvals();
+        self.incoming_approvals
+            .retain(|approval| !self.stale_requests.contains(&approval.entry_id));
         self.incoming_questions = thread
             .entries
             .iter()
@@ -227,11 +229,12 @@ impl ChatView {
                     request_id,
                     pending: true,
                     ..
-                } => Some((id.clone(), request_id.clone())),
+                } if !self.stale_requests.contains(id) => Some((id.clone(), request_id.clone())),
                 _ => None,
             })
             .collect();
         self.sync_incoming_requests(thread);
+        self.drop_stale_requests();
         self.guard_pending_requests(cx);
         self.sync_question_panel(thread);
         self.sync_working_timer(cx);
@@ -281,6 +284,61 @@ impl ChatView {
             c.set_can_resume(can_resume, cx);
             c.set_plan_follow_up(plan_follow_up, cx);
             c.set_context_window(context_window, cx);
+        });
+    }
+
+    /// Takes the open thread's shared state and the timeline cards that no longer count as
+    /// pending. Call before [`Self::set_thread`]: a changed stale set re-syncs the timeline.
+    ///
+    /// The shell and the timeline can disagree. The shell says whether the thread asks; the
+    /// timeline holds what it asks. A card the shell does not confirm while the timeline has not
+    /// caught up (a cached reopen, a disconnect or a resubscribe) leaves the request stack, and
+    /// comes back once the timeline confirms it. What the user typed into it stays: the card's
+    /// draft follows `pending_card_ids`, which this leaves alone.
+    pub(crate) fn set_open_thread(
+        &mut self,
+        open: Option<(conn_state::sidebar_rows::OpenThreadState, Vec<String>)>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (state, stale) = match open {
+            Some((state, stale)) => (Some(state), stale.into_iter().collect()),
+            None => (None, std::collections::HashSet::new()),
+        };
+        if stale != self.stale_requests {
+            self.stale_requests = stale;
+            self.synced_revision = None;
+        }
+        if self.open_thread != state {
+            self.open_thread = state;
+            cx.notify();
+        }
+    }
+
+    /// The open thread's shared state, as the header and goal strip read it.
+    pub(crate) fn open_thread(&self) -> Option<&conn_state::sidebar_rows::OpenThreadState> {
+        self.open_thread.as_ref()
+    }
+
+    /// The stale cards, sorted, to compare with a new projection.
+    pub(crate) fn stale_requests_for_sync(&self) -> Vec<String> {
+        let mut stale: Vec<String> = self.stale_requests.iter().cloned().collect();
+        stale.sort();
+        stale
+    }
+
+    /// Keeps stale cards out of the request stack ([`Self::set_open_thread`]).
+    fn drop_stale_requests(&mut self) {
+        if self.stale_requests.is_empty() {
+            return;
+        }
+        let stale = &self.stale_requests;
+        self.own_approvals
+            .retain(|card| card.entry_id.as_ref().is_none_or(|id| !stale.contains(id)));
+        self.incoming_requests.retain(|(key, _)| match key {
+            request_stack::RequestKey::Approval(id) | request_stack::RequestKey::Question(id) => {
+                !stale.contains(id)
+            }
+            _ => true,
         });
     }
 

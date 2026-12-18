@@ -1,6 +1,8 @@
 //! Sending: prompts, approvals, queued messages, model and mode choices and slash commands.
 
 use conn_client::Connection;
+use conn_state::sidebar_rows::{OpenThreadState, OpenTimelineFacts, stale_timeline_requests};
+use conn_state::thread_details::ThreadRecord;
 use gpui_kit::{Context, Window};
 
 use super::{ConnApp, send_pending};
@@ -830,30 +832,53 @@ impl ConnApp {
         );
     }
 
-    /// The goal strip's input for the open thread: its shell `goal`, its provider's driver from
-    /// the catalog of the environment it runs on, and whether a run works on it. `None` while a
-    /// draft is open or no thread is.
-    pub(super) fn goal_input(
-        &self,
-        thread: Option<&conn_state::ThreadShell>,
-        environment: Option<&str>,
-    ) -> Option<crate::chat::GoalInput> {
+    /// The open thread's shared state (`conn-state`'s [`OpenThreadState`]) from its
+    /// [`ThreadRecord`]: its shell row, else the open thread's own record, whose retained goal a
+    /// cached reopen keeps before the shell arrives. `connected` is the sidebar's Disconnected
+    /// rule, so the row and the open thread agree. `None` while a draft is open or no thread is.
+    ///
+    /// [`OpenThreadState`]: conn_state::sidebar_rows::OpenThreadState
+    pub(crate) fn open_thread_projection(&self) -> Option<OpenThreadProjection> {
         if self.draft.is_some() {
             return None;
         }
-        let thread = thread?;
-        let instance = thread.provider_instance_id.as_str();
+        let thread_id = self.layout.selected_thread_id.as_deref()?;
+        let timeline = self
+            .thread(thread_id)
+            .filter(|t| t.thread_id == thread_id && !t.deleted);
+        let record = ThreadRecord::resolve(&self.shell, timeline, thread_id);
+        let child = self.shell.subagent_request(thread_id);
+        let connected = !self.offline_environments().holds(thread_id);
+        let state = OpenThreadState::of_record(record, timeline, child, connected);
+        let facts = timeline.map(OpenTimelineFacts::of);
+        let stale = stale_timeline_requests(record.and_then(ThreadRecord::listed), facts.as_ref());
+        let instance = record.map(ThreadRecord::provider_instance_id);
+        Some(OpenThreadProjection {
+            thread_id: thread_id.to_owned(),
+            provider_instance_id: instance.map(str::to_owned),
+            state,
+            stale,
+        })
+    }
+
+    /// The goal strip's input for the open thread: its shared goal and its provider's driver from
+    /// the catalog of the environment it runs on. `None` without an open thread record.
+    pub(super) fn goal_input(
+        &self,
+        open: Option<&OpenThreadProjection>,
+        environment: Option<&str>,
+    ) -> Option<crate::chat::GoalInput> {
+        let open = open?;
+        let instance = open.provider_instance_id.as_deref()?;
         let driver = self
             .environment_catalog(environment)
             .and_then(|catalog| catalog.driver_for_instance(instance))
             .unwrap_or(instance)
             .to_owned();
         Some(crate::chat::GoalInput {
-            thread_id: thread.id.clone(),
+            thread_id: open.thread_id.clone(),
             driver,
-            goal: thread.goal.clone().flatten(),
-            live: conn_state::thread_details::shell_thread_live(thread),
-            failed: thread.status == conn_contract::OrchestrationV2ShellThreadStatus::Failed,
+            goal: open.state.goal.clone(),
         })
     }
 
@@ -935,4 +960,15 @@ impl ConnApp {
             .update(cx, |chat, cx| chat.set_persist_context_strip(enabled, cx));
         cx.notify();
     }
+}
+
+/// The open thread's shared state as the chat takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenThreadProjection {
+    pub(crate) thread_id: String,
+    /// The provider instance of the thread's record, `None` before any record arrived.
+    pub(crate) provider_instance_id: Option<String>,
+    pub(crate) state: OpenThreadState,
+    /// Timeline request cards that no longer count as pending ([`stale_timeline_requests`]).
+    pub(crate) stale: Vec<String>,
 }

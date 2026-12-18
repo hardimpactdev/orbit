@@ -134,20 +134,16 @@ impl ThreadMenuState {
         thread: &ThreadShell,
         active_scope: Option<&str>,
     ) -> Self {
-        let label = thread
-            .orbit_project
-            .as_ref()
-            .and_then(Option::as_ref)
-            .map(|p| &p.slug)
-            .or_else(|| {
-                shell
-                    .project_for_thread(&thread.id, &thread.project_id)
-                    .filter(|p| p.archived_at.as_ref().is_none_or(Option::is_none))
-                    .map(|p| &p.title)
-            });
+        // The Hub's Orbit Project name wherever it covers the thread's environment.
+        let label = shell.orbit_filing(thread).label().or_else(|| {
+            shell
+                .project_for_thread(&thread.id, &thread.project_id)
+                .filter(|p| p.archived_at.as_ref().is_none_or(Option::is_none))
+                .map(|p| p.title.as_str())
+        });
         let project_filter = label.map(|label| ProjectFilterState {
-            label: label.clone(),
-            is_active: active_scope == Some(conn_state::sidebar_project_key(thread).as_ref()),
+            label: label.to_owned(),
+            is_active: active_scope == Some(shell.project_key(thread).as_ref()),
         });
         Self {
             branch: thread.branch.clone().filter(|b| !b.is_empty()),

@@ -124,6 +124,11 @@ impl ConnApp {
     }
 
     fn watch_status(&mut self, key: Key, status: &ConnectionStatus, cx: &mut Context<'_, Self>) {
+        // Once the caller has recorded the status too, the open thread reads it again.
+        cx.spawn(async move |app, cx| {
+            let _ = app.update(cx, |app, cx| app.resync_open_thread(cx));
+        })
+        .detach();
         let Some(spell) = self.connection_watch.note(key.clone(), status) else {
             return;
         };
@@ -131,11 +136,30 @@ impl ConnApp {
             cx.background_executor().timer(GRACE).await;
             let _ = app.update(cx, |app, cx| {
                 if app.connection_watch.expire(&key, spell) {
+                    app.resync_open_thread(cx);
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// Syncs the chat when the open thread's shared state changed under it, as when its
+    /// environment is lost or back: the strip, the stale cards and the activity follow.
+    pub(super) fn resync_open_thread(&mut self, cx: &mut Context<'_, Self>) {
+        let open = self.open_thread_projection();
+        let current = {
+            let chat = self.chat.read(cx);
+            (chat.open_thread().cloned(), chat.stale_requests_for_sync())
+        };
+        let next = open.map(|open| {
+            let mut stale = open.stale;
+            stale.sort();
+            (Some(open.state), stale)
+        });
+        if next.unwrap_or((None, Vec::new())) != current {
+            self.sync_chat(cx);
+        }
     }
 
     /// The environments whose rows wear the Disconnected badge now.

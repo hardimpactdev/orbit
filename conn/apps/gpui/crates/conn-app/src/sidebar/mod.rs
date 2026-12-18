@@ -12,7 +12,7 @@ pub(crate) mod thread_menu;
 pub(crate) mod tree;
 
 use conn_contract::{ProjectIconColor, ProjectProjectIcon};
-use conn_state::ProjectShell;
+use conn_state::{HubProject, HubProjectIcon, OrbitFiling, ProjectShell, ShellState};
 use conn_theme::{Rgba, Tokens, color_mix_srgb};
 use gpui_kit::{Div, ParentElement as _, Styled as _, div, px};
 
@@ -182,86 +182,127 @@ pub(crate) fn render_project_monogram(project_name: &str, size_px: f32, tokens: 
     render_project_monogram_badge(&text, accent, size_px)
 }
 
+/// One project icon face, from a Conn project or an Orbit Project.
+#[derive(Clone, Copy)]
+enum IconFace<'a> {
+    Monogram(&'a str, ProjectIconColor),
+    Lucide(&'a str, ProjectIconColor),
+    Emoji(&'a str),
+}
+
+fn render_icon_face(face: IconFace<'_>, size_px: f32, tokens: &Tokens) -> Div {
+    match face {
+        IconFace::Monogram(text, color) => {
+            render_project_monogram_badge(text, project_icon_color(color, tokens), size_px)
+        }
+        IconFace::Lucide(name, color) => {
+            let accent = project_icon_color(color, tokens);
+            let path = icons::project_lucide_concept(name);
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(size_px))
+                .flex_shrink_0()
+                .child(icons::concept(path, size_px, hsla(accent)))
+        }
+        IconFace::Emoji(emoji) => {
+            let font_size_px = (size_px * 0.80).max(10.0);
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(size_px))
+                .flex_shrink_0()
+                .text_size(px(font_size_px))
+                .line_height(px(size_px))
+                .child(emoji.to_owned())
+        }
+    }
+}
+
 /// Renders Conn's `ProjectFavicon` (`ProjectFavicon.tsx`): respects explicit
 /// `project_icon` overrides (monogram, Lucide/superhero icon, emoji) and falls
 /// back to the automatic monogram derived from `project.title`.
 #[must_use]
 pub(crate) fn render_project_favicon(project: &ProjectShell, size_px: f32, tokens: &Tokens) -> Div {
-    if let Some(Some(icon)) = &project.project_icon {
-        match icon {
-            ProjectProjectIcon::Monogram(m) => {
-                let accent = project_icon_color(m.color, tokens);
-                return render_project_monogram_badge(&m.text, accent, size_px);
-            }
-            ProjectProjectIcon::Lucide(l) => {
-                let accent = project_icon_color(l.color, tokens);
-                let path = icons::project_lucide_concept(&l.name);
-                return div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(size_px))
-                    .flex_shrink_0()
-                    .child(icons::concept(path, size_px, hsla(accent)));
-            }
-            ProjectProjectIcon::Emoji(e) => {
-                let font_size_px = (size_px * 0.80).max(10.0);
-                return div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .size(px(size_px))
-                    .flex_shrink_0()
-                    .text_size(px(font_size_px))
-                    .line_height(px(size_px))
-                    .child(e.emoji.clone());
-            }
-            ProjectProjectIcon::Unknown(_) => {}
-        }
+    let face = match &project.project_icon {
+        Some(Some(ProjectProjectIcon::Monogram(m))) => Some(IconFace::Monogram(&m.text, m.color)),
+        Some(Some(ProjectProjectIcon::Lucide(l))) => Some(IconFace::Lucide(&l.name, l.color)),
+        Some(Some(ProjectProjectIcon::Emoji(e))) => Some(IconFace::Emoji(&e.emoji)),
+        _ => None,
+    };
+    match face {
+        Some(face) => render_icon_face(face, size_px, tokens),
+        None => render_project_monogram(&project.title, size_px, tokens),
     }
-    render_project_monogram(&project.title, size_px, tokens)
 }
 
-/// The project a thread shows, for its sidebar row and its hover card. One resolution, so the
-/// two cannot drift: an Orbit filing (`orbitProject` metadata) wins over the Conn project.
+/// Renders an Orbit Project's icon from the Hub, else the monogram of its name. Kept apart from
+/// [`render_project_favicon`]: a Conn project's own icon never stands in for an Orbit Project.
+#[must_use]
+pub(crate) fn render_hub_project_icon(project: &HubProject, size_px: f32, tokens: &Tokens) -> Div {
+    let face = match &project.icon {
+        Some(HubProjectIcon::Monogram { text, color }) => IconFace::Monogram(text, *color),
+        Some(HubProjectIcon::Lucide { name, color }) => IconFace::Lucide(name, *color),
+        Some(HubProjectIcon::Emoji(emoji)) => IconFace::Emoji(emoji),
+        None => return render_project_monogram(project.label(), size_px, tokens),
+    };
+    render_icon_face(face, size_px, tokens)
+}
+
+/// The project a thread shows, for its sidebar row, menu and hover card. One resolution, so they
+/// cannot drift: an Orbit Project filing ([`ShellState::orbit_filing`], the Hub's wherever it
+/// covers the thread's environment) wins over the Conn project.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum ThreadProject<'a> {
-    /// Filed under an Orbit project, by the user or the Orbit Gateway librarian.
-    Orbit(&'a conn_contract::OrbitProjectRef),
+    /// Filed under an Orbit Project, by the user or the Orbit Gateway librarian. Never
+    /// [`OrbitFiling::None`].
+    Orbit(OrbitFiling<'a>),
     /// A Conn project.
     Conn(&'a ProjectShell),
     None,
 }
 
 impl<'a> ThreadProject<'a> {
-    /// What the sidebar shows for `thread`, whose Conn project is `project`.
+    /// What the sidebar shows for `thread` in `shell`, whose Conn project is `project`.
     #[must_use]
     pub(crate) fn of(
+        shell: &'a ShellState,
         thread: &'a conn_state::ThreadShell,
         project: Option<&'a ProjectShell>,
     ) -> Self {
-        if let Some(filing) = thread_list::filing(thread) {
-            return Self::Orbit(filing);
+        match shell.orbit_filing(thread) {
+            OrbitFiling::None => project.map_or(Self::None, Self::Conn),
+            filing => Self::Orbit(filing),
         }
-        project.map_or(Self::None, Self::Conn)
+    }
+
+    /// The project name, when the thread has a project.
+    #[must_use]
+    pub(crate) fn label(&self) -> Option<&'a str> {
+        match self {
+            Self::Orbit(filing) => filing.label(),
+            Self::Conn(project) => Some(&project.title),
+            Self::None => None,
+        }
     }
 
     /// The project name the hover card shows.
     #[must_use]
-    pub(crate) fn name(&self) -> &str {
-        match self {
-            Self::Orbit(filing) => &filing.slug,
-            Self::Conn(project) => &project.title,
-            Self::None => "No project",
-        }
+    pub(crate) fn name(&self) -> &'a str {
+        self.label().unwrap_or("No project")
     }
 
-    /// The project's icon: the Orbit slug's monogram, the Conn project's icon, else the
-    /// "No project" monogram.
+    /// The project's icon: the Hub's Orbit Project icon or its name's monogram, the Conn
+    /// project's icon, else the "No project" monogram.
     #[must_use]
     pub(crate) fn favicon(&self, size_px: f32, tokens: &Tokens) -> Div {
         match self {
             Self::Conn(project) => render_project_favicon(project, size_px, tokens),
+            Self::Orbit(OrbitFiling::Hub(project)) => {
+                render_hub_project_icon(project, size_px, tokens)
+            }
             Self::Orbit(_) | Self::None => render_project_monogram(self.name(), size_px, tokens),
         }
     }

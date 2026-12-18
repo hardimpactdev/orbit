@@ -110,46 +110,113 @@ fn opening_a_thread_the_project_filter_hides_widens_the_filter(cx: &mut TestAppC
     );
 }
 
+/// A Hub `project-sync` snapshot covering `environment`, with `projects` as
+/// `(id, slug, name, icon)` and `filings` as `(thread, project)`.
+pub(super) fn project_sync_json(
+    environment: &str,
+    projects: &[(i64, &str, &str, serde_json::Value)],
+    filings: &[(&str, i64)],
+) -> serde_json::Value {
+    json!({"data": {
+        "environments": [environment],
+        "projects": projects.iter().map(|(id, slug, name, icon)| json!({
+            "id": id, "slug": slug, "name": name, "icon": icon, "icon_revision": if icon.is_null() { 0 } else { 1 },
+        })).collect::<Vec<_>>(),
+        "filings": filings.iter().map(|(thread, project)| json!({
+            "environment_id": environment, "thread_id": thread, "project_id": project,
+            "updated_at": "2026-12-18T09:00:00Z",
+        })).collect::<Vec<_>>(),
+        "limits": {"projects": 500, "filings": 5000},
+    }})
+}
+
+fn sync_hub(cx: &mut TestAppContext, window: AnyWindowHandle, app: &Entity<ConnApp>) {
+    cx.update(|cx| app.update(cx, |app, cx| app.run_project_sync_for_test(cx)));
+    render_twice(cx, window);
+}
+
+fn sidebar_key(cx: &mut TestAppContext, app: &Entity<ConnApp>, id: &str) -> String {
+    cx.read(|cx| {
+        let shell = app.read(cx).shell();
+        shell
+            .project_key(shell.find_thread(id).expect("thread"))
+            .into_owned()
+    })
+}
+
 #[gpui_kit::test]
 fn orbit_filing_filters_the_original_thread_and_tracks_refiling(cx: &mut TestAppContext) {
     let (window, app) = mount_app(cx);
     let mut shell = two_project_shell();
     let id = "thread-failed";
-    for (project_id, slug) in [(85, "mini"), (84, "nick")] {
-        let thread = shell
-            .threads
-            .iter_mut()
-            .find(|t| t.id == id)
-            .expect("thread");
-        thread.orbit_project = Some(Some(conn_contract::OrbitProjectRef {
-            id: project_id,
-            slug: slug.to_owned(),
-        }));
-        let workspace = conn_desktop::orbit::OrbitWorkspace {
-            id: "machines".to_owned(),
-            name: "Machines".to_owned(),
-            color: "#000".to_owned(),
-            icon: None,
-            image: None,
-            project_refs: vec![],
-            project_keys: vec!["mini".to_owned()],
-        };
+    // Station's legacy metadata files the thread under 40: stale once the Hub covers it.
+    let thread = shell
+        .threads
+        .iter_mut()
+        .find(|t| t.id == id)
+        .expect("thread");
+    thread.orbit_project = Some(Some(conn_contract::OrbitProjectRef {
+        id: 40,
+        slug: "stale".to_owned(),
+    }));
+    let original = thread.project_id.clone();
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell, cx)));
+    let env = cx.read(|cx| app.read(cx).primary_environment_id_for_test());
+    let hub = std::sync::Arc::new(crate::app::project_sync_tests::ScriptedHub::default());
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.install_project_sync_for_test(std::sync::Arc::clone(&hub));
+        });
+    });
+    assert_eq!(
+        sidebar_key(cx, &app, id),
+        "orbit-project:40",
+        "no snapshot yet: Station's metadata is all there is"
+    );
+
+    let workspace = conn_desktop::orbit::OrbitWorkspace {
+        id: "machines".to_owned(),
+        name: "Machines".to_owned(),
+        color: "#000".to_owned(),
+        icon: None,
+        image: None,
+        project_refs: vec![],
+        project_keys: vec!["mini".to_owned()],
+    };
+    let projects = [
+        (
+            85,
+            "mini",
+            "Mac mini",
+            json!({"kind": "emoji", "emoji": "🖥"}),
+        ),
+        (84, "nick", "", serde_json::Value::Null),
+    ];
+    for (project_id, slug, label) in [(85, "mini", "Mac mini"), (84, "nick", "nick")] {
+        hub.push_json(&project_sync_json(&env, &projects, &[(id, project_id)]));
+        sync_hub(cx, window, &app);
         assert_eq!(
-            crate::sidebar::thread_list::thread_in_scope(
-                &shell,
-                &[workspace],
-                Some("machines"),
-                shell.find_thread(id).expect("thread")
-            ),
-            slug == "mini"
+            sidebar_key(cx, &app, id),
+            format!("orbit-project:{project_id}")
         );
-        cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell.clone(), cx)));
-        render_twice(cx, window);
+        let in_workspace = cx.read(|cx| {
+            let shell = app.read(cx).shell();
+            crate::sidebar::thread_list::thread_in_scope(
+                shell,
+                std::slice::from_ref(&workspace),
+                Some("machines"),
+                shell.find_thread(id).expect("thread"),
+            )
+        });
+        assert_eq!(in_workspace, slug == "mini");
         if slug == "nick" {
-            assert!(!labelled(cx, window, "Failed thread card"));
+            assert!(
+                !labelled(cx, window, "Failed thread card"),
+                "reassigned away from the open Mac mini scope"
+            );
         }
         click_row(cx, window, "Filter by project", MouseButton::Left);
-        click_row(cx, window, &format!("Filter by {slug}"), MouseButton::Left);
+        click_row(cx, window, &format!("Filter by {label}"), MouseButton::Left);
         assert!(labelled(cx, window, "Failed thread card"));
         click_row(cx, window, "Failed thread card", MouseButton::Left);
         assert_eq!(open_thread(cx, &app).as_deref(), Some(id));
@@ -158,19 +225,103 @@ fn orbit_filing_filters_the_original_thread_and_tracks_refiling(cx: &mut TestApp
             Some(conn_state::orbit_filing_key(project_id))
         );
     }
-    let thread = shell
-        .threads
-        .iter_mut()
-        .find(|t| t.id == id)
-        .expect("thread");
-    thread.orbit_project = Some(None);
-    let original = thread.project_id.clone();
-    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(shell, cx)));
-    render_twice(cx, window);
+
+    // A failed refresh keeps the last valid snapshot.
+    hub.push(Err(conn_desktop::orbit::GatewayError::Network(
+        "down".to_owned(),
+    )));
+    sync_hub(cx, window, &app);
+    assert_eq!(sidebar_key(cx, &app, id), "orbit-project:84");
+    assert!(labelled(cx, window, "Failed thread card"));
+
+    // Unfiled by the Hub: Station's stale 40 never comes back.
+    hub.push_json(&project_sync_json(&env, &projects, &[]));
+    sync_hub(cx, window, &app);
+    let changes = cx
+        .read(|cx| app.read(cx).project_sync_changes_for_test())
+        .expect("applied");
+    assert_eq!(changes.unfiled.len(), 1, "{changes:?}");
+    assert_eq!(sidebar_key(cx, &app, id), original);
     assert!(!labelled(cx, window, "Failed thread card"));
-    cx.update(|cx| app.update(cx, |app, cx| app.select_workspace(Some(original), cx)));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_workspace(Some(original.clone()), cx)
+        })
+    });
     render_twice(cx, window);
     assert!(labelled(cx, window, "Failed thread card"));
+
+    // A new Hub identity drops the old snapshot: the environment is no longer covered.
+    cx.update(|cx| app.update(cx, |app, cx| app.finish_identity_for_test(1, cx)));
+    cx.update(|cx| app.update(cx, |app, cx| app.finish_identity_for_test(2, cx)));
+    assert_eq!(sidebar_key(cx, &app, id), "orbit-project:40");
+}
+
+#[gpui_kit::test]
+fn orbit_filing_hub_icons_names_and_removed_projects_reach_the_filter_menu(
+    cx: &mut TestAppContext,
+) {
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(two_project_shell(), cx)));
+    let env = cx.read(|cx| app.read(cx).primary_environment_id_for_test());
+    let hub = std::sync::Arc::new(crate::app::project_sync_tests::ScriptedHub::default());
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            app.install_project_sync_for_test(std::sync::Arc::clone(&hub));
+        });
+    });
+    let id = "thread-failed";
+    let lucide = json!({"kind": "lucide", "name": "rocket", "color": "teal"});
+    // Project 90's only filing is an older settled thread the client never read.
+    hub.push_json(&project_sync_json(
+        &env,
+        &[
+            (85, "mini", "Mac mini", lucide),
+            (90, "archive", "Archive", serde_json::Value::Null),
+        ],
+        &[(id, 85), ("older-only", 90)],
+    ));
+    sync_hub(cx, window, &app);
+    let icon = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            app.read(cx)
+                .shell()
+                .hub_filings()
+                .and_then(|hub| hub.project(85))
+                .and_then(|p| p.icon.clone())
+        })
+    };
+    assert_eq!(
+        icon(cx),
+        Some(conn_state::HubProjectIcon::Lucide {
+            name: "rocket".to_owned(),
+            color: conn_contract::ProjectIconColor::Teal,
+        })
+    );
+    click_row(cx, window, "Filter by project", MouseButton::Left);
+    assert!(labelled(cx, window, "Filter by Mac mini"));
+    assert!(
+        labelled(cx, window, "Filter by Archive"),
+        "a Project with only older filings is offered"
+    );
+    click_row(cx, window, "Filter by project", MouseButton::Left);
+
+    // Icon removed, Project 90 removed with its filing.
+    hub.push_json(&project_sync_json(
+        &env,
+        &[(85, "mini", "Mac mini", serde_json::Value::Null)],
+        &[(id, 85)],
+    ));
+    sync_hub(cx, window, &app);
+    let changes = cx
+        .read(|cx| app.read(cx).project_sync_changes_for_test())
+        .expect("applied");
+    assert_eq!(changes.removed_projects, [90]);
+    assert_eq!(changes.icons.len(), 1);
+    assert_eq!(icon(cx), None);
+    click_row(cx, window, "Filter by project", MouseButton::Left);
+    assert!(labelled(cx, window, "Filter by Mac mini"));
+    assert!(!labelled(cx, window, "Filter by Archive"));
 }
 
 #[gpui_kit::test]

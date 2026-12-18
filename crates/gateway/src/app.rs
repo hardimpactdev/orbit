@@ -1096,6 +1096,7 @@ mod tests {
             "DROP TABLE task_agent_turns".to_owned(),
             "DROP TABLE task_role_models".to_owned(),
             "DROP TABLE task_project_role_models".to_owned(),
+            "DROP TABLE task_retries".to_owned(),
             "DROP TABLE task_wake_requests".to_owned(),
             "DROP TABLE task_conflict_rounds".to_owned(),
             "DROP TABLE task_corrections".to_owned(),

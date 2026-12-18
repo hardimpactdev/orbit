@@ -1755,7 +1755,8 @@ fn dispatch_inner<'a>(
                     tasks::transaction(async {
                         tracing::warn!(task, code = error.code, "Could not start task agent turn");
                         // Only a positive refusal of the selection may be corrected by a new choice; any other
-                        // failure leaves the request pending, frozen for its replay.
+                        // failure leaves the request pending, frozen for its replay, which an automatic retry sends
+                        // for a saved prompt outside a conflict round.
                         if refused.is_some() {
                             crate::roles::settle(
                                 agent_id,
@@ -1763,6 +1764,19 @@ fn dispatch_inner<'a>(
                                 crate::roles::TurnState::Refused,
                             )
                             .await?;
+                        }
+                        // A positive refusal, or a turn no automatic retry sends, waits for its operator.
+                        if refused.is_none() && has_saved_prompt && !conflict_round {
+                            crate::retries::record(
+                                task,
+                                crate::retries::RetryKind::TurnDispatch,
+                                &error.message,
+                                None,
+                            )
+                            .await?;
+                        } else {
+                            crate::retries::done(task, crate::retries::RetryKind::TurnDispatch)
+                                .await?;
                         }
                         store::state(agent_id, AgentState::Failed).await?;
                         tasks_store::flag(
@@ -1868,6 +1882,8 @@ fn dispatch_inner<'a>(
                             )
                             .await?;
                             tasks_store::clear(task, Utc::now()).await?;
+                            crate::retries::done(task, crate::retries::RetryKind::TurnDispatch)
+                                .await?;
                             store::save(task, &workflow).await?;
 
                             let mut replayed_finish: Option<(u64, i64, bool)> = None;
@@ -2426,6 +2442,8 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
         AttentionReason::CleanupFailed | AttentionReason::PullRequestMerged => {
             (AgentState::Idle, "The task's pull request merged.")
         }
+        // Flagged by the active-turn probe, never by an agent's event.
+        AttentionReason::NodeOffline => (AgentState::Failed, crate::retries::NODE_OFFLINE_MESSAGE),
     };
     store::state(agent, state).await?;
     tasks_store::flag(task, reason, Some(message), Utc::now()).await?;
@@ -2962,6 +2980,47 @@ pub(crate) async fn record_publish(task: i64, operation: Option<Uuid>) -> HostRe
 /// The `publish_failed` message of a conflict round: only `task:resolve-conflicts` retries its publication.
 pub(crate) const PUBLISH_CONFLICT_RETRY: &str = "The conflict round's approved commit was not published. Use task:resolve-conflicts to retry the publication.";
 
+/// Whether task `task`'s saved agent prompt waits to be sent: a pending turn with its prompt, outside a conflict round
+/// and not held by the review round guard. A retry of an unacknowledged dispatch sends it.
+pub(crate) async fn dispatch_pending(task: i64) -> HostResult<bool> {
+    Ok(store::workflow(task).await?.is_some_and(|workflow| {
+        !workflow.review.held
+            && workflow.merge_round.is_none()
+            && matches!(
+                &workflow.step,
+                Step::Agent(ActiveAgent {
+                    turn: Turn::Pending {
+                        prompt: Some(_),
+                        ..
+                    },
+                    ..
+                })
+            )
+    }))
+}
+
+/// Whether `agent`'s turn `run` is still task `task`'s active, non-terminal accepted turn.
+pub(crate) async fn same_active_turn(task: i64, agent: i64, run: &str) -> HostResult<bool> {
+    Ok(store::workflow(task).await?.is_some_and(|workflow| {
+        matches!(&workflow.step, Step::Agent(active) if active.id == agent
+            && matches!(&active.turn, Turn::Accepted { run_id, terminal: false, .. } if run_id == run))
+    }))
+}
+
+/// Whether task `task`'s correction delivery waits for a Project check that never started ([`Recovery::Check`]).
+pub(crate) async fn check_start_pending(task: i64) -> HostResult<bool> {
+    Ok(store::workflow(task).await?.is_some_and(|workflow| {
+        workflow.correction.is_some()
+            && matches!(
+                workflow.step,
+                Step::Checking {
+                    operation: None,
+                    ..
+                }
+            )
+    }))
+}
+
 /// What [`reconcile`] does for one active workflow.
 #[derive(Debug, PartialEq, Eq)]
 enum Recovery {
@@ -3288,6 +3347,10 @@ pub(crate) async fn reconcile_active_turn(
     };
 
     // 2. Unlocked remote probe: never hold the task lock across remote Conn RPCs.
+    let probed = crate::retries::Probed {
+        agent: coords.agent_id,
+        run: &coords.run_id,
+    };
     let probe = match (coords.instance_id, coords.conn_ref.as_ref()) {
         (None, _) => TurnProbe::MissingInstance,
         (Some(_), None) => TurnProbe::MissingThreadRef,
@@ -3310,7 +3373,11 @@ pub(crate) async fn reconcile_active_turn(
                     activity,
                 }
             }
-            TaskTurnStatus::Unknown | _ => return Ok(false),
+            // Never a turn failure: the probes are counted, and enough of them in a row flag `node_offline`.
+            TaskTurnStatus::Unknown | _ => {
+                crate::retries::probe_unknown(&**host, task, coords.instance_id, probed).await?;
+                return Ok(false);
+            }
         },
     };
 
@@ -3322,6 +3389,8 @@ pub(crate) async fn reconcile_active_turn(
         && !activity.live_run()
         && Box::pin(settle_missed(host, task, &coords, activity.work_settled)).await?
     {
+        // The node answered and the turn settled: `observe` keeps no probe count, so it goes here.
+        crate::retries::turn_settled(task).await?;
         return Ok(true);
     }
 
@@ -3358,6 +3427,15 @@ pub(crate) async fn reconcile_active_turn(
     };
     if active.id != coords.agent_id || run_id != &coords.run_id || !requests.is_empty() {
         return Ok(false);
+    }
+    // The node answered about this very turn, under the task lock: its probe count goes.
+    let running = match &probe {
+        TurnProbe::Active { .. } => Some(crate::retries::Running::Yes),
+        TurnProbe::Failed(_) => Some(crate::retries::Running::No),
+        TurnProbe::MissingInstance | TurnProbe::MissingThreadRef => None,
+    };
+    if let Some(running) = running {
+        crate::retries::probe_answered(task, probed, running).await?;
     }
     let agent_id = active.id;
     let run_id = run_id.clone();
@@ -3738,9 +3816,38 @@ pub(crate) async fn reconcile(host: &Arc<dyn Host>) -> HostResult<()> {
                 }
             }
             Recovery::Check => {
+                // A waiting retry keeps its backoff and budget across a restart; a due one is claimed and counted.
+                match crate::retries::claim_check_start(&group, now).await? {
+                    crate::retries::CheckStart::Wait => continue,
+                    crate::retries::CheckStart::Spent => {
+                        settled.push(task);
+                        continue;
+                    }
+                    crate::retries::CheckStart::Run => {}
+                }
                 if let Some(pending) = pending_check(task).await? {
                     tracing::info!(task, "Starting the check of a correction delivery");
-                    check::start(host, task, pending).await?;
+                    // A check that does not start now retries automatically; the other tasks still recover.
+                    match check::start(host, task, pending).await {
+                        Ok(()) => {
+                            crate::retries::done(task, crate::retries::RetryKind::CheckStart)
+                                .await?;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                task,
+                                code = error.code,
+                                "The correction check did not start"
+                            );
+                            tasks::transaction(crate::retries::record(
+                                task,
+                                crate::retries::RetryKind::CheckStart,
+                                &error.message,
+                                None,
+                            ))
+                            .await?;
+                        }
+                    }
                 }
             }
             Recovery::Flag {

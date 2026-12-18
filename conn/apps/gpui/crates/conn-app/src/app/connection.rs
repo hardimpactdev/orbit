@@ -69,6 +69,7 @@ impl ConnApp {
         self.scratch_workspace_root = None;
         self.shell = ShellState::default();
         self.server_config = std::sync::Arc::default();
+        self.reapply_hub_filings();
         self.ended_threads.clear();
         self.reset_question_recovery();
         self.reset_child_approvals();

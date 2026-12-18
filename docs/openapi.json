@@ -34734,7 +34734,8 @@
               "review_limit",
               "review_blocked",
               "cleanup_failed",
-              "pull_request_merged"
+              "pull_request_merged",
+              "node_offline"
             ]
           },
           "message": {

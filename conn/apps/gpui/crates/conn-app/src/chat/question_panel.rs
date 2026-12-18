@@ -190,7 +190,7 @@ impl ChatView {
                         dismissible,
                         pending: true,
                         ..
-                    } => Some((id, request_id, *dismissible)),
+                    } if !self.stale_requests.contains(id) => Some((id, request_id, *dismissible)),
                     _ => None,
                 })
             });
