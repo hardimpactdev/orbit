@@ -579,6 +579,7 @@ async fn serve() -> anyhow::Result<()> {
         session_key.clone(),
         changed.clone(),
         running.clone(),
+        observer::state::Broker::new(&config.nats_url, client.clone()),
     ));
     // A seed download the last run cut off left its archive behind; no order runs yet.
     executor::instance::sweep_seed_archives(&config.roles.state);
