@@ -45,6 +45,11 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
         action::DATABASE_SERVER_CREATE => {
             json!({"addresses": ["10.0.0.8"], "bridge_address": null})
         }
+        action::DATABASE_SERVER_TRANSFER_EXPORT => json!({"transfer": params["transfer"],
+            "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "bytes": 4096}),
+        action::DATABASE_SERVER_TRANSFER_IMPORT => {
+            json!({"addresses": [params["address"]], "bridge_address": null, "version": "18.1"})
+        }
         action::WEBSOCKET_LISTENER => json!({
             "epoch": "e1", "revision": params["snapshot"]["revision"],
             "listener": {"bridge_address": "10.253.0.1"},
@@ -1830,6 +1835,50 @@ fn instance_transfer_production_resumed_mid_rollback_restores_the_source_release
         );
     }));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A Gateway restart while the destination imports the server: the resumed transfer sends the same import again, the
+/// agent answers it from its journal, and the move goes on to the switch, the attached Instance's rebind and the source's
+/// retire, each once.
+#[test]
+fn database_server_transfer_resumes_after_a_restart_mid_import() {
+    restart(
+        After::Resumed,
+        Some((action::DATABASE_SERVER_TRANSFER_IMPORT, 1)),
+        async |agent, _| {
+            let instance = fleet(agent).await;
+            let shop = ddb::get_database("shop").await.unwrap().unwrap();
+            ddb::set_target(instance, "DB", shop.id, Utc::now())
+                .await
+                .unwrap();
+            (
+                Method::POST,
+                "/api/v1/database-servers/pg/transfer".into(),
+                Some(json!({"node": "db2"})),
+            )
+        },
+        async |_| {},
+        async |done, runs| {
+            assert_eq!(done["kind"], "database_server.transfer");
+            let kinds: Vec<&str> = runs.iter().map(|r| r.kind.as_str()).collect();
+            assert_eq!(
+                kinds,
+                [
+                    action::DATABASE_SERVER_TRANSFER_EXPORT,
+                    action::DATABASE_SERVER_TRANSFER_IMPORT,
+                    action::INSTANCE_CONNECTION_ENVIRONMENT,
+                    action::DATABASE_SERVER_TRANSFER_RETIRE,
+                ]
+            );
+            let server = ddb::get_server("pg").await.unwrap().unwrap();
+            assert_eq!(
+                (server.node.as_str(), server.status.as_str()),
+                ("db2", "active")
+            );
+            assert_eq!(server.address.as_deref(), Some("10.0.0.8"));
+            assert_operations_hold_none_of(&["admin-secret", "owner-secret"]).await;
+        },
+    );
 }
 
 /// Resuming `instance.create` after rollback started (status marked `failed`, routes withdrawn)

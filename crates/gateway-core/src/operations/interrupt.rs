@@ -171,6 +171,17 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 ddb::set_server_status(server.id, previous, None, now).await?;
             }
         }
+        // A transfer resumes; one whose input no longer reads leaves its server `failed`, as a failed rollback does, so
+        // `database:server:create` with the same identity can start it again on its kept volume.
+        database::SERVER_TRANSFER => {
+            if let Some(id) = int("server_id")
+                && ddb::get_server_by_id(id)
+                    .await?
+                    .is_some_and(|s| s.status == "transferring")
+            {
+                ddb::set_server_status(id, "failed", None, now).await?;
+            }
+        }
         database::CREATE | database::DESTROY => {
             let in_progress = if op.kind == database::CREATE {
                 "pending"

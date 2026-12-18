@@ -25,6 +25,7 @@ mod register;
 pub mod server;
 mod session;
 mod sql;
+mod transfer;
 mod valkey;
 
 use std::net::Ipv4Addr;
@@ -317,6 +318,61 @@ pub fn server_destroy(
     Ok(
         json!({"container": server.container, "removed": removed, "volume": server.volume, "backend": "absent"}),
     )
+}
+
+// ---- database_server.transfer_* ----
+
+/// `database_server.transfer_export`: takes the server off the node, stops it and archives its stopped data volume.
+/// `send` writes the archive file into the node's out-bucket. See [`orbit_proto::action::DATABASE_SERVER_TRANSFER_EXPORT`].
+pub fn server_transfer_export(
+    settings: &Settings<'_>,
+    params: &Value,
+    send: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<Value, String> {
+    transfer::export(&transfer::Docker, settings, params, send)
+}
+
+/// `database_server.transfer_import`: `receive` reads the archive from the node's in-bucket into a new file and
+/// answers its SHA-256 and size; the verified archive becomes the data volume and the server runs on it as
+/// [`server_create`] runs it. See [`orbit_proto::action::DATABASE_SERVER_TRANSFER_IMPORT`].
+pub fn server_transfer_import(
+    settings: &Settings<'_>,
+    params: &Value,
+    receive: impl FnOnce(&std::path::Path) -> Result<(String, u64), String>,
+    bridge_gateway: impl FnOnce() -> Result<Option<Ipv4Addr>, String>,
+    set_lan: impl Fn(&str, Option<LanListener>) -> Result<Option<Ipv4Addr>, String>,
+) -> Result<Value, String> {
+    transfer::import(
+        &transfer::Docker,
+        settings,
+        params,
+        receive,
+        || server_create(settings, params, bridge_gateway, &set_lan),
+        |slug| set_lan(slug, None).map(drop),
+    )
+}
+
+/// `database_server.transfer_retire`: removes the server's containers and data volume from the node.
+/// See [`orbit_proto::action::DATABASE_SERVER_TRANSFER_RETIRE`].
+pub fn server_transfer_retire(
+    settings: &Settings<'_>,
+    params: &Value,
+    clear_lan: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<Value, String> {
+    transfer::retire(&transfer::Docker, settings, params, clear_lan)
+}
+
+/// `database_server.transfer_restore`: runs the exported source server again on its untouched volume, as
+/// [`server_create`] runs it. See [`orbit_proto::action::DATABASE_SERVER_TRANSFER_RESTORE`].
+pub fn server_transfer_restore(
+    settings: &Settings<'_>,
+    params: &Value,
+    bridge_gateway: impl FnOnce() -> Result<Option<Ipv4Addr>, String>,
+    set_lan: impl Fn(&str, Option<LanListener>) -> Result<Option<Ipv4Addr>, String>,
+) -> Result<Value, String> {
+    transfer::restore(settings, params, || {
+        server_create(settings, params, bridge_gateway, set_lan)
+    })
 }
 
 // ---- database.create ----
