@@ -2242,6 +2242,7 @@ mod tests {
             url: "https://orbit-panel.test".to_owned(),
             preview_url: None,
             orbit_project: Some("orbit-panel".to_owned()),
+            orbit_project_id: None,
             needs_project: false,
             platforms: Vec::new(),
             // During rollout, rows may declare both `api.send` and the retired `orbit.gateway`.

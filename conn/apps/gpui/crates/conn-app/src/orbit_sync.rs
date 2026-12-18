@@ -1076,6 +1076,7 @@ pub(crate) mod tests {
             url: "https://orbit.test".to_owned(),
             preview_url: None,
             orbit_project: None,
+            orbit_project_id: None,
             needs_project: false,
             platforms: Vec::new(),
             capabilities: vec!["api.send".to_owned()],

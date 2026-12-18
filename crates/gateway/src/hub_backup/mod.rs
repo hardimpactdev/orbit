@@ -222,15 +222,37 @@ async fn snapshot_and_publish(
     created_at: DateTime<Utc>,
 ) -> Result<Published, BackupError> {
     let bytes = checked_snapshot(work_parent).await?;
+    let serving = serving_identity()
+        .await
+        .map_err(|err| BackupError::new(Stage::Snapshot, format!("read serving host: {err}")))?;
     hub_backup::publish(
         store,
         key,
         Snapshot {
             bytes: &bytes,
             created_at,
+            serving,
         },
     )
     .await
+}
+
+/// The serving host (`ORBIT_SERVING_NODE`) with the WireGuard address its `nodes` row holds, which
+/// startup's `record_serving` matched to `ORBIT_SERVING_ADDRESS`. A restore compares it with the
+/// new host.
+async fn serving_identity() -> db::Result<Option<hub_backup::ServingIdentity>> {
+    let Some(node) = std::env::var("ORBIT_SERVING_NODE")
+        .ok()
+        .filter(|node| !node.is_empty())
+    else {
+        return Ok(None);
+    };
+    let address = db::sql("SELECT wireguard_ip FROM nodes WHERE name = ?1")?
+        .bind(&node)
+        .scalar::<Option<String>>()
+        .await?
+        .flatten();
+    Ok(address.map(|address| hub_backup::ServingIdentity { node, address }))
 }
 
 /// `VACUUM INTO` a private directory beside the database, check the copy independently and
@@ -258,7 +280,7 @@ async fn checked_snapshot(work_parent: &Path) -> Result<Zeroizing<Vec<u8>>, Back
 
 /// Opens `path` on its own read-only connection and requires `PRAGMA integrity_check` to answer
 /// exactly `ok`.
-async fn check_integrity(path: &Path) -> Result<(), BackupError> {
+pub(crate) async fn check_integrity(path: &Path) -> Result<(), BackupError> {
     let path = path.to_owned();
     let refuse = |message: String| BackupError::new(Stage::Integrity, message);
     let rows = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<String>> {

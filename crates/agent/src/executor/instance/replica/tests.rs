@@ -1086,15 +1086,59 @@ fn root_stages_from_different_sources_coexist_until_move_cleanup() {
 }
 
 #[test]
-fn a_failed_finish_keeps_the_code_but_not_incus_detail_in_the_receipt() {
-    for code in [orbit_incus::OPERATION_GONE, "incus.api_failed"] {
-        let raw = orbit_incus::Failure {
-            code,
-            detail: "GET /1.0/operations/op-1/wait?timeout=60: Error(404, \"Operation not found\")"
-                .into(),
-        };
-        let receipt = finish_error("/1.0/operations/op-1", false, &raw);
-        assert_eq!(receipt, format!("{code}: snapshot migration failed"));
-        assert!(!receipt.contains("/1.0/") && !receipt.contains("not found"));
+fn finish_holds_the_relay_until_incus_answers_even_on_failure() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let ctx = crate::executor::tests::ctx();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("incus");
+    let incus = UnixListener::bind(&socket).unwrap();
+    let mut store = Store::storage(&ctx, false);
+    store.local = Local::at(socket.to_str().unwrap());
+    for status in [200, 400] {
+        let p = plan();
+        let ticket = test_ticket(&p, Part::Container);
+        let running = crate::executor::bus::Running::default();
+        let ip = Ipv4Addr::LOCALHOST;
+        let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+        relay::open(
+            listener,
+            ip,
+            p.generation,
+            &ticket.operation,
+            &ticket.secrets,
+            None,
+            &running,
+        )
+        .unwrap();
+        let result = std::thread::scope(|scope| {
+            let finish = scope.spawn(|| store.finish(&ctx, &p, &ticket.operation));
+            let (mut stream, _) = incus.accept().unwrap();
+            let mut lines = BufReader::new(&stream).lines().map(Result::unwrap);
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .starts_with(&format!("GET {}/wait?", ticket.operation))
+            );
+            lines.take_while(|line| !line.is_empty()).for_each(drop);
+            assert_eq!(running.relays_now(), 1);
+            let body = json!({"type":"sync","metadata":{"status_code":status,"err":"wss://host?secret=private"}});
+            write!(stream, "HTTP/1.0 200 OK\r\n\r\n{body}").unwrap();
+            drop(stream);
+            finish.join().unwrap()
+        });
+        assert_eq!(running.relays_now(), 0);
+        if status == 200 {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), "incus.api_failed");
+            assert_eq!(
+                error.message(),
+                "incus.api_failed: snapshot migration failed (operation failed)"
+            );
+        }
     }
 }

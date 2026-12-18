@@ -296,6 +296,18 @@ pub fn is_valid_bucket(bucket: &str) -> bool {
             .any(|suffix| bucket.ends_with(suffix))
 }
 
+/// Validates an S3 region: 1 to 63 visible ASCII characters.
+#[must_use]
+pub fn is_valid_region(region: &str) -> bool {
+    (1..=MAX_REGION).contains(&region.len()) && region.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// Validates one S3 credential value: 1 to 1024 bytes.
+#[must_use]
+pub fn is_valid_credential(value: &str) -> bool {
+    (1..=MAX_CREDENTIAL).contains(&value.len())
+}
+
 /// Returns whether singleton S3 release artifact storage is currently configured (without
 /// decrypting stored credentials).
 pub async fn is_configured() -> Result<bool, ConfigError> {
@@ -453,7 +465,7 @@ pub async fn configure(
     let bucket = required_setting(input.bucket.take(), saved.bucket.as_deref(), "bucket")?;
 
     let endpoint = validate_https_origin_inner(&endpoint_str, loopback_endpoint_allowed())?;
-    if !(1..=MAX_REGION).contains(&region.len()) || !region.bytes().all(|b| b.is_ascii_graphic()) {
+    if !is_valid_region(&region) {
         return Err(ConfigError::validation(
             "region",
             "Use 1 to 63 visible ASCII characters.",
@@ -590,7 +602,7 @@ async fn resolve_credentials(
 }
 
 async fn encrypt_credential(value: String, field: &str) -> Result<Encrypted<String>, ConfigError> {
-    if !(1..=MAX_CREDENTIAL).contains(&value.len()) {
+    if !is_valid_credential(&value) {
         return Err(ConfigError::validation(
             field,
             "Use a credential of 1 to 1024 bytes.",

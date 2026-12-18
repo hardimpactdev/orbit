@@ -105,10 +105,21 @@ sequenceDiagram
         %%> - `dns` moves port 53 from the agent's own private DNS to `orbit-dns.service`: it downloads the pinned `orbit-dns` build, checks its SHA-256 and that it runs, writes the unit, stops the agent's listener without deleting `vpn/dns.json`, starts the service and asks it a zone name over UDP and TCP. A failed download or check changes nothing that serves; a failed start or answer stops and disables the service, puts the agent's listener back and fails the role with `dns.handover_failed`. Without a build in `dns`, or before the first zone, the agent keeps serving and the role lists `dns.pin_missing` or `dns.zone_missing` in its `problems`; the service not running drifts the role, so the next converge tries again
         %%> - an agent that starts while `orbit-dns.service` is active and owns port 53 does not listen; otherwise it serves the saved zone as before, so an upgrade in any order keeps private DNS answering
         %%> - Only `app-dev` fetches the pinned PHP Data Bridge. A missing or damaged cached download drifts the role. Reject a digest mismatch before activation. Repair existing development containers, including the obsolete shared prepend. Switch only classic PHP web units after verified publication and restart only changed running web services. Restore the previous activation on restart failure and fail the role. A missing or corrupt archive disables collection until repair.
+        opt An order holds a development Instance in the shared or nested project
+          Note over N: Defer maintenance for this Instance<br/>continue with the others
+          %%> - Skip the busy container before reading its live state, changing its files or pinning its address. Keep any earlier address problem.
+          %%> - Report `instance.busy` once per project and container in `problems`. Successful host work still returns `converged`.
+          %%> - Record the deferred work on disk. Even after an agent restart, the next ordinary converge retries it despite a matching role digest. Clear the record after successful maintenance or when the container is gone or no longer eligible.
+          %%> - Skip frozen, stopped nested and transitioning containers without keeping stale busy drift. Wake or start handles maintenance for sleeping and stopped nested Instances.
+        end
       end
       Note over N: Reconcile the firewall<br/>host policy · transport ports
       %%> What it does:
       %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the Gateway's transport ports
+      opt app-dev converged or was already in sync
+        Note over N: Reconcile Conn before reporting Node state
+        %%> - Skip busy Instances without waiting. Queue Station work and include deferred Conn work in the role's problems and persistent drift.
+      end
       N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
       opt websocket listener needs configuration

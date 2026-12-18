@@ -321,6 +321,7 @@ jobs:
           persist-credentials: false
       - run: cargo fmt --all -- --check
       - run: python3 -m unittest discover -s tools/ci-plan
+      - run: python3 -m unittest discover -s tools -p test_main_deploy_ready.py
 
   rust-clippy:
     name: Rust clippy and audit
@@ -1819,8 +1820,10 @@ jobs:
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions: {}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: read
     steps:
       - name: Require successful main checks and publication
         env:
@@ -1833,3 +1836,12 @@ jobs:
           [[ "$REQUIRED_RESULT" == "success" ]]
           [[ "$VERDICT_RESULT" == "success" ]]
           [[ "$PUBLISH_RESULT" == "success" || "$PUBLISH_RESULT" == "skipped" ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 200
+          persist-credentials: false
+      - name: Require compatible builds-main runtime pairs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUSTUP_AUTO_INSTALL: "1"
+        run: python3 tools/main_deploy_ready.py
