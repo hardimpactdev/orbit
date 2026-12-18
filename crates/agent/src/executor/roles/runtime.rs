@@ -51,7 +51,7 @@ pub(super) use agent_cli::install as install_agent_cli;
 pub use release::Language;
 pub(super) use release::install as install_release;
 pub(super) use station::install as install_station;
-pub(crate) use station::{active_station, ensure_host_station, station_installed};
+pub(crate) use station::{StationUse, active_station, ensure_host_station, station_installed};
 pub use tools::Tool;
 pub(super) use tools::install as install_tool;
 
@@ -254,8 +254,8 @@ impl Layout {
         }
     }
 
-    /// The `app-dev` layout serving `runtimes` plus the active Station (`station` when pinned,
-    /// else the embedded `pins::CONN_SERVER` fallback).
+    /// The `app-dev` layout serving `runtimes` plus the active Station (`station`'s archive digest folder when pinned,
+    /// else the embedded `pins::CONN_SERVER` fallback that keeps existing Instances running).
     pub fn of_dev(
         runtimes: &NodeRuntimes,
         station: Option<&orbit_proto::station::StationIdentity>,
@@ -263,7 +263,7 @@ impl Layout {
         let mut layout = Self::of(runtimes);
         match station {
             Some(identity) => {
-                layout.conn_server = Some(identity.commit.clone());
+                layout.conn_server = Some(identity.sha256.clone());
                 layout.cache_files.insert(identity.sha256.clone());
             }
             None => {
@@ -471,11 +471,12 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
     ]);
     if flavor == Flavor::Development {
         match &s.station {
+            // Keyed by the verified archive digest: two builds that share a version never share a folder.
             Some(identity) => {
                 let archive = cached(s, &identity.sha256);
                 steps.push(Step::FetchStation {
                     root: root.clone(),
-                    id: identity.commit.clone(),
+                    id: identity.sha256.clone(),
                     sha256: identity.sha256.clone(),
                     bytes: identity.bytes,
                     url: s.station_url.clone(),
@@ -483,12 +484,12 @@ fn install_for(s: &Settings, flavor: Flavor) -> Vec<Step> {
                 });
                 steps.push(Step::RuntimeStation {
                     root: root.clone(),
-                    id: identity.commit.clone(),
+                    id: identity.sha256.clone(),
                     archive,
                 });
                 steps.push(link(
                     format!("{root}/{}/current", station::DIR_NAME),
-                    identity.commit.clone(),
+                    identity.sha256.clone(),
                 ));
             }
             None => {
@@ -820,8 +821,9 @@ fn is_release(name: &str) -> bool {
             .all(|p| !p.is_empty() && p.len() <= 8 && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Whether `name` is a version folder under `tool`: `conn-server` recognizes both 40-char lowercase
-/// hex commit SHAs and semver releases (`0.7.3`, `1.0.0-rc.1`); other tools use [`is_release`].
+/// Whether `name` is a version folder under `tool`: `conn-server` recognizes 64-char lowercase hex archive
+/// digests, 40-char lowercase hex commit SHAs and semver releases (`0.7.3`, `1.0.0-rc.1`); other tools use
+/// [`is_release`].
 fn is_release_for(tool: &str, name: &str) -> bool {
     if tool == station::DIR_NAME {
         station::is_station_id(name)
@@ -835,7 +837,7 @@ fn is_release_for(tool: &str, name: &str) -> bool {
 struct Entries {
     /// Minor links (`8.5`) and the sibling each points at.
     minor_links: BTreeMap<String, Option<String>>,
-    /// Version folders (`8.5.13`, or commit SHA / semver for `conn-server`).
+    /// Version folders (`8.5.13`, or archive digest / commit SHA / semver for `conn-server`).
     releases: BTreeSet<String>,
     /// `current`'s sibling target, when `current` is a link.
     current: Option<String>,
