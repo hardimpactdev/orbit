@@ -39,7 +39,7 @@ pub(crate) struct TaskAgentSnapshot {
     pub(crate) shown_thread: Option<String>,
     /// The ids of the user and assistant messages the page's chat draws.
     pub(crate) message_ids: Vec<String>,
-    /// Always `true`: the page has no composer.
+    /// Whether the page's chat is read-only, so it draws no composer.
     pub(crate) read_only: bool,
     /// The terminal error the page ended with.
     pub(crate) error: Option<String>,

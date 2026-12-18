@@ -34,6 +34,7 @@ pub(super) struct TaskAgentOverlayState {
 
 impl TaskAgentOverlayState {
     /// Whether the page draws its read-only conversation: it has one and no terminal error.
+    #[cfg(any(test, feature = "automation"))]
     pub(super) fn shows_conversation(&self) -> bool {
         self.chat.is_some() && self.error.is_none()
     }

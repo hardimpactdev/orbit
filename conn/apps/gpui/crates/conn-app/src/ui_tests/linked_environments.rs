@@ -1196,7 +1196,7 @@ mod task_agent_empty_cache {
             self.seen
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push((request.method, request.path.clone()));
+                .push((request.method, request.path));
             let body = json!({
                 "error": {
                     "code": "node_access.required",
