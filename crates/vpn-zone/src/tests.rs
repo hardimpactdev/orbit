@@ -41,6 +41,34 @@ fn the_saved_envelope_round_trips_byte_for_byte() {
 }
 
 #[test]
+fn an_optional_lan_listener_keeps_the_old_envelope_and_digest() {
+    let p = published();
+    assert_eq!(p.lan, None);
+    assert_eq!(p.listeners(), vec![ip("10.6.0.1")]);
+    assert_eq!(p.to_bytes(), PUBLISHED.as_bytes());
+    // The digest `orbit-agent-vpn`'s `dns::tests` pins for this file, before `lan` existed.
+    assert!(p.digest().starts_with("5579373d"), "{}", p.digest());
+    assert!(p.digest().ends_with("067b4a"), "{}", p.digest());
+
+    let with_lan = PUBLISHED.replacen(
+        r#"{"listen":"10.6.0.1","#,
+        r#"{"listen":"10.6.0.1","lan":"192.168.6.10","#,
+        1,
+    );
+    let dual: Published = serde_json::from_str(&with_lan).unwrap();
+    assert_eq!(dual.lan, Some(ip("192.168.6.10")));
+    assert_eq!(dual.listeners(), vec![ip("10.6.0.1"), ip("192.168.6.10")]);
+    assert_eq!(dual.to_bytes(), with_lan.as_bytes());
+    assert_ne!(dual.digest(), p.digest());
+    // A LAN address equal to the WireGuard one is one listener.
+    let same = Published {
+        lan: Some(ip("10.6.0.1")),
+        ..p
+    };
+    assert_eq!(same.listeners(), vec![ip("10.6.0.1")]);
+}
+
+#[test]
 fn the_hub_payload_round_trips_byte_for_byte_in_field_order() {
     let z: Zone = serde_json::from_str(HUB_DNS).unwrap();
     assert_eq!(serde_json::to_string(&z).unwrap(), HUB_DNS);

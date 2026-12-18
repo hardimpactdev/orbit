@@ -383,7 +383,16 @@ pub fn remove(ctx: &Context, params: &Value) -> Result<Value, String> {
             write_mark(&mark, REMOVING)
         })?;
     }
-    let steps = roles::run(&roles::uninstall(role, &remaining, purge, s))?;
+    let steps = if role == "dns" {
+        // The service stops and its process exits before the zone file goes: `orbit-dns` keeps serving its last zone
+        // when only the file is deleted.
+        let retired = roles::dns::retire(&mut roles::dns::SystemService::new(s), &ctx.dns, || {
+            roles::run(&roles::uninstall(role, &remaining, purge, s))
+        })?;
+        vec![retired]
+    } else {
+        roles::run(&roles::uninstall(role, &remaining, purge, s))?
+    };
     match fs::remove_file(&mark) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -558,7 +567,8 @@ mod tests {
             "nothing was started: {text}"
         );
 
-        // The listener never let go of the port and still answers the zone; the role is recorded with its plan.
+        // The listener never let go of the port and still answers the zone; the role is recorded installed but
+        // deferred: no applied plan, so it stays out of sync until a pin verifies it.
         assert!(ctx.dns.is_listening() && !ctx.dns.is_handed_over());
         orbit_agent_vpn::dns::probe(
             std::net::SocketAddr::new(zone.listen, port),
@@ -567,10 +577,8 @@ mod tests {
         )
         .unwrap();
         let s = ctx.roles.effective();
-        assert_eq!(
-            applied(&s, "dns"),
-            Some(check::plan_digest(&roles::install("dns", &s)))
-        );
+        assert_eq!(applied(&s, "dns"), None);
+        assert!(installed_roles(&s.role_marks()).contains(&"dns".to_owned()));
         // A bad pin is refused before anything changes.
         let err = add_with(
             &ctx,

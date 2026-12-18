@@ -47,10 +47,10 @@ async fn node(name: &str, address: &str, role: Option<&str>) {
 
 fn vpn_agent() -> Application {
     crate::app::testing_with(|state| {
-        let agent = Agent::new(|kind, _| match kind {
+        let agent = Agent::new(|kind, params| match kind {
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": key(1)},
-                "dns": {"digest": "a".repeat(64)}
+                "dns": {"digest": orbit_gateway_core::vpn_zone::expected_digest(kind, params).unwrap_or_default()}
             })),
             action::NODE_WIREGUARD_CONVERGE => {
                 Ok(json!({"public_key": key(33), "key_created": true}))
@@ -92,10 +92,10 @@ fn vpn_bootstrap() -> Application {
                 }))
             })
         });
-        let agent = Agent::new(|kind, _| match kind {
+        let agent = Agent::new(|kind, params| match kind {
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": key(1)},
-                "dns": {"digest": "a".repeat(64)}
+                "dns": {"digest": orbit_gateway_core::vpn_zone::expected_digest(kind, params).unwrap_or_default()}
             })),
             action::NODE_WIREGUARD_CONVERGE => Ok(json!({"public_key": key(33)})),
             _ => Ok(json!({})),
@@ -554,10 +554,10 @@ fn split_topology_agent() -> Application {
             Some("nats://10.44.0.7:4222".into()),
         ));
         state.realtime_url = Some("wss://control.mesh:4223".into());
-        let agent = Agent::new(|kind, _| match kind {
+        let agent = Agent::new(|kind, params| match kind {
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": key(1)},
-                "dns": {"digest": "a".repeat(64)}
+                "dns": {"digest": orbit_gateway_core::vpn_zone::expected_digest(kind, params).unwrap_or_default()}
             })),
             action::NODE_WIREGUARD_CONVERGE => {
                 Ok(json!({"public_key": key(33), "key_created": true}))
