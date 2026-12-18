@@ -56,7 +56,11 @@ final class PanelBridgeTests: XCTestCase {
         case "/redirect-foreign":
             return .init(status: "302 Found", headers: ["location: https://127.0.0.1:\(port)/app"])
         case "/download":
-            return .init(headers: ["content-type: application/octet-stream", "content-disposition: attachment; filename=x.bin"], body: "x")
+            // A showable type sent as an attachment: WebKit asks the response policy at once. (For
+            // a type it cannot show, iOS WebKit first spends seconds probing it, which made this
+            // case slow and flaky; that branch is covered by the pure policy test.)
+            return .init(headers: ["content-type: text/plain; charset=utf-8", "x-content-type-options: nosniff",
+                                   "content-disposition: attachment; filename=x.txt"], body: "x")
         default:
             return .init(status: "404 Not Found", body: "")
         }
@@ -99,8 +103,23 @@ final class PanelBridgeTests: XCTestCase {
         try await host.webView.callAsyncJavaScript(script, contentWorld: .page)
     }
 
-    private func navigateMainFrame(to path: String) async throws {
-        _ = try? await host.webView.evaluateJavaScript("location.href = \(String(reflecting: path)); 0")
+    /// Starts a page-initiated main-frame navigation to `target`. The navigation is scheduled
+    /// from a timer, so the script returns before the document unloads and any script error
+    /// fails the test instead of being swallowed.
+    private func navigateMainFrame(to target: String) async throws {
+        let scheduled = try await host.webView.callAsyncJavaScript(
+            "setTimeout(() => location.assign(target), 0); return true;",
+            arguments: ["target": target], contentWorld: .page
+        ) as? Bool
+        XCTAssertEqual(scheduled, true, "could not schedule the navigation to \(target)")
+    }
+
+    /// Navigates the main frame to `target` and waits for this host to refuse it with `refusal`.
+    private func expectRefusal(of target: String, _ refusal: PanelNavigationPolicy.Refusal) async throws {
+        let before = host.refusals.count
+        try await navigateMainFrame(to: target)
+        try await waitUntil("\(target) to be refused") { host.refusals.count > before }
+        XCTAssertEqual(Array(host.refusals[before...]), [refusal], target)
     }
 
     // MARK: Real TLS, main-frame bridge
@@ -209,50 +228,75 @@ final class PanelBridgeTests: XCTestCase {
         XCTAssertFalse(dom?.contains(Self.sentinel) ?? true)
     }
 
-    func testHTTPRedirectAndPopupLoadsAreRefused() async throws {
+    func testHTTPRegistrationAndRedirectsAreRefused() async throws {
         // An HTTP registration is never loaded, even on loopback where Rust allows it.
         host.load(panel: panel(port: plain.port, scheme: "http"), profileId: 7)
         XCTAssertEqual(host.state, .failed(PanelWebHost.notHTTPSRouteText))
         XCTAssertEqual(host.refusals, [.notHTTPS])
-        try await Task.sleep(for: .milliseconds(300))
-        XCTAssertEqual(plain.hits("/"), 0)
+        XCTAssertNil(host.bridge.committedOrigin)
 
-        // A redirect from the registered route down to HTTP, or to another origin.
+        // A redirect from the registered route down to HTTP, or to another origin. The redirect
+        // itself is fetched; its target never is.
         for (path, refusal) in [("/redirect-http", PanelNavigationPolicy.Refusal.notHTTPS), ("/redirect-foreign", .foreignOrigin)] {
             let fresh = PanelWebHost(send: recorder.send)
+            defer { fresh.teardown() }
             fresh.load(panel: panel(path), profileId: 7)
+            try await waitUntil("\(path) to be served") { server.hits(path) == 1 }
             try await waitUntil("\(path) to be refused") { fresh.refusals.contains(refusal) }
             try await waitUntil("\(path) to fail") { if case .failed = fresh.state { return true }; return false }
-            XCTAssertNil(fresh.bridge.committedOrigin)
             // No document committed (`webView.url` may still name the cancelled provisional URL).
+            XCTAssertNil(fresh.bridge.committedOrigin)
             XCTAssertNotEqual(fresh.state, .loaded)
-            fresh.teardown()
         }
         XCTAssertEqual(server.hits("/app"), 0, "the foreign redirect target was fetched")
         XCTAssertEqual(plain.hits("/"), 0, "the HTTP redirect target was fetched")
+    }
 
-        // From a loaded panel: downgrade, other schemes, popups and downloads all stay put.
+    func testNonHTTPSAndForeignNavigationsFromAPanelAreRefused() async throws {
         try await loadApp()
-        let before = host.refusals.count
-        for target in ["http://localhost:\(plain.port)/app", "data:text/html,<p>x", "conn://thread/a/b",
-                       "https://127.0.0.1:\(server.port)/other"] {
-            try await navigateMainFrame(to: target)
-        }
-        _ = try await evaluate("""
-        const a = document.createElement('a'); a.href = '/other?popup'; a.target = '_blank';
-        document.body.appendChild(a); a.click(); window.open('/other?open'); return 0;
-        """)
-        try await waitUntil("the navigations to be refused") { host.refusals.count >= before + 4 }
-        try await Task.sleep(for: .milliseconds(300))
-        XCTAssertEqual(Array(host.refusals[before..<(before + 4)]), [.notHTTPS, .notHTTPS, .notHTTPS, .foreignOrigin])
-        XCTAssertEqual(host.webView.url?.absoluteString, panel().url)
+        // One at a time: each navigation is refused before the next starts.
+        try await expectRefusal(of: "http://localhost:\(plain.port)/app", .notHTTPS)
+        try await expectRefusal(of: "data:text/html,<p>x", .notHTTPS)
+        try await expectRefusal(of: "conn://thread/a/b", .notHTTPS)
+        try await expectRefusal(of: "https://127.0.0.1:\(server.port)/other", .foreignOrigin)
+
+        // Each was refused before any load, so the document keeps its grant.
+        let location = try await evaluate("return location.href") as? String
+        XCTAssertEqual(location, panel().url)
         XCTAssertEqual(host.bridge.committedOrigin, origin, "a refused navigation leaves the document and its grant")
         XCTAssertEqual(host.state, .loaded)
-        XCTAssertEqual(plain.hits("/"), 0)
-        XCTAssertEqual(server.hits("/other"), 0, "a popup or foreign navigation was fetched")
+        XCTAssertEqual(plain.hits("/"), 0, "the HTTP downgrade was fetched")
+        XCTAssertEqual(server.hits("/other"), 0, "the foreign navigation was fetched")
+    }
 
+    func testPopupsAreRefused() async throws {
+        try await loadApp()
+        // `window.open` gets no window.
+        let opened = try await evaluate("return window.open('/other?open') === null") as? Bool
+        XCTAssertEqual(opened, true, "window.open returned a window")
+
+        // A `target=_blank` link asks for a new window, which the policy refuses.
+        let before = host.refusals.count
+        _ = try await evaluate("""
+        const a = document.createElement('a'); a.href = '/other?popup'; a.target = '_blank';
+        document.body.appendChild(a); a.click(); return 0;
+        """)
+        try await waitUntil("the target=_blank link to be refused") { host.refusals.count > before }
+        XCTAssertEqual(Array(host.refusals[before...]), [.popup])
+
+        let location = try await evaluate("return location.href") as? String
+        XCTAssertEqual(location, panel().url)
+        XCTAssertEqual(host.bridge.committedOrigin, origin)
+        XCTAssertEqual(server.hits("/other"), 0, "a popup was fetched")
+    }
+
+    func testDownloadIsRefused() async throws {
+        try await loadApp()
         try await navigateMainFrame(to: "/download")
+        // The navigation started and reached the server; its response is what gets refused.
+        try await waitUntil("the download to be requested") { server.hits("/download") == 1 }
         try await waitUntil("the download to be refused") { host.refusals.contains(.download) }
+        XCTAssertEqual(host.refusals, [.download])
         // The cancelled response never replaced the document (`webView.url` may still name the
         // cancelled provisional URL; the document's own location is the truth).
         let location = try await evaluate("return location.href") as? String
@@ -377,6 +421,19 @@ final class PanelBridgeTests: XCTestCase {
         XCTAssertEqual(check("https://panel.test:8443/app"), .foreignOrigin)
         XCTAssertEqual(check("https://evil.test/app"), .foreignOrigin)
         XCTAssertEqual(check("https://panel.test/app", window: true), .popup)
+
+        func response(_ url: String, show: Bool = true, disposition: String? = nil, main: Bool = true) -> PanelNavigationPolicy.Refusal? {
+            policy.responseRefusal(for: URL(string: url), isMainFrame: main, canShowMIMEType: show, contentDisposition: disposition)
+        }
+        XCTAssertNil(response("https://panel.test/app"))
+        XCTAssertNil(response("https://panel.test/app", disposition: "inline; filename=a.txt"))
+        XCTAssertNil(response("https://panel.test/app", disposition: "attachmentfoo"))
+        XCTAssertEqual(response("https://panel.test/x.bin", show: false), .download)
+        XCTAssertEqual(response("https://panel.test/x.txt", disposition: "attachment"), .download)
+        XCTAssertEqual(response("https://panel.test/x.txt", disposition: " Attachment; filename=x.txt"), .download)
+        XCTAssertEqual(response("https://cdn.test/x.bin", show: false, main: false), .download)
+        XCTAssertEqual(response("http://panel.test/app"), .notHTTPS)
+        XCTAssertEqual(response("https://evil.test/app"), .foreignOrigin)
     }
 
     func testRequestParsingBindsTheRegistrationAndResolvesAgainstThePage() throws {

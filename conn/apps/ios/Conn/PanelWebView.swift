@@ -33,6 +33,16 @@ struct PanelNavigationPolicy: Equatable {
         if isMainFrame && origin != self.origin { return .foreignOrigin }
         return nil
     }
+
+    /// The refusal for a response, or `nil` to show it: its URL passes the navigation rules, and
+    /// it is shown inline. A type the web view cannot show, or `Content-Disposition: attachment`,
+    /// would be a download.
+    func responseRefusal(for url: URL?, isMainFrame: Bool, canShowMIMEType: Bool, contentDisposition: String?) -> Refusal? {
+        if let refusal = refusal(for: url, isMainFrame: isMainFrame, opensWindow: false) { return refusal }
+        let disposition = (contentDisposition ?? "").trimmingCharacters(in: .whitespaces).lowercased()
+        if !canShowMIMEType || disposition == "attachment" || disposition.hasPrefix("attachment;") { return .download }
+        return nil
+    }
 }
 
 enum PanelLoadState: Equatable {
@@ -159,16 +169,14 @@ final class PanelWebHost: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
         guard let policy else { return .cancel }
-        if let refusal = policy.refusal(for: response.response.url, isMainFrame: response.isForMainFrame, opensWindow: false) {
-            refuse(refusal, mainFrame: response.isForMainFrame)
-            return .cancel
-        }
-        let disposition = (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition") ?? ""
-        guard response.canShowMIMEType, !disposition.lowercased().trimmingCharacters(in: .whitespaces).hasPrefix("attachment") else {
-            refuse(.download, mainFrame: response.isForMainFrame)
-            return .cancel
-        }
-        return .allow
+        let refusal = policy.responseRefusal(
+            for: response.response.url, isMainFrame: response.isForMainFrame,
+            canShowMIMEType: response.canShowMIMEType,
+            contentDisposition: (response.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
+        )
+        guard let refusal else { return .allow }
+        refuse(refusal, mainFrame: response.isForMainFrame)
+        return .cancel
     }
 
     func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {

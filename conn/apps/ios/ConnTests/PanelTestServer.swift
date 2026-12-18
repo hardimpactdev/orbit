@@ -91,7 +91,13 @@ final class PanelTestServer: @unchecked Sendable {
             for header in response.headers { text += header + "\r\n" }
             let body = Data(response.body.utf8)
             text += "content-length: \(body.count)\r\nconnection: close\r\ncache-control: no-store\r\n\r\n"
-            connection.send(content: Data(text.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
+            // A final message closes the write side cleanly (TLS close_notify, then FIN), so WebKit
+            // always sees the end of the body; cancelling right after an incomplete send could
+            // drop it and leave a sniffing load waiting forever.
+            connection.send(content: Data(text.utf8) + body, contentContext: .finalMessage, isComplete: true,
+                            completion: .contentProcessed { _ in
+                                self.queue.asyncAfter(deadline: .now() + 1) { connection.cancel() }
+                            })
         }
     }
 
