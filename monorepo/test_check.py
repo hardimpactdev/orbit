@@ -442,13 +442,14 @@ class ApiDrift(unittest.TestCase):
             if method in {"get", "post", "put", "patch", "delete", "head", "options"} and isinstance(spec, dict) and spec.get("operationId")
         )
         self.assertIn(f"inventory: {expected_ops} documented operations over {expected_paths} paths", out.getvalue())
-        self.assertIn("historical (release 2214, not coverage): 46 ids, 30 unsupported, 5 GAP", out.getvalue())
+        self.assertIn("historical (release 2214, not coverage): 46 ids, 30 unsupported, 1 GAP", out.getvalue())
         # The GAP ids by name: the Conn Server calls the Hub still does not serve.
         gaps = sorted(line.split()[1].rstrip(":") for line in out.getvalue().splitlines() if line.startswith("   GAP "))
-        self.assertEqual(gaps, ["conn-managed-ack", "conn-managed-authority", "conn-managed-introspect",
-                                "conn-managed-realtime", "conn-thread-record"])
-        # Retired with the Station's peer-link pairing (2B-7): no caller is left, so neither is a GAP any more.
-        for retired in ("conn-pairing-create", "conn-pairing-show"):
+        self.assertEqual(gaps, ["conn-thread-record"])
+        # Retired with the Station's peer-link pairing (2B-7) and managed mode (2D-3): no caller is left, so
+        # none is a GAP any more.
+        for retired in ("conn-pairing-create", "conn-pairing-show", "conn-managed-ack", "conn-managed-authority",
+                        "conn-managed-introspect", "conn-managed-realtime"):
             self.assertNotIn(f"   GAP {retired}:", out.getvalue())
 
 

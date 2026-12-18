@@ -26,14 +26,15 @@ spec = importlib.util.spec_from_file_location("callers", HERE / "callers.py")
 callers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(callers)
 
-MANAGED = "conn/apps/server/crates/conn-server/src/managed/gateway.rs"
+ORBIT_LINK = "conn/apps/server/crates/conn-server/src/orbit_link.rs"
+THREAD_PUSH = "conn/apps/server/crates/conn-server/src/thread_push.rs"
 PUSH = "conn/apps/ios/Conn/PushRegistration.swift"
 TOOLBAR_PUSH = "conn/apps/gpui/crates/conn-web-toolbar/src/push.rs"
 STATION_SLEEP = "conn/apps/server/crates/conn-server/src/sleeper.rs"
 STATION_FIXTURE = "conn/apps/server/crates/conn-server/tests/fixtures/sleeper.rs"
 LOADING = "conn/apps/gpui/panels/tasks/src/lib/loading.ts"
 CONN_ORBIT_CLIENT = "conn/crates/conn-orbit/src/client.rs"
-RETIREMENT = {"owner": "Conn Server (managed targets)", "decision": "a reviewer's guess",
+RETIREMENT = {"owner": "Conn Server (Station retirements)", "decision": "a reviewer's guess",
               "reason": "a new call the Gateway does not serve, written down with a plausible owner"}
 
 
@@ -62,15 +63,9 @@ class Production(unittest.TestCase):
         gaps = sorted((c["client"], c["method"], callers.shape(c["path"]), c["status"],
                        c["source"].rsplit(":", 1)[0])
                       for c in self.calls if c["status"] in callers.GAP_STATUSES)
-        managed = "conn-server managed target"
         self.assertEqual(gaps, sorted([
-            (managed, "POST", "/api/v1/conn/managed/authority", "retirement-candidate", MANAGED),
-            (managed, "POST", "/api/v1/conn/managed/introspect", "retirement-candidate", MANAGED),
-            (managed, "POST", "/api/v1/conn/managed/ack", "retirement-candidate", MANAGED),
-            (managed, "POST", "/api/v1/conn/managed/realtime", "retirement-candidate", MANAGED),
-            (managed, "POST", "/api/v1/conn/managed/attention", "retirement-candidate", MANAGED),
             ("conn-server thread_push", "POST", "/api/v1/conn/environments/{}/threads",
-             "retirement-candidate", "conn/apps/server/crates/conn-server/src/thread_push.rs"),
+             "retirement-candidate", THREAD_PUSH),
             ("iPhone PushRegistration", "PUT", "/api/v1/conn/me/push-device", "deferred", PUSH),
             ("iPhone PushRegistration", "DELETE", "/api/v1/conn/me/push-device/{}", "deferred", PUSH),
             ("conn-orbit", "GET", "/api/v1/conn/panels", "test-only", "conn/crates/conn-orbit/src/panels.rs"),
@@ -141,16 +136,12 @@ class NewUnsupportedCalls(unittest.TestCase):
         self.assertEqual(problems(self.tmp), [])
 
     def test_a_helper_built_station_call_with_a_retirement_row(self):
-        # HttpsGateway::post joins its argument below /api/v1/conn/managed.
-        self.edit(MANAGED, '        self.post("/ack", body)\n',
-                  '        self.post("/ack", body)\n    }\n\n'
-                  '    fn sleep(&self) -> BoxFuture<\'static, Result<Value, GatewayError>> {\n'
-                  '        self.post("/sleep", json!({}))\n')
-        self.assert_production_site(MANAGED, "POST", "/api/v1/conn/managed/sleep")
-        self.gap_row("conn-server managed target", MANAGED, "relative", "POST",
-                     "/api/v1/conn/managed/sleep")
-        self.assert_rejected("conn-server managed target", "POST", "/api/v1/conn/managed/sleep",
-                             MANAGED)
+        # OrbitLink::list reads its argument with GET (callers.json `methods`).
+        self.edit(ORBIT_LINK, 'self.list("/api/v1/instances"))?;',
+                  'self.list("/api/v1/instances"), self.list("/api/v1/sleepers"))?;')
+        self.assert_production_site(ORBIT_LINK, "GET", "/api/v1/sleepers")
+        self.gap_row("conn-server orbit_link", ORBIT_LINK, "literal", "GET", "/api/v1/sleepers")
+        self.assert_rejected("conn-server orbit_link", "GET", "/api/v1/sleepers", ORBIT_LINK)
 
     def test_a_new_unknown_literal_in_a_new_station_file(self):
         self.add(STATION_SLEEP, 'pub async fn sleep(link: &Link, id: &str) {\n'
@@ -208,13 +199,12 @@ class NewUnsupportedCalls(unittest.TestCase):
         self.assert_rejected("Desktop web toolbar", "PUT", "/api/v1/conn/me/push-device", TOOLBAR_PUSH)
 
     def test_a_removed_caller_and_its_row_leave_a_stale_exception(self):
-        self.edit(MANAGED, '        self.post_with("/attention", body, Envelope::Any)\n',
-                  '        let _ = body;\n        Box::pin(async { Ok(Value::Null) })\n')
+        self.edit(THREAD_PUSH, '"{base}/api/v1/conn/environments/{}/threads",', '"{base}/{}",')
         self.rows(lambda rows: rows.remove(next(
-            r for r in rows if r["site"]["shape"] == "/api/v1/conn/managed/attention")))
+            r for r in rows if r["site"]["shape"] == "/api/v1/conn/environments/{}/threads")))
         found = problems(self.tmp)
-        self.assertTrue(any("stale" in p and "POST /api/v1/conn/managed/attention" in p
-                            and MANAGED in p for p in found), found)
+        self.assertTrue(any("stale" in p and "POST /api/v1/conn/environments/{environment}/threads" in p
+                            and THREAD_PUSH in p for p in found), found)
 
     def test_fixtures_and_other_services_are_not_hub_calls(self):
         self.add(STATION_FIXTURE, 'fn t() { let _ = ("POST", "/api/v1/instances/1/hibernate"); }\n')

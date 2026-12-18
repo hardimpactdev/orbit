@@ -30,7 +30,6 @@ use std::time::Duration;
 use conn_engine::{BoxFuture, SqliteEngine};
 use serde_json::json;
 
-use crate::attention::{SendError, backoff};
 use crate::orbit_link::DEFAULT_GATEWAY_URL;
 use crate::services::http_client::Method;
 
@@ -47,6 +46,25 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 const BATCH: usize = 32;
 /// How long the drain waits after the outbox itself failed to answer.
 const STORE_RETRY: Duration = Duration::from_secs(30);
+
+/// Why one send did not land.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SendError {
+    /// Try again later: a refusal that may pass, or no answer.
+    RetryLater(String),
+    /// The Gateway refused the row for good; it is dropped.
+    Rejected(String),
+}
+
+/// The wait after `attempts` failed sends: 1 s, 5 s, 30 s, then every 5 minutes.
+pub fn backoff(attempts: u32) -> Duration {
+    Duration::from_secs(match attempts {
+        0 | 1 => 1,
+        2 => 5,
+        3 => 30,
+        _ => 5 * 60,
+    })
+}
 
 /// A host thread the Gateway should hear of.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -899,3 +899,100 @@ async fn http_sender_posts_the_record_to_the_saved_gateway() {
         json!({"thread_id": "t1", "title": "Fix the build"})
     );
 }
+
+#[test]
+fn backoff_waits_one_five_thirty_seconds_then_five_minutes() {
+    let waits: Vec<u64> = (0..7).map(|n| backoff(n).as_secs()).collect();
+    assert_eq!(waits, [1, 1, 5, 30, 300, 300, 300]);
+}
+
+/// Every attention row, column by column as SQL text, in table then rowid order.
+fn raw_attention(dir: &TempDir) -> Vec<String> {
+    let conn = rusqlite::Connection::open(dir.0.join("engine.sqlite")).unwrap();
+    let mut rows = Vec::new();
+    for sql in [
+        "SELECT 'outbox|' || quote(id) || '|' || quote(event_id) || '|' || quote(type) || '|' ||
+           quote(kind) || '|' || quote(thread_id) || '|' || quote(request_id) || '|' ||
+           quote(occurred_at) || '|' || quote(thread_title) || '|' || quote(created_ms) || '|' ||
+           quote(next_attempt_ms) || '|' || quote(attempts) FROM attention_outbox ORDER BY id",
+        "SELECT 'sent|' || quote(thread_id) || '|' || quote(key) || '|' || quote(request_id) ||
+           '|' || quote(sent_ms) || '|' || quote(cleared) FROM attention_sent
+           ORDER BY thread_id, key",
+        "SELECT 'schema|' || name || '|' || COALESCE(sql, '') FROM sqlite_master
+           WHERE name LIKE 'attention_%' ORDER BY name",
+    ] {
+        let mut stmt = conn.prepare(sql).unwrap();
+        rows.extend(
+            stmt.query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+        );
+    }
+    rows
+}
+
+/// Plan 227, 2D-3: a store an older release left with unsent attention rows. Station starts
+/// on it twice, files, renames and runs a thread each time, and drains its outbound queue
+/// through a recording sender. Nothing is sent, no pass has work left (no retry loop), and the
+/// attention rows stay byte for byte.
+#[tokio::test(flavor = "current_thread")]
+async fn historical_attention_rows_send_nothing_across_restarts() {
+    let dir = TempDir::new();
+    let clock = Arc::new(ManualClock::at(T0));
+    // The first open makes the schema; the rows come from "an older release".
+    let engine = open(&dir, &clock);
+    engine.shutdown().await;
+    drop(engine);
+    {
+        let conn = rusqlite::Connection::open(dir.0.join("engine.sqlite")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO attention_outbox (event_id, type, kind, thread_id, request_id,
+               occurred_at, thread_title, created_ms, next_attempt_ms, attempts) VALUES
+             ('01JOLD00000000000000000001', 'attention', 'approval', 'old', 'q0',
+              '2026-11-01T00:00:00.000Z', 'Old title', 1, 0, 0),
+             ('01JOLD00000000000000000002', 'attention', 'turn_finished', 'old', NULL,
+              '2026-11-01T00:00:01.000Z', 'Old title', 2, 1795000000500, 3),
+             ('01JOLD00000000000000000003', 'attention_cleared', NULL, 'old', 'q0',
+              '2026-11-01T00:00:02.000Z', NULL, 3, 0, 0);
+             INSERT INTO attention_sent (thread_id, key, request_id, sent_ms, cleared) VALUES
+             ('old', 'approval:q0', 'q0', 1, 1);",
+        )
+        .unwrap();
+    }
+    let before = raw_attention(&dir);
+    assert_eq!(
+        before.iter().filter(|r| r.starts_with("outbox|")).count(),
+        3
+    );
+    assert_eq!(before.iter().filter(|r| r.starts_with("sent|")).count(), 1);
+
+    let sender = FakeSender::answering(vec![]);
+    for start in 0..2 {
+        let engine = open(&dir, &clock);
+        let id = format!("t{start}");
+        start_turn(&engine, &id, "Fix the build").await;
+        dispatch(
+            &engine,
+            json!({
+                "type": "thread.metadata.update", "commandId": format!("{id}:rename"),
+                "threadId": id, "title": "Speed up the build",
+            }),
+        )
+        .await;
+        clock.advance(Duration::from_secs(2 * 60 * 60));
+        let pass = drain_once(&engine, sender.as_ref(), &registered(true), "env-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            pass,
+            Pass::default(),
+            "start {start}: nothing due, nothing waits"
+        );
+        engine.shutdown().await;
+        drop(engine);
+        assert_eq!(raw_attention(&dir), before, "after start {start}");
+    }
+    assert!(sender.sent().is_empty(), "{:?}", sender.sent());
+    assert!(raw_outbox(&dir).is_empty());
+}

@@ -108,9 +108,6 @@ pub struct EngineConfig {
     /// workspace the original still owns. The server holds the effects they replay until
     /// `/mcp` listens ([`Self::hold_effects`]).
     pub recover_runs: bool,
-    /// Write attention events for iOS push to the outbox (`attention.rs`). Off by default:
-    /// with it off, nothing is written. The server's sender drains them.
-    pub attention: bool,
     /// Refresh titles on already-pending `thread_push_outbox` rows (`thread_push.rs`). Off by
     /// default: with it off, nothing is updated. Never inserts new rows.
     pub thread_push: bool,
@@ -195,7 +192,6 @@ impl EngineConfig {
             clock: Arc::new(crate::SystemClock),
             zone: jiff::tz::TimeZone::system(),
             recover_runs: true,
-            attention: false,
             thread_push: false,
             hold_effects: false,
             restart_policy: crate::RestartPolicy::default(),
@@ -319,8 +315,6 @@ pub(crate) struct Inner {
     store: Arc<Mutex<Store>>,
     /// Pooled read-only WAL connections so slow reads never block live streaming commits.
     readers: Arc<ReadPool>,
-    /// Raised after a commit wrote an attention event; `None` when they are off.
-    attention: Option<Arc<tokio::sync::Notify>>,
     /// Raised after a commit wrote a thread push row; `None` when they are off.
     thread_push: Option<Arc<tokio::sync::Notify>>,
     /// The latest committed sequence. Stream tasks wake on it and read from the store. Each
@@ -503,10 +497,6 @@ impl SqliteEngine {
             .take()
             .unwrap_or_else(|| std::mem::take(&mut config.providers).into());
         store.providers = providers.clone();
-        let attention = config
-            .attention
-            .then(|| Arc::new(tokio::sync::Notify::new()));
-        store.attention = attention.clone();
         let thread_push = config
             .thread_push
             .then(|| Arc::new(tokio::sync::Notify::new()));
@@ -668,7 +658,6 @@ impl SqliteEngine {
             inner: Arc::new(Inner {
                 store: Arc::new(Mutex::new(store)),
                 readers,
-                attention,
                 thread_push,
                 notify,
                 shell_notify,
@@ -867,12 +856,6 @@ impl SqliteEngine {
         self.inner.ensure_effect_worker();
     }
 
-    /// Raised after each commit that wrote an attention event; `None` when they are off
-    /// ([`EngineConfig::attention`]).
-    pub fn attention_signal(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.inner.attention.clone()
-    }
-
     /// Every live thread's stored worktree path, `(thread id, path)`, with the live projects:
     /// what worktree cleanup reads again before a removal, without parsing every shell.
     pub async fn worktree_bindings(&self) -> Result<(Vec<(String, String)>, Vec<Value>), String> {
@@ -949,50 +932,6 @@ impl SqliteEngine {
     /// Now, by the engine's clock, in milliseconds since the epoch.
     pub fn now_millis(&self) -> u64 {
         self.inner.clock.now_millis()
-    }
-
-    /// Up to `limit` attention events due at `now_ms`, oldest due first.
-    pub async fn attention_due(
-        &self,
-        now_ms: u64,
-        limit: usize,
-    ) -> Result<Vec<crate::AttentionOutboxRow>, String> {
-        self.inner
-            .read(move |store| crate::attention::due(store.raw(), now_ms, limit))
-            .await
-    }
-
-    /// When the next attention event is due, if one waits.
-    pub async fn attention_next_due(&self) -> Result<Option<u64>, String> {
-        self.inner
-            .read(|store| crate::attention::next_due(store.raw()))
-            .await
-    }
-
-    /// Removes an event the Gateway took.
-    pub async fn attention_delivered(&self, outbox_id: i64) -> Result<(), String> {
-        self.inner
-            .db(move |store| crate::attention::delivered(store.raw(), outbox_id))
-            .await
-    }
-
-    /// Holds an event until `at_ms`, after `attempts` failed sends.
-    pub async fn attention_retry(
-        &self,
-        outbox_id: i64,
-        attempts: u32,
-        at_ms: u64,
-    ) -> Result<(), String> {
-        self.inner
-            .db(move |store| crate::attention::retry(store.raw(), outbox_id, attempts, at_ms))
-            .await
-    }
-
-    /// Drops the events written before `before_ms`. Returns how many.
-    pub async fn attention_drop_older(&self, before_ms: u64) -> Result<usize, String> {
-        self.inner
-            .db(move |store| crate::attention::drop_older(store.raw(), before_ms))
-            .await
     }
 
     /// Raised after each commit that updated a preexisting thread push row; `None` when off

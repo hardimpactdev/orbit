@@ -88,7 +88,7 @@ pub mod turn_store;
 pub use conn_provider::tool_output;
 mod visibility;
 
-pub use attention::{AttentionOutboxRow, RELEASED_COMPLETION_GRACE_MS, shell_need};
+pub use attention::shell_need;
 pub use background_wait::{BackgroundWait, BackgroundWaitError};
 pub use clock::{Clock, ManualClock, SystemClock};
 pub use cold_pack::{

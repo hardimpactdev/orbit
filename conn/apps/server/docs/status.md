@@ -68,12 +68,7 @@ from both the catalog and tool search, and direct calls return a refusal. Attach
 thread on another server records its parent there and restricts its live credentials. Device
 instructions stay with the main thread. Provider-native children can still inherit a parent credential.
 
-Managed targets receive revocation notices only over Orbit NATS. When discovery omits
-`nats_url`, managed access stays closed and discovery retries after one second.
-The notice wire comes from the in-tree `orbit-target-notices` contract (`contracts/` at the
-monorepo root). The fail-closed pull client is `managed/revocations.rs`. The orbit-php
-`orbit-nats` git pin is retired. The legacy Gateway's exchange stays proven by the contract's
-fixtures and by the `managed::notices` stand-in tests.
+Managed access, with its NATS revocation notices, was removed in 2D-3 (next section).
 
 Scheduled shutdown cancels provider outcome waits and wakes an idle timer through a retained
 watch signal. Completion writes already under way drain before the application pool closes.
@@ -429,6 +424,50 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Managed mode and attention push removed (Phase 2D-3, 2026-12-18)
+
+Station has one supported way to tell Orbit a thread needs the user: the Station event
+stream (`orbit_events.rs`, `routes/orbit.rs`). Managed mode and attention push were removed.
+- `serve --managed-provision` is gone, and so is `conn-server/src/managed/` (managed ingress,
+  authority, introspection, ACKs, NATS revocation notices and its test TLS material). The
+  flag now fails as `unknown flag` and the usage no longer lists it.
+  `docs/managed-access.md` is deleted.
+- `conn-server/src/attention.rs` is gone: the drain worker, the managed sender, the native
+  sender stub and `CONN_ATTENTION_PUSH`. `SendError` and `backoff` moved into
+  `thread_push.rs`, which is unchanged otherwise until 2D-7.
+- The engine no longer writes or drains `attention_outbox`. `EngineConfig::attention`,
+  `attention_signal` and `attention_{due,next_due,delivered,retry,drop_older}` are gone.
+  `conn-engine/src/attention.rs` keeps `shell_need` (for `orbit_events`), `eligible` (for
+  thread pushes) and `ulid` (outbox and attempt ids). Retention no longer keeps a thread alive
+  for an `attention_outbox` row, and compaction still copies both attention tables verbatim.
+- The schema is unchanged. `CREATE TABLE IF NOT EXISTS attention_outbox` and `attention_sent`
+  still run at open, so a new store gets the same tables and an old store keeps its rows.
+  Nothing reads, sends, retries or deletes them.
+- `orbit_link` trusts the system CA bundle. No custom CA flag or file replaces the managed
+  lab CA (Nick, 17 Dec).
+- `async-nats` and `orbit-target-notices` left the server's dependencies and lockfile, and
+  `deny.toml` no longer allows the `nats.rs` git source.
+
+Proof (synthetic, no model):
+- `conn-engine` `attention::tests::historical_attention_rows_survive_restarts_unchanged`
+  writes four unsent `attention_outbox` rows (due, mid-retry, in grace, a clear) and two
+  `attention_sent` keys, then drives approvals, answers, turn ends, renames, visits, a
+  two-hour clock jump and two restarts. Rows, indexes and table SQL stay byte for byte
+  (`quote()` of every column).
+- `conn-server` `thread_push::tests::historical_attention_rows_send_nothing_across_restarts`
+  opens a real `SqliteEngine` twice on such a store, files a thread, renames it, runs a turn
+  and drains the title outbox each time with a recording sender. The sender records nothing,
+  and the rows stay the same.
+- `engine_tests::approvals_and_turn_ends_write_no_attention_rows`, the retained helper tests
+  (`attention::tests`: `shell_need`, the Monitor hold, `eligible`, `ulid`), and
+  `cli::tests::removed_managed_provision_flag_is_refused`.
+- `orbit_events::` tests pass unchanged.
+- Consumer check: `git grep` over the monorepo finds no caller of `--managed-provision`,
+  `managed_attention`, `CONN_MANAGED` or `CONN_ATTENTION_PUSH` outside the removed code.
+  The Gateway caller inventory (`contracts/gateway-inventory/`) and `conn-gateway-api`'s
+  `operations.txt` no longer list the managed routes as called.
+Installed checks stay in 2Z and 2Z-2.
+
 ## One provider admission check in the engine (Phase 2E-4, 2026-12-17)
 
 Station checks a command's model selection once, in `conn-engine`'s dispatch, before the
@@ -726,6 +765,9 @@ Nothing here was skipped without asking. RPC **203 of 251** after this step; `/m
 
 ## Attention events for iOS push (2026-11-22)
 
+**Removed in 2D-3 (2026-12-18).** The record below is history. The outbox writer, the sender
+and `CONN_ATTENTION_PUSH` are gone; the tables stay.
+
 The server side of nckrtl/conn#229, section 7 step 1: the server reports when a thread needs
 the user, and Orbit sends the push. Off unless `CONN_ATTENTION_PUSH=1`; with it off, nothing
 is written.
@@ -788,8 +830,8 @@ those exact bytes, the generation from the served copy matches `src/`, and an in
 edit fails both the drift gate and the shared `contracts/conn-me.json` decode
 (`contracts/check-gateway-api.sh`). Of the 46 operations of release 2214, 16 are generated and 30
 are `unsupported` (`CONTRACT.md`). **Not yet:** still no client uses the crate. Orbit's document
-does not serve the routes `managed/gateway.rs` and `orbit_link.rs` (pairings) call, so those two
-cannot move to it; that is the gap to close first. `tools/check.sh`'s `--check` step needs the
+did not serve the routes `managed/gateway.rs` and `orbit_link.rs` (pairings) called, so those two
+could not move to it. Both callers are gone now (pairings in 2B-7, managed mode in 2D-3). `tools/check.sh`'s `--check` step needs the
 monorepo's `docs/openapi.json`.
 
 Hosted CI runs `CI=true contracts/check-gateway-api.sh --no-negative` (`conn-checks.yml`); the
@@ -802,7 +844,7 @@ still answers 404 (`CONTRACT.md`).
 `crates/conn-gateway-api` (#227): types and one value per operation, generated from Orbit's
 OpenAPI document (pinned from Orbit `7eeccf8`, `docs-site` branch). The `gateway-api --check`
 step fails a stale generation. **Not yet:** no client uses it; the Conn Server's
-`managed/gateway.rs` moves first, then `orbit_link.rs`, then `conn-orbit`. `--fetch` waits for
+`managed/gateway.rs` was to move first (removed in 2D-3), then `orbit_link.rs`, then `conn-orbit`. `--fetch` waits for
 Orbit group 6200's `GET /api/v1/openapi.json`, which also types the untyped objects.
 
 ## T3 state import (2026-11-21)
@@ -1715,6 +1757,8 @@ change; the contract keeps their definitions.
   install. `provider-auth-diff.mjs` compares sign-in only.
 
 ## Managed access, target side (item 4)
+
+**Removed in 2D-3 (2026-12-18).** The record below is history.
 
 `serve --managed-provision <file>` serves Orbit callers on a separate managed ingress and
 enforces Orbit's "Managed grant revocation" contract: Gateway introspection bound to the

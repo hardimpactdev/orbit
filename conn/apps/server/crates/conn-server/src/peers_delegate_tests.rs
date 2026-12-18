@@ -739,7 +739,7 @@ impl ScriptedGateway {
     fn orbit(&self) -> OrbitAccess {
         OrbitAccess {
             gateway: crate::orbit_link::Gateway::new(
-                crate::orbit_link::held_transport(&self.url, None).unwrap(),
+                crate::orbit_link::held_transport(&self.url).unwrap(),
             ),
             configured: true,
         }

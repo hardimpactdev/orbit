@@ -739,28 +739,12 @@ impl Tx<'_> {
                 }
                 limited_thread_changed |=
                     row["status"] == "failed" && row["lastErrorClass"] == "usage_limit";
-                if self.attention.is_some() || self.thread_push.is_some() {
+                if self.thread_push.is_some() {
                     let before: Option<Value> = previous
                         .as_deref()
                         .and_then(|p| serde_json::from_str(p).ok());
-                    if self.attention.is_some() {
-                        self.attention_written |= crate::attention::record(
-                            &self.tx,
-                            &thread_id,
-                            before.as_ref(),
-                            &row,
-                            self.now_ms,
-                            &self.now,
-                        )?;
-                    }
-                    if self.thread_push.is_some() {
-                        self.thread_push_written |= crate::thread_push::record(
-                            &self.tx,
-                            &thread_id,
-                            before.as_ref(),
-                            &row,
-                        )?;
-                    }
+                    self.thread_push_written |=
+                        crate::thread_push::record(&self.tx, &thread_id, before.as_ref(), &row)?;
                 }
                 self.tx
                     .execute(
@@ -856,11 +840,6 @@ impl Tx<'_> {
             });
         }
         self.thread_wakes.raise(&self.appended, high);
-        if self.attention_written
-            && let Some(attention) = &self.attention
-        {
-            attention.notify_one();
-        }
         if self.thread_push_written
             && let Some(thread_push) = &self.thread_push
         {
