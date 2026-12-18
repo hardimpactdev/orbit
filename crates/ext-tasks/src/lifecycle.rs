@@ -395,7 +395,9 @@ pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
             match check_startable(host, &row).await {
                 Ok(()) => queue_start(task).await?,
                 Err(refusal) if refusal.status < 500 => {
-                    store::release_reservation(task).await?;
+                    if let Some(binding) = store::task_instance(task).await? {
+                        release_refused(host, task, row.project_id, &binding.name).await?;
+                    }
                     store::flag(
                         task,
                         AttentionReason::StartFailed,
@@ -946,9 +948,8 @@ async fn provision(
     if runner.is_none()
         && trigger != Trigger::LinuxDrain
         && store::has_other_linux_queued_starts(id).await?
-        // A copy core already made under the reserved name (a restart cut its start off) holds its slot: the clone
-        // below replays it instead of queueing behind waiters it would block.
-        && host.restricted_instance(project, &name).await?.is_none()
+        // A copy a cut-off start already made holds its slot: the clone below replays it instead of queueing.
+        && !holds_slot(&**host, project, &name).await?
     {
         let stored = start.stored_text();
         let message = binding
@@ -1048,8 +1049,11 @@ async fn provision(
             }));
         }
         Err(refusal) => {
-            if let Some(runner) = &runner {
-                release_refused(host, id, project, &name, &runner.node).await?;
+            if let Some(runner) = &runner
+                && release_refused(&**host, id, project, &name).await?
+            {
+                // The reservation held the slot: the host's queue can use it now.
+                queue::wake(host, &runner.node).await;
             }
             return Err(refusal);
         }
@@ -1086,6 +1090,17 @@ async fn provision(
     .await?;
     crate::relay::changed(&**host).await;
     Ok(Provisioned::Instance(instance))
+}
+
+/// Whether the task's restricted copy exists, awake and `creating` or `active`, so it holds a Linux task slot.
+async fn holds_slot(host: &dyn Host, project: i64, name: &str) -> HostResult<bool> {
+    let Some(id) = host.restricted_instance(project, name).await? else {
+        return Ok(false);
+    };
+    Ok(host
+        .instance(id)
+        .await?
+        .is_some_and(|i| matches!(i.status.as_str(), "creating" | "active") && i.power == "awake"))
 }
 
 /// The private preview of an interactive Linux task's copy: only once the copy is active and its own private Route
@@ -1219,16 +1234,10 @@ async fn clone_failed(
 
 /// A macOS runner start that core refused at once (an unknown, offline or non-macOS node, no free Conn port, an invalid
 /// template) made no Instance, so its reserved name goes with the request and the task is configurable again. A name
-/// whose Instance an earlier attempt made stays for the retry or the cancel.
-async fn release_refused(
-    host: &Arc<dyn Host>,
-    id: i64,
-    project: i64,
-    name: &str,
-    node: &str,
-) -> HostResult<()> {
+/// whose Instance an earlier attempt made stays for the retry or the cancel. Answers whether no Instance exists.
+async fn release_refused(host: &dyn Host, id: i64, project: i64, name: &str) -> HostResult<bool> {
     if host.restricted_instance(project, name).await?.is_some() {
-        return Ok(());
+        return Ok(false);
     }
     tasks::transaction(async {
         if store::release_reservation(id).await? {
@@ -1237,9 +1246,7 @@ async fn release_refused(
         Ok(())
     })
     .await?;
-    // The reservation held the slot: the host's queue can use it now.
-    queue::wake(host, node).await;
-    Ok(())
+    Ok(true)
 }
 
 /// A start that went through clears an earlier resumed start's failure.
