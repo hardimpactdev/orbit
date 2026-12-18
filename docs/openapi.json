@@ -7403,7 +7403,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.node_role_missing`, `database.node_offline`, `database.server_slug_conflict`, `database.server_port_in_use`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.node_role_missing`, `database.node_offline`, `database.server_slug_conflict`, `database.server_port_in_use`, `operation.target_busy`, also while a `database` role relocation moves the servers of the node, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -7639,7 +7639,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`database.same_node`, `database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.server_port_in_use`, `instance.lifecycle_busy`, `operation.target_busy`, or `operation.idempotency_conflict`).",
+            "description": "Conflict (`database.same_node`, `database.server_inactive`, `database.node_role_missing`, `database.node_offline`, `database.server_port_in_use`, `instance.lifecycle_busy`, `operation.target_busy`, also while a `database` role relocation moves the servers of the source or destination node, or `operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -14252,7 +14252,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Moves `websocket`, `ingress` or `app-dev` to `{node}`. Hub (`gateway`) stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation. `app-dev` moves every development Instance the source owns, and no production Instance. It refuses before anything changes when an Instance cannot move. The destination takes `app-dev` before any Instance moves. Then the Instances move one at a time, feature copies first and each default after its copies. A default moves only with all of its copies. When an Instance fails to move, its own move is undone if the failure came before that Instance switched over. Otherwise its move goes forward. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every moved Instance. A new request for the same source and destination continues that relocation: it moves the remaining Instances and retires the source, without adding the role again. While an `app-dev` relocation runs, a new development Instance, task copy or incoming Instance transfer on either node is refused with `409 operation.target_busy`.",
+        "description": "Moves `websocket`, `ingress`, `app-dev` or `database` to `{node}`. Hub (`gateway`) stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation. `app-dev` moves every development Instance the source owns, and no production Instance. It refuses before anything changes when an Instance cannot move. The destination takes `app-dev` before any Instance moves. Then the Instances move one at a time, feature copies first and each default after its copies. A default moves only with all of its copies. When an Instance fails to move, its own move is undone if the failure came before that Instance switched over. Otherwise its move goes forward. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every moved Instance. A new request for the same source and destination continues that relocation: it moves the remaining Instances and retires the source, without adding the role again. While an `app-dev` relocation runs, a new development Instance, task copy or incoming Instance transfer on either node is refused with `409 operation.target_busy`. `database` moves every database server the source runs, PostgreSQL, MySQL and Valkey alike, one at a time in slug order, each like `database:server:transfer`, then retires the source. A source with no server hands over only the role. It refuses before anything changes when a server is not active (`database.server_inactive`), another Operation holds a server (`operation.target_busy`), a node is offline (`database.node_offline`), the destination has no private IPv4 address (`validation.failed`) or already publishes a server's port (`database.server_port_in_use`), or an attached Instance runs an Operation (`instance.lifecycle_busy`). The destination takes `database` before any server moves. A server that fails before its ownership switch runs on the source again; one that fails after it stays on the destination and never goes back. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_server_ids`, `remaining_server_ids`, `failed_server_id`, `failed_server`, `failed_code` (such as `database.server_transfer_incomplete` or `database.server_transfer_cleanup_failed`), `failed_error` and, for a server that switched, `switched`. A new request for the same source and destination continues: it finishes a switched server without exporting it again, moves the remaining servers and retires the source, without adding the role again. While a `database` relocation runs, a new database server or an independent `database:server:transfer` into or out of either node is refused with `409 operation.target_busy`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -14266,7 +14266,8 @@
               "enum": [
                 "websocket",
                 "ingress",
-                "app-dev"
+                "app-dev",
+                "database"
               ]
             }
           },
@@ -14316,7 +14317,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`{node}` already has the role (`role.exists`) and the request does not continue an `app-dev` relocation that failed after the destination took the role, another Operation holds either node or changes the Routes, attachments or Instances involved, an `app-dev` relocation already runs on either node, or an awake task copy runs a task's work (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`). For `app-dev`: a default has a copy on a third node (`instance.default_has_copies`), an Instance has a nested-fleet inner volume (`instance.nested_fleet_transfer_unsupported`), an Instance seeds an enabled replica (`instance.transfer_replica_active`), an Instance is not active (`instance.lifecycle_conflict`), the destination is not opted in to host Linux task Instances for a sleeping task copy (`instance.no_eligible_task_node`), stored environment configuration is missing (`env.configuration_missing`), or an attached WebSocket app has no active listener (`websocket.runtime_unavailable`).",
+            "description": "`{node}` already has the role (`role.exists`) and the request does not continue an `app-dev` or `database` relocation that failed after the destination took the role, another Operation holds either node or changes the Routes, attachments, Instances or database servers involved, an `app-dev` relocation already runs on either node, or an awake task copy runs a task's work (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`). For `app-dev`: a default has a copy on a third node (`instance.default_has_copies`), an Instance has a nested-fleet inner volume (`instance.nested_fleet_transfer_unsupported`), an Instance seeds an enabled replica (`instance.transfer_replica_active`), an Instance is not active (`instance.lifecycle_conflict`), the destination is not opted in to host Linux task Instances for a sleeping task copy (`instance.no_eligible_task_node`), stored environment configuration is missing (`env.configuration_missing`), or an attached WebSocket app has no active listener (`websocket.runtime_unavailable`). For `database`: a server on the source is not active (`database.server_inactive`), a node is offline (`database.node_offline`), the destination already publishes a server's port (`database.server_port_in_use`), or an Instance attached to a server runs an Operation (`instance.lifecycle_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -14336,7 +14337,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including Hub (`gateway`) and the protected `vpn` and `nats` roles even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, or an ineligible ingress Route or destination), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
+            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including Hub (`gateway`) and the protected `vpn` and `nats` roles even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, an ineligible ingress Route or destination, or a `database` destination without a private IPv4 address), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
