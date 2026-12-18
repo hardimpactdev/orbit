@@ -546,14 +546,13 @@ async fn wake_and_resume(
             }
             Err(error) => {
                 // A failed publication keeps its flag, so the next wake or start still retries it.
-                let (reason, retry) =
-                    if workflow::publication_retry(&tasks::find(task).await?).await? {
-                        (AttentionReason::PublishFailed, "task:wake to retry it")
-                    } else {
-                        (AttentionReason::WakeFailed, "task:start to retry")
-                    };
+                let reason = if workflow::publication_retry(&tasks::find(task).await?).await? {
+                    AttentionReason::PublishFailed
+                } else {
+                    AttentionReason::WakeFailed
+                };
                 let message = format!(
-                    "The task instance could not be woken: {} Use {retry}.",
+                    "The task instance could not be woken: {} Use task:start to retry.",
                     error.message.trim_end()
                 );
                 store::flag(task, reason, Some(&message), Utc::now()).await?;

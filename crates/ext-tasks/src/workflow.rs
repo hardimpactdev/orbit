@@ -1256,6 +1256,10 @@ pub(crate) async fn start(
     // A sleeping task instance is woken first, also when no step is left: a ready one clears `wake_failed`. While it
     // wakes, the start returns and the wake resumes the step.
     if !wake::ready(&**host, task).await? {
+        // A publication retry fails while its wake runs, as `task:complete` does; the wake's end publishes.
+        if publication_retry(&tasks::find(task).await?).await? {
+            return Err(wake::waking());
+        }
         return Ok(());
     }
     resume(host, task).await
@@ -2976,7 +2980,7 @@ async fn recovery(task: i64, workflow: &Workflow, group: &Row) -> HostResult<Rec
                 if workflow.merge_round.is_some() {
                     PUBLISH_CONFLICT_RETRY
                 } else {
-                    "Task publication did not finish. Use task:wake to retry it."
+                    "Task publication did not finish. Use task:start to retry it."
                 },
             )
         }
