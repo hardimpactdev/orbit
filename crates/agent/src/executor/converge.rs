@@ -69,10 +69,14 @@ struct Params {
     /// The public Fleet Root CA to install in the host trust store.
     #[serde(default)]
     fleet_root_ca: Option<String>,
+    /// The broker config the Hub sends with a converge that includes the `nats` role ([`role::parse_broker`]).
+    #[serde(default)]
+    nats: Option<Value>,
 }
 
 /// Params `{"roles": [...], "full": bool, "settings"?: {...}, "database_servers"?: [{slug, driver, port, status}],
-/// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM}`.
+/// "instances"?: [{id, address}], "pki"?: {root, intermediate, key}, "runtimes"?: {php, bun}, "fleet_root_ca"?: PEM,
+/// "nats"?: broker config}`.
 pub fn converge(ctx: &Context, params: &Value) -> Result<Value, String> {
     converge_with_post_app_dev(
         ctx,
@@ -155,6 +159,10 @@ fn converge_with_hooks(
             .validate()
             .map_err(|e| format!("invalid station: {e}"))?;
     }
+    let broker = match &p.nats {
+        Some(nats) => role::parse_broker(&json!({ "nats": nats }))?,
+        None => None,
+    };
     let fleet_root_ca = p
         .fleet_root_ca
         .as_deref()
@@ -169,6 +177,7 @@ fn converge_with_hooks(
     let s = role::resolve_settings(&ctx.roles, p.settings)?
         .with_runtimes(p.runtimes)?
         .with_pki(p.pki)?
+        .with_broker(broker)?
         .effective();
     // Stage any incoming StationPin in memory only; `<state>/station.json` is written only after
     // `app-dev` successfully installs, verifies, and flips `conn-server/current`.
