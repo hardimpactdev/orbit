@@ -459,7 +459,9 @@ pub(crate) fn instruction(round: &MergeRound) -> String {
             "GitHub confirmed a merge conflict between the published head {head} and {branch}. ",
             "The node fetched {branch} at {base} into this checkout. Merge that exact commit into the task branch, ",
             "keeping the published head {head} as a parent and every completed subtask's work. Resolve the conflicts, ",
-            "run the relevant checks, commit the merge, and write a delivery receipt for the new commit."
+            "run the relevant checks, commit the merge, and write a delivery receipt for the new commit. ",
+            "When only generated files or recorded digests conflicted and no source file changed, regenerate them and ",
+            "run the checks that cover them instead of the full test suite."
         ),
         head = round.head.as_str(),
         base = round.base.as_str(),
@@ -583,7 +585,7 @@ async fn settled(host: &dyn Host, lock: HostLock, output: Output) -> HostResult<
 }
 
 /// Sends a saved round's undelivered implementer turn again, with the same prompt and client request ID, after the
-/// task and its pull request are checked again.
+/// task and its pull request are checked again. A round whose base was never fetched is first re-pinned to the live tip.
 async fn resume(
     host: Arc<dyn Host>,
     lock: HostLock,
@@ -602,6 +604,13 @@ async fn resume(
     if live.head != record.round.head || live.base_branch != record.round.base_branch {
         return Err(moved(&live));
     }
+    // A round whose base never reached the checkout moves to the live tip instead of fetching a base that is gone.
+    let (record, request_id) =
+        if live.base_tip != record.round.base && !prepared(task.id, &record.round).await? {
+            repin(task.id, record, live.base_tip).await?
+        } else {
+            (record, request_id)
+        };
     let answer = workflow::start_merge_round(&host, task.id, record.round.clone()).await?;
     match answer {
         Ok(_) => {
@@ -616,6 +625,37 @@ async fn resume(
             ),
         )),
     }
+}
+
+/// Moves an unprepared round to `base` in one transaction under the task lock: its row, the workflow's round, and its
+/// pending turn's prompt under a fresh client request ID, as Conn never saw the turn. The row stays the task's one round
+/// for the head, and `turn_failed` stays until the turn is accepted.
+async fn repin(task: i64, record: Record, base: Commit) -> HostResult<(Record, Uuid)> {
+    let request_id = Uuid::now_v7();
+    let round = tasks::transaction(async {
+        // A round already recorded for the new base, or a row that is no longer unprepared, is not moved.
+        let moved = store::sql(
+            "UPDATE OR IGNORE task_conflict_rounds SET base = ?4, request_id = ?5
+             WHERE task_id = ?1 AND head = ?2 AND base = ?3 AND prepared = 0 AND completed_at IS NULL",
+        )?
+        .bind(task)
+        .bind(record.round.head.as_str())
+        .bind(record.round.base.as_str())
+        .bind(base.as_str())
+        .bind(request_id.to_string())
+        .statement()
+        .await
+        .map_err(database_error)?;
+        if moved.rows_affected() != 1 {
+            return Err(refuse(
+                "tasks.merge_round_unavailable",
+                "This head and base already had a conflict round.",
+            ));
+        }
+        workflow::repin_merge_round(task, base, request_id).await
+    })
+    .await?;
+    Ok((Record { round, ..record }, request_id))
 }
 
 /// Retries only the publication of a round's approved commit, after reading the branch. The implementer and reviewer

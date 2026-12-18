@@ -82,13 +82,37 @@ pub fn render(input: &Input) -> String {
     out
 }
 
+/// Keeps IPv4 forwarding on: persisted, then live. Answers whether anything changed.
+pub(super) fn ensure_forwarding(host: &Host) -> Result<bool, String> {
+    let forwarding = forwarding_file(host);
+    fs::create_dir_all(&host.sysctl).map_err(|_| "vpn.forwarding_failed")?;
+    let mut changed = host
+        .publish(&forwarding, FORWARDING, 0o644)
+        .map_err(|_| "vpn.forwarding_failed")?;
+    if host
+        .read("sysctl", &["-n", "net.ipv4.ip_forward"])
+        .as_deref()
+        != Some("1")
+    {
+        if !host.succeeds("sysctl", &["-w", "net.ipv4.ip_forward=1"]) {
+            return Err("vpn.forwarding_failed".into());
+        }
+        changed = true;
+    }
+    Ok(changed)
+}
+
 /// The sysctl file that keeps forwarding on across a reboot.
-fn forwarding_file(host: &Host) -> std::path::PathBuf {
+pub(super) fn forwarding_file(host: &Host) -> std::path::PathBuf {
     host.sysctl
         .join(format!("90-{}-wireguard-forwarding.conf", host.interface))
 }
 
 const FORWARDING: &[u8] = b"net.ipv4.ip_forward=1\n";
+
+/// The refusal of anything that would bring a fenced former hub back.
+pub(super) const FENCED: &str =
+    "vpn.hub_fenced: this node's hub was fenced by a relocation and is never brought back";
 
 /// The interface the hub input wants.
 fn desired(input: &Input) -> Desired {
@@ -132,27 +156,15 @@ pub fn converge(
     listener_ready: impl FnOnce() -> Result<(), String>,
 ) -> Result<Value, String> {
     input.validate()?;
+    if host.fence().exists() {
+        return Err(FENCED.into());
+    }
     let (private_key, public_key, key_created) = host::ensure_key(host).map_err(String::from)?;
     if input.peers.iter().any(|p| p.public_key == public_key) {
         return Err("vpn.input_invalid: a peer has the hub's own key".into());
     }
 
-    // Forwarding: persisted, then live.
-    let forwarding = forwarding_file(host);
-    fs::create_dir_all(&host.sysctl).map_err(|_| "vpn.forwarding_failed")?;
-    let mut forwarding_changed = host
-        .publish(&forwarding, FORWARDING, 0o644)
-        .map_err(|_| "vpn.forwarding_failed")?;
-    if host
-        .read("sysctl", &["-n", "net.ipv4.ip_forward"])
-        .as_deref()
-        != Some("1")
-    {
-        if !host.succeeds("sysctl", &["-w", "net.ipv4.ip_forward=1"]) {
-            return Err("vpn.forwarding_failed".into());
-        }
-        forwarding_changed = true;
-    }
+    let forwarding_changed = ensure_forwarding(host)?;
 
     // The persisted file, with the previous one kept until the live interface follows it.
     let config = host.config();
@@ -246,7 +258,8 @@ fn restore(host: &Host, previous: Option<&[u8]>) {
 }
 
 /// Stops and disables the hub, deletes its interface and its files; the key goes only with `purge`. Answers whether a
-/// hub file was there.
+/// hub file was there. The fence marker stays: [`super::retire_hub`] keeps it, and only the `vpn` role leaving the node
+/// ([`super::remove_hub`]) clears it.
 pub fn remove(host: &Host, purge: bool) -> bool {
     let had = host.config().exists();
     unit::remove(host);

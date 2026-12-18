@@ -204,6 +204,19 @@ pub async fn list_servers_on_node(node: &str) -> Result<Vec<Server>> {
         .collect()
 }
 
+/// Every database server recorded on `node`, `removing` and inactive ones included, ordered by slug. Only a `database`
+/// role relocation's admission reads it, so it refuses a source with a server that cannot move; `node:converge` reads
+/// [`list_servers_on_node`].
+pub async fn list_all_servers_on_node(node: &str) -> Result<Vec<Server>> {
+    sql("SELECT id, slug, driver, node, tag, port, status, address, bridge_address, created_at, updated_at, lan_address FROM database_servers WHERE node = ?1 ORDER BY slug")?
+        .bind(node)
+        .select()
+        .await?
+        .iter()
+        .map(server_row)
+        .collect()
+}
+
 /// The server's admin password: `password` the first time, the stored one on a retry, so a rerun logs in to the data
 /// the first start made.
 pub async fn root_password(id: i64, password: &str) -> Result<Encrypted<String>> {

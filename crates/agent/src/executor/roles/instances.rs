@@ -28,7 +28,7 @@ use serde_json::{Value, json};
 
 use super::instance_image::{self, Definition, GuestStep, Pace};
 use super::{Settings, Step, access, egress, fetch, pins, runner, runtime};
-use crate::executor::schedules::reporter;
+use crate::executor::{instance_lock, schedules::reporter};
 use runtime::Flavor;
 
 pub(crate) mod pkg_cache;
@@ -2229,7 +2229,7 @@ pub fn converge(
             orbit_incus::profile_ensure(&nested_profile(host, nested, &proxy)).map_err(incus)?;
     }
     let (existing, mut problems) =
-        converge_existing_instances(host, &proxy, dev_pkg_cache, dev_addresses, false)?;
+        converge_existing_instances(&local, host, &proxy, dev_pkg_cache, dev_addresses, false)?;
     if existing {
         changes += 1;
     }
@@ -2238,7 +2238,7 @@ pub fn converge(
         let mut nested_host = host.clone();
         nested_host.project.clone_from(nested);
         let (existing, more) =
-            converge_existing_instances(&nested_host, &proxy, false, dev_addresses, true)?;
+            converge_existing_instances(&local, &nested_host, &proxy, false, dev_addresses, true)?;
         if existing {
             changes += 1;
         }
@@ -2256,15 +2256,53 @@ fn nested_profile(host: &Host, nested: &str, proxy: &str) -> ProfileRequest {
     profile(&nested_host, Some(proxy), false)
 }
 
-/// Converges existing containers in `host.project`:
-/// 1. Ensures the no-DNS netplan/resolved files and `systemd-networkd-wait-online.service` mask
-///    are in place (reloading systemd and restarting `systemd-resolved` if active on running
-///    containers when changed).
-/// 2. With `dev_addresses`, pins each running development container's address on its NIC
-///    ([`pin_running_addresses`]). A container it leaves unpinned does not fail the converge: it is
-///    answered as a problem, next to whether anything changed, and recorded as drift
-///    ([`record_address_problems`]).
+/// One project's maintenance in one run. A busy container stays off limits for the
+/// remaining passes even if its order finishes between them.
+#[derive(Default)]
+pub(crate) struct Maintenance {
+    development: bool,
+    pub busy: BTreeMap<String, String>,
+    // Keep an earlier deferral if this run could not complete eligible work.
+    pub skipped: BTreeSet<String>,
+}
+
+impl Maintenance {
+    pub fn development() -> Self {
+        Self {
+            development: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn hold(&mut self, project: &str, name: &str, id: u64) -> Option<instance_lock::Guard> {
+        if !self.development {
+            return Some(instance_lock::hold_preserving_activity(id));
+        }
+        if self.busy.contains_key(name) {
+            return None;
+        }
+        let guard = instance_lock::try_hold_preserving_activity(id);
+        if guard.is_none() {
+            self.busy.insert(
+                name.into(),
+                format!("{project}/{name}: instance.busy: maintenance deferred"),
+            );
+        }
+        guard
+    }
+
+    pub fn record(&self, root: &Path, project: &str) -> Result<(), String> {
+        if self.development {
+            record_problems(root, project, &self.busy, &self.skipped)?;
+        }
+        Ok(())
+    }
+}
+
+/// Maintain this project's existing containers. A busy development Instance or
+/// a NIC we could not pin is a nonfatal problem and persists as app-dev drift.
 fn converge_existing_instances(
+    local: &Local,
     host: &Host,
     proxy: &str,
     dev_pkg_cache: bool,
@@ -2272,8 +2310,7 @@ fn converge_existing_instances(
     is_nested: bool,
 ) -> Result<(bool, Vec<String>), String> {
     let incus_err = |f: orbit_incus::Failure| format!("{}: {}", f.code, f.detail);
-    let local = orbit_incus::Local::default();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let list_path = format!("/1.0/instances?project={}&recursion=1", host.project);
     let list = local
         .query::<Value>(&list_path, deadline)
@@ -2281,16 +2318,31 @@ fn converge_existing_instances(
     let Some(items) = list.as_array() else {
         return Ok((false, Vec::new()));
     };
+    let mut maintenance = Maintenance {
+        development: host.isolated,
+        ..Maintenance::default()
+    };
     let mut problems = Vec::new();
-    let no_dns =
-        converge_existing_instances_no_dns(items, &host.project, is_nested, |name, running| {
+    let no_dns = converge_existing_containers(
+        &mut maintenance,
+        items,
+        &host.project,
+        "no-dns/wait-online",
+        is_nested,
+        |name, running| {
             converge_container_no_dns(&host.egress.prefix, &host.project, name, running)
-        });
-    let vp_homes =
-        converge_existing_containers(items, &host.project, "Vite+ home", is_nested, |name, _| {
-            converge_vp_home(&host.egress.prefix, &host.project, name)
-        });
+        },
+    );
+    let vp_homes = converge_existing_containers(
+        &mut maintenance,
+        items,
+        &host.project,
+        "Vite+ home",
+        is_nested,
+        |name, _| converge_vp_home(&host.egress.prefix, &host.project, name),
+    );
     let runtime_env = if host.isolated {
+        let mut prepare_cache = dev_pkg_cache;
         let runtimes: BTreeMap<&str, Runtime> = items
             .iter()
             .filter_map(|item| {
@@ -2309,11 +2361,17 @@ fn converge_existing_instances(
             })
             .collect();
         converge_existing_containers(
+            &mut maintenance,
             items,
             &host.project,
             "runtime environment",
             is_nested,
             |name, running| {
+                // Use the first available running guest under the same guard and live check.
+                if prepare_cache && running && container_instance(name).is_some() {
+                    prepare_pkg_cache(&host.project, name);
+                    prepare_cache = false;
+                }
                 let rt = runtimes.get(name).cloned().unwrap_or(Runtime::Legacy);
                 let changed =
                     converge_container_runtime_env(host, &rt, proxy, dev_pkg_cache, name, running)?;
@@ -2329,23 +2387,28 @@ fn converge_existing_instances(
     } else {
         Ok((false, Vec::new()))
     };
-    if dev_pkg_cache
-        && let Some(running) = items.iter().find_map(|item| {
-            (item.get("status").and_then(Value::as_str) == Some("Running"))
-                .then(|| item.get("name").and_then(Value::as_str))
-                .flatten()
-        })
-    {
-        prepare_pkg_cache(&host.project, running);
-    }
     // Every running or frozen container got the read-only runtime folder from the profile.
     let mount_problems = runtime_mount_problems(items, &host.project, &host.runtime, |name| {
-        container_mountinfo(&local, &host.project, name)
+        if host.isolated && name.ends_with("-build") {
+            return Ok(None);
+        }
+        let _guard = if host.isolated
+            && let Some(id) = container_instance(name)
+        {
+            let Some(guard) = maintenance.hold(&host.project, name, id) else {
+                return Ok(None);
+            };
+            Some(guard)
+        } else {
+            None
+        };
+        container_mountinfo(local, &host.project, name)
     });
     for problem in &mount_problems {
         tracing::warn!(%problem, "container without the runtime folder");
     }
     let reporters = converge_existing_containers(
+        &mut maintenance,
         items,
         &host.project,
         "Schedule run reporter",
@@ -2357,55 +2420,58 @@ fn converge_existing_instances(
             crate::executor::schedules::converge_reporter(&host.egress.prefix, &host.project, name)
         },
     );
-    let (no_dns_changed, no_dns_problems) = no_dns?;
-    let (vp_homes_changed, vp_homes_problems) = vp_homes?;
-    let (runtime_env_changed, runtime_env_problems) = runtime_env?;
-    let (reporters_changed, reporters_problems) = reporters?;
-    problems.extend(no_dns_problems);
-    problems.extend(vp_homes_problems);
-    problems.extend(runtime_env_problems);
-    problems.extend(reporters_problems);
-    let changed = no_dns_changed | vp_homes_changed | runtime_env_changed | reporters_changed;
-    let Some(recorded) = dev_addresses else {
-        problems.extend(mount_problems);
-        return Ok((changed, problems));
-    };
-    use crate::executor::instance::incus;
-    let pins = pin_running_addresses(
-        items,
+    let mut changed = false;
+    for pass in [no_dns, vp_homes, runtime_env, reporters] {
+        let (updated, issues) = pass?;
+        changed |= updated;
+        problems.extend(issues);
+    }
+    if let Some(recorded) = dev_addresses {
+        use crate::executor::instance::incus;
+        let pins = pin_running_addresses(
+            &mut maintenance,
+            items,
+            &host.project,
+            recorded,
+            |name| incus::address(&host.project, name),
+            |name, ip| incus::pin_address(None, &host.project, name, ip),
+        );
+        record_address_problems(&host.address_problems, &host.project, &pins)?;
+        let (credentials_changed, credentials_problems) = converge_existing_containers(
+            &mut maintenance,
+            items,
+            &host.project,
+            "GitHub credentials",
+            is_nested,
+            |name, running| {
+                let Some(id) = name
+                    .strip_prefix("instance-")
+                    .and_then(|id| id.parse().ok())
+                else {
+                    return Ok(false);
+                };
+                if name != crate::executor::instance::container_name(id) {
+                    return Ok(false);
+                }
+                crate::executor::instance::github::converge_existing(
+                    &host.egress.prefix,
+                    &host.project,
+                    name,
+                    running,
+                )
+            },
+        )?;
+        problems.extend(credentials_problems);
+        problems.extend(pins.problems.into_values());
+        changed |= credentials_changed || pins.pinned;
+    }
+    maintenance.record(
+        &super::deferred_maintenance(&host.address_problems),
         &host.project,
-        recorded,
-        |name| incus::address(&host.project, name),
-        |name, ip| incus::pin_address(None, &host.project, name, ip),
-    );
-    record_address_problems(&host.address_problems, &host.project, &pins)?;
-    let (credentials_changed, credentials_problems) = converge_existing_containers(
-        items,
-        &host.project,
-        "GitHub credentials",
-        is_nested,
-        |name, running| {
-            let Some(id) = name
-                .strip_prefix("instance-")
-                .and_then(|id| id.parse().ok())
-            else {
-                return Ok(false);
-            };
-            if name != crate::executor::instance::container_name(id) {
-                return Ok(false);
-            }
-            crate::executor::instance::github::converge_existing(
-                &host.egress.prefix,
-                &host.project,
-                name,
-                running,
-            )
-        },
     )?;
-    problems.extend(credentials_problems);
-    problems.extend(pins.problems.into_values());
+    problems.extend(maintenance.busy.into_values());
     problems.extend(mount_problems);
-    Ok((changed || credentials_changed || pins.pinned, problems))
+    Ok((changed, problems))
 }
 
 /// What [`pin_running_addresses`] found.
@@ -2415,7 +2481,7 @@ struct Pins {
     pinned: bool,
     /// The containers left unpinned, each with its problem, by name.
     problems: BTreeMap<String, String>,
-    /// The containers that hold no address yet (booting or going to sleep): skipped, and their recorded problem
+    /// Busy containers and those that hold no address yet are skipped. Their recorded problem
     /// stays as it is until a later converge reads them.
     skipped: BTreeSet<String>,
 }
@@ -2433,6 +2499,7 @@ struct Pins {
 /// converge, as Orbit reports each container's converge problem in the result; [`record_address_problems`] keeps it as
 /// drift.
 fn pin_running_addresses<FRead, FPin>(
+    maintenance: &mut Maintenance,
     items: &[serde_json::Value],
     project: &str,
     recorded: &BTreeMap<String, String>,
@@ -2447,6 +2514,20 @@ where
     for item in items {
         let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
             continue;
+        };
+        if maintenance.development && name.ends_with("-build") {
+            continue;
+        }
+        let _guard = if maintenance.development
+            && let Some(id) = container_instance(name)
+        {
+            let Some(guard) = maintenance.hold(project, name, id) else {
+                out.skipped.insert(name.into());
+                continue;
+            };
+            Some(guard)
+        } else {
+            None
         };
         let Some(want) = recorded.get(name) else {
             continue;
@@ -2489,9 +2570,18 @@ where
 /// so the drift check names each one and the next converge runs app-dev again. A container that is pinned now, stopped,
 /// gone or no longer recorded loses its record; a [skipped](Pins::skipped) one keeps what it has.
 fn record_address_problems(problems: &str, project: &str, pins: &Pins) -> Result<(), String> {
-    let folder = Path::new(problems).join(project);
-    for name in address_problems(problems, project).into_keys() {
-        if !pins.problems.contains_key(&name) && !pins.skipped.contains(&name) {
+    record_problems(problems, project, &pins.problems, &pins.skipped)
+}
+
+fn record_problems(
+    problems: impl AsRef<Path>,
+    project: &str,
+    current: &BTreeMap<String, String>,
+    skipped: &BTreeSet<String>,
+) -> Result<(), String> {
+    let folder = problems.as_ref().join(project);
+    for name in recorded_problems(problems, project).into_keys() {
+        if !current.contains_key(&name) && !skipped.contains(&name) {
             match std::fs::remove_file(folder.join(&name)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -2499,20 +2589,23 @@ fn record_address_problems(problems: &str, project: &str, pins: &Pins) -> Result
             }
         }
     }
-    if pins.problems.is_empty() {
+    if current.is_empty() {
         return Ok(());
     }
     std::fs::create_dir_all(&folder).map_err(|e| format!("create {}: {e}", folder.display()))?;
-    for (name, problem) in &pins.problems {
+    for (name, problem) in current {
         let path = folder.join(name);
         std::fs::write(&path, problem).map_err(|e| format!("record {}: {e}", path.display()))?;
     }
     Ok(())
 }
 
-/// The recorded address problems of `project`'s containers ([`record_address_problems`]), by container name.
-pub(crate) fn address_problems(problems: &str, project: &str) -> BTreeMap<String, String> {
-    std::fs::read_dir(Path::new(problems).join(project))
+/// Recorded problems for this project, by container name.
+pub(crate) fn recorded_problems(
+    problems: impl AsRef<Path>,
+    project: &str,
+) -> BTreeMap<String, String> {
+    std::fs::read_dir(problems.as_ref().join(project))
         .into_iter()
         .flatten()
         .filter_map(|entry| {
@@ -2598,15 +2691,6 @@ fn converge_container_runtime_env(
         let _ = incus::exec(&host.project, name, 30, &["systemctl", "daemon-reload"]);
     }
     Ok(changed)
-}
-
-fn converge_existing_instances_no_dns(
-    items: &[serde_json::Value],
-    project: &str,
-    is_nested: bool,
-    apply: impl FnMut(&str, bool) -> Result<bool, String>,
-) -> Result<(bool, Vec<String>), String> {
-    converge_existing_containers(items, project, "no-dns/wait-online", is_nested, apply)
 }
 
 const VP_HOME_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2927,6 +3011,7 @@ fn actionable_running_state(status: Option<&str>, is_nested: bool) -> Option<boo
 /// backoff; persistent per-container errors are logged and returned as non-fatal problems so one unhealthy container
 /// never aborts the host's converge, while host-level Incus errors still fail hard.
 fn converge_existing_containers(
+    maintenance: &mut Maintenance,
     items: &[serde_json::Value],
     project: &str,
     setting: &str,
@@ -2934,6 +3019,7 @@ fn converge_existing_containers(
     apply: impl FnMut(&str, bool) -> Result<bool, String>,
 ) -> Result<(bool, Vec<String>), String> {
     converge_existing_containers_with_retry(
+        maintenance,
         items,
         project,
         setting,
@@ -2979,6 +3065,7 @@ fn converge_existing_containers_with(
     apply: impl FnMut(&str, bool) -> Result<bool, String>,
 ) -> Result<(bool, Vec<String>), String> {
     converge_existing_containers_with_retry(
+        &mut Maintenance::development(),
         items,
         project,
         setting,
@@ -2995,6 +3082,7 @@ fn converge_existing_containers_with(
     reason = "injectable live status, retry schedule, and sleeper for deterministic unit tests"
 )]
 fn converge_existing_containers_with_retry(
+    maintenance: &mut Maintenance,
     items: &[serde_json::Value],
     project: &str,
     setting: &str,
@@ -3018,12 +3106,23 @@ fn converge_existing_containers_with_retry(
         }
         let mut attempt = 0;
         loop {
-            let instance_guard =
-                container_instance(name).map(super::super::instance_lock::hold_preserving_activity);
+            let instance_guard = if let Some(id) = container_instance(name) {
+                let Some(guard) = maintenance.hold(project, name, id) else {
+                    break;
+                };
+                Some(guard)
+            } else {
+                None
+            };
             let running = match status(name) {
                 Ok(live) => match actionable_running_state(live.as_deref(), is_nested) {
                     Some(running) => running,
-                    None => break,
+                    None => {
+                        if live.is_none() {
+                            maintenance.skipped.remove(name);
+                        }
+                        break;
+                    }
                 },
                 Err(err) => {
                     fatal.push(format!("{project}/{name}: {setting}: {err}"));
@@ -3058,6 +3157,7 @@ fn converge_existing_containers_with_retry(
                         sleep(delay);
                         continue;
                     }
+                    maintenance.skipped.insert(name.into());
                     let summary = format!("{project}/{name}: {setting}: {err}");
                     if is_host_level_incus_error(&err) {
                         fatal.push(summary);
@@ -4818,44 +4918,232 @@ mod tests {
         }
     }
 
-    /// A converge step never touches a container while an order holds its Instance, as `instance.destroy` does from
-    /// its teardown to the container's deletion. The step runs once the order lets go.
     #[test]
-    fn a_converge_step_waits_for_the_order_that_holds_the_instance() {
-        use std::sync::mpsc;
-        let items = vec![
-            json!({"name": "instance-901377", "type": "container", "status": "Running"}),
-            json!({"name": "instance-901378", "type": "container", "status": "Running"}),
-        ];
-        let destroy = crate::executor::instance_lock::hold(901_377);
-        let (touched, seen) = mpsc::channel();
-        let step = std::thread::spawn(move || {
-            converge_existing_containers_with(
+    fn busy_maintenance_skips_status_and_preserves_address_and_activity() {
+        let project = "orbit-instances";
+        let a = "instance-901377";
+        let b = "instance-901378";
+        let items = [container(a, "Running", None), container(b, "Running", None)];
+        let mut run = Maintenance::development();
+        drop(instance_lock::hold(901_377));
+        let at = instance_lock::finished_at(901_377).unwrap();
+        let mut destroy = Some(instance_lock::hold_preserving_activity(901_377));
+        for pass in ["DNS", "Vite+"] {
+            let mut seen = Vec::new();
+            let result = converge_existing_containers_with_retry(
+                &mut run,
                 &items,
-                "orbit-instances",
-                "test",
-                |_| Ok(Some("Running".to_owned())),
+                project,
+                pass,
+                false,
+                &[],
+                |_| unreachable!(),
+                |name| {
+                    assert_eq!(name, b);
+                    assert!(instance_lock::try_hold(901_378).is_none());
+                    Ok(Some("Running".into()))
+                },
                 |name, _| {
-                    touched.send(name.to_owned()).unwrap();
-                    Ok(false)
+                    seen.push(name.to_owned());
+                    Ok(true)
+                },
+            );
+            assert_eq!(result, Ok((true, vec![])));
+            assert_eq!(seen, [b]);
+            // Releasing A after the first pass must not admit it to a later one.
+            drop(destroy.take());
+        }
+        assert_eq!(instance_lock::finished_at(901_377), Some(at));
+        assert_eq!(
+            run.busy,
+            recorded(&[(
+                a,
+                "orbit-instances/instance-901377: instance.busy: maintenance deferred"
+            )])
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        let prior = recorded(&[(a, "instance.address_changed")]);
+        record_problems(root, project, &prior, &BTreeSet::new()).unwrap();
+        let pins = pin_running_addresses(
+            &mut run,
+            &items,
+            project,
+            &recorded(&[(a, "10.0.0.4")]),
+            |_| panic!("busy address read"),
+            |_, _| panic!("busy NIC write"),
+        );
+        assert!(pins.skipped.contains(a));
+        record_address_problems(root, project, &pins).unwrap();
+        assert_eq!(recorded_problems(root, project), prior);
+    }
+
+    #[test]
+    fn all_five_passes_and_conn_defer_once_without_inspecting_a_busy_guest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = crate::executor::tests::ctx();
+        ctx.roles.state = dir.path().to_str().unwrap().into();
+        let host = install(&ctx.roles, Flavor::Development)
+            .into_iter()
+            .find_map(|step| match step {
+                Step::InstanceHost(host) => Some(host),
+                _ => None,
+            })
+            .unwrap();
+        let incus = orbit_incus::fake::Fake::new();
+        let name = "instance-901383";
+        let project = &host.project;
+        incus.insert(
+            &format!("/1.0/instances?project={project}&recursion=1"),
+            json!([container(name, "Running", None)]),
+        );
+        let order = instance_lock::hold(901_383);
+        let (changed, problems) = converge_existing_instances(
+            &Local::at(&incus.socket()),
+            &host,
+            "",
+            true,
+            Some(&recorded(&[(name, "10.0.0.3")])),
+            false,
+        )
+        .unwrap();
+        assert!(!changed);
+        assert_eq!(incus.calls().len(), 1, "only the project listing is safe");
+        assert_eq!(
+            problems,
+            [format!(
+                "{project}/{name}: instance.busy: maintenance deferred"
+            )]
+        );
+        drop(order);
+        // Conn must still skip the same guest after the lifecycle guard drops.
+        let (_, conn) = crate::executor::instance::reconcile_project_after_runtime(
+            &ctx,
+            &ctx.roles,
+            project,
+            &[name.into()],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(conn, problems);
+        let steps = [Step::InstanceHost(host)];
+        let facts = super::super::check::Facts::read(BTreeSet::new(), &[&steps]);
+        let drift = super::super::check::drift(&steps, &facts);
+        assert_eq!(
+            drift.iter().filter(|d| d.contains("instance.busy")).count(),
+            1
+        );
+    }
+
+    #[test]
+    fn deferred_maintenance_clears_on_ineligibility_repair_or_deletion_but_not_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let name = "instance-901381";
+        let shared = "orbit-instances";
+        let nested = "orbit-nested";
+        let pass = |project, status: Option<&str>, fail| {
+            let items = status.map(|s| container(name, s, None));
+            let mut run = Maintenance::development();
+            let (changed, problems) = converge_existing_containers_with_retry(
+                &mut run,
+                items.as_slice(),
+                project,
+                "runtime",
+                project == nested,
+                &CONTAINER_CONVERGE_5XX_BACKOFF,
+                |_| {},
+                |_| Ok(status.map(str::to_owned)),
+                |_, _| {
+                    assert_eq!(status, Some("Running"));
+                    if fail {
+                        Err("incus: HTTP 503".into())
+                    } else {
+                        Ok(true)
+                    }
                 },
             )
-        });
-        assert_eq!(
-            seen.recv_timeout(Duration::from_millis(300)),
-            Err(mpsc::RecvTimeoutError::Timeout),
-            "the step touched a container its destroy holds"
+            .unwrap();
+            assert_eq!(problems.len(), usize::from(fail));
+            run.record(root, project).unwrap();
+            changed
+        };
+        let defer = || {
+            let _order = instance_lock::hold(901_381);
+            for project in [shared, nested] {
+                assert!(!pass(project, Some("Running"), false));
+                assert_eq!(
+                    recorded_problems(root, project)[name],
+                    format!("{project}/{name}: instance.busy: maintenance deferred")
+                );
+            }
+        };
+        for (shared_state, nested_state) in [("Frozen", "Stopped"), ("Starting", "Stopping")] {
+            defer();
+            assert!(!pass(shared, Some(shared_state), false));
+            assert!(!pass(nested, Some(nested_state), false));
+            assert!(recorded_problems(root, shared).is_empty());
+            assert!(recorded_problems(root, nested).is_empty());
+        }
+        defer();
+        assert!(!pass(nested, Some("Running"), true));
+        assert!(recorded_problems(root, nested).contains_key(name));
+        assert!(pass(nested, Some("Running"), false));
+        assert!(recorded_problems(root, nested).is_empty());
+        assert!(recorded_problems(root, shared).contains_key(name));
+        assert!(!pass(shared, None, false));
+        assert!(recorded_problems(root, shared).is_empty());
+    }
+
+    #[test]
+    fn contention_during_backoff_defers_before_a_second_status_or_apply() {
+        let mut order = None;
+        let mut run = Maintenance::development();
+        let mut calls = 0;
+        let mut applies = 0;
+        let result = converge_existing_containers_with_retry(
+            &mut run,
+            &[container("instance-901379", "Running", None)],
+            "orbit-nested",
+            "runtime",
+            true,
+            &CONTAINER_CONVERGE_5XX_BACKOFF,
+            |_| order = Some(instance_lock::try_hold(901_379).expect("free during backoff")),
+            |_| {
+                calls += 1;
+                Ok(Some("Running".into()))
+            },
+            |_, _| {
+                applies += 1;
+                Err("incus: HTTP 503".into())
+            },
         );
-        drop(destroy);
-        assert_eq!(
-            seen.recv_timeout(Duration::from_secs(10)).unwrap(),
-            "instance-901377"
-        );
-        assert_eq!(
-            seen.recv_timeout(Duration::from_secs(10)).unwrap(),
-            "instance-901378"
-        );
-        assert_eq!(step.join().unwrap(), Ok((false, Vec::new())));
+        assert_eq!(result, Ok((false, vec![])));
+        assert_eq!((calls, applies), (1, 1));
+        assert!(run.busy.contains_key("instance-901379"));
+        assert!(order.is_some());
+    }
+
+    #[test]
+    fn production_maintenance_still_takes_the_order_lock_for_releases_and_preparations() {
+        let mut run = Maintenance::default();
+        for name in ["instance-901380-abc", "prepare-instance-901380"] {
+            let result = converge_existing_containers(
+                &mut run,
+                &[container(name, "Running", None)],
+                "orbit-releases",
+                "Vite+",
+                false,
+                |_, _| {
+                    assert!(instance_lock::try_hold(901_380).is_none());
+                    Ok(true)
+                },
+            );
+            assert_eq!(result, Ok((true, vec![])));
+        }
+        assert!(!run.development);
+        assert!(run.busy.is_empty());
     }
 
     /// A converge step reads each container's status under its lock: a gone or `Frozen` container (a sleeping Instance,
@@ -5916,6 +6204,7 @@ mod tests {
         let items = [container("instance-3", "Running", None)];
         let mut pins = Vec::new();
         let out = pin_running_addresses(
+            &mut Maintenance::development(),
             &items,
             "orbit",
             &recorded(&[("instance-3", "10.253.0.30")]),
@@ -5939,6 +6228,7 @@ mod tests {
             container("instance-6", "Running", None),
         ];
         let out = pin_running_addresses(
+            &mut Maintenance::development(),
             &items,
             "orbit",
             &recorded(&[
@@ -5960,6 +6250,7 @@ mod tests {
         ];
         let mut pins = Vec::new();
         let out = pin_running_addresses(
+            &mut Maintenance::development(),
             &items,
             "orbit",
             &recorded(&[("instance-3", "10.253.0.30"), ("instance-4", "10.253.0.40")]),
@@ -5995,6 +6286,7 @@ mod tests {
         ];
         let mut pins = Vec::new();
         let out = pin_running_addresses(
+            &mut Maintenance::development(),
             &items,
             "orbit",
             &recorded(&[("instance-3", "10.253.0.30"), ("instance-4", "10.253.0.40")]),
@@ -6027,7 +6319,7 @@ mod tests {
         );
         record_address_problems(dir, "orbit", &pins).unwrap();
         assert_eq!(
-            address_problems(dir, "orbit")
+            recorded_problems(dir, "orbit")
                 .into_keys()
                 .collect::<Vec<_>>(),
             ["instance-3", "instance-4"]
@@ -6040,7 +6332,7 @@ mod tests {
         };
         record_address_problems(dir, "orbit", &pins).unwrap();
         assert_eq!(
-            address_problems(dir, "orbit"),
+            recorded_problems(dir, "orbit"),
             BTreeMap::from([(
                 "instance-3".to_owned(),
                 "orbit/instance-3: instance.address_changed".to_owned()
@@ -6048,7 +6340,7 @@ mod tests {
         );
 
         record_address_problems(dir, "orbit", &Pins::default()).unwrap();
-        assert!(address_problems(dir, "orbit").is_empty());
+        assert!(recorded_problems(dir, "orbit").is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -6061,12 +6353,18 @@ mod tests {
             json!({"name": "vm-1", "type": "virtual-machine", "status": "Running"}),
         ];
         let mut seen = Vec::new();
-        let (changed, problems) =
-            converge_existing_instances_no_dns(&items, "alt-instances", false, |name, running| {
+        let (changed, problems) = converge_existing_containers(
+            &mut Maintenance::development(),
+            &items,
+            "alt-instances",
+            "no-dns/wait-online",
+            false,
+            |name, running| {
                 seen.push((name.to_owned(), running));
                 Ok(name == "instance-2")
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert!(changed);
         assert!(problems.is_empty());
         assert_eq!(
@@ -6074,15 +6372,21 @@ mod tests {
             vec![("instance-1".into(), true), ("instance-2".into(), false)]
         );
 
-        let (changed, problems) =
-            converge_existing_instances_no_dns(&items, "alt-instances", false, |name, _| {
+        let (changed, problems) = converge_existing_containers(
+            &mut Maintenance::development(),
+            &items,
+            "alt-instances",
+            "no-dns/wait-online",
+            false,
+            |name, _| {
                 if name == "instance-1" {
                     Err("incus.exec_failed".into())
                 } else {
                     Ok(true)
                 }
-            })
-            .expect("single-container failure is isolated so healthy siblings still converge");
+            },
+        )
+        .expect("single-container failure is isolated so healthy siblings still converge");
         assert!(changed);
         assert_eq!(problems.len(), 1);
         assert!(
@@ -6100,6 +6404,7 @@ mod tests {
         let mut sleeps = Vec::new();
         let mut attempts: BTreeMap<String, usize> = BTreeMap::new();
         let (changed, problems) = converge_existing_containers_with_retry(
+            &mut Maintenance::development(),
             &items,
             "orbit-nested",
             "no-dns/wait-online",
@@ -6153,6 +6458,7 @@ mod tests {
         let mut sleeps = Vec::new();
         let mut seen = Vec::new();
         let (changed, problems) = converge_existing_containers_with_retry(
+            &mut Maintenance::development(),
             &items,
             "orbit-nested",
             "no-dns/wait-online",
@@ -6218,6 +6524,7 @@ mod tests {
         let mut status_calls: BTreeMap<String, usize> = BTreeMap::new();
         let mut sleep_calls = 0usize;
         let (changed, problems) = converge_existing_containers_with_retry(
+            &mut Maintenance::development(),
             &items,
             "orbit-instances",
             "no-dns/wait-online",
@@ -6275,6 +6582,7 @@ mod tests {
             "incus.api_failed: socket_root /var/lib/incus: Permission denied (os error 13)",
         ] {
             let result = converge_existing_containers_with_retry(
+                &mut Maintenance::development(),
                 &items,
                 "orbit-instances",
                 "no-dns/wait-online",

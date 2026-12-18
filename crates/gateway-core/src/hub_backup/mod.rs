@@ -28,6 +28,7 @@
 //!
 //! [`ArtifactKey`]: crate::release_storage::ArtifactKey
 
+pub mod restore;
 #[cfg(test)]
 mod tests;
 
@@ -299,6 +300,27 @@ pub struct Manifest {
     pub cipher: String,
     /// The Gateway version that took the snapshot.
     pub gateway_version: String,
+    /// The serving host (`ORBIT_SERVING_NODE` at `ORBIT_SERVING_ADDRESS`) the snapshot was taken
+    /// on, so a restore compares it with the new host instead of guessing. `None` when the Gateway
+    /// had no serving host, or in a manifest written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serving: Option<ServingIdentity>,
+}
+
+/// The serving host's node name and WireGuard address, as the Gateway records them in `nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServingIdentity {
+    /// `ORBIT_SERVING_NODE`.
+    pub node: String,
+    /// `ORBIT_SERVING_ADDRESS`, in the form the Gateway stores in `nodes.wireguard_ip`.
+    pub address: String,
+}
+
+impl fmt::Display for ServingIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "node {} at {}", self.node, self.address)
+    }
 }
 
 fn generation_db_key(generation: &str) -> String {
@@ -456,6 +478,8 @@ pub struct Snapshot<'a> {
     pub bytes: &'a [u8],
     /// When it was taken.
     pub created_at: DateTime<Utc>,
+    /// The serving host the snapshot was taken on, recorded in the encrypted manifest.
+    pub serving: Option<ServingIdentity>,
 }
 
 /// Encrypts, uploads, verifies and promotes one snapshot, then prunes older generations.
@@ -489,6 +513,7 @@ pub async fn publish(
         integrity_check: "ok".into(),
         cipher: CIPHER.into(),
         gateway_version: env!("CARGO_PKG_VERSION").into(),
+        serving: snapshot.serving,
     };
     let manifest_json = Zeroizing::new(
         serde_json::to_vec(&manifest)

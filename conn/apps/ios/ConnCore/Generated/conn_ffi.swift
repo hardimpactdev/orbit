@@ -8594,6 +8594,111 @@ public func FfiConverterTypeFfiOrbitMe_lower(_ value: FfiOrbitMe) -> RustBuffer 
 
 
 /**
+ * One Orbit-hosted web panel the iPhone may offer.
+ */
+public struct FfiOrbitPanel: Equatable, Hashable {
+    public var id: String
+    public var name: String
+    public var icon: String?
+    /**
+     * Route to load: the active preview route when one is set, else the default `url`.
+     */
+    public var url: String
+    /**
+     * True when `url` is a preview route rather than the panel's default.
+     */
+    public var previewActive: Bool
+    /**
+     * API slug of the source Orbit Project, when the row names one.
+     */
+    public var orbitProject: String?
+    /**
+     * Numeric ID of the source Orbit Project.
+     */
+    public var orbitProjectId: Int64
+    public var needsProject: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, name: String, icon: String?, 
+        /**
+         * Route to load: the active preview route when one is set, else the default `url`.
+         */url: String, 
+        /**
+         * True when `url` is a preview route rather than the panel's default.
+         */previewActive: Bool, 
+        /**
+         * API slug of the source Orbit Project, when the row names one.
+         */orbitProject: String?, 
+        /**
+         * Numeric ID of the source Orbit Project.
+         */orbitProjectId: Int64, needsProject: Bool) {
+        self.id = id
+        self.name = name
+        self.icon = icon
+        self.url = url
+        self.previewActive = previewActive
+        self.orbitProject = orbitProject
+        self.orbitProjectId = orbitProjectId
+        self.needsProject = needsProject
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitPanel: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitPanel: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitPanel {
+        return
+            try FfiOrbitPanel(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                icon: FfiConverterOptionString.read(from: &buf), 
+                url: FfiConverterString.read(from: &buf), 
+                previewActive: FfiConverterBool.read(from: &buf), 
+                orbitProject: FfiConverterOptionString.read(from: &buf), 
+                orbitProjectId: FfiConverterInt64.read(from: &buf), 
+                needsProject: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitPanel, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.icon, into: &buf)
+        FfiConverterString.write(value.url, into: &buf)
+        FfiConverterBool.write(value.previewActive, into: &buf)
+        FfiConverterOptionString.write(value.orbitProject, into: &buf)
+        FfiConverterInt64.write(value.orbitProjectId, into: &buf)
+        FfiConverterBool.write(value.needsProject, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitPanel_lift(_ buf: RustBuffer) throws -> FfiOrbitPanel {
+    return try FfiConverterTypeFfiOrbitPanel.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitPanel_lower(_ value: FfiOrbitPanel) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitPanel.lower(value)
+}
+
+
+/**
  * Orbit user profile metadata (`GET /api/v1/conn/profiles` or `me.profile`).
  */
 public struct FfiOrbitProfile: Equatable, Hashable {
@@ -8659,7 +8764,7 @@ public func FfiConverterTypeFfiOrbitProfile_lower(_ value: FfiOrbitProfile) -> R
 
 
 /**
- * Settings snapshot for one Orbit profile (workspaces + appearance section).
+ * Settings snapshot for one Orbit profile (workspaces, appearance and mobile panels).
  */
 public struct FfiOrbitProfileSettings: Equatable, Hashable {
     public var profileId: Int64
@@ -8667,15 +8772,23 @@ public struct FfiOrbitProfileSettings: Equatable, Hashable {
     public var updatedAt: String
     public var workspaces: [FfiOrbitWorkspace]
     public var appearance: FfiOrbitAppearance?
+    /**
+     * Enabled Orbit panels that opt in to mobile with a numeric source Project ID.
+     */
+    public var mobilePanels: [FfiOrbitPanel]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(profileId: Int64, version: Int64, updatedAt: String, workspaces: [FfiOrbitWorkspace], appearance: FfiOrbitAppearance?) {
+    public init(profileId: Int64, version: Int64, updatedAt: String, workspaces: [FfiOrbitWorkspace], appearance: FfiOrbitAppearance?, 
+        /**
+         * Enabled Orbit panels that opt in to mobile with a numeric source Project ID.
+         */mobilePanels: [FfiOrbitPanel] = []) {
         self.profileId = profileId
         self.version = version
         self.updatedAt = updatedAt
         self.workspaces = workspaces
         self.appearance = appearance
+        self.mobilePanels = mobilePanels
     }
 
     
@@ -8698,7 +8811,8 @@ public struct FfiConverterTypeFfiOrbitProfileSettings: FfiConverterRustBuffer {
                 version: FfiConverterInt64.read(from: &buf), 
                 updatedAt: FfiConverterString.read(from: &buf), 
                 workspaces: FfiConverterSequenceTypeFfiOrbitWorkspace.read(from: &buf), 
-                appearance: FfiConverterOptionTypeFfiOrbitAppearance.read(from: &buf)
+                appearance: FfiConverterOptionTypeFfiOrbitAppearance.read(from: &buf), 
+                mobilePanels: FfiConverterSequenceTypeFfiOrbitPanel.read(from: &buf)
         )
     }
 
@@ -8708,6 +8822,7 @@ public struct FfiConverterTypeFfiOrbitProfileSettings: FfiConverterRustBuffer {
         FfiConverterString.write(value.updatedAt, into: &buf)
         FfiConverterSequenceTypeFfiOrbitWorkspace.write(value.workspaces, into: &buf)
         FfiConverterOptionTypeFfiOrbitAppearance.write(value.appearance, into: &buf)
+        FfiConverterSequenceTypeFfiOrbitPanel.write(value.mobilePanels, into: &buf)
     }
 }
 
@@ -22419,6 +22534,31 @@ fileprivate struct FfiConverterSequenceTypeFfiOrbitEnvironment: FfiConverterRust
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiOrbitEnvironment.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiOrbitPanel: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiOrbitPanel]
+
+    public static func write(_ value: [FfiOrbitPanel], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiOrbitPanel.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiOrbitPanel] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiOrbitPanel]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiOrbitPanel.read(from: &buf))
         }
         return seq
     }

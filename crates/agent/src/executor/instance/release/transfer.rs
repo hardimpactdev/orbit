@@ -13,6 +13,16 @@
 //! - [`restore`] on the source: starts the live release at its recorded address, checks readiness, points the
 //!   upstream back at it and restarts exactly the work [`drain`] recorded.
 //!
+//! A split Instance moves only with an explicit `split_web` in the order, and only its web release moves:
+//!
+//! - [`drain_live`] first checks the web release's volumes and mounts ([`check_split_web`]); its writable workspace
+//!   volume goes with the export. Without `split_web` a split Instance is still refused.
+//! - [`stage`] imports the workspace volume before the release, mounts it and the shared volume as on the source, and
+//!   installs only the web server ([`install_destination`]): never a Process or a Schedule timer.
+//! - On the retained worker, [`quiesce_worker`] records the work once per transfer, stops the timers and non-exposed
+//!   Processes (exposed SSR/Nightwatch keep serving) and drains Schedule runs and their reports; [`restore_worker`]
+//!   restarts, once, only the units that were enabled or running before it.
+//!
 //! [`Handover`] is the node's side of these steps, so their order is tested without Incus.
 
 use orbit_proto::ActionError;
@@ -46,14 +56,25 @@ pub struct Manifest {
     pub live: String,
     /// The live release's record (`.release/<container>.json`).
     pub record: Record,
+    /// The live release is the web release of a split Instance: the export also carries its workspace volume.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub split_web: bool,
 }
 
 impl Manifest {
-    /// Refuses a manifest of another Instance, another live commit or another artifact than the Gateway records.
-    pub fn check(&self, instance_id: u64, commit: &str, artifact: &str) -> Result<(), ActionError> {
+    /// Refuses a manifest of another Instance, another live commit, another artifact or another shape than the
+    /// Gateway records.
+    pub fn check(
+        &self,
+        instance_id: u64,
+        commit: &str,
+        artifact: &str,
+        split_web: bool,
+    ) -> Result<(), ActionError> {
         if self.instance_id != instance_id
             || self.live != commit
             || self.record.artifact != artifact
+            || self.split_web != split_web
         {
             return Err(ActionError::coded(
                 "instance.transfer_archive_mismatch",
@@ -87,6 +108,9 @@ pub trait Handover {
     /// Enables and starts the running units and the web server, then sets autostart.
     fn enable(&mut self, sha: &str, units: &[Unit]) -> Result<(), ActionError>;
     fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), ActionError>;
+    /// Waits for the Schedule runs that started before the timers stopped and queues the run reports the release
+    /// still holds, leaving the release running.
+    fn drain_runs(&mut self, sha: &str) -> Result<(), ActionError>;
 }
 
 /// The source's drain. The work is recorded once per transfer: a repeat after the stop must not record it stopped.
@@ -104,6 +128,51 @@ pub fn drain(m: &mut impl Handover, transfer: &str, sha: &str) -> Result<(), Act
     m.upstream(None)?;
     m.retire(sha)?;
     m.unpin(sha)
+}
+
+/// The retained worker's quiesce for a split web transfer: its work is recorded once per transfer, so a repeated
+/// drain never records the units it already stopped. Timers and non-exposed Processes stop; the exposed services
+/// (SSR, Nightwatch) keep serving. Schedule runs already started finish and their reports are queued. Answers the
+/// recorded work.
+pub fn quiesce_worker(
+    m: &mut impl Handover,
+    transfer: &str,
+    sha: &str,
+    exposed: &[orbit_proto::production::ExposedService],
+) -> Result<Vec<UnitState>, ActionError> {
+    let work = match m.saved_work(transfer)? {
+        Some(work) => work,
+        None => {
+            let work = m.capture_work(sha)?;
+            m.save_work(transfer, &work)?;
+            work
+        }
+    };
+    let to_stop = super::split::non_exposed_units(&work, exposed);
+    if !to_stop.is_empty() {
+        m.stop_work(sha, &to_stop)?;
+    }
+    m.drain_runs(sha)?;
+    Ok(work)
+}
+
+/// Restarts, once, the work [`quiesce_worker`] recorded for `transfer`: only the units that were enabled or running
+/// before it, then the record goes. A repeat, or a transfer that recorded nothing here, restarts nothing. Answers the
+/// units it restored.
+pub fn restore_worker(
+    m: &mut impl Handover,
+    transfer: &str,
+    sha: &str,
+) -> Result<Vec<UnitState>, ActionError> {
+    let Some(work) = m.saved_work(transfer)? else {
+        return Ok(Vec::new());
+    };
+    let restored: Vec<UnitState> = work.into_iter().filter(|u| u.enabled || u.active).collect();
+    if !restored.is_empty() {
+        m.restore_work(sha, &restored)?;
+    }
+    m.forget_work()?;
+    Ok(restored)
 }
 
 /// The source's restore: the live release serves again at `address`, with the work the drain recorded.
@@ -265,6 +334,29 @@ impl Handover for Here<'_, '_> {
     fn restore_work(&mut self, sha: &str, units: &[UnitState]) -> Result<(), ActionError> {
         Releases::restore_work(self.node, sha, units)
     }
+
+    fn drain_runs(&mut self, sha: &str) -> Result<(), ActionError> {
+        self.node.drain_schedule_runs(sha)
+    }
+}
+
+/// [`quiesce_worker`] on the retained live worker `sha` of a split production Instance.
+pub(super) fn quiesce_retained_worker(
+    node: &mut Node<'_>,
+    transfer: &str,
+    sha: &str,
+    exposed: &[orbit_proto::production::ExposedService],
+) -> Result<Vec<UnitState>, ActionError> {
+    quiesce_worker(&mut Here { node, ready: None }, transfer, sha, exposed)
+}
+
+/// [`restore_worker`] on the retained live worker `sha` of a split production Instance.
+pub(super) fn restore_retained_worker(
+    node: &mut Node<'_>,
+    transfer: &str,
+    sha: &str,
+) -> Result<Vec<UnitState>, ActionError> {
+    restore_worker(&mut Here { node, ready: None }, transfer, sha)
 }
 
 /// The stopped live release of a production Instance on the source, with its release lock held while it is exported.
@@ -274,12 +366,81 @@ pub struct Drained {
     pub pool: String,
     pub container: String,
     pub volume: String,
+    /// The live web release's writable workspace volume (`workspace-<id>-<short sha>`) of a split web transfer.
+    pub workspace: Option<String>,
     /// The [`Manifest`], as JSON.
     pub manifest: Vec<u8>,
 }
 
-/// Drains and stops the live release of production Instance `id` for transfer `transfer` ([`drain`]).
-pub fn drain_live(ctx: &Context, id: u64, transfer: &str) -> Result<Drained, ActionError> {
+/// Checks that the live release `live` of split production Instance `id` is a web release as split deploys make it:
+/// the staging and live workspace volumes are on this node, the release runs no Process or Schedule of its own, and
+/// it mounts the live workspace volume at the workspace and the Instance's shared volume at the shared folder, both on
+/// `pool`. Answers the workspace volume.
+pub(super) fn check_split_web(
+    id: u64,
+    live: &str,
+    pool: &str,
+    volumes: &[String],
+    record: &Record,
+    devices: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+) -> Result<String, ActionError> {
+    let workspace = super::split::workspace_volume_name(id, live);
+    let refuse = |detail: &str| {
+        Err(ActionError::coded(
+            "instance.transfer_split_unsupported",
+            format_args!("the live release is not a split web release: {detail}"),
+        ))
+    };
+    if !volumes.contains(&super::split::staging_volume_name(id)) {
+        return refuse("no staging volume");
+    }
+    if !volumes.contains(&workspace) {
+        return refuse("no live workspace volume");
+    }
+    if !record.units.is_empty() {
+        return refuse("it runs Processes or Schedules");
+    }
+    let mounts = |device: &str, volume: &str, path: &str| {
+        devices.get(device).is_some_and(|d| {
+            d.get("type").map(String::as_str) == Some("disk")
+                && d.get("pool").map(String::as_str) == Some(pool)
+                && d.get("source").map(String::as_str) == Some(volume)
+                && d.get("path").map(String::as_str) == Some(path)
+        })
+    };
+    if !mounts(
+        super::split::WORKSPACE_DEVICE,
+        &workspace,
+        super::super::WORKSPACE,
+    ) {
+        return refuse("it does not mount its workspace volume");
+    }
+    if !mounts("shared", &node::volume_name(id), node::SHARED) {
+        return refuse("it does not mount the shared volume");
+    }
+    Ok(workspace)
+}
+
+/// Refuses a split Instance's release (`split`) unless the transfer names it a split web transfer.
+fn split_refusal(split_web: bool, split: bool, detail: &str) -> Result<(), ActionError> {
+    if split && !split_web {
+        return Err(ActionError::coded(
+            "instance.transfer_split_unsupported",
+            detail,
+        ));
+    }
+    Ok(())
+}
+
+/// Drains and stops the live release of production Instance `id` for transfer `transfer` ([`drain`]). Without
+/// `split_web` a split Instance is refused; with it the live release must be a split web release
+/// ([`check_split_web`]), and its workspace volume goes with the export.
+pub fn drain_live(
+    ctx: &Context,
+    id: u64,
+    transfer: &str,
+    split_web: bool,
+) -> Result<Drained, ActionError> {
     let s = &ctx.roles;
     if !Paths::new(s, id).private.is_dir() {
         return Err(ActionError::coded(
@@ -289,16 +450,16 @@ pub fn drain_live(ctx: &Context, id: u64, transfer: &str) -> Result<Drained, Act
     }
     let project = node::project(s);
     let pool = instances::pool(s, node::FLAVOR);
-    // A split production Instance keeps its staged workspace on a volume of its own: Part 2 moves it.
+    // A split production Instance keeps its staged workspace on a volume of its own: only a split web transfer
+    // moves it.
     let volumes = Local::default()
         .volume_names(&project, &pool, Instant::now() + Duration::from_secs(60))
         .map_err(incus::incus_error)?;
-    if volumes.contains(&super::split::staging_volume_name(id)) {
-        return Err(ActionError::coded(
-            "instance.transfer_split_unsupported",
-            "the Instance runs on a separate worker node",
-        ));
-    }
+    split_refusal(
+        split_web,
+        volumes.contains(&super::split::staging_volume_name(id)),
+        "the Instance runs on a separate worker node",
+    )?;
     let mut node = Node::new(ctx, id, None)?;
     let lock = node.lock()?;
     let live = Releases::inventory(&mut node)?.live.ok_or_else(|| {
@@ -319,13 +480,30 @@ pub fn drain_live(ctx: &Context, id: u64, transfer: &str) -> Result<Drained, Act
             "the live release has no record",
         )
     })?;
-    if !record.exposed_services.is_empty() {
-        return Err(ActionError::coded(
-            "instance.transfer_split_unsupported",
-            "the live release is a split worker release",
-        ));
-    }
+    split_refusal(
+        split_web,
+        !record.exposed_services.is_empty(),
+        "the live release is a split worker release",
+    )?;
     let container = node.name(&live);
+    let workspace = if split_web {
+        let devices = incus::read(&project, &container)?
+            .ok_or_else(|| {
+                ActionError::coded("deployment.selection_invalid", "the live release is gone")
+            })?
+            .expanded_devices;
+        let workspace = check_split_web(id, &live, &pool, &volumes, &record, &devices)?;
+        // The container's own identity names the live commit and the recorded artifact.
+        if Releases::artifact(&mut node, &live)? != record.artifact {
+            return Err(ActionError::coded(
+                "deployment.selection_invalid",
+                "the live release carries another artifact than its record",
+            ));
+        }
+        Some(workspace)
+    } else {
+        None
+    };
     drain(
         &mut Here {
             node: &mut node,
@@ -338,6 +516,7 @@ pub fn drain_live(ctx: &Context, id: u64, transfer: &str) -> Result<Drained, Act
         instance_id: id,
         live,
         record,
+        split_web,
     })
     .map_err(|e| e.to_string())?;
     Ok(Drained {
@@ -346,6 +525,7 @@ pub fn drain_live(ctx: &Context, id: u64, transfer: &str) -> Result<Drained, Act
         pool,
         container,
         volume: node::volume_name(id),
+        workspace,
         manifest,
     })
 }
@@ -373,6 +553,10 @@ pub struct StageParams {
     #[serde(default)]
     pub schedules: Vec<orbit_proto::ScheduleDefinition>,
     pub access: super::super::attach::Access,
+    /// The live release is the web release of a split Instance: its workspace volume comes too, and this node gets
+    /// only the web server. Its worker stays on its own node.
+    #[serde(default)]
+    pub split_web: bool,
 }
 
 impl StageParams {
@@ -393,7 +577,75 @@ impl StageParams {
         if self.health_path != orbit_proto::production::HEALTH_PATH {
             return Err("params.health_path must be /up".into());
         }
+        if self.split_web && (!self.processes.is_empty() || !self.schedules.is_empty()) {
+            return Err(
+                "params.processes and params.schedules must be empty: a split web release runs no work".into(),
+            );
+        }
         check_routes(&self.routes)
+    }
+}
+
+/// What the destination installs into an imported release.
+pub trait Install {
+    /// This node's `.env`, trusted proxies and web server configuration.
+    fn web(&mut self) -> Result<(), ActionError>;
+    /// This node's Process units and Schedule timers. Answers the units.
+    fn worker(&mut self) -> Result<Vec<Unit>, ActionError>;
+    fn restart_web(&mut self) -> Result<(), ActionError>;
+}
+
+/// Installs the destination's files: always the web server, and the Processes and Schedules only when the release is
+/// not a split web release, whose worker stays on its own node. Answers the units to start.
+pub fn install_destination(
+    i: &mut impl Install,
+    split_web: bool,
+) -> Result<Vec<Unit>, ActionError> {
+    i.web()?;
+    let units = if split_web { Vec::new() } else { i.worker()? };
+    i.restart_web()?;
+    Ok(units)
+}
+
+/// [`Install`] into release container `container` on this node.
+struct Destination<'h, 'n, 'a, 'p> {
+    here: &'h mut Here<'n, 'a>,
+    container: &'p str,
+    project: &'p str,
+    web_unit: &'p str,
+    p: &'p StageParams,
+}
+
+impl Install for Destination<'_, '_, '_, '_> {
+    fn web(&mut self) -> Result<(), ActionError> {
+        self.here.node.install_web_in(
+            self.container,
+            &self.p.access,
+            &self.p.application,
+            &self.p.environment,
+            &self.p.web,
+        )
+    }
+
+    fn worker(&mut self) -> Result<Vec<Unit>, ActionError> {
+        self.here.node.install_worker_in(
+            self.container,
+            &self.p.access,
+            &self.p.application,
+            &self.p.environment,
+            &self.p.processes,
+            &self.p.schedules,
+        )
+    }
+
+    fn restart_web(&mut self) -> Result<(), ActionError> {
+        exec(
+            self.project,
+            self.container,
+            120,
+            &["systemctl", "restart", "--", self.web_unit],
+        )?;
+        Ok(())
     }
 }
 
@@ -427,7 +679,10 @@ pub fn present(ctx: &Context, id: u64, name: &str) -> Result<bool, ActionError> 
             Instant::now() + Duration::from_secs(60),
         )
         .map_err(incus::incus_error)?;
-    Ok(volumes.contains(&node::volume_name(id)))
+    let workspace = format!("workspace-{id}-");
+    Ok(volumes
+        .iter()
+        .any(|v| *v == node::volume_name(id) || v.starts_with(&workspace)))
 }
 
 /// The live release container of production Instance `id` at `commit`.
@@ -452,15 +707,23 @@ pub struct Part<R> {
     pub content: R,
 }
 
-/// Imports the shared volume and the live release of `p` on this node, writes its release state, checks its artifact
-/// and starts it ([`bring_up`]). Answers `{container, address, artifact}`. On failure the caller discards what it made.
-pub fn stage(
+/// Imports the shared volume, a split web release's workspace volume and the live release of `p` on this node, writes
+/// its release state, checks its artifact and starts it ([`bring_up`]). Answers `{container, address, artifact}`. On
+/// failure the caller discards what it made.
+pub fn stage<R: Read>(
     ctx: &Context,
     p: &StageParams,
-    shared: Part<impl Read>,
-    release: Part<impl Read>,
+    shared: Part<R>,
+    workspace: Option<Part<R>>,
+    release: Part<R>,
     record: &Record,
 ) -> Result<Value, ActionError> {
+    if p.split_web != workspace.is_some() {
+        return Err(ActionError::coded(
+            "instance.transfer_archive_mismatch",
+            "the export's workspace volume does not match the transfer's shape",
+        ));
+    }
     let s = &ctx.roles;
     let id = p.instance_id;
     let project = node::project(s);
@@ -484,6 +747,21 @@ pub fn stage(
             shared.size,
         )
         .map_err(incus::incus_error)?;
+    // The release's disk devices name the volumes it mounts: they exist before the release is imported.
+    let workspace_volume = super::split::workspace_volume_name(id, &p.commit);
+    if let Some(workspace) = workspace {
+        incus
+            .import_volume_backup(
+                &BackupTarget {
+                    project: &project,
+                    name: &workspace_volume,
+                    pool: &pool,
+                },
+                workspace.content,
+                workspace.size,
+            )
+            .map_err(incus::incus_error)?;
+    }
     incus
         .import_backup_from(
             &BackupTarget {
@@ -495,6 +773,18 @@ pub fn stage(
             release.size,
         )
         .map_err(incus::incus_error)?;
+    if p.split_web {
+        // The web release mounts its own writable workspace and the shared volume, as on the source.
+        super::split::ensure_disk_device(
+            &project,
+            &container,
+            super::split::WORKSPACE_DEVICE,
+            &pool,
+            &workspace_volume,
+            super::super::WORKSPACE,
+        )?;
+        node::attach_shared(None, &project, &container, &pool, &volume)?;
+    }
     let mut node = Node::new(ctx, id, None)?;
     let _lock = node.lock()?;
     Releases::save_record(&mut node, &p.commit, record)?;
@@ -524,28 +814,16 @@ pub fn stage(
     };
     let address = bring_up(&mut here, &p.commit, |h| {
         // This node's `.env`, trusted proxies and units: the export named the source's.
-        h.node.install_web_in(
-            &container,
-            &p.access,
-            &p.application,
-            &p.environment,
-            &p.web,
-        )?;
-        let units = h.node.install_worker_in(
-            &container,
-            &p.access,
-            &p.application,
-            &p.environment,
-            &p.processes,
-            &p.schedules,
-        )?;
-        exec(
-            &project,
-            &container,
-            120,
-            &["systemctl", "restart", "--", &web_unit],
-        )?;
-        Ok(units)
+        install_destination(
+            &mut Destination {
+                here: h,
+                container: &container,
+                project: &project,
+                web_unit: &web_unit,
+                p,
+            },
+            p.split_web,
+        )
     })?;
     Ok(json!({"container": container, "address": address, "artifact": p.artifact}))
 }
@@ -652,11 +930,14 @@ mod tests {
         }
         fn stop_work(&mut self, _: &str, units: &[String]) -> Result<(), ActionError> {
             self.step(format!("stop {}", units.join(",")))?;
-            for u in &mut self.running {
+            for u in self.running.iter_mut().filter(|u| units.contains(&u.name)) {
                 u.active = false;
                 u.enabled = false;
             }
             Ok(())
+        }
+        fn drain_runs(&mut self, _: &str) -> Result<(), ActionError> {
+            self.step("runs")
         }
         fn upstream(&mut self, address: Option<&str>) -> Result<(), ActionError> {
             self.step(format!("upstream {}", address.unwrap_or("none")))
@@ -855,19 +1136,30 @@ mod tests {
             instance_id: 4,
             live: SHA.into(),
             record: record(),
+            split_web: false,
         };
         let artifact = record().artifact;
-        m.check(4, SHA, &artifact).unwrap();
-        for (id, commit, artifact) in [
-            (5, SHA, artifact.as_str()),
-            (4, "c".repeat(40).as_str(), artifact.as_str()),
-            (4, SHA, "sha256:00"),
+        m.check(4, SHA, &artifact, false).unwrap();
+        for (id, commit, artifact, split_web) in [
+            (5, SHA, artifact.as_str(), false),
+            (4, "c".repeat(40).as_str(), artifact.as_str(), false),
+            (4, SHA, "sha256:00", false),
+            (4, SHA, artifact.as_str(), true),
         ] {
-            let err = m.check(id, commit, artifact).unwrap_err();
+            let err = m.check(id, commit, artifact, split_web).unwrap_err();
             assert_eq!(err.code(), "instance.transfer_archive_mismatch");
         }
-        let round: Manifest = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+        let text = serde_json::to_vec(&m).unwrap();
+        // A single-node manifest keeps its earlier shape.
+        assert!(!String::from_utf8_lossy(&text).contains("split_web"));
+        let round: Manifest = serde_json::from_slice(&text).unwrap();
         assert_eq!(round, m);
+        let split = Manifest {
+            split_web: true,
+            ..m
+        };
+        split.check(4, SHA, &artifact, true).unwrap();
+        assert!(split.check(4, SHA, &artifact, false).is_err());
     }
 
     fn stage_params() -> Value {
@@ -902,6 +1194,270 @@ mod tests {
             p.as_object_mut().unwrap().remove(key);
             assert!(parse::<StageParams>(&p).is_err(), "{key}");
         }
+    }
+
+    /// A split web import installs no Process or Schedule: its params must carry none.
+    #[test]
+    fn split_web_stage_params_carry_no_work() {
+        let mut p = stage_params();
+        p["split_web"] = json!(true);
+        parse::<StageParams>(&p).unwrap().check().unwrap();
+        for (key, work) in [
+            (
+                "processes",
+                json!([{"name": "queue", "command": "php artisan queue:work"}]),
+            ),
+            (
+                "schedules",
+                json!([{"schedule_id": "3", "working_directory": "/srv/workspace", "calendar": "*:0/5",
+                    "command": "php artisan inspire", "timeout_seconds": 60, "desired": "enabled"}]),
+            ),
+        ] {
+            let mut bad = p.clone();
+            bad[key] = work;
+            let parsed: StageParams = parse(&bad).unwrap();
+            assert!(parsed.check().is_err(), "{key}");
+        }
+        // Absent means a single-node transfer.
+        let parsed: StageParams = parse(&stage_params()).unwrap();
+        assert!(!parsed.split_web);
+    }
+
+    #[derive(Default)]
+    struct Installs {
+        log: Vec<&'static str>,
+    }
+
+    impl Install for Installs {
+        fn web(&mut self) -> Result<(), ActionError> {
+            self.log.push("web");
+            Ok(())
+        }
+        fn worker(&mut self) -> Result<Vec<Unit>, ActionError> {
+            self.log.push("worker");
+            Ok(vec![
+                Unit {
+                    name: "orbit-process-1-queue.service".into(),
+                    running: true,
+                },
+                Unit {
+                    name: "orbit-schedule-2.timer".into(),
+                    running: true,
+                },
+            ])
+        }
+        fn restart_web(&mut self) -> Result<(), ActionError> {
+            self.log.push("restart");
+            Ok(())
+        }
+    }
+
+    /// A split web destination gets the web server only: no Process unit or Schedule timer is installed or started.
+    /// A single-node destination still gets its work.
+    #[test]
+    fn a_split_web_destination_installs_only_the_web_server() {
+        let mut i = Installs::default();
+        let units = install_destination(&mut i, true).unwrap();
+        assert!(units.is_empty());
+        assert_eq!(i.log, ["web", "restart"]);
+        let mut m = Fake {
+            address: "10.253.2.40".into(),
+            ..Fake::default()
+        };
+        bring_up(&mut m, SHA, |_| {
+            install_destination(&mut Installs::default(), true)
+        })
+        .unwrap();
+        assert!(
+            m.log.borrow().contains(&"enable ".to_owned()),
+            "{:?}",
+            m.log
+        );
+
+        let mut i = Installs::default();
+        let units = install_destination(&mut i, false).unwrap();
+        assert_eq!(units.len(), 2);
+        assert_eq!(i.log, ["web", "worker", "restart"]);
+    }
+
+    /// Without `split_web` both split refusals stay; with it they are lifted.
+    #[test]
+    fn split_releases_are_refused_without_split_web() {
+        for detail in [
+            "the Instance runs on a separate worker node",
+            "the live release is a split worker release",
+        ] {
+            let err = split_refusal(false, true, detail).unwrap_err();
+            assert_eq!(err.code(), "instance.transfer_split_unsupported");
+            assert!(err.message().ends_with(detail), "{err}");
+            split_refusal(true, true, detail).unwrap();
+            split_refusal(false, false, detail).unwrap();
+        }
+    }
+
+    fn web_devices(
+        workspace: &str,
+        shared: &str,
+    ) -> std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> {
+        let disk = |source: &str, path: &str| {
+            [
+                ("type", "disk"),
+                ("pool", "local"),
+                ("source", source),
+                ("path", path),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect()
+        };
+        [
+            ("workspace".to_owned(), disk(workspace, "/srv/workspace")),
+            ("shared".to_owned(), disk(shared, "/srv/shared")),
+        ]
+        .into_iter()
+        .collect()
+    }
+
+    /// A split web export checks the release's volumes, its mounts and that it runs no work before anything stops.
+    #[test]
+    fn the_split_web_topology_is_checked_before_the_drain() {
+        let workspace = "workspace-4-aaaaaaaaaaaa";
+        let volumes: Vec<String> = ["workspace-stage-4", workspace, "instance-4-shared"]
+            .map(String::from)
+            .to_vec();
+        let devices = web_devices(workspace, "instance-4-shared");
+        assert_eq!(
+            check_split_web(4, SHA, "local", &volumes, &record(), &devices).unwrap(),
+            workspace
+        );
+        let worker_record = Record {
+            units: vec![Unit {
+                name: "orbit-process-1-queue.service".into(),
+                running: true,
+            }],
+            ..record()
+        };
+        let other_workspace = web_devices("workspace-4-cccccccccccc", "instance-4-shared");
+        let other_shared = web_devices(workspace, "instance-5-shared");
+        let no_stage: Vec<String> = volumes[1..].to_vec();
+        let no_workspace: Vec<String> = vec![volumes[0].clone(), volumes[2].clone()];
+        for (volumes, record, devices, pool) in [
+            (&no_stage, &record(), &devices, "local"),
+            (&no_workspace, &record(), &devices, "local"),
+            (&volumes, &worker_record, &devices, "local"),
+            (&volumes, &record(), &other_workspace, "local"),
+            (&volumes, &record(), &other_shared, "local"),
+            (&volumes, &record(), &devices, "other"),
+        ] {
+            let err = check_split_web(4, SHA, pool, volumes, record, devices).unwrap_err();
+            assert_eq!(err.code(), "instance.transfer_split_unsupported");
+        }
+    }
+
+    fn worker_work() -> Vec<UnitState> {
+        let mut work = work();
+        work.push(UnitState {
+            name: "orbit-process-4-ssr.service".into(),
+            active: true,
+            enabled: true,
+        });
+        work
+    }
+
+    fn ssr() -> Vec<orbit_proto::production::ExposedService> {
+        vec![orbit_proto::production::ExposedService {
+            kind: orbit_proto::production::ExposedServiceKind::Ssr,
+            unit_name: "orbit-process-4-ssr.service".into(),
+            listen_ip: std::net::Ipv4Addr::new(10, 44, 0, 10),
+            host_port: 20_084,
+            container_port: 13_714,
+            web_peer_ip: Some(std::net::Ipv4Addr::new(10, 44, 0, 12)),
+        }]
+    }
+
+    /// The retained worker records its work once per transfer: a repeated drain stops again but never records the
+    /// units it already stopped. The exposed SSR keeps serving, and Schedule runs are drained after the timers stop.
+    #[test]
+    fn the_worker_quiesce_records_its_work_once_per_transfer() {
+        let mut m = Fake {
+            running: worker_work(),
+            ..Fake::default()
+        };
+        let work = quiesce_worker(&mut m, "op-transfer-1", SHA, &ssr()).unwrap();
+        assert_eq!(work, worker_work());
+        assert_eq!(
+            m.log.take(),
+            [
+                "capture",
+                "save",
+                "stop orbit-process-1-queue.service,orbit-schedule-2.timer,orbit-process-3-idle.service",
+                "runs",
+            ]
+        );
+        assert!(
+            m.running
+                .iter()
+                .any(|u| u.name == "orbit-process-4-ssr.service" && u.active)
+        );
+        // The retry finds the units stopped; the record keeps what ran before the first drain.
+        let again = quiesce_worker(&mut m, "op-transfer-1", SHA, &ssr()).unwrap();
+        assert_eq!(again, worker_work());
+        assert_eq!(
+            m.log.take(),
+            [
+                "stop orbit-process-1-queue.service,orbit-schedule-2.timer,orbit-process-3-idle.service",
+                "runs",
+            ]
+        );
+        assert_eq!(m.saved.as_ref().unwrap().1, worker_work());
+        // A drain whose Schedule runs outlast the wait fails with the record kept for the retry.
+        let mut m = Fake {
+            running: worker_work(),
+            fail: Some("runs"),
+            ..Fake::default()
+        };
+        assert!(quiesce_worker(&mut m, "op-transfer-1", SHA, &ssr()).is_err());
+        assert_eq!(m.saved.as_ref().unwrap().1, worker_work());
+    }
+
+    /// The restore restarts only what was enabled or running before the quiesce, once; another transfer's restore
+    /// leaves the record alone.
+    #[test]
+    fn the_worker_restore_restarts_what_ran_once() {
+        let mut m = Fake {
+            running: worker_work(),
+            ..Fake::default()
+        };
+        quiesce_worker(&mut m, "op-transfer-1", SHA, &ssr()).unwrap();
+        quiesce_worker(&mut m, "op-transfer-1", SHA, &ssr()).unwrap();
+        m.log.take();
+        assert!(
+            restore_worker(&mut m, "op-transfer-2", SHA)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(m.log.take().is_empty());
+        assert!(m.saved.is_some());
+        let restored = restore_worker(&mut m, "op-transfer-1", SHA).unwrap();
+        assert_eq!(restored.len(), 3);
+        assert!(
+            !restored
+                .iter()
+                .any(|u| u.name == "orbit-process-3-idle.service")
+        );
+        assert_eq!(
+            m.log.take(),
+            [
+                "restore orbit-process-1-queue.service:11,orbit-schedule-2.timer:11,orbit-process-4-ssr.service:11",
+                "forget",
+            ]
+        );
+        assert!(
+            restore_worker(&mut m, "op-transfer-1", SHA)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(m.log.take().is_empty());
     }
 
     #[test]

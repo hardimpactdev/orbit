@@ -36,7 +36,47 @@ REGISTER = "conn/apps/server/orbit/t3-orbit-register"
 # Removed in 2D-7; tests write it again to prove a returning upload is caught.
 THREAD_PUSH = "conn/apps/server/crates/conn-server/src/thread_push.rs"
 ORBIT_LINK = "conn/apps/server/crates/conn-server/src/orbit_link.rs"
+# conn-orbit's test-only GET /api/v1/conn/panels helper is gone (3L). Mutations that prove `fn`
+# limits, non-call classification and per-site Commander decisions plant a copy of it here.
 PANELS = "conn/crates/conn-orbit/src/panels.rs"
+PANELS_HELPER = """//! A test-only Gateway helper, planted to exercise the inventory's rules.
+use super::gateway::GatewayRequest;
+
+impl OrbitProfileClient {
+    pub async fn list_panels(&self) -> ProfileResult<Value> {
+        let request = GatewayRequest::get("/panels");
+        self.send(request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    async fn lists(c: &OrbitProfileClient) {
+        let _ = c.list_panels().await;
+    }
+}
+"""
+PANELS_SITE = 6
+PANELS_ROW = {
+    "consumer": "conn-orbit", "file": PANELS,
+    "site": {"kind": "gateway-request", "method": "GET", "shape": "/api/v1/conn/panels",
+             "fn": "list_panels"},
+    "status": "test-only", "owner": "none: docs/openapi.json does not serve it",
+    "retirement": {"owner": "Conn shared core (conn-orbit)", "decision": "a test fixture",
+                   "reason": "only its own tests call it"}}
+PANELS_UNSUPPORTED = {
+    "caller": "conn-orbit", "file": PANELS, "method": "GET", "path": "/api/v1/conn/panels",
+    "status": "test-only", "sites": 1, "why": "only its own tests call it"}
+PANELS_DECISION = {
+    "call": "conn-orbit", "method": "GET", "path": "/api/v1/conn/panels", "decision": "removal",
+    "file": PANELS, "status": "test-only", "sites": 1, "owner": "Conn shared core (conn-orbit)",
+    "adopted": False, "decide": "Nick", "impact": "only tests run the helper"}
+PANELS_NON_CALLER = {
+    "what": "OrbitProfileClient::list_panels", "file": PANELS, "status": "test-only",
+    "only_in_tests": "list_panels",
+    "holds": "pub async fn list_panels\\(&self\\)[^{]*\\{\\s*let request = "
+             "GatewayRequest::get\\(\"/panels\"\\);",
+    "note": "the planted GET /api/v1/conn/panels helper"}
 THREAD_START = "conn/crates/conn-orbit/src/thread_start.rs"
 MODULE = "conn/apps/server/crates/conn-server/src/sleeper"
 OPERATIONS = "conn/apps/server/crates/conn-gateway-api/operations.txt"
@@ -69,7 +109,7 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (38, 82, 1))
+                          counts["use_records_test_only"]), (38, 82, 0))
         self.assertEqual(counts["served_ids_called"], 52)
         self.assertEqual(counts["served_ids_called_by"], {"conn": 48, "orbit": 4, "orbit_local": 2})
 
@@ -88,10 +128,10 @@ class RealTree(unittest.TestCase):
         self.assertNotIn(("GET", "/api/v1/conn/environments/{environment}/pairings/{pairing}"), state)
         # 2D-3 removed managed mode: nothing posts to /conn/managed any more.
         self.assertFalse([k for k in state if k[1].startswith("/api/v1/conn/managed/")])
-        self.assertEqual(state[("GET", "/api/v1/conn/panels")], ("test-only", None))
-        self.assertEqual({o["consumer"]: o["status"] for o in self.other
-                          if o["kind"] == "classified"},
-                         {"OrbitProfileClient::list_panels": "test-only"})
+        # 3L removed conn-orbit's test-only panels helper: no test-only call or non-call is left.
+        self.assertNotIn(("GET", "/api/v1/conn/panels"), state)
+        self.assertNotIn("test-only", {s for s, _ in state.values()})
+        self.assertEqual([o for o in self.other if o["kind"] == "classified"], [])
         arms = [c for c in self.calls if c["kind"] == "allowlist"]
         self.assertEqual(len(arms), 38)
         self.assertTrue(all(c["status"] == "supported" and c["id"] for c in arms))
@@ -148,7 +188,23 @@ class Mutations(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
+    def plant_panels_helper(self) -> None:
+        """A test-only GET /api/v1/conn/panels helper with its row, baseline entry, Commander
+        decision and non-call classification, as conn-orbit had before 3L removed it."""
+        self.add(PANELS, PANELS_HELPER)
+        path = self.tmp / callers.DATA
+        data = json.loads(path.read_text())
+        data["rows"].append(PANELS_ROW)
+        data["unsupported"].append(PANELS_UNSUPPORTED)
+        data["commander"]["decisions"].append(PANELS_DECISION)
+        data["non_callers"].append(PANELS_NON_CALLER)
+        path.write_text(json.dumps(data))
+
     def test_the_sparse_copy_passes(self):
+        self.assertEqual(problems(self.tmp), [])
+
+    def test_the_planted_panels_helper_passes(self):
+        self.plant_panels_helper()
         self.assertEqual(problems(self.tmp), [])
 
     def test_a_new_call_in_an_existing_file(self):
@@ -231,6 +287,7 @@ class Mutations(unittest.TestCase):
             "now served: PUT /api/v1/conn/me/push-device is conn-push-device-set; mark it supported"])
 
     def test_the_panels_helper_called_outside_tests(self):
+        self.plant_panels_helper()
         self.add("conn/crates/conn-orbit/src/use_panels.rs",
                  "pub async fn load(c: &Client) { let _ = c.list_panels().await; }\n")
         self.assertEqual(problems(self.tmp), [
@@ -343,6 +400,7 @@ class Regressions(Mutations):
         self.assertTrue(found[0].startswith(f"{ORBIT_LINK} has 2 literal sites GET /api/v1/nodes"), found)
 
     def test_a_renamed_panels_helper_called_from_shipped_code(self):
+        self.plant_panels_helper()
         self.edit(PANELS, "pub async fn list_panels(&self)", "pub async fn fetch_panels(&self)")
         self.edit(CLIENT, "    pub async fn list_tasks(&self",
                   "    pub async fn panels(&self) { let _ = self.profiles.fetch_panels().await; }\n\n"
@@ -350,20 +408,22 @@ class Regressions(Mutations):
         found = problems(self.tmp)
         self.assertIn("stale caller row: GET /api/v1/conn/panels (conn-orbit) not found in "
                       f"{PANELS} fn list_panels", found)
-        self.assertIn(f"undocumented Gateway call: GET /api/v1/conn/panels at {PANELS}:201", found)
+        self.assertIn(f"undocumented Gateway call: GET /api/v1/conn/panels at {PANELS}:{PANELS_SITE}",
+                      found)
         self.assertIn("classification broken: OrbitProfileClient::list_panels "
                       f"({PANELS}) no longer holds; add a caller row", found)
 
     def test_a_second_panels_request(self):
+        self.plant_panels_helper()
         self.edit(PANELS, "        let request = GatewayRequest::get(\"/panels\");",
                   "        let request = GatewayRequest::get(\"/panels\");\n"
                   "        let _again = GatewayRequest::get(\"/panels\");")
         self.assertEqual(problems(self.tmp), [
-            f"{PANELS} has 2 gateway-request sites GET /api/v1/conn/panels (lines 201, 202), "
-            "its row names 1: document the new one",
+            f"{PANELS} has 2 gateway-request sites GET /api/v1/conn/panels "
+            f"(lines {PANELS_SITE}, {PANELS_SITE + 1}), its row names 1: document the new one",
             # The Commander decision names one site too.
             "Commander call GET /api/v1/conn/panels (conn-orbit) has 2 sites in "
-            f"{PANELS}; its entry names 1: {PANELS}:201"])
+            f"{PANELS}; its entry names 1: {PANELS}:{PANELS_SITE}"])
 
     def test_a_swift_component_chain_and_a_late_http_method(self):
         self.edit(PUSH, "    // MARK: - Gateway calls",
@@ -396,13 +456,15 @@ class Regressions(Mutations):
         self.assertRegex(found[0], r"^allowlist is_allowed_conn_method admits Post outside a")
 
     def test_a_raised_gap_count_needs_the_baseline_too(self):
+        self.plant_panels_helper()
         self.edit(PANELS, "        let request = GatewayRequest::get(\"/panels\");",
                   "        let request = GatewayRequest::get(\"/panels\");\n"
                   "        let _again = GatewayRequest::get(\"/panels\");")
         self.json_row(PANELS, "/api/v1/conn/panels", count=2)
         found = problems(self.tmp)
         self.assertIn("unsupported Hub call conn-orbit GET /api/v1/conn/panels (test-only) has 2 call sites "
-                      f"in {PANELS} (lines 201, 202), its baseline entry names 1", found)
+                      f"in {PANELS} (lines {PANELS_SITE}, {PANELS_SITE + 1}), its baseline entry names 1",
+                      found)
 
     def test_baseline_entries_are_exact_and_unique(self):
         path = self.tmp / callers.DATA
@@ -456,7 +518,7 @@ UNSUPPORTED_NOT_GAP = [
     "instance-complete"]
 # 2D-7 removed the last caller of an unsupported release 2214 id (conn-thread-record).
 GAP_IDS: list[str] = []
-COUNTS = {"unresolved": 0, "replaced": 7, "removal": 11, "excluded": 2, "station": 13,
+COUNTS = {"unresolved": 0, "replaced": 7, "removal": 10, "excluded": 2, "station": 13,
           "station_gap": 0, "replaced_with_loss": 5}
 NOT_DECIDED = ("release 2214 id {} ({} {}) is unsupported and has no Commander decision, station "
                "entry or GAP retirement")
@@ -481,7 +543,7 @@ class CommanderReal(unittest.TestCase):
     def test_no_request_is_unresolved_and_the_counts_are_exact(self):
         self.assertEqual(self.view["problems"], [])
         self.assertEqual(self.view["counts"], COUNTS)
-        self.assertEqual(len(self.view["requests"]), 30 + 3)
+        self.assertEqual(len(self.view["requests"]), 30 + 2)
         by = {}
         for r in self.view["requests"]:
             by.setdefault(r["status"], []).append(r["request"] or f"{r['method']} {r['path']}")
@@ -495,7 +557,8 @@ class CommanderReal(unittest.TestCase):
         self.assertEqual(sorted(by["replaced"]), [
             "conn-environment-list", "conn-instance-create", "conn-profile-settings-update",
             "conn-project-list", "conn-realtime-show", "conn-task-list", "conn-task-show"])
-        self.assertIn("GET /api/v1/conn/panels", by["removal"])
+        # 3L removed the test-only panels call; every removal left is a release 2214 id.
+        self.assertTrue(all(r in UNSUPPORTED_NOT_GAP for r in by["removal"]), by["removal"])
 
     def test_every_unsupported_release_id_and_live_gap_is_accounted_for_once(self):
         ids = [r["request"] for r in self.view["requests"] if r["request"]]
@@ -522,9 +585,9 @@ class CommanderReal(unittest.TestCase):
     def test_the_subcommand_lists_every_request_and_exits_zero(self):
         code, out = run("commander")
         self.assertEqual(code, 0, out)
-        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 11, excluded 2, station 13 "
+        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 10, excluded 2, station 13 "
                       "(0 GAP)", out)
-        self.assertEqual(len([l for l in out.splitlines() if not l.startswith("commander:")]), 33)
+        self.assertEqual(len([l for l in out.splitlines() if not l.startswith("commander:")]), 32)
         self.assertNotIn("UNRESOLVED", out)
         self.assertNotIn("FAIL", out)
         code, out = run("commander", "--json", "-")
@@ -549,15 +612,15 @@ DOC_245 = [("POST", "/api/v1/conn/managed/realtime"), ("POST", "/api/v1/conn/man
 
 
 class Document245(unittest.TestCase):
-    """The guard's baseline against document 245: its ten gaps are Station's and 2D-4's, and the
-    only baseline entry 245 does not name is the test-only Commander panels call."""
+    """The guard's baseline against document 245: its ten gaps are Station's and 2D-4's, and 245
+    names every baseline entry since 3L removed the test-only Commander panels call."""
 
-    def test_the_baseline_equals_245_plus_the_panels_call(self):
+    def test_the_baseline_is_within_245(self):
         data = callers.load(ROOT)
         baseline = {(e["method"], callers.shape(e["path"])): e for e in data["unsupported"]}
         doc = {(m, callers.shape(p)) for m, p in DOC_245}
         self.assertEqual(len(doc), 10)
-        self.assertEqual(sorted(set(baseline) - doc), [("GET", "/api/v1/conn/panels")])
+        self.assertEqual(sorted(set(baseline) - doc), [])
         # 245's two Station pairing gaps left the baseline when 2B-7 removed their only caller, its
         # five managed gaps when 2D-3 removed managed mode, and the threads POST when 2D-7 removed
         # the thread title upload.
@@ -601,18 +664,17 @@ class Commander(Mutations):
         expected = [NOT_DECIDED.format(i, old[i]["method"], old[i]["path"])
                     for i in UNSUPPORTED_NOT_GAP]
         expected += [
-            f"unclassified Commander call: GET /api/v1/conn/panels (conn-orbit) at {PANELS}:201",
             f"unclassified Commander call: PUT /api/v1/conn/me/push-device (iPhone PushRegistration) "
             f"at {PUSH}:125",
             "unclassified Commander call: DELETE /api/v1/conn/me/push-device/{} (iPhone "
             f"PushRegistration) at {PUSH}:105"]
         self.assertEqual(found, expected)
-        self.assertEqual(len(found), 33)
+        self.assertEqual(len(found), 32)
         code, out = run("commander", "--root", str(self.tmp))
         self.assertEqual(code, 1)
-        self.assertIn("commander: unresolved 33, replaced 0 (0 with loss), removal 0, excluded 0, station 0 "
+        self.assertIn("commander: unresolved 32, replaced 0 (0 with loss), removal 0, excluded 0, station 0 "
                       "(0 GAP)", out)
-        self.assertEqual(out.count("UNRESOLVED"), 33)
+        self.assertEqual(out.count("UNRESOLVED"), 32)
 
     def test_without_the_block_nothing_passes_and_nothing_crashes(self):
         path = self.tmp / callers.DATA
@@ -624,8 +686,8 @@ class Commander(Mutations):
                                    "Hub does not serve needs a decision")
         self.assertEqual(sum(f.startswith("release 2214 id ") for f in found), 30)
         self.assertEqual(sum(f.startswith("unclassified client for an unsupported call: ")
-                             for f in found), 3)
-        self.assertEqual(len(found), 1 + 30 + 3)
+                             for f in found), 2)
+        self.assertEqual(len(found), 1 + 30 + 2)
         self.assertEqual(run("commander", "--root", str(self.tmp))[0], 1)
 
     def test_an_invented_unmapped_commander_call_is_rejected(self):
@@ -666,7 +728,7 @@ class Commander(Mutations):
         self.assertIn("/api/v1/conn/widgets", found[0])
         code, out = run("commander", "--root", str(self.tmp))
         self.assertEqual(code, 1, out)
-        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 11, excluded 2, "
+        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 10, excluded 2, "
                       "station 13 (0 GAP); coverage incomplete: 1 inventory problems", out)
         self.assertIn(f"FAIL {found[0]}", out)
         code, out = run("commander", "--root", str(self.tmp), "--json", "-")
@@ -947,6 +1009,7 @@ class Commander(Mutations):
             "(conn-project-list-v2); it is not a gap"])
 
     def test_a_live_call_that_the_document_now_serves_fails_both_ways(self):
+        self.plant_panels_helper()
         path = self.tmp / callers.OPENAPI
         doc = json.loads(path.read_text())
         doc["paths"]["/api/v1/conn/panels"] = {"get": {"operationId": "conn-panel-list"}}
@@ -1031,6 +1094,7 @@ class Commander(Mutations):
             "commander station entry conn-me: not an unsupported release 2214 id"])
 
     def test_excluding_a_call_that_is_not_the_push_pair_fails(self):
+        self.plant_panels_helper()
         def change(block):
             block["excluded"].append({"caller": "conn-orbit", "method": "GET",
                                       "path": "/api/v1/conn/panels", "file": PANELS,

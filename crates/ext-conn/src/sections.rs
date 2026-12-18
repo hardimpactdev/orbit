@@ -8,6 +8,7 @@
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use orbit_extension::ProjectFacts;
 use serde_json::{Map, Value, json};
 
 use crate::validation::{Lookup, Reference, Validator};
@@ -44,6 +45,10 @@ const PANELS_SCHEMA: i64 = 2;
 const MAX_PANELS: usize = 64;
 const MAX_PANEL_TOOLS: usize = 32;
 const MAX_PANELS_BYTES: usize = 128 * 1024;
+/// The platforms a panel can declare. A panel that declares none, or only `desktop`, is desktop-only; `mobile` is an
+/// opt-in that needs the numeric `orbitProjectId` of its source Project.
+const PANEL_PLATFORMS: [&str; 2] = ["desktop", "mobile"];
+const MOBILE: &str = "mobile";
 const MAX_DOCUMENT_BYTES: usize = 4 * 1024 * 1024;
 
 /// The longest workspace picture Conn keeps (`WORKSPACE_IMAGE_MAX_CHARS`).
@@ -599,6 +604,8 @@ fn panel(v: &mut Validator, path: &str, value: &Value) {
             "url",
             "previewUrl",
             "orbitProject",
+            "orbitProjectId",
+            "platforms",
             "environmentId",
             "tools",
             "dev",
@@ -615,13 +622,33 @@ fn panel(v: &mut Validator, path: &str, value: &Value) {
     orbit_panel(v, path, item);
 }
 
+/// An Orbit panel names its source Project by `orbitProject`, its API slug. A row may also carry `orbitProjectId`,
+/// that Project's numeric ID, which must name the same Project. A slug-only row stays readable and desktop-only: the
+/// phone shows a panel only when it opts in with `platforms` containing `mobile` and carries a valid `orbitProjectId`.
 fn orbit_panel(v: &mut Validator, path: &str, item: &Map<String, Value>) {
-    if let Some(project) = v.required_string(path, item, "orbitProject", usize::MAX) {
-        v.lookup(Lookup {
+    let project = v.required_string(path, item, "orbitProject", usize::MAX);
+    let project_id = orbit_project_id(v, path, item);
+    match (project, project_id) {
+        (Some(slug), Some(id)) => v.lookup(Lookup {
+            path: format!("{path}.orbitProjectId"),
+            reference: Reference::ProjectId {
+                slug: slug.to_owned(),
+            },
+            value: id.to_string(),
+        }),
+        (Some(slug), None) => v.lookup(Lookup {
             path: format!("{path}.orbitProject"),
             reference: Reference::Project,
-            value: project.to_owned(),
-        });
+            value: slug.to_owned(),
+        }),
+        (None, _) => {}
+    }
+    if panel_platforms(v, path, item) && project_id.is_none() {
+        let field = format!("{path}.platforms");
+        v.fail(
+            &field,
+            format!("A panel offered on {MOBILE} needs a numeric {path}.orbitProjectId."),
+        );
     }
     if let Some(environment) = item.get("environmentId") {
         let field = format!("{path}.environmentId");
@@ -703,6 +730,57 @@ fn orbit_panel(v: &mut Validator, path: &str, item: &Map<String, Value>) {
             );
         }
     }
+}
+
+/// `orbitProjectId` when the row carries a valid one: a JSON integer of at least 1.
+fn orbit_project_id(v: &mut Validator, path: &str, item: &Map<String, Value>) -> Option<i64> {
+    let value = item.get("orbitProjectId")?;
+    match value.as_i64() {
+        Some(id) if value.is_i64() && id >= 1 => Some(id),
+        _ => {
+            let field = format!("{path}.orbitProjectId");
+            v.fail(
+                &field,
+                format!("The {field} field must be an integer of at least 1."),
+            );
+            None
+        }
+    }
+}
+
+/// Checks `platforms`, a list of distinct names from [`PANEL_PLATFORMS`], and returns whether it opts in to mobile.
+fn panel_platforms(v: &mut Validator, path: &str, item: &Map<String, Value>) -> bool {
+    let Some(platforms) = item.get("platforms") else {
+        return false;
+    };
+    let field = format!("{path}.platforms");
+    let Some(platforms) = v.list(&field, platforms, PANEL_PLATFORMS.len()) else {
+        return false;
+    };
+    let mut seen = BTreeSet::new();
+    for (i, platform) in platforms.iter().enumerate() {
+        let at = format!("{field}.{i}");
+        match platform.as_str() {
+            Some(name) if PANEL_PLATFORMS.contains(&name) => {
+                if !seen.insert(name) {
+                    v.fail(&at, format!("The {at} field has a duplicate value."));
+                }
+            }
+            _ => v.fail(
+                &at,
+                format!(
+                    "The {at} field must be one of {}.",
+                    PANEL_PLATFORMS.join(", ")
+                ),
+            ),
+        }
+    }
+    seen.contains(MOBILE)
+}
+
+/// Whether `found`, the Project an `orbitProjectId` names, is the one the panel's `orbitProject` slug names.
+pub(crate) fn is_source_project(found: Option<&ProjectFacts>, slug: &str) -> bool {
+    found.is_some_and(|project| project.slug == slug)
 }
 
 fn panel_tools(v: &mut Validator, path: &str, tools: &[Value]) {

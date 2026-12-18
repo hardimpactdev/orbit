@@ -61,8 +61,7 @@ pub use gateway::{
 };
 pub use held_session::{HeldSessionError, HeldSessionRequest};
 pub use panels::{
-    OrbitPanelDescriptor, OrbitPanelPlatform, OrbitPanelTool, OrbitPanelsClient, decode_panels,
-    panel_to_wire,
+    OrbitPanelDescriptor, OrbitPanelPlatform, OrbitPanelTool, decode_panels, panel_to_wire,
 };
 pub use profile::{
     APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, MAX_PROFILE_PANELS, OrbitNode, OrbitProfile,

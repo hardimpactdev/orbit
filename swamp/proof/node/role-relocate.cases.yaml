@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `node` family: `node:role:relocate` (`node.role_relocate`).
 # Ported from archived Orbit contract specs
-# and aligned with crates/gateway/src/api/node_relocate.rs & operations/relocate/ (websocket, ingress, app-dev).
+# and aligned with crates/gateway/src/api/node_relocate.rs & operations/relocate/ (websocket, ingress, app-dev, database).
 command: node:role:relocate
 chart: node/role-relocate
 target: app-prod
@@ -57,15 +57,15 @@ cases:
     covers: [refused, validation]
     variants:
       - {name: missing-force, node: app-prod, role: websocket, body: {}}
-      - {name: non-relocatable-role, node: app-prod, role: database, body: {force: true}}
       - {name: unknown-role, node: app-prod, role: not-a-role, body: {force: true}}
       - {name: unknown-body-field, node: app-prod, role: websocket, body: {role: websocket, force: true}}
       - {name: same-source-and-target, node: app-dev, role: websocket, body: {force: true, from: app-dev}}
       - {name: source-does-not-hold-role, node: app-dev, role: websocket, body: {force: true, from: app-prod}}
       - {name: app-dev-missing-force, node: app-prod, role: app-dev, body: {from: app-dev}}
       - {name: app-dev-same-source-and-target, node: app-dev, role: app-dev, body: {force: true, from: app-dev}}
+      - {name: database-missing-force, node: app-prod, role: database, body: {from: app-dev}}
     summary: >-
-      Missing force (also for app-dev), non-relocatable or unknown role, unknown body keys, or wrong source (also an
+      Missing force (also for app-dev and database), unknown role, unknown body keys, or wrong source (also an
       app-dev source that is the target) returns 422 validation.failed.
     act:
       - api:
@@ -132,7 +132,7 @@ cases:
             code: validation.failed
             request: none
             json:
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev."}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database."}
       - api:
           method: POST
           path: nodes/app-prod/roles/gateway/relocate
@@ -142,7 +142,7 @@ cases:
             code: validation.failed
             request: none
             json:
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev."}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database."}
       - api:
           method: POST
           path: nodes/app-prod/roles/gateway/relocate
@@ -152,7 +152,7 @@ cases:
             code: validation.failed
             request: none
             json:
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev."}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database."}
       - mcp:
           tool: node-role-relocate
           arguments: {node: app-prod, role: gateway, force: true}
@@ -163,7 +163,7 @@ cases:
             request: none
             json:
               - {path: status, equals: 422}
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev."}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database."}
       - mcp:
           tool: node-role-relocate
           arguments: {node: app-prod, role: gateway, force: false}
@@ -174,7 +174,7 @@ cases:
             request: none
             json:
               - {path: status, equals: 422}
-              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev."}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database."}
     expect:
       - unchanged: {since: act, what: [operations]}
       - api:

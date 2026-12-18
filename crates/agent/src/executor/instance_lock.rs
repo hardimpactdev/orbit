@@ -129,6 +129,13 @@ pub fn try_hold(id: u64) -> Option<Guard> {
     })
 }
 
+/// Try background maintenance without waiting for an order or resetting the idle window.
+pub fn try_hold_preserving_activity(id: u64) -> Option<Guard> {
+    let mut guard = try_hold(id)?;
+    guard.preserve_activity();
+    Some(guard)
+}
+
 fn is_recent(activity: &Activity, idle: Duration, now: Instant) -> bool {
     match activity {
         Activity::Held => true,

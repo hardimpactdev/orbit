@@ -3806,6 +3806,7 @@ dependencies = [
  "percent-encoding",
  "rcgen",
  "reqwest",
+ "rusqlite",
  "rustls-pki-types",
  "rustls-webpki",
  "serde",

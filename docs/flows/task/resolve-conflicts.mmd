@@ -59,7 +59,7 @@ sequenceDiagram
       %%> - the task's own Instance is still active in the task's Project (`409 tasks.instance_unavailable`) and its node is online (`409 tasks.capacity_unavailable`); a sleeping task instance is woken before the turn is sent again
       %%> - no trusted feedback arrived since (`409 tasks.repair_held`)
       %%> - the pull request is still the task's own, open and not a draft, on the task's branch (`409 tasks.not_published`)
-      %%> - its live head is still the round's pinned head and its base is still the expected target branch (`409 tasks.publication_moved`); a base branch that moved past the pinned base is not a refusal, because the round merges the pinned base and a later event or request checks the new one after this round ends
+      %%> - its live head is still the round's pinned head and its base is still the expected target branch (`409 tasks.publication_moved`); a base branch that moved past the pinned base is not a refusal: a round whose pinned base was already fetched merges it, and a later event or request checks the new one after this round ends
       %%> - GitHub could not be read: `503 github.unavailable`, and nothing is sent
       alt a check fails
         G--xC: Error reply<br/>409 · 503 · round kept · turn_failed kept
@@ -68,6 +68,7 @@ sequenceDiagram
       else still eligible
         G->>I: Send the saved turn again<br/>same prompt · same client request ID
         %%> What it does:
+        %%> - a round whose pinned base was never fetched, so its turn never reached Conn, is first re-pinned to the live tip of the target branch in one transaction: the same round row with the new base, the turn's prompt naming it and a fresh client request ID; `turn_failed` stays until Conn accepts the turn, and a fetch the target outruns again fails as before
         %%> - the node fetches the pinned base first if its earlier fetch failed
         %%> - Conn answers a client request ID it already accepted with that run, so the same ID asks Conn about the turn and never starts a second one
         alt Conn accepts the turn or already had it

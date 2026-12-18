@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::orbit_panels::{FfiOrbitPanel, mobile_panels};
 use conn_orbit::board::{BoardLane, task_card_detail, tasks_board_lanes};
 use conn_orbit::detail::{
     AgentRow, StatusTone, SubtaskLead, agent_state_text, agent_state_tone, agents_for,
@@ -495,7 +496,7 @@ impl From<ProfileAppearance> for FfiOrbitAppearance {
     }
 }
 
-/// Settings snapshot for one Orbit profile (workspaces + appearance section).
+/// Settings snapshot for one Orbit profile (workspaces, appearance and mobile panels).
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct FfiOrbitProfileSettings {
     pub profile_id: i64,
@@ -503,6 +504,9 @@ pub struct FfiOrbitProfileSettings {
     pub updated_at: String,
     pub workspaces: Vec<FfiOrbitWorkspace>,
     pub appearance: Option<FfiOrbitAppearance>,
+    /// Enabled Orbit panels that opt in to mobile with a numeric source Project ID.
+    #[uniffi(default)]
+    pub mobile_panels: Vec<FfiOrbitPanel>,
 }
 
 impl From<OrbitProfileSettings> for FfiOrbitProfileSettings {
@@ -510,12 +514,14 @@ impl From<OrbitProfileSettings> for FfiOrbitProfileSettings {
         let appearance = extract_section(&settings, APPEARANCE_SECTION)
             .and_then(|map| parse_profile_appearance(&Value::Object(map)))
             .map(Into::into);
+        let mobile_panels = mobile_panels(&settings);
         Self {
             profile_id: settings.profile_id,
             version: settings.version,
             updated_at: settings.updated_at,
             workspaces: settings.workspaces.into_iter().map(Into::into).collect(),
             appearance,
+            mobile_panels,
         }
     }
 }

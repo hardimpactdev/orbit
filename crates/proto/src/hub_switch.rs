@@ -7,8 +7,17 @@
 //!
 //! Permission never outlives its deadline: an expired deadline or a wall clock that went backwards (an uncertain
 //! clock) ends it, also across restarts, because the deadline and the latest observed time are persisted.
+//!
+//! A switch that moves the WireGuard hub also carries the node's tunnel. A peer re-points its one hub peer at
+//! [`HubEndpoints::vpn_hub_endpoint`]; the destination hub stages [`WireGuardHubPlan`] passively with its prepare and
+//! becomes the hub only on execute. The Technician renders both interface files at prepare, while the old control
+//! channel still answers, and persists them as [`WireGuardPlan`]: switch and rollback then run from that file alone.
+//! The former hub is fenced ([`action::VPN_HUB_FENCE`](crate::action::VPN_HUB_FENCE)) and retired
+//! ([`action::VPN_HUB_RETIRE`](crate::action::VPN_HUB_RETIRE)) with its private DNS left as it is; a fenced hub is
+//! never brought back by a rollback.
 
 use std::fmt;
+use std::net::Ipv4Addr;
 
 use base64::Engine as _;
 use chrono::{DateTime, Duration, Utc};
@@ -106,6 +115,10 @@ pub struct HubSwitchPrepare {
     pub destination: HubEndpoints,
     /// When permission to stay switched without confirmation ends.
     pub deadline: DateTime<Utc>,
+    /// On the destination hub: the hub this node becomes. Staged passively by the prepare, applied by the execute.
+    /// Never together with the destination's `vpn_hub_*` fields, which re-point a peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard_hub: Option<WireGuardHubPlan>,
 }
 
 impl HubSwitchPrepare {
@@ -126,7 +139,19 @@ impl HubSwitchPrepare {
         if !valid_step_id(&self.step_id) {
             return Err(HubSwitchError::InvalidStep);
         }
-        self.destination.validate()
+        self.destination.validate()?;
+        if let Some(hub) = &self.wireguard_hub {
+            if self.destination.vpn_hub_endpoint.is_some() {
+                return Err(HubSwitchError::InvalidEndpoints("wireguard_hub"));
+            }
+            hub.validate()?;
+        }
+        Ok(())
+    }
+
+    /// Whether the switch moves this node's WireGuard tunnel: as a peer to another hub, or into the hub itself.
+    pub fn moves_wireguard(&self) -> bool {
+        self.wireguard_hub.is_some() || self.destination.vpn_hub_endpoint.is_some()
     }
 
     /// Checks the prepare as received at `now`: its shape, and a deadline after `now` within
@@ -138,6 +163,127 @@ impl HubSwitchPrepare {
     pub fn validate(&self, now: DateTime<Utc>) -> Result<(), HubSwitchError> {
         self.validate_shape()?;
         check_window(now, self.deadline)
+    }
+}
+
+/// The most peers a hub plan holds; the hub action's own limit.
+pub const MAX_HUB_PEERS: usize = 4096;
+
+/// The hub a destination node becomes: its address in the VPN subnet, its listener and every peer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireGuardHubPlan {
+    /// The hub's own address with the VPN subnet's prefix, such as `10.6.0.1/24`.
+    pub address: String,
+    pub listen_port: u16,
+    pub peers: Vec<WireGuardHubPeer>,
+}
+
+/// One peer of a [`WireGuardHubPlan`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireGuardHubPeer {
+    pub name: String,
+    pub public_key: String,
+    pub address: Ipv4Addr,
+}
+
+impl WireGuardHubPlan {
+    /// Checks the shape; the Technician checks the subnet and duplicates when it renders the hub file.
+    ///
+    /// # Errors
+    ///
+    /// [`HubSwitchError::InvalidEndpoints`] naming the field.
+    pub fn validate(&self) -> Result<(), HubSwitchError> {
+        let cidr = self.address.split_once('/').and_then(|(ip, prefix)| {
+            ip.parse::<Ipv4Addr>().ok()?;
+            prefix.parse::<u8>().ok().filter(|p| (1..=32).contains(p))
+        });
+        if cidr.is_none() {
+            return Err(HubSwitchError::InvalidEndpoints("wireguard_hub.address"));
+        }
+        if self.listen_port == 0 {
+            return Err(HubSwitchError::InvalidEndpoints(
+                "wireguard_hub.listen_port",
+            ));
+        }
+        if self.peers.len() > MAX_HUB_PEERS {
+            return Err(HubSwitchError::InvalidEndpoints("wireguard_hub.peers"));
+        }
+        if !self
+            .peers
+            .iter()
+            .all(|peer| is_public_key(&peer.public_key))
+        {
+            return Err(HubSwitchError::InvalidEndpoints(
+                "wireguard_hub.peers.public_key",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_public_key(key: &str) -> bool {
+    base64::engine::general_purpose::STANDARD
+        .decode(key)
+        .is_ok_and(|bytes| bytes.len() == 32)
+}
+
+/// One side of a WireGuard switch as the node holds it on disk: the interface file (no key, no hook) and whether the
+/// node keeps IPv4 forwarding on as a hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireGuardConfig {
+    /// The interface file's text; `None` when the node has no interface on this side.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<String>,
+    #[serde(default)]
+    pub forwarding: bool,
+}
+
+/// The complete local plan of a WireGuard switch, persisted with the switch before the interface changes: the
+/// interface the node had (the rollback) and the one it switches to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireGuardPlan {
+    /// The interface the plan applies to.
+    pub interface: String,
+    pub prior: WireGuardConfig,
+    pub destination: WireGuardConfig,
+}
+
+impl WireGuardPlan {
+    fn validate(&self) -> Result<(), HubSwitchError> {
+        let interface_ok = (1..=15).contains(&self.interface.len())
+            && self
+                .interface
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        if !interface_ok || self.destination.config.is_none() {
+            return Err(HubSwitchError::InvalidState);
+        }
+        Ok(())
+    }
+}
+
+/// The params of `vpn.hub_fence` and `vpn.hub_retire`: the Operation and step that take the former hub out of service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HubRetirement {
+    pub operation_id: Uuid,
+    pub step_id: String,
+}
+
+impl HubRetirement {
+    /// # Errors
+    ///
+    /// [`HubSwitchError::InvalidStep`].
+    pub fn validate(&self) -> Result<(), HubSwitchError> {
+        if valid_step_id(&self.step_id) {
+            Ok(())
+        } else {
+            Err(HubSwitchError::InvalidStep)
+        }
     }
 }
 
@@ -230,6 +376,9 @@ pub struct HubSwitchState {
     pub observed_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rollback_reason: Option<RollbackReason>,
+    /// The WireGuard interface files of both sides, when the switch moves the tunnel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wireguard: Option<WireGuardPlan>,
 }
 
 impl HubSwitchState {
@@ -243,6 +392,7 @@ impl HubSwitchState {
             prepared_at: now,
             observed_at: now,
             rollback_reason: None,
+            wireguard: None,
         }
     }
 
@@ -264,7 +414,11 @@ impl HubSwitchState {
         if self.observed_at < self.prepared_at || !reason_matches {
             return Err(HubSwitchError::InvalidState);
         }
-        Ok(())
+        match &self.wireguard {
+            Some(plan) => plan.validate(),
+            None if self.prepare.moves_wireguard() => Err(HubSwitchError::InvalidState),
+            None => Ok(()),
+        }
     }
 
     /// The step this switch is bound to.
@@ -394,6 +548,39 @@ mod tests {
                 vpn_hub_public_key: Some(KEY.into()),
             },
             deadline: at(600),
+            wireguard_hub: None,
+        }
+    }
+
+    fn plan() -> WireGuardPlan {
+        WireGuardPlan {
+            interface: "orbit".into(),
+            prior: WireGuardConfig {
+                config: Some("[Interface]\n".into()),
+                forwarding: false,
+            },
+            destination: WireGuardConfig {
+                config: Some("[Interface]\n".into()),
+                forwarding: false,
+            },
+        }
+    }
+
+    fn state(prior: HubEndpoints) -> HubSwitchState {
+        let mut state = HubSwitchState::new(prepare(), prior, at(0));
+        state.wireguard = Some(plan());
+        state
+    }
+
+    fn hub_plan() -> WireGuardHubPlan {
+        WireGuardHubPlan {
+            address: "10.6.0.1/24".into(),
+            listen_port: 51820,
+            peers: vec![WireGuardHubPeer {
+                name: "beast".into(),
+                public_key: KEY.into(),
+                address: "10.6.0.5".parse().unwrap(),
+            }],
         }
     }
 
@@ -458,7 +645,7 @@ mod tests {
     #[test]
     fn hub_switch_state_effective_follows_phase() {
         let prior = HubEndpoints::nats("nats://10.9.0.1:4222");
-        let mut state = HubSwitchState::new(prepare(), prior.clone(), at(0));
+        let mut state = state(prior.clone());
         state.validate().unwrap();
         assert!(state.is_active());
         assert_eq!(state.effective(), &prior);
@@ -512,7 +699,7 @@ mod tests {
 
     #[test]
     fn hub_switch_state_round_trips_and_rejects_inconsistency() {
-        let state = HubSwitchState::new(prepare(), HubEndpoints::nats("nats://a"), at(0));
+        let state = state(HubEndpoints::nats("nats://a"));
         let json = serde_json::to_string(&state).unwrap();
         let back: HubSwitchState = serde_json::from_str(&json).unwrap();
         assert_eq!(back, state);
@@ -531,6 +718,125 @@ mod tests {
         assert!(
             serde_json::from_str::<HubSwitchState>(
                 &json.replace("\"version\"", "\"extra\":1,\"version\"")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn hub_switch_wireguard_hub_plan_is_typed_and_exclusive_with_a_peer_move() {
+        let staged = HubSwitchPrepare {
+            destination: HubEndpoints::nats("nats://10.9.0.1:4222"),
+            wireguard_hub: Some(hub_plan()),
+            ..prepare()
+        };
+        staged.validate(at(0)).unwrap();
+        assert!(staged.moves_wireguard());
+        let json = serde_json::to_value(&staged).unwrap();
+        assert_eq!(json["wireguard_hub"]["listen_port"], 51820);
+        assert_eq!(
+            serde_json::from_value::<HubSwitchPrepare>(json).unwrap(),
+            staged
+        );
+        // A NATS-only prepare serializes without the field, as before.
+        let nats_only = HubSwitchPrepare {
+            destination: HubEndpoints::nats("nats://10.9.0.2:4222"),
+            ..prepare()
+        };
+        assert!(!nats_only.moves_wireguard());
+        assert!(
+            !serde_json::to_string(&nats_only)
+                .unwrap()
+                .contains("wireguard")
+        );
+
+        let both = HubSwitchPrepare {
+            wireguard_hub: Some(hub_plan()),
+            ..prepare()
+        };
+        assert_eq!(
+            both.validate(at(0)),
+            Err(HubSwitchError::InvalidEndpoints("wireguard_hub"))
+        );
+        for (plan, field) in [
+            (
+                WireGuardHubPlan {
+                    address: "10.6.0.1".into(),
+                    ..hub_plan()
+                },
+                "wireguard_hub.address",
+            ),
+            (
+                WireGuardHubPlan {
+                    listen_port: 0,
+                    ..hub_plan()
+                },
+                "wireguard_hub.listen_port",
+            ),
+            (
+                WireGuardHubPlan {
+                    peers: vec![WireGuardHubPeer {
+                        public_key: "short".into(),
+                        ..hub_plan().peers[0].clone()
+                    }],
+                    ..hub_plan()
+                },
+                "wireguard_hub.peers.public_key",
+            ),
+        ] {
+            assert_eq!(
+                plan.validate(),
+                Err(HubSwitchError::InvalidEndpoints(field))
+            );
+        }
+    }
+
+    #[test]
+    fn hub_switch_state_moving_wireguard_needs_its_recovery_plan() {
+        let mut bare = HubSwitchState::new(prepare(), HubEndpoints::nats("nats://a"), at(0));
+        assert_eq!(bare.validate(), Err(HubSwitchError::InvalidState));
+        bare.wireguard = Some(WireGuardPlan {
+            destination: WireGuardConfig {
+                config: None,
+                forwarding: false,
+            },
+            ..plan()
+        });
+        assert_eq!(bare.validate(), Err(HubSwitchError::InvalidState));
+        bare.wireguard = Some(WireGuardPlan {
+            interface: "a/b".into(),
+            ..plan()
+        });
+        assert_eq!(bare.validate(), Err(HubSwitchError::InvalidState));
+        // A VPN-only switch keeps the NATS broker: the same URL on both sides is valid.
+        let vpn_only = HubSwitchPrepare {
+            destination: HubEndpoints {
+                nats_url: "nats://a".into(),
+                ..prepare().destination
+            },
+            ..prepare()
+        };
+        let mut state = HubSwitchState::new(vpn_only, HubEndpoints::nats("nats://a"), at(0));
+        state.wireguard = Some(plan());
+        state.validate().unwrap();
+        assert_eq!(state.prepare.destination.nats_url, state.prior.nats_url);
+    }
+
+    #[test]
+    fn hub_switch_retirement_is_operation_bound() {
+        let ok = HubRetirement {
+            operation_id: Uuid::from_u128(7),
+            step_id: "fence-source".into(),
+        };
+        ok.validate().unwrap();
+        let bad = HubRetirement {
+            step_id: "a b".into(),
+            ..ok
+        };
+        assert_eq!(bad.validate(), Err(HubSwitchError::InvalidStep));
+        assert!(
+            serde_json::from_str::<HubRetirement>(
+                r#"{"operation_id":"00000000-0000-0000-0000-000000000007","step_id":"x","dns":true}"#
             )
             .is_err()
         );
