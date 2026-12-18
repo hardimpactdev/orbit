@@ -465,7 +465,7 @@ pub struct Project {
     ///https Git repository URL, or null for a generic Project.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub repository_url: ::std::option::Option<::std::string::String>,
-    ///Repository-relative web root (`.` allowed for package types), or null for a generic Project.
+    ///Repository-relative web root (`.` allowed for package and monorepo types; at `.` a monorepo's Instances serve no web root), or null for a generic Project.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub root: ::std::option::Option<::std::string::String>,
     ///Unique slug (1 to 63 letters, digits, `-`, or `_`).

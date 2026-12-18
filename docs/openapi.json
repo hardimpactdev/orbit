@@ -3699,7 +3699,7 @@
                   "root": {
                     "type": "string",
                     "maxLength": 255,
-                    "description": "Repository-relative web root (`.` allowed for package types). Required for repository types; disallowed for `generic`.",
+                    "description": "Repository-relative web root (`.` allowed for package and monorepo types; at `.` a monorepo's Instances serve no web root). Required for repository types; disallowed for `generic`.",
                     "example": "public"
                   },
                   "node": {
@@ -29292,7 +29292,7 @@
               "string",
               "null"
             ],
-            "description": "Repository-relative web root (`.` allowed for package types), or null for a generic Project."
+            "description": "Repository-relative web root (`.` allowed for package and monorepo types; at `.` a monorepo's Instances serve no web root), or null for a generic Project."
           },
           "node": {
             "type": [
