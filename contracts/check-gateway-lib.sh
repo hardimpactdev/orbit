@@ -37,7 +37,7 @@ negative_targets() {
 
 say() { printf '== %s\n' "$*"; }
 # shellcheck disable=SC2034 # used by check-gateway-api.sh, which sources this file
-repin_hint="A stale pin: from the repository root run dev/regenerate-gateway-api-pins.sh, which sets docs/openapi.json's sha256 in conn-gateway-api's openapi.source, regenerates its src/ (in conn/apps/server: cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen), the TypeScript export (in contracts/typescript: bun install --frozen-lockfile, then node export.mjs) and the README digests (AGENTS.orbit.md#gateway-api-pins)."
+repin_hint="A stale pin: from the repository root run dev/regenerate-gateway-api-pins.sh, which sets docs/openapi.json's sha256 in conn-gateway-api's openapi.source, regenerates its src/ (in conn/apps/server: cargo run --locked --manifest-path crates/conn-gateway-api/Cargo.toml --features gen) and the TypeScript export (in contracts/typescript: bun install --frozen-lockfile, then node export.mjs) (AGENTS.orbit.md#gateway-api-pins)."
 fail() { printf '%s: %s\n' "${0##*/}" "$*" >&2; exit 1; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
 # run_in <dir> <cargo args...>: cargo from <dir>, so <dir>'s rust-toolchain.toml and Cargo.lock apply.
