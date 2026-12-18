@@ -3425,6 +3425,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "orbit-dns"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "hickory-server",
+ "orbit-vpn-zone",
+ "rustix",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "orbit-docker"
 version = "0.1.0"
 dependencies = [

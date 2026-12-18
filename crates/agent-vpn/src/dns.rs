@@ -32,7 +32,6 @@ use hickory_server::{
     server::{Request, RequestHandler, ResponseHandler, ResponseInfo},
     zone_handler::MessageResponseBuilder,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -43,16 +42,10 @@ use tokio::{
 
 use super::zone::{Answer, Zone};
 
-/// TTL of every answer (`PrivateDnsAnswerExpiry`).
-pub const TTL: u32 = orbit_proto::cluster::DNS_TTL;
+pub use orbit_vpn_zone::Published;
 
-/// The listen address and zone a converge last applied.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Published {
-    pub listen: IpAddr,
-    pub zone: Zone,
-}
+/// TTL of every answer (`PrivateDnsAnswerExpiry`): `orbit-vpn-zone`'s, which the tests pin to `orbit-proto`'s.
+pub const TTL: u32 = orbit_vpn_zone::DNS_TTL;
 
 /// The agent's DNS server: the zone it answers from and the task that listens.
 pub struct Dns {
