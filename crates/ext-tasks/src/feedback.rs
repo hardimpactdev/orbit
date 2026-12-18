@@ -43,13 +43,8 @@ pub(crate) async fn pending(task: i64) -> HostResult<bool> {
     .unwrap_or(false))
 }
 
-pub(crate) async fn append(group: &Row, feedback: &GitHubFeedback) -> HostResult<Row> {
-    let position = store::subtasks(group.id)
-        .await?
-        .last()
-        .and_then(|row| row.position)
-        .unwrap_or(0)
-        + 1;
+/// The fix-up brief for trusted GitHub feedback.
+pub(crate) fn brief(feedback: &GitHubFeedback) -> String {
     let mut brief = format!(
         "**Slice:** Address the requested change on the task pull request.\n\n**GitHub feedback**\n- Source: {}\n- Account ID: {}\n",
         feedback.url, feedback.reviewer,
@@ -59,6 +54,17 @@ pub(crate) async fn append(group: &Row, feedback: &GitHubFeedback) -> HostResult
         let _ = writeln!(brief, "- Location: {location}");
     }
     let _ = write!(brief, "\n**Requested change**\n{}", feedback.body);
+    brief
+}
+
+/// Appends a fix-up subtask for the requested change `brief`, recorded once per `source`.
+pub(crate) async fn append(group: &Row, source: &str, title: &str, brief: &str) -> HostResult<Row> {
+    let position = store::subtasks(group.id)
+        .await?
+        .last()
+        .and_then(|row| row.position)
+        .unwrap_or(0)
+        + 1;
     let deliverables = [Deliverable::Review {
         id: "github-feedback".into(),
         description:
@@ -69,8 +75,8 @@ pub(crate) async fn append(group: &Row, feedback: &GitHubFeedback) -> HostResult
         &New {
             project_id: group.project_id,
             parent: Some((group.id, position)),
-            title: "Address trusted GitHub feedback",
-            brief: &brief,
+            title,
+            brief,
             status: SubtaskStatus::Todo.as_str(),
             deliverables: Some(&deliverables),
             issue: None,
@@ -86,7 +92,7 @@ pub(crate) async fn append(group: &Row, feedback: &GitHubFeedback) -> HostResult
         "INSERT INTO task_feedback_fixups (task_id, source, subtask_id) VALUES (?1, ?2, ?3)",
     )?
     .bind(group.id)
-    .bind(feedback.source.key())
+    .bind(source)
     .bind(id)
     .statement()
     .await

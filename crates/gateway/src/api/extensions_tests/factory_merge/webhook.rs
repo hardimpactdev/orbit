@@ -912,6 +912,98 @@ async fn factory_webhook_accepts_only_actionable_feedback_from_trusted_accounts_
     }).await;
 }
 
+/// `task:request-changes` with `request_id` on task `task`, bound to the fixture's approval.
+async fn request_changes(s: &TestState, task: i64, request_id: &str) -> (StatusCode, Value) {
+    let body = json!({"review_approval_id": "a1", "feedback": REQUEST, "request_id": request_id});
+    call(
+        s,
+        Method::POST,
+        &format!("/api/v1/tasks/{task}/request-changes"),
+        Some(body),
+    )
+    .await
+}
+
+async fn corrections(s: &TestState, task: i64) -> Value {
+    let (status, body) = call(s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["data"]["corrections"].clone()
+}
+
+#[tokio::test]
+async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then_runs_a_fixup_round()
+ {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), waking_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, instance) = feedback_task(&s, &github).await;
+        db::sql("UPDATE task_workflows SET state = json_set(state, '$.review_approval_id', 'a1') WHERE task_id = ?1")
+            .unwrap().bind(task).statement().await.unwrap();
+        instances::set_power(instance, instances::power::ASLEEP, Utc::now()).await.unwrap();
+        let request = "0195e6a0-0000-7000-8000-0000000000a1";
+
+        // A pull request GitHub closed or moved since its recorded publication takes no round.
+        type Change = fn(&mut Value);
+        let cases: [(Change, Change); 2] = [
+            (|pull| pull["state"] = json!("closed"), |pull| pull["state"] = json!("open")),
+            (|pull| pull["head"]["sha"] = json!(MOVED), |pull| pull["head"]["sha"] = json!(HEAD)),
+        ];
+        for (change, undo) in cases {
+            change(github.lock().unwrap().pulls.get_mut(&61).unwrap());
+            let (status, body) = request_changes(&s, task, request).await;
+            assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.publication_started"), "{body}");
+            undo(github.lock().unwrap().pulls.get_mut(&61).unwrap());
+        }
+        // A queued pull request that GitHub will not dequeue records nothing, so the same request_id can retry.
+        {
+            let mut github = github.lock().unwrap();
+            github.queued = vec![61];
+            github.dequeue_fails = true;
+        }
+        let (status, body) = request_changes(&s, task, request).await;
+        assert_eq!((status, code(&body)), (StatusCode::SERVICE_UNAVAILABLE, "github.unavailable"), "{body}");
+        assert_eq!(corrections(&s, task).await, json!([]));
+        assert!(subtasks(&s, task).await.is_empty());
+        assert!(operations("tasks.request_changes").await.is_empty());
+        github.lock().unwrap().dequeue_fails = false;
+
+        let (status, body) = request_changes(&s, task, request).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert!(github.lock().unwrap().queued.is_empty());
+        let op = operations("tasks.request_changes").await.remove(0);
+        assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
+        let (status, replay) = request_changes(&s, task, request).await;
+        assert_eq!((status, &replay["data"]["id"]), (StatusCode::ACCEPTED, &body["data"]["id"]), "{replay}");
+        // The round wakes the sleeping copy, then sends the fix-up turn, as trusted GitHub feedback does.
+        for _ in 0..200 {
+            if !runs(&s, rpc::kind::TASK_TURN).is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(runs(&s, action::INSTANCE_WAKE).len(), 1);
+        assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 1);
+        assert_eq!(subtasks(&s, task).await[0]["title"], "Address requested changes");
+        assert_eq!(corrections(&s, task).await[0]["outcome"], "in_progress");
+
+        // Trusted feedback arrives meanwhile: the correction's own approval still records its candidate.
+        let feedback = conversation(61, 91, &format!("/fix {REQUEST} Also log it."));
+        accepted(&s, "issue_comment", &feedback, "scheduled").await;
+        let receipt = json!({"candidate_commit": MOVED, "check_results": [], "verification_summary": "Checked the fix"});
+        observe(&s, instance, "implementer", receipt).await;
+        let check = operations("tasks.check").await.remove(0);
+        assert_eq!(settled(&app, check.id, task).await.status, db::Status::Succeeded);
+        observe(&s, instance, "reviewer", json!({
+            "commit": MOVED, "verdict": "approved", "blocking_findings": [], "title": "Fix checkout", "body": "Reviewed"
+        })).await;
+        let work = subtasks(&s, task).await;
+        assert_eq!((&work[0]["status"], &work[1]["status"]), (&json!("completed"), &json!("running")), "{work:?}");
+        let recorded = corrections(&s, task).await;
+        assert_eq!((&recorded[0]["outcome"], &recorded[0]["candidate_commit"]), (&json!("approved"), &json!(MOVED)));
+    }).await;
+}
+
 /// [`feedback_node_order`], with a node that wakes a sleeping task instance.
 fn waking_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     match kind {

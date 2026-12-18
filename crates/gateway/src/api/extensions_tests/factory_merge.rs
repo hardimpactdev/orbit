@@ -48,6 +48,8 @@ struct GitHub {
     queued: Vec<u64>,
     moved_green: bool,
     failing_ci: bool,
+    /// GitHub refuses each dequeue while set.
+    dequeue_fails: bool,
     ci_reads: usize,
     /// The live tip of `main`, when it moved past [`BASE`].
     tip: Option<&'static str>,
@@ -256,6 +258,9 @@ async fn graphql(
         return Json(json!({"data":{"node":{"headRefOid": head, "mergeQueueEntry": entry}}}));
     }
     if query.contains("dequeuePullRequest") {
+        if github.dequeue_fails {
+            return Json(json!({"errors":[{"message":"dequeue refused"}]}));
+        }
         let number = pr_number(&body["variables"]["id"]);
         let before = github.queued.len();
         github.queued.retain(|&pr| pr != number);

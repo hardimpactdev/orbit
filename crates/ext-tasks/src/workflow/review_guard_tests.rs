@@ -429,7 +429,13 @@ async fn a_fixup_round_counts_its_review_rounds_on_its_own(_app: Application) {
     };
     tasks::transaction(async {
         let current = store::workflow(group.id).await?.unwrap();
-        let work = feedback::append(&group, &feedback).await?;
+        let work = feedback::append(
+            &group,
+            &feedback.source.key(),
+            "Fix",
+            &feedback::brief(&feedback),
+        )
+        .await?;
         let Step::Approved(commit) = current.step else {
             panic!("expected the approved commit")
         };
