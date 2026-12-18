@@ -524,6 +524,44 @@ refusal test passes on base. On base the bound-parent `delegate_task` was also r
 because the test project has no repository identity, with a different message. Installed
 multi-machine checks stay in 2Z and 2G-8.
 
+## MCP leaves selection checks to the engine (Phase 2E-23, 2026-12-18)
+
+The `/mcp` tools no longer check a model selection against the provider listing where the
+engine's admission hook (2E-4, 2E-21, 2E-22) checks the same thing. Removed from
+`conn-mcp/src/tools/`: the Codex effort check, the Claude launch model and effort check, the
+newer-Claude-Code check, the idle `conn_thread_configure` effort checks and the first queued
+send's Codex and Claude rechecks. `conn_thread_launch`, `delegate_task_launch`,
+`conn_thread_send` and `conn_thread_configure` now meet the hook once, through the engine.
+
+The engine names its refusal in the error's `cause`: `{"_tag": "ProviderSelectionRefusedError",
+"refusal": "model" | "effort" | "option"}`, on both the dispatch and the launch error. A
+launch's first message that the hook refuses keeps the kind too. The tools word that refusal
+for their path, as before. A launch and a first queued send are an `invalid_request` with the
+typed `task_refusal` and their retry text. An idle configure's refused effort is an
+`invalid_request` that says the saved selection stays, with no `task_refusal`. Every other
+refusal keeps the dispatch's `orchestration_error`. The refusal text is the engine's, with
+MCP's hints added. One sentence changed: a first send's stale Claude effort now reads "does
+not support effort" instead of "no longer offers effort".
+
+Kept, because the hook does not make the same check: a task selection's `exact` check and its
+neutral `effort` (`resolve_task_selection`), a launch's Claude effort without a rank (custom,
+`ultrathink`, the legacy `ultracode` without the toggle), and `delegate_task` and
+`create_threads` target resolution (`resolve_target`): driver and instance choice, health,
+refresh and retry, inheritance, and option checks for every driver. Remote routing
+(`remote_tasks.rs`, `projects.rs`) and provider refresh and discovery (`methods/provider.rs`,
+`methods/server.rs`) are unchanged.
+
+Behavior in a running server is unchanged: its engine already read the same provider
+snapshot. The `conn-mcp` fixtures used to give the engine no listing, so their controls
+expected a delegated child, a thread with work, a non-queued first send and an ordinary
+caller's unlisted Antigravity model to pass. The fixture host now gives the engine the
+listing `/mcp` reads, and those controls expect the engine's refusal with the dispatch's
+shape.
+
+Proof (synthetic, no model): `conn-mcp` (315 tests) and `conn-engine` (755 tests), with
+`engine_tests::codex_selection::codex_selection_refusal_names_its_cause` and the refusal kind
+tests in `claude_selection` and `acp_selection`.
+
 ## One provider admission check in the engine (Phase 2E-4, 2026-12-17)
 
 Station checks a command's model selection once, in `conn-engine`'s dispatch, before the
