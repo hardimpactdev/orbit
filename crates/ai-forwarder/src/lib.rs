@@ -17,8 +17,8 @@ use sha2::Sha256;
 
 pub use files::{
     CODEX_CONFIG, CODEX_USER_CONFIG, CODEX_USER_DIR, CONN_ANTIGRAVITY_API_KEY_SECRET,
-    CONN_ANTIGRAVITY_API_KEY_SECRET_FILE, CONN_SETTINGS_REDACTION_MARKER, ConnSettingsUpdate,
-    LEGACY_MODEL_ENV, MODEL_ENV, codex_config, conn_antigravity_secret_path,
+    CONN_ANTIGRAVITY_API_KEY_SECRET_FILE, CONN_SETTINGS_REDACTION_MARKER, CREDENTIAL_MAX_LEN,
+    ConnSettingsUpdate, LEGACY_MODEL_ENV, MODEL_ENV, codex_config, conn_antigravity_secret_path,
     conn_antigravity_uses_managed_key, conn_secrets_dir, conn_settings_path, conn_userdata_dir,
     is_instance_container, is_orbit_placeholder, is_placeholder_for, model_files,
     reconcile_conn_settings, without_obsolete_codex_provider,
@@ -29,8 +29,8 @@ pub use http::{
 #[cfg(feature = "guard-store")]
 pub use store::GuardStore;
 pub use task_guard::{
-    CredentialDecision, CredentialRequest, InstanceCredential, TaskGuard, TaskGuardClient,
-    TaskGuardDecision, TaskGuardRequest, credential_subject, task_guard_subject,
+    CredentialClient, CredentialDecision, CredentialRequest, InstanceCredential, TaskGuard,
+    TaskGuardClient, TaskGuardDecision, TaskGuardRequest, credential_subject, task_guard_subject,
 };
 pub use watch::{Connection, connection_options, follow, track_connection};
 
@@ -74,6 +74,11 @@ pub struct Guards {
     pub revision: u64,
     /// Exact model IDs each restricted development Instance or task container can use.
     pub models: BTreeMap<String, BTreeSet<String>>,
+    /// Containers the Hub tagged as guarded: each must pass its task guard, and never sees an unfiltered model list.
+    /// An untagged container without a policy is an unrestricted development or feature Instance and keeps every
+    /// model. A replacement carries the whole set, so a removed tag leaves with the next revision.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub guarded: BTreeSet<String>,
 }
 
 impl Guards {
@@ -81,6 +86,10 @@ impl Guards {
         self.models
             .get(container)
             .is_none_or(|allowed| allowed.contains(model))
+    }
+
+    fn tagged(&self, container: &str) -> bool {
+        self.guarded.contains(container)
     }
 }
 

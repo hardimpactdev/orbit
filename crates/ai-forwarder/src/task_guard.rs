@@ -1,6 +1,25 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, future::Future, pin::Pin};
 
 use serde::{Deserialize, Serialize};
+
+/// A Hub answer a forwarder waits for.
+pub(crate) type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The Hub's per-request task guard, behind [`TaskGuardClient`] on a node.
+pub(crate) trait TaskGuards: Send + Sync {
+    /// The Hub's decision for one model request, or discovery when `model` is `None`.
+    fn check<'a>(
+        &'a self,
+        container: &'a str,
+        model: Option<&'a str>,
+    ) -> Pending<'a, TaskGuardDecision>;
+}
+
+/// The Hub's record of per-Instance credentials, behind [`CredentialClient`] on a Linux node.
+pub(crate) trait CredentialVerifier: Send + Sync {
+    /// Which Instance holds `credential`, and whether the Hub tagged it as guarded.
+    fn verify<'a>(&'a self, credential: &'a InstanceCredential) -> Pending<'a, CredentialDecision>;
+}
 
 /// The Core NATS subject for a node's per-request task guard checks.
 pub fn task_guard_subject(prefix: &str, node: &str) -> String {
@@ -64,7 +83,7 @@ impl TaskGuardClient {
         }
     }
 
-    pub(crate) async fn check(&self, container: &str, model: Option<&str>) -> TaskGuardDecision {
+    async fn decide(&self, container: &str, model: Option<&str>) -> TaskGuardDecision {
         let Some(instance_id) = container
             .strip_prefix("instance-")
             .and_then(|id| id.parse::<i64>().ok())
@@ -89,6 +108,16 @@ impl TaskGuardClient {
             }
             Err(_) => TaskGuardDecision::Unavailable,
         }
+    }
+}
+
+impl TaskGuards for TaskGuardClient {
+    fn check<'a>(
+        &'a self,
+        container: &'a str,
+        model: Option<&'a str>,
+    ) -> Pending<'a, TaskGuardDecision> {
+        Box::pin(self.decide(container, model))
     }
 }
 
@@ -175,6 +204,60 @@ pub enum CredentialDecision {
     InstanceDenied,
     /// The Hub could not read or record the credential.
     Unavailable,
+}
+
+/// A Linux node's connection to the Hub's per-Instance credential responder. A macOS node keeps its seed placeholders
+/// and never uses it.
+#[derive(Debug, Clone)]
+pub struct CredentialClient {
+    client: async_nats::Client,
+    subject: String,
+}
+
+impl CredentialClient {
+    /// Uses the node's existing NATS connection and its own request subject.
+    pub fn new(client: async_nats::Client, prefix: &str, node: &str) -> Self {
+        Self {
+            client,
+            subject: credential_subject(prefix, node),
+        }
+    }
+
+    /// The Instance's current credential. The Hub issues one on the first fetch and keeps a revoked Instance revoked;
+    /// a fetch never reissues.
+    pub async fn fetch(&self, instance_id: i64) -> CredentialDecision {
+        self.ask(&CredentialRequest::Fetch { instance_id }).await
+    }
+
+    /// Which Instance holds `credential`, as the Hub records it now.
+    pub async fn check(&self, credential: &InstanceCredential) -> CredentialDecision {
+        self.ask(&CredentialRequest::Verify {
+            credential: credential.clone(),
+        })
+        .await
+    }
+
+    async fn ask(&self, request: &CredentialRequest) -> CredentialDecision {
+        let Ok(payload) = serde_json::to_vec(request) else {
+            return CredentialDecision::Unavailable;
+        };
+        match self
+            .client
+            .request(self.subject.clone(), payload.into())
+            .await
+        {
+            Ok(reply) => {
+                serde_json::from_slice(&reply.payload).unwrap_or(CredentialDecision::Unavailable)
+            }
+            Err(_) => CredentialDecision::Unavailable,
+        }
+    }
+}
+
+impl CredentialVerifier for CredentialClient {
+    fn verify<'a>(&'a self, credential: &'a InstanceCredential) -> Pending<'a, CredentialDecision> {
+        Box::pin(self.check(credential))
+    }
 }
 
 #[cfg(test)]
