@@ -22,12 +22,30 @@ pub struct SessionKey {
     pub thread: Option<String>,
 }
 
+/// How the thread on screen is bound to its own folder (`folderPath`), as its record says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalFolder {
+    /// No binding: [`TerminalTarget::cwd`] is the worktree, project root, draft or scratch root.
+    #[default]
+    Unbound,
+    /// Bound: [`TerminalTarget::cwd`] is the bound folder's path on the thread's machine. A local
+    /// shell checks it on this Mac before each launch and never starts anywhere else; a remote
+    /// shell sends it to its server unchanged, which checks it there.
+    Bound,
+    /// The record's binding is unusable (empty, malformed, or beside a worktree). A local shell
+    /// refuses to start; a remote one leaves the refusal to its server.
+    Invalid,
+}
+
 /// What the terminal should show now: the thread's machine, folder and label.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TerminalTarget {
     pub key: SessionKey,
-    /// The thread's worktree or workspace root on its own machine.
+    /// The thread's folder on its own machine: the bound folder, else its worktree or workspace
+    /// root. `None` for an invalid binding.
     pub cwd: Option<String>,
+    /// Whether [`Self::cwd`] is a bound folder.
+    pub folder: TerminalFolder,
     /// The machine's name, for the header (`Terminal · agent`).
     pub label: Option<String>,
     /// The shell runs on the thread's server through its connection, not on this Mac.
