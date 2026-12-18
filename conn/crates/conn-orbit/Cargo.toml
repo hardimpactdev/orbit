@@ -28,12 +28,15 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["preserve_order"] }
 serde_path_to_error = "0.1"
 thiserror.workspace = true
+# NFKC for the shared Project monogram rules (`monogram.rs`), as iPhone normalized them.
+unicode-normalization = "0.1"
 tokio.workspace = true
 url.workspace = true
 # Orbit NATS: record events over NATS WSS with the platform TLS config (`realtime.rs`).
 async-nats.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 # `tests/restored_remote/reauthorization.rs`: a real client connection against the fake
 # Station that `conn-client`'s tests share.

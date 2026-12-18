@@ -29,20 +29,20 @@ use conn_orbit::tasks::{
     TaskSummary, TaskTodoReadiness, TaskWorkspace, TasksListQuery,
 };
 use conn_orbit::{
-    APPEARANCE_SECTION, GatewayTransport, HeldSessionRequest, ORBIT_CLONE_WORKSPACE, OrbitBranch,
-    OrbitBranchInstance, OrbitBranchPullRequest, OrbitBranchSelection, OrbitBranches,
-    OrbitConnProject, OrbitConnProjectCheck, OrbitConnProjectCheckStatus, OrbitFleetClient,
-    OrbitGateway, OrbitInstanceNameCheck, OrbitInstanceNameReason, OrbitNode, OrbitProfile,
-    OrbitProfileClient, OrbitProfileSettings, OrbitProjectIcon, OrbitProjectSync,
-    OrbitPullRequestsClient, OrbitRealtimeEvent, OrbitReservation, OrbitReservationState,
-    OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, OrbitTasksClient,
+    APPEARANCE_SECTION, CachedProjectSync, GatewayTransport, HeldSessionRequest,
+    ORBIT_CLONE_WORKSPACE, OrbitBranch, OrbitBranchInstance, OrbitBranchPullRequest,
+    OrbitBranchSelection, OrbitBranches, OrbitConnProject, OrbitConnProjectCheck,
+    OrbitConnProjectCheckStatus, OrbitFleetClient, OrbitGateway, OrbitInstanceNameCheck,
+    OrbitInstanceNameReason, OrbitNode, OrbitProfile, OrbitProfileClient, OrbitProfileSettings,
+    OrbitProjectIcon, OrbitPullRequestsClient, OrbitRealtimeEvent, OrbitReservation,
+    OrbitReservationState, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, OrbitTasksClient,
     OrbitThreadStartClient, OrbitWorkspace, ProfileAppearance, ProfileAppearanceMode,
     ProfileCustomTheme, ProfileThemeAppearance, ProfileThemeSlot, ProjectIconColor,
-    ProjectSyncChanges, ProjectSyncFiling, ProjectSyncProject, ProjectSyncSnapshot,
-    PullRequestViewKind, PullRequestViewQuery, PullRequestsListQuery, SyncedThread, TasksFollower,
-    TasksInvalidation, TasksLiveStatus, ThemeSlotSource, extract_section, follow_orbit_tasks,
-    orbit_thread_instance_name, parse_profile_appearance, select_primary_agent_node,
-    workspace_matches_project,
+    ProjectIdentityCache, ProjectSyncChanges, ProjectSyncFiling, ProjectSyncProject,
+    ProjectSyncSnapshot, PullRequestViewKind, PullRequestViewQuery, PullRequestsListQuery,
+    SyncedThread, TasksFollower, TasksInvalidation, TasksLiveStatus, ThemeSlotSource,
+    extract_section, follow_orbit_tasks, orbit_thread_instance_name, parse_profile_appearance,
+    select_primary_agent_node, workspace_matches_project,
 };
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -2042,6 +2042,8 @@ impl From<&ProjectSyncSnapshot> for FfiOrbitProjectSyncSnapshot {
 pub struct FfiOrbitProjectSync {
     pub snapshot: FfiOrbitProjectSyncSnapshot,
     pub changes: FfiOrbitProjectSyncChanges,
+    /// The snapshot was written to the confirmed Project identity cache.
+    pub persisted: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2154,8 +2156,9 @@ pub struct OrbitCore {
     transport: Arc<dyn GatewayTransport>,
     realtime: Mutex<Option<RealtimeHandle>>,
     profile_channels: Arc<ProfileChannelFeed>,
-    /// Holds the last valid bulk Project sync snapshot across [`OrbitCore::sync_projects`] calls.
-    project_sync: OrbitProjectSync,
+    /// Holds the last valid bulk Project sync snapshot across [`OrbitCore::sync_projects`] calls,
+    /// and the confirmed Project identity cache it feeds (`crate::project_sync`).
+    pub(crate) project_sync: CachedProjectSync,
 }
 
 impl fmt::Debug for OrbitCore {
@@ -2198,7 +2201,10 @@ impl OrbitCore {
         let runtime_handle = crate::shared_runtime()?.handle().clone();
         Ok(Arc::new(Self {
             runtime_handle,
-            project_sync: OrbitProjectSync::new(Arc::clone(&transport)),
+            project_sync: CachedProjectSync::new(
+                Arc::clone(&transport),
+                ProjectIdentityCache::memory_only(),
+            ),
             transport,
             realtime: Mutex::new(None),
             profile_channels: Arc::default(),
@@ -2471,7 +2477,10 @@ impl OrbitCore {
         let transport: Arc<dyn GatewayTransport> = Arc::new(gateway);
         Ok(Arc::new(Self {
             runtime_handle,
-            project_sync: OrbitProjectSync::new(Arc::clone(&transport)),
+            project_sync: CachedProjectSync::new(
+                Arc::clone(&transport),
+                ProjectIdentityCache::memory_only(),
+            ),
             transport,
             realtime: Mutex::new(None),
             profile_channels: Arc::default(),
@@ -2642,13 +2651,19 @@ impl OrbitCore {
     ///
     /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`]. The last valid
     /// snapshot stays applied, readable with [`Self::last_project_sync`].
+    ///
+    /// Once [`Self::confirm_project_cache_identity`] confirmed the Hub and account, the applied
+    /// snapshot is also written to the confirmed Project identity cache (`persisted`). An answer
+    /// read before an identity switch or sign-out is dropped with
+    /// [`FfiOrbitErrorReason::Unreachable`], and a `401` or `403` removes the cached entry.
     pub async fn sync_projects(&self) -> Result<FfiOrbitProjectSync, FfiError> {
         let sync = self.project_sync.clone();
         self.spawn_on_rt(async move {
-            let outcome = sync.sync().await.map_err(FfiError::from)?;
+            let outcome = sync.sync().await.map_err(crate::project_sync::sync_error)?;
             Ok(FfiOrbitProjectSync {
                 snapshot: outcome.snapshot.as_ref().into(),
                 changes: outcome.changes.into(),
+                persisted: outcome.persisted,
             })
         })
         .await

@@ -97,7 +97,7 @@ pub use crate::drafts::{
     ProjectDraftSlots, Retarget, keeps_displaced_draft, persists_across_restart, project_draft_key,
     retarget_draft,
 };
-pub use crate::hub_filings::{HubFiling, HubFilings, HubProject, HubProjectIcon};
+pub use crate::hub_filings::{HubFiling, HubFilings, HubFilingsOrigin, HubProject, HubProjectIcon};
 pub use crate::layout::{
     BrowserTabId, CHAT_BESIDE_PANEL_MIN_WIDTH, LayoutState, MAIN_CONTENT_MIN_WIDTH, PanelSurface,
     RIGHT_PANEL_DEFAULT_WIDTH, RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH, RightPanelTab,
