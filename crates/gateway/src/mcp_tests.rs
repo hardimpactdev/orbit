@@ -1092,3 +1092,408 @@ async fn node_pool_expand_mcp_tool_lists_schema_and_dispatches_operation(app: Ap
     assert_eq!(reply["result"]["isError"], true);
     assert_eq!(tool_body(&reply)["status"], 422);
 }
+
+/// `project:destination:resolve` through the Gateway's real router: the definition's registration and read-only MCP
+/// tool, HTTP and MCP parity, admission ahead of the lookup, and Activity that keeps neither `environment_id` nor
+/// `path`. Every fixture is synthetic and in memory; no node answers.
+mod project_destination {
+    use axum::http::{Method, StatusCode};
+    use chrono::Utc;
+    use laravel::Application;
+    use orbit_gateway_operations::{
+        NOT_FOUND, ProjectDestination, Reply, project_destination_resolve as defined,
+    };
+    use serde_json::{Value, json};
+
+    use crate::api::tests::{
+        GatewayRequests, SERVING_NODE, instance_on, operation_count, record_serving,
+    };
+    use crate::db::{self, activities, conn as cdb, instances as idb};
+
+    const ADMIN_IP: [u8; 4] = [10, 44, 0, 31];
+    const ADMIN: &str = "admin";
+    const DEV_PEER_IP: [u8; 4] = [10, 44, 0, 32];
+    const DEV_PEER: &str = "dev-peer";
+    const NO_GRANT_IP: [u8; 4] = [10, 44, 0, 33];
+    const STRANGER_IP: [u8; 4] = [192, 0, 2, 41];
+    const PATH: &str = "/api/v1/project-destinations/resolve";
+
+    async fn peer(node: &str, ip: &str, grants: &[&str]) {
+        let now = Utc::now();
+        assert!(
+            db::access::insert_operator_node(node, ip, "macos", now)
+                .await
+                .unwrap()
+        );
+        for grant in grants {
+            assert!(db::access::add_grant(node, grant, now).await.unwrap());
+        }
+    }
+
+    /// Two active Instances on `dev` holding `env-ludix` and `env-other`, and the peers. Answers the Instance IDs.
+    async fn fixture() -> (i64, i64) {
+        record_serving().await;
+        db::insert_node("dev", "10.0.0.9", &["app-dev".into()], Utc::now())
+            .await
+            .unwrap();
+        peer(ADMIN, "10.44.0.31", &[SERVING_NODE]).await;
+        peer(DEV_PEER, "10.44.0.32", &["dev"]).await;
+        peer("no-grant", "10.44.0.33", &[]).await;
+        let mut ids = Vec::new();
+        for (slug, environment) in [("ludix", "env-ludix"), ("other", "env-other")] {
+            let id = instance_on("dev", slug, "laravel-app", idb::status::ACTIVE).await;
+            cdb::reserve(id, "dev", "10.0.0.9", (7000, 7999), Utc::now())
+                .await
+                .unwrap()
+                .unwrap();
+            cdb::set_environment_id(id, environment, Utc::now())
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        (ids[0], ids[1])
+    }
+
+    struct Http {
+        status: StatusCode,
+        json: Value,
+        bytes: Vec<u8>,
+        request_id: String,
+    }
+
+    async fn get(app: &Application, uri: &str, ip: [u8; 4], headers: &[(&str, &str)]) -> Http {
+        let mut request = app.request(Method::GET, uri).with_ip(ip);
+        for (name, value) in headers {
+            request = request.header(name, *value);
+        }
+        let response = request.await;
+        let text = response.text();
+        Http {
+            status: response.status(),
+            request_id: response
+                .header(crate::api::audit::REQUEST_ID_HEADER)
+                .expect("every answer carries its request ID")
+                .to_owned(),
+            json: serde_json::from_str(&text).unwrap_or(Value::Null),
+            bytes: text.into_bytes(),
+        }
+    }
+
+    fn uri(environment: &str, path: &str) -> String {
+        format!("{PATH}?environment_id={environment}&path={path}")
+    }
+
+    async fn tool_call(app: &Application, ip: [u8; 4], arguments: Value) -> (bool, Value) {
+        let reply: Value = app
+            .post("/mcp")
+            .with_ip(ip)
+            .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "project-destination-resolve", "arguments": arguments}}))
+            .await
+            .json();
+        let result = &reply["result"];
+        (
+            result["isError"]
+                .as_bool()
+                .unwrap_or_else(|| panic!("a tool result: {reply}")),
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap(),
+        )
+    }
+
+    /// The registered route is the definition's, an audited read and a read-only MCP tool with two required arguments.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn registered_as_defined_and_listed_read_only(app: Application) {
+        let catalogue = crate::api::catalogue();
+        let registered = catalogue
+            .iter()
+            .find(|op| op.name == defined::OPERATION.name)
+            .expect("project:destination:resolve is registered");
+        assert_eq!(
+            (registered.method.as_str(), registered.path.as_str()),
+            ("GET", PATH)
+        );
+        assert!(registered.tool && registered.audit && registered.extension.is_none());
+        assert_eq!(
+            crate::access::scope(&Method::GET, PATH, &[]),
+            crate::access::Scope::Collection
+        );
+
+        record_serving().await;
+        peer(ADMIN, "10.44.0.31", &[SERVING_NODE]).await;
+        let reply: Value = app
+            .post("/mcp")
+            .with_ip(ADMIN_IP)
+            .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+            .await
+            .json();
+        let tool = reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "project-destination-resolve")
+            .expect("listed");
+        assert_eq!(
+            tool["inputSchema"]["required"],
+            json!(["environment_id", "path"]),
+            "{tool}"
+        );
+        for argument in ["environment_id", "path"] {
+            assert_eq!(
+                tool["inputSchema"]["properties"][argument]["type"],
+                "string"
+            );
+        }
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert_eq!(
+            tool["annotations"],
+            json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false})
+        );
+    }
+
+    /// HTTP and MCP answer alike: the destination the shared decoder reads, and the same 404 for every miss.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn answers_alike_over_http_and_mcp(app: Application) {
+        let (ludix, other) = fixture().await;
+        let project = |slug: &str| {
+            let slug = slug.to_owned();
+            async move { db::projects::get_project(&slug).await.unwrap().unwrap().id }
+        };
+        for (environment, slug, id) in
+            [("env-ludix", "ludix", ludix), ("env-other", "other", other)]
+        {
+            let path = "/srv/workspace/app/Models";
+            let answer = get(&app, &uri(environment, path), DEV_PEER_IP, &[]).await;
+            assert_eq!(answer.status, StatusCode::OK, "{}", answer.json);
+            let expected = ProjectDestination {
+                project_id: project(slug).await,
+                project_slug: slug.into(),
+                instance_id: id,
+                effective_root: Some("public".into()),
+            };
+            assert_eq!(
+                defined::decode(200, &answer.bytes).unwrap(),
+                Reply::Answer(expected)
+            );
+            let (error, text) = tool_call(
+                &app,
+                ADMIN_IP,
+                json!({"environment_id": environment, "path": path}),
+            )
+            .await;
+            assert!(!error, "{text}");
+            assert_eq!(text, answer.json);
+        }
+
+        let unknown = get(&app, &uri("env-absent", "/srv/workspace"), DEV_PEER_IP, &[]).await;
+        for miss in [
+            uri("env-ludix", "/etc/passwd"),
+            uri("env-ludix", "/srv/workspace/../etc"),
+        ] {
+            let refused = get(&app, &miss, DEV_PEER_IP, &[]).await;
+            assert_eq!(refused.status, StatusCode::NOT_FOUND, "{miss}");
+            assert_eq!(refused.json, unknown.json, "{miss}");
+            assert!(matches!(
+                defined::decode(404, &refused.bytes),
+                Ok(Reply::Refusal(code, _)) if *code == NOT_FOUND
+            ));
+        }
+        let (error, text) = tool_call(
+            &app,
+            ADMIN_IP,
+            json!({"environment_id": "env-ludix", "path": "/srv/workspace/../etc"}),
+        )
+        .await;
+        assert!(error);
+        assert_eq!(
+            (&text["status"], &text["error"]),
+            (&json!(404), &unknown.json["error"])
+        );
+        let (error, text) = tool_call(&app, ADMIN_IP, json!({"environment_id": "env-ludix"})).await;
+        assert!(error);
+        assert_eq!(text["error"]["code"], "validation.failed");
+        assert_eq!(operation_count().await, 0, "no Operation, no wake");
+    }
+
+    /// The ordinary admission refusals stay on and come before `environment_id` and `path` are read.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn admission_refuses_before_the_lookup(app: Application) {
+        fixture().await;
+        let stranger = get(&app, &uri("env-ludix", "/srv/workspace"), STRANGER_IP, &[]).await;
+        assert_eq!(
+            (stranger.status, stranger.json["error"]["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("peer.identity_unknown"))
+        );
+        for asked in [uri("env-ludix", "/srv/workspace"), PATH.to_owned()] {
+            let none = get(&app, &asked, NO_GRANT_IP, &[]).await;
+            assert_eq!(
+                (none.status, none.json["error"]["code"].as_str()),
+                (StatusCode::FORBIDDEN, Some("node_access.required")),
+                "{asked}"
+            );
+        }
+        let cross = get(
+            &app,
+            &uri("env-ludix", "/srv/workspace"),
+            DEV_PEER_IP,
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("origin", "https://evil.test"),
+            ],
+        )
+        .await;
+        assert_eq!(
+            (cross.status, cross.json["error"]["code"].as_str()),
+            (StatusCode::FORBIDDEN, Some("peer.origin_forbidden"))
+        );
+    }
+
+    /// Activity: the literal path and neither the environment nor the queried path; one successful read per 60
+    /// seconds per command, caller and path; every refusal recorded with its code.
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn activity_keeps_neither_environment_nor_path(app: Application) {
+        fixture().await;
+        let first = get(
+            &app,
+            &uri("env-ludix", "/srv/workspace/secretdir"),
+            DEV_PEER_IP,
+            &[],
+        )
+        .await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.json);
+        let second = get(
+            &app,
+            &uri("env-other", "/srv/workspace/secretdir"),
+            DEV_PEER_IP,
+            &[],
+        )
+        .await;
+        assert_eq!(second.status, StatusCode::OK, "{}", second.json);
+        let miss = get(&app, &uri("env-secret", "/srv/workspace"), DEV_PEER_IP, &[]).await;
+        assert_eq!(miss.status, StatusCode::NOT_FOUND);
+        let invalid = get(
+            &app,
+            &format!("{PATH}?environment_id=env-secret"),
+            DEV_PEER_IP,
+            &[],
+        )
+        .await;
+        assert_eq!(invalid.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+        let rows = activities::list(
+            &activities::Filter {
+                command: Some(defined::OPERATION.name),
+                caller_node: Some(DEV_PEER),
+                include_reads: true,
+                ..activities::Filter::default()
+            },
+            10,
+        )
+        .await
+        .unwrap();
+        let mut seen: Vec<(&str, Option<&str>, &str)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.status.as_str(),
+                    row.error_code.as_deref(),
+                    row.request_id.as_str(),
+                )
+            })
+            .collect();
+        seen.reverse();
+        assert_eq!(
+            seen,
+            [
+                ("succeeded", None, first.request_id.as_str()),
+                ("failed", Some("not_found"), miss.request_id.as_str()),
+                (
+                    "failed",
+                    Some("validation.failed"),
+                    invalid.request_id.as_str()
+                ),
+            ],
+            "the second success shares the first's sample window"
+        );
+        for row in &rows {
+            assert_eq!(row.properties["method"], "GET");
+            assert_eq!(row.properties["path"], PATH);
+            assert_eq!(row.properties["query"], json!({}));
+            let stored = serde_json::to_string(&(&row.properties, &row.message)).unwrap();
+            for secret in ["env-", "secretdir", "/srv/workspace"] {
+                assert!(!stored.contains(secret), "{stored}");
+            }
+        }
+    }
+}
+
+fn testing_mcp_with_agent() -> Application {
+    crate::app::testing_mcp_with(|state| {
+        let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({})));
+        state.bus = std::sync::Arc::new(
+            crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+#[laravel::test(app = testing_mcp_with_agent)]
+async fn node_role_relocate_tool_refuses_hub_gateway_before_any_operation(app: Application) {
+    use chrono::Utc;
+
+    use crate::db;
+
+    let state = crate::api::tests::state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    let now = Utc::now();
+    for (name, host) in [("hub-src", "10.0.0.40"), ("hub-dst", "10.0.0.41")] {
+        db::insert_node(name, host, &[], now).await.unwrap();
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat(name, now).await.unwrap();
+    }
+    db::set_role("hub-src", "gateway", "active", now)
+        .await
+        .unwrap();
+    let operations = || async {
+        db::list_operations(&db::OperationFilter::default(), 100)
+            .await
+            .unwrap()
+            .len()
+    };
+    for force in [false, true] {
+        let before = operations().await;
+        let runs = agent.runs().len();
+        let (status, reply) = rpc(
+            &app,
+            "tools/call",
+            json!({
+                "name": "node-role-relocate",
+                "arguments": {"node": "hub-dst", "role": "gateway", "force": force}
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["result"]["isError"], true, "force {force}: {reply}");
+        let body = tool_body(&reply);
+        assert_eq!(body["status"], 422, "force {force}: {body}");
+        assert_eq!(body["error"]["code"], "validation.failed", "{body}");
+        assert_eq!(
+            body["error"]["details"]["role"],
+            json!([
+                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev."
+            ]),
+            "{body}"
+        );
+        assert_eq!(operations().await, before, "force {force}");
+        assert_eq!(agent.runs().len(), runs, "force {force}");
+    }
+    assert_eq!(
+        db::get_role("hub-src", "gateway")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert!(db::list_roles("hub-dst").await.unwrap().is_empty());
+}

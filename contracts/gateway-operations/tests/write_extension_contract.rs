@@ -38,7 +38,8 @@ fn both_are_published_operations() {
             "operation-show",
             "instance-wake",
             "conn-me",
-            "instance-resolve"
+            "instance-resolve",
+            "project-destination-resolve"
         ]
     );
     assert_eq!(

@@ -4,10 +4,10 @@
 //! through its host's address, so it acts as its host node. A node reaches another node (the serving node) through an
 //! access grant (`node_access`).
 //!
-//! Control-plane authority: a node with an active `gateway` role, or the Gateway's serving host (`ORBIT_SERVING_NODE`,
-//! the machine the Gateway runs on), acts on every node without a grant. Gateway authority: control-plane authority, or a
-//! grant to the Gateway node (the first node with an active `gateway` role, else the serving host); it too reaches every
-//! node. Otherwise a grant to the serving node itself is needed.
+//! Control-plane authority: only the Gateway's serving host (`ORBIT_SERVING_NODE`, the machine the Gateway runs on) acts
+//! on every node without a grant, even when it holds no role and runs no agent. Node roles, `gateway` included, confer
+//! none. Gateway authority: control-plane authority, or a grant to the Gateway node (the serving host); it too reaches
+//! every node. Otherwise a grant to the serving node itself is needed.
 
 use std::future::Future;
 use std::net::IpAddr;
@@ -503,21 +503,16 @@ mod tests {
     }
 }
 
-/// Whether `node` acts on every node without a grant: an active `gateway` role, or the serving host.
+/// Whether `node` acts on every node without a grant: only the serving host (`ORBIT_SERVING_NODE`). Node roles,
+/// including `gateway`, confer no Hub authority.
 pub async fn has_control_plane_authority(state: &AppState, node: &str) -> db::Result<bool> {
-    if state.serving_node.as_deref() == Some(node) {
-        return Ok(true);
-    }
-    adb::has_active_role(node, "gateway").await
+    Ok(state.serving_node.as_deref() == Some(node))
 }
 
-/// The node a grant must name to reach the Gateway itself: the first node with an active `gateway` role, else the
-/// serving host.
+/// The node a grant must name to reach the Gateway itself: the serving host (`ORBIT_SERVING_NODE`), even when it
+/// holds no role and runs no agent. `None` when the Gateway has no serving host configured.
 pub async fn gateway_node(state: &AppState) -> db::Result<Option<String>> {
-    Ok(match adb::gateway_node().await? {
-        Some(node) => Some(node),
-        None => state.serving_node.as_deref().map(str::to_owned),
-    })
+    Ok(state.serving_node.as_deref().map(str::to_owned))
 }
 
 /// Whether `consumer` reaches the Gateway, and through it every node.
@@ -607,6 +602,10 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         // A host name names no Instance before the lookup: admission needs any access, then the handler checks the
         // resolved Instance's own scope.
         "instances/resolve" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // An environment ID names no Instance before the lookup either: the handler checks the Instance that holds it.
+        "project-destinations/resolve" if matches!(*method, Method::GET | Method::HEAD) => {
+            Scope::Collection
+        }
         "conn/environments" if *method == Method::POST => Scope::Peer,
         "conn/environments/{environment}" if *method == Method::DELETE => Scope::Peer,
         "conn/environments/{environment}/session" => param("environment")

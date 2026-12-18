@@ -8,7 +8,9 @@ use crate::{
 };
 use orbit_proto::{
     action,
-    replica::{Identity, InnerTransfer, Offer, Order, Part, Plan, Probe, Step, Verified},
+    replica::{
+        Identity, InnerTransfer, Offer, Order, Part, Plan, Probe, RootTransfer, Step, Verified,
+    },
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -134,16 +136,22 @@ async fn refresh(
         state,
         &p,
         Step::Probe {
+            root_transfer: Some(RootTransfer::StageRefresh),
             inner_transfer: requested,
         },
     )
     .await?;
-    let (ip, mode) = match probe {
-        Probe::Address(ip) => (ip, None),
+    let (ip, root, mode) = match probe {
+        Probe::Address(ip) => (ip, None, None),
         Probe::Extended {
             address,
+            root_transfer,
             inner_transfer,
-        } => (address.ok_or_else(stale)?, requested.and(inner_transfer)),
+        } => (
+            address.ok_or_else(stale)?,
+            root_transfer,
+            requested.and(inner_transfer),
+        ),
     };
     record(phases, "probe", t);
     if p.destination_ip.is_some_and(|expected| ip != expected)
@@ -154,7 +162,7 @@ async fn refresh(
     }
     p.destination_ip = Some(ip);
     replicas::track(&p).await.map_err(db_err)?;
-    let v = copy(state, &p, mode, phases).await?;
+    let v = copy(state, &p, root, mode, phases).await?;
     replicas::remember(&v).await.map_err(db_err)?;
     check(state, &p).await?;
     Ok((p, v))
@@ -199,6 +207,7 @@ async fn stage_claim(state: &AppState, p: &Plan) -> db::Result<crate::locks::Cla
 async fn copy(
     state: &AppState,
     p: &Plan,
+    root: Option<RootTransfer>,
     mode: Option<InnerTransfer>,
     phases: &mut Phases,
 ) -> Result<Verified, JobError> {
@@ -221,10 +230,11 @@ async fn copy(
         };
         let t = Instant::now();
         let inner_transfer = mode.filter(|_| part == Part::Inner);
-        let _claim = if inner_transfer.is_some() {
+        let root_refresh = part == Part::Container && root.is_some();
+        let _claim = if root_refresh || inner_transfer.is_some() {
             let claim = stage_claim(state, p).await.map_err(db_err)?;
             check(state, p).await?;
-            replicas::track_stages(p).await.map_err(db_err)?;
+            replicas::track_stages(p, part).await.map_err(db_err)?;
             Some(claim)
         } else {
             None
@@ -245,6 +255,7 @@ async fn copy(
         check(state, p).await?;
         let t = Instant::now();
         let pull = match offer.inner_transfer {
+            None if root_refresh => Step::PullRootRefresh { offer },
             None => Step::Pull { part, offer },
             Some(InnerTransfer::ZfsRefresh) if inner_transfer.is_some() => {
                 Step::PullInnerRefresh { offer: Some(offer) }
@@ -298,7 +309,7 @@ pub(crate) async fn cleanup(state: &AppState) -> db::Result<bool> {
     let mut pending = stream::iter(replicas::pending().await?)
         .map(|r| async move {
             let p = r.plan;
-            if !r.persistent
+            if r.stage.is_none()
                 && !r.staging
                 && super::kinds::instances::seed_held(state, p.instance_id as i64)
             {
@@ -309,12 +320,14 @@ pub(crate) async fn cleanup(state: &AppState) -> db::Result<bool> {
                 return Ok(true);
             }
             let _claim;
-            let step = if r.persistent {
+            let step = if let Some(part) = r.stage {
                 _claim = stage_claim(state, &p).await?;
-                if !replicas::stage_retired(&p).await? {
+                if !replicas::stage_retired(&p, part).await? {
                     return Ok(false);
                 }
-                if r.staging {
+                if part == Part::Container {
+                    Step::RemoveRootStage
+                } else if r.staging {
                     Step::CleanupSourceStage
                 } else {
                     Step::CleanupDestinationStage
@@ -328,12 +341,15 @@ pub(crate) async fn cleanup(state: &AppState) -> db::Result<bool> {
             match send::<Value>(state, &p, step).await {
                 Ok(receipt)
                     if receipt["generation"] == p.generation.to_string()
-                        && (!r.persistent
-                            || (receipt["stage_removed"] == true
+                        && (r.stage.is_none()
+                            || (r.stage == Some(Part::Container)
+                                && receipt["root_stage_removed"] == true)
+                            || (r.stage == Some(Part::Inner)
+                                && receipt["stage_removed"] == true
                                 && receipt["source"] == r.staging)) =>
                 {
-                    if r.persistent {
-                        replicas::stage_cleaned(&p, r.staging).await?;
+                    if let Some(part) = r.stage {
+                        replicas::stage_cleaned(&p, part, r.staging).await?;
                     } else {
                         replicas::cleaned(p.generation, r.staging).await?;
                     }

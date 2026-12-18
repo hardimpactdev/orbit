@@ -276,6 +276,9 @@ pub(super) async fn capabilities(cx: &Cx<'_>, args: &Args) -> ToolResult {
             "incrementalThreadRead": true,
             "scheduledTasks": false,
             "maxBatchThreads": 0,
+            // This build can bind a forwarded launch to a folder on this host (Phase 2G-5).
+            // The engine's own switch still decides whether a launch here may do so.
+            "existingFolderLaunch": true,
         },
     }))
 }

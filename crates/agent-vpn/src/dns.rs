@@ -10,7 +10,9 @@
 //!   2 s timeout, then TCP when the answer is truncated or UDP fails (`SocketPrivateDnsUpstream`). When no upstream
 //!   answers, the reply is SERVFAIL (Orbit answered NXDOMAIN, which resolvers cache as a lasting "no such name").
 //!
-//! The zone and its listen address live in `<state>/vpn/dns.json`, so the agent serves again after a restart.
+//! The zone and its listen address live in `<state>/vpn/dns.json`, so the agent serves again after a restart. A zone is
+//! validated before it is saved, and the saved one again when the agent starts: an invalid saved zone is left on disk
+//! and not served, and the listener stays down until the Gateway applies a valid one.
 
 use std::{
     fs,
@@ -39,7 +41,10 @@ use tokio::{
     task::JoinHandle,
 };
 
-use super::zone::{Answer, TTL, Zone};
+use super::zone::{Answer, Zone};
+
+/// TTL of every answer (`PrivateDnsAnswerExpiry`).
+pub const TTL: u32 = orbit_proto::cluster::DNS_TTL;
 
 /// The listen address and zone a converge last applied.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -75,7 +80,7 @@ const FALLBACK: [Ipv4Addr; 2] = [Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 
 const RESOLV_CONF: &str = "/run/systemd/resolve/resolv.conf";
 
 impl Dns {
-    /// A server that listens on `port` once a zone is applied, and serves the saved zone right away.
+    /// A server that listens on `port` once a zone is applied, and serves the saved zone right away when it is valid.
     pub fn start(runtime: Handle, state: &str, port: u16) -> Self {
         let dns = Self::new(Some(runtime), state, port);
         match dns.saved() {
@@ -87,7 +92,10 @@ impl Dns {
                 }
             }
             Ok(None) => {}
-            Err(err) => tracing::error!(%err, "private DNS zone unreadable"),
+            Err(err) => tracing::error!(
+                %err,
+                "private DNS zone not loaded: serving nothing until the Gateway applies a valid zone"
+            ),
         }
         dns
     }
@@ -119,17 +127,24 @@ impl Dns {
             .map(|serving| serving.port)
     }
 
+    /// The saved listen address and zone, refused when unreadable or invalid. The file is never changed here.
     fn saved(&self) -> Result<Option<Published>, String> {
-        match fs::read(&self.file) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|e| format!("{}: {e}", self.file.display())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(format!("{}: {e}", self.file.display())),
-        }
+        let bytes = match fs::read(&self.file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{}: {e}", self.file.display())),
+        };
+        let published: Published =
+            serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", self.file.display()))?;
+        published
+            .zone
+            .validate()
+            .map_err(|e| format!("{}: {e}", self.file.display()))?;
+        Ok(Some(published))
     }
 
-    /// `vpn.converge`'s DNS part: saves the zone, answers from it at once, and listens on `listen`.
+    /// `vpn.converge`'s DNS part: saves the zone, answers from it at once, and listens on `listen`. An invalid zone is
+    /// refused before anything changes: the saved file and the zone being served stay as they were.
     pub fn apply(&self, published: Published) -> Result<Value, String> {
         published.zone.validate()?;
         let bytes = serde_json::to_vec(&published).map_err(|e| e.to_string())?;

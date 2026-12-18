@@ -491,14 +491,22 @@ pub mod action {
     pub const INSTANCE_LOGS: &str = "instance.logs";
     /// Params `{"instance_id", "transfer"}`. Wakes a sleeping container through the power path, stops it and sends its
     /// export to the transfer object store as object `transfer`. The container stays, stopped, until `instance.destroy` or `instance.transfer_restore`.
+    /// With `"flavor": "production"` it drains and stops the single-node live release (its Processes, Schedule timers
+    /// and upstream) and exports the live release, `instance-<id>-shared` and the release state as one object of at
+    /// most 16 GiB; every source container and the volume stay.
     pub const INSTANCE_TRANSFER_EXPORT: &str = "instance.transfer_export";
     /// Params `{"instance_id", "transfer", "sha256", "bytes"}`. Receives object `transfer`, checks it, imports the
-    /// container, starts it and deletes the object.
+    /// container, starts it and deletes the object. With `"flavor": "production"` it also takes `{commit, artifact,
+    /// application, web, routes, health_path, environment, processes, schedules, access}`: imports the shared volume
+    /// and the live release, checks the artifact, installs this node's `.env` and units, checks readiness, records the
+    /// upstream and starts the work. Answers `{container, address, artifact}`.
     pub const INSTANCE_TRANSFER_IMPORT: &str = "instance.transfer_import";
     /// Publishes an imported Instance's Conn Server after the Gateway has revoked its withdrawn sessions.
     pub const INSTANCE_TRANSFER_PUBLISH_CONN: &str = "instance.transfer_publish_conn";
     /// Params `{"instance_id", "transfer"}`. Wakes or starts the exported source container again through the power path
-    /// and deletes the object.
+    /// and deletes the object. With `"flavor": "production"` and `{address, application, routes, health_path}` it
+    /// starts the source's live release at its recorded address, checks readiness, points the upstream back at it and
+    /// restarts the work its export stopped.
     pub const INSTANCE_TRANSFER_RESTORE: &str = "instance.transfer_restore";
     /// Params `{"streams"}`. The whole list of live log streams this node serves; the agent starts and stops streams to
     /// match it and publishes their events on [`super::subject::log_stream`].

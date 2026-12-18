@@ -137,6 +137,23 @@ async fn the_serving_host_reaches_everything_without_a_grant(app: Application) {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// Routes match by HTTP method: `HEAD` reaches a `GET` route, through the node access check too, and answers no body,
+/// while a method the route does not register is refused.
+#[laravel::test(app = crate::app::testing)]
+async fn head_reaches_a_get_route_and_an_unregistered_method_does_not(app: Application) {
+    record_serving().await;
+    let serving = crate::api::tests::SERVING_IP;
+    for uri in ["/health", "/api/v1/gateway/status"] {
+        let res = app.request(Method::HEAD, uri).with_ip(serving).await;
+        assert_eq!(res.status(), StatusCode::OK, "HEAD {uri}");
+        assert_eq!(res.text(), "", "HEAD {uri}");
+    }
+    let (status, _) = from(&app, serving, Method::POST, "/health").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, _) = from(&app, serving, Method::DELETE, "/api/v1/gateway/status").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn an_operator_node_needs_a_grant_to_the_gateway_node(app: Application) {
     let mac = operator(&app, "nick", "10.44.0.6", "macos").await;
@@ -531,7 +548,7 @@ async fn invalid_legacy_addresses_cannot_identify_callers(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn a_node_with_an_active_gateway_role_has_control_plane_authority(app: Application) {
+async fn a_node_with_an_active_gateway_role_has_no_control_plane_authority(app: Application) {
     db::insert_node("gw", "10.44.0.2", &["gateway".into()], Utc::now())
         .await
         .unwrap();
@@ -550,18 +567,23 @@ async fn a_node_with_an_active_gateway_role_has_control_plane_authority(app: App
         .await
         .unwrap();
     let (status, _) = from(&app, gw, Method::GET, "/api/v1/gateway/status").await;
-    assert_eq!(status, StatusCode::OK);
-    // With a gateway node, a grant must name it rather than the serving host.
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "an active gateway role is no authority"
+    );
+    // Grants still name the serving host, never the `gateway` role holder.
     let s = state(&app).await;
+    assert!(!access::has_control_plane_authority(&s, "gw").await.unwrap());
     assert_eq!(
         access::gateway_node(&s).await.unwrap().as_deref(),
-        Some("gw")
+        Some(SERVING_NODE)
     );
-    grant(&app, SERVING_NODE, "polar").await;
+    grant(&app, "gw", "polar").await;
     let polar = Ipv4Addr::new(10, 44, 0, 8);
     let (status, _) = from(&app, polar, Method::GET, "/api/v1/gateway/status").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    grant(&app, "gw", "polar").await;
+    grant(&app, SERVING_NODE, "polar").await;
     let (status, _) = from(&app, polar, Method::GET, "/api/v1/gateway/status").await;
     assert_eq!(status, StatusCode::OK);
 }

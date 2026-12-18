@@ -460,8 +460,10 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
         .await
         .expect("lookup")
         .expect("hub-2 caller");
-    assert!(authorize_caller(&s, &hub2).await.is_ok());
-    assert_eq!(hub_caller(&s).await.expect("hub-2 caller"), hub2);
+    // An active `gateway` role confers no Hub authority: only the serving host signs.
+    let err = authorize_caller(&s, &hub2).await.unwrap_err();
+    assert_eq!(err.code(), error_code::CALLER_FORBIDDEN, "{err}");
+    assert_eq!(hub_caller(&s).await.expect("hub caller"), serving);
 }
 
 #[laravel::test(app = crate::testing::testing)]
@@ -2179,6 +2181,12 @@ async fn retained_signing_refuses_unsafe_storage_roots_and_settles_failed_withou
 async fn retained_signing_fails_closed_on_tamper_symlinks_permissions_hardlinks_missing_files_and_swaps(
     app: Application,
 ) {
+    // The test thread's runtime holds its future on the 2 MiB test stack; this one's state machine outgrows it
+    // inside laravel-rust 0.4.0's application scope, so it runs from the heap.
+    Box::pin(retained_signing_tamper_cases(app)).await;
+}
+
+async fn retained_signing_tamper_cases(app: Application) {
     let agent = make_unified_agent(happy_unified_mini_handler(
         "orbit",
         SIGNED_ZIP,

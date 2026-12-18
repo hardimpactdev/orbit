@@ -2,7 +2,7 @@
 
 use axum::{body::Bytes, extract::Path, http::StatusCode, response::Response};
 use laravel::container::Inject;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{
     ApiError, ApiResult, accepted,
@@ -45,15 +45,15 @@ async fn relocate(
         }
     };
     let from = string(&body, "from")?;
-    if !relocate::RELOCATABLE.contains(&role.as_str()) {
+    let Some(playbook) = relocate::admitting(&role) else {
         return Err(ApiError::validation(
             "role",
             format!(
                 "Role [{role}] cannot be relocated; relocatable roles are {}.",
-                relocate::RELOCATABLE.join(", ")
+                relocate::relocatable().join(", ")
             ),
         ));
-    }
+    };
     check_role_mutable(&role)?;
     if !force {
         return Err(ApiError::validation(
@@ -79,8 +79,15 @@ async fn relocate(
             }
             f.to_owned()
         }
-        None => match holders.as_slice() {
+        // A target that already holds the role (a continuing relocation) is no source.
+        None => match holders
+            .iter()
+            .filter(|(n, _)| *n != target.name)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
             [(only, _)] => only.clone(),
+            [] => holders[0].0.clone(),
             _ => {
                 return Err(ApiError::validation(
                     "from",
@@ -95,12 +102,7 @@ async fn relocate(
             "The source does not own this transfer: the role is already on this node.",
         ));
     }
-    if target.roles.iter().any(|r| r.role == role) {
-        return Err(ApiError::conflict(
-            "role.exists",
-            format!("node {node} already has role {role}"),
-        ));
-    }
+    let continuation = continues(playbook, &target, &source, &role).await?;
     if let Some(other) = assigned_role_conflict(&role, &target.roles) {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -118,7 +120,7 @@ async fn relocate(
         .iter()
         .find(|(n, _)| *n == source)
         .map(|(_, s)| s.as_str());
-    if status != Some("active") {
+    if !relocatable_from(status, continuation) {
         return Err(ApiError::validation(
             "role",
             format!(
@@ -141,11 +143,9 @@ async fn relocate(
             &current_target,
             "Role relocation requires two managed Linux Nodes.",
         )?;
-        if current_target.roles.iter().any(|r| r.role == role) {
-            return Err(ApiError::conflict(
-                "role.exists",
-                format!("node {node} already has role {role}"),
-            ));
+        let continuing = continues(playbook, &current_target, &source, &role).await?;
+        if continuing != continuation {
+            return Err(relocate::busy());
         }
         if let Some(other) = assigned_role_conflict(&role, &current_target.roles) {
             return Err(ApiError::new(
@@ -159,7 +159,7 @@ async fn relocate(
             .iter()
             .find(|r| r.role == role)
             .map(|r| r.status.as_str());
-        if source_status != Some("active") {
+        if !relocatable_from(source_status, continuing) {
             return Err(ApiError::validation(
                 "role",
                 format!(
@@ -168,35 +168,19 @@ async fn relocate(
                 ),
             ));
         }
-        let mut input = json!({"role": role, "from": source});
-        match role.as_str() {
-            "ingress" => {
-                if state.serving_node.as_deref() == Some(&node) {
-                    return Err(ApiError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "node.role_conflict",
-                        "The serving Gateway cannot take the ingress role.",
-                    ));
-                }
-                let route_ids = ingress_routes(&current_source, &current_target).await?;
-                input["route_ids"] = json!(route_ids);
-            }
-            "websocket" => {
-                let active = db::websockets::active_attached_instances().await?;
-                if db::websockets::binding_change_running().await?
-                    || active.iter().any(|&id| {
-                        state
-                            .locks
-                            .held_by_other(&operations::instances::instance_key(id), None)
-                    })
-                {
-                    return Err(relocation_busy());
-                }
-                if !active.is_empty() {
-                    input["instance_ids"] = json!(active);
-                }
-            }
-            _ => {}
+        let input = relocate::input(
+            playbook,
+            relocate::Admission {
+                state: &state,
+                source: &current_source,
+                target: &current_target,
+            },
+        )
+        .await?;
+        if continuing {
+            let op = operations::record(&node, relocate::KIND, input).await?;
+            relocate::record_continued(&op).await?;
+            return Ok(op);
         }
         db::set_role(&node, &role, "pending", chrono::Utc::now()).await?;
         Ok(operations::record(&node, relocate::KIND, input).await?)
@@ -207,74 +191,30 @@ async fn relocate(
     Ok(accepted(op))
 }
 
-fn relocation_busy() -> ApiError {
-    ApiError::conflict(
-        "operation.target_busy",
-        "Another Operation owns this target.",
+/// Whether the request continues a relocation of `role` from `source` that failed after its cutover: `target` already
+/// holds the role `active` ([`relocate::continuing`]). A target holding the role otherwise refuses `409 role.exists`.
+async fn continues(
+    playbook: &'static dyn relocate::Playbook,
+    target: &db::Node,
+    source: &str,
+    role: &str,
+) -> ApiResult<bool> {
+    let Some(held) = target.roles.iter().find(|r| r.role == role) else {
+        return Ok(false);
+    };
+    if held.status == "active" && relocate::continuing(playbook, source, &target.name).await? {
+        return Ok(true);
+    }
+    Err(ApiError::conflict(
+        "role.exists",
+        format!("node {} already has role {role}", target.name),
+    ))
+}
+
+/// A relocation leaves an `active` source. A continuing one also leaves a source whose earlier retirement failed.
+fn relocatable_from(status: Option<&str>, continuing: bool) -> bool {
+    matches!(
+        (status, continuing),
+        (Some("active"), _) | (Some("failed"), true)
     )
-}
-
-async fn ingress_routes(source: &db::Node, target: &db::Node) -> ApiResult<Vec<i64>> {
-    if let Some(refusal) = db::node_removal::role_refusal(&source.name, "ingress").await?
-        && refusal.code == "node.has_cluster"
-    {
-        return Err(ApiError::conflict(refusal.code, refusal.message));
-    }
-    if db::routes::public_operation_running(&source.name).await? {
-        return Err(relocation_busy());
-    }
-    if db::routes::serves_public_route(&target.name).await? {
-        return Err(ApiError::validation(
-            "role",
-            "The ingress destination cannot serve a public Route or run its target Instance.",
-        ));
-    }
-    let mut moving = Vec::new();
-    let mut staying = false;
-    for route in db::routes::on_node(&source.name).await? {
-        if route.status == "pending" && route.publication == "public" {
-            return Err(relocation_busy());
-        }
-        if route.status == "active" && route.publication == "public" {
-            if route.instance_id.is_some()
-                || !route.upstream.as_deref().is_some_and(remote_upstream)
-            {
-                return Err(ApiError::validation(
-                    "role",
-                    "An ingress Route must proxy to an upstream reachable from the destination Node.",
-                ));
-            }
-            moving.push(route.id);
-        } else {
-            staying = true;
-        }
-    }
-    if staying
-        && !source.roles.iter().any(|r| {
-            r.status == "active"
-                && crate::api::routes::CADDY_ROLES.contains(&r.role.as_str())
-                && r.role != "ingress"
-        })
-    {
-        return Err(ApiError::conflict(
-            "node.has_routes",
-            "The source needs another active Caddy role to keep serving its other Routes.",
-        ));
-    }
-    Ok(moving)
-}
-
-fn remote_upstream(upstream: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(upstream) else {
-        return false;
-    };
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let ip = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>();
-    if let Ok(ip) = ip {
-        let ip = ip.to_canonical();
-        return !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast();
-    }
-    host != "localhost" && !host.ends_with(".localhost")
 }

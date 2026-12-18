@@ -429,6 +429,139 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Station Files and definitions in a thread's folder (Phase 2G-7 Part 1, 2026-12-18)
+
+2G-7 Part 1 resolves Station Files and HTTP definitions in a bound thread's folder. Both use
+`Layout::thread_root` (`conn-server/src/methods/files.rs`). It finds the thread in the live
+shell, or in its projection when the thread is archived. A bound thread goes through the shared
+resolver, `directory::bound_folder`, which checks the folder on disk. An unbound thread keeps its
+worktree or project root. `directory::refuse_bound` and `directory::unsupported` are gone.
+
+- `assets.createUrl` for a thread's workspace, media and tool-output files reads the folder,
+  live or archived. A path out of the folder, or a file only the project root holds, is not
+  served.
+- `projects.writeFile` counts a live bound thread's folder as a known workspace once
+  `verify_folder` passes on it. A path out of the folder is refused. An archived thread's
+  folder is not a known workspace, just as an archived thread's worktree is not.
+- HTTP definitions and PHP warming read the folder, live or archived.
+
+A malformed binding, or a folder that is gone or now resolves to another path, refuses the call
+with the folder's error: a defect in Files and `409` in definitions. Nothing falls back to a
+worktree or the project root. An archived legacy thread now also gets definitions from its
+projection, as Files already did. Launching in an existing folder stays off until 2G-8. Mac
+Commander Files relative links are in 2G-7 Part 2.
+
+Proof: `folder_binding_files_resolve_current_and_archived_threads` and
+`folder_binding_definitions_resolve_a_bound_thread` (conn-server). They replace the old refusal
+tests and cover live and archived reads, an authorized write, a path out of the folder, and a
+retargeted and a missing folder.
+
+## Station terminals and panel tools in a thread's folder (Phase 2G-6 Part 1, 2026-12-18)
+
+2G-6 Part 1 binds Station terminals and the MCP panel path tools to a bound thread's folder.
+One resolver, `directory::bound_folder`, reads the stored binding and checks the folder on
+disk with `verify_folder`. The engine serves it as `Engine::thread_folder`, which replaces
+the old binding flag. Terminals and the MCP tools use it as follows:
+
+- `terminal.open` and a launching `terminal.attach` start the shell in the folder. A `cwd`
+  inside the folder is kept. Any other `cwd`, such as the project root, a worktree, `$HOME` or
+  `/`, becomes the folder itself. The same input always gives the same directory, so a reopen
+  keeps its running shell. A reconnect still joins the running shell as it is, without a
+  check. A bound terminal records no worktree and never triggers a worktree restore.
+- `files_selection` and `files_reveal` check the folder before they ask the desktop. A reveal
+  must name a file inside the folder after links resolve. A file only the project root holds,
+  or a link out of the folder, is refused (`invalid_path`).
+- `files_definition` reads the folder as its root, never the worktree or the project root.
+
+A malformed binding, or a folder that is gone, unreadable or now resolves to another path
+(moved, or replaced by a link), refuses the launch or the tool call with the folder's error
+(`folder_unavailable` in `/mcp`). Nothing falls back to a worktree, the project root, `$HOME`
+or `/`, and nothing recreates the folder.
+
+Station Files and HTTP definitions serve bound threads since 2G-7 Part 1 (see its section).
+Launching in an existing folder stays off until 2G-8. The Mac GPUI terminal target and the local
+PTY fallback fix are in 2G-6 Part 2.
+
+Proof: `folder_binding_terminals_bind_to_thread_folder` (conn-server), and
+`folder_binding_panel_paths_bind_to_thread_folder` and
+`folder_binding_definitions_bind_to_thread_folder` (conn-mcp). Each covers the bound folder as
+cwd or root, and refusal of a retargeted and a missing folder. The terminal test also covers a
+reopen and a reconnect. They replace the earlier refusal tests. `directory::tests` adds
+`bound_folder_checks_the_folder_on_disk`. `terminals_restore_a_missing_managed_worktree_once`
+stays green.
+
+## Remote launch in an existing folder (Phase 2G-5, 2026-12-17)
+
+A launch bound to a folder goes to a linked environment only when that environment says it can
+bind one. Before `/mcp` forwards a `conn_thread_launch` (or `delegate_task_launch`) that carries
+`existing_folder` or a `folderPath`, it asks the peer for `orchestrator_capabilities` and needs
+`features.existingFolderLaunch: true`. This holds for a top-level launch, one with
+`delegatedFrom`, and one that names no provider. A missing field, any other value, or a failed
+question refuses the launch with `capability_denied`. Nothing else is sent, so the peer makes no
+thread or run. Each attempt asks again, so a retry after the peer was downgraded is refused
+before it is sent. A launch without a folder is forwarded as before, without the question.
+
+This build advertises `existingFolderLaunch: true` from `orchestrator_capabilities`. The field is
+not in the catalog's `required` list. The engine switch `folder_launch` stays off, so this server
+still refuses a folder launch until 2G-8. That is also the answer when support changes between
+the question and the launch: the peer refuses. The path is never resolved or checked on the
+sending side. The destination resolves and checks it on its own host, even when a folder here
+has the same path.
+
+A remote `delegate_task` from a parent bound to its own folder needs `target.projectId`. Without
+it the task is refused with `target_required` before any call to the peer. It never falls back
+to a project matched or defaulted there.
+
+Proof (synthetic, in process, no model): conn-mcp `tests::folder_launch` (5 new). Two servers
+are linked through a bridge peer. One path string names a different temp folder on each side,
+each with its own marker. A supported peer binds its own folder, runs the provider there and
+writes the file there, for all three launch kinds. A missing field, `false`, an unknown
+environment and a downgrade between retries send only the question and make nothing. A path
+missing or locked there, another project's folder there, a conflicting `worktreePath` and the
+switch off there are refused by the peer and make nothing. Base 70958dae: 4 of the 5 new tests
+fail in behavior (the launch is forwarded and the peer makes the thread). The destination
+refusal test passes on base. On base the bound-parent `delegate_task` was also refused, but only
+because the test project has no repository identity, with a different message. Installed
+multi-machine checks stay in 2Z and 2G-8.
+
+## MCP leaves selection checks to the engine (Phase 2E-23, 2026-12-18)
+
+The `/mcp` tools no longer check a model selection against the provider listing where the
+engine's admission hook (2E-4, 2E-21, 2E-22) checks the same thing. Removed from
+`conn-mcp/src/tools/`: the Codex effort check, the Claude launch model and effort check, the
+newer-Claude-Code check, the idle `conn_thread_configure` effort checks and the first queued
+send's Codex and Claude rechecks. `conn_thread_launch`, `delegate_task_launch`,
+`conn_thread_send` and `conn_thread_configure` now meet the hook once, through the engine.
+
+The engine names its refusal in the error's `cause`: `{"_tag": "ProviderSelectionRefusedError",
+"refusal": "model" | "effort" | "option"}`, on both the dispatch and the launch error. A
+launch's first message that the hook refuses keeps the kind too. The tools word that refusal
+for their path, as before. A launch and a first queued send are an `invalid_request` with the
+typed `task_refusal` and their retry text. An idle configure's refused effort is an
+`invalid_request` that says the saved selection stays, with no `task_refusal`. Every other
+refusal keeps the dispatch's `orchestration_error`. The refusal text is the engine's, with
+MCP's hints added. One sentence changed: a first send's stale Claude effort now reads "does
+not support effort" instead of "no longer offers effort".
+
+Kept, because the hook does not make the same check: a task selection's `exact` check and its
+neutral `effort` (`resolve_task_selection`), a launch's Claude effort without a rank (custom,
+`ultrathink`, the legacy `ultracode` without the toggle), and `delegate_task` and
+`create_threads` target resolution (`resolve_target`): driver and instance choice, health,
+refresh and retry, inheritance, and option checks for every driver. Remote routing
+(`remote_tasks.rs`, `projects.rs`) and provider refresh and discovery (`methods/provider.rs`,
+`methods/server.rs`) are unchanged.
+
+Behavior in a running server is unchanged: its engine already read the same provider
+snapshot. The `conn-mcp` fixtures used to give the engine no listing, so their controls
+expected a delegated child, a thread with work, a non-queued first send and an ordinary
+caller's unlisted Antigravity model to pass. The fixture host now gives the engine the
+listing `/mcp` reads, and those controls expect the engine's refusal with the dispatch's
+shape.
+
+Proof (synthetic, no model): `conn-mcp` (315 tests) and `conn-engine` (755 tests), with
+`engine_tests::codex_selection::codex_selection_refusal_names_its_cause` and the refusal kind
+tests in `claude_selection` and `acp_selection`.
+
 ## One provider admission check in the engine (Phase 2E-4, 2026-12-17)
 
 Station checks a command's model selection once, in `conn-engine`'s dispatch, before the
@@ -514,6 +647,46 @@ registration line removed, 9 of the 10 fail. The controls test passes both ways.
 `conn-mcp` `idle_configure` (12) and `thread_send` (15) tests pass unchanged. Installed checks
 stay in 2Z and 2Z-2.
 
+## Grok and Antigravity in the provider admission check (Phase 2E-22, 2026-12-18)
+
+The engine's admission hook from 2E-4 now checks Grok CLI (`grok agent stdio`) and
+Antigravity selections too. The rule lives in `commands/acp_admission.rs`. `check_selection`
+picks it with one match arm by the listing entry's `driver` (`grok` or `antigravity`). The
+entry is found by the selection's `instanceId`, never by the model name. So the six paths of
+2E-4 are covered: thread create with its first message, a worktree launch before its worktree,
+`provider.switch`, `thread.model-selection.set` with or without a session, an idle thread's
+first run, and a message with a selection. Fork and restart are not checked: they carry a
+selection that was already accepted.
+
+An explicit model must be listed under its exact slug on the chosen instance. A tiered ID
+such as `gemini-3-pro-high` is checked as given and never mapped to another tier. A name in a
+listed model's `aliases` resolves to that model, as MCP's `advertised_model` reads it.
+Antigravity's `antigravity-default` keeps the session's own model, so it always passes. Its
+options are judged against the model that carries the alias, when one does. Each explicit
+option must be one that the model advertises. A select value must be one of its choices, and
+a boolean option must be a boolean. Nothing is normalized beyond 2E-4's object-form step,
+defaulted or substituted. The refusal has 2E-4's shape: one line of at most 512 bytes that
+names the instance, the model, the refused value and the allowed choices (models or option
+values), never the prompt. It is not recorded, and it leaves no thread, worktree, session,
+message or run.
+
+Behavior stays as before when the instance advertises no list: no `models`, an empty list, an
+entry whose status is not `ready` (Grok's fallback list from settings while its probe is
+pending or failed), a model with no option descriptors, or a select with no choices. An omitted
+model, an omitted option and a blank or `null` value pass. An accepted receipt replays after
+the listing changes. The `folder_launch` switch stays off. Claude (2E-21) and MCP's per-path
+checks (2E-23) are untouched.
+
+Proof (synthetic, no model): `engine_tests::acp_selection` (11 tests), for both drivers. They
+cover the six paths, a model on one CLI version's list and not on another's, an unlisted tier,
+invalid and unknown options, object-form options, absent and empty lists, a list that changes
+after the selection, omitted and blank choices, lookup by instance and driver (an instance with
+ID `antigravity` on the Grok driver, a Grok model name on a Codex instance), replay of accepted
+receipts (a worktree launch included), the refusal bound, and no provider work or leftover
+records on refusal. One test runs `antigravity-default` and an alias through every path; it
+fails on slug-only matching. With the match arm replaced by `Ok(())`, 9 of the first 10 fail.
+The absent-list control passes both ways. Installed checks stay in 2Z and 2Z-2.
+
 ## Launch in an existing folder (Phase 2G-3, 2026-12-17)
 
 A thread can now start in a folder that already exists. `orchestration.launchThread` and the
@@ -586,7 +759,9 @@ the switch off, a folder beside `root` ignored). The passes are the root, worktr
 controls. The review-round-4 regressions fail in behavior on 8d440fc9 (with only the test pause
 point added): the pre-warmed session replacement, the overlapping launch, the child ownership
 check, and both retargeted subagent launches. `tools/check.sh` passes all steps, including
-`cargo deny` and instances-flow. Left: remote checks (2G-5), terminals and Files (2G-6/7) and activation (2G-8). Checkpoints and
+`cargo deny` and instances-flow. Left: remote checks (2G-5), Mac terminals and Files (2G-6/7 Part 2) and activation (2G-8);
+2G-6 Part 1 (Station terminals and panel tools) and 2G-7 Part 1 (Station Files and definitions)
+are in their sections above. Checkpoints and
 cleanup are in the 2G-10 section below. Nothing proves the option on an installed server yet
 (2Z, 2Z-2).
 
@@ -616,13 +791,14 @@ stored path, be a directory, and be readable. A warm session must still run in i
 inaccessible, malformed or retargeted folder fails the turn before any provider session starts.
 So does a binding of another type, a binding beside a managed worktree, or a policy override
 that names another folder. Nothing is created, restored or owned, and nothing falls back to
-the project root. A bound folder takes no checkpoints yet. Terminals, Files (live and
-archived), definitions and the panel path tools refuse bound threads. `thread.create` with
+the project root. A bound folder takes no checkpoints yet. Station terminals and the panel path tools
+serve bound threads since 2G-6 Part 1, and Station Files (live and archived) and HTTP
+definitions since 2G-7 Part 1 (see their sections). `thread.create` with
 `folderPath` is still refused for clients. 2G-3 adds the launch option behind a switch that is
 off (see the section above). Proof:
 `engine_tests::directory_binding` (fails on the base with the provider in the project root and
-the binding lost) and the `folder_binding_` tests in conn-server and conn-mcp. Left: terminals
-and Files (2G-6/7), checkpoints and cleanup (2G-10).
+the binding lost) and the `folder_binding_` tests in conn-server and conn-mcp. Left: Mac terminals
+and Files (2G-6/7 Part 2), checkpoints and cleanup (2G-10).
 
 ## Automatic settlement and idle compaction (2026-11-23)
 

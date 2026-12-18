@@ -105,7 +105,7 @@ All mutating Route endpoints return HTTP `202 Accepted` with an [Operation](/con
 | [`route:target:set`](/api/route/target-set) | `route.target_set` | Change the target behind an existing Route and converge the web proxy. |
 | [`route:destroy`](/api/route/destroy) | `route.destroy` | Remove a Route and withdraw it from the node's web proxy. |
 | [`route:converge`](/api/route/converge) | `route.caddy_converge` | Re-render and converge every Route served by a node. |
-| [`node:role:relocate`](/api/node/role-relocate) | `node.role_relocate` | Move `gateway` or `websocket` to another node. |
+| [`node:role:relocate`](/api/node/role-relocate) | `node.role_relocate` | Move `websocket` or `ingress` to another node. |
 
 ## Next steps
 

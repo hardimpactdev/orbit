@@ -22,6 +22,9 @@ mod claude_control;
 #[path = "engine_tests/cold_output.rs"]
 mod cold_output;
 
+#[path = "engine_tests/acp_selection.rs"]
+mod acp_selection;
+
 #[path = "engine_tests/codex_wake.rs"]
 mod codex_wake;
 

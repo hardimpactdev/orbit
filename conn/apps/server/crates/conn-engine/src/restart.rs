@@ -379,7 +379,11 @@ fn dispatch_continuation(
     match dispatch(tx, command) {
         Ok(effects) => Ok(effects),
         Err(CommandError::Store(e)) => Err(e),
-        Err(CommandError::Rejected(e) | CommandError::ThreadArchived(e)) => {
+        Err(
+            CommandError::Rejected(e)
+            | CommandError::ThreadArchived(e)
+            | CommandError::SelectionRefused(commands::SelectionRefusal { message: e, .. }),
+        ) => {
             eprintln!("conn-engine: no restart continuation for {thread_id}: {e}");
             Ok(vec![])
         }

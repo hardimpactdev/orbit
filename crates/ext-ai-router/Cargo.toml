@@ -17,7 +17,7 @@ base64 = "0.22"
 chrono.workspace = true
 futures.workspace = true
 getrandom = "0.4"
-laravel-core = { package = "laravel-rust-core", version = "=0.3.0" }
+laravel-core = { package = "laravel-rust-core", version = "=0.4.0" }
 laravel-rust.workspace = true
 orbit-http = { path = "../http" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider", "stream"] }

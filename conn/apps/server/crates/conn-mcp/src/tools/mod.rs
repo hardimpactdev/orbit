@@ -725,6 +725,26 @@ impl Cx<'_> {
     pub(crate) async fn dispatch(&self, command: Value) -> Result<u64, ToolError> {
         dispatch_to(self.engine(), command).await
     }
+
+    /// [`Cx::dispatch`] that hands back a refusal of the engine's provider admission hook as
+    /// [`SelectionRefused`], so the tool can word it for its own path. Any other refusal is the
+    /// tool error [`Cx::dispatch`] returns.
+    pub(crate) async fn dispatch_selection(
+        &self,
+        command: Value,
+    ) -> Result<Result<u64, SelectionRefused>, ToolError> {
+        let command: Command =
+            from_json(command).map_err(|e| internal(format!("bad command: {e}")))?;
+        match self.engine().dispatch(command).await {
+            Err(EngineError::Rejected(error)) => {
+                match SelectionRefused::from_error(&conn_contract::to_json(&error)) {
+                    Some(refused) => Ok(Err(refused)),
+                    None => dispatch_result(Err(EngineError::Rejected(error))).map(Ok),
+                }
+            }
+            result => dispatch_result(result).map(Ok),
+        }
+    }
     /// `clientRequestId`, or a fresh key: retries with the same id replay the first call.
     fn request_key(args: &Args) -> String {
         args.get("clientRequestId")
@@ -748,6 +768,49 @@ impl Cx<'_> {
         let digest = Sha256::digest(pair.as_bytes());
         let hex = conn_support::hex::hex(&digest);
         format!("{prefix}{hex}")
+    }
+}
+
+/// A selection the engine's provider admission hook refused: the cause
+/// [`conn_engine::SELECTION_REFUSED_ERROR`] of a dispatch or launch error. The engine is the one
+/// place that checks a selection against the provider listing; a tool only words its refusal.
+#[derive(Debug)]
+pub(crate) struct SelectionRefused {
+    pub(crate) kind: conn_engine::SelectionRefusalKind,
+    /// The engine's bounded, one-line refusal text.
+    pub(crate) message: String,
+}
+
+impl SelectionRefused {
+    /// The refusal an engine error (a dispatch's or a launch's, as JSON) carries, if any.
+    pub(crate) fn from_error(error: &Value) -> Option<Self> {
+        let cause = &error["cause"];
+        if cause["_tag"] != conn_engine::SELECTION_REFUSED_ERROR {
+            return None;
+        }
+        Some(Self {
+            kind: conn_engine::SelectionRefusalKind::from_tag(cause["refusal"].as_str()?)?,
+            message: error["message"].as_str()?.to_owned(),
+        })
+    }
+
+    /// The typed task refusal for this kind: a model or an effort. Another option has none.
+    pub(crate) const fn task_refusal(&self) -> Option<TaskRefusal> {
+        match self.kind {
+            conn_engine::SelectionRefusalKind::Model => Some(TaskRefusal::Model),
+            conn_engine::SelectionRefusalKind::Effort => Some(TaskRefusal::Effort),
+            conn_engine::SelectionRefusalKind::Option => None,
+        }
+    }
+
+    /// An `invalid_request` failure with `message`, marked with [`Self::task_refusal`] when
+    /// `typed` is set and the kind has one.
+    pub(crate) fn failure(&self, message: String, typed: bool) -> ToolError {
+        let failure = fail("invalid_request", message);
+        match self.task_refusal().filter(|_| typed) {
+            Some(refusal) => failure.task_refusal(refusal),
+            None => failure,
+        }
     }
 }
 
