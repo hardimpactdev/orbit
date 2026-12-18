@@ -1,0 +1,224 @@
+//! Gateway check settlements outlive the workflow in `task_checks`: one row per check Operation, one per handoff, kind
+//! and commit without an Operation, so replaying a commandless or refused settlement never adds a row, while two
+//! Operations on the same commit keep two.
+
+use laravel::Application;
+
+use super::review_guard_tests::{changes_on, deliver, group_task, review, sha};
+use super::tests::app;
+use super::*;
+
+/// The task's kept checks: Operation, kind, status, exit code and summary, oldest first.
+async fn kept(task: i64) -> Vec<(Option<String>, String, String, Option<i64>, String)> {
+    tasks_store::sql(
+        "SELECT operation_id, kind, status, exit_code, safe_summary FROM task_checks WHERE task_id = ?1 ORDER BY id",
+    )
+    .unwrap()
+    .bind(task)
+    .select()
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| {
+        (
+            row.try_get(0).unwrap(),
+            row.try_get(1).unwrap(),
+            row.try_get(2).unwrap(),
+            row.try_get(3).unwrap(),
+            row.try_get(4).unwrap(),
+        )
+    })
+    .collect()
+}
+
+/// Settles the pending check as `check_finished` does inside its transaction, after recording `operation` as the
+/// check's Operation when there is one. Answers the pending check it settled, for a replay.
+async fn settle(
+    task: i64,
+    operation: Option<Uuid>,
+    kind: task_checks::Kind,
+    result: impl FnOnce(Option<&'static str>) -> HostResult<Checked>,
+) -> (PendingCheck, task_checks::Run, HostResult<Option<Refusal>>) {
+    if let Some(id) = operation {
+        record_check(task, id).await.unwrap();
+    }
+    let pending = pending_check(task).await.unwrap().expect("a pending check");
+    let refusal = check::refusal(task, &pending).await.unwrap();
+    let run = task_checks::Run { kind, refusal };
+    let settled = replay(task, &pending, run, result(refusal)).await;
+    (pending, run, settled)
+}
+
+async fn replay(
+    task: i64,
+    pending: &PendingCheck,
+    run: task_checks::Run,
+    result: HostResult<Checked>,
+) -> HostResult<Option<Refusal>> {
+    Box::pin(tasks::transaction(Box::pin(settle_and_record(
+        task,
+        pending.handoff_id,
+        pending.commit.clone(),
+        run,
+        result,
+    ))))
+    .await
+}
+
+fn unavailable() -> HostResult<Checked> {
+    Err(Refusal::new(
+        422,
+        "instance.check_candidate_unavailable",
+        "The checkout is not clean at the candidate commit.",
+    ))
+}
+
+/// A check that ran with `exit_code` and `output`.
+fn checked(exit_code: i64, output: &str) -> Checked {
+    Checked {
+        exit_code,
+        output: output.into(),
+    }
+}
+
+/// A commandless verification is kept as `verification`. When the node finds no clean candidate the task stays in its
+/// check with no Operation, so a replay of that settlement passes the workflow again; it keeps one row. A retry under a
+/// new Operation on the same commit keeps its own row, and its own replay adds nothing.
+#[laravel::test(app = app)]
+async fn durable_task_checks_replayed_commandless_settlements_keep_one_row(_app: Application) {
+    let group = group_task().await;
+    deliver(group.id, "deliver-1", &sha(1)).await;
+
+    let (pending, run, settled) = settle(group.id, None, task_checks::Kind::Verification, |_| {
+        unavailable()
+    })
+    .await;
+    assert!(settled.unwrap().is_some(), "the verification failed");
+    assert!(
+        replay(group.id, &pending, run, unavailable())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let unverified = (
+        None,
+        "verification".to_owned(),
+        "unverified".to_owned(),
+        None,
+        "instance.check_candidate_unavailable: The checkout is not clean at the candidate commit."
+            .to_owned(),
+    );
+    assert_eq!(kept(group.id).await, std::slice::from_ref(&unverified));
+
+    // Recovery retries the same delivery under a new Operation: a distinct row, which its replay keeps single.
+    let retry = Uuid::new_v4();
+    let (pending, run, settled) = settle(
+        group.id,
+        Some(retry),
+        task_checks::Kind::Verification,
+        |_| Ok(checked(0, "")),
+    )
+    .await;
+    assert!(settled.unwrap().is_none(), "the retry verified");
+    let passed = (
+        Some(retry.to_string()),
+        "verification".to_owned(),
+        "passed".to_owned(),
+        Some(0),
+        "The candidate commit verified. The Project has no check command.".to_owned(),
+    );
+    assert_eq!(kept(group.id).await, [unverified.clone(), passed.clone()]);
+    // The workflow moved on to the reviewer: the replay is stale and keeps nothing.
+    let stale = replay(group.id, &pending, run, Ok(checked(0, "")))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, "tasks.stale_check");
+    assert_eq!(kept(group.id).await, [unverified, passed]);
+}
+
+/// A refusal of the rejected commit is kept as `refused` with no exit code and the refusal as its summary, never as a
+/// failed command. The second consecutive refusal leaves the task in its check with no Operation; replaying it keeps
+/// one row.
+#[laravel::test(app = app)]
+async fn durable_task_checks_replayed_refusals_stay_refusals(_app: Application) {
+    let group = group_task().await;
+    deliver(group.id, "deliver-1", &sha(1)).await;
+    let first = Uuid::new_v4();
+    let (_, _, settled) = settle(group.id, Some(first), task_checks::Kind::Command, |_| {
+        Ok(checked(0, "all green"))
+    })
+    .await;
+    assert!(settled.unwrap().is_none());
+    review(group.id, "review-1", &changes_on(&sha(1), "Broken.")).await;
+
+    // The same rejected commit again: refused without running, as `check::start` runs it.
+    deliver(group.id, "deliver-2", &sha(1)).await;
+    let refused = Uuid::new_v4();
+    let output =
+        |refusal: Option<&'static str>| Ok(checked(1, refusal.expect("the delivery is refused")));
+    let (_, _, settled) = settle(group.id, Some(refused), task_checks::Kind::Command, output).await;
+    assert_eq!(settled.unwrap().unwrap().code, "tasks.check_failed");
+    deliver(group.id, "deliver-3", &sha(1)).await;
+    let (pending, run, settled) = settle(group.id, None, task_checks::Kind::Command, output).await;
+    assert_eq!(settled.unwrap().unwrap().code, "tasks.check_failed");
+    assert!(matches!(
+        store::workflow(group.id).await.unwrap().unwrap().step,
+        Step::Checking {
+            operation: None,
+            ..
+        }
+    ));
+    let replayed = replay(group.id, &pending, run, Ok(checked(1, NOTHING_CHANGED))).await;
+    assert_eq!(replayed.unwrap().unwrap().code, "tasks.check_failed");
+
+    let refusal = |operation: Option<Uuid>| {
+        (
+            operation.map(|id| id.to_string()),
+            "command".to_owned(),
+            "refused".to_owned(),
+            None,
+            NOTHING_CHANGED.to_owned(),
+        )
+    };
+    assert_eq!(
+        kept(group.id).await,
+        [
+            (
+                Some(first.to_string()),
+                "command".to_owned(),
+                "passed".to_owned(),
+                Some(0),
+                "The Project check passed.".to_owned(),
+            ),
+            refusal(Some(refused)),
+            refusal(None),
+        ]
+    );
+}
+
+/// A failed command keeps its exit code and a summary, never the raw output.
+#[laravel::test(app = app)]
+async fn durable_task_checks_keep_no_raw_output(_app: Application) {
+    let group = group_task().await;
+    deliver(group.id, "deliver-1", &sha(1)).await;
+    let operation = Uuid::new_v4();
+    let (_, _, settled) = settle(
+        group.id,
+        Some(operation),
+        task_checks::Kind::Command,
+        |_| Ok(checked(2, "token=hunter2 assertion failed")),
+    )
+    .await;
+    assert_eq!(settled.unwrap().unwrap().code, "tasks.check_failed");
+    let rows = kept(group.id).await;
+    assert_eq!(
+        rows,
+        [(
+            Some(operation.to_string()),
+            "command".to_owned(),
+            "failed".to_owned(),
+            Some(2),
+            "The Project check exited with code 2.".to_owned(),
+        )]
+    );
+}

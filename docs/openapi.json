@@ -22582,7 +22582,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Lists the Gateway-managed agents and their Conn conversations. A read never pulls metrics: usage and line diff are the values stored at the last workflow checkpoint.",
+        "description": "Lists the Gateway-managed agents and their Conn conversations. A read never pulls metrics: usage and line diff are the values stored at the last workflow checkpoint. `usage` and `line_diff` are the current conversation's; `conversations` keeps every conversation the agent ran in, and `usage_total` sums them, each once.",
         "responses": {
           "200": {
             "description": "The task\u2019s agents, in creation order.",
@@ -22611,7 +22611,9 @@
                           "line_diff",
                           "conn",
                           "created_at",
-                          "turns"
+                          "turns",
+                          "conversations",
+                          "usage_total"
                         ],
                         "properties": {
                           "id": {
@@ -22749,6 +22751,16 @@
                                 }
                               }
                             }
+                          },
+                          "conversations": {
+                            "type": "array",
+                            "description": "Every Conn conversation the agent ran in, oldest first.",
+                            "items": {
+                              "$ref": "#/components/schemas/TaskAgentConversation"
+                            }
+                          },
+                          "usage_total": {
+                            "$ref": "#/components/schemas/TaskUsageTotal"
                           }
                         }
                       }
@@ -23638,7 +23650,7 @@
         "tags": [
           "Tasks"
         ],
-        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`. A read never pulls metrics: agents\u2019 usage and line diff are the values stored at the last workflow checkpoint. Read those metrics with task:agent:list.",
+        "description": "Returns the record for a task or subtask. Backlog tasks include `todo_readiness`. A read never pulls metrics: agents\u2019 usage and line diff are the values stored at the last workflow checkpoint. Read those metrics with task:agent:list. The read adds `evidence`: the Gateway's own checks, the delivery and review receipts, every blocking finding, and the agents' conversations with their summed usage, all from stored records.",
         "responses": {
           "200": {
             "description": "The task or subtask.",
@@ -23689,6 +23701,9 @@
                                       "type": "string"
                                     }
                                   }
+                                },
+                                "evidence": {
+                                  "$ref": "#/components/schemas/TaskEvidence"
                                 }
                               }
                             }
@@ -34444,6 +34459,10 @@
             ],
             "description": "Why the Factory merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
           },
+          "evidence": {
+            "$ref": "#/components/schemas/TaskEvidence",
+            "description": "Only on `task:show` (`GET /api/v1/tasks/{task}`) and its MCP tool, never on `task:list` rows."
+          },
           "hub": {
             "type": "object",
             "required": [
@@ -35948,6 +35967,573 @@
           "updated_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "TaskCheck": {
+        "type": "object",
+        "description": "A check the Gateway ran or refused on a delivered commit. Kept for good, with a bounded summary and never the check's raw output. Distinct from `reported_checks`, which the implementer reports itself.",
+        "required": [
+          "id",
+          "subtask_id",
+          "handoff_id",
+          "operation_id",
+          "kind",
+          "commit",
+          "status",
+          "exit_code",
+          "summary",
+          "created_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "subtask_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The subtask it belongs to, or `null` for the task itself."
+          },
+          "handoff_id": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The delivery handoff it checked: `0` for a commit `task:finish` recovered without a delivery receipt."
+          },
+          "operation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The `tasks.check` Operation, or `null` when the settlement recorded none."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "command",
+              "verification"
+            ],
+            "description": "`command`: the Project's `task_check` command. `verification`: no command is set, so only the candidate commit, its HEAD and a clean tree are verified."
+          },
+          "commit": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "passed",
+              "failed",
+              "refused",
+              "unverified",
+              "error"
+            ],
+            "description": "`passed` and `failed`: the check ran. `refused`: the delivery named a commit that cannot have changed, so nothing ran. `unverified`: the node found no clean checkout at the candidate commit. `error`: the check could not run."
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The exit code of a check that ran, else `null`."
+          },
+          "summary": {
+            "type": "string",
+            "description": "One bounded line: the outcome, the refusal or the error."
+          },
+          "created_at": {
+            "type": "string"
+          }
+        }
+      },
+      "TaskAgentConversation": {
+        "type": "object",
+        "description": "One Conn conversation an agent ran in, with that conversation's latest metrics. A new conversation, such as a correction or conflict round's fresh reviewer, never erases an earlier one. Only the conversations present when the Gateway started keeping them are recorded from before then.",
+        "required": [
+          "conn",
+          "provider",
+          "model",
+          "effort",
+          "accepted_at",
+          "usage",
+          "line_diff",
+          "metrics_updated_at"
+        ],
+        "properties": {
+          "conn": {
+            "type": "object",
+            "required": [
+              "environment_id",
+              "thread_id",
+              "link"
+            ],
+            "properties": {
+              "environment_id": {
+                "type": "string"
+              },
+              "thread_id": {
+                "type": "string",
+                "description": "The conversation ID in Conn."
+              },
+              "link": {
+                "type": "string",
+                "format": "uri"
+              }
+            }
+          },
+          "provider": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "accepted_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the conversation's first turn was accepted; `null` for a conversation recorded before then."
+          },
+          "usage": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskAgentUsage"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "line_diff": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TaskAgentLineDiff"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "metrics_updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "TaskUsageTotal": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "description": "The usage of several conversations, each conversation's latest cumulative usage counted once. `null` when none of them has usage. `costUsd` is the sum only while every conversation with usage reports a cost; otherwise it is `null` and `costSource` is `unreported`. An estimated part makes the total `estimated`.",
+        "required": [
+          "conversations",
+          "conversationsWithoutUsage",
+          "totals",
+          "models",
+          "turnsWithoutUsage",
+          "costUsd",
+          "costSource"
+        ],
+        "properties": {
+          "conversations": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "conversationsWithoutUsage": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "totals": {
+            "type": "object",
+            "required": [
+              "inputTokens",
+              "cachedInputTokens",
+              "cacheCreationTokens",
+              "outputTokens",
+              "reasoningTokens",
+              "otherInputTokens",
+              "otherOutputTokens",
+              "turns"
+            ],
+            "properties": {
+              "inputTokens": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Includes cached and cache-creation input tokens."
+              },
+              "cachedInputTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "cacheCreationTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "outputTokens": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Includes reasoning tokens."
+              },
+              "reasoningTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "otherInputTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "otherOutputTokens": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "turns": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "provider",
+                "model",
+                "inputTokens",
+                "cachedInputTokens",
+                "cacheCreationTokens",
+                "outputTokens",
+                "reasoningTokens",
+                "otherInputTokens",
+                "otherOutputTokens",
+                "turns"
+              ],
+              "properties": {
+                "provider": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "inputTokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Includes cached and cache-creation input tokens."
+                },
+                "cachedInputTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "cacheCreationTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "outputTokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Includes reasoning tokens."
+                },
+                "reasoningTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "otherInputTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "otherOutputTokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "turns": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "turnsWithoutUsage": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "costUsd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "costSource": {
+            "type": "string",
+            "enum": [
+              "provider_reported",
+              "estimated",
+              "unreported"
+            ]
+          }
+        }
+      },
+      "TaskEvidence": {
+        "type": "object",
+        "description": "The task's recorded evidence, oldest first, read from stored records only. A subtask's evidence holds its own records and its `per_subtask` agents' conversations.",
+        "required": [
+          "checks",
+          "deliveries",
+          "reviews",
+          "findings",
+          "conversations",
+          "usage"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskCheck"
+            }
+          },
+          "deliveries": {
+            "type": "array",
+            "description": "Each delivery receipt.",
+            "items": {
+              "type": "object",
+              "required": [
+                "handoff_id",
+                "subtask_id",
+                "agent_id",
+                "commit",
+                "reported_checks",
+                "verification_summary",
+                "created_at"
+              ],
+              "properties": {
+                "handoff_id": {
+                  "type": "integer"
+                },
+                "subtask_id": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "The subtask it belongs to, or `null` for the task itself."
+                },
+                "agent_id": {
+                  "type": "integer"
+                },
+                "commit": {
+                  "type": "string"
+                },
+                "reported_checks": {
+                  "type": "array",
+                  "description": "The checks the implementer reports it ran. The Gateway did not run them: see `checks`.",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "command",
+                      "status"
+                    ],
+                    "properties": {
+                      "command": {
+                        "type": "string"
+                      },
+                      "status": {
+                        "type": "string",
+                        "enum": [
+                          "passed",
+                          "failed",
+                          "skipped"
+                        ]
+                      }
+                    }
+                  }
+                },
+                "verification_summary": {
+                  "type": "string"
+                },
+                "created_at": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "reviews": {
+            "type": "array",
+            "description": "Each review receipt with its verdict's own fields: `blocking_findings` (and `title` and `body` for an approval), or `capability`, `reason` and `required_evidence` for a blocked review.",
+            "items": {
+              "type": "object",
+              "required": [
+                "verdict",
+                "handoff_id",
+                "subtask_id",
+                "agent_id",
+                "commit",
+                "created_at"
+              ],
+              "properties": {
+                "verdict": {
+                  "type": "string",
+                  "enum": [
+                    "approved",
+                    "changes_requested",
+                    "blocked"
+                  ]
+                },
+                "handoff_id": {
+                  "type": "integer"
+                },
+                "subtask_id": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "The subtask it belongs to, or `null` for the task itself."
+                },
+                "agent_id": {
+                  "type": "integer"
+                },
+                "commit": {
+                  "type": "string"
+                },
+                "blocking_findings": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "category",
+                      "description"
+                    ],
+                    "properties": {
+                      "category": {
+                        "type": "string"
+                      },
+                      "description": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "title": {
+                  "type": "string"
+                },
+                "body": {
+                  "type": "string"
+                },
+                "capability": {
+                  "type": "string"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "required_evidence": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "created_at": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "findings": {
+            "type": "array",
+            "description": "Every blocking finding a reviewer raised, including ones a later round resolved.",
+            "items": {
+              "type": "object",
+              "required": [
+                "handoff_id",
+                "subtask_id",
+                "commit",
+                "category",
+                "description",
+                "created_at"
+              ],
+              "properties": {
+                "handoff_id": {
+                  "type": "integer"
+                },
+                "subtask_id": {
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "description": "The subtask it belongs to, or `null` for the task itself."
+                },
+                "commit": {
+                  "type": "string"
+                },
+                "category": {
+                  "type": "string",
+                  "enum": [
+                    "regression",
+                    "destructive",
+                    "failure_state",
+                    "race",
+                    "contract",
+                    "validation",
+                    "outcome_missing",
+                    "docs",
+                    "other"
+                  ]
+                },
+                "description": {
+                  "type": "string"
+                },
+                "created_at": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "conversations": {
+            "type": "array",
+            "items": {
+              "allOf": [
+                {
+                  "$ref": "#/components/schemas/TaskAgentConversation"
+                },
+                {
+                  "type": "object",
+                  "required": [
+                    "agent_id",
+                    "role",
+                    "subtask_id"
+                  ],
+                  "properties": {
+                    "agent_id": {
+                      "type": "integer"
+                    },
+                    "role": {
+                      "type": "string",
+                      "enum": [
+                        "implementer",
+                        "reviewer"
+                      ]
+                    },
+                    "subtask_id": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ],
+                      "description": "The subtask it belongs to, or `null` for the task itself."
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          "usage": {
+            "$ref": "#/components/schemas/TaskUsageTotal"
           }
         }
       }
