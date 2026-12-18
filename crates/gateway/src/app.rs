@@ -1025,6 +1025,7 @@ mod tests {
             "ALTER TABLE projects DROP COLUMN pr_actor".to_owned(),
             "ALTER TABLE projects DROP COLUMN icon_revision".to_owned(),
             "ALTER TABLE projects DROP COLUMN icon".to_owned(),
+            "ALTER TABLE nodes DROP COLUMN dns_server_override".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_route_id".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_configured_at".to_owned(),

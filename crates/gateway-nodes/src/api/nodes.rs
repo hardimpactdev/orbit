@@ -60,6 +60,8 @@ pub(super) struct ViewContext<'a> {
     pub detail: bool,
     pub fleet_root_ca: Option<&'a str>,
     pub task_slots_used: usize,
+    /// [`crate::vpn::default_resolver`], the resolver of a node without an override.
+    pub default_resolver: Option<std::net::Ipv4Addr>,
 }
 
 /// A node as the API shows it, with its health word. `detail` adds the drift record: each item
@@ -95,6 +97,12 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
         "wireguard_public_key": n.wireguard_public_key,
         "wireguard_ip": n.wireguard_ip,
         "lan_ip": n.lan_ip,
+        "dns_server": n
+            .dns_server_override
+            .as_deref()
+            .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+            .or(ctx.default_resolver),
+        "dns_server_override": n.dns_server_override,
         "settings": n.settings,
         "task_slots_used": ctx.task_slots_used,
         "conn": ctx.conn.map(|c| json!({
@@ -715,6 +723,7 @@ async fn add_without_agent(
     })
     .await?;
     crate::vpn::refresh(state).await;
+    let default_resolver = crate::vpn::default_resolver().await?;
     Ok((
         StatusCode::CREATED,
         data(view(
@@ -727,6 +736,7 @@ async fn add_without_agent(
                 detail: false,
                 fleet_root_ca: None,
                 task_slots_used: 0,
+                default_resolver,
             },
         )),
     )
@@ -792,6 +802,7 @@ async fn credentials(state: Inject<AppState>, Path(node): Path<String>) -> ApiRe
                 detail: false,
                 fleet_root_ca: fleet_root_ca.as_deref(),
                 task_slots_used,
+                default_resolver: crate::vpn::default_resolver().await?,
             },
         ),
         &nats_seed,
@@ -945,6 +956,7 @@ async fn list(
             .collect();
     let fleet_root_ca = db::pki::root_certificate().await?;
     let task_slots_used = db::instances::awake_task_copy_counts().await?;
+    let default_resolver = crate::vpn::default_resolver().await?;
     for n in nodes {
         let tools = db::tools::list(&n.name).await?;
         let runtimes = converge::runtimes_digest(&n).await?;
@@ -969,6 +981,7 @@ async fn list(
                 detail,
                 fleet_root_ca: fleet_root_ca.as_deref(),
                 task_slots_used: used,
+                default_resolver,
             },
         ));
     }
@@ -1004,6 +1017,7 @@ async fn show(
             detail: true,
             fleet_root_ca: fleet_root_ca.as_deref(),
             task_slots_used,
+            default_resolver: crate::vpn::default_resolver().await?,
         },
     );
     node["access"] = json!({"can_access": can_access, "accessible_by": accessible_by});

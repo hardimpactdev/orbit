@@ -274,8 +274,12 @@ async fn moves_the_hub_with_one_active_holder_and_keeps_dns_and_the_broker(app: 
     let src = db::get_node("src").await.unwrap().unwrap();
     assert_eq!(src.wireguard_ip.as_deref(), Some("10.44.0.1"));
     assert_eq!(
-        store::dns_owner_address().await.unwrap().as_deref(),
-        Some("10.44.0.1")
+        store::active_dns_owner()
+            .await
+            .unwrap()
+            .unwrap()
+            .wireguard_ip,
+        Some(std::net::Ipv4Addr::new(10, 44, 0, 1))
     );
 }
 
