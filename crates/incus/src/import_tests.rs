@@ -262,3 +262,97 @@ fn rejects_a_backup_aborted_after_a_complete_chunk() {
     assert_eq!(partial, b"abc");
     assert_eq!(failure.code, "incus.api_failed");
 }
+
+/// A production transfer moves an Instance's shared custom volume as a direct Incus backup: the export streams from the
+/// volume's backups endpoint, and the import uploads to the pool's custom volumes under the given name.
+#[test]
+fn moves_a_custom_volume_as_a_direct_backup() {
+    let dir = tempfile::tempdir().expect("volume test directory");
+    let socket = dir.path().join("incus.sock");
+    let listener = UnixListener::bind(&socket).expect("volume test socket");
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().expect("export connection");
+        let mut request = BufReader::new(socket);
+        let mut line = String::new();
+        request.read_line(&mut line).expect("request line");
+        assert_eq!(
+            line,
+            "POST /1.0/storage-pools/orbit-releases/volumes/custom/instance-4-shared/backups?project=orbit-releases HTTP/1.1\r\n"
+        );
+        let mut length = 0;
+        loop {
+            line.clear();
+            request.read_line(&mut line).expect("request header");
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.strip_prefix("Content-Length: ") {
+                length = value.trim().parse().expect("body length");
+            }
+        }
+        let mut body = vec![0; length];
+        request.read_exact(&mut body).expect("export body");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).expect("export JSON"),
+            json!({"volume_only":true,"optimized_storage":false,"compression_algorithm":"zstd"})
+        );
+        let mut connection = request.into_inner();
+        connection.write_all(BACKUP_HEAD).expect("headers");
+        connection
+            .write_all(b"6\r\nvolume\r\n0\r\n\r\n")
+            .expect("body");
+
+        let (socket, _) = listener.accept().expect("import connection");
+        let mut request = BufReader::new(socket);
+        let mut head = Vec::new();
+        loop {
+            line.clear();
+            request.read_line(&mut line).expect("import header");
+            if line == "\r\n" {
+                break;
+            }
+            head.push(line.clone());
+        }
+        assert_eq!(
+            head[0],
+            "POST /1.0/storage-pools/orbit-releases/volumes/custom?project=orbit-releases HTTP/1.0\r\n"
+        );
+        assert!(
+            head.contains(&"X-Incus-name: instance-4-shared\r\n".into()),
+            "{head:?}"
+        );
+        assert!(head.contains(&"Content-Length: 6\r\n".into()), "{head:?}");
+        let mut body = [0; 6];
+        request.read_exact(&mut body).expect("import body");
+        assert_eq!(&body, b"volume");
+        request
+            .into_inner()
+            .write_all(b"HTTP/1.0 400 Bad Request\r\n\r\n{\"type\":\"error\",\"error_code\":400,\"error\":\"refused\"}")
+            .expect("import answer");
+    });
+    let path = socket.to_str().expect("utf-8 socket path");
+    let mut exported = Vec::new();
+    Local::at(path)
+        .export_volume_zstd(
+            "orbit-releases",
+            "orbit-releases",
+            "instance-4-shared",
+            &mut exported,
+            deadline(),
+        )
+        .expect("stream the volume backup");
+    assert_eq!(exported, b"volume");
+    let failure = crate::NodeSystem::new(path, deadline())
+        .import_volume_backup(
+            &BackupTarget {
+                project: "orbit-releases",
+                name: "instance-4-shared",
+                pool: "orbit-releases",
+            },
+            exported.as_slice(),
+            6,
+        )
+        .expect_err("Incus refused the import");
+    assert_eq!(failure.code, "incus.api_failed");
+    server.join().expect("volume test server");
+}

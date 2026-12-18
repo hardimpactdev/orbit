@@ -1,5 +1,5 @@
 //! One mutating change of an Instance at a time. The agent runs several orders at once, and Instance lifecycle (power and
-//! transfer included), Process, Schedule, attachment access (ACL, `/etc/hosts`, CA trust), and `.env` / release
+//! development or production transfer included), Process, Schedule, attachment access (ACL, `/etc/hosts`, CA trust), and `.env` / release
 //! environment actions rewrite shared per-Instance state; so they run one after the other on the same Instance. The Gateway already holds the second
 //! request until the first Operation ends; this lock is the agent's own defence.
 
@@ -237,6 +237,17 @@ mod tests {
             action::SCHEDULE_INSTALL_INSTANCE_DEFINITIONS,
         ] {
             assert_eq!(instance_of(kind, &i), Some(7), "{kind}");
+        }
+        // A production transfer's orders hold the Instance as a development one's do: no deploy, rollback,
+        // environment, Process or Schedule change runs beside its drain, import or restore.
+        let production =
+            json!({"flavor": "production", "instance_id": 7, "transfer": "op-transfer-1"});
+        for kind in [
+            action::INSTANCE_TRANSFER_EXPORT,
+            action::INSTANCE_TRANSFER_IMPORT,
+            action::INSTANCE_TRANSFER_RESTORE,
+        ] {
+            assert_eq!(instance_of(kind, &production), Some(7), "{kind}");
         }
         // A node's own Process and a read hold nothing.
         assert_eq!(
