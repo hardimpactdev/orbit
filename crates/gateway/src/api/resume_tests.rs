@@ -744,14 +744,24 @@ fn a_resumed_converge_without_a_node_state_rebinds_rather_than_drop_a_rebind() {
             .await
             .unwrap();
         crate::operations::resume(&state).await.unwrap();
-        let started = std::time::Instant::now();
         let done = finished(&state, &op.id.to_string()).await;
         assert_eq!(done["status"], "succeeded", "{done}");
         assert!(
-            started.elapsed() < std::time::Duration::from_secs(3),
-            "the converge waited for a report"
+            state.node_states.fresh("n", Utc::now()).is_none(),
+            "converge completed without waiting for a node state report"
         );
-        assert_eq!(of(&agent.runs(), action::DATABASE_SERVER_CREATE).len(), 1);
+        let sent: Vec<_> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.kind == action::DATABASE_SERVER_CREATE)
+            .collect();
+        assert_eq!(sent.len(), 1, "{done}");
+        assert_eq!(sent[0].params["slug"], "pg");
+        assert_eq!(sent[0].params["rebind"], true);
+        assert_eq!(
+            sent[0].order,
+            format!("{}.database-server.create.rebind-{}", op.id, server.id)
+        );
     }));
     std::fs::remove_dir_all(&dir).unwrap();
 }
