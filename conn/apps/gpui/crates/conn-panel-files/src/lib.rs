@@ -4173,6 +4173,53 @@ mod tests {
         .unwrap();
     }
 
+    /// The Mermaid choice is saved apart from Markdown's and comes back on the next run. A
+    /// flowchart opens in the same chart view as a sequence chart.
+    #[gpui_kit::test]
+    fn mermaid_preview_is_saved_apart_from_markdown_and_covers_flowcharts(cx: &mut TestAppContext) {
+        let saved = std::env::temp_dir().join(format!(
+            "conn-files-mermaid-view-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&saved);
+        let sequence = "sequenceDiagram\nparticipant A\nA->>A: hello";
+        let flowchart = "flowchart LR\nA[Start] --> B[Ship]";
+        let (window, files) = open_panel(cx, "a.mmd", sequence);
+        cx.update_window(window, |_, window, cx| {
+            files.update(cx, |files, _| files.prefs_path = Some(saved.clone()));
+            window.render_frame(cx);
+            assert!(!files.read(cx).render_preview);
+            window.click("files.preview-render", cx);
+            assert!(files.read(cx).render_preview);
+            window.render_frame(cx);
+            assert!(files.read(cx).mermaid.is_some());
+
+            files.update(cx, |files, cx| {
+                files.present(loaded("flow.mmd", flowchart), cx)
+            });
+            window.render_frame(cx);
+            assert!(files.read(cx).render_preview);
+            assert!(files.read(cx).mermaid.is_some(), "a flowchart is drawn");
+            // Markdown keeps its own choice.
+            files.update(cx, |files, cx| files.present(loaded("a.md", "# A\n"), cx));
+            assert!(!files.read(cx).render_preview);
+        })
+        .unwrap();
+
+        let (window, restarted) = open_panel(cx, "b.md", "# B\n");
+        cx.update_window(window, |_, _, cx| {
+            restarted.update(cx, |files, cx| {
+                files.prefs_path = Some(saved.clone());
+                files.reload_prefs();
+                assert!(files.prefs.mermaid_preview && !files.prefs.markdown_preview);
+                files.present(loaded("c.mmd", flowchart), cx);
+                assert!(files.render_preview);
+            });
+        })
+        .unwrap();
+        let _ = std::fs::remove_file(&saved);
+    }
+
     /// A drawn chart gets its title in the top-left corner and a zoom group beside the action
     /// group, all in one row and one style. The zoom level follows the page; a narrow pane
     /// shortens the title, not the controls; code mode shows neither.
