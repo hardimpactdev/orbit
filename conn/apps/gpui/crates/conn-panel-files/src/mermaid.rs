@@ -16,8 +16,11 @@ use conn_theme::{Appearance, Rgba, Tokens};
 use serde_json::{Map, Value, json};
 use std::path::Path;
 
-const STYLE: &str = include_str!("../assets/orbit/flow.css");
-pub(crate) const RENDERER: &str = include_str!("../assets/orbit/flow.js");
+// The shared sequence and flowchart bundle (`globalThis.OrbitSequenceDiagram`). This is a copy of
+// `tools/sequence-diagram/dist/`, so `conn/` builds on its own; `node tools/sequence-diagram/build.mjs
+// --check` at the repository root fails when it drifts from the sources.
+const STYLE: &str = include_str!("../assets/diagram.css");
+pub(crate) const RENDERER: &str = include_str!("../assets/diagram.js");
 
 const CANVAS_STYLE: &str = include_str!("../assets/mermaid-canvas.css");
 const CANVAS: &str = include_str!("../assets/mermaid-canvas.js");
@@ -87,6 +90,55 @@ fn status(source: &str) -> Option<&'static str> {
         })
     })
 }
+
+/// The Mermaid diagram types the shared renderer draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiagramKind {
+    /// `sequenceDiagram`, drawn as Orbit's lane chart with numbered steps.
+    Sequence,
+    /// `flowchart` or `graph`, with an optional direction.
+    Flowchart,
+}
+
+impl DiagramKind {
+    /// The kind `source` declares, as the shared renderer reads its header: the first line that
+    /// is not blank or a `%%` comment. A flowchart may open with YAML front matter (`---`).
+    /// Any other Mermaid diagram type is `None`.
+    pub(crate) fn detect(source: &str) -> Option<Self> {
+        let mut lines = source
+            .split(['\n', '\r', '\u{2028}', '\u{2029}'])
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("%%"));
+        let mut header = lines.next()?;
+        let front_matter = header == "---";
+        if front_matter {
+            lines.by_ref().find(|line| *line == "---")?;
+            header = lines.next()?;
+        }
+        if header == "sequenceDiagram" && !front_matter {
+            return Some(Self::Sequence);
+        }
+        let keyword = header
+            .strip_prefix("flowchart")
+            .or_else(|| header.strip_prefix("graph"))?;
+        keyword
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == ';')
+            .then_some(Self::Flowchart)
+    }
+
+    /// The name the page's mount adapter switches on.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sequence => "sequence",
+            Self::Flowchart => "flowchart",
+        }
+    }
+}
+
+/// What the page shows and reports for a Mermaid diagram type the renderer does not draw.
+const UNSUPPORTED: &str = "Conn previews Mermaid sequenceDiagram and flowchart files.";
 
 /// What the panel's zoom control asks of the page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -522,8 +574,8 @@ pub(super) fn page(chart: &Chart, source: &str, tokens: &Tokens, prefix: &str) -
     page_with(chart, source, tokens, prefix, Framing::FILES)
 }
 
-/// The page for `chart` framed as `framing` says. A chart the renderer cannot draw shows why,
-/// and the page reports it (`{"error": "..."}`).
+/// The page for `chart` framed as `framing` says. A chart the renderer cannot draw, or a kind it
+/// does not draw, shows why as text, and the page reports it (`{"error": "..."}`).
 pub(crate) fn page_with(
     chart: &Chart,
     source: &str,
@@ -536,6 +588,8 @@ pub(crate) fn page_with(
         "key": chart.key,
         "kind": chart.kind,
         "src": source,
+        "diagram": DiagramKind::detect(source).map(DiagramKind::as_str),
+        "unsupported": UNSUPPORTED,
         "prefix": prefix,
         "inset": {"top": framing.inset_top, "edge": framing.inset_edge},
         "interactive": framing.interactive,
@@ -576,13 +630,29 @@ body {{background:rgb({r} {g} {b})}}
 </style></head><body><main class="flow-at"></main>
 <script nonce="{nonce}">{RENDERER}</script>
 <script nonce="{nonce}">
-const {{key, kind, src, prefix, inset, interactive, reportHeight}} = {data};
+const {{key, kind, src, diagram, unsupported, prefix, inset, interactive, reportHeight}} = {data};
 const send = message => console.log(prefix + JSON.stringify(message));
 const host = document.querySelector('.flow-at');
 host.dataset.chart = key;
-window.orbitFlows = {{charts: {{[key]: {{kind, src}}}}}};
+// The mount adapter, as conn/docs/flow.js mounts the shared bundle. A sequence chart gets the
+// bundle's own element and step panel. A flowchart's SVG goes in the same frame, so the canvas
+// pans, zooms and pins both alike.
+function chart(api) {{
+    if (diagram === 'sequence') return api.createChart(kind, src);
+    if (diagram !== 'flowchart') throw new Error(unsupported);
+    const {{svg}} = api.renderFlowchartSvg(src);
+    const doc = document.createElement('div');
+    doc.className = 'flow-doc not-prose';
+    const view = document.createElement('div');
+    view.className = 'flow flow-inline';
+    view.innerHTML = svg;
+    doc.append(view);
+    return doc;
+}}
 try {{
-    window.orbitMountFlows();
+    const api = globalThis.OrbitSequenceDiagram;
+    if (!api) throw new Error('The diagram renderer did not load.');
+    host.append(chart(api));
     {CANVAS}
 }} catch (error) {{
     host.textContent = 'Cannot render this diagram. ' + error.message;
@@ -610,6 +680,66 @@ mod tests {
         assert_eq!(page.to_ascii_lowercase().matches("</script").count(), 2);
         // The panel draws the zoom control natively; the page has none of its own.
         assert!(!page.contains("id=\"controls\""));
+        // A source with no diagram header is no kind the renderer draws: the page says why.
+        assert!(page.contains(r#""diagram":null"#));
+        assert!(page.contains(&format!(r#""unsupported":"{UNSUPPORTED}""#)));
+        // The legacy Orbit mount hook is gone; the page mounts the shared bundle itself.
+        assert!(!page.contains("orbitMountFlows") && !page.contains("orbitFlows"));
+        assert!(page.contains("globalThis.OrbitSequenceDiagram"));
+        assert!(page.contains("api.createChart(kind, src)"));
+        assert!(page.contains("api.renderFlowchartSvg(src)"));
+        // Errors stay text.
+        assert!(
+            page.contains("host.textContent = 'Cannot render this diagram. ' + error.message;")
+        );
+        assert!(page.contains("send({error: String(error.message)});"));
+    }
+
+    #[test]
+    fn pages_name_the_diagram_kind_they_mount() {
+        let tokens =
+            Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("built-in theme"));
+        let kind = |source: &str| {
+            let chart = Chart::read("docs/a.mmd", source);
+            let page = page(&chart, source, &tokens, "__CONN_DOC_k__:");
+            ["sequence", "flowchart"]
+                .into_iter()
+                .find(|kind| page.contains(&format!(r#""diagram":"{kind}""#)))
+        };
+        assert_eq!(kind(STEPS), Some("sequence"));
+        assert_eq!(kind(FLOWCHART), Some("flowchart"));
+        assert_eq!(kind("graph LR\nA-->B"), Some("flowchart"));
+        for source in [
+            "classDiagram\nA <|-- B",
+            "stateDiagram\n[*] --> A",
+            "pie",
+            "",
+        ] {
+            assert_eq!(kind(source), None, "{source:?}");
+            assert_eq!(DiagramKind::detect(source), None, "{source:?}");
+        }
+    }
+
+    /// The bundle is a byte copy of the shared one, without anything that would end its inline
+    /// script or style element early.
+    #[test]
+    fn the_shared_bundle_is_embedded_whole() {
+        assert!(RENDERER.starts_with("// Generated by tools/sequence-diagram/build.mjs."));
+        assert!(RENDERER.contains("globalThis.OrbitSequenceDiagram = api;"));
+        for entry in [
+            "createChart:",
+            "parseFlowchart,",
+            "renderFlowchartSvg,",
+            "FLOWCHART_LIMITS:",
+        ] {
+            assert!(RENDERER.contains(entry), "{entry}");
+        }
+        assert!(!RENDERER.to_ascii_lowercase().contains("</script"));
+        assert!(!STYLE.to_ascii_lowercase().contains("</style"));
+        assert!(
+            STYLE.contains(".flow .fc-svg"),
+            "the flowchart styles ship too"
+        );
     }
 
     /// The canvas hides the chart's own card and draws its dot pattern across the whole pane,
@@ -621,7 +751,25 @@ mod tests {
         assert!(
             RENDERER.contains(r#"<rect width="${W}" height="${H}" rx="14" fill="url(#dots)"/>"#)
         );
-        assert!(CANVAS_STYLE.contains(r#".flow-inline svg > .canvas, .flow-inline svg > rect[fill="url(#dots)"] { display: none; }"#));
+        assert!(CANVAS_STYLE.contains(
+            r#".flow-inline svg > .canvas, .flow-inline svg > rect[fill="url(#dots)"],"#
+        ));
+        // A flowchart draws the same card with its own numbered pattern, which is hidden too.
+        assert!(RENDERER.contains(
+            r#"<rect class="canvas" width="${laid.width}" height="${laid.height}" rx="14"/>"#
+        ));
+        assert!(RENDERER.contains(r#"fill="url(#${patId})"/>"#));
+        assert!(RENDERER.contains("const patId = `fc-dots-${++patternCounter}`;"));
+        assert!(RENDERER.contains(
+            r#"<pattern id="${patId}" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1.5" cy="1.5" r="1" class="dot"/></pattern>"#
+        ));
+        assert!(
+            CANVAS_STYLE
+                .contains(r#".flow-inline svg > rect[fill^="url(#fc-dots-"] { display: none; }"#)
+        );
+        // The canvas sizes the SVG over the flowchart stylesheet's own sizing.
+        assert!(STYLE.contains(".flow .fc-svg {"));
+        assert!(CANVAS_STYLE.contains(".flow.flow-inline > svg { position: absolute;"));
         // The pattern the canvas grid repeats: one dot at (1.5, 1.5) in every 18-unit tile.
         assert!(RENDERER.contains(
             r#"<pattern id="dots" width="18" height="18" patternUnits="userSpaceOnUse"><circle cx="1.5" cy="1.5" r="1" class="dot"/></pattern>"#
@@ -653,6 +801,267 @@ loop every 2 s
 end
 CLI-)CLI: done
 ";
+
+    const FLOWCHART: &str = "%% kind: deploy.flow
+flowchart LR
+  A[Start] -->|ok| B{Ready?}
+  B -- yes --> C([Ship])
+  B -- no --> A
+";
+
+    /// Runs `body` in Node with the embedded bundle loaded as `api` and `input` parsed from JSON,
+    /// and returns the JSON its body returns. Without Node the test is skipped, unless
+    /// `CONN_DIAGRAM_TEST_REQUIRE=1` asks for it.
+    fn node(input: Value, body: &str) -> Option<Value> {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let program = format!(
+            "const vm = require('node:vm');
+const input = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const ctx = {{TextEncoder}};
+vm.runInNewContext(input.bundle, ctx, {{filename: 'diagram.js'}});
+const api = ctx.OrbitSequenceDiagram;
+const attempt = f => {{ try {{ return {{ok: f()}}; }} catch (e) {{ return {{error: String(e.message)}}; }} }};
+process.stdout.write(JSON.stringify((() => {{ {body} }})()));"
+        );
+        let mut input = input;
+        input["bundle"] = json!(RENDERER);
+        let child = Command::new("node")
+            .arg("-e")
+            .arg(program)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) if std::env::var("CONN_DIAGRAM_TEST_REQUIRE").as_deref() != Ok("1") => {
+                eprintln!("skipped: node is not available ({error})");
+                return None;
+            }
+            Err(error) => panic!("node is required: {error}"),
+        };
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(input.to_string().as_bytes())
+            .expect("write the input");
+        drop(stdin);
+        let output = child.wait_with_output().expect("node runs");
+        assert!(
+            output.status.success(),
+            "node failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Some(serde_json::from_slice(&output.stdout).expect("node prints JSON"))
+    }
+
+    /// Every inline script of every page kind parses, so a typo in the mount adapter cannot
+    /// leave the canvas blank.
+    #[test]
+    fn page_scripts_parse() {
+        let tokens =
+            Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("built-in theme"));
+        let scripts: Vec<String> = [STEPS, FLOWCHART, "classDiagram\nA <|-- B"]
+            .into_iter()
+            .flat_map(|source| {
+                let chart = Chart::read("docs/a.mmd", source);
+                let page = page(&chart, source, &tokens, "__CONN_DOC_p__:");
+                page.split(r#"<script nonce="__CONN_DOC_p__">"#)
+                    .skip(1)
+                    .map(|part| part.split("</script>").next().expect("a script").to_owned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(scripts.len(), 6);
+        let Some(parsed) = node(
+            json!({"scripts": scripts}),
+            "return input.scripts.map(s => attempt(() => (new vm.Script(s), true)));",
+        ) else {
+            return;
+        };
+        for result in parsed.as_array().expect("results") {
+            assert_eq!(result, &json!({"ok": true}));
+        }
+    }
+
+    /// Rust's step numbering is the shared renderer's: step `n` is the group with
+    /// `data-step="n - 1"`, and its line shows the label the canvas reports for it.
+    #[test]
+    fn step_lines_match_the_shared_renderers_data_steps() {
+        let Some(out) = node(
+            json!({"src": STEPS}),
+            "const r = api.renderSvg(input.src);
+             return {steps: r.steps.map(s => ({index: s.index, kind: s.kind, main: s.main,
+                                                detail: s.detail, from: s.from, to: s.to})),
+                     dataSteps: [...r.svg.matchAll(/data-step=\"(\\d+)\"/g)].map(m => Number(m[1]))};",
+        ) else {
+            return;
+        };
+        let steps = out["steps"].as_array().expect("steps");
+        let data_steps: Vec<u64> = serde_json::from_value(out["dataSteps"].clone()).expect("ids");
+        assert_eq!(steps.len(), 6);
+        assert_eq!(data_steps, (0..steps.len() as u64).collect::<Vec<_>>());
+        for (i, step) in steps.iter().enumerate() {
+            assert_eq!(step["index"], json!(i));
+            let (line, text) = step_line(STEPS, i + 1).expect("a line for every drawn step");
+            match step["kind"].as_str() {
+                Some("msg") => {
+                    let from = step["from"].as_str().expect("from");
+                    let to = step["to"].as_str().expect("to");
+                    assert!(text.starts_with(from) && text.contains(to), "{text}");
+                }
+                Some("note") => assert!(text.starts_with("Note over"), "{text}"),
+                other => panic!("step kind {other:?}"),
+            }
+            // A click on the step's group reports its index and label: the pin gets this line.
+            let anchor = annotate(json!({"x": 0, "y": 0, "sx": 0, "sy": 0,
+                "step": {"index": i, "label": step["main"], "detail": step["detail"]}}))
+            .expect("an anchor");
+            assert_eq!(location("f.mmd", STEPS, &anchor), format!("f.mmd:{line}"));
+        }
+        assert_eq!(step_line(STEPS, steps.len() + 1), None);
+    }
+
+    /// Self-message loops and both open arrows draw, labels stay escaped, and the canvas's
+    /// DOM hooks are in the SVG.
+    #[test]
+    fn the_shared_renderer_draws_every_sequence_statement() {
+        let src = "sequenceDiagram
+participant A as </script><img src=x>
+participant B
+A->>A: think & <retry>
+A-)B: fire
+B--)A: progress
+A-xB: fail
+";
+        let Some(out) = node(
+            json!({"src": src}),
+            "const r = api.renderSvg(input.src);
+            return {svg: r.svg, steps: r.steps.map(s => [s.kind, s.from, s.to, s.main])};",
+        ) else {
+            return;
+        };
+        assert_eq!(
+            out["steps"],
+            json!([
+                ["msg", "A", "A", "think & <retry>"],
+                ["msg", "A", "B", "fire"],
+                ["msg", "B", "A", "progress"],
+                ["msg", "A", "B", "fail"],
+            ])
+        );
+        let svg = out["svg"].as_str().expect("svg");
+        // Both open arrows draw an open head.
+        assert_eq!(svg.matches(r#"<path class="open""#).count(), 2);
+        assert!(svg.contains("&lt;/script&gt;&lt;img src=x&gt;"));
+        assert!(svg.contains("think &amp; &lt;retry&gt;"));
+        assert!(!svg.to_ascii_lowercase().contains("<img") && !svg.contains("</script"));
+        for hook in [
+            r#"class="step" data-step="0""#,
+            r#"<rect class="lane""#,
+            r#"class="ttl""#,
+            r#"class="sub""#,
+            r#"class="elbl""#,
+        ] {
+            assert!(svg.contains(hook), "{hook}");
+        }
+        for step in 0..4 {
+            assert_eq!(
+                step_line(src, step + 1).map(|(line, _)| line),
+                Some(step + 4)
+            );
+        }
+    }
+
+    /// Conn previews arbitrary workspace files: lane options cannot inject style, a lane for no
+    /// participant is reported, and every unsupported or malformed input is refused with a
+    /// reason, never drawn half-way.
+    #[test]
+    fn untrusted_sources_are_refused_with_a_reason() {
+        let huge = format!(
+            "sequenceDiagram\nparticipant A\n{}",
+            "A->>A: x\n".repeat(60_000)
+        );
+        let huge_flow = format!("flowchart TD\n{}", "A-->B\n".repeat(120_000));
+        let Some(out) = node(
+            json!({"cases": [
+                "sequenceDiagram\n%% lane GW icon=nope pill=<b>x</b> tone=blue\nparticipant GW\nGW->>GW: hi",
+                "sequenceDiagram\n%% lane GW tone=red;}*{x\nparticipant GW\nGW->>GW: hi",
+                "sequenceDiagram\n%% lane Ghost tone=blue\nparticipant GW\nGW->>GW: hi",
+                "sequenceDiagram\n%% lane GW novalue\nparticipant GW\nGW->>GW: hi",
+                "classDiagram\nA <|-- B",
+                "sequenceDiagram\nparticipant A\nloop x\nA->>A: y",
+                "sequenceDiagram\nparticipant A\nA->>B: y",
+                huge,
+            ], "flows": ["flowchart TD\nA-->B", "flowchart XY\nA-->B", huge_flow]}),
+            "return {
+               seq: input.cases.map(src => attempt(() => api.renderSvg(src).svg)),
+               flow: input.flows.map(src => attempt(() => api.renderFlowchartSvg(src).svg)),
+             };",
+        ) else {
+            return;
+        };
+        let seq = out["seq"].as_array().expect("sequence results");
+        let ok = seq[0]["ok"].as_str().expect("lane metadata draws");
+        assert!(ok.contains("var(--blue)"));
+        assert!(ok.contains("&lt;B&gt;X&lt;/B&gt;") && !ok.contains("<B>"));
+        let errors: Vec<_> = seq[1..].iter().map(|r| r["error"].as_str()).collect();
+        assert_eq!(
+            errors,
+            [
+                Some("Line 2: Invalid lane tone."),
+                Some("Lane Ghost has no declared participant."),
+                Some("Line 2: Invalid lane option."),
+                Some("Line 1: Expected sequenceDiagram as the first statement."),
+                Some("A block is missing its end."),
+                Some("Line 3: Declare participant B before using it."),
+                Some("Diagram source exceeds the 524288-byte limit."),
+            ]
+        );
+        let flow = out["flow"].as_array().expect("flowchart results");
+        assert!(
+            flow[0]["ok"]
+                .as_str()
+                .is_some_and(|svg| svg.contains("fc-svg"))
+        );
+        assert!(
+            flow[1]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("Unsupported flowchart direction"))
+        );
+        assert!(
+            flow[2]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("limit")),
+            "{}",
+            flow[2]
+        );
+    }
+
+    /// A flowchart draws in Files with its card where the canvas hides it, and has no steps,
+    /// so a pin on it carries no source line.
+    #[test]
+    fn flowcharts_draw_and_pin_without_steps() {
+        let Some(out) = node(
+            json!({"src": FLOWCHART}),
+            "return api.renderFlowchartSvg(input.src).svg;",
+        ) else {
+            return;
+        };
+        let svg = out.as_str().expect("svg");
+        assert!(svg.starts_with("<svg class=") && svg.contains("viewBox=\"0 0 "));
+        assert!(svg.contains(r#"<rect class="canvas""#) && svg.contains(r#"fill="url(#fc-dots-"#));
+        assert!(!svg.contains("data-step"));
+        assert_eq!(step_line(FLOWCHART, 1), None);
+        let chart = Chart::read("docs/deploy.mmd", FLOWCHART);
+        assert_eq!(chart.kind, "deploy.flow");
+        let anchor = annotate(json!({"x": 10, "y": 20, "sx": 1, "sy": 2})).expect("an anchor");
+        assert_eq!(anchor.element(), "Diagram canvas");
+        assert_eq!(
+            location("docs/deploy.mmd", FLOWCHART, &anchor),
+            "docs/deploy.mmd"
+        );
+    }
 
     #[test]
     fn step_lines_follow_orbits_rows() {
