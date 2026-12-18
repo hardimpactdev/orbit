@@ -3,9 +3,9 @@ title: "Conn"
 description: "Gateway extension for Conn profiles, per-section versioned settings, unified 15-minute NATS WebSocket grants, Fleet Root CA WSS, and JetStream live event replay."
 ---
 
-The **Conn integration** (`conn`) is an Orbit [extension](/concepts/extensions) that stores shared Conn profiles and per-section versioned settings on the Gateway, while core [`conn:environment:session`](/api/conn/environment-session) handles held sessions into Instance Conn Servers.
+The **Conn integration** (`conn`) is an Orbit [extension](/concepts/extensions) that stores shared Conn profiles and per-section versioned settings on the Gateway, while core [`conn:environment:session`](/api/conn/environment-session) handles held sessions into each Instance's Agent Station (Conn Server). Commander, the Mac and iPhone client, uses both.
 
-For the client side of profile sync, see [Conn’s profile guide](https://github.com/nckrtl/conn/blob/main/docs/concepts/profiles-and-orbit-sync.mdx).
+For Commander's side of profile sync, see [Conn’s profile guide](https://github.com/nckrtl/conn/blob/main/docs/concepts/profiles-and-orbit-sync.mdx).
 
 ## Switch, profiles, and versioned settings
 
@@ -16,7 +16,7 @@ For the client side of profile sync, see [Conn’s profile guide](https://github
 
 ## Unified realtime WebSocket auth and JetStream replay
 
-Conn, including its Orbit Panel, connects to the Gateway's NATS TLS WebSocket listener using one unified authentication and event delivery model:
+Commander, including its Orbit panel, connects to the Gateway's NATS TLS WebSocket listener using one unified authentication and event delivery model:
 
 - **Unified 15-minute WS grant:** Call [`realtime:auth`](/api/realtime/auth) (`POST /api/v1/realtime/auth`) to mint a 15-minute signed NATS WebSocket grant bound to the calling node's WireGuard address (and, for Conn grants, verified against the caller's bound profile). WebSocket connections are admitted strictly by valid grant tokens—never by WireGuard IP alone.
 - **Fleet Root CA WSS:** The Gateway auto-issues the NATS WebSocket TLS leaf certificate from the Fleet Root CA and writes the TLS WebSocket stanza into `nats-config`. Discover the WSS URL and subjects via [`realtime:show`](/api/realtime/show).
@@ -25,7 +25,7 @@ Conn, including its Orbit Panel, connects to the Gateway's NATS TLS WebSocket li
 ## Scope notes
 
 - **Push notifications:** Deferred; no push notification endpoints are active.
-- **Core endpoints reused:** Conn lists tasks via `task:list` / `task:show`, reads unpushed git work directly from each Instance's Conn Server, and connects to Instance Conn Servers exclusively through [`conn:environment:session`](/api/conn/environment-session). Orbit keeps no Conn thread index and no managed Conn Server registration endpoints.
+- **Core endpoints reused:** Conn lists tasks via `task:list` / `task:show`, reads unpushed git work directly from each Instance's Agent Station, and connects to Instance Agent Stations exclusively through [`conn:environment:session`](/api/conn/environment-session). Orbit keeps no Conn thread index and no managed Agent Station registration endpoints.
 
 ## Endpoints
 

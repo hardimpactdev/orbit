@@ -469,6 +469,14 @@ pub async fn install_role(state: &AppState, node: &str, role: &str) -> JobResult
     {
         params["nats"] = json!(broker);
     }
+    // `dns` installs with the destination's own `orbit-dns` pin, so a cold DNS-only install moves port 53 to the
+    // service at once; without a verified build the node keeps its in-process private DNS.
+    if role == "dns"
+        && let Some(dns_pin) = state.hooks.dns_pin
+        && let Some(pin) = dns_pin(state, node).await
+    {
+        params["dns"] = pin;
+    }
     send_step(state, node, action::ROLE_ADD, role, params)
         .await
         .map_err(|e| e.map_message(|text| format!("role {role}: {text}")))

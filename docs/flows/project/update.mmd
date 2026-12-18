@@ -36,7 +36,7 @@ sequenceDiagram
   %%> - `mail` is `mailpit` or `project`; `php_version` and `bun_version` each name a pinned minor or are `null`
   %%> - an invalid Tasks setting is refused: `task_orchestration` and `task_pr_mode` with `422 validation_failed` (the Tasks extension's code), `task_check` and `task_runner` with `422 validation.failed`; a refusal saves nothing
   %%> - `nested_fleet` is `null` or an object with `api` (the inner Gateway's `http://<private IPv4>:<port>`), `nodes` (1 to 15 inner node guests), optional `gateway` (its guest, default `gateway`), and optional `inner_size`, `memory` and `swap` (sizes such as `64GiB`), and nothing else (`422 validation.failed`); it names no command
-  %%> - changing away from a package type while stored `root` is `.` requires a valid web `root`; `gh_cli` requires a `github.com` URL
+  %%> - `root` `.` (the checkout root) is allowed for a package type or `monorepo`; changing to another type while stored `root` is `.` requires a valid web `root`; `gh_cli` requires a `github.com` URL
   alt valid and unique
     %% not built yet: remote default-branch read on source change (type, source_access, slug, repository_url, default_branch, or root)
     opt a source change: type, source access, slug, repository, branch or root
@@ -52,6 +52,7 @@ sequenceDiagram
     %%> - on a conversion from `generic`, refuses while the Project has an assigned node, an Instance in any state, or a task that has not ended (`409 project.type_in_use`); tasks are checked through the extension boundary in the same transaction whether or not the Tasks extension is enabled
     %%> - a conversion changes only `type` and the four source fields: the Project keeps its ID, `slug`, `code`, `name`, `instructions`, Documents and their versions, ended task history, links, and extension settings
     %%> - a refusal at any check saves nothing; repeating a conversion that succeeded is an ordinary update that changes nothing and returns the same Project
+    %%> - a `root` change is refused while an Instance inherits the root (`409 project.root_in_use`), except a `monorepo` that stays a `monorepo` changing its root to `.` while no Instance that inherits it is routed or production
     %%> - saves the updated Project row in one transaction, and its `nested_fleet` setting in its own row; the Project's plain Instances stay plain whatever it says (only a staged default and the copies of a nested default are nested); a change applies at their next fleet phase, and clearing it is refused while a nested Instance needs it (`409 project.nested_fleet_in_use`)
     %%> Not included:
     %%> - no Git remote read, no node contact, no Operation; reconciling Instances on a source change is not built, so a change running Instances would have to follow is refused while they exist (`409 route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`)

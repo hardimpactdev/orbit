@@ -16,10 +16,10 @@ use crate::{
 
 fn agent() -> Application {
     crate::app::testing_with(|state| {
-        let agent = Agent::new(|kind, _| match kind {
+        let agent = Agent::new(|kind, params| match kind {
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="},
-                "dns": {"digest": "a".repeat(64)}
+                "dns": {"digest": crate::vpn::zone::expected_digest(kind, params).unwrap_or_default()}
             })),
             _ => Ok(json!({})),
         });

@@ -7,9 +7,8 @@ description = "The private DNS zone the Gateway builds and the hub's agent answe
 
 [dependencies]
 serde.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

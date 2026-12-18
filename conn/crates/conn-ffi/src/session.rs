@@ -1335,12 +1335,17 @@ impl ConnSession {
                 let peek = conn_cache::peek(&path, &identity, thread_id.as_deref()).await;
                 let catalog = conn_state::providers::ModelCatalog::default();
                 let thread = peek.thread.map(|thread| {
-                    let meta = peek
-                        .shell
-                        .as_ref()
-                        .and_then(|shell| shell.find_thread(&thread.thread_id))
-                        .map(crate::types::ThreadSnapshotMeta::from_shell);
-                    crate::types::build_thread_snapshot(&thread, meta.as_ref(), &catalog)
+                    // The saved list is not current; nothing is lost before the connection is
+                    // even looked for.
+                    let meta = crate::types::ThreadSnapshotMeta::resolve(
+                        peek.shell
+                            .as_ref()
+                            .unwrap_or(&conn_state::ShellState::default()),
+                        Some(&thread),
+                        &thread.thread_id,
+                        true,
+                    );
+                    crate::types::build_thread_snapshot(&thread, Some(&meta), &catalog)
                 });
                 Some(FfiLaunchView {
                     shell: peek

@@ -35,6 +35,7 @@ pub mod providers;
 mod question;
 mod queue;
 mod review_comment;
+pub mod review_coordinates;
 mod scheduled;
 mod settled_shelf;
 mod shell;
