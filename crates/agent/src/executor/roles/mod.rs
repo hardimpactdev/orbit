@@ -151,6 +151,12 @@ impl AgentBinary {
     }
 }
 
+/// Keep deferred work beside the NIC records. Derive the sibling path from
+/// the existing host step so neither role's plan digest changes.
+pub(crate) fn deferred_maintenance(address_problems: &str) -> std::path::PathBuf {
+    std::path::Path::new(address_problems).with_file_name("maintenance-deferred")
+}
+
 impl Settings {
     /// The default user for node Processes. With default settings, the Gateway's SSH `node:add` bootstrap creates it.
     pub fn user(&self) -> &str {

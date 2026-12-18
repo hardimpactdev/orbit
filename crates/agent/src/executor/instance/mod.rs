@@ -189,7 +189,10 @@ fn dev_container_names(project: &str) -> Result<Vec<String>, String> {
 
 /// Reconciles each `instance-<id>` container in `names` under its Instance lock without advancing idle activity.
 fn reconcile_dev_containers_with(
+    maintenance: &mut instances::Maintenance,
+    project: &str,
     names: &[String],
+    nested: bool,
     mut status: impl FnMut(&str) -> Result<Option<String>, String>,
     mut reconcile: impl FnMut(u64, &str, &str) -> Result<(), String>,
     warning: &str,
@@ -201,12 +204,16 @@ fn reconcile_dev_containers_with(
         else {
             continue;
         };
-        let _lock = super::instance_lock::hold_preserving_activity(id);
+        let Some(_lock) = maintenance.hold(project, name, id) else {
+            continue;
+        };
         let update = (|| match status(name)?.as_deref() {
-            Some(state @ ("Running" | "Stopped")) => reconcile(id, name, state),
+            Some(state @ "Running") => reconcile(id, name, state),
+            Some(state @ "Stopped") if !nested => reconcile(id, name, state),
             _ => Ok(()),
         })();
         if let Err(error) = update {
+            maintenance.skipped.insert(name.clone());
             tracing::warn!(instance = id, %error, "{warning}");
         }
     }
@@ -215,7 +222,10 @@ fn reconcile_dev_containers_with(
 fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), String> {
     let names = dev_container_names(project)?;
     reconcile_dev_containers_with(
+        &mut instances::Maintenance::default(),
+        project,
         &names,
+        false,
         |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
         |_id, name, state| match state {
             "Running" => rebind::sync_running_model_env(ctx, project, name),
@@ -227,49 +237,68 @@ fn sync_project_model_forwarding(ctx: &Context, project: &str) -> Result<(), Str
     Ok(())
 }
 
-/// Reconciles existing development Instances after `app-dev` converges its shared runtime:
-/// - Stopped containers: syncs pending model forwarding files and migrates legacy
-///   `/opt/conn-server/current/conn-server` `ExecStart` lines to `<runtime_root>/conn-server/current/conn-server`
-///   without starting the container.
-/// - Frozen containers: left untouched.
-/// - Running containers: migrates unit files (non-disruptive `daemon-reload`), syncs model
-///   forwarding files, restarts idle (`active_turns == 0`) Conn Servers running an older binary
-///   while deferring busy or probe-failed instances (fail-closed), and triggers targeted
-///   `server.refreshProviders` when not restarted.
-/// - Runs a best-effort `runtime::prune` pass afterwards if any container restarted or the Station
-///   changed so unreferenced older Station folders are reclaimed promptly.
+/// After publishing the runtime, sync model files and Station units without waking
+/// frozen or stopped nested guests. Restart idle outdated Stations and refresh
+/// providers on other running guests. Busy Stations wait for the background sweep.
+/// Return whether to prune after releasing the role lock, plus deferred maintenance.
 pub(crate) fn reconcile_conn_after_runtime(
     ctx: &Context,
     s: &Settings,
     runtime_cli_changed: bool,
     station_changed: bool,
-) {
+) -> Result<(bool, Vec<String>), String> {
     let available = super::roles::runtime::installed_agent_drivers(s);
-    let mut any_station_restarted = false;
+    let mut prune = station_changed;
+    let mut problems = Vec::new();
     for project in dev_projects(s) {
-        match reconcile_project_after_runtime(ctx, s, &project, &available, runtime_cli_changed) {
-            Ok(restarted) => any_station_restarted |= restarted,
+        let names = match dev_container_names(&project) {
+            Ok(names) => names,
             Err(error) => {
                 tracing::warn!(%project, %error, "post-runtime Conn reconciliation failed");
+                continue;
             }
-        }
+        };
+        let (restarted, busy) = reconcile_project_after_runtime(
+            ctx,
+            s,
+            &project,
+            &names,
+            &available,
+            runtime_cli_changed,
+        )?;
+        prune |= restarted;
+        problems.extend(busy);
     }
-    if any_station_restarted || station_changed {
-        super::roles::runtime::prune_after_reconcile(s);
-    }
+    Ok((prune, problems))
 }
 
-fn reconcile_project_after_runtime(
+pub(super) fn reconcile_project_after_runtime(
     ctx: &Context,
     s: &Settings,
     project: &str,
+    names: &[String],
     available: &[&str],
     runtime_cli_changed: bool,
-) -> Result<bool, String> {
-    let names = dev_container_names(project)?;
+) -> Result<(bool, Vec<String>), String> {
+    // Host and Conn work complete independently. Don't revisit a guest deferred
+    // earlier in this run, even if its lifecycle order has since finished.
+    let root = super::roles::deferred_maintenance(&s.address_problems());
+    let conn_root = root.join("conn");
+    let pending = instances::recorded_problems(&conn_root, project);
+    let mut maintenance = instances::Maintenance::development();
+    let host_busy = instances::recorded_problems(&root, project);
+    for name in names {
+        if let Some(problem) = host_busy.get(name) {
+            maintenance.busy.insert(name.clone(), problem.clone());
+        }
+    }
+    let nested = instances::hosts_nested(s) && project == nested_project(s);
     let mut any_station_restarted = false;
     reconcile_dev_containers_with(
-        &names,
+        &mut maintenance,
+        project,
+        names,
+        nested,
         |name| Ok(incus::instance(project, name)?.map(|instance| instance.status)),
         |id, name, state| match state {
             "Running" => {
@@ -299,22 +328,15 @@ fn reconcile_project_after_runtime(
                 };
                 any_station_restarted |= station_restarted;
                 let restarted = model_restarted || station_restarted;
-                if !restarted
-                    && !available.is_empty()
-                    && let Err(error) = conn::refresh_providers_if_needed(
+                if !restarted && !available.is_empty() {
+                    conn::refresh_providers_if_needed(
                         s,
                         project,
                         name,
                         id,
                         available,
-                        runtime_cli_changed,
-                    )
-                {
-                    tracing::warn!(
-                        instance = id,
-                        %error,
-                        "Conn provider discovery refresh failed after runtime publication"
-                    );
+                        runtime_cli_changed || pending.contains_key(name),
+                    )?;
                 }
                 Ok(())
             }
@@ -328,7 +350,14 @@ fn reconcile_project_after_runtime(
         },
         "Instance Conn reconciliation after runtime failed",
     );
-    Ok(any_station_restarted)
+    for name in maintenance.busy.keys() {
+        ctx.deferred_stations.insert(project, name);
+    }
+    maintenance.record(&conn_root, project)?;
+    Ok((
+        any_station_restarted,
+        maintenance.busy.into_values().collect(),
+    ))
 }
 
 /// The node's bare mirror of an Instance's repository: Git fetches there, never in the container.
@@ -2196,6 +2225,43 @@ mod tests {
     }
 
     #[test]
+    fn deferred_maintenance_in_conn_clears_on_ineligibility_but_not_reconcile_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("conn");
+        let name = container_name(901_505);
+        for (project, state) in [
+            ("orbit-instances", "Frozen"),
+            ("orbit-nested", "Stopped"),
+            ("orbit-instances", "Starting"),
+            ("orbit-nested", "Stopping"),
+        ] {
+            let pass = |status: &str| {
+                let mut run = instances::Maintenance::development();
+                reconcile_dev_containers_with(
+                    &mut run,
+                    project,
+                    std::slice::from_ref(&name),
+                    project == "orbit-nested",
+                    |_| Ok(Some(status.into())),
+                    |_, _, live| {
+                        assert_eq!(live, "Running");
+                        Err("reconcile failed".into())
+                    },
+                    "test reconciliation warning",
+                );
+                run.record(&root, project).unwrap();
+                instances::recorded_problems(&root, project)
+            };
+            let order = crate::executor::instance_lock::hold(901_505);
+            let busy = pass("Running");
+            assert!(busy.contains_key(&name));
+            drop(order);
+            assert_eq!(pass("Running"), busy);
+            assert!(pass(state).is_empty(), "{project}: {state}");
+        }
+    }
+
+    #[test]
     fn background_reconciliation_preserves_idle_activity_and_serializes() {
         use std::sync::mpsc;
 
@@ -2227,7 +2293,10 @@ mod tests {
         // Stopped, Frozen (skipped), and status lookup failures never advance idle activity.
         for pass in 0..4 {
             reconcile_dev_containers_with(
+                &mut instances::Maintenance::default(),
+                "orbit-instances",
                 &names,
+                false,
                 |name| match pass {
                     0 => Ok(Some("Running".to_owned())),
                     1 => Ok(Some("Stopped".to_owned())),
@@ -2275,7 +2344,10 @@ mod tests {
         let busy_names = vec![format!("instance-{busy_id}")];
         let worker = std::thread::spawn(move || {
             reconcile_dev_containers_with(
+                &mut instances::Maintenance::default(),
+                "orbit-instances",
                 &busy_names,
+                false,
                 |_| Ok(Some("Running".to_owned())),
                 |id, _, _| {
                     assert!(instance_lock::try_hold_idle(id, idle).is_none());

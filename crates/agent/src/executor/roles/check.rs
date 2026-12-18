@@ -66,8 +66,9 @@ pub struct Facts {
     /// Whether each development project's host/pool supports idmapped mounts for `<prefix>-pkg-cache`.
     pub dev_pkg_cache_supported: BTreeMap<String, bool>,
     /// Development containers app-dev could not pin, with the problem, by project and container
-    /// ([`super::instances::address_problems`]).
+    /// ([`super::instances::recorded_problems`]).
     pub address_problems: BTreeMap<String, BTreeMap<String, String>>,
+    pub deferred_maintenance: BTreeMap<String, BTreeMap<String, String>>,
     /// The containers of the active database servers of each `DatabaseServersRunning` step's prefix
     /// ([`database_server::server_containers`]): whether each runs, by slug. Empty while no file names the active
     /// servers; `None` when the file or Docker could not be read.
@@ -135,6 +136,7 @@ impl Facts {
         let mut prod_projects: BTreeSet<&str> = BTreeSet::new();
         let mut dev_pools: BTreeMap<&str, &str> = BTreeMap::new();
         let mut address_problems: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        let mut deferred_maintenance = BTreeMap::new();
         let mut database_prefixes: BTreeMap<&str, &str> = BTreeMap::new();
         for step in plans.iter().flat_map(|steps| steps.iter()) {
             match step {
@@ -153,10 +155,19 @@ impl Facts {
                     } else {
                         prod_projects.insert(host.project.as_str());
                     }
-                    address_problems.insert(
-                        host.project.clone(),
-                        super::instances::address_problems(&host.address_problems, &host.project),
-                    );
+                    for project in std::iter::once(&host.project).chain(&host.nested_project) {
+                        use super::instances::recorded_problems;
+                        address_problems.insert(
+                            project.clone(),
+                            recorded_problems(&host.address_problems, project),
+                        );
+                        if host.isolated {
+                            let root = super::deferred_maintenance(&host.address_problems);
+                            let mut pending = recorded_problems(&root, project);
+                            pending.extend(recorded_problems(root.join("conn"), project));
+                            deferred_maintenance.insert(project.clone(), pending);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -225,6 +236,7 @@ impl Facts {
             prepare_profiles,
             dev_pkg_cache_supported,
             address_problems,
+            deferred_maintenance,
             clock: Clock::now(),
             swap_active,
         }
@@ -450,14 +462,17 @@ fn instance_host_drift(
     owner_group: &str,
 ) -> Vec<String> {
     let mut drifted = Vec::new();
-    // A development container app-dev could not pin: the problem names it, and the next converge reads it again.
-    for problem in facts
-        .address_problems
-        .get(&host.project)
-        .into_iter()
-        .flat_map(BTreeMap::values)
-    {
-        drifted.push(format!("container address: {problem}"));
+    for project in std::iter::once(&host.project).chain(&host.nested_project) {
+        if let Some(problems) = facts.address_problems.get(project) {
+            drifted.extend(
+                problems
+                    .values()
+                    .map(|problem| format!("container address: {problem}")),
+            );
+        }
+        if let Some(pending) = facts.deferred_maintenance.get(project) {
+            drifted.extend(pending.values().cloned());
+        }
     }
     let bridge = facts.bridges.get(&host.bridge);
     let address = bridge.and_then(|b| b.address.as_deref());
