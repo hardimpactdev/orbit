@@ -213,14 +213,6 @@ pub trait TaskReviews: Send + Sync + 'static {
         matching: TaskPublicationMatch,
     ) -> BoxFuture<'_, HostResult<Vec<(i64, u64)>>>;
 
-    /// Records a verified merge for the task published as this pull request in the Project.
-    fn record_merge(
-        &self,
-        project: i64,
-        number: u64,
-        merged_at: DateTime<Utc>,
-    ) -> BoxFuture<'_, HostResult<()>>;
-
     /// Considers a signed GitHub event that may show a conflict on the task's published pull request. Takes the task
     /// lock itself, so call it without holding it. Every refusal is silent: the task stays as it is.
     fn conflict_event(
