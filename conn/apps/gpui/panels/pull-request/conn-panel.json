@@ -1,6 +1,6 @@
 {
   "id": "pull-request-addon",
-  "name": "Pull request",
+  "name": "Pull requests",
   "icon": "pull-request",
   "needsProject": false,
   "entry": "dist/index.html",

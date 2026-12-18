@@ -774,3 +774,198 @@ fn recursive_deletion_asks_incus_to_remove_the_whole_tree() {
         .expect("tree already absent"));
     fake.assert_file_exchanges_finished();
 }
+
+#[test]
+fn parent_offers_take_only_names_and_restore_uses_the_named_snapshot() {
+    let fake = crate::fake::Fake::new();
+    let local = Local::at(&fake.socket());
+    let until = Instant::now() + Duration::from_secs(10);
+    for bad in [
+        "",
+        "..",
+        "a/b",
+        "a%2fb",
+        "a?project=b",
+        "a#b",
+        "/1.0/instances/i",
+    ] {
+        for (project, pool, name) in [(bad, "pool", "src"), ("p", bad, "src"), ("p", "pool", bad)] {
+            assert_eq!(
+                local
+                    .volume_offer(project, pool, name, until)
+                    .expect_err("outside custom volume")
+                    .code,
+                "incus.input_invalid"
+            );
+        }
+    }
+    let path = "/1.0/storage-pools/pool/volumes/custom/src?project=p";
+    assert!(local
+        .migration_offer(path, &json!({"migration":true}), until)
+        .is_err());
+    assert_eq!(fake.calls(), Vec::new());
+    fake.insert(path, json!({"name":"src"}));
+    let (_, tag) = local
+        .query_tagged::<Value>(path, until)
+        .expect("read")
+        .expect("present");
+    local
+        .volume_restore(
+            "p",
+            "pool",
+            "src",
+            "seed-1234567",
+            &tag.expect("ETag"),
+            until,
+        )
+        .expect("restore");
+    let calls = fake.calls();
+    assert_eq!(calls[1].method, "PUT");
+    assert_eq!(calls[1].target, path);
+    assert_eq!(calls[1].body, json!({"restore":"seed-1234567"}));
+}
+
+fn migration_request(listener: &UnixListener) -> (UnixStream, String, Value) {
+    let (mut stream, _) = listener.accept().expect("request");
+    let mut reader = BufReader::new(&mut stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("request line");
+    let mut len = 0;
+    loop {
+        let mut header = String::new();
+        reader.read_line(&mut header).expect("header");
+        if header.trim().is_empty() {
+            break;
+        }
+        if let Some(value) = header.strip_prefix("Content-Length: ") {
+            len = value.trim().parse().expect("length");
+        }
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).expect("body");
+    (
+        stream,
+        line,
+        serde_json::from_slice::<Value>(&body).unwrap_or_default(),
+    )
+}
+
+fn migration_reply(mut stream: UnixStream, body: &Value) {
+    let text = body.to_string();
+    write!(
+        stream,
+        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{text}",
+        text.len()
+    )
+    .expect("reply");
+}
+
+// The fake accepts both control and fs in either order. It withholds both
+// operation receipts until it has received the complete, reframed streams.
+fn local_migration(receiver_status: u16) {
+    let root = tempfile::tempdir().expect("scratch");
+    let path = root.path().join("socket");
+    let local = Local::at(path.to_str().expect("a path"));
+    let listener = UnixListener::bind(path).expect("bind");
+    let daemon = thread::spawn(move || {
+        for side in ["source", "target"] {
+            let (stream, line, body) = migration_request(&listener);
+            if side == "source" {
+                assert!(
+                    line.starts_with("POST /1.0/storage-pools/pool/volumes/custom/live?project=p ")
+                );
+                assert_eq!(
+                    body,
+                    json!({"name":"live","migration":true,"live":false,"volume_only":false})
+                );
+            } else {
+                assert_eq!(body["source"]["refresh"], true);
+            }
+            migration_reply(
+                stream,
+                &json!({"type":"async","operation":format!("/1.0/operations/{side}"),
+                "metadata":{"metadata":{"control":format!("{side}-ctl"),"fs":format!("{side}-fs")}}}),
+            );
+        }
+        let mut sockets = std::collections::BTreeMap::new();
+        for _ in 0..4 {
+            let (stream, _) = listener.accept().expect("WebSocket");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("timeout");
+            let mut key = String::new();
+            let socket = tungstenite::accept_hdr(
+                stream,
+                |req: &tungstenite::handshake::server::Request, response| {
+                    key = req.uri().query().expect("secret").to_owned();
+                    Ok(response)
+                },
+            )
+            .expect("upgrade");
+            sockets.insert(key, socket);
+        }
+        for (from, to) in [("source-fs", "target-fs"), ("target-ctl", "source-ctl")] {
+            for frame in [Message::binary(vec![0, 255, 42]), Message::text("")] {
+                sockets
+                    .get_mut(&format!("secret={from}"))
+                    .expect("sender")
+                    .send(frame.clone())
+                    .expect("send");
+                assert_eq!(
+                    sockets
+                        .get_mut(&format!("secret={to}"))
+                        .expect("receiver")
+                        .read()
+                        .expect("frame"),
+                    frame
+                );
+            }
+        }
+        drop(sockets);
+        let mut waits = Vec::new();
+        for _ in 0..2 {
+            let (stream, line, _) = migration_request(&listener);
+            assert!(line.contains("/wait?timeout="));
+            waits.push((stream, line));
+        }
+        waits.sort_by(|a, b| a.1.cmp(&b.1));
+        for (stream, line) in waits {
+            let status = if line.contains("/target/") {
+                receiver_status
+            } else {
+                200
+            };
+            migration_reply(
+                stream,
+                &json!({"type":"sync","metadata":{"status_code":status,"err":"GUID mismatch secret=private"}}),
+            );
+        }
+        if receiver_status != 200 {
+            let (stream, line, _) = migration_request(&listener);
+            assert!(line.starts_with("DELETE /1.0/operations/source "));
+            migration_reply(stream, &json!({"type":"sync","metadata":{}}));
+        }
+    });
+    let body = json!({"name":"base","source":{"type":"migration","mode":"push","live":false,"volume_only":false,"refresh":true}});
+    let result = local.migrate_volume(
+        "p",
+        "pool",
+        "live",
+        &body,
+        Instant::now() + Duration::from_secs(20),
+    );
+    daemon.join().expect("fake migration");
+    if receiver_status == 200 {
+        result.expect("both operations completed");
+    } else {
+        let failure = result.expect_err("receiver failure");
+        assert_eq!(failure.code, "incus.guid_mismatch");
+        assert!(!failure.detail.contains("private"));
+    }
+}
+
+#[test]
+fn loopback_preserves_barriers_and_cancels_the_sibling_on_failure() {
+    local_migration(200);
+    local_migration(400);
+}

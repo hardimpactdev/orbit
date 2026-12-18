@@ -15,7 +15,7 @@ curl -X POST -H 'Content-Type: application/json' \
 
 Both nodes need an active managed Linux `app-dev` role in the same Cluster. The source needs a recorded private LAN address. Both nodes must have a direct Ethernet route to each other. The destination uses its local address for the route to the source. If the destination records a LAN address, it must match. This check leaves Cluster settings unchanged. Nested copies also require the destination to have applied its nested fleet settings.
 
-For each transfer the source agent opens a temporary TLS listener on its LAN address. It tries 16 TCP ports starting at the Incus peer port (normally 8444 through 8459), skipping occupied ports and Caddy listeners. The first port moves up if Caddy reserves it. Only the selected destination can connect, and only for the offered snapshot. Admission closes once the control and filesystem WebSockets connect or after 90 seconds.
+For each transfer the source agent opens a temporary TLS listener on its LAN address. It tries 16 TCP ports starting at the Incus peer port (normally 8444 through 8459), skipping occupied ports and Caddy listeners. The first port moves up if Caddy reserves it. Only the selected destination can connect, and only for the sealed offer. Admission closes once the control and filesystem WebSockets connect or after 90 seconds.
 
 The destination agent verifies the source certificate from the sealed offer and connects each WebSocket to the matching local Incus operation. Both nodes keep their Incus project restrictions and listener settings. The destination needs no inbound port for replication.
 
@@ -55,7 +55,9 @@ curl -X POST -H 'Content-Type: application/json' \
 
 The source briefly holds the seed while Incus makes local copies of the container and, for nested defaults, the inner storage snapshot. Deployment can continue during the network transfer. If the default instance's seed changes during the transfer, the Operation fails with `instance.replica_stale`. If the destination is still enabled, Orbit automatically starts a new generation for the current seed with a new Operation ID.
 
-Each enabled destination pulls a full generation after successful default deployment. Budget one transfer of both snapshots per nested destination. The source needs room for each temporary staging pair. The destination needs space for a 40 GiB root plus the configured inner volume alongside current and previous generations. Local copies can share unchanged blocks on copy-on-write pools. The network transfer does not depend on shared snapshot history.
+Each enabled destination pulls a new generation after a successful default deployment. The container always transfers in full. When both agents support ZFS refresh, the source refreshes a private inner volume for that destination, then sends it to a private base on the destination. Each step can reuse a shared seed. Without a common seed, budget for a full transfer. Other pools and agents use the selected snapshot alone.
+
+Allow space for one private inner volume on each node per nested replica and for each temporary staging pair on the source. The source restores its private volume to the selected seed before transfer. It sends at most that seed and its predecessor. The destination copies the selected snapshot into the new generation. The destination needs space for a 40 GiB root plus the configured inner volume alongside current and previous generations. Local copies can share unchanged blocks on copy-on-write pools.
 
 A missing or changing source, a partial transfer or a failed verification prevents new copies there. Orbit never redirects a create to a different node.
 
@@ -67,7 +69,7 @@ A failed refresh runs again by itself, for the default's current seed only, and 
 
 Orbit skips a retry while either node is offline, the destination is ineligible or the seed is in flight, and waits for the next signal. Nothing retries on a timer. A disabled or ready replica is left alone. To retry at once, correct the cause and send another enable with a new request key.
 
-Send `"enabled":false` for the same destination to stop new copies and automatic refreshes immediately, even during a transfer. Existing writable Instances stay in place and follow normal reboot behavior. While enabled, Orbit keeps the latest verified generation and its predecessor. It retires older generations, or both generations after disable or source removal, once active copies release the seed. The Gateway records cleanup before allocating storage and retries unfinished cleanup after restart or a failed removal.
+Send `"enabled":false` for the same destination to stop new copies and automatic refreshes immediately, even during a transfer. Existing writable Instances stay in place and follow normal reboot behavior. While enabled, Orbit keeps the latest verified generation and its predecessor. It retires older generations, or both generations after disable or source removal, once active copies release the seed. After disable or source removal, Orbit also removes both private volumes once the transfer ends, even if the first transfer failed. The Gateway records cleanup before allocating storage and retries unfinished cleanup after restart or a failed removal.
 
 ## Flow
 

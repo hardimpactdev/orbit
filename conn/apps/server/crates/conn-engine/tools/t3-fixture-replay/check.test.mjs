@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -17,19 +17,24 @@ const result = (variant, status = "passed") => ({
 const report = (...assertionResults) => ({ testResults: [{ assertionResults }] });
 
 // Exercise the CLI and the real expected-failure list without Cargo or an upstream install.
-// The stand-in writes the same three files as Vitest and the generated replay test.
-function runner(t) {
+// The stand-in writes the same three files as Vitest and the generated replay test, and keeps
+// a copy of the generated test as `apps/server/generated.test.ts`. `harnesses` are the replay
+// harness files in the adapters folder: current names by default (upstream #55591).
+const ADAPTERS = "apps/server/src/orchestration-v2/Adapters";
+function runner(t, harnesses = ["ClaudeAdapter.testkit.ts", "CodexAdapter.testkit.ts"]) {
   const root = mkdtempSync(join(tmpdir(), "conn-replay-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  for (const dir of ["packages/contracts", "apps/server/testkit", "node_modules/vite-plus/bin", "conn-server"]) {
+  for (const dir of ["packages/contracts", "apps/server/testkit", ADAPTERS, "node_modules/vite-plus/bin", "conn-server"]) {
     mkdirSync(join(root, dir), { recursive: true });
   }
   writeFileSync(join(root, "packages/contracts/package.json"), "{}");
   writeFileSync(join(root, "apps/server/testkit/ProviderReplayFixtures.ts"), "");
+  for (const file of harnesses) writeFileSync(join(root, ADAPTERS, file), "");
   writeFileSync(join(root, "conn-server/t3_fixture_replay"), "", { mode: 0o700 });
   writeFileSync(join(root, "node_modules/vite-plus/bin/vp"), `
     const fs = require("node:fs");
     const dir = require("node:path").dirname(process.argv.find(arg => arg.startsWith("--outputFile=")).split("=")[1]);
+    fs.copyFileSync(process.argv.find(arg => arg.endsWith(".tmp.test.ts")), "generated.test.ts");
     const data = JSON.parse(fs.readFileSync("input.json"));
     for (const [file, value] of Object.entries(data.files)) {
       fs.writeFileSync(dir + "/" + file, typeof value === "string" ? value : JSON.stringify(value));
@@ -46,7 +51,7 @@ function runner(t) {
   git("add", "packages", "apps");
   git("-c", "user.name=Test", "-c", "user.email=replay@example.test", "commit", "-qm", "testkit");
   git("update-ref", "refs/remotes/origin/main", "HEAD");
-  return (only, evidence = {}) => {
+  const run = (only, evidence = {}) => {
     const files = {
       "variants.json": variants,
       "report.json": report(result(usage)),
@@ -61,6 +66,8 @@ function runner(t) {
     assert.ifError(run.error);
     return run;
   };
+  run.generated = () => readFileSync(join(root, "apps/server/generated.test.ts"), "utf8");
+  return run;
 }
 
 function missing(run, reason) {
@@ -146,4 +153,24 @@ test("default and driver runs count only the selected variants and accept exact 
   assert.equal(driver.status, 0, driver.stderr);
   assert.match(driver.stdout, /2 of 2/);
   assert.match(driver.stdout, /INTENTIONAL DIFF/);
+});
+
+test("the replay harnesses resolve with or without the V2 suffix (upstream #55591)", (t) => {
+  const current = runner(t);
+  assert.equal(current(usage).status, 0);
+  assert.match(current.generated(), /from "\.\.\/src\/orchestration-v2\/Adapters\/ClaudeAdapter\.testkit\.ts"/);
+  assert.match(current.generated(), /from "\.\.\/src\/orchestration-v2\/Adapters\/CodexAdapter\.testkit\.ts"/);
+
+  const legacy = runner(t, ["ClaudeAdapterV2.testkit.ts", "CodexAdapterV2.testkit.ts"]);
+  assert.equal(legacy(usage).status, 0);
+  assert.match(legacy.generated(), /Adapters\/ClaudeAdapterV2\.testkit\.ts"/);
+  assert.match(legacy.generated(), /Adapters\/CodexAdapterV2\.testkit\.ts"/);
+  // Grok's harness is optional: T3 retired it (#46363).
+  assert.doesNotMatch(legacy.generated(), /GrokOrchestratorReplayHarness }/);
+
+  missing(runner(t, ["CodexAdapter.testkit.ts"])(usage), /No upstream T3 adapter module .*ClaudeAdapter\.testkit\.ts/);
+  missing(
+    runner(t, ["ClaudeAdapter.testkit.ts", "ClaudeAdapterV2.testkit.ts", "CodexAdapter.testkit.ts"])(usage),
+    /Ambiguous upstream T3 adapter/,
+  );
 });

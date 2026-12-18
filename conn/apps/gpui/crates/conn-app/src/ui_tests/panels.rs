@@ -3753,28 +3753,25 @@ fn pull_request_tab_routing_and_pending_command_transitions(cx: &mut TestAppCont
         });
     });
 
-    // 1. Cold transitions: PullRequests -> Files -> PullRequest must queue `open_detail`
-    // (not stay stuck in inbox mode).
+    // 1. Cold transitions: opening PullRequests starts in inbox mode without queuing a redundant
+    // command, while an explicit host action queues `open_pull_request`, and switching owner
+    // clears any unconsumed pending PR command so thread A's transition never leaks into thread B.
     cx.update(|cx| {
         right_panel.update(cx, |panel, cx| {
             panel.set_tab(conn_state::RightPanelTab::PullRequests, cx);
-            assert_eq!(panel.pending_pr_command_for_test(), Some("open_inbox"));
-            panel.set_tab(conn_state::RightPanelTab::Files, cx);
-            panel.set_tab(conn_state::RightPanelTab::PullRequest, cx);
+            assert_eq!(panel.pending_pr_command_for_test(), None);
+            panel.handle_pr_host_action_for_test(false, cx);
             assert_eq!(
                 panel.pending_pr_command_for_test(),
-                Some("open_detail"),
-                "PullRequests -> Files -> PullRequest must transition back to detail mode"
+                Some("open_pull_request"),
+                "cold OpenPullRequest must queue open_pull_request"
             );
-        });
-    });
-
-    // 2. Switching owner clears any unconsumed pending PR command so thread A's queued
-    // transition never leaks into thread B.
-    cx.update(|cx| {
-        right_panel.update(cx, |panel, cx| {
-            panel.set_tab(conn_state::RightPanelTab::PullRequests, cx);
-            assert_eq!(panel.pending_pr_command_for_test(), Some("open_inbox"));
+            panel.handle_pr_host_action_for_test(true, cx);
+            assert_eq!(
+                panel.pending_pr_command_for_test(),
+                Some("open_inbox"),
+                "cold OpenPullRequestsInbox must queue open_inbox"
+            );
             panel.set_owner(
                 Some(conn_state::PanelOwner::new("env-a", "thread-other")),
                 cx,
@@ -3788,7 +3785,7 @@ fn pull_request_tab_routing_and_pending_command_transitions(cx: &mut TestAppCont
     });
 
     // 3. Hot HostPanelAction on a mounted host dispatches directly without double-queuing
-    // a trailing command in `pending_pr_command`.
+    // a trailing command in `pending_pr_command`, and stays on the single PullRequests tab.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.select_thread("thread-selected", cx);
@@ -3809,7 +3806,7 @@ fn pull_request_tab_routing_and_pending_command_transitions(cx: &mut TestAppCont
     cx.update(|cx| {
         right_panel.update(cx, |panel, cx| {
             panel.handle_pr_host_action_for_test(false, cx);
-            assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequest);
+            assert_eq!(panel.tab(), conn_state::RightPanelTab::PullRequests);
             assert_eq!(
                 panel.pending_pr_command_for_test(),
                 None,
@@ -3832,7 +3829,7 @@ fn make_test_pr_addon(root: &std::path::Path) -> crate::panels::addons::PanelAdd
     crate::panels::addons::PanelAddon {
         manifest: crate::panels::addons::PanelAddonManifest {
             id: crate::panels::addons::PULL_REQUEST_ADDON_ID.to_owned(),
-            name: "Pull request".to_owned(),
+            name: "Pull requests".to_owned(),
             icon: Some("pull-request".to_owned()),
             needs_project: false,
             entry: Some("dist/index.html".to_owned()),
@@ -3843,11 +3840,7 @@ fn make_test_pr_addon(root: &std::path::Path) -> crate::panels::addons::PanelAdd
             profile_origins: None,
             settings: None,
             order: None,
-            capabilities: vec![
-                "conn.rpc.pull_requests".to_owned(),
-                "conn.events.pull_requests".to_owned(),
-                "conn.host.actions".to_owned(),
-            ],
+            capabilities: vec!["api.send".to_owned()],
             webmcp: true,
             tools: Vec::new(),
         },
@@ -3883,12 +3876,12 @@ fn pull_request_close_surface_does_not_leak_across_threads(cx: &mut TestAppConte
         );
     });
 
-    // Switch to thread B, open only PullRequest, mount its own host, then close PullRequest.
+    // Switch to thread B, open PullRequests, mount its own host, then close PullRequests.
     // Thread A's open PullRequests tab must NOT keep thread B's pull-request-addon host alive.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.select_thread("thread-other", cx);
-            app.select_right_panel_tab(conn_state::RightPanelTab::PullRequest, cx);
+            app.select_right_panel_tab(conn_state::RightPanelTab::PullRequests, cx);
         });
     });
     render_frames(cx, window);
@@ -3904,7 +3897,7 @@ fn pull_request_close_surface_does_not_leak_across_threads(cx: &mut TestAppConte
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.close_right_panel_tab(
-                &conn_state::PanelSurface::Kind(conn_state::RightPanelTab::PullRequest),
+                &conn_state::PanelSurface::Kind(conn_state::RightPanelTab::PullRequests),
                 cx,
             );
         });
@@ -3913,18 +3906,15 @@ fn pull_request_close_surface_does_not_leak_across_threads(cx: &mut TestAppConte
         let panel = right_panel.read(cx);
         assert!(
             !panel.addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
-            "closing thread B's only PR tab must drop thread B's host despite thread A having PullRequests"
+            "closing thread B's PR tab must drop thread B's host despite thread A having PullRequests"
         );
         assert_eq!(panel.pending_pr_command_for_test(), None);
     });
 
-    // Switching back to thread A restores thread A's parked host. Opening BOTH PullRequests and
-    // PullRequest on thread A keeps the host alive while one PR tab remains open, and drops it
-    // once the second PR tab closes.
+    // Switching back to thread A restores thread A's parked host, and closing its tab drops it.
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.select_thread("thread-selected", cx);
-            app.select_right_panel_tab(conn_state::RightPanelTab::PullRequest, cx);
         });
     });
     render_frames(cx, window);
@@ -3934,23 +3924,6 @@ fn pull_request_close_surface_does_not_leak_across_threads(cx: &mut TestAppConte
                 .read(cx)
                 .addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
             "thread A's host is restored"
-        );
-    });
-
-    cx.update(|cx| {
-        app.update(cx, |app, cx| {
-            app.close_right_panel_tab(
-                &conn_state::PanelSurface::Kind(conn_state::RightPanelTab::PullRequest),
-                cx,
-            );
-        });
-    });
-    cx.read(|cx| {
-        assert!(
-            right_panel
-                .read(cx)
-                .addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
-            "host stays alive on thread A while PullRequests tab is still open"
         );
     });
 
@@ -3967,7 +3940,7 @@ fn pull_request_close_surface_does_not_leak_across_threads(cx: &mut TestAppConte
             !right_panel
                 .read(cx)
                 .addon_mounted_for_test(crate::panels::addons::PULL_REQUEST_ADDON_ID),
-            "host drops once thread A closes its last PR tab"
+            "host drops once thread A closes its PR tab"
         );
     });
 }
@@ -4114,8 +4087,8 @@ fn pull_request_agent_tool_routing_preserves_inbox_and_avoids_open_detail_race(
     cx.read(|cx| {
         assert_eq!(
             app.read(cx).layout().right_panel_tab,
-            conn_state::RightPanelTab::PullRequest,
-            "open_pull_request switches active tab to PullRequest"
+            conn_state::RightPanelTab::PullRequests,
+            "open_pull_request keeps active tab on PullRequests"
         );
         assert_eq!(
             right_panel.read(cx).pending_pr_command_for_test(),
@@ -4209,8 +4182,8 @@ async fn pull_request_agent_tool_sequences_prerequisite_before_followup(cx: &mut
     });
     let owner = cx.read(|cx| app.read(cx).panel_owner_of_thread("thread-selected"));
 
-    // 1. Cold `get_pr_state` while `PullRequests` is active: `open_inbox` must run and finish
-    // BEFORE `get_pr_state` is dispatched on CDP.
+    // 1. Cold `get_pr_state` while `PullRequests` is active with no pending transition:
+    // `get_pr_state` runs directly without forcing an unnecessary mode switch.
     let rx_cold = cx
         .update_window(window, |_, window, cx| {
             app.update(cx, |app, cx| {
@@ -4235,22 +4208,12 @@ async fn pull_request_agent_tool_sequences_prerequisite_before_followup(cx: &mut
     });
     cx.update(|cx| host.update(cx, |h, cx| h.page_loaded_for_test(cx)));
 
-    // Wait until `open_inbox` is blocked at GATE, then verify `get_pr_state` has NOT started yet.
-    STARTED.acquire().await.unwrap().forget();
-    cx.run_until_parked();
-    assert_eq!(
-        events.lock().unwrap().as_slice(),
-        &["start:open_inbox"],
-        "get_pr_state must wait until prerequisite open_inbox completes"
-    );
-
-    GATE.add_permits(1);
     let cold_res = rx_cold.await.expect("cold rx").expect("cold ok");
     assert_eq!(cold_res, serde_json::json!({ "ok": true }));
     assert_eq!(
         events.lock().unwrap().as_slice(),
-        &["start:open_inbox", "end:open_inbox", "start:get_pr_state"],
-        "cold get_pr_state must execute strictly after open_inbox finishes"
+        &["start:get_pr_state"],
+        "cold get_pr_state on PullRequests runs directly"
     );
 
     // 2. Hot `get_pr_state` after switching from `PullRequests` (Inbox) -> `Files`: `open_detail`
@@ -4296,7 +4259,7 @@ async fn pull_request_agent_tool_sequences_prerequisite_before_followup(cx: &mut
     cx.read(|cx| {
         assert_eq!(
             app.read(cx).layout().right_panel_tab,
-            conn_state::RightPanelTab::PullRequest
+            conn_state::RightPanelTab::PullRequests
         );
     });
     cx.update(|cx| {

@@ -506,8 +506,13 @@ impl TurnState {
 ///   since. Only a request that was positively refused takes the role's current selection, so a new choice corrects
 ///   it.
 /// - An agent without a conversation launches with the selection (and its launch selection follows, since no turn
-///   ran on it). An agent with a conversation gets `Configure` when the selection differs from the one its latest
-///   accepted turn ran, else `Existing`. A pending or refused request never counts as a switch.
+///   ran on it). An agent with a conversation gets `Configure` when the selection differs from the last one known to
+///   be configured on its thread (its latest accepted turn's, else its launch selection), else `Existing`. A pending
+///   or refused request never counts as a switch.
+/// - A `Configure` with no accepted turn since leaves the thread's selection unknown: the Conn Server may have saved
+///   it and then refused the send. Until a turn is accepted, every new or corrected request configures the thread
+///   again, so switching X -> Y -> X before an accepted turn still reconfigures X. A replay of an accepted request
+///   stays the identical request.
 /// - Every record belongs to its agent: another task's request with the same ID is a different request.
 pub(crate) async fn freeze(
     task: i64,
@@ -516,8 +521,13 @@ pub(crate) async fn freeze(
     title: String,
     request_id: Uuid,
 ) -> HostResult<(TaskTurnTarget, Selection)> {
+    let mut accepted_replay = false;
     let selection = match turn(agent.id, request_id).await? {
-        Some((selection, TurnState::Pending | TurnState::Accepted)) => selection,
+        Some((selection, TurnState::Accepted)) => {
+            accepted_replay = true;
+            selection
+        }
+        Some((selection, TurnState::Pending)) => selection,
         Some((_, TurnState::Refused)) => {
             let selection = effective(task, project, agent.role()).await?.0;
             sql("UPDATE task_agent_turns SET provider = ?3, model = ?4, effort = ?5, state = 'pending'
@@ -560,9 +570,15 @@ pub(crate) async fn freeze(
         Some(s) => s,
         None => agent.launch_selection(),
     };
-    let target = if running == selection {
+    let unknown = !accepted_replay && configure_unsettled(agent.id).await?;
+    let target = if running == selection && !unknown {
         TaskTurnTarget::Existing { thread_id }
     } else {
+        sql("UPDATE task_agents SET configure_unsettled = 1 WHERE id = ?1")?
+            .bind(agent.id)
+            .statement()
+            .await
+            .map_err(crate::database_error)?;
         TaskTurnTarget::Configure {
             thread_id,
             model: selection.turn_model(),
@@ -571,8 +587,44 @@ pub(crate) async fn freeze(
     Ok((target, selection))
 }
 
-/// Records what became of an agent's relay request. An accepted request stays accepted.
+/// Whether a `Configure` went out on `agent`'s thread with no accepted turn since, leaving its selection unknown.
+async fn configure_unsettled(agent: i64) -> HostResult<bool> {
+    Ok(
+        sql("SELECT configure_unsettled FROM task_agents WHERE id = ?1")?
+            .bind(agent)
+            .scalar::<i64>()
+            .await
+            .map_err(crate::database_error)?
+            .unwrap_or(0)
+            != 0,
+    )
+}
+
+/// Whether `agent` already has at least one accepted relay turn recorded in `task_agent_turns`.
+pub(crate) async fn has_accepted_turn(agent: i64) -> HostResult<bool> {
+    Ok(sql(
+        "SELECT EXISTS(SELECT 1 FROM task_agent_turns WHERE agent_id = ?1 AND state = 'accepted')",
+    )?
+    .bind(agent)
+    .scalar::<i64>()
+    .await
+    .map_err(crate::database_error)?
+    .unwrap_or(0)
+        != 0)
+}
+
+/// Records what became of an agent's relay request. An accepted request stays accepted. A newly accepted request
+/// ran on the selection it froze, so the thread's selection is known again.
 pub(crate) async fn settle(agent: i64, request_id: Uuid, state: TurnState) -> HostResult<()> {
+    if state == TurnState::Accepted {
+        sql("UPDATE task_agents SET configure_unsettled = 0 WHERE id = ?1 AND EXISTS (
+                 SELECT 1 FROM task_agent_turns WHERE agent_id = ?1 AND request_id = ?2 AND state <> 'accepted')")?
+        .bind(agent)
+        .bind(request_id.to_string())
+        .statement()
+        .await
+        .map_err(crate::database_error)?;
+    }
     sql("UPDATE task_agent_turns SET state = ?3 WHERE agent_id = ?1 AND request_id = ?2 AND state <> 'accepted'")?
         .bind(agent)
         .bind(request_id.to_string())

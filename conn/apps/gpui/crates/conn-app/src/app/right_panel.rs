@@ -698,6 +698,26 @@ impl ConnApp {
         self.show_right_panel_surface(cx);
     }
 
+    /// Opens a specific pull request detail view inside the unified `Pull requests` right-panel
+    /// tab (`RightPanelTab::PullRequests`). Works with or without a local project because Orbit
+    /// Hub resolves `(host, repository, number)` fleet-wide.
+    pub(crate) fn open_pull_request_detail(
+        &mut self,
+        host: Option<String>,
+        repository: String,
+        number: i64,
+        url: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let project_id = self.context_project_id();
+        self.right_panel.update(cx, |panel, cx| {
+            panel.open_pull_request(project_id, host, repository, number, url, cx);
+        });
+        self.right_panel_tabs
+            .activate(PanelSurface::Kind(RightPanelTab::PullRequests));
+        self.show_right_panel_surface(cx);
+    }
+
     /// The add menu's choice (`+`, its letter keys, the launcher): Browser always adds a new
     /// tab (`createBrowserSurface`); other kinds show their one tab.
     pub(crate) fn add_right_panel_tab(&mut self, tab: RightPanelTab, cx: &mut Context<'_, Self>) {
@@ -803,7 +823,7 @@ impl ConnApp {
                 RightPanelTab::Tasks
             }
             RightPanelTab::Addon(id) if id == crate::panels::addons::PULL_REQUEST_ADDON_ID => {
-                RightPanelTab::PullRequest
+                RightPanelTab::PullRequests
             }
             other => other,
         };

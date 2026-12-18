@@ -21,6 +21,7 @@ pub mod deployments;
 pub mod extensions;
 pub mod firewall;
 pub mod github;
+pub mod github_auth;
 pub mod idempotency;
 pub mod instances;
 pub mod macos_app_deliveries;
@@ -31,6 +32,7 @@ pub mod node_settings;
 pub mod pki;
 pub mod processes;
 pub mod projects;
+pub mod pull_requests;
 pub mod replicas;
 pub mod routes;
 pub mod runner_leases;
@@ -656,6 +658,26 @@ pub async fn role_relocation_running(role: &str, node: Option<&str>) -> Result<b
     .scalar()
     .await?
     .unwrap_or(false))
+}
+
+/// The latest relocation of `role` from `source` to `target`, in any status.
+pub async fn last_role_relocation(
+    source: &str,
+    target: &str,
+    role: &str,
+) -> Result<Option<Operation>> {
+    sql("SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
+         FROM operations WHERE kind = 'node.role_relocate' AND node = ?1
+           AND json_extract(params, '$.from') = ?2 AND json_extract(params, '$.role') = ?3
+         ORDER BY rowid DESC LIMIT 1")?
+    .bind(target)
+    .bind(source)
+    .bind(role)
+    .select_one()
+    .await?
+    .as_ref()
+    .map(|r| operation_row(r).map(|(_, op)| op))
+    .transpose()
 }
 
 /// Marks a role whose removal failed after the agent may have changed the host as `failed` and

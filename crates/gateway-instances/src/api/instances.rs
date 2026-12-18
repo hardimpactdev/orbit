@@ -26,7 +26,7 @@ mod resolve_tests;
 pub mod setup;
 pub use orbit_gateway_projects::api::projects::setup_steps;
 pub use orbit_gateway_projects::api::projects::teardown_steps;
-mod transfer;
+pub mod transfer;
 
 use std::io::Read as _;
 
@@ -635,6 +635,17 @@ async fn select_linux_task_placement(
         if nested {
             nested_ready(state, &node)?;
         }
+        // A node an app-dev relocation empties takes no task copy; the start waits until the move ends.
+        if db::role_relocation_running("app-dev", Some(&node.name)).await? {
+            return Err(ApiError::new(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED,
+                format!(
+                    "An app-dev relocation moves the Instances of node {}; the start will wait until it ends.",
+                    node.name
+                ),
+            ));
+        }
         if let Some(cap) = node.settings.task_slots {
             let occupied = idb::reserved_linux_task_slots(&node.name).await?;
             if occupied >= usize::from(cap) {
@@ -684,7 +695,9 @@ async fn select_linux_task_placement(
             if node.name != seed.node && replicas::ready(state, &seed, &node.name).await.is_err() {
                 continue;
             }
-            if super::private_address(&node).is_err() {
+            if super::private_address(&node).is_err()
+                || db::role_relocation_running("app-dev", Some(&node.name)).await?
+            {
                 continue;
             }
             if cdb::free_port(&node.name, state.conn_ports)
@@ -1196,6 +1209,7 @@ async fn create_instance(
             } else {
                 (recorded, None, None, None)
             };
+        let task_placed = selected_node.is_some();
         let c = placed_request.as_ref().unwrap_or(&c);
         if selected_node.is_none()
             && let Some(r) = &c.root
@@ -1225,6 +1239,11 @@ async fn create_instance(
                 node
             }
         };
+        // A replay follows its record; a new Instance does not land on a node an app-dev relocation empties. Task
+        // placement already passed over such a node.
+        if c.runner.is_none() && existing.is_none() && !task_placed {
+            crate::api::refuse_app_dev_relocation(&node.name).await?;
+        }
         if c.seed_archive.is_some() && name != DEFAULT {
             return Err(ApiError::validation(
                 "seed_archive",

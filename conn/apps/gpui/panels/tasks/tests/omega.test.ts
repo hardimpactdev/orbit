@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { extractTasksPage } from "../src/lib/board";
-import { normalizeTaskDetail } from "../src/lib/detail";
+import { agentsFor, agentStateText, normalizeTaskDetail } from "../src/lib/detail";
+import { agentDisplayStatus } from "../src/lib/status";
 import {
   decodeTaskInsights,
   insightByProvider,
@@ -12,10 +13,12 @@ import {
 } from "../src/lib/insights";
 import {
   decodeOmegaInsights,
+  decodeTaskAgents,
   decodeTasksPage,
   hydrateTaskWorkspaces,
   hydrateWorkspaces,
   instancesQueryFor,
+  mergeTaskDetailAgents,
 } from "../src/lib/omega";
 import type { TaskSummary } from "../src/types";
 
@@ -365,5 +368,78 @@ describe("summary envelope edge cases match the native decoder", () => {
       ["2026-11-18", 0, 1],
       ["2026-11-19", 3, null],
     ]);
+  });
+});
+
+describe("Orbit Hub task agents (/api/v1/tasks/{task}/agents)", () => {
+  test("decodes running agents with subtask_id, conn thread, derived current/attempt, and awaiting_approval", () => {
+    const agents = decodeTaskAgents({
+      data: [
+        {
+          id: 201,
+          role: "implementer",
+          scope: "per_subtask",
+          subtask_id: null,
+          provider: "claudeAgent",
+          model: "claude-opus-5-5",
+          effort: "medium",
+          state: "failed",
+          conn: { environment_id: "env-1", thread_id: "thread-old", link: "conn://thread/env-1/thread-old" },
+        },
+        {
+          id: 206,
+          role: "implementer",
+          scope: "per_subtask",
+          subtask_id: null,
+          provider: "claudeAgent",
+          model: "claude-opus-5-5",
+          effort: "medium",
+          state: "working",
+          conn: { environment_id: "env-1", thread_id: "thread-live", link: "conn://thread/env-1/thread-live" },
+        },
+        {
+          id: 207,
+          role: "reviewer",
+          scope: "task",
+          subtask_id: 43,
+          provider: "codex",
+          model: "gpt-5.4",
+          state: "awaiting_approval",
+          conn: null,
+        },
+      ],
+    })!;
+
+    expect(agents).toHaveLength(3);
+    expect(agents[0]).toMatchObject({ id: 201, current: false, attempt: 1, subtask_ids: [] });
+    expect(agents[1]).toMatchObject({
+      id: 206,
+      current: true,
+      attempt: 2,
+      subtask_ids: [],
+      conn: { environment_id: "env-1", thread_id: "thread-live" },
+    });
+    expect(agents[2]).toMatchObject({ id: 207, current: true, attempt: 1, subtask_ids: [43] });
+    expect(agentDisplayStatus(agents[2]!)).toEqual({ state: "question", label: "Needs approval" });
+    expect(agentStateText(agents[2]!)).toBe("Needs approval");
+
+    const detail = mergeTaskDetailAgents(normalizeTaskDetail({ data: { ...omegaTask, subtasks: [] } })!, agents);
+    const model = agentsFor(detail, null);
+    expect(model.current.map((r) => r.agent.id)).toEqual([206, 207]);
+    expect(model.earlier.map((r) => r.agent.id)).toEqual([201]);
+    expect(model.current[0]!.conversation).toEqual({
+      environment_id: "env-1",
+      thread_id: "thread-live",
+      link: "conn://thread/env-1/thread-live",
+    });
+  });
+
+  test("infers shared implementer mode when Hub agents report scope: shared", () => {
+    const agents = decodeTaskAgents({
+      data: [{ id: 10, role: "implementer", scope: "shared", subtask_id: null, state: "working" }],
+    })!;
+    const detail = mergeTaskDetailAgents(normalizeTaskDetail({ data: omegaTask })!, agents);
+    expect(detail.execution?.implementer_mode).toBe("shared");
+    expect(agentsFor(detail, null).current[0]!.label).toBe("Implementer · all subtasks");
   });
 });

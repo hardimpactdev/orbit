@@ -421,8 +421,8 @@ class RealTree(unittest.TestCase):
         self.assertEqual([p for p in problems if not p.startswith("caller")], [])
         c = inventory["counts"]
         self.assertEqual((c["documented"], c["paths"], c["extension"], c["defined_in_rust"], c["historical"]),
-                         (308, 223, 83, 5, 46))
-        self.assertEqual(c["swamp_exercised"], 308)
+                         (330, 244, 83, 6, 46))
+        self.assertEqual(c["swamp_exercised"], 330)
         gaps = sorted(h["id"] for h in inventory["historical"] if h["gap"])
         self.assertIn("conn-thread-record", gaps)
         # 2B-7 retired Station's pairing calls: still historical ids, no longer GAPs.
@@ -438,7 +438,7 @@ class RealTree(unittest.TestCase):
         self.assertEqual(problems, [])
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
-                          k["allowlist_arms"]), (31, 27, 4, 2, 0, 18))
+                          k["allowlist_arms"]), (48, 44, 4, 2, 0, 34))
         self.assertEqual(k["unserved"], {"retirement-candidate": 6, "deferred": 2, "repair": 0, "test-only": 1})
         self.assertEqual(k["unserved_historical_gap"], 5)
         self.assertEqual(k["non_calls"].get("inactive"), 1)
@@ -448,11 +448,11 @@ class RealTree(unittest.TestCase):
         self.assertEqual(sorted(i for i, o in ops.items() if "local" in o["use"]["scopes"]), ["gateway-status", "node-show"])
         # Every allowlist arm's id also has a shipped call: no id counts as called on an arm alone.
         armed = {i for i, o in ops.items() if any(c["use"] == "declared" for c in o["callers"])}
-        self.assertEqual(len(armed), 18)
+        self.assertEqual(len(armed), 34)
         self.assertTrue(all(ops[i]["use"]["in_tree"] == "shipped" for i in armed))
         self.assertEqual(sorted(i for i, o in ops.items() if o["use"]["in_tree"] == "declared"),
                          ["conn-environment-unregister", "operation-cancel"])
-        self.assertEqual(k["no_in_tree_client_ids"], 275)
+        self.assertEqual(k["no_in_tree_client_ids"], 280)
         # Every served id without an in-tree client is still reachable outside the tree, and says so.
         for o in ops.values():
             if o["use"]["in_tree"] == "none":

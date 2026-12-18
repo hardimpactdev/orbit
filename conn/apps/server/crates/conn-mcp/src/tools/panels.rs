@@ -493,9 +493,9 @@ pub(super) async fn files(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
     use conn_contract::source::{FilesAction, SourceLines, workspace_relative};
     let caller = cx.require_thread(name)?;
     cx.writing_caller().await?;
-    // Workspace-relative paths mean nothing for a thread in its own folder yet: the panel
-    // would read them against the project root.
-    refuse_bound(&cx.projection(&caller.thread_id).await?["thread"], name)?;
+    // A thread in its own folder works there: the folder must still be at its path, and a
+    // reveal names a file inside it, never one only the project root holds.
+    let folder = bound_folder(&cx.projection(&caller.thread_id).await?["thread"]).await?;
     let broker = cx
         .config()
         .features
@@ -524,6 +524,9 @@ pub(super) async fn files(cx: &Cx<'_>, name: &str, args: &Args) -> ToolResult {
         }
         let excerpt = str_arg(args, "excerpt")
             .ok_or_else(|| fail("invalid_range", "Supply the exact lines to reveal."))?;
+        if let Some(folder) = &folder {
+            check_in_folder(folder, path).await?;
+        }
         FilesAction::Reveal {
             path: path.to_owned(),
             lines,
@@ -558,23 +561,52 @@ pub(super) async fn definition(cx: &Cx<'_>, args: &Args) -> ToolResult {
         .ok_or_else(|| fail("unavailable", "Workspace files are unavailable."))?;
     let projection = cx.projection(&caller.thread_id).await?;
     let thread = &projection["thread"];
-    refuse_bound(thread, "files_definition")?;
-    let project = super::worktree::project(cx, thread).await?;
-    let root = thread["worktreePath"]
-        .as_str()
-        .or_else(|| project["workspaceRoot"].as_str())
-        .ok_or_else(|| fail("unavailable", "Thread has no workspace."))?;
+    // A bound thread reads its own folder and nothing else: no worktree or project root.
+    let root = match bound_folder(thread).await? {
+        Some(folder) => folder,
+        None => {
+            let project = super::worktree::project(cx, thread).await?;
+            thread["worktreePath"]
+                .as_str()
+                .or_else(|| project["workspaceRoot"].as_str())
+                .map(str::to_owned)
+                .ok_or_else(|| fail("unavailable", "Thread has no workspace."))?
+        }
+    };
     let query = from_json(json!(args)).map_err(super::internal)?;
     let targets = files
         .navigation
-        .definition(root, query, &files.internal)
+        .definition(&root, query, &files.internal)
         .await
         .map_err(|e| fail("definition_unavailable", e))?;
     Ok(json!({"targets":targets}))
 }
 
-/// The panel path tools refuse a thread bound to its own folder, with no project-root
-/// fallback ([`conn_engine::directory`]).
-fn refuse_bound(thread: &Value, tool: &str) -> Result<(), ToolError> {
-    conn_engine::directory::refuse_bound(thread, tool).map_err(|m| fail("capability_denied", m))
+/// The canonical folder a bound thread works in, checked on disk
+/// ([`conn_engine::directory::bound_folder`]); `None` for an unbound thread. A malformed binding
+/// or a missing or retargeted folder is refused, with no worktree or project-root fallback.
+async fn bound_folder(thread: &Value) -> Result<Option<String>, ToolError> {
+    conn_engine::directory::bound_folder(thread)
+        .await
+        .map_err(|m| fail("folder_unavailable", m))
+}
+
+/// `path` (workspace-relative) names a file inside the bound `folder`, after links resolve.
+async fn check_in_folder(folder: &str, path: &str) -> Result<(), ToolError> {
+    let (folder, path) = (folder.to_owned(), path.to_owned());
+    let inside = tokio::task::spawn_blocking(move || {
+        let root = std::path::Path::new(&folder);
+        std::fs::canonicalize(root.join(&path))
+            .is_ok_and(|real| real.starts_with(root) && real.is_file())
+    })
+    .await
+    .unwrap_or(false);
+    if inside {
+        Ok(())
+    } else {
+        Err(fail(
+            "invalid_path",
+            "Use the path of a file inside this thread's folder.",
+        ))
+    }
 }

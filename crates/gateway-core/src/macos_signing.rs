@@ -39,8 +39,9 @@
 //!   private storage root **before** settling `succeeded`, allowing durable same-input retries to
 //!   load cryptographically verified bytes without re-dispatching to `mini`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
+use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -62,9 +63,10 @@ use orbit_proto::macos_signing::{
     AppSignOrder, AppSignReceipt, ApprovedBinary, ApprovedBundle, ApprovedChromium, ApprovedHelper,
     BINARY_RECEIPT_FIELDS, BinarySignOrder, BinarySignReceipt, CHROMIUM_RECEIPT_FIELDS,
     ChromiumSignOrder, ChromiumSignReceipt, DEVELOPER_ID_APPLICATION_OID, DEVELOPER_ID_CA_OID,
-    InputArchive, MAX_ARCHIVE_BYTES, MAX_BINARY_ARCHIVE_BYTES, MAX_CEF_SIGNED_ZIP_BYTES,
-    MAX_CEF_UPSTREAM_BYTES, ObjectKey, SIGNING_HOST, Sha256Hex, SignOrder, SignReceipt,
-    TRANSFER_TIMEOUT, TRUSTED_TEAM_ID, is_valid_release_version, is_valid_source_commit,
+    InputArchive, MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_ARCHIVE_BYTES,
+    MAX_BINARY_EXTRACTED_BYTES, MAX_CEF_SIGNED_ZIP_BYTES, MAX_CEF_UPSTREAM_BYTES, ObjectKey,
+    SIGNING_HOST, Sha256Hex, SignOrder, SignReceipt, TRANSFER_TIMEOUT, TRUSTED_TEAM_ID,
+    is_valid_release_version, is_valid_source_commit,
 };
 use orbit_proto::object;
 use serde::{Deserialize, Serialize};
@@ -228,6 +230,9 @@ pub enum ReleaseTarget {
     /// Orbit macOS menu-bar app (`Orbit.app`, `dev.hardimpact.orbit`, 0 helpers, 0 entitlements) —
     /// operable `.app` release target.
     OrbitApp,
+    /// Orbit Agent Darwin Technician app bundle (`Orbit Agent.app`, `dev.hardimpact.orbit-agent`,
+    /// 0 helpers, 0 entitlements) — operable `.app` release target.
+    OrbitAgent,
 }
 
 /// Closed set of Hub-recognized standalone macOS arm64 executable targets under
@@ -367,6 +372,19 @@ const ORBIT_APP_POLICY: ApprovedPolicy = ApprovedPolicy {
     helpers: &[],
 };
 
+const ORBIT_AGENT_POLICY: ApprovedPolicy = ApprovedPolicy {
+    target: ReleaseTarget::OrbitAgent,
+    id: "orbit-agent",
+    repository: APPROVED_REPOSITORY,
+    signing_node: APPROVED_SIGNING_NODE,
+    team_id: APPROVED_TEAM_ID,
+    certificate_class: APPROVED_CERTIFICATE_CLASS,
+    developer_id_ca_oid: APPROVED_DEVELOPER_ID_CA_OID,
+    developer_id_application_oid: APPROVED_DEVELOPER_ID_APPLICATION_OID,
+    bundle: ApprovedBundle::OrbitAgent,
+    helpers: &[],
+};
+
 const DARWIN_TECHNICIAN_POLICY: ApprovedBinaryPolicy = ApprovedBinaryPolicy {
     target: BinaryTarget::DarwinTechnician,
     id: "darwin-technician",
@@ -399,6 +417,7 @@ impl ReleaseTarget {
             Self::AgentStation => &AGENT_STATION_POLICY,
             Self::Commander => &COMMANDER_POLICY,
             Self::OrbitApp => &ORBIT_APP_POLICY,
+            Self::OrbitAgent => &ORBIT_AGENT_POLICY,
         }
     }
 
@@ -1358,6 +1377,7 @@ impl ApprovedArtifact {
                 ReleaseTarget::AgentStation => RetainedTarget::AgentStation,
                 ReleaseTarget::Commander => RetainedTarget::Commander,
                 ReleaseTarget::OrbitApp => RetainedTarget::OrbitApp,
+                ReleaseTarget::OrbitAgent => RetainedTarget::DarwinTechnician,
             },
             Self::Binary(release) => match release.target() {
                 BinaryTarget::DarwinTechnician => RetainedTarget::DarwinTechnician,
@@ -1576,8 +1596,20 @@ pub struct RetainedSignedArtifact {
     pub retained: RetainedArtifactPaths,
 }
 
+/// Format and static Hub signing policy of a durably retained Darwin Technician artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetainedDarwinTechnicianFormat {
+    /// Signed `Orbit Agent.app` bundle `.zip` (`ReleaseTarget::OrbitAgent`).
+    AppBundle(&'static ApprovedPolicy),
+    /// Legacy standalone signed `orbit-agent` `.tar.gz` (`BinaryTarget::DarwinTechnician`).
+    LegacyBinary(&'static ApprovedBinaryPolicy),
+}
+
 /// Confirmed, cryptographically verified, durably retained signed Darwin Technician (`orbit-agent`)
 /// archive resolved strictly from local Hub SQLite state and private retained storage.
+///
+/// Supports both the signed `Orbit Agent.app` `.zip` bundle (`ReleaseTarget::OrbitAgent`) and
+/// already-retained legacy standalone `.tar.gz` binaries (`BinaryTarget::DarwinTechnician`).
 ///
 /// Constructible only through [`lookup_retained_darwin_technician`] and
 /// [`lookup_retained_darwin_technician_with_timeout`]. Intentionally omits private storage
@@ -1586,7 +1618,7 @@ pub struct RetainedSignedArtifact {
 #[derive(Clone, PartialEq, Eq)]
 pub struct RetainedDarwinTechnician {
     operation_id: Uuid,
-    policy: &'static ApprovedBinaryPolicy,
+    format: RetainedDarwinTechnicianFormat,
     source_commit: String,
     archive: Vec<u8>,
     archive_sha256: Sha256Hex,
@@ -1599,8 +1631,9 @@ impl fmt::Debug for RetainedDarwinTechnician {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RetainedDarwinTechnician")
             .field("operation_id", &self.operation_id)
-            .field("policy", &self.policy.id)
-            .field("repository", &self.policy.repository)
+            .field("policy", &self.policy_id())
+            .field("is_app_bundle", &self.is_app_bundle())
+            .field("repository", &self.repository())
             .field("source_commit", &self.source_commit)
             .field("archive_sha256", &self.archive_sha256)
             .field("archive_bytes", &self.archive_bytes)
@@ -1617,17 +1650,74 @@ impl RetainedDarwinTechnician {
         self.operation_id
     }
 
-    /// Static Hub policy enforced for Darwin Technician signing (binary name, identifier, Team ID,
-    /// certificate class, OIDs, and designated requirement).
+    /// Delivery format and static Hub policy for this retained Darwin Technician artifact.
     #[must_use]
-    pub const fn policy(&self) -> &'static ApprovedBinaryPolicy {
-        self.policy
+    pub const fn format(&self) -> RetainedDarwinTechnicianFormat {
+        self.format
+    }
+
+    /// Whether this retained artifact is a signed `Orbit Agent.app` `.zip` bundle (rather than a
+    /// legacy standalone `.tar.gz` binary).
+    #[must_use]
+    pub const fn is_app_bundle(&self) -> bool {
+        matches!(self.format, RetainedDarwinTechnicianFormat::AppBundle(_))
+    }
+
+    /// Static Hub policy identifier (`"orbit-agent"` for `.app` ZIP or `"darwin-technician"` for
+    /// legacy standalone `.tar.gz`).
+    #[must_use]
+    pub const fn policy_id(&self) -> &'static str {
+        match self.format {
+            RetainedDarwinTechnicianFormat::AppBundle(policy) => policy.id,
+            RetainedDarwinTechnicianFormat::LegacyBinary(policy) => policy.id,
+        }
+    }
+
+    /// Static Hub app bundle signing policy when this artifact is a signed `Orbit Agent.app` `.zip`.
+    #[must_use]
+    pub const fn app_policy(&self) -> Option<&'static ApprovedPolicy> {
+        match self.format {
+            RetainedDarwinTechnicianFormat::AppBundle(policy) => Some(policy),
+            RetainedDarwinTechnicianFormat::LegacyBinary(_) => None,
+        }
+    }
+
+    /// Static Hub standalone binary signing policy when this artifact is a legacy `.tar.gz`.
+    #[must_use]
+    pub const fn binary_policy(&self) -> Option<&'static ApprovedBinaryPolicy> {
+        match self.format {
+            RetainedDarwinTechnicianFormat::LegacyBinary(policy) => Some(policy),
+            RetainedDarwinTechnicianFormat::AppBundle(_) => None,
+        }
+    }
+
+    /// Release pin `source` value expected by `agent_install` for this artifact format.
+    #[must_use]
+    pub const fn release_source(&self) -> &'static str {
+        match self.format {
+            RetainedDarwinTechnicianFormat::AppBundle(_) => {
+                crate::release_assets::DARWIN_APP_BUNDLE_SOURCE
+            }
+            RetainedDarwinTechnicianFormat::LegacyBinary(_) => crate::db::tools::AGENT_PACKAGE,
+        }
+    }
+
+    /// HTTP `Content-Type` header for serving this retained archive.
+    #[must_use]
+    pub const fn content_type(&self) -> &'static str {
+        match self.format {
+            RetainedDarwinTechnicianFormat::AppBundle(_) => "application/zip",
+            RetainedDarwinTechnicianFormat::LegacyBinary(_) => "application/gzip",
+        }
     }
 
     /// Approved source repository (`hardimpactdev/orbit`).
     #[must_use]
     pub const fn repository(&self) -> &'static str {
-        self.policy.repository
+        match self.format {
+            RetainedDarwinTechnicianFormat::AppBundle(policy) => policy.repository,
+            RetainedDarwinTechnicianFormat::LegacyBinary(policy) => policy.repository,
+        }
     }
 
     /// Exact 40-character lowercase Git commit SHA bound across Operation, receipt, and retention.
@@ -1636,40 +1726,39 @@ impl RetainedDarwinTechnician {
         &self.source_commit
     }
 
-    /// Verified signed `tar.gz` archive bytes matching [`Self::archive_bytes`] and
-    /// [`Self::archive_sha256`].
+    /// Verified signed archive bytes (`.zip` or legacy `.tar.gz`) matching [`Self::archive_bytes`]
+    /// and [`Self::archive_sha256`].
     #[must_use]
     pub fn archive(&self) -> &[u8] {
         &self.archive
     }
 
-    /// Consumes this record and returns the verified signed `tar.gz` archive bytes.
+    /// Consumes this record and returns the verified signed archive bytes.
     #[must_use]
     pub fn into_archive(self) -> Vec<u8> {
         self.archive
     }
 
-    /// Verified SHA-256 digest of the signed `tar.gz` archive.
+    /// Verified SHA-256 digest of the signed archive (`.zip` or legacy `.tar.gz`).
     #[must_use]
     pub const fn archive_sha256(&self) -> &Sha256Hex {
         &self.archive_sha256
     }
 
-    /// Verified exact byte length of the signed `tar.gz` archive.
+    /// Verified exact byte length of the signed archive.
     #[must_use]
     pub const fn archive_bytes(&self) -> u64 {
         self.archive_bytes
     }
 
-    /// Verified SHA-256 digest of the extracted signed `orbit-agent` executable from the durable
-    /// `BinarySignReceipt` (distinct from [`Self::archive_sha256`]).
+    /// Verified SHA-256 digest of the signed `orbit-agent` executable (distinct from
+    /// [`Self::archive_sha256`]).
     #[must_use]
     pub const fn binary_sha256(&self) -> &Sha256Hex {
         &self.binary_sha256
     }
 
-    /// Verified exact byte length of the extracted signed `orbit-agent` executable from the durable
-    /// `BinarySignReceipt`.
+    /// Verified exact byte length of the signed `orbit-agent` executable.
     #[must_use]
     pub const fn binary_bytes(&self) -> u64 {
         self.binary_bytes
@@ -2062,7 +2151,7 @@ pub async fn hub_caller(state: &AppState) -> Result<Caller, SignError> {
     Ok(caller)
 }
 
-/// Verifies `caller` has strict Hub control-plane authority (serving host or active `gateway` role)
+/// Verifies `caller` has strict Hub control-plane authority (the serving host, `ORBIT_SERVING_NODE`)
 /// and matches the registered node's identity scope.
 ///
 /// Ordinary peers, `mini` itself, CI runners, and external nodes holding only a `node_access` grant
@@ -2605,28 +2694,51 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
             "source_commit must be a 40-character lowercase hexadecimal Git SHA".into(),
         ));
     }
-    let policy = BinaryTarget::DarwinTechnician.policy();
-    policy
+    let app_policy = ReleaseTarget::OrbitAgent.policy();
+    app_policy
         .verify_requirements()
         .map_err(SignError::PolicyViolation)?;
-    if !policy.is_release_signing_enabled() {
+    if !app_policy.is_release_signing_enabled() {
+        return Err(SignError::PolicyViolation(format!(
+            "release signing execution for target {:?} ({}) is disabled",
+            app_policy.target,
+            app_policy.bundle_name(),
+        )));
+    }
+    let binary_policy = BinaryTarget::DarwinTechnician.policy();
+    binary_policy
+        .verify_requirements()
+        .map_err(SignError::PolicyViolation)?;
+    if !binary_policy.is_release_signing_enabled() {
         return Err(SignError::PolicyViolation(format!(
             "release signing execution for binary target {:?} ({}) is disabled",
-            policy.target,
-            policy.binary_name(),
+            binary_policy.target,
+            binary_policy.binary_name(),
         )));
     }
     retention::validate_storage_root_path(storage_root)?;
 
-    let binary_wire = serde_json::to_value(policy.binary)
+    let binary_wire = serde_json::to_value(binary_policy.binary)
         .ok()
         .and_then(|val| val.as_str().map(str::to_owned))
         .ok_or_else(|| {
             SignError::Internal("approved binary policy did not serialize to a string".into())
         })?;
+    let bundle_wire = serde_json::to_value(app_policy.bundle)
+        .ok()
+        .and_then(|val| val.as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            SignError::Internal("approved app bundle policy did not serialize to a string".into())
+        })?;
 
-    let candidate_ids =
-        query_darwin_technician_operation_ids(policy.id, &binary_wire, source_commit).await?;
+    let candidate_ids = query_darwin_technician_operation_ids(
+        binary_policy.id,
+        &binary_wire,
+        app_policy.id,
+        &bundle_wire,
+        source_commit,
+    )
+    .await?;
     if candidate_ids.is_empty() {
         return Ok(None);
     }
@@ -2689,6 +2801,168 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         ));
     }
 
+    let is_app_bundle_op = op.input.get("policy").and_then(Value::as_str) == Some(app_policy.id)
+        || op.input.get("bundle").and_then(Value::as_str) == Some(bundle_wire.as_str());
+
+    if is_app_bundle_op {
+        ensure_no_foreign_orbit_agent_app_fields(&op.input, "stored Operation input")
+            .map_err(bad)?;
+        if let Some(res) = op.result.as_ref() {
+            ensure_no_foreign_orbit_agent_app_fields(res, "settled Operation result")
+                .map_err(bad)?;
+        }
+
+        let Some(input_obj) = op.input.get("input").and_then(Value::as_object) else {
+            return Err(bad("stored Operation input.input is missing".into()));
+        };
+        let input_sha256 = input_obj
+            .get("sha256")
+            .and_then(Value::as_str)
+            .and_then(Sha256Hex::parse)
+            .ok_or_else(|| {
+                bad("stored Operation input.input.sha256 is missing or invalid".into())
+            })?;
+        let input_bytes = input_obj
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .filter(|&bytes| bytes > 0 && bytes <= MAX_ARCHIVE_BYTES)
+            .ok_or_else(|| {
+                bad("stored Operation input.input.bytes is missing or out of bounds".into())
+            })?;
+        let release_version = op
+            .input
+            .get("release_version")
+            .and_then(Value::as_str)
+            .filter(|ver| is_valid_release_version(ver))
+            .ok_or_else(|| {
+                bad("stored Operation input.release_version is missing or invalid".into())
+            })?
+            .to_owned();
+
+        let release = ApprovedRelease::new(
+            ReleaseTarget::OrbitAgent,
+            APPROVED_REPOSITORY,
+            release_version.clone(),
+            source_commit,
+            input_sha256.clone(),
+        )?;
+        let artifact = ApprovedArtifact::App(release);
+        let expected_fingerprint =
+            artifact_fingerprint(&artifact, input_sha256.as_str(), input_bytes);
+
+        let is_clean_ephemeral = op.input.get("retained").is_none()
+            && op
+                .result
+                .as_ref()
+                .and_then(Value::as_object)
+                .is_some_and(|res| {
+                    res.get("retained").is_none()
+                        && res.get("retained_pending").is_none()
+                        && res.get("retained_artifact").is_none()
+                });
+        if is_clean_ephemeral {
+            if op.input.get("policy").and_then(Value::as_str) != Some(app_policy.id)
+                || op.input.get("source_commit").and_then(Value::as_str) != Some(source_commit)
+            {
+                return Err(bad(
+                    "settled Operation policy or source_commit does not match Orbit Agent lookup"
+                        .into(),
+                ));
+            }
+            verify_operation_idempotency(op.id, &caller.idempotency_scope, &expected_fingerprint)
+                .await?;
+            let receipt = op
+                .result
+                .as_ref()
+                .and_then(|res| res.get("receipt"))
+                .and_then(|val| serde_json::from_value::<AppSignReceipt>(val.clone()).ok())
+                .map(Box::new);
+            return Err(SignError::ArtifactNotRetained {
+                operation: Box::new(op),
+                receipt,
+            });
+        }
+
+        let expected_bucket = object::out_bucket(&state.subject_prefix, app_policy.signing_node);
+        let (receipt, stored_source_commit) = validate_retained_operation_and_result(
+            &artifact,
+            &op,
+            &expected_bucket,
+            input_sha256.as_str(),
+            input_bytes,
+            ExpectedResultState::Retained,
+        )?;
+        let SignReceipt::App(app_receipt) = receipt else {
+            return Err(bad(
+                "settled Orbit Agent signing operation did not carry an app signing receipt".into(),
+            ));
+        };
+        if constant_time_eq(
+            app_receipt.sha256.as_str().as_bytes(),
+            input_sha256.as_str().as_bytes(),
+        ) {
+            return Err(bad(
+                "settled Orbit Agent signed archive sha256 must differ from unsigned input sha256"
+                    .into(),
+            ));
+        }
+
+        let idempotency =
+            verify_operation_idempotency(op.id, &caller.idempotency_scope, &expected_fingerprint)
+                .await?;
+
+        for other in &others {
+            ensure_no_authoritative_sibling_conflict(other)?;
+        }
+
+        let format = artifact.archive_format();
+        let expected_binding = RetainedBinding {
+            schema_version: BINDING_SCHEMA_VERSION,
+            operation_id: op.id,
+            caller_scope: caller.idempotency_scope.clone(),
+            idempotency_key: idempotency.key,
+            fingerprint: idempotency.fingerprint,
+            policy: app_policy.id.to_owned(),
+            target: artifact.retained_target(),
+            repository: app_policy.repository.to_owned(),
+            release_version: Some(release_version),
+            cef_version: None,
+            platform: None,
+            signed_cef_runtime: None,
+            source_commit: stored_source_commit.clone(),
+            input_sha256,
+            input_bytes,
+            artifact_filename: format.retained_filename().to_owned(),
+            receipt: SignReceipt::App(app_receipt.clone()),
+        };
+
+        let (archive, _retained_paths) =
+            load_retained_bounded(storage_root, expected_binding, format, timeout).await?;
+
+        let (binary_sha256, binary_bytes) =
+            hash_signed_orbit_agent_executable(&archive).map_err(bad)?;
+        if constant_time_eq(
+            binary_sha256.as_str().as_bytes(),
+            app_receipt.sha256.as_str().as_bytes(),
+        ) {
+            return Err(bad(
+                "settled Orbit Agent executable sha256 must differ from signed archive sha256"
+                    .into(),
+            ));
+        }
+
+        return Ok(Some(RetainedDarwinTechnician {
+            operation_id: op.id,
+            format: RetainedDarwinTechnicianFormat::AppBundle(app_policy),
+            source_commit: stored_source_commit,
+            archive,
+            archive_sha256: app_receipt.sha256,
+            archive_bytes: app_receipt.bytes,
+            binary_sha256,
+            binary_bytes,
+        }));
+    }
+
     ensure_no_foreign_product_fields(&op.input, "stored Operation input").map_err(bad)?;
     if let Some(res) = op.result.as_ref() {
         ensure_no_foreign_product_fields(res, "settled Operation result").map_err(bad)?;
@@ -2730,7 +3004,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
                     && res.get("retained_artifact").is_none()
             });
     if is_clean_ephemeral {
-        if op.input.get("policy").and_then(Value::as_str) != Some(policy.id)
+        if op.input.get("policy").and_then(Value::as_str) != Some(binary_policy.id)
             || op.input.get("source_commit").and_then(Value::as_str) != Some(source_commit)
         {
             return Err(bad(
@@ -2752,7 +3026,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         });
     }
 
-    let expected_bucket = object::out_bucket(&state.subject_prefix, policy.signing_node);
+    let expected_bucket = object::out_bucket(&state.subject_prefix, binary_policy.signing_node);
     let (receipt, stored_source_commit) = validate_retained_operation_and_result(
         &artifact,
         &op,
@@ -2801,9 +3075,9 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
         caller_scope: caller.idempotency_scope.clone(),
         idempotency_key: idempotency.key,
         fingerprint: idempotency.fingerprint,
-        policy: policy.id.to_owned(),
+        policy: binary_policy.id.to_owned(),
         target: artifact.retained_target(),
-        repository: policy.repository.to_owned(),
+        repository: binary_policy.repository.to_owned(),
         release_version: None,
         cef_version: None,
         platform: None,
@@ -2820,7 +3094,7 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
 
     Ok(Some(RetainedDarwinTechnician {
         operation_id: op.id,
-        policy,
+        format: RetainedDarwinTechnicianFormat::LegacyBinary(binary_policy),
         source_commit: stored_source_commit,
         archive,
         archive_sha256: binary_receipt.sha256,
@@ -2831,8 +3105,10 @@ pub async fn lookup_retained_darwin_technician_with_timeout(
 }
 
 async fn query_darwin_technician_operation_ids(
-    policy_id: &str,
+    binary_policy_id: &str,
     binary_wire: &str,
+    app_policy_id: &str,
+    bundle_wire: &str,
     source_commit: &str,
 ) -> Result<Vec<Uuid>, SignError> {
     let rows = db::sql(
@@ -2850,14 +3126,21 @@ async fn query_darwin_technician_operation_ids(
              OR json_extract(result, '$.policy') = ?3
              OR json_extract(result, '$.binary') = ?4
              OR json_extract(result, '$.receipt.binary') = ?4
+             OR json_extract(params, '$.policy') = ?5
+             OR json_extract(params, '$.bundle') = ?6
+             OR json_extract(result, '$.policy') = ?5
+             OR json_extract(result, '$.bundle') = ?6
+             OR json_extract(result, '$.receipt.bundle') = ?6
            )
          ORDER BY rowid ASC",
     )
     .map_err(|err| SignError::Internal(err.to_string()))?
     .bind(action::MACOS_APP_SIGN)
     .bind(source_commit)
-    .bind(policy_id)
+    .bind(binary_policy_id)
     .bind(binary_wire)
+    .bind(app_policy_id)
+    .bind(bundle_wire)
     .select()
     .await
     .map_err(|err| SignError::Internal(err.to_string()))?;
@@ -2896,6 +3179,117 @@ fn ensure_no_foreign_product_fields(value: &Value, context: &str) -> Result<(), 
         }
     }
     Ok(())
+}
+
+fn ensure_no_foreign_orbit_agent_app_fields(value: &Value, context: &str) -> Result<(), String> {
+    const FOREIGN_FIELDS: &[&str] = &[
+        "binary",
+        "binary_name",
+        "binary_sha256",
+        "binary_bytes",
+        "chromium",
+        "cef_version",
+        "platform",
+        "signed_cef_runtime",
+    ];
+    let Some(map) = value.as_object() else {
+        return Err(format!("{context} is not a JSON object"));
+    };
+    for &field in FOREIGN_FIELDS {
+        if map.contains_key(field) {
+            return Err(format!(
+                "{context} contains disallowed non-OrbitAgent product field {field:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn hash_signed_orbit_agent_executable(archive: &[u8]) -> Result<(Sha256Hex, u64), String> {
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive))
+        .map_err(|err| format!("retained Orbit Agent ZIP is invalid: {err}"))?;
+    if zip.is_empty() || zip.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(format!(
+            "retained Orbit Agent ZIP entry count {} must be within 1..={MAX_ARCHIVE_ENTRIES}",
+            zip.len()
+        ));
+    }
+
+    let expected_exe = format!(
+        "{}/{}",
+        ApprovedBundle::OrbitAgent.bundle_name(),
+        ApprovedBundle::OrbitAgent.main_executable_path()
+    );
+    let mut seen_folded = HashSet::with_capacity(zip.len());
+    let mut found: Option<(Sha256Hex, u64)> = None;
+
+    for index in 0..zip.len() {
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|err| format!("read retained Orbit Agent ZIP entry {index}: {err}"))?;
+        let name = entry
+            .name()
+            .map_err(|err| format!("invalid retained Orbit Agent ZIP entry name {index}: {err}"))?
+            .into_owned();
+        let folded = name.trim_end_matches('/').to_ascii_lowercase();
+        if !seen_folded.insert(folded) {
+            return Err(format!(
+                "retained Orbit Agent ZIP contains duplicate or case-colliding entry {name:?}"
+            ));
+        }
+        if name != expected_exe {
+            continue;
+        }
+        if entry.is_dir() || entry.is_symlink() {
+            return Err(format!(
+                "retained Orbit Agent executable {expected_exe:?} must be a regular file"
+            ));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170_000;
+            if kind != 0 && kind != 0o100_000 {
+                return Err(format!(
+                    "retained Orbit Agent executable {expected_exe:?} has non-regular mode {mode:#o}"
+                ));
+            }
+        }
+        let declared = entry.size();
+        if declared == 0 || declared > MAX_BINARY_EXTRACTED_BYTES {
+            return Err(format!(
+                "retained Orbit Agent executable size {declared} must be within 1..={MAX_BINARY_EXTRACTED_BYTES}"
+            ));
+        }
+        let mut hasher = Sha256::new();
+        let mut limited = (&mut entry).take(MAX_BINARY_EXTRACTED_BYTES.saturating_add(1));
+        let mut total = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = limited
+                .read(&mut buf)
+                .map_err(|err| format!("read retained Orbit Agent executable: {err}"))?;
+            if n == 0 {
+                break;
+            }
+            total = total.saturating_add(n as u64);
+            if total > MAX_BINARY_EXTRACTED_BYTES {
+                return Err(format!(
+                    "retained Orbit Agent executable exceeds {MAX_BINARY_EXTRACTED_BYTES} bytes"
+                ));
+            }
+            hasher.update(&buf[..n]);
+        }
+        if total == 0 || total != declared {
+            return Err(format!(
+                "retained Orbit Agent executable length {total} disagreed with ZIP header {declared}"
+            ));
+        }
+        let digest_hex = HEXLOWER.encode(&hasher.finalize());
+        let sha = Sha256Hex::parse(&digest_hex)
+            .ok_or_else(|| "computed Orbit Agent executable SHA-256 invalid".to_owned())?;
+        found = Some((sha, total));
+    }
+
+    found.ok_or_else(|| format!("retained Orbit Agent ZIP is missing {expected_exe:?}"))
 }
 
 async fn verify_operation_idempotency(

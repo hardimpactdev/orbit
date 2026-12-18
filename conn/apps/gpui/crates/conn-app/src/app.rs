@@ -855,6 +855,15 @@ impl ConnApp {
                 crate::chat::ChatEvent::OpenDeepLink(url) => {
                     app.open_chat_deep_link(url, cx);
                 }
+                crate::chat::ChatEvent::OpenPullRequestLink(pr) => {
+                    app.open_pull_request_detail(
+                        Some(pr.host.clone()),
+                        pr.repository.clone(),
+                        pr.number,
+                        pr.url.clone(),
+                        cx,
+                    );
+                }
                 crate::chat::ChatEvent::OpenImageViewer { images, index } => {
                     app.open_image_viewer(images.clone(), *index, window, cx);
                 }
@@ -1448,7 +1457,7 @@ fn agent_panel_tab(
                 if resolved == crate::panels::addons::TASKS_ADDON_ID {
                     RightPanelTab::Tasks
                 } else if resolved == crate::panels::addons::PULL_REQUEST_ADDON_ID {
-                    RightPanelTab::PullRequest
+                    RightPanelTab::PullRequests
                 } else {
                     RightPanelTab::Addon(resolved.to_owned())
                 }

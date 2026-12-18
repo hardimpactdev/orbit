@@ -45,6 +45,7 @@ conn-devices = { path = "crates/conn-devices" }
 jiff = { version = "1.0", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 conn-source-control = { path = "crates/conn-source-control" }
 conn-source-control-core = { path = "crates/conn-source-control-core" }
+orbit-github-pr = { path = "../../../contracts/github-pr" }
 
 serde = { version = "1", features = ["derive"] }
 # Shared contract crates are also built by the clients and decode-check. Keep their JSON
@@ -70,7 +71,8 @@ subtle = { version = "2", default-features = false }
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 # Lowercase hex encoding (conn-support); already in the graph through laravel-rust.
 hex = { version = "0.4", default-features = false, features = ["alloc"] }
-# Crockford base32 ULIDs for attention event IDs (conn-engine); already in the graph.
+# Crockford base32 ULIDs for attention event IDs (conn-engine). laravel-rust 0.4.0 moved to
+# ulid 3, so the lockfile carries both majors; deny.toml only warns on multiple versions.
 ulid = { version = "1", default-features = false }
 # Tokens, keys and random ids from the OS random source; aligned with zip and laravel-rust on 0.4.
 getrandom = "0.4"
@@ -78,7 +80,7 @@ getrandom = "0.4"
 # Each crate adds the features it needs.
 rustix = { version = "1", default-features = false, features = ["std"] }
 # Bundled SQLite with JSON1 (built in since 3.38) and statement cache (`prepare_cached`);
-# aligned with laravel-rust 0.3.0 on rusqlite 0.43 / libsqlite3-sys 0.40.
+# aligned with laravel-rust 0.4.0 on rusqlite 0.43 / libsqlite3-sys 0.40.
 rusqlite = { version = "0.43", default-features = false, features = ["bundled", "cache"] }
 # conn-engine search: case and accent folding and NFC queries, as T3 folds.
 unicode-normalization = "0.1.26"
@@ -133,7 +135,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 futures-util = { version = "0.3", default-features = false }
 # Embedded Laravel application foundation (`app.sqlite`, migrations, models, encryption, HTTP/CLI).
-laravel-rust = { version = "0.3.0", default-features = false, features = ["database-sqlite"] }
+laravel-rust = { version = "0.4.0", default-features = false, features = ["database-sqlite"] }
 stats_alloc = "0.1"
 
 # BeautifulRust's lint set (lints/beautiful-rust/lints.toml), stage 1, plus `large_futures`.

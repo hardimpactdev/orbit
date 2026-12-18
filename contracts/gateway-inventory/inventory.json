@@ -7,6 +7,7 @@
     "gateway-agent-asset-download": "the query string carries a short-lived download grant that the handler checks",
     "github-app-callback": "GitHub's browser redirect; the handler verifies its own state",
     "github-app-register": "GitHub's manifest redirect; the handler verifies its own state",
+    "github-oauth-callback": "GitHub's user OAuth browser redirect over WireGuard; identify_caller binds caller node and the handler verifies single-use PKCE state",
     "github-webhook": "GitHub's webhook; the handler verifies the signature"
   },
   "non_api": {

@@ -96,7 +96,7 @@ fn open_requests(requests: &[Value], secrets: &[Value]) -> Option<Value> {
                 }),
         )
         .collect();
-    (!open.is_empty()).then(|| Value::Array(open))
+    (!open.is_empty()).then_some(Value::Array(open))
 }
 
 /// The shell's `pendingBackgroundTasks` (`derivePendingBackgroundWork`). Only background

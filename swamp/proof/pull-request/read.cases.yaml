@@ -1,0 +1,53 @@
+# Hub-backed pull request read, lookup, view, and background refresh endpoints.
+command: pull-request:list
+commands:
+  - pull-request:lookup
+  - pull-request:show
+  - pull-request:refresh
+chart: pull-request/list
+target: gateway
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: read-and-refresh-on-fresh-fleet
+    batch: fresh-fleet
+    covers:
+      - "GET /api/v1/pull-requests returns 200 with empty entries on a fresh fleet"
+      - "GET /api/v1/pull-requests/lookup returns 404 not_found for an untracked repository"
+      - "GET /api/v1/pull-requests/{project}/{number} returns 404 not_found for a missing project"
+      - "POST /api/v1/pull-requests/refresh returns 202 with queued: true without starting an Operation"
+    summary: Verify pull request list, lookup, detail view, and refresh endpoints on a clean Gateway.
+    act:
+      - api:
+          method: GET
+          path: pull-requests
+          expect:
+            status: 200
+            request: none
+      - api:
+          method: GET
+          path: pull-requests/lookup
+          query: {repository: acme/missing, number: '1'}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+      - api:
+          method: GET
+          path: pull-requests/missing-proof-project/1
+          query: {view: detail}
+          expect:
+            status: 404
+            code: not_found
+            request: none
+      - api:
+          method: POST
+          path: pull-requests/refresh
+          body: {}
+          expect:
+            status: 202
+            request: none
+    expect:
+      - unchanged: {since: act, what: [operations]}

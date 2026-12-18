@@ -12,6 +12,8 @@ pub const DOWNLOAD_ROUTE: &str = "/gateway/agent-assets/{commit}/download";
 /// Error code returned when a verified retained signed Darwin agent asset is not ready
 /// (missing, not retained, or failed integrity verification).
 pub const DARWIN_ASSET_NOT_READY: &str = "gateway.agent_asset_not_ready";
+/// Release `source` path for a signed `Orbit Agent.app` `.zip` archive delivered to macOS nodes.
+pub const DARWIN_APP_BUNDLE_SOURCE: &str = "Orbit Agent.app/Contents/MacOS/orbit-agent";
 const PATH: &str = "/api/v1/gateway/agent-assets/";
 // Agent installations run last in tool.converge, which allows up to 30 minutes.
 const TTL_SECS: i64 = 35 * 60;
@@ -24,6 +26,15 @@ pub struct VerifiedDarwinPin {
     pub archive_bytes: u64,
     pub binary_sha256: String,
     pub binary_bytes: u64,
+}
+
+impl VerifiedDarwinPin {
+    /// Whether this Darwin Technician pin delivers a signed `Orbit Agent.app` `.zip` bundle
+    /// rather than a legacy standalone `.tar.gz` binary.
+    #[must_use]
+    pub fn is_app_bundle(&self) -> bool {
+        self.release.source == DARWIN_APP_BUNDLE_SOURCE
+    }
 }
 
 /// A build target for a published Orbit binary.
@@ -106,10 +117,20 @@ impl AssetOrigin {
     }
 
     pub fn pin(&self, commit: &str, platform: Platform, digest: String) -> Release {
+        self.pin_with_source(commit, platform, digest, "orbit-agent")
+    }
+
+    pub fn pin_with_source(
+        &self,
+        commit: &str,
+        platform: Platform,
+        digest: String,
+        source: &str,
+    ) -> Release {
         Release {
             url: self.url(commit, platform).into(),
             sha256: digest,
-            source: "orbit-agent".into(),
+            source: source.into(),
             unit: None,
         }
     }

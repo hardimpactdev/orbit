@@ -531,7 +531,7 @@ async fn invalid_legacy_addresses_cannot_identify_callers(app: Application) {
 }
 
 #[laravel::test(app = crate::app::testing)]
-async fn a_node_with_an_active_gateway_role_has_control_plane_authority(app: Application) {
+async fn a_node_with_an_active_gateway_role_has_no_control_plane_authority(app: Application) {
     db::insert_node("gw", "10.44.0.2", &["gateway".into()], Utc::now())
         .await
         .unwrap();
@@ -550,18 +550,23 @@ async fn a_node_with_an_active_gateway_role_has_control_plane_authority(app: App
         .await
         .unwrap();
     let (status, _) = from(&app, gw, Method::GET, "/api/v1/gateway/status").await;
-    assert_eq!(status, StatusCode::OK);
-    // With a gateway node, a grant must name it rather than the serving host.
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "an active gateway role is no authority"
+    );
+    // Grants still name the serving host, never the `gateway` role holder.
     let s = state(&app).await;
+    assert!(!access::has_control_plane_authority(&s, "gw").await.unwrap());
     assert_eq!(
         access::gateway_node(&s).await.unwrap().as_deref(),
-        Some("gw")
+        Some(SERVING_NODE)
     );
-    grant(&app, SERVING_NODE, "polar").await;
+    grant(&app, "gw", "polar").await;
     let polar = Ipv4Addr::new(10, 44, 0, 8);
     let (status, _) = from(&app, polar, Method::GET, "/api/v1/gateway/status").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    grant(&app, "gw", "polar").await;
+    grant(&app, SERVING_NODE, "polar").await;
     let (status, _) = from(&app, polar, Method::GET, "/api/v1/gateway/status").await;
     assert_eq!(status, StatusCode::OK);
 }

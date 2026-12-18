@@ -10,4 +10,4 @@ scripts/radar.sh --bump threadbear
 ```
 
 Advance a pin after reviewing how its changes affect the capabilities in [scope.md](scope.md).
-Provider audits use the repository’s separate `audit-t3-providers` skill.
+Provider audits use the monorepo-root `audit-ai-cli-providers` skill.

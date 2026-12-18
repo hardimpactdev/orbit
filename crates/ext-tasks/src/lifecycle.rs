@@ -238,7 +238,8 @@ pub(crate) fn check_start(task: &Row, instance: Option<i64>) -> HostResult<()> {
 enum Trigger {
     /// `task:start`.
     Requested,
-    /// The Project's default finished refreshing, or the Gateway started, while the start waited.
+    /// The task entered `todo`, the Project's default finished refreshing, or the Gateway started, while the start
+    /// waited.
     Resumed,
     /// The single Linux FIFO capacity drain worker (`queue::drain_linux`).
     LinuxDrain,
@@ -322,6 +323,98 @@ pub(crate) async fn serves_web(host: &dyn Host, project: i64) -> HostResult<bool
         .is_some_and(|project| project.serves_web))
 }
 
+/// Queues the start of top-level task `task` as it enters `todo`, in the caller's transaction, so no one has to press
+/// `task:start`. A move no wait fixes is refused: an interactive task with neither a macOS runner nor a web-serving
+/// Project, or a runner on an unknown or non-macOS node or in a Project without a `default_branch`. An offline runner
+/// node is no refusal here. The start begins once the transaction commits, as a resumed start: full slots, a full Linux
+/// fleet or a refreshing default make it wait, and any other failure flags `start_failed`.
+pub(crate) async fn enter_todo(task: &Row) -> HostResult<()> {
+    let host: Arc<dyn Host> = laravel::resolve::<dyn Host>()
+        .await
+        .map_err(crate::database_error)?
+        .into();
+    check_startable(&*host, task).await?;
+    queue_start(task.id).await?;
+    let id = task.id;
+    laravel::db::after_commit(move || async move {
+        // Counted before the spawn, so a settle that follows the commit always sees the start.
+        let spawned = Spawned::enter(&starts().await);
+        laravel::task::spawn(async move {
+            let _spawned = spawned;
+            resume_task(host, id, Claim::Wait).await;
+        });
+        Ok(())
+    })
+    .await
+    .map_err(crate::database_error)
+}
+
+/// Refuses a task no wait can start (see [`enter_todo`]); an offline runner node is no refusal.
+async fn check_startable(host: &dyn Host, task: &Row) -> HostResult<()> {
+    if let Target::Mac(runner) = target(host, task).await? {
+        match runner::admit(host, &runner, task.project_id).await {
+            Err(refusal) if refusal.code == runner::NODE_UNAVAILABLE => {}
+            admitted => admitted?,
+        }
+    }
+    Ok(())
+}
+
+/// Reserves the task's Instance name, unless it has one, and records its requested start.
+async fn queue_start(id: i64) -> HostResult<()> {
+    if store::task_instance(id).await?.is_none() {
+        store::reserve_instance(id, &instance_name(id)).await?;
+    }
+    Ok(store::request_start(id, Utc::now()).await?)
+}
+
+fn instance_name(id: i64) -> String {
+    format!("task-{id}-{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Waits until every queued start spawned so far has begun its `tasks.provision` Operation or found nothing to start.
+pub(crate) async fn starts_settled() {
+    let starts = starts().await;
+    // The sender lives in the state this call holds, so the channel never closes.
+    let _ = starts
+        .spawned
+        .subscribe()
+        .wait_for(|spawned| *spawned == 0)
+        .await;
+}
+
+/// The Gateway's start: queues every top-level `todo` task whose start is not queued, oldest ready first, so a task
+/// that entered `todo` just before a restart still starts. The resume that follows starts it. A task no wait can start
+/// (a legacy one whose runner node is gone) is flagged `start_failed` instead, and its unused reservation goes.
+pub(crate) async fn queue_unqueued(host: &dyn Host) -> HostResult<()> {
+    tasks::transaction(async {
+        for task in store::unqueued_todo().await? {
+            let Some(row) = store::get(task).await? else {
+                continue;
+            };
+            match check_startable(host, &row).await {
+                Ok(()) => queue_start(task).await?,
+                Err(refusal) if refusal.status < 500 => {
+                    if let Some(binding) = store::task_instance(task).await? {
+                        release_refused(host, task, row.project_id, &binding.name).await?;
+                    }
+                    store::flag(
+                        task,
+                        AttentionReason::StartFailed,
+                        Some(&refusal.message),
+                        Utc::now(),
+                    )
+                    .await?;
+                    tasks::publish(tasks::UPDATED, task).await?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// The task's target before it has an Instance.
 pub(crate) async fn target(host: &dyn Host, task: &Row) -> HostResult<Target> {
     let interactive = task.mode.is_interactive();
@@ -399,17 +492,18 @@ pub(crate) async fn turn(
 pub(crate) async fn finish_interactive(
     host: Arc<dyn Host>,
     id: i64,
+    input: workflow::InteractiveFinishInput,
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = group(id).await?;
-    workflow::check_interactive_finish(&task).await?;
+    workflow::check_interactive_finish(&*host, &task, &input).await?;
     let worker = Arc::clone(&host);
     host.start_operation_with_output(
         FINISH,
         lock,
-        Box::pin(
-            async move { OperationOutput::new(workflow::interactive_finish(&worker, id).await?) },
-        ),
+        Box::pin(async move {
+            OperationOutput::new(workflow::interactive_finish(&worker, id, input).await?)
+        }),
     )
     .await
 }
@@ -424,46 +518,94 @@ pub(crate) enum Claim {
     Try,
 }
 
-/// Tasks with a resume worker, and whether a signal came after the worker last read its task.
-static RESUMING: LazyLock<Mutex<HashMap<i64, bool>>> = LazyLock::new(Mutex::default);
+/// The application's resume workers, and its queued starts that have not begun.
+pub(crate) struct Starts {
+    /// Tasks with a resume worker, and whether a signal came after the worker last read its task.
+    workers: Mutex<HashMap<i64, bool>>,
+    /// Queued starts spawned after their commit whose resume has not yet begun its Operation.
+    spawned: tokio::sync::watch::Sender<usize>,
+}
 
-fn resuming() -> std::sync::MutexGuard<'static, HashMap<i64, bool>> {
-    RESUMING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+impl Default for Starts {
+    fn default() -> Self {
+        Self {
+            workers: Mutex::default(),
+            spawned: tokio::sync::watch::Sender::new(0),
+        }
+    }
+}
+
+impl Starts {
+    fn workers(&self) -> std::sync::MutexGuard<'_, HashMap<i64, bool>> {
+        self.workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+static FALLBACK_STARTS: LazyLock<Arc<Starts>> = LazyLock::new(Arc::default);
+
+async fn starts() -> Arc<Starts> {
+    laravel::resolve::<Starts>()
+        .await
+        .map_or_else(|_| Arc::clone(&FALLBACK_STARTS), Into::into)
+}
+
+/// A spawned start counted until its resume has begun, even when its future drops first.
+struct Spawned(Arc<Starts>);
+
+impl Spawned {
+    fn enter(starts: &Arc<Starts>) -> Self {
+        starts.spawned.send_modify(|spawned| *spawned += 1);
+        Self(Arc::clone(starts))
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        self.0.spawned.send_modify(|spawned| *spawned -= 1);
+    }
 }
 
 /// The one resume worker of a task. Dropping it, even mid-await, lets the next signal start a new worker.
-struct Worker(i64);
+struct Worker {
+    starts: Arc<Starts>,
+    task: i64,
+}
 
 impl Worker {
     /// Claims the task's worker, or tells the running worker to read the task again once more.
-    fn claim(task: i64) -> Option<Self> {
-        let mut workers = resuming();
+    fn claim(starts: Arc<Starts>, task: i64) -> Option<Self> {
+        let mut workers = starts.workers();
         if let Some(again) = workers.get_mut(&task) {
             *again = true;
             return None;
         }
         workers.insert(task, false);
-        Some(Self(task))
+        drop(workers);
+        Some(Self { starts, task })
     }
 
     /// Marks the task as read: a signal from here on needs another round.
     fn reading(&self) {
-        if let Some(again) = resuming().get_mut(&self.0) {
+        if let Some(again) = self.starts.workers().get_mut(&self.task) {
             *again = false;
         }
     }
 
     /// Whether a signal came after the last read.
     fn again(&self) -> bool {
-        resuming().get(&self.0).copied().unwrap_or(false)
+        self.starts
+            .workers()
+            .get(&self.task)
+            .copied()
+            .unwrap_or(false)
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        resuming().remove(&self.0);
+        self.starts.workers().remove(&self.task);
     }
 }
 
@@ -474,16 +616,16 @@ pub(crate) async fn resume_waiting(
     project: Option<i64>,
     claim: Claim,
 ) -> HostResult<()> {
-    let resumes = store::requested_starts(project)
-        .await?
-        .into_iter()
-        .map(|id| resume_task(Arc::clone(host), id, claim));
-    futures::future::join_all(resumes).await;
+    // One at a time, oldest ready first: each resume waits only for core's admission decision, so an older start
+    // takes a free slot before a newer one asks.
+    for id in store::requested_starts(project).await? {
+        resume_task(Arc::clone(host), id, claim).await;
+    }
     Ok(())
 }
 
 async fn resume_task(host: Arc<dyn Host>, id: i64, claim: Claim) {
-    let Some(worker) = Worker::claim(id) else {
+    let Some(worker) = Worker::claim(starts().await, id) else {
         return;
     };
     loop {
@@ -502,7 +644,7 @@ async fn resume_task(host: Arc<dyn Host>, id: i64, claim: Claim) {
 }
 
 async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResult<()> {
-    let id = worker.0;
+    let id = worker.task;
     let lock = match claim {
         Claim::Wait => host.lock(SLUG, &id.to_string()).await?,
         Claim::Try => {
@@ -525,7 +667,10 @@ async fn resume(host: Arc<dyn Host>, worker: &Worker, claim: Claim) -> HostResul
     if !requested || tasks::status_of(&task)? != TaskStatus::Todo {
         return Ok(());
     }
-    start_resumed(&host, lock, id, Trigger::Resumed, None).await
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    start_resumed(&host, lock, id, Trigger::Resumed, Some(tx)).await?;
+    let _ = rx.await;
+    Ok(())
 }
 
 /// Starts the provisioning attempt of a resumed or queued start, holding the task's lock until it ends. It is the same
@@ -741,7 +886,7 @@ async fn provision(
         let binding = if let Some(binding) = binding {
             binding
         } else {
-            let name = format!("task-{id}-{}", uuid::Uuid::new_v4().simple());
+            let name = instance_name(id);
             store::reserve_instance(id, &name).await?;
             store::TaskInstance {
                 name,
@@ -795,13 +940,16 @@ async fn provision(
     {
         return Ok(Provisioned::Waiting(waiting));
     }
-    // Preserve strict FIFO order when other Linux task starts are already queued: enqueue behind
-    // existing waiters and wake the single drain worker immediately. The drain pass tries older
+    // Preserve strict FIFO order when other Linux task starts are already queued: a requested or
+    // resumed start (such as one a task entering `todo` queued) enqueues behind existing waiters
+    // and wakes the single drain worker immediately. The drain pass tries older
     // waiters first and, if they belong to full Projects, admits this start in the same pass
     // without cross-project head-of-line blocking.
     if runner.is_none()
-        && trigger == Trigger::Requested
+        && trigger != Trigger::LinuxDrain
         && store::has_other_linux_queued_starts(id).await?
+        // A copy a cut-off start already made holds its slot: the clone below replays it instead of queueing.
+        && !holds_slot(&**host, project, &name).await?
     {
         let stored = start.stored_text();
         let message = binding
@@ -901,8 +1049,11 @@ async fn provision(
             }));
         }
         Err(refusal) => {
-            if let Some(runner) = &runner {
-                release_refused(host, id, project, &name, &runner.node).await?;
+            if let Some(runner) = &runner
+                && release_refused(&**host, id, project, &name).await?
+            {
+                // The reservation held the slot: the host's queue can use it now.
+                queue::wake(host, &runner.node).await;
             }
             return Err(refusal);
         }
@@ -939,6 +1090,17 @@ async fn provision(
     .await?;
     crate::relay::changed(&**host).await;
     Ok(Provisioned::Instance(instance))
+}
+
+/// Whether the task's restricted copy exists, awake and `creating` or `active`, so it holds a Linux task slot.
+async fn holds_slot(host: &dyn Host, project: i64, name: &str) -> HostResult<bool> {
+    let Some(id) = host.restricted_instance(project, name).await? else {
+        return Ok(false);
+    };
+    Ok(host
+        .instance(id)
+        .await?
+        .is_some_and(|i| matches!(i.status.as_str(), "creating" | "active") && i.power == "awake"))
 }
 
 /// The private preview of an interactive Linux task's copy: only once the copy is active and its own private Route
@@ -1072,16 +1234,10 @@ async fn clone_failed(
 
 /// A macOS runner start that core refused at once (an unknown, offline or non-macOS node, no free Conn port, an invalid
 /// template) made no Instance, so its reserved name goes with the request and the task is configurable again. A name
-/// whose Instance an earlier attempt made stays for the retry or the cancel.
-async fn release_refused(
-    host: &Arc<dyn Host>,
-    id: i64,
-    project: i64,
-    name: &str,
-    node: &str,
-) -> HostResult<()> {
+/// whose Instance an earlier attempt made stays for the retry or the cancel. Answers whether no Instance exists.
+async fn release_refused(host: &dyn Host, id: i64, project: i64, name: &str) -> HostResult<bool> {
     if host.restricted_instance(project, name).await?.is_some() {
-        return Ok(());
+        return Ok(false);
     }
     tasks::transaction(async {
         if store::release_reservation(id).await? {
@@ -1090,9 +1246,7 @@ async fn release_refused(
         Ok(())
     })
     .await?;
-    // The reservation held the slot: the host's queue can use it now.
-    queue::wake(host, node).await;
-    Ok(())
+    Ok(true)
 }
 
 /// A start that went through clears an earlier resumed start's failure.

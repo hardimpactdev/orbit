@@ -1161,6 +1161,7 @@ async fn a_rolled_back_transfer_records_the_woken_source_awake(app: Application)
             address: "10.253.0.20".into(),
             conn_from: None,
             conn_to: None,
+            production: None,
         };
         let op = operations::record("a", TRANSFER, plan.input())
             .await
@@ -1434,6 +1435,7 @@ async fn transfer_import_failure_after_start_destroys_destination_before_waking_
         address: "10.253.0.20".into(),
         conn_from: None,
         conn_to: None,
+        production: None,
     };
     let op_export = operations::record("a", TRANSFER, export_plan.input())
         .await
@@ -1461,6 +1463,7 @@ async fn transfer_import_failure_after_start_destroys_destination_before_waking_
         address: "10.253.0.20".into(),
         conn_from: None,
         conn_to: None,
+        production: None,
     };
     let op_import = operations::record("a", TRANSFER, import_plan.input())
         .await
@@ -1546,6 +1549,7 @@ async fn transfer_rollback_releases_destination_conn_port_even_when_source_resto
         address: "10.253.0.20".into(),
         conn_from: Some(3800),
         conn_to: Some(3802),
+        production: None,
     };
     let op = operations::record("a", TRANSFER, plan.input())
         .await
@@ -2397,4 +2401,506 @@ async fn a_restart_during_a_task_sleep_resumes_it_and_keeps_the_instance_held(ap
     // The plain sleep was not resumed.
     let plain = db::get_operation(plain.id).await.unwrap().unwrap();
     assert_eq!(plain.status, db::Status::Failed);
+}
+
+/// An app-prod node with an active role, online when `online`, with the fake agent's seal key.
+async fn prod_node(name: &str, host: &str, online: bool, agent: &Agent) {
+    let now = Utc::now();
+    db::insert_node(name, host, &["app-prod".into()], now)
+        .await
+        .unwrap();
+    db::set_role(name, "app-prod", "active", now).await.unwrap();
+    db::record_seal_key(name, &agent.seal_key(name))
+        .await
+        .unwrap();
+    if online {
+        crate::presence::test_seen(name, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+}
+
+const LIVE: &str = "1111111111111111111111111111111111111111";
+const OLD: &str = "0000000000000000000000000000000000000000";
+
+fn artifact() -> String {
+    format!("sha256:{}", "c".repeat(64))
+}
+
+/// A single-node production Instance of Project `slug` on `node` with a live and an old release, its recorded artifact
+/// and an active public Route.
+async fn production_on(node: &str, slug: &str) -> i64 {
+    let now = Utc::now();
+    let id = instance_on(node, slug, "laravel-app", "active").await;
+    idb::set_production(id, id, "main", LIVE, now)
+        .await
+        .unwrap();
+    let artifact = artifact();
+    idb::set_release(
+        id,
+        &idb::Release {
+            container: Some("instance-1-111111111111"),
+            address: Some("10.253.0.9"),
+            live: Some(LIVE),
+            old: Some(OLD),
+            artifact: Some(&artifact),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let route = rdb::insert(
+        &rdb::NewRoute {
+            domain: format!("{slug}.example.com"),
+            publication: "public".into(),
+            node: node.into(),
+            instance_id: Some(id),
+            web_root: None,
+            upstream: None,
+        },
+        now,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    rdb::set_status(route, "active", now).await.unwrap();
+    id
+}
+
+fn production_transfer_answer(
+    kind: &str,
+    params: &Value,
+) -> Result<Value, orbit_proto::ActionError> {
+    let transfer = params["transfer"].as_str().unwrap_or_default();
+    match kind {
+        action::INSTANCE_TRANSFER_EXPORT => {
+            Ok(json!({"transfer": transfer, "sha256": "a".repeat(64), "bytes": 4096}))
+        }
+        action::INSTANCE_TRANSFER_IMPORT if transfer.starts_with("fail-import") => Err(
+            orbit_proto::ActionError::coded("deployment.not_ready", "/up answered 500"),
+        ),
+        action::INSTANCE_TRANSFER_IMPORT => Ok(json!({
+            "container": "instance-1-111111111111",
+            "address": "10.253.1.9",
+            "artifact": params["artifact"],
+        })),
+        action::INSTANCE_TRANSFER_RESTORE => Ok(json!({
+            "container": "instance-1-111111111111",
+            "address": params["address"],
+        })),
+        _ => Ok(json!({})),
+    }
+}
+
+fn production_transfer_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(production_transfer_answer);
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// A production Instance transfers only between online app-prod nodes, when it runs on one node, the destination holds
+/// no production Instance of its Project, and its live release is settled.
+#[laravel::test(app = production_transfer_app)]
+async fn production_transfer_admission_refuses_split_conflicts_and_busy_instances(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    prod_node("p1", "10.9.0.11", true, &agent).await;
+    prod_node("p2", "10.9.0.12", true, &agent).await;
+    prod_node("p3", "10.9.0.13", true, &agent).await;
+    prod_node("off", "10.9.0.14", false, &agent).await;
+    dev_node("dev", "10.9.0.15", true).await;
+    let id = production_on("p1", "shop").await;
+    let uri = format!("/api/v1/instances/{id}/transfer");
+    let refuse = async |uri: &str, node: &str, expected: StatusCode, want: &str| {
+        let (got, res) = post(&s, uri, Some(json!({"node": node}))).await;
+        assert_eq!(got, expected, "{node}: {res}");
+        assert_eq!(code(&res), want, "{node}: {res}");
+    };
+    refuse(&uri, "p1", StatusCode::CONFLICT, "instance.same_node").await;
+    refuse(
+        &uri,
+        "dev",
+        StatusCode::CONFLICT,
+        "instance.host_unavailable",
+    )
+    .await;
+    refuse(&uri, "off", StatusCode::CONFLICT, "instance.node_inactive").await;
+    refuse(
+        &uri,
+        "ghost",
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation.failed",
+    )
+    .await;
+
+    // A node holds at most one production Instance of a Project.
+    let project = idb::get(id).await.unwrap().unwrap().project_id;
+    let sibling = idb::insert(
+        &idb::NewInstance {
+            project_id: project,
+            node: "p2".into(),
+            worker_node: None,
+            name: "production-2".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: None,
+            source_instance_id: None,
+            environment: serde_json::Map::from_iter([("APP_KEY".into(), json!("k"))]),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    idb::set_production(sibling.id, sibling.id, "main", LIVE, Utc::now())
+        .await
+        .unwrap();
+    refuse(
+        &uri,
+        "p2",
+        StatusCode::CONFLICT,
+        "instance.production_exists",
+    )
+    .await;
+
+    // A split worker_node production Instance is refused until its transfer is built.
+    idb::set_worker_node(id, Some("p2"), Utc::now())
+        .await
+        .unwrap();
+    refuse(
+        &uri,
+        "p3",
+        StatusCode::CONFLICT,
+        "instance.transfer_split_unsupported",
+    )
+    .await;
+    idb::set_worker_node(id, None, Utc::now()).await.unwrap();
+
+    // No live release, or not active: nothing to move.
+    let bare = production_on("p1", "blog").await;
+    let none = idb::Release {
+        container: None,
+        address: None,
+        live: None,
+        old: None,
+        artifact: None,
+    };
+    idb::set_release(bare, &none, Utc::now()).await.unwrap();
+    refuse(
+        &format!("/api/v1/instances/{bare}/transfer"),
+        "p3",
+        StatusCode::CONFLICT,
+        "instance.lifecycle_conflict",
+    )
+    .await;
+    let failed = production_on("p1", "docs").await;
+    idb::set_status(failed, "failed", Utc::now()).await.unwrap();
+    refuse(
+        &format!("/api/v1/instances/{failed}/transfer"),
+        "p3",
+        StatusCode::CONFLICT,
+        "instance.lifecycle_conflict",
+    )
+    .await;
+
+    // A queued deploy, or a running rollback, holds the Instance.
+    let queued = production_on("p1", "wiki").await;
+    operations::record_queued_deploy(
+        "p1",
+        json!({"instance_id": queued, "commit": "3".repeat(40)}),
+    )
+    .await
+    .unwrap();
+    refuse(
+        &format!("/api/v1/instances/{queued}/transfer"),
+        "p3",
+        StatusCode::CONFLICT,
+        "instance.lifecycle_busy",
+    )
+    .await;
+    let rolling = production_on("p1", "mail").await;
+    operations::record("p1", "instance.rollback", json!({"instance_id": rolling}))
+        .await
+        .unwrap();
+    refuse(
+        &format!("/api/v1/instances/{rolling}/transfer"),
+        "p3",
+        StatusCode::CONFLICT,
+        "instance.lifecycle_busy",
+    )
+    .await;
+
+    // Admitted: the Operation records the live release it moves, and no Conn port.
+    agent.hold_kind(action::INSTANCE_TRANSFER_EXPORT);
+    let (status, res) = post(&s, &uri, Some(json!({"node": "p3"}))).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    let input = &res["data"]["input"];
+    assert_eq!(res["data"]["kind"], "instance.transfer");
+    assert_eq!(res["data"]["node"], "p1");
+    assert_eq!(input["flavor"], "production");
+    assert_eq!(input["destination"], "p3");
+    assert_eq!(input["container"], "instance-1-111111111111");
+    assert_eq!(input["address"], "10.253.0.9");
+    assert_eq!(input["commit"], LIVE);
+    assert_eq!(input["artifact"], artifact());
+    assert_eq!(input["conn_to"], Value::Null);
+    agent.wait_for_held_receipt().await;
+    let (status, busy) = post(&s, &uri, Some(json!({"node": "p3"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{busy}");
+    assert_eq!(code(&busy), "instance.lifecycle_busy");
+    s.bus.release_held();
+    super::tests::settle(&s, &res["data"]).await;
+}
+
+/// A single-node production transfer drains and exports the live release on the source, imports it with the
+/// destination's `.env`, Routes, Processes and Schedules, cuts the records over with no `old`, publishes the Routes on
+/// the destination before withdrawing them on the source, then removes the source's release state.
+#[laravel::test(app = production_transfer_app)]
+async fn a_production_transfer_moves_the_live_release_routes_and_work(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    prod_node("p1", "10.9.0.11", true, &agent).await;
+    prod_node("p2", "10.9.0.12", true, &agent).await;
+    let id = production_on("p1", "shop").await;
+    let mut env = idb::get(id).await.unwrap().unwrap().environment;
+    env.insert("APP_SECRET".into(), json!("prod-transfer-secret"));
+    idb::set_environment(id, &env, Utc::now()).await.unwrap();
+    db::processes::insert_process(
+        &db::processes::NewProcess {
+            node: "p1".into(),
+            instance_id: Some(id),
+            project_process_id: None,
+            name: "queue".into(),
+            runtime: "systemd".into(),
+            spec: json!({"command": ["php", "artisan", "queue:work"]})
+                .as_object()
+                .unwrap()
+                .clone(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let now = Utc::now();
+    db::schedules::save(&db::schedules::Schedule {
+        id: uuid::Uuid::new_v4().to_string(),
+        instance_id: Some(id),
+        node: None,
+        working_directory: None,
+        user: None,
+        project_schedule_id: None,
+        name: "scheduler".into(),
+        calendar: "minutely".into(),
+        command: "php artisan schedule:run".into(),
+        timeout_seconds: 60,
+        desired_timer_state: db::schedules::desired::ENABLED.into(),
+        status: db::schedules::status::ACTIVE.into(),
+        failed_step: None,
+        error_code: None,
+        last_run: db::schedules::LastRun::default(),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "p2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    super::tests::settle(&s, &res["data"]).await;
+    let op = db::get_operation(res["data"]["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+    let result = op.result.unwrap();
+    assert_eq!(result["flavor"], "production");
+    assert_eq!(result["live"], LIVE);
+
+    let runs = agent.runs();
+    let order: Vec<(String, String)> = runs
+        .iter()
+        .filter(|r| r.order.starts_with(&op.id.to_string()))
+        .map(|r| (r.node.clone(), r.kind.clone()))
+        .collect();
+    let at = |node: &str, kind: &str| {
+        order
+            .iter()
+            .position(|(n, k)| n == node && k == kind)
+            .unwrap_or_else(|| panic!("{node} {kind}: {order:?}"))
+    };
+    let export = at("p1", action::INSTANCE_TRANSFER_EXPORT);
+    let import = at("p2", action::INSTANCE_TRANSFER_IMPORT);
+    let publish = at("p2", action::ROUTE_CADDY_CONVERGE);
+    let withdraw = at("p1", action::ROUTE_CADDY_CONVERGE);
+    let destroy = at("p1", action::INSTANCE_DESTROY);
+    assert!(export < import && import < publish && publish < withdraw && withdraw < destroy);
+    // The import checks readiness and starts the work itself: no environment order, no wake, no restore.
+    for kind in [
+        action::INSTANCE_CONNECTION_ENVIRONMENT,
+        action::INSTANCE_WAKE,
+        action::INSTANCE_TRANSFER_RESTORE,
+    ] {
+        assert!(order.iter().all(|(_, k)| k != kind), "{kind}: {order:?}");
+    }
+    assert!(
+        order
+            .iter()
+            .all(|(n, k)| !(n == "p2" && k == action::INSTANCE_DESTROY)),
+        "{order:?}"
+    );
+    let params = |i: usize| {
+        &runs
+            .iter()
+            .filter(|r| r.order.starts_with(&op.id.to_string()))
+            .nth(i)
+            .unwrap()
+            .params
+    };
+    assert_eq!(params(export)["flavor"], "production");
+    assert_eq!(params(destroy)["flavor"], "production");
+    let import = params(import);
+    assert_eq!(import["flavor"], "production");
+    assert_eq!(import["commit"], LIVE);
+    assert_eq!(import["artifact"], artifact());
+    assert_eq!(import["health_path"], "/up");
+    assert_eq!(import["application"], "/srv/workspace");
+    assert_eq!(
+        import["web"],
+        json!({"root": "/srv/workspace/public", "application": "/srv/workspace"})
+    );
+    assert_eq!(
+        import["routes"],
+        json!([{"domain": "shop.example.com", "publication": "public"}])
+    );
+    assert!(
+        import["environment"]
+            .as_str()
+            .unwrap()
+            .contains("APP_SECRET=prod-transfer-secret"),
+        "{import}"
+    );
+    assert_eq!(import["processes"].as_array().unwrap().len(), 1, "{import}");
+    assert_eq!(import["schedules"][0]["calendar"], "minutely", "{import}");
+    assert_eq!(import["schedules"][0]["desired"], "enabled", "{import}");
+    assert!(import.get("conn").is_none());
+
+    // The records moved: only the live release, no old until the next deploy.
+    let moved = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(moved.node, "p2");
+    assert_eq!(moved.container.as_deref(), Some("instance-1-111111111111"));
+    assert_eq!(moved.address.as_deref(), Some("10.253.1.9"));
+    assert_eq!(moved.release_live.as_deref(), Some(LIVE));
+    assert_eq!(moved.release_old, None);
+    assert_eq!(moved.release_artifact, Some(artifact()));
+    assert!(
+        rdb::for_instance(id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.node == "p2")
+    );
+    let processes =
+        db::processes::list_processes(&db::processes::Owner::Instance(id), None, usize::MAX >> 1)
+            .await
+            .unwrap();
+    assert!(processes.iter().all(|p| p.node == "p2"), "{processes:?}");
+    crate::api::tests::assert_operations_hold_none_of(&["prod-transfer-secret"]).await;
+}
+
+/// A production transfer whose destination import fails removes what the destination made and starts the source's
+/// live release again at its recorded address, with its routes: the Instance and its retained `old` stay on the source.
+#[laravel::test(app = production_transfer_app)]
+async fn a_failed_production_transfer_restores_the_source_release(app: Application) {
+    use crate::operations::transfer::{Plan, Production, TRANSFER, transfer};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    prod_node("p1", "10.9.0.11", true, &agent).await;
+    prod_node("p2", "10.9.0.12", true, &agent).await;
+    let id = production_on("p1", "shop").await;
+    let name = "fail-import-0001";
+    let plan = Plan {
+        instance_id: id,
+        source: "p1".into(),
+        destination: "p2".into(),
+        transfer: name.into(),
+        container: "instance-1-111111111111".into(),
+        address: "10.253.0.9".into(),
+        conn_from: None,
+        conn_to: None,
+        production: Some(Production {
+            commit: LIVE.into(),
+            artifact: artifact(),
+        }),
+    };
+    let op = operations::record("p1", TRANSFER, plan.input())
+        .await
+        .unwrap();
+    operations::run(&s, op.clone(), move |st| transfer(st, plan));
+    super::tests::settle(&s, &json!({"id": op.id.to_string()})).await;
+    let done = db::get_operation(op.id).await.unwrap().unwrap();
+    assert_eq!(done.status, db::Status::Failed);
+    assert_eq!(done.error_code.as_deref(), Some("deployment.not_ready"));
+
+    let ran: Vec<(String, String, Value)> = agent
+        .runs()
+        .into_iter()
+        .filter(|r| r.order.starts_with(&op.id.to_string()))
+        .map(|r| (r.node, r.kind, r.params))
+        .collect();
+    let kinds: Vec<(&str, &str)> = ran
+        .iter()
+        .map(|(n, k, _)| (n.as_str(), k.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("p1", action::INSTANCE_TRANSFER_EXPORT),
+            ("p2", action::INSTANCE_TRANSFER_IMPORT),
+            ("p2", action::INSTANCE_DESTROY),
+            ("p1", action::INSTANCE_TRANSFER_RESTORE),
+        ],
+        "{kinds:?}"
+    );
+    assert_eq!(ran[2].2["flavor"], "production");
+    let restore = &ran[3].2;
+    assert_eq!(restore["flavor"], "production");
+    assert_eq!(restore["transfer"], name);
+    assert_eq!(restore["address"], "10.253.0.9");
+    assert_eq!(restore["health_path"], "/up");
+    assert_eq!(restore["application"], "/srv/workspace");
+    assert_eq!(
+        restore["routes"],
+        json!([{"domain": "shop.example.com", "publication": "public"}])
+    );
+    // The export leaves both nodes' buckets.
+    let p = &s.subject_prefix;
+    let moves = agent.object_moves();
+    for gone in [
+        format!("{p}-in-p2 -> deleted: {name}"),
+        format!("{p}-out-p1 -> deleted: {name}"),
+    ] {
+        assert!(moves.contains(&gone), "{moves:?}");
+    }
+    let kept = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(kept.node, "p1");
+    assert_eq!(kept.container.as_deref(), Some("instance-1-111111111111"));
+    assert_eq!(kept.address.as_deref(), Some("10.253.0.9"));
+    assert_eq!(kept.release_live.as_deref(), Some(LIVE));
+    assert_eq!(kept.release_old.as_deref(), Some(OLD));
+    assert!(
+        rdb::for_instance(id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.node == "p1")
+    );
 }

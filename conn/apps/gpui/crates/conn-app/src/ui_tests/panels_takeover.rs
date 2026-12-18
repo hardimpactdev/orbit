@@ -401,12 +401,8 @@ fn tasks_and_pull_request_tabs_show_working_route_controls_for_a_registration(
     };
     let switcher = |cx: &mut TestAppContext| cx.read(|cx| app.read(cx).route_switcher_for_test(cx));
 
-    // A packaged panel loads its files: no route controls on any of the three tabs.
-    for tab in [
-        RightPanelTab::Tasks,
-        RightPanelTab::PullRequest,
-        RightPanelTab::PullRequests,
-    ] {
+    // A packaged panel loads its files: no route controls on either tab.
+    for tab in [RightPanelTab::Tasks, RightPanelTab::PullRequests] {
         select(cx, &app, tab.clone());
         render_frames(cx, window);
         assert_eq!(switcher(cx), None, "{tab:?}: packaged");
@@ -416,7 +412,6 @@ fn tasks_and_pull_request_tabs_show_working_route_controls_for_a_registration(
     apply_profile(cx, &app, window, version, rows(None, None));
     for (tab, id, url) in [
         (RightPanelTab::Tasks, TASKS_ADDON_ID, TASKS_URL),
-        (RightPanelTab::PullRequest, PULL_REQUEST_ADDON_ID, PR_URL),
         (RightPanelTab::PullRequests, PULL_REQUEST_ADDON_ID, PR_URL),
     ] {
         select(cx, &app, tab.clone());
@@ -537,10 +532,10 @@ fn entry_routes_reach_the_registered_tasks_and_pull_request_panels(cx: &mut Test
         );
     });
 
-    // A linked pull request opens in the detail tab; the inbox in its own tab.
+    // Both linked pull request and inbox open inside the unified PullRequests tab.
     let right_panel = cx.read(|cx| app.read(cx).right_panel_for_test().clone());
     for (inbox, tab, tool) in [
-        (false, RightPanelTab::PullRequest, "open_pull_request"),
+        (false, RightPanelTab::PullRequests, "open_pull_request"),
         (true, RightPanelTab::PullRequests, "open_inbox"),
     ] {
         cx.update(|cx| {

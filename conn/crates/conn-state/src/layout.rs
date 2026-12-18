@@ -26,8 +26,7 @@ pub enum RightPanelTab {
     Database,
     Mcp,
     Tasks,
-    PullRequest,
-    /// Environment-wide pull requests opened from the project rail.
+    /// Unified Orbit Hub-backed pull requests surface (inbox overview + detail view).
     PullRequests,
     LinkedItems,
     Device,
@@ -64,7 +63,6 @@ impl RightPanelTab {
             Self::Database => Cow::Borrowed("database"),
             Self::Mcp => Cow::Borrowed("mcp"),
             Self::Tasks => Cow::Borrowed("tasks"),
-            Self::PullRequest => Cow::Borrowed("pull-request"),
             Self::PullRequests => Cow::Borrowed("pull-requests"),
             Self::LinkedItems => Cow::Borrowed("linked-items"),
             Self::Device => Cow::Borrowed("device"),
@@ -85,8 +83,8 @@ impl RightPanelTab {
             "database" => Some(Self::Database),
             "mcp" => Some(Self::Mcp),
             "tasks" => Some(Self::Tasks),
-            "pull-request" => Some(Self::PullRequest),
-            "pull-requests" => Some(Self::PullRequests),
+            // Legacy `"pull-request"` sessions and tabs migrate directly into the unified tab.
+            "pull-request" | "pull-requests" => Some(Self::PullRequests),
             "linked-items" => Some(Self::LinkedItems),
             "device" => Some(Self::Device),
             "file" => Some(Self::File),
@@ -176,7 +174,7 @@ impl RightPanelTab {
         Self::Terminal,
         Self::Files,
         Self::Diff,
-        Self::PullRequest,
+        Self::PullRequests,
         Self::LinkedItems,
         Self::Device,
     ];
@@ -193,10 +191,10 @@ impl RightPanelTab {
             Self::Terminal => "T",
             Self::Files => "F",
             Self::Diff => "D",
-            Self::PullRequest => "P",
+            Self::PullRequests => "P",
             Self::LinkedItems => "L",
             Self::Device => "M",
-            Self::PullRequests | Self::File | Self::Addon(_) => "",
+            Self::File | Self::Addon(_) => "",
         }
     }
 
@@ -413,7 +411,6 @@ mod surface_tests {
             (RightPanelTab::Database, "\"database\""),
             (RightPanelTab::Mcp, "\"mcp\""),
             (RightPanelTab::Tasks, "\"tasks\""),
-            (RightPanelTab::PullRequest, "\"pull-request\""),
             (RightPanelTab::PullRequests, "\"pull-requests\""),
             (RightPanelTab::LinkedItems, "\"linked-items\""),
             (RightPanelTab::Device, "\"device\""),
@@ -430,6 +427,14 @@ mod surface_tests {
                 serde_json::from_str(expected_json).expect("deserialize tab");
             assert_eq!(decoded, tab, "deserialize {expected_json}");
         }
+        // Legacy persisted `"pull-request"` migrates cleanly into `PullRequests`.
+        let legacy_pr: RightPanelTab =
+            serde_json::from_str("\"pull-request\"").expect("deserialize legacy pull-request");
+        assert_eq!(legacy_pr, RightPanelTab::PullRequests);
+        assert_eq!(
+            RightPanelTab::from_menu_shortcut("p"),
+            Some(RightPanelTab::PullRequests)
+        );
         assert!(
             serde_json::from_str::<RightPanelTab>("\"addon:\"").is_err(),
             "empty addon id must fail deserialization"

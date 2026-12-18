@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Conformance check: what the claude CLI receives from the T3 server's ClaudeAdapterV2 and from
+# Conformance check: what the claude CLI receives from the T3 server's Claude adapter and from
 # the Conn Server's Claude provider, for the same inputs. No model is called. See README.md.
 #
 #   ./run.sh [scenario...]
@@ -11,8 +11,11 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 crate="$(cd "$here/../.." && pwd)"
 workspace_root="$(cd "$crate/../.." && pwd)"
-repo="$(node "$here/../../../../tools/t3.mjs")"
+tools="$(cd "$here/../../../../tools" && pwd)"
+repo="$(node "$tools/t3.mjs")"
 adapters="$repo/apps/server/src/orchestration-v2/Adapters"
+# ClaudeAdapter.ts, or ClaudeAdapterV2.ts before upstream #55591; exit 2 when neither or both.
+adapter_module="$(node "$tools/t3.mjs" --adapter ClaudeAdapter.ts)" || exit 2
 # The copy's name carries this run's PID, so runs side by side on one checkout do not collide.
 name="claudeConformance.$$.tmp.test.ts"
 copy="$adapters/$name"
@@ -127,12 +130,13 @@ if [ "${CONFORMANCE_SKIP_RUST:-}" != "1" ]; then
 fi
 
 if [ "${CONFORMANCE_SKIP_T3:-}" != "1" ]; then
-  echo "== T3 server (ClaudeAdapterV2)"
+  echo "== T3 server (${adapter_module##*/})"
   trap 'rm -f "$copy"' EXIT
   # T3's code reaches no outside service: the guard is the file's first import.
   {
-    printf 'import "%s";\n' "$(cd "$here/../../../.." && pwd)/tools/no-outside-fetch.mjs"
-    cat "$here/claudeConformance.test.ts"
+    printf 'import "%s";\n' "$tools/no-outside-fetch.mjs"
+    sed -e "s|__T3_CLAUDE_ADAPTER__|./${adapter_module##*/}|" -e "s|__T3_EXPORTS__|$tools/t3-exports.mjs|" \
+      "$here/claudeConformance.test.ts"
   } >"$copy"
   set +e
   (

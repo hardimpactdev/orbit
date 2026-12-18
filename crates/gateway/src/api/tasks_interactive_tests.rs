@@ -38,7 +38,7 @@ use super::runner::{
 };
 use super::{
     READY, T, code, command, create, last_check, lifecycle_done, ready, reserved, settle_check,
-    show, tool,
+    show, tool, update,
 };
 use crate::api::tests::{GatewayRequests as _, TestState, call};
 use crate::bus::{Bus, fake::Agent};
@@ -331,9 +331,7 @@ async fn interactive_todo(s: &TestState, project: i64, extra: Value) -> Value {
     body.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    let (status, body) = create(s, body).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    body["data"].clone()
+    super::create_unqueued(s, body).await
 }
 
 /// Interactive tasks opt in explicitly, refuse without a macOS runner (no silent Linux fallback), refuse an offline
@@ -512,14 +510,15 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
             "missing task-finish tool"
         );
 
-        // 2. Create interactive task via MCP `task-create`.
+        // 2. Create interactive task via MCP `task-create`, in backlog, and move it to todo without its automatic
+        // start: this fixture binds its copy itself.
         let (created_task, is_err) = tool(
             &s,
             "task-create",
             json!({
                 "project_id": project,
                 "title": "Polish macOS sidebar",
-                "status": "todo",
+                "status": "backlog",
                 "mode": "interactive",
                 "runner": runner(MAC, TEMPLATE),
                 "brief": READY,
@@ -531,6 +530,12 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         let task_id = created_task["data"]["id"].as_i64().unwrap();
         assert_eq!(created_task["data"]["mode"], "interactive");
         assert_eq!(created_task["data"]["interactive"]["phase"], "pending");
+        db::sql("UPDATE tasks SET status = 'todo' WHERE id = ?1")
+            .unwrap()
+            .bind(task_id)
+            .statement()
+            .await
+            .unwrap();
 
         // Bind its active disposable macOS VM copy on `nick` (`nick-vm`) and start Turn 1 via MCP `task-start`.
         let instance_id =
@@ -2248,6 +2253,27 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
 async fn interactive_package_task_still_requires_a_macos_runner(app: Application) {
     let s = crate::api::tests::state(&app).await;
     let (_, project) = web_default(&s, "lib", "laravel-package").await;
+    // Entering todo refuses a task that can never start: nothing is created, reserved or sent.
+    let body = json!({
+        "project_id": project, "title": "Package tweak", "status": "todo", "mode": "interactive",
+        "brief": READY, "deliverables": command(),
+    });
+    let (status, refused) = create(&s, body.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(code(&refused), "tasks.macos_runner_required");
+    let mut backlog = body;
+    backlog["status"] = json!("backlog");
+    let (status, created) = create(&s, backlog).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let task = created["data"].clone();
+    let (status, refused) = update(&s, &task["id"], json!({"status": "todo"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(code(&refused), "tasks.macos_runner_required");
+    assert_eq!(show(&s, &task["id"]).await["status"], "backlog");
+    assert_eq!(reserved(&task["id"]).await, None);
+    assert!(creates(&s).is_empty());
+
+    // A task that reached todo another way still refuses task:start for the same reason.
     let task = interactive_todo(&s, project, json!({})).await;
     assert_eq!(
         show(&s, &task["id"]).await["hub"]["available_actions"],
@@ -2904,4 +2930,663 @@ async fn the_gateway_checks_the_coded_refusal_again() {
         assert_attention(&s, task_id, None, "working").await;
     })
     .await;
+}
+
+struct TempGitRepo {
+    path: std::path::PathBuf,
+}
+
+impl TempGitRepo {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("orbit-319-recovery-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        let repo = Self { path };
+        repo.git(&["init", "-q", "-b", "main"]);
+        repo.git(&["config", "user.name", "Orbit Test"]);
+        repo.git(&["config", "user.email", "test@orbit.local"]);
+        repo
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&self.path)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn write_file(&self, rel: &str, content: &str) {
+        std::fs::write(self.path.join(rel), content).unwrap();
+    }
+
+    fn remove_file(&self, rel: &str) {
+        let _ = std::fs::remove_file(self.path.join(rel));
+    }
+}
+
+impl Drop for TempGitRepo {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+struct LocalGitSteps {
+    repo: std::path::PathBuf,
+    commands_run: Arc<AtomicUsize>,
+    command_gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+}
+
+impl orbit_agent::task_check::Steps for LocalGitSteps {
+    fn resolve(&self, _application: &str) -> Result<(String, String), orbit_proto::ActionError> {
+        let canonical = self
+            .repo
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        Ok((canonical.clone(), canonical))
+    }
+
+    fn read(&self) -> Result<orbit_agent::task_check::Checkout, orbit_proto::ActionError> {
+        let out = std::process::Command::new("git")
+            .current_dir(&self.repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "-z",
+                "--untracked-files=all",
+                "--ignore-submodules=none",
+                "--no-renames",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git status failed");
+        let mut checkout = orbit_agent::task_check::Checkout::default();
+        for entry in out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+            let text = String::from_utf8_lossy(entry);
+            if let Some(oid) = text.strip_prefix("# branch.oid ") {
+                if oid != "(initial)" {
+                    checkout.head = Some(oid.to_owned());
+                }
+            } else if let Some(head) = text.strip_prefix("# branch.head ") {
+                if head != "(detached)" {
+                    checkout.branch = Some(head.to_owned());
+                }
+            } else if !text.starts_with("# ") {
+                checkout.changed += 1;
+                if let Some(path) = text.strip_prefix("? ") {
+                    checkout.paths.push(format!("untracked: {path}"));
+                } else {
+                    let path = text.rsplit(' ').next().unwrap_or(&text);
+                    checkout.paths.push(format!("modified: {path}"));
+                }
+            }
+        }
+        Ok(checkout)
+    }
+
+    fn merged(
+        &self,
+        round: &orbit_proto::instance_check::MergeRound,
+        candidate: &orbit_proto::instance_check::Commit,
+    ) -> Result<bool, orbit_proto::ActionError> {
+        for ancestor in [round.head.as_str(), round.base.as_str()] {
+            let status = std::process::Command::new("git")
+                .current_dir(&self.repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["merge-base", "--is-ancestor", ancestor, candidate.as_str()])
+                .status()
+                .unwrap();
+            if !status.success() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn run(
+        &self,
+        _folder: &str,
+        _command: &str,
+    ) -> Result<(i64, Vec<u8>), orbit_proto::ActionError> {
+        self.commands_run.fetch_add(1, Ordering::SeqCst);
+        let (lock, cv) = &*self.command_gate;
+        let mut released = lock.lock().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !*released {
+            let (guard, timeout) = cv
+                .wait_timeout(
+                    released,
+                    deadline.saturating_duration_since(std::time::Instant::now()),
+                )
+                .unwrap();
+            released = guard;
+            assert!(!timeout.timed_out(), "timed out waiting for command_gate");
+        }
+        Ok((0, b"ok\n".to_vec()))
+    }
+}
+
+/// End-to-end Gateway HTTP + MCP + real `orbit_agent::task_check::check` proof for opt-in recovery
+/// of a verified clean commit on the task branch after initial interactive `dispatch_failed`:
+/// - reproduces `dispatch_failed` (`turns=0`, no thread/run/candidate), confirms startup reconcile
+///   does not redispatch and normal Finish refuses `tasks.dispatch_unacknowledged`;
+/// - proves real Git checkout refusals (dirty tracked, untracked, wrong branch, detached HEAD,
+///   stale HEAD, non-ancestor orphan) without running project commands or mutating state;
+/// - proves opt-in recovery with `Idempotency-Key`, replay/conflict, MCP/HTTP retries, ignored
+///   delayed Conn observations, zero synthetic delivery handoffs, and normal `tasks.check` ->
+///   independent Reviewer -> `waiting_for_review` handoff.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interactive_mac_task_recovers_verified_commit_after_initial_dispatch_failed_via_http_and_mcp()
+ {
+    let repo = TempGitRepo::new();
+    repo.write_file("README.md", "base\n");
+    repo.git(&["add", "README.md"]);
+    repo.git(&["commit", "-q", "-m", "initial base"]);
+    let base_sha = repo.git(&["rev-parse", "HEAD"]);
+
+    // Prepare an unrelated orphan commit to verify real ancestry refusal.
+    repo.git(&["checkout", "-q", "--orphan", "unrelated-orphan"]);
+    repo.git(&["rm", "-rf", "-q", "."]);
+    repo.write_file("orphan.txt", "unrelated\n");
+    repo.git(&["add", "orphan.txt"]);
+    repo.git(&["commit", "-q", "-m", "unrelated orphan"]);
+    let orphan_sha = repo.git(&["rev-parse", "HEAD"]);
+    repo.git(&["checkout", "-q", "main"]);
+
+    let conn_state = Arc::new(ConnMcpState::default());
+    let (origin, server) = conn_server(&conn_state).await;
+    let relay = Arc::new(Relay::new(LocalConn(origin), "/srv/workspace").unwrap());
+    let runtime = tokio::runtime::Handle::current();
+
+    let recorded_checks: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let commands_run = Arc::new(AtomicUsize::new(0));
+    let command_gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+
+    let repo_path = repo.path.clone();
+    let checks_agent = Arc::clone(&recorded_checks);
+    let commands_agent = Arc::clone(&commands_run);
+    let gate_agent = Arc::clone(&command_gate);
+
+    let app = crate::app::testing_mcp_with(move |state| {
+        let relay = Arc::clone(&relay);
+        let rt = runtime.clone();
+        let repo_path = repo_path.clone();
+        let checks_agent = Arc::clone(&checks_agent);
+        let commands_agent = Arc::clone(&commands_agent);
+        let gate_agent = Arc::clone(&gate_agent);
+        let agent = Agent::new(move |kind, params| match kind {
+            rpc::kind::TASK_TURN => {
+                let call: TaskTurn = serde_json::from_value(params.clone()).unwrap();
+                let relay = Arc::clone(&relay);
+                let rt = rt.clone();
+                let reply = std::thread::spawn(move || rt.block_on(relay.task_turn(call)))
+                    .join()
+                    .unwrap()
+                    .map_err(orbit_proto::ActionError::from)?;
+                Ok(serde_json::to_value(reply).unwrap())
+            }
+            rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+            action::INSTANCE_CHECK => {
+                let order: orbit_proto::instance_check::Check =
+                    serde_json::from_value(params.clone()).unwrap();
+                checks_agent.lock().unwrap().push(params.clone());
+                let steps = LocalGitSteps {
+                    repo: repo_path.clone(),
+                    commands_run: Arc::clone(&commands_agent),
+                    command_gate: Arc::clone(&gate_agent),
+                };
+                let checked = orbit_agent::task_check::check(&steps, &order)?;
+                Ok(serde_json::to_value(checked).unwrap())
+            }
+            _ => Ok(json!({})),
+        });
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    });
+
+    app.scope(async || {
+        let (s, project) = ready(&app).await;
+        branch_from_main().await;
+        node(&s, MAC, "macos", true).await;
+        let (status, body) = set_project_runner(&s, runner(MAC, TEMPLATE)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        set_task_check(&s, Some("swift test")).await;
+
+        let created = interactive_todo(&s, project, json!({})).await;
+        let task_id = created["id"].as_i64().unwrap();
+        let branch = format!("task-{task_id}-recover");
+        let instance_id = seed_mac_task_instance(project, task_id, &branch).await;
+
+        // Create the verified clean commit on the exact reserved task branch.
+        repo.git(&["checkout", "-q", "-b", &branch, &base_sha]);
+        repo.write_file("fix.txt", "verified operator fix\n");
+        repo.git(&["add", "fix.txt"]);
+        repo.git(&["commit", "-q", "-m", "verified fix"]);
+        let approved_sha = repo.git(&["rev-parse", "HEAD"]);
+
+        // 1. Reproduce initial interactive `dispatch_failed` with zero accepted turns.
+        conn_state
+            .refuse_launches
+            .lock()
+            .unwrap()
+            .push_back(conn_failure(None));
+        start_turn(&app, &s, &created).await;
+        let failed = show(&s, &json!(task_id)).await;
+        assert_eq!(failed["interactive"]["phase"], "dispatch_failed", "{failed}");
+        assert_eq!(failed["interactive"]["turns"], 0);
+        assert!(failed["interactive"]["last_run_id"].is_null());
+        assert!(failed["interactive"]["candidate_commit"].is_null());
+        assert_eq!(failed["interactive"]["agent"]["state"], "failed");
+        assert!(failed["interactive"]["agent"]["thread_id"].is_null());
+        let pending_req = failed["interactive"]["pending_request_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 0);
+
+        // 2. Startup reconciliation must NOT redispatch the failed initial prompt.
+        crate::extensions::reconcile_runtime("tasks").await;
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            show(&s, &json!(task_id)).await["interactive"]["phase"],
+            "dispatch_failed"
+        );
+
+        // 3. MCP tools/list exposes opt-in recovery inputs on `task-finish`.
+        let list_res = s
+            .app
+            .request(Method::POST, "/mcp")
+            .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+            .await;
+        assert_eq!(list_res.status(), StatusCode::OK);
+        let tools_reply: Value = serde_json::from_str(&list_res.text()).unwrap();
+        let finish_tool = tools_reply["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "task-finish")
+            .expect("task-finish MCP tool");
+        assert!(finish_tool["inputSchema"]["properties"]["candidate_commit"].is_object());
+        assert!(finish_tool["inputSchema"]["properties"]["pending_request_id"].is_object());
+
+        // 4. Normal Finish (empty HTTP, `{}` HTTP, MCP without recovery fields) keeps refusing.
+        let (st, body) = call(&s, Method::POST, &format!("{T}/{task_id}/finish"), None).await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(code(&body), "tasks.dispatch_unacknowledged");
+        let (st, body) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task_id}/finish"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(code(&body), "tasks.dispatch_unacknowledged");
+        let (refused, is_err) = tool(&s, "task-finish", json!({"task": task_id})).await;
+        assert!(is_err && refused["error"]["code"] == "tasks.dispatch_unacknowledged", "{refused}");
+
+        // 5. Malformed / unpaired / non-object recovery payloads return 422.
+        for bad in [
+            json!([]),
+            json!({"candidate_commit": approved_sha}),
+            json!({"pending_request_id": pending_req}),
+            json!({"candidate_commit": null, "pending_request_id": pending_req}),
+            json!({"candidate_commit": approved_sha, "pending_request_id": pending_req, "extra": 1}),
+        ] {
+            let (st, body) =
+                call(&s, Method::POST, &format!("{T}/{task_id}/finish"), Some(bad)).await;
+            assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(code(&body), "validation_failed");
+        }
+
+        // 6. Missing `starting_commit` baseline refuses before touching the agent.
+        let recover_body = json!({
+            "candidate_commit": approved_sha,
+            "pending_request_id": pending_req,
+        });
+        let (st, body) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task_id}/finish"),
+            Some(recover_body.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(code(&body), "tasks.instance_unavailable");
+
+        // Record `starting_commit = base_sha` on the task instance.
+        db::sql("UPDATE instances SET starting_commit = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(instance_id)
+            .bind(&base_sha)
+            .statement()
+            .await
+            .unwrap();
+
+        // Wrong pending_request_id & empty candidate (== base_sha) refuse cleanly.
+        let (st, body) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task_id}/finish"),
+            Some(json!({"candidate_commit": approved_sha, "pending_request_id": Uuid::new_v4()})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(code(&body), "tasks.pending_request_mismatch");
+
+        let (st, body) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task_id}/finish"),
+            Some(json!({"candidate_commit": base_sha, "pending_request_id": pending_req})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{body}");
+        assert_eq!(code(&body), "tasks.recovery_empty_candidate");
+
+        // 7. Real Git checkout refusals via real `orbit_agent::task_check::check`.
+        let expect_checkout_refusal = |label: &str, op: orbit_extension::OperationFacts| {
+            assert_eq!(
+                op.status,
+                orbit_extension::OperationStatus::Failed,
+                "{label}: expected failed tasks.finish"
+            );
+            assert_eq!(
+                op.error_code.as_deref(),
+                Some("tasks.recovery_checkout_mismatch"),
+                "{label}: {op:?}"
+            );
+            op.error.unwrap_or_default()
+        };
+
+        // 7a. Dirty tracked file.
+        repo.write_file("fix.txt", "dirty\n");
+        let (st, started) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task_id}/finish"),
+            Some(recover_body.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+        let msg = expect_checkout_refusal(
+            "dirty tracked",
+            lifecycle_done(&app, &started["data"], "tasks.finish").await,
+        );
+        assert!(msg.contains("fix.txt"), "{msg}");
+        repo.git(&["checkout", "-q", "--", "fix.txt"]);
+
+        // 7b. Untracked file.
+        repo.write_file("scratch.txt", "untracked\n");
+        let (st, started) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task_id}/finish"),
+            Some(recover_body.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+        let msg = expect_checkout_refusal(
+            "untracked",
+            lifecycle_done(&app, &started["data"], "tasks.finish").await,
+        );
+        assert!(msg.contains("scratch.txt"), "{msg}");
+        repo.remove_file("scratch.txt");
+
+        // 7c. Wrong branch (`main`).
+        repo.git(&["checkout", "-q", "main"]);
+        let (st, started) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task_id}/finish"),
+            Some(recover_body.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+        let msg = expect_checkout_refusal(
+            "wrong branch",
+            lifecycle_done(&app, &started["data"], "tasks.finish").await,
+        );
+        assert!(msg.contains("expected branch"), "{msg}");
+
+        // 7d. Detached HEAD at `approved_sha`.
+        repo.git(&["checkout", "-q", "--detach", &approved_sha]);
+        let (st, started) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task_id}/finish"),
+            Some(recover_body.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+        let msg = expect_checkout_refusal(
+            "detached HEAD",
+            lifecycle_done(&app, &started["data"], "tasks.finish").await,
+        );
+        assert!(msg.contains("detached"), "{msg}");
+
+        // 7e. Stale HEAD (`base_sha` on reserved branch while asking for `approved_sha`).
+        repo.git(&["checkout", "-q", &branch]);
+        repo.git(&["reset", "-q", "--hard", &base_sha]);
+        let (st, started) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task_id}/finish"),
+            Some(recover_body.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+        let msg = expect_checkout_refusal(
+            "stale HEAD",
+            lifecycle_done(&app, &started["data"], "tasks.finish").await,
+        );
+        assert!(msg.contains("expected HEAD"), "{msg}");
+
+        // 7f. Non-ancestor orphan commit on reserved branch.
+        repo.git(&["reset", "-q", "--hard", &orphan_sha]);
+        let (st, started) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task_id}/finish"),
+            Some(json!({"candidate_commit": orphan_sha, "pending_request_id": pending_req})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{started}");
+        let msg = expect_checkout_refusal(
+            "non-ancestor orphan",
+            lifecycle_done(&app, &started["data"], "tasks.finish").await,
+        );
+        assert!(msg.contains("starting commit") && msg.contains(&base_sha), "{msg}");
+
+        // After every refusal: zero project commands ran, zero handoffs, zero `tasks.check`, zero launches.
+        assert_eq!(commands_run.load(Ordering::SeqCst), 0);
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            show(&s, &json!(task_id)).await["interactive"]["phase"],
+            "dispatch_failed"
+        );
+
+        // 8. Restore clean `approved_sha` on reserved task branch and recover with `Idempotency-Key`.
+        repo.git(&["reset", "-q", "--hard", &approved_sha]);
+        let checks_before = recorded_checks.lock().unwrap().len();
+        let finish_res = s
+            .app
+            .request(Method::POST, format!("{T}/{task_id}/finish"))
+            .header("Idempotency-Key", "recover-319-key-1")
+            .json(recover_body.clone())
+            .await;
+        assert_eq!(finish_res.status(), StatusCode::ACCEPTED);
+        let finish_body: Value = serde_json::from_str(&finish_res.text()).unwrap();
+
+        // Same Idempotency-Key + same body replays identical Operation; different body returns 409 conflict.
+        let replay_res = s
+            .app
+            .request(Method::POST, format!("{T}/{task_id}/finish"))
+            .header("Idempotency-Key", "recover-319-key-1")
+            .json(recover_body.clone())
+            .await;
+        assert_eq!(replay_res.status(), StatusCode::ACCEPTED);
+        let replay_body: Value = serde_json::from_str(&replay_res.text()).unwrap();
+        assert_eq!(finish_body["data"]["id"], replay_body["data"]["id"]);
+
+        let conflict_res = s
+            .app
+            .request(Method::POST, format!("{T}/{task_id}/finish"))
+            .header("Idempotency-Key", "recover-319-key-1")
+            .json(json!({"candidate_commit": orphan_sha, "pending_request_id": pending_req}))
+            .await;
+        assert_eq!(conflict_res.status(), StatusCode::CONFLICT);
+        let conflict_body: Value = serde_json::from_str(&conflict_res.text()).unwrap();
+        assert_eq!(code(&conflict_body), "operation.idempotency_conflict");
+
+        // Wait for `tasks.finish` Operation to succeed (normal `tasks.check` is held on `command_gate`).
+        let finish_op = lifecycle_done(&app, &finish_body["data"], "tasks.finish").await;
+        assert_eq!(finish_op.status, orbit_extension::OperationStatus::Succeeded);
+        let finish_out = db::get_operation(finish_op.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(finish_out["candidate_commit"], approved_sha);
+        assert_eq!(finish_out["already_finishing"], false);
+        let check_op_id = finish_out["check_operation_id"]
+            .as_str()
+            .expect("tasks.check op started")
+            .to_owned();
+
+        // Confirm matching MCP recovery retry & empty HTTP retry both return `already_finishing: true`
+        // with the same `check_operation_id`, while mismatched recovery returns 409 `tasks.already_finishing`.
+        let (mcp_retry, is_err) = tool(
+            &s,
+            "task-finish",
+            json!({
+                "task": task_id,
+                "candidate_commit": approved_sha,
+                "pending_request_id": pending_req,
+            }),
+        )
+        .await;
+        assert!(!is_err, "{mcp_retry}");
+        let mcp_op = lifecycle_done(&app, &mcp_retry["operation"], "tasks.finish").await;
+        assert_eq!(mcp_op.status, orbit_extension::OperationStatus::Succeeded);
+        let mcp_out = db::get_operation(mcp_op.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(mcp_out["already_finishing"], true);
+        assert_eq!(mcp_out["check_operation_id"], check_op_id);
+
+        let (st, bad_replay) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task_id}/finish"),
+            Some(json!({"candidate_commit": orphan_sha, "pending_request_id": pending_req})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CONFLICT, "{bad_replay}");
+        assert_eq!(code(&bad_replay), "tasks.already_finishing");
+
+        // Delayed Conn observation arriving while checking is ignored.
+        finish(
+            instance_id as u64,
+            "ev-delayed-old-thread",
+            "thread-stale",
+            "run:stale:1".into(),
+            delivery_receipt(&orphan_sha),
+        )
+        .await;
+        assert_eq!(
+            show(&s, &json!(task_id)).await["interactive"]["phase"],
+            "finishing"
+        );
+
+        // Release `tasks.check` and wait for it to finish and launch the independent Reviewer.
+        {
+            let (lock, cv) = &*command_gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let check_op = lifecycle_done(
+            &app,
+            &json!({"id": check_op_id, "kind": "tasks.check"}),
+            "tasks.check",
+        )
+        .await;
+        assert_eq!(check_op.status, orbit_extension::OperationStatus::Succeeded);
+
+        // Verify exact `instance.check` calls: recovery verification (`command: None`, baseline `merge_round`)
+        // followed by normal `tasks.check` (`command: Some("swift test")`, `merge_round: None`).
+        let checks = recorded_checks.lock().unwrap().clone();
+        assert_eq!(checks.len(), checks_before + 2, "{checks:?}");
+        let verify_call = &checks[checks_before];
+        assert!(verify_call["command"].is_null(), "{verify_call}");
+        assert_eq!(verify_call["branch"], branch);
+        assert_eq!(verify_call["merge_round"]["head"], base_sha);
+        assert_eq!(verify_call["merge_round"]["base"], base_sha);
+        let check_call = &checks[checks_before + 1];
+        assert_eq!(check_call["command"], "swift test");
+        assert!(check_call["merge_round"].is_null(), "{check_call}");
+        assert_eq!(commands_run.load(Ordering::SeqCst), 1);
+
+        // Zero synthetic delivery handoffs; task moved to `reviewing` with independent Reviewer launched once.
+        let delivery_handoffs: i64 =
+            db::sql("SELECT COUNT(*) FROM task_handoffs WHERE task_id = ?1 AND kind = 'delivery'")
+                .unwrap()
+                .bind(task_id)
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap_or(0);
+        assert_eq!(delivery_handoffs, 0);
+        assert_eq!(conn_state.launches.load(Ordering::SeqCst), 1);
+        let sends = conn_state.sends.lock().unwrap().clone();
+        assert_eq!(sends.len(), 1);
+        let (reviewer_thread, reviewer_run, reviewer_prompt) = sends[0].clone();
+        assert!(
+            reviewer_prompt.contains(&format!("git diff {base_sha} {approved_sha}")),
+            "reviewer prompt missing diff range: {reviewer_prompt}"
+        );
+        let reviewing = show(&s, &json!(task_id)).await;
+        assert_eq!(reviewing["status"], "reviewing");
+        assert_eq!(reviewing["interactive"]["turns"], 0);
+
+        // Reviewer approves -> task moves cleanly to `waiting_for_review` with 1 review handoff.
+        finish(
+            instance_id as u64,
+            "ev-review-approve",
+            &reviewer_thread,
+            reviewer_run,
+            approval_receipt(&approved_sha),
+        )
+        .await;
+        let ready_for_pr = show(&s, &json!(task_id)).await;
+        assert_eq!(ready_for_pr["status"], "waiting_for_review");
+        let review_handoffs: i64 =
+            db::sql("SELECT COUNT(*) FROM task_handoffs WHERE task_id = ?1 AND kind = 'review'")
+                .unwrap()
+                .bind(task_id)
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap_or(0);
+        assert_eq!(review_handoffs, 1);
+    })
+    .await;
+    server.abort();
 }

@@ -3,8 +3,11 @@ import SwiftUI
 
 struct PullRequestRow: Codable, Identifiable, Hashable {
     let projectId, projectTitle, host, repository, title, url, headBranch, baseBranch: String
+    let projectSlug: String?
     let number: Int
     let isDraft: Bool
+    let additions: Int?
+    let deletions: Int?
     struct Actor: Codable, Hashable { let login: String }
     struct LabelValue: Codable, Hashable { let name: String }
     let author: Actor?
@@ -12,6 +15,7 @@ struct PullRequestRow: Codable, Identifiable, Hashable {
     let checksState: String?
     let updatedAt: String?
     var id: String { url }
+    var hubProject: String { projectSlug ?? projectId }
     var ref: [String: Any] {
         ["projectId": projectId, "host": host, "repository": repository, "number": number]
     }
@@ -26,20 +30,14 @@ struct PullRequestRow: Codable, Identifiable, Hashable {
     }
 }
 
-fileprivate struct PullRequestStats: Decodable {
-    struct Stat: Decodable {
-        let projectId, repository: String
-        let number, additions, deletions: Int
+private struct HubPullRequestPage: Decodable {
+    struct SyncStatus: Decodable {
+        let notice: String?
     }
-    let stats: [Stat]
-}
-
-private struct PullRequestPage: Decodable {
-    struct ProjectError: Decodable { let projectTitle, message: String }
     let entries: [PullRequestRow]
-    let errors: [ProjectError]
-    let nextCursors: [String: String]
+    let nextCursor: String?
     let truncated: Bool
+    let sync: SyncStatus?
 }
 
 struct PullRequestsTabView: View {
@@ -72,15 +70,15 @@ struct PullRequestsTabView: View {
                 ForEach(selected) { row in
                     NavigationLink(value: WorkspaceRoute.pullRequest(row)) {
                         ProjectListRow(project: row.projectTitle, status: .dot(statusDot(row)), title: row.title) {
-                            if let stat = model.stats[row.id] {
+                            if let additions = row.additions, let deletions = row.deletions, additions > 0 || deletions > 0 {
                                 HStack(spacing: 4) {
-                                    Text("+\(stat.additions)").foregroundStyle(AdaptiveColor.emerald700300.color(colorScheme))
-                                    Text("−\(stat.deletions)").foregroundStyle(theme.destructive)
+                                    Text("+\(additions)").foregroundStyle(AdaptiveColor.emerald700300.color(colorScheme))
+                                    Text("−\(deletions)").foregroundStyle(theme.destructive)
                                 }.font(.system(size: 14).monospacedDigit()).fixedSize()
                             }
                         } meta: {
                             HStack(spacing: 4) {
-                                ForEach(Array(["#" + String(row.number), row.author?.login, model.checkCounts[row.id] ?? row.status].compactMap { $0 }.enumerated()), id: \.offset) { index, part in
+                                ForEach(Array(["#" + String(row.number), row.author?.login, row.status].compactMap { $0 }.enumerated()), id: \.offset) { index, part in
                                     if index > 0 { Text("·") }
                                     Text(part).monospacedDigit().lineLimit(1)
                                 }
@@ -90,21 +88,17 @@ struct PullRequestsTabView: View {
                         }
                     }.buttonStyle(.plain).accessibilityIdentifier("pr.row.\(row.repository).\(row.number)")
                     .padding(.top, row.id == selected.first?.id ? 4 : 0)
-                    .task(id: model.rowsGeneration) { [generation = model.rowsGeneration] in
-                        guard model.checkCounts[row.id] == nil else { return }
-                        struct Checks: Decodable { let checks: [PullRequestRecord.Detail.Check] }
-                        guard let result = try? await store.pullRequest(.checks, input: row.ref, as: Checks?.self),
-                              !Task.isCancelled, generation == model.rowsGeneration else { return }
-                        let runs = result.checks.filter { $0.placeholder != true }
-                        if !runs.isEmpty {
-                            model.checkCounts[row.id] = "\(runs.filter { $0.status == "success" }.count) of \(runs.count) passed"
-                        }
-                    }
                 }
             }
         }
         .background(theme.background)
-        .refreshable { await model.load(store: store) }
+        .onReceive(NotificationCenter.default.publisher(for: .orbitPullRequestsChanged)) { _ in
+            Task { await model.load(store: store) }
+        }
+        .refreshable {
+            await store.hubRefreshPullRequests()
+            await model.load(store: store)
+        }
     }
 
     /// The lab's `dotStates`: draft and plain open grey, running blue, passed green, failed amber.
@@ -123,8 +117,6 @@ struct PullRequestsTabView: View {
 @Observable
 final class WorkspacePullRequests {
     var rows: [PullRequestRow] = []
-    var checkCounts: [String: String] = [:]
-    fileprivate var stats: [String: PullRequestStats.Stat] = [:]
     private(set) var rowsGeneration = UUID()
     private var request = UUID()
     var notice: String?
@@ -148,40 +140,31 @@ final class WorkspacePullRequests {
         loading = true
         defer { if request == generation && !Task.isCancelled { loading = false } }
         do {
-            var input: [String: Any] = ["state": "open"]
+            var cursor: String? = nil
             var result: [PullRequestRow] = []
             var seen = Set<String>()
-            var messages = Set<String>()
-            var previous = Set<[String: String]>()
+            var seenCursors = Set<String>()
+            var syncNotice: String? = nil
             while true {
-                let page = try await store.pullRequest(.list, input: input, as: PullRequestPage.self)
+                let page = try await store.hubListPullRequests(
+                    state: "open",
+                    limit: 50,
+                    cursor: cursor,
+                    as: HubPullRequestPage.self
+                )
                 try Task.checkCancellation()
                 guard request == generation else { return }
                 result += page.entries.filter { seen.insert($0.id).inserted }
-                for error in page.errors { messages.insert("\(error.projectTitle): \(error.message)") }
-                guard page.truncated else { break }
-                guard !page.nextCursors.isEmpty, previous.insert(page.nextCursors).inserted else {
-                    messages.insert("Showing a partial list.")
-                    break
+                if let message = page.sync?.notice, !message.isEmpty {
+                    syncNotice = message
                 }
-                input["cursors"] = page.nextCursors
+                guard page.truncated, let next = page.nextCursor, seenCursors.insert(next).inserted else { break }
+                cursor = next
             }
-            checkCounts = [:]
             rows = result
             rowsGeneration = generation
-            notice = messages.isEmpty ? nil : messages.sorted().joined(separator: "\n")
+            notice = syncNotice
             loading = false
-            stats = [:]
-            for start in stride(from: 0, to: result.count, by: 100) {
-                let batch = result[start..<min(start + 100, result.count)]
-                guard let response = try? await store.pullRequest(.listStats, input: ["refs": batch.map(\.ref)], as: PullRequestStats.self) else { break }
-                guard request == generation && !Task.isCancelled else { return }
-                for stat in response.stats {
-                    if let row = batch.first(where: { $0.projectId == stat.projectId && $0.repository == stat.repository && $0.number == stat.number }) {
-                        stats[row.id] = stat
-                    }
-                }
-            }
         } catch {
             if request == generation && !Task.isCancelled { notice = error.localizedDescription }
         }
@@ -478,12 +461,18 @@ struct PullRequestRecord: View {
                 Task {
                     defer { submitting = false }
                     do {
-                        typealias Result = Bool?
-                        var input = row.ref
-                        input["verdict"] = verdict
-                        input["body"] = bodyText
-                        input["comments"] = [String]()
-                        _ = try await store.pullRequest(.submitReview, input: input, as: Result.self)
+                        try await store.hubPostPullRequestWrite(
+                            project: row.projectSlug,
+                            repository: row.repository,
+                            host: row.host,
+                            number: row.number,
+                            endpoint: "review",
+                            payload: [
+                                "verdict": verdict,
+                                "body": bodyText,
+                                "comments": [[String: Any]](),
+                            ]
+                        )
                         bodyText = ""
                         attempt += 1
                     } catch { failure = error.localizedDescription }
@@ -494,30 +483,52 @@ struct PullRequestRecord: View {
             failure = nil
             do {
                 if detail == nil || section == "Overview" {
-                    detail = try await store.pullRequest(.detail, input: row.ref, as: Detail.self)
+                    detail = try await store.hubShowPullRequestView(
+                        project: row.projectSlug,
+                        repository: row.repository,
+                        host: row.host,
+                        number: row.number,
+                        view: "detail",
+                        as: Detail.self
+                    )
                 }
                 if section == "Code" && patches == nil {
-                    var input = row.ref
+                    var cursor: String? = nil
                     var result: [FfiFilePatch] = []
                     var paths = Set<String>()
                     var incomplete = false
                     var cursors = Set<String>()
                     repeat {
-                        let page = try await store.pullRequest(.diff, input: input, as: DiffPage.self)
+                        let page = try await store.hubShowPullRequestView(
+                            project: row.projectSlug,
+                            repository: row.repository,
+                            host: row.host,
+                            number: row.number,
+                            view: "diff",
+                            cursor: cursor,
+                            as: DiffPage.self
+                        )
                         try Task.checkCancellation()
                         result += await Task.detached { parseFilePatches(patch: page.patch) }.value
                         paths.formUnion(page.omittedFileStats?.map(\.path) ?? [])
                         if let readable = page.withheldFilesReadable { canReadOmitted = readable }
                         incomplete = incomplete || page.truncated
-                        guard let cursor = page.nextCursor, cursors.insert(cursor).inserted else { break }
-                        input["cursor"] = cursor
+                        guard let nextCursor = page.nextCursor, cursors.insert(nextCursor).inserted else { break }
+                        cursor = nextCursor
                     } while true
                     omitted = paths.subtracting(result.map(\.path)).sorted()
                     truncated = incomplete
                     patches = await Task.detached { [result] in result.map(FileChange.init) }.value
                 }
                 if section == "Timeline" {
-                    activity = try await store.pullRequest(.activity, input: row.ref, as: Activity.self)
+                    activity = try await store.hubShowPullRequestView(
+                        project: row.projectSlug,
+                        repository: row.repository,
+                        host: row.host,
+                        number: row.number,
+                        view: "activity",
+                        as: Activity.self
+                    )
                 }
             } catch { if !Task.isCancelled { failure = error.localizedDescription } }
         }
@@ -545,7 +556,14 @@ private struct ReviewFileView: View {
         }
         .task(id: revision) {
             do {
-                let activity = try await store.pullRequest(.activity, input: row.ref, as: PullRequestRecord.Activity.self)
+                let activity = try await store.hubShowPullRequestView(
+                    project: row.projectSlug,
+                    repository: row.repository,
+                    host: row.host,
+                    number: row.number,
+                    view: "activity",
+                    as: PullRequestRecord.Activity.self
+                )
                 var anchored: [String: [String]] = [:]
                 for thread in activity.reviewThreads where !thread.isOutdated {
                     guard let line = thread.line, let side = thread.side,
@@ -591,24 +609,36 @@ private struct ReviewFileView: View {
 
     private func submit() async {
         guard !sending, let line else { return }
-        let position: [String: Any]
-        switch (line.oldLine, line.newLine) {
-        case let (old?, new?): position = ["kind": "context", "oldLine": old, "newLine": new, "side": "right"]
-        case let (nil, new?): position = ["kind": "added", "newLine": new]
-        case let (old?, nil): position = ["kind": "deleted", "oldLine": old]
-        case (nil, nil): return
-        }
         guard let path = file.patch.newPath ?? file.patch.oldPath else { return }
-        var comment: [String: Any] = ["path": path, "position": position, "body": draft]
-        if let old = file.patch.oldPath, old != path { comment["oldPath"] = old }
-        var input = row.ref
-        input["verdict"] = "comment"
-        input["body"] = ""
-        input["comments"] = [comment]
+        let lineNumber: Int?
+        let side: String
+        switch (line.oldLine, line.newLine) {
+        case let (_, new?):
+            lineNumber = Int(new)
+            side = "RIGHT"
+        case let (old?, nil):
+            lineNumber = Int(old)
+            side = "LEFT"
+        case (nil, nil):
+            return
+        }
+        var comment: [String: Any] = ["path": path, "body": draft, "side": side]
+        if let lineNumber { comment["line"] = lineNumber }
         sending = true
         defer { sending = false }
         do {
-            _ = try await store.pullRequest(.submitReview, input: input, as: Bool?.self)
+            try await store.hubPostPullRequestWrite(
+                project: row.projectSlug,
+                repository: row.repository,
+                host: row.host,
+                number: row.number,
+                endpoint: "review",
+                payload: [
+                    "verdict": "comment",
+                    "body": "",
+                    "comments": [comment],
+                ]
+            )
             revision += 1
             self.line = nil
             draft = ""
@@ -635,10 +665,19 @@ private struct OmittedPatch: View {
         .toolbar(.hidden, for: .bottomBar)
         .task {
             do {
-                var input = row.ref
-                input["path"] = path
-                let page = try await store.pullRequest(.diff, input: input, as: PullRequestRecord.DiffPage.self)
-                change = await Task.detached { parseFilePatches(patch: page.patch).first.map(PullRequestRecord.FileChange.init) }.value
+                let page = try await store.hubShowPullRequestView(
+                    project: row.projectSlug,
+                    repository: row.repository,
+                    host: row.host,
+                    number: row.number,
+                    view: "diff",
+                    as: PullRequestRecord.DiffPage.self
+                )
+                change = await Task.detached {
+                    parseFilePatches(patch: page.patch)
+                        .first { $0.path == path || $0.newPath == path || $0.oldPath == path }
+                        .map(PullRequestRecord.FileChange.init)
+                }.value
                 if change == nil { error = "No diff available" }
             } catch { self.error = error.localizedDescription }
         }

@@ -13,7 +13,8 @@
 // 1. T3: a temporary vitest file builds the driver's runtime as `AntigravityDriver.makeRuntime`
 //    does for an `agy` CLI found by path (`prepareAntigravityProfile`,
 //    `buildAntigravityAcpSpawnInput`, `makeAntigravityAcpRuntime`, the CLI's session modes) and
-//    runs each scenario through `makeAntigravityAdapterV2`. The file is deleted afterwards.
+//    runs each scenario through `makeAntigravityAdapter` (`makeAntigravityAdapterV2` before
+//    upstream #55591). The file is deleted afterwards.
 // 2. Rust: `cargo run --example antigravity_conformance` runs the same scenarios on
 //    `AcpProvider` with the Antigravity flavor.
 // 3. The stub logs are compared: argv, the environment the child got (relative to its parent's),
@@ -28,12 +29,23 @@ import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
 import { exampleBinary } from "../../../tools/check-binaries.mjs";
-import { t3Root, repoRoot, t3VpBin } from "../../../tools/t3.mjs";
+import { T3_ADAPTERS_DIR, t3AdapterModule, t3Root, repoRoot, t3VpBin } from "../../../tools/t3.mjs";
 import { sealedNodeEnv } from "../../../tools/sealed-env.mjs";
 import { GUARD_IMPORT } from "../../../tools/no-outside-fetch.mjs";
+import { T3_EXPORT_IMPORT } from "../../../tools/t3-exports.mjs";
 
 const MONOREPO = t3Root();
 const VP_BIN = t3VpBin(MONOREPO);
+// The adapter and its ACP testkit, with or without the V2 suffix that upstream #55591 dropped.
+// The test file sits in the adapters folder, so each import is the module's base name.
+let ADAPTER_IMPORTS;
+try {
+  const local = (name) => `./${NodePath.posix.basename(t3AdapterModule(name, MONOREPO))}`;
+  ADAPTER_IMPORTS = { adapter: local("AntigravityAdapter.ts"), testkit: local("AcpAdapter.testkit.ts") };
+} catch (error) {
+  console.error(error.message);
+  process.exit(2);
+}
 const HERE = NodePath.dirname(NodeURL.fileURLToPath(import.meta.url));
 const STUB = NodePath.join(HERE, "acp-stub.mjs");
 const REPLAY_AGENT = NodePath.join(MONOREPO, "apps/server/scripts/acp-replay-agent.ts");
@@ -143,8 +155,19 @@ import {
   prepareAntigravityProfile,
   resolveAntigravityInstanceDirectories,
 } from "../../provider/antigravityAuthSupport.ts";
-import { makeTurnInput } from "./AcpAdapterV2.testkit.ts";
-import { makeAntigravityAdapterV2 } from "./AntigravityAdapterV2.ts";
+import { makeTurnInput } from "__ACP_TESTKIT__";
+import * as AntigravityAdapter from "__ANTIGRAVITY_ADAPTER__";
+
+const makeAntigravityAdapter = t3Export(
+  [AntigravityAdapter],
+  "makeAntigravityAdapter",
+  "makeAntigravityAdapterV2",
+);
+const RuntimePolicy = t3Export(
+  [ProviderAdapter],
+  "ProviderAdapterRuntimePolicy",
+  "ProviderAdapterV2RuntimePolicy",
+);
 
 process.env.TMPDIR = fs.realpathSync(os.tmpdir());
 const PLAN = __PLAN__;
@@ -176,7 +199,7 @@ const runScenario = (scenario: any) =>
       userHome: baseEnv.HOME ?? os.homedir(),
       tempDirectory: directories.runtimeTemp,
     });
-    const adapter = yield* makeAntigravityAdapterV2({
+    const adapter = yield* makeAntigravityAdapter({
       instanceId,
       selfInvocation: yield* resolveSelfInvocation(),
       withProcess: (_stop, task) => task,
@@ -213,7 +236,7 @@ const runScenario = (scenario: any) =>
     });
     const threadId = ThreadId.make("thread-agy-conformance");
     const policy = (runtimeMode: any) =>
-      ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      RuntimePolicy.make({
         runtimeMode,
         interactionMode: "default",
         cwd: scenario.ts.workspace,
@@ -267,17 +290,18 @@ describe("conn antigravity conformance", () => {
 const server = NodePath.join(MONOREPO, "apps/server");
 const testFile = NodePath.join(
   server,
-  "src/orchestration-v2/Adapters",
+  T3_ADAPTERS_DIR,
   `ConnAntigravityConformance.${process.pid}.tmp.test.ts`,
 );
 const tsParentEnv = NodePath.join(work, "ts-parent-env.json");
 NodeFS.writeFileSync(
   testFile,
   GUARD_IMPORT +
-    TEST_SOURCE.replace("__PLAN__", JSON.stringify(plan)).replace(
-      "__PARENT_ENV__",
-      JSON.stringify(tsParentEnv),
-    ),
+    T3_EXPORT_IMPORT +
+    TEST_SOURCE.replace("__PLAN__", JSON.stringify(plan))
+      .replace("__PARENT_ENV__", JSON.stringify(tsParentEnv))
+      .replace("__ACP_TESTKIT__", ADAPTER_IMPORTS.testkit)
+      .replace("__ANTIGRAVITY_ADAPTER__", ADAPTER_IMPORTS.adapter),
 );
 let upstreamPassed = true;
 try {

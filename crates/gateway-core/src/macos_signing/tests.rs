@@ -460,8 +460,10 @@ async fn hub_only_authorization_refuses_wrong_identities_and_non_control_plane_g
         .await
         .expect("lookup")
         .expect("hub-2 caller");
-    assert!(authorize_caller(&s, &hub2).await.is_ok());
-    assert_eq!(hub_caller(&s).await.expect("hub-2 caller"), hub2);
+    // An active `gateway` role confers no Hub authority: only the serving host signs.
+    let err = authorize_caller(&s, &hub2).await.unwrap_err();
+    assert_eq!(err.code(), error_code::CALLER_FORBIDDEN, "{err}");
+    assert_eq!(hub_caller(&s).await.expect("hub caller"), serving);
 }
 
 #[laravel::test(app = crate::testing::testing)]
@@ -3768,7 +3770,10 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
         .expect("lookup succeeds")
         .expect("confirmed retained Darwin Technician found");
     assert_eq!(found.operation_id(), retained.signed.operation.id);
-    assert_eq!(found.policy().id, "darwin-technician");
+    assert_eq!(found.policy_id(), "darwin-technician");
+    assert!(!found.is_app_bundle());
+    assert_eq!(found.release_source(), "orbit-agent");
+    assert_eq!(found.content_type(), "application/gzip");
     assert_eq!(found.repository(), APPROVED_REPOSITORY);
     assert_eq!(found.source_commit(), SAMPLE_COMMIT);
 
@@ -3782,7 +3787,7 @@ async fn lookup_retained_darwin_technician_verifies_archive_vs_binary_digest_sig
     assert_ne!(found.archive_sha256(), found.binary_sha256());
 
     // Static policy binds team, identifier, binary name, certificate class, OIDs, and DR.
-    let policy = found.policy();
+    let policy = found.binary_policy().expect("legacy binary policy");
     assert_eq!(policy.binary, ApprovedBinary::DarwinTechnician);
     assert_eq!(policy.binary_name(), "orbit-agent");
     assert_eq!(policy.identifier(), "dev.hardimpact.orbit-agent");

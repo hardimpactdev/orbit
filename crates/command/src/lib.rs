@@ -205,6 +205,7 @@ pub struct BoundedCommand {
     command: Command,
     timeout: Duration,
     deadline: Option<Instant>,
+    terminate_grace: Duration,
     stdin: Option<Vec<u8>>,
     stdout: Sink,
     stderr: Sink,
@@ -241,6 +242,7 @@ impl BoundedCommand {
             command: Command::new(program),
             timeout,
             deadline: None,
+            terminate_grace: Duration::ZERO,
             stdin: None,
             stdout: Sink::Capture(DEFAULT_OUTPUT_LIMIT),
             stderr: Sink::Capture(DEFAULT_OUTPUT_LIMIT),
@@ -366,6 +368,15 @@ impl BoundedCommand {
         self
     }
 
+    /// Sends `SIGTERM` to the process group and waits up to `grace` for it to exit before sending `SIGKILL`.
+    ///
+    /// When `grace` is zero (the default), a stopped run sends `SIGKILL` immediately. Output-limit stops always send
+    /// `SIGKILL` immediately.
+    pub fn terminate_grace(&mut self, grace: Duration) -> &mut Self {
+        self.terminate_grace = grace;
+        self
+    }
+
     /// Stops the run, within about 10 ms, once `flag` is set.
     pub fn cancel_on(&mut self, flag: Arc<AtomicBool>) -> &mut Self {
         self.cancel = Some(flag);
@@ -482,7 +493,14 @@ impl BoundedCommand {
             open,
         };
         let stop = self.wait_for(&inbox, deadline, &mut state);
-        let status = finish(&mut child, group, &inbox, stop, &mut state)?;
+        let status = finish(
+            &mut child,
+            group,
+            &inbox,
+            stop,
+            self.terminate_grace,
+            &mut state,
+        )?;
         let partial = Partial {
             stdout: stdout.take(),
             stderr: stderr.take(),
@@ -581,16 +599,45 @@ fn stdio(sink: Sink) -> Stdio {
 
 /// Kills the process group when the run was stopped, then reaps the child.
 ///
-/// The child is reaped only after the exit watcher has seen it exit, so the group id names this group until the kill is
-/// sent, and no two waits race on the child.
+/// When `terminate_grace` is non-zero and the run stopped due to timeout or cancellation, `SIGTERM` is sent to the
+/// process group first and waited on for up to `terminate_grace` before escalating to `SIGKILL`. The child is reaped
+/// only after the exit watcher has seen it exit, so the group id names this group until the kill is sent, and no two
+/// waits race on the child.
 fn finish(
     child: &mut Child,
     group: libc::pid_t,
     inbox: &Receiver<Event>,
     stop: Option<Stop>,
+    terminate_grace: Duration,
     state: &mut WatchState,
 ) -> Result<ExitStatus, Error> {
-    if stop.is_some() {
+    if let Some(reason) = stop {
+        if !terminate_grace.is_zero()
+            && !matches!(reason, Stop::Overflow)
+            && (!state.exited || state.open > 0)
+        {
+            // SAFETY: `kill` takes plain integers. The child is not reaped, so the group id is still its own.
+            unsafe { libc::kill(-group, libc::SIGTERM) };
+            let term_deadline = Instant::now() + terminate_grace;
+            while !state.exited || state.open > 0 {
+                let now = Instant::now();
+                if now >= term_deadline {
+                    break;
+                }
+                match inbox.recv_timeout(term_deadline - now) {
+                    Ok(Event::Exited) => state.exited = true,
+                    Ok(Event::Closed) => state.open = state.open.saturating_sub(1),
+                    Ok(Event::Overflow) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => {
+                        state.exited = true;
+                        state.open = 0;
+                        break;
+                    }
+                }
+            }
+        }
+        // Always send `SIGKILL` to `-group` before reaping `child` so no grandchild that closed stdio or ignored
+        // `SIGTERM` can outlive the run while the group id is still reserved.
         // SAFETY: `kill` takes plain integers. The child is not reaped, so the group id is still its own.
         unsafe { libc::kill(-group, libc::SIGKILL) };
         // Wait for the watcher's exit event if `wait_for` did not already observe it, and give the pipes a moment

@@ -333,11 +333,17 @@ fn start_key(task: i64) -> String {
 struct Request {
     id: Uuid,
     instance: i64,
+    /// The wake's end retries a `publish_failed` publication.
+    retry: bool,
 }
 
 impl Request {
     /// Records, in the caller's transaction, that this request on `task` answered `operation`.
     async fn record(self, task: i64, operation: Uuid) -> HostResult<()> {
+        // Only an accepted wake waits to retry the publication: written with the Operation, or not at all.
+        if self.retry {
+            store::request_wake(task, Utc::now()).await?;
+        }
         store::record_wake_request(
             &self.id.to_string(),
             task,
@@ -539,17 +545,18 @@ async fn wake_and_resume(
                 }
             }
             Err(error) => {
+                // A failed publication keeps its flag, so the next wake or start still retries it.
+                let (reason, retry) =
+                    if workflow::publication_retry(&tasks::find(task).await?).await? {
+                        (AttentionReason::PublishFailed, "task:wake to retry it")
+                    } else {
+                        (AttentionReason::WakeFailed, "task:start to retry")
+                    };
                 let message = format!(
-                    "The task instance could not be woken: {} Use task:start to retry.",
+                    "The task instance could not be woken: {} Use {retry}.",
                     error.message.trim_end()
                 );
-                store::flag(
-                    task,
-                    AttentionReason::WakeFailed,
-                    Some(&message),
-                    Utc::now(),
-                )
-                .await?;
+                store::flag(task, reason, Some(&message), Utc::now()).await?;
             }
         }
         workflow::changed(task).await
@@ -826,6 +833,7 @@ impl Input {
         Request {
             id: self.request_id,
             instance: self.instance_id,
+            retry: false,
         }
     }
 }
@@ -915,8 +923,9 @@ async fn answer_without_wake(
 }
 
 /// `task:wake`: wakes task `id`'s sleeping task instance on request, sharing the task's one `tasks.wake` Operation, and
-/// never advances the task. Every condition, the task instance's identity included, is read again under the task lock;
-/// a refusal records nothing. The request is bound to its Operation before anything is dispatched.
+/// advances the task only to retry a `publish_failed` publication at the wake's end. Every condition, the task
+/// instance's identity included, is read again under the task lock; a refusal records nothing. The request is bound to
+/// its Operation before anything is dispatched.
 pub(crate) async fn explicit(
     host: Arc<dyn Host>,
     caller: &Caller,
@@ -956,14 +965,20 @@ pub(crate) async fn explicit(
     {
         return Err(unavailable());
     }
-    let request = input.request();
+    // A failed publication is retried at the wake's end, as a step waiting for the wake is, also on an awake task
+    // instance; the task instance is kept.
+    let retry = workflow::publication_retry(&task).await?;
+    let request = Request {
+        retry,
+        ..input.request()
+    };
     let start = host.lock(SLUG, &start_key(id)).await?;
     let operation = if let Some(running) = running(&*host, id).await? {
         tasks::transaction(async { request.record(id, running).await }).await?;
         running
-    } else if binding.host.is_some() {
+    } else if binding.host.is_some() && !retry {
         answer_without_wake(&host, id, request, Outcome::NeverSleeps).await?
-    } else if store::wake_requested(id).await? || !(facts.busy || facts.power == "awake") {
+    } else if retry || store::wake_requested(id).await? || !(facts.busy || facts.power == "awake") {
         // A step waits for a wake that has not started yet, or the task instance sleeps. A step's own start that holds
         // the wake key waits behind this claim and then finds this wake running. Waking a sleeping Linux task instance
         // takes one of its node's task slots, as Orbit's own wake does; a full node refuses the request and records

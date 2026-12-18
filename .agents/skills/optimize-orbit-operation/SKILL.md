@@ -57,11 +57,18 @@ Ship winning code with focused tests, permanent proofs, accurate chart and gener
 
 For wins and rejected trials, link evidence to the mechanism, affected path, conditions, counterexample or cost, and what would justify retesting. Treat a result on one fleet or branch as a scoped hypothesis elsewhere.
 
-After each merged optimization PR or completed measurement cycle, update the matching Orbit report under `reports/` before starting the next cycle. Update this skill at the same time only if a durable lesson or rule changed.
+After each merged optimization PR or completed measurement cycle, update the matching report in Orbit Documents under `reports/` before starting the next cycle. Update this skill at the same time only if a durable lesson or rule changed.
 
-## Operation baseline · Orbit reports 03–05
+## Operation baseline and results · Orbit reports 03–05
 
-Compare a fresh post-change sample with the 200 operations from 2026-12-17 10:22–15:33 UTC. Of 10,591 s spent on successful operations, `instance.deploy` accounted for 57.6%, `instance.replica` 23.0%, `node.converge` 8.0%, `instance.create` 2.9% and `instance.destroy` 2.0%. Separately, 32.4% of `instance.replica` operations failed.
+Compare a fresh post-change sample with the 200 operations from 2026-12-17 10:22–15:33 UTC. Of 10,591 s spent on successful operations, `instance.deploy` accounted for 57.6%, `instance.replica` 23.0%, `node.converge` 8.0%, `instance.create` 2.9% and `instance.destroy` 2.0%.
+
+Live results after merge (2026-12-17 20:11–22:23 UTC and 2026-12-18 00:18 UTC):
+
+- **`instance.deploy`** — Median fell from 374.4 s to 36.4 s (about 10× faster). After #380 and `Main deploy ready`, 100% reported `"from": "published"`.
+- **`instance.replica`** — Failures fell from 32.4% to 0% after #388. Live `phases` (#397) put 90–92% of wall time in `root_pull` (19.8–41.9 s) and `inner_pull` (35.4–65.0 s). `verify` took 0.4–0.5 s.
+
+Find reports 03–05 in Orbit Documents under `reports/`. See the relevant operation notes below.
 
 - **03 (doc 337)** — Nested fleet readiness and drift recovery.
 - **04 (doc 338)** — Deploy gate, converge canary and NATS startup retry.
@@ -99,12 +106,22 @@ On Shark offline CoW copies (`opt-fleet-ctrl` and `opt-fleet-cand`, matched 1-bo
 
 Before investigating assets or pagination, check which runs `checks.rs` matches. Earlier `pull_request` or `merge_group` runs can share the push SHA. Give the push to `main` a distinct check name (`Main deploy ready` versus `Deployment gate inactive`) so skipped checks cannot match.
 
+Before suspecting a lookup bug in `published.rs`, check the `builds-main` assets. `runtime.rs` already searches up to 200 first-parent commits newest first for each binary. Even with `Main deploy ready`, a single `"from": "build"` can occur when a newer push skips a binary its parent is still uploading.
+
 In `roles/instances.rs`, `hold_preserving_activity` waits on `instance_lock::hold` across `instance.deploy`. Remeasure overlapping `node.converge` stalls after deploy gate changes before narrowing the lock scope.
 
 Walk `Error::source()` before adding retries. `async-nats 0.53.0` wraps TLS handshake errors other than hostname errors as `ConnectErrorKind::Io`. Retry only transient causes such as `TimedOut` and `ConnectionRefused`.
 
 ## Replica coalescing and macOS VMPal phases · Orbit report 339
 
-Check `phases` on Linux and macOS before changing code. Separate lock contention from container or VM work. Once PR #387 lands, VMPal emits `{state, seconds}` entries including `lock_wait` and omits skipped `home`, `checkout` and `project` phases.
+Check `phases` on Linux and macOS before changing code. Separate lock contention from container or VM work. Since #387 merged, VMPal emits `{state, seconds}` entries including `lock_wait` and omits skipped `home`, `checkout` and `project` phases.
 
 Look for existing Gateway desired state such as `instances.seed_revision` before adding columns, queues or RPCs. In `db.rs` post-commit hooks, `locks.release(id)` releases `Holder::Operation` holds before follow-ups spawn. A `Holder::Claim` drops with the runner guard. Test both commit orders for the revision update and transfer completion. Check for lost wakeups and retry loops at equal revisions.
+
+### Incus 7.0.2 ZFS/Btrfs replication rules
+
+- Use local loopback `type: "migration", mode: "push", refresh: true` over the Unix socket. Repeated restore/prune cycles transferred about 2.6% of full-copy wire bytes. Local `type: "copy", refresh: true` rejects modified Btrfs-on-ZFS stages (`modified since most recent snapshot`) and erases ancestry on snapshot clones.
+- Clone only named snapshots (`<base>/<snap>`, `volume_only: true`). Cloning the tip leaves `@copy-<uuid>` and blocks future refreshes. Never mount or read a Btrfs refresh base directly (`btrfs rescue zero-log`, `dataset is busy`).
+- Native ZFS roots flush in the kernel on snapshot. Btrfs zvols with `zfs.block_mode=true` do not. Run `sync -f <mount>` inside the running container first. Since #407 merged, Orbit runs `sync -f /srv/inner-pool` before nested seed snapshots.
+- For two-hop incremental ZFS refresh of nested `inner` volumes (merged #416), keep the current and previous paired `seed-*` snapshots by creation time. Source and staging need a common ZFS ancestor across deploys.
+- Select persistent stages for cleanup with `NOT EXISTS (... enabled = 1 ...)`. Testing `enabled = 0` leaks stages after node deletion cascades or default instance swaps.

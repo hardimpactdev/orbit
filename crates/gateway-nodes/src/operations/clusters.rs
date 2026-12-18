@@ -171,14 +171,22 @@ impl Plan {
     }
 
     fn router_config(&self, router: &Node) -> Result<(Config, Vec<Probe>), JobError> {
-        let local = format!("127.0.0.1:{}", port(router));
-        let mut probes = Vec::new();
-        let mut config = Config {
+        let (proxies, probes) = self.router_sites(router)?;
+        let config = Config {
             router_sources: std::iter::once(WireGuardNetwork::configured().cidr())
                 .chain(self.nodes.values().filter_map(|n| n.lan_ip.clone()))
                 .collect(),
+            proxies,
             ..Config::default()
         };
+        Ok((config, probes))
+    }
+
+    /// The Router's proxies to member upstreams and the TLS probes that must pass before clients depend on it.
+    fn router_sites(&self, router: &Node) -> Result<(Vec<Proxy>, Vec<Probe>), JobError> {
+        let listeners = client_listeners(router)?;
+        let mut proxies = Vec::new();
+        let mut probes = Vec::new();
         let allowed_sources = sources([router])
             .into_iter()
             .filter_map(|ip| ip.parse().ok())
@@ -196,17 +204,48 @@ impl Plan {
                             format_args!("Node {owner} needs a LAN or WireGuard address."),
                         )
                     })?;
+                // A member keeps its own HTTPS port, including a `caddy_https_port` override.
                 let upstream = format!("{host}:{}", port(member));
-                config.proxies.push(Proxy {
+                proxies.push(Proxy {
                     domain: domain.clone(),
                     upstream: upstream.clone(),
                 });
                 probes.push(probe(domain, &upstream, &allowed_sources));
             }
-            probes.push(probe(domain, &local, &[]));
+            // Clients reach the Router on port 443 of the addresses private DNS publishes, whatever port its own
+            // Caddy uses for local sites: a loopback-only or overridden-port listener is not ready.
+            for listener in &listeners {
+                probes.push(probe(domain, listener, &[]));
+            }
         }
-        Ok((config, probes))
+        Ok((proxies, probes))
     }
+}
+
+/// The client-facing HTTPS port of a Cluster Router.
+const CLIENT_HTTPS_PORT: u16 = 443;
+
+/// The Router's client-facing TLS addresses: its WireGuard address and its LAN address when it has one, the same
+/// addresses [`Plan::dns`] publishes.
+fn client_listeners(router: &Node) -> Result<Vec<String>, JobError> {
+    let wireguard = router
+        .wireguard_ip
+        .as_deref()
+        .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+        .ok_or_else(|| {
+            JobError::coded(
+                "cluster.router_node_invalid",
+                "The Router needs a WireGuard IPv4 address.",
+            )
+        })?;
+    let lan = router
+        .lan_ip
+        .as_deref()
+        .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+    Ok(std::iter::once(wireguard)
+        .chain(lan.filter(|lan| *lan != wireguard))
+        .map(|ip| format!("{ip}:{CLIENT_HTTPS_PORT}"))
+        .collect())
 }
 
 fn probe(domain: &str, address: &str, allowed_sources: &[std::net::IpAddr]) -> Probe {
@@ -445,6 +484,7 @@ async fn serve(state: &AppState, plan: &Plan, router: &Node, change: Change) -> 
                 },
             );
         }
+        let previous = previous_answer(c.id).await?;
         record(
             c,
             Some(&router.name),
@@ -453,8 +493,68 @@ async fn serve(state: &AppState, plan: &Plan, router: &Node, change: Change) -> 
             State::Active,
         )
         .await?;
+        return cancel::settling(async {
+            match publish(state, plan, router).await {
+                Ok(dns) => finish_cutover(state, plan, router, old, dns).await,
+                // The hub kept its prior answers: clients still reach the prior Router, which stays selected.
+                Err(error) => Err(revert(state, plan, router, old, previous.as_ref(), error).await),
+            }
+        })
+        .await;
     }
-    cancel::settling(finish_cutover(state, plan, router, old)).await
+    cancel::settling(async {
+        let dns = publish(state, plan, router).await?;
+        finish_cutover(state, plan, router, old, dns).await
+    })
+    .await
+}
+
+/// The Cluster's stored private DNS answer before a Router change.
+async fn previous_answer(id: i64) -> Result<Option<ClusterAnswer>, JobError> {
+    Ok(db::vpn::cluster_answers()
+        .await
+        .map_err(db_error)?
+        .into_iter()
+        .find(|answer| answer.cluster_id == id))
+}
+
+/// Publishes the Cluster's private DNS answers for `router` once it passed its probes.
+async fn publish(state: &AppState, plan: &Plan, router: &Node) -> JobResult {
+    if plan.uses_dns() {
+        vpn::cluster_dns_switch(state, &plan.dns(router)?).await
+    } else {
+        Ok(Value::Null)
+    }
+}
+
+/// Rejects a cutover whose DNS publication failed: restores the stored answer, the prior Router selection and
+/// member access, and removes the candidate's Cluster sites.
+async fn revert(
+    state: &AppState,
+    plan: &Plan,
+    candidate: &Node,
+    old: Option<&Node>,
+    previous: Option<&ClusterAnswer>,
+    error: JobError,
+) -> JobError {
+    let id = plan.cluster.id;
+    let answer = match previous {
+        Some(answer) => db::vpn::set_cluster_answer(answer, Utc::now()).await,
+        None => db::vpn::delete_cluster_answer(id).await.map(|_| ()),
+    }
+    .map_err(db_error);
+    // Republishing the prior zone is a no-op when the hub refused the change; it fails safe otherwise.
+    let published = match answer {
+        Ok(()) if plan.uses_dns() => vpn::publish_cluster_dns(state).await.map(|_| ()),
+        other => other,
+    };
+    let restored = restore(state, plan, candidate, old).await;
+    match published.and(restored) {
+        Ok(()) => error,
+        Err(restore) => error.map_message(|message| {
+            format!("{message}; restoring the prior Cluster Router failed: {restore}")
+        }),
+    }
 }
 
 async fn finish_cutover(
@@ -462,18 +562,13 @@ async fn finish_cutover(
     plan: &Plan,
     router: &Node,
     old: Option<&Node>,
+    dns: Value,
 ) -> JobResult {
     let c = &plan.cluster;
     let old_name = old.map(|node| node.name.as_str());
-    let dns = if plan.uses_dns() {
-        let dns = vpn::cluster_dns_switch(state, &plan.dns(router)?).await?;
-        if old.is_some() || !plan.routes.is_empty() {
-            grace().await;
-        }
-        dns
-    } else {
-        Value::Null
-    };
+    if plan.uses_dns() && (old.is_some() || !plan.routes.is_empty()) {
+        grace().await;
+    }
     // Lock the members onto the new Router first: the retiring Router then reaches nothing it still proxies.
     filters(
         state,
@@ -807,4 +902,134 @@ pub async fn node_remove_job(
         Ok(json!({"cluster_id": id, "node": member, "router": router}))
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(name: &str, wireguard: Option<&str>, lan: Option<&str>, https: Option<u16>) -> Node {
+        Node {
+            name: name.into(),
+            host: "10.0.0.5".into(),
+            version: None,
+            created_at: Utc::now(),
+            roles: Vec::new(),
+            nats_key: None,
+            seal_key: None,
+            platform: "linux".into(),
+            wireguard_public_key: None,
+            wireguard_ip: wireguard.map(Into::into),
+            lan_ip: lan.map(Into::into),
+            agent: true,
+            settings: orbit_proto::RoleSettings {
+                caddy_https_port: https,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn plan(nodes: Vec<Node>, routes: &[(&str, &str)]) -> Plan {
+        let now = Utc::now();
+        Plan {
+            cluster: Cluster {
+                id: 1,
+                name: "Production".into(),
+                tld: Some("prod".into()),
+                state: State::Active,
+                router: None,
+                router_status: None,
+                retiring_router: None,
+                nodes: nodes.iter().map(|n| n.name.clone()).collect(),
+                created_at: now,
+                updated_at: now,
+            },
+            nodes: nodes.into_iter().map(|n| (n.name.clone(), n)).collect(),
+            routes: routes
+                .iter()
+                .map(|(domain, owner)| ((*domain).into(), (*owner).into()))
+                .collect(),
+        }
+    }
+
+    fn addresses(probes: &[Probe], domain: &str) -> Vec<String> {
+        probes
+            .iter()
+            .filter(|probe| probe.domain == domain)
+            .map(|probe| probe.address.clone())
+            .collect()
+    }
+
+    #[test]
+    fn an_overridden_router_port_still_probes_wireguard_and_lan_on_443() {
+        let router = node(
+            "router",
+            Some("10.44.0.10"),
+            Some("192.168.6.10"),
+            Some(8444),
+        );
+        let plan = plan(
+            vec![
+                router.clone(),
+                node("member", Some("10.44.0.12"), Some("192.168.6.12"), None),
+            ],
+            &[("local.prod", "router"), ("shop.prod", "member")],
+        );
+        let (proxies, probes) = plan.router_sites(&router).unwrap();
+        assert_eq!(
+            addresses(&probes, "local.prod"),
+            ["10.44.0.10:443", "192.168.6.10:443"]
+        );
+        assert_eq!(
+            addresses(&probes, "shop.prod"),
+            ["192.168.6.12:443", "10.44.0.10:443", "192.168.6.10:443"]
+        );
+        assert!(
+            probes.iter().all(
+                |probe| !probe.address.starts_with("127.") && !probe.address.ends_with(":8444")
+            )
+        );
+        assert_eq!(proxies.len(), 1);
+        assert_eq!(proxies[0].upstream, "192.168.6.12:443");
+    }
+
+    #[test]
+    fn a_router_without_lan_probes_only_wireguard_443_and_members_keep_their_ports() {
+        let router = node("router", Some("10.44.0.10"), None, Some(8444));
+        let plan = plan(
+            vec![
+                router.clone(),
+                node("member", Some("10.44.0.12"), None, Some(8445)),
+            ],
+            &[("*.shop.prod", "member")],
+        );
+        let (proxies, probes) = plan.router_sites(&router).unwrap();
+        assert_eq!(
+            probes
+                .iter()
+                .map(|probe| (probe.domain.as_str(), probe.address.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("orbit-probe.shop.prod", "10.44.0.12:8445"),
+                ("orbit-probe.shop.prod", "10.44.0.10:443"),
+            ]
+        );
+        // The member upstream probe leaves from the Router's recorded address; its own listener probe from anywhere.
+        assert_eq!(
+            probes[0].allowed_sources,
+            ["10.44.0.10".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert!(probes[1].allowed_sources.is_empty());
+        assert_eq!(proxies[0].upstream, "10.44.0.12:8445");
+    }
+
+    #[test]
+    fn a_router_without_a_wireguard_address_is_refused() {
+        let router = node("router", None, Some("192.168.6.10"), None);
+        let plan = plan(vec![router.clone()], &[("local.prod", "router")]);
+        let Err(error) = plan.router_sites(&router) else {
+            panic!("a Router without WireGuard has no client-facing listener");
+        };
+        assert_eq!(error.code(), "cluster.router_node_invalid");
+    }
 }

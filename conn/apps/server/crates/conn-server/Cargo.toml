@@ -45,7 +45,7 @@ getrandom.workspace = true
 # Hashes credentials at rest (workspace dependency).
 sha2.workspace = true
 serde.workspace = true
-# Match Laravel 0.3 inside the server without imposing its JSON representation on client crates.
+# Match Laravel 0.4 inside the server without imposing its JSON representation on client crates.
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 thiserror.workspace = true
 # `signal`: a clean stop on SIGTERM and SIGINT. `fs` streams asset files and uploads

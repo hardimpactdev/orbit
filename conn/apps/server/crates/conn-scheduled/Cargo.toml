@@ -20,7 +20,7 @@ jiff.workspace = true
 laravel-rust.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
-# Match Laravel 0.3 inside the server without imposing its JSON representation on client crates.
+# Match Laravel 0.4 inside the server without imposing its JSON representation on client crates.
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 thiserror.workspace = true
 tokio.workspace = true

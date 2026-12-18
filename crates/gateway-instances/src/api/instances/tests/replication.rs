@@ -13,6 +13,7 @@ fn replica_app() -> Application {
         s.hooks.refresh_replicas = Some(crate::api::instances::replicas::refresh);
         s.hooks.retry_replicas = Some(crate::api::instances::replicas::retry_on);
         s.hooks.retry_deferred_replicas = Some(crate::api::instances::replicas::retry_deferred_all);
+        let stale_stage_receipt = std::sync::atomic::AtomicBool::new(true);
         let fail_retire = std::sync::atomic::AtomicBool::new(true);
         let agent = crate::bus::fake::Agent::new(move |kind, p| {
             let mut identity = json!({"container":"c".repeat(64),"inner":null});
@@ -32,8 +33,31 @@ fn replica_app() -> Application {
                         ));
                     }
                     "cleanup" => json!({"generation":p["plan"]["generation"]}),
+                    "cleanup_source_stage"
+                        if stale_stage_receipt
+                            .swap(false, std::sync::atomic::Ordering::Relaxed) =>
+                    {
+                        json!({"generation":p["plan"]["generation"]})
+                    }
+                    step @ ("cleanup_source_stage" | "cleanup_destination_stage") => {
+                        json!({"generation":p["plan"]["generation"],"stage_removed":true,"source":step=="cleanup_source_stage"})
+                    }
+                    "probe" if p["action"]["inner_transfer"] == "zfs_refresh" => {
+                        match p["plan"]["snapshot"].as_str() {
+                            Some("seed-0000001") => json!("192.168.42.11"), // Old destination
+                            Some("seed-0000002") => json!({"address":"192.168.42.11"}), // Non-ZFS
+                            _ => json!({"address":"192.168.42.11","inner_transfer":"zfs_refresh"}),
+                        }
+                    }
                     "probe" => json!("192.168.42.11"),
                     "inspect" => identity,
+                    "offer"
+                        if p["action"]["inner_transfer"] == "zfs_refresh"
+                            && p["plan"]["snapshot"] != "seed-0000003" =>
+                    {
+                        assert_eq!(p["action"]["part"], "inner");
+                        json!({"sealed":"fixture","operation":"fixture","inner_transfer":"zfs_refresh"})
+                    }
                     "offer" => json!({"sealed":"fixture","operation":"fixture"}),
                     "verify" if p["plan"]["destination"] == "broken" => {
                         identity["inner"] = Value::Null;
@@ -523,8 +547,15 @@ async fn replica_nested_pair_requires_convergence_and_both_verifications(app: Ap
     let runs = s.bus.agent().unwrap().runs();
     let parts: Vec<_> = runs
         .iter()
-        .filter(|r| r.node == "remote" && r.params["action"]["step"] == "pull")
-        .map(|r| &r.params["action"]["part"])
+        .filter(|r| r.node == "remote")
+        .filter_map(|r| match r.params["action"]["step"].as_str()? {
+            "pull" => r.params["action"]["part"].as_str(),
+            "pull_inner_refresh" => {
+                assert_eq!(r.params["action"]["offer"]["inner_transfer"], "zfs_refresh");
+                Some("inner")
+            }
+            _ => None,
+        })
         .collect();
     assert_eq!(parts, ["container", "inner"]);
     let order = runs
@@ -1505,4 +1536,239 @@ async fn deferred_wakeup_and_gateway_release_settlement_respect_non_readiness_an
     retry(&s, None).await.unwrap();
     let ready = refreshed(&s, id, "remote", &timed_out_again).await;
     assert_eq!(ready["readiness"], "ready", "{ready}");
+}
+
+#[laravel::test(app=replica_app)]
+async fn replication_negotiates_each_inner_offer_without_remembering_node_capabilities(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let (id, _, _) = nested_fixture(&s).await;
+    // Old destination, non-ZFS destination, old or non-ZFS source, both capable.
+    for (commit, requested, refresh) in [
+        ("0000001", false, false),
+        ("0000002", false, false),
+        ("0000003", true, false),
+        ("0000004", true, true),
+    ] {
+        idb::set_seed(id, &format!("seed-{commit}"), commit, Utc::now())
+            .await
+            .unwrap();
+        let op = set(&s, id, "remote", true).await;
+        let result = done(&s, &op).await;
+        assert_eq!(result["status"], "succeeded", "{result}");
+        assert_replica_timings(&result["result"], true);
+        let actions: Vec<_> = s
+            .bus
+            .agent()
+            .unwrap()
+            .runs()
+            .into_iter()
+            .filter(|r| r.params["plan"]["generation"] == op["id"])
+            .map(|r| r.params["action"].clone())
+            .collect();
+        assert_eq!(actions[0]["inner_transfer"], "zfs_refresh");
+        assert!(actions[2].get("inner_transfer").is_none());
+        assert_eq!(actions[3]["step"], "pull");
+        assert_eq!(actions[5]["inner_transfer"] == "zfs_refresh", requested);
+        assert_eq!(
+            actions[6]["step"],
+            if refresh {
+                "pull_inner_refresh"
+            } else {
+                "pull"
+            }
+        );
+    }
+    idb::delete(id).await.unwrap();
+    let stages: Vec<_> = db::replicas::pending()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.persistent)
+        .collect();
+    assert_eq!(
+        stages.len(),
+        2,
+        "one obligation per side across all generations"
+    );
+    assert!(stages.iter().all(|r| r.plan.snapshot == "seed-0000004"));
+    assert!(
+        crate::operations::replicas::cleanup(&s).await.unwrap(),
+        "a generation-only receipt must not acknowledge stage cleanup"
+    );
+    let left = db::replicas::pending().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert!(left[0].persistent && left[0].staging);
+    assert!(!crate::operations::replicas::cleanup(&s).await.unwrap());
+    assert!(db::replicas::pending().await.unwrap().is_empty());
+}
+
+#[laravel::test(app=replica_app)]
+async fn replication_disable_waits_for_failed_initial_transfer_before_retiring_stages(
+    app: Application,
+) {
+    use crate::{db::replicas, operations::replicas::cleanup};
+    let s = state(&app).await;
+    let (id, settings, _) = nested_fixture(&s).await;
+    db::node_settings::set_settings("broken", &settings)
+        .await
+        .unwrap();
+    s.node_states
+        .record(applied_report("broken", &settings, true), Utc::now());
+    let agent = s.bus.agent().unwrap();
+    let completed = agent
+        .runs()
+        .iter()
+        .filter(|r| r.kind == action::INSTANCE_REPLICA)
+        .count();
+    agent.hold_nth_kind(action::INSTANCE_REPLICA, completed + 6);
+    let first = set(&s, id, "broken", true).await;
+    agent.wait_for_held_receipt().await;
+    let held = agent.runs().pop().unwrap();
+    assert_eq!(held.params["action"]["part"], "inner");
+    let disable = set(&s, id, "broken", false).await;
+    assert_eq!(done(&s, &disable).await["status"], "succeeded");
+    assert!(
+        !replicas::pending()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.persistent)
+    );
+    s.bus.release_held();
+    assert_eq!(done(&s, &first).await["status"], "failed");
+    let pending = replicas::pending().await.unwrap();
+    assert_eq!(pending.iter().filter(|r| r.persistent).count(), 2);
+    assert!(
+        pending
+            .iter()
+            .filter(|r| r.persistent)
+            .all(|r| r.plan.destination == "broken" && r.identity.is_none())
+    );
+    assert!(cleanup(&s).await.unwrap());
+    assert!(!cleanup(&s).await.unwrap());
+    assert!(replicas::pending().await.unwrap().is_empty());
+    assert_eq!(row(&s, id, "remote").await["readiness"], "ready");
+}
+
+#[laravel::test(app=replica_app)]
+async fn replication_missing_row_retires_stages_only_after_the_transfer_ends(app: Application) {
+    use crate::db::replicas;
+    let s = state(&app).await;
+    let (id, _, _) = nested_fixture(&s).await;
+    let pending = replicas::pending().await.unwrap();
+    assert!(!pending.iter().any(|r| r.persistent));
+    let plan = &pending.iter().find(|r| r.staging).unwrap().plan;
+    assert!(!replicas::stage_retired(plan).await.unwrap());
+
+    let mut op = crate::operations::record(
+        "remote",
+        action::INSTANCE_REPLICA,
+        json!({"source_instance_id":id,"destination":"remote","enabled":true}),
+    )
+    .await
+    .unwrap();
+    db::sql("DELETE FROM instance_replicas WHERE source_id=?1 AND destination='remote'")
+        .unwrap()
+        .bind(id)
+        .delete()
+        .await
+        .unwrap();
+    assert!(idb::get(id).await.unwrap().is_some());
+    assert!(!replicas::stage_retired(plan).await.unwrap());
+    assert!(
+        !replicas::pending()
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.persistent)
+    );
+
+    op.status = db::Status::Failed;
+    op.finished_at = Some(Utc::now());
+    db::finish_operation(&op).await.unwrap();
+    assert!(replicas::stage_retired(plan).await.unwrap());
+    let pending = replicas::pending().await.unwrap();
+    assert_eq!(pending.iter().filter(|r| r.persistent).count(), 2);
+}
+
+#[laravel::test(app=replica_app)]
+async fn replication_replacing_the_default_retires_only_the_old_pair(app: Application) {
+    use crate::db::replicas;
+    let s = state(&app).await;
+    let (old, _, _) = nested_fixture(&s).await;
+    let new = seeded("shop", "shop-staged", None).await;
+    db::nested_fleets::mark(new, true).await.unwrap();
+    idb::set_seed(new, "seed-def5678", "def5678", Utc::now())
+        .await
+        .unwrap();
+    let (status, body) = promote(&s, new).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let op = set(&s, new, "remote", true).await;
+    assert_eq!(done(&s, &op).await["status"], "succeeded");
+    assert!(idb::get(old).await.unwrap().is_some());
+    assert!(
+        replicas::list(old, Some("remote"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(replicas::list(new, Some("remote")).await.unwrap()[0].enabled);
+
+    let pending = replicas::pending().await.unwrap();
+    let stages: Vec<_> = pending.iter().filter(|r| r.persistent).collect();
+    assert_eq!(stages.len(), 2);
+    assert!(stages.iter().all(|r| r.plan.instance_id == old as u64));
+    assert!(replicas::stage_retired(&stages[0].plan).await.unwrap());
+    let active = pending
+        .iter()
+        .find(|r| r.plan.instance_id == new as u64)
+        .unwrap();
+    assert!(!replicas::stage_retired(&active.plan).await.unwrap());
+}
+
+/// While an app-dev relocation empties `dev`, a new Instance there is refused and a task copy waits instead of landing
+/// on it; once the relocation ends, `dev` takes both again.
+#[laravel::test(app = replica_app)]
+async fn an_app_dev_relocation_freezes_new_placements_on_its_nodes(app: Application) {
+    use orbit_proto::instance::INSTANCE_TASK_CAPACITY_REACHED;
+
+    let s = state(&app).await;
+    let (default_id, _) = fixture(&s).await;
+    let project = idb::get(default_id).await.unwrap().unwrap().project_id;
+    set_task_settings("dev", Some(true), Some(2)).await;
+    set_task_settings("remote", Some(false), None).await;
+    let relocation = crate::operations::record(
+        "elsewhere",
+        "node.role_relocate",
+        json!({"role": "app-dev", "from": "dev"}),
+    )
+    .await
+    .unwrap();
+
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feat"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "operation.target_busy");
+    let err = super::super::clone_restricted(&s, restricted(project, "task-frozen"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, INSTANCE_TASK_CAPACITY_REACHED);
+
+    db::sql("DELETE FROM operations WHERE id = ?1")
+        .unwrap()
+        .bind(relocation.id.to_string())
+        .statement()
+        .await
+        .unwrap();
+    let (st, body) = create(
+        &s,
+        json!({"project": "shop", "node": "dev", "name": "feat"}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
 }

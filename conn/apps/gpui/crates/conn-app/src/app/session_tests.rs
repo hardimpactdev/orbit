@@ -332,7 +332,7 @@ fn flushes_updated_session_state_atomically_to_disk(cx: &mut TestAppContext) {
                 cx,
             );
             app.select_thread("thread-2", cx);
-            app.select_right_panel_tab(RightPanelTab::PullRequest, cx);
+            app.select_right_panel_tab(RightPanelTab::PullRequests, cx);
             app.toggle_sidebar(cx);
             app.flush_session_state_now(Some(window), cx);
         });
@@ -356,7 +356,7 @@ fn flushes_updated_session_state_atomically_to_disk(cx: &mut TestAppContext) {
     );
     assert_eq!(
         loaded.right_panel_tab,
-        Some(RightPanelTab::PullRequest),
+        Some(RightPanelTab::PullRequests),
         "persisted right_panel_tab must match"
     );
     assert!(

@@ -15,6 +15,17 @@ pub const CI_RUNNER_LEASE_PATH: &str = "/api/v1/ci/runner-lease";
 /// view also requires `pull_request`, without which no task merge is recorded.
 pub const RELEASE_EVENTS: &[&str] = &["check_suite", "check_run", "release"];
 pub const AUTO_DEPLOY_EVENTS: &[&str] = &["push", "check_suite", "check_run", "status"];
+/// Events that keep the Hub pull request projection live without waiting for reconciliation.
+pub const PR_EVENTS: &[&str] = &[
+    "pull_request",
+    "check_suite",
+    "check_run",
+    "status",
+    "pull_request_review",
+    "pull_request_review_comment",
+    "pull_request_review_thread",
+    "issue_comment",
+];
 pub const APP_EVENTS: &[&str] = &[
     "push",
     "check_suite",

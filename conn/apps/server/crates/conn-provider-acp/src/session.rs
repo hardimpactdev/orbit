@@ -1822,8 +1822,8 @@ impl Inner {
     /// T3's `waitForAntigravityProfileMcpServers` before a runtime's first prompt: agy loads
     /// `config/mcp_config.json` servers after the session starts, so a prompt sent at once
     /// misses their tools. Asks this agy process's own language server (its port is in the
-    /// process's `--log-file`) every 250 ms until each enabled server is ready, failed or
-    /// disabled, at most 10 seconds. The profile's shared `antigravity-acp/mcp/` cache does
+    /// process's `--log-file`) every `PROFILE_MCP_POLL` (40 ms) until each enabled server is
+    /// ready, failed or disabled, at most `PROFILE_MCP_WAIT` (10 seconds). The profile's shared `antigravity-acp/mcp/` cache does
     /// not count: another agy process of the instance rewrites it too. When Stop or a close
     /// ends the wait, the check stays pending for the next prompt on this process.
     async fn await_profile_mcp_servers(&self, run_id: &str) -> ProviderResult<()> {

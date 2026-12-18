@@ -1,5 +1,6 @@
 //! `instance.transfer_export`, `instance.transfer_import` and `instance.transfer_restore`: move a development
-//! Instance's container from one app-dev node to another.
+//! Instance's container from one app-dev node to another, or a single-node production Instance's live release, shared
+//! volume and release state from one app-prod node to another (`"flavor": "production"`).
 //!
 //! Orbit moved a host checkout: Swamp packed it on the source, copied the archive to its own node and on to the
 //! destination over pinned SSH, bound to its SHA-256 and size, and unpacked it there; container Instances were refused.
@@ -18,20 +19,28 @@
 //! the import answers. A finished import writes its receipt ([`import_receipt`]) before it lets go of its claim, so an
 //! order that comes back after the import finished, but before the journal stored its answer, answers the same
 //! container and address again instead of refusing the container as another's.
+//!
+//! A production export is one tar of three parts, in this order: `manifest.json` (the live commit and the release's
+//! record), `shared.tar.zst` (the Incus backup of `instance-<id>-shared`) and `release.tar.zst` (the Incus backup of the
+//! live release container). The whole export is held to the same 16 GiB and checked by the same SHA-256 and size. The
+//! release side (drain, import, readiness, restore) is [`super::release`]'s; the old release, preparation, its
+//! snapshots and the bare mirror stay on the source. A failed production import removes the volume, containers and
+//! folder it made; the claim and the receipt work as for a development import.
 
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
+use orbit_proto::ActionError;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    AGENT_UID, Context, WORKSPACE, address, container_name, incus, parse, power_discard, project,
-    settings,
+    AGENT_UID, Context, WORKSPACE, address, container_name, incus, parse, power_discard,
+    production, project, release, settings,
 };
 
 /// The largest export a transfer moves, as Orbit's archive relay allowed.
@@ -101,6 +110,9 @@ struct Receipt {
     transfer: String,
     container: String,
     address: String,
+    /// The artifact of a production import's release.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    artifact: Option<String>,
 }
 
 /// Writes the finished import's receipt, replaced in one rename and synced, before the claim goes.
@@ -131,9 +143,11 @@ fn earlier_import(
     if !exists(&receipt.container)? {
         return Ok(None);
     }
-    Ok(Some(
-        json!({"container": receipt.container, "address": receipt.address}),
-    ))
+    let mut answer = json!({"container": receipt.container, "address": receipt.address});
+    if let Some(artifact) = receipt.artifact {
+        answer["artifact"] = json!(artifact);
+    }
+    Ok(Some(answer))
 }
 
 /// Removes any transfer import claim or receipt files for `instance_id` when its container is destroyed.
@@ -241,8 +255,11 @@ fn ready_for_export(
     unpin()
 }
 
-/// Params [`ExportParams`]. Answers `{transfer, sha256, bytes}`.
-pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
+/// The export's name, its out-bucket and NATS, checked before any work.
+fn export_params<'c>(
+    ctx: &'c Context,
+    params: &Value,
+) -> Result<(ExportParams, &'c super::super::Nats), String> {
     let p: ExportParams = parse(params)?;
     if !valid_transfer(&p.transfer) {
         return Err("params.transfer is 8 to 64 letters, digits, - or _".into());
@@ -254,6 +271,46 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
         .nats
         .as_ref()
         .ok_or("NATS is not available on this agent")?;
+    Ok((p, nats))
+}
+
+/// Checks the size of the export in `file`, sends it to this node's out-bucket as object `transfer`, and answers
+/// `{transfer, sha256, bytes}`.
+fn send_export(
+    nats: &super::super::Nats,
+    bucket: &str,
+    transfer: &str,
+    file: &Path,
+) -> Result<Value, String> {
+    let (sha256, bytes) = digest(file)?;
+    if bytes > BYTE_LIMIT {
+        return Err(format!(
+            "instance.transfer_too_large: the export holds {bytes} bytes"
+        ));
+    }
+    nats.runtime.block_on(async {
+        let mut reader = tokio::fs::File::open(file)
+            .await
+            .map_err(|e| format!("open export: {e}"))?;
+        let js = async_nats::jetstream::new(nats.client.clone());
+        orbit_proto::object::write(&js, bucket, transfer, &mut reader, BYTE_LIMIT)
+            .await
+            .map_err(|e| format!("instance.transfer_send_failed: {e}"))
+    })?;
+    Ok(json!({"transfer": transfer, "sha256": sha256, "bytes": bytes}))
+}
+
+/// Params [`ExportParams`]. Answers `{transfer, sha256, bytes}`. With `"flavor": "production"` the live release, the
+/// shared volume and the release state go ([`production_export`]).
+pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    if production(params) {
+        return production_export(ctx, params);
+    }
+    development_export(ctx, params).map_err(ActionError::from)
+}
+
+fn development_export(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let (p, nats) = export_params(ctx, params)?;
     let project = project(&ctx.roles);
     let name = container_name(p.instance_id);
     let instance =
@@ -271,39 +328,186 @@ pub fn transfer_export(ctx: &Context, params: &Value) -> Result<Value, String> {
         orbit_incus::Local::default()
             .export_instance_zstd(&project, &name, &mut create_archive(&file)?, deadline())
             .map_err(incus::incus_error)?;
-        let (sha256, bytes) = digest(&file)?;
-        if bytes > BYTE_LIMIT {
-            return Err(format!(
-                "instance.transfer_too_large: the export holds {bytes} bytes"
-            ));
-        }
-        nats.runtime.block_on(async {
-            let mut reader = tokio::fs::File::open(&file)
-                .await
-                .map_err(|e| format!("open export: {e}"))?;
-            let js = async_nats::jetstream::new(nats.client.clone());
-            orbit_proto::object::write(&js, &p.bucket, &p.transfer, &mut reader, BYTE_LIMIT)
-                .await
-                .map_err(|e| format!("instance.transfer_send_failed: {e}"))
-        })?;
-        Ok(json!({"transfer": p.transfer, "sha256": sha256, "bytes": bytes}))
+        send_export(nats, &p.bucket, &p.transfer, &file)
     })();
     let _ = fs::remove_file(&file);
     result
 }
 
-/// Params [`ImportParams`]. Answers `{container, address}`.
-pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
-    let p: ImportParams = parse(params)?;
-    if !valid_transfer(&p.transfer) {
+/// The parts of a production export, in order.
+const MANIFEST: &str = "manifest.json";
+const SHARED: &str = "shared.tar.zst";
+const RELEASE: &str = "release.tar.zst";
+
+/// Writes a tar whose parts stream straight from Incus: each part's header is written once its size is known, so no
+/// part is staged twice on disk.
+struct Bundle<W: Write + Seek> {
+    out: W,
+}
+
+impl<W: Write + Seek> Bundle<W> {
+    fn new(out: W) -> Self {
+        Self { out }
+    }
+
+    /// Appends part `name` with the bytes `write` streams. Answers its size.
+    fn part(
+        &mut self,
+        name: &str,
+        write: impl FnOnce(&mut W) -> Result<(), String>,
+    ) -> Result<u64, String> {
+        let io = |e: std::io::Error| format!("write export part {name}: {e}");
+        let head = self.out.stream_position().map_err(io)?;
+        self.out.write_all(&[0; 512]).map_err(io)?;
+        write(&mut self.out)?;
+        let end = self.out.stream_position().map_err(io)?;
+        let size = end - head - 512;
+        let pad = (512 - size % 512) % 512;
+        self.out
+            .write_all(&vec![0; usize::try_from(pad).unwrap_or(0)])
+            .map_err(io)?;
+        let mut header = tar::Header::new_ustar();
+        header.set_path(name).map_err(io)?;
+        header.set_size(size);
+        header.set_mode(0o600);
+        header.set_mtime(0);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        self.out.seek(SeekFrom::Start(head)).map_err(io)?;
+        self.out.write_all(header.as_bytes()).map_err(io)?;
+        self.out.seek(SeekFrom::Start(end + pad)).map_err(io)?;
+        Ok(size)
+    }
+
+    fn finish(mut self) -> Result<W, String> {
+        self.out
+            .write_all(&[0; 1024])
+            .and_then(|()| self.out.flush())
+            .map_err(|e| format!("write export: {e}"))?;
+        Ok(self.out)
+    }
+}
+
+fn mismatch(detail: impl std::fmt::Display) -> String {
+    format!("instance.transfer_archive_mismatch: {detail}")
+}
+
+/// One part of a received production export: where its bytes start in the file and how many there are.
+#[derive(Debug, PartialEq, Eq)]
+struct Span {
+    offset: u64,
+    size: u64,
+}
+
+/// The manifest, shared volume and release parts of a production export, refusing anything else.
+fn bundle_spans(file: &Path) -> Result<[Span; 3], String> {
+    let mut archive = tar::Archive::new(File::open(file).map_err(|e| format!("open export: {e}"))?);
+    let mut spans = Vec::new();
+    for entry in archive.entries().map_err(mismatch)? {
+        let entry = entry.map_err(mismatch)?;
+        let header = entry.header();
+        let path = entry.path_bytes().into_owned();
+        let expected = [MANIFEST, SHARED, RELEASE]
+            .get(spans.len())
+            .ok_or_else(|| mismatch("the export holds more than three parts"))?;
+        let limit = if spans.is_empty() {
+            release::MANIFEST_LIMIT
+        } else {
+            BYTE_LIMIT
+        };
+        if header.entry_type() != tar::EntryType::Regular
+            || path != expected.as_bytes()
+            || entry.size() > limit
+        {
+            return Err(mismatch(format_args!(
+                "part {} is not {expected}",
+                spans.len() + 1
+            )));
+        }
+        spans.push(Span {
+            offset: entry.raw_file_position(),
+            size: entry.size(),
+        });
+    }
+    spans
+        .try_into()
+        .map_err(|_| mismatch("the export lacks a part"))
+}
+
+/// The bytes of `span` in `file`.
+fn span_reader(file: &Path, span: &Span) -> Result<std::io::Take<File>, String> {
+    let mut f = File::open(file).map_err(|e| format!("open export: {e}"))?;
+    f.seek(SeekFrom::Start(span.offset))
+        .map_err(|e| format!("read export: {e}"))?;
+    Ok(f.take(span.size))
+}
+
+/// The production export: the drained live release ([`release::transfer_drain`]), with its lock held, then its
+/// manifest, shared volume and container into one tar, sent as the development export is.
+fn production_export(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let (p, nats) = export_params(ctx, params)?;
+    let drained = release::transfer_drain(ctx, p.instance_id, &p.transfer)?;
+    let file = archive(ctx, &p.transfer)?;
+    let _ = fs::remove_file(&file);
+    let result = (|| {
+        let local = orbit_incus::Local::default();
+        let mut bundle = Bundle::new(create_archive(&file)?);
+        bundle.part(MANIFEST, |out| {
+            out.write_all(&drained.manifest)
+                .map_err(|e| format!("write export: {e}"))
+        })?;
+        bundle.part(SHARED, |out| {
+            local
+                .export_volume_zstd(
+                    &drained.project,
+                    &drained.pool,
+                    &drained.volume,
+                    out,
+                    deadline(),
+                )
+                .map_err(incus::incus_error)
+        })?;
+        bundle.part(RELEASE, |out| {
+            local
+                .export_instance_zstd(&drained.project, &drained.container, out, deadline())
+                .map_err(incus::incus_error)
+        })?;
+        bundle
+            .finish()?
+            .sync_all()
+            .map_err(|e| format!("write export: {e}"))?;
+        send_export(nats, &p.bucket, &p.transfer, &file)
+    })();
+    let _ = fs::remove_file(&file);
+    Ok(result?)
+}
+
+/// The import's name, digest and size, checked before any work.
+fn check_import(transfer: &str, sha256: &str, bytes: u64) -> Result<(), String> {
+    if !valid_transfer(transfer) {
         return Err("params.transfer is 8 to 64 letters, digits, - or _".into());
     }
-    if !valid_sha256(&p.sha256) {
+    if !valid_sha256(sha256) {
         return Err("params.sha256 is 64 lowercase hexadecimal characters".into());
     }
-    if p.bytes == 0 || p.bytes > BYTE_LIMIT {
+    if bytes == 0 || bytes > BYTE_LIMIT {
         return Err(format!("params.bytes is 1 to {BYTE_LIMIT}"));
     }
+    Ok(())
+}
+
+/// Params [`ImportParams`]. Answers `{container, address}`. With `"flavor": "production"` the params are
+/// [`release::TransferStageParams`] and the answer adds the release's `artifact` ([`production_import`]).
+pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    if production(params) {
+        return production_import(ctx, params);
+    }
+    development_import(ctx, params).map_err(ActionError::from)
+}
+
+fn development_import(ctx: &Context, params: &Value) -> Result<Value, String> {
+    let p: ImportParams = parse(params)?;
+    check_import(&p.transfer, &p.sha256, p.bytes)?;
     if let Some(conn) = &p.conn {
         conn.check()?;
     }
@@ -392,6 +596,7 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
                     transfer: p.transfer.clone(),
                     container: name.clone(),
                     address: address.clone(),
+                    artifact: None,
                 },
             )
             .map(|()| address)
@@ -416,6 +621,94 @@ pub fn transfer_import(ctx: &Context, params: &Value) -> Result<Value, String> {
     let _ = fs::remove_file(&file);
     // The claim stays only while this import may have left a container behind.
     if result.is_ok() || matches!(incus::exists(&project, &name), Ok(false)) {
+        let _ = fs::remove_file(&claim);
+    }
+    result
+}
+
+/// The production import: the export received and checked, its manifest checked against the Gateway's record, then
+/// the shared volume and the live release imported and started ([`release::transfer_stage`]). Anything of the Instance
+/// already on this node is refused unless this transfer's own interrupted import made it.
+fn production_import(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let p: release::TransferStageParams = parse(params)?;
+    check_import(&p.transfer, &p.sha256, p.bytes)?;
+    p.check()?;
+    let nats = ctx
+        .nats
+        .as_ref()
+        .ok_or("NATS is not available on this agent")?;
+    let id = p.instance_id;
+    let project = release::transfer_project(ctx);
+    let name = release::transfer_container(id, &p.commit);
+    let claim = import_claim(ctx, id)?;
+    let receipt = import_receipt(ctx, id)?;
+    if let Some(answer) = earlier_import(&receipt, &p.transfer, |container| {
+        incus::exists(&project, container)
+    })? {
+        let _ = fs::remove_file(&claim);
+        return Ok(answer);
+    }
+    clear_destination(
+        &name,
+        release::transfer_present(ctx, id, &name)?,
+        claimed_by(&claim).as_deref(),
+        &p.transfer,
+        || release::transfer_discard(ctx, id).map_err(|e| e.to_string()),
+    )?;
+    write_claim(&claim, &p.transfer)?;
+    let file = archive(ctx, &p.transfer)?;
+    let _ = fs::remove_file(&file);
+    let result = (|| -> Result<Value, ActionError> {
+        let (sha256, bytes) =
+            nats.runtime
+                .block_on(receive(ctx, &nats.client, &p.transfer, &file, p.bytes))?;
+        if sha256 != p.sha256 || bytes != p.bytes {
+            return Err(mismatch("the received export is not the one that was sent").into());
+        }
+        let [manifest, shared, live] = bundle_spans(&file)?;
+        let mut text = Vec::new();
+        span_reader(&file, &manifest)?
+            .read_to_end(&mut text)
+            .map_err(|e| format!("read export: {e}"))?;
+        let manifest: release::Manifest =
+            serde_json::from_slice(&text).map_err(|e| mismatch(format_args!("manifest: {e}")))?;
+        manifest.check(id, &p.commit, &p.artifact)?;
+        let staged = release::transfer_stage(
+            ctx,
+            &p,
+            release::Part {
+                size: shared.size,
+                content: span_reader(&file, &shared)?,
+            },
+            release::Part {
+                size: live.size,
+                content: span_reader(&file, &live)?,
+            },
+            &manifest.record,
+        );
+        let answer = staged.and_then(|answer| {
+            write_receipt(
+                &receipt,
+                &Receipt {
+                    transfer: p.transfer.clone(),
+                    container: name.clone(),
+                    address: answer["address"].as_str().unwrap_or_default().to_owned(),
+                    artifact: Some(p.artifact.clone()),
+                },
+            )?;
+            Ok(answer)
+        });
+        if answer.is_err() {
+            // What this import made goes: containers, the shared volume, the folder, the upstream and the ACL.
+            if let Err(e) = release::transfer_discard(ctx, id) {
+                tracing::warn!(instance = id, error = %e, "remove a failed production import");
+            }
+        }
+        answer
+    })();
+    let _ = fs::remove_file(&file);
+    // The claim stays only while this import may have left something behind.
+    if result.is_ok() || matches!(release::transfer_present(ctx, id, &name), Ok(false)) {
         let _ = fs::remove_file(&claim);
     }
     result
@@ -452,8 +745,21 @@ struct RestoreParams {
 const RESTORE_VISITORS: super::power::Visitors = super::power::Visitors::Hold;
 
 /// Params [`RestoreParams`]. Wakes or starts the exported source container again through the power path, at its
-/// recorded address and with its sites left as they are, and drops the export. Answers `{container, address}`.
-pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, String> {
+/// recorded address and with its sites left as they are, and drops the export. Answers `{container, address}`. With
+/// `"flavor": "production"` the params are [`release::TransferRestoreParams`]: the source's live release serves again
+/// with the work its drain stopped ([`release::transfer_restore`]).
+pub fn transfer_restore(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    if production(params) {
+        let p: release::TransferRestoreParams = parse(params)?;
+        if !valid_transfer(&p.transfer) {
+            return Err("params.transfer is 8 to 64 letters, digits, - or _".into());
+        }
+        return release::transfer_restore(ctx, &p);
+    }
+    development_restore(ctx, params).map_err(ActionError::from)
+}
+
+fn development_restore(ctx: &Context, params: &Value) -> Result<Value, String> {
     let p: RestoreParams = parse(params)?;
     if !valid_transfer(&p.transfer) {
         return Err("params.transfer is 8 to 64 letters, digits, - or _".into());
@@ -813,6 +1119,7 @@ mod tests {
             transfer: "operation-1".into(),
             container: "instance-7".into(),
             address: "10.253.1.20".into(),
+            artifact: None,
         };
 
         // No receipt: the import runs.
@@ -870,6 +1177,159 @@ mod tests {
         // A state folder without transfers is fine.
         sweep_seed_archives(state.join("missing").to_str().unwrap());
         let _ = fs::remove_dir_all(&state);
+    }
+
+    fn write_bundle(path: &Path, parts: &[(&str, &[u8])]) {
+        let mut bundle = Bundle::new(File::create(path).unwrap());
+        for (name, bytes) in parts {
+            let size = bundle
+                .part(name, |out| out.write_all(bytes).map_err(|e| e.to_string()))
+                .unwrap();
+            assert_eq!(size, bytes.len() as u64);
+        }
+        bundle.finish().unwrap();
+    }
+
+    /// The production export streams each part and writes its header after it: a standard tar reader finds the manifest,
+    /// the shared volume and the release in order, and the import reads each part's exact bytes in place.
+    #[test]
+    fn a_production_export_stages_three_parts_the_import_reads_back_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("op-transfer-1.tar.zst");
+        let shared = vec![7u8; 1000];
+        let live = b"\x28\xb5\x2f\xfdrelease".to_vec();
+        write_bundle(
+            &path,
+            &[
+                (MANIFEST, br#"{"instance_id":4}"#),
+                (SHARED, &shared),
+                (RELEASE, &live),
+            ],
+        );
+        let names: Vec<String> = tar::Archive::new(File::open(&path).unwrap())
+            .entries()
+            .unwrap()
+            .map(|e| e.unwrap().path().unwrap().display().to_string())
+            .collect();
+        assert_eq!(names, [MANIFEST, SHARED, RELEASE]);
+        let [manifest, shared_span, live_span] = bundle_spans(&path).unwrap();
+        let read = |span: &Span| {
+            let mut out = Vec::new();
+            span_reader(&path, span)
+                .unwrap()
+                .read_to_end(&mut out)
+                .unwrap();
+            out
+        };
+        assert_eq!(read(&manifest), br#"{"instance_id":4}"#);
+        assert_eq!(read(&shared_span), shared);
+        assert_eq!(read(&live_span), live);
+        // The digest the Gateway checks covers the whole tar.
+        assert_eq!(digest(&path).unwrap().1, fs::metadata(&path).unwrap().len());
+    }
+
+    /// An export with its parts out of order, a part missing, an extra part, or an oversized manifest is refused before
+    /// anything is imported.
+    #[test]
+    fn a_production_export_of_another_shape_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bundle.tar");
+        let big = vec![b' '; usize::try_from(release::MANIFEST_LIMIT).unwrap() + 1];
+        for parts in [
+            vec![
+                (SHARED, b"s".as_slice()),
+                (MANIFEST, b"{}"),
+                (RELEASE, b"r"),
+            ],
+            vec![(MANIFEST, b"{}".as_slice()), (SHARED, b"s")],
+            vec![
+                (MANIFEST, b"{}".as_slice()),
+                (SHARED, b"s"),
+                (RELEASE, b"r"),
+                (RELEASE, b"r"),
+            ],
+            vec![(MANIFEST, big.as_slice()), (SHARED, b"s"), (RELEASE, b"r")],
+        ] {
+            write_bundle(&path, &parts);
+            let err = bundle_spans(&path).unwrap_err();
+            assert!(
+                err.starts_with("instance.transfer_archive_mismatch"),
+                "{err}"
+            );
+        }
+        fs::write(&path, b"not a tar at all").unwrap();
+        assert!(bundle_spans(&path).is_err());
+    }
+
+    /// A redelivered production import answers the release's artifact from its receipt too.
+    #[test]
+    fn a_production_receipt_answers_the_artifact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("instance-4.imported");
+        write_receipt(
+            &path,
+            &Receipt {
+                transfer: "op-transfer-1".into(),
+                container: "instance-4-aaaaaaaaaaaa".into(),
+                address: "10.253.2.40".into(),
+                artifact: Some("sha256:b".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            earlier_import(&path, "op-transfer-1", |_| Ok(true)).unwrap(),
+            Some(
+                json!({"container": "instance-4-aaaaaaaaaaaa", "address": "10.253.2.40",
+                "artifact": "sha256:b"})
+            )
+        );
+    }
+
+    /// A production order is told apart by its flavor and checked before any work: no drain without the node's own
+    /// out-bucket, no import of a bad digest or release, no restore of a bad transfer name.
+    #[test]
+    fn production_orders_refuse_bad_params_before_any_work() {
+        let ctx = crate::executor::tests::ctx();
+        let err = transfer_export(
+            &ctx,
+            &json!({"flavor": "production", "instance_id": 4, "transfer": "op-transfer-1", "bucket": "other"}),
+        )
+        .unwrap_err();
+        assert_eq!(err.message(), "params.bucket is not this node's out-bucket");
+        let import = json!({
+            "flavor": "production", "instance_id": 4, "transfer": "op-transfer-1", "sha256": "a".repeat(64),
+            "bytes": 10, "commit": "a".repeat(40), "artifact": format!("sha256:{}", "b".repeat(64)),
+            "application": "/srv/workspace", "web": {"root": "/srv/workspace/public", "application": "/srv/workspace"},
+            "routes": [{"domain": "shop.orbit", "publication": "public"}], "health_path": "/up",
+            "environment": "APP_KEY=x\n", "access": {},
+        });
+        for (key, bad, expected) in [
+            ("sha256", json!("x"), "params.sha256"),
+            ("bytes", json!(BYTE_LIMIT + 1), "params.bytes"),
+            ("commit", json!("abc"), "params.commit"),
+            ("health_path", json!("/"), "params.health_path"),
+        ] {
+            let mut p = import.clone();
+            p[key] = bad;
+            let err = transfer_import(&ctx, &p).unwrap_err();
+            assert!(err.message().starts_with(expected), "{key}: {err}");
+        }
+        // The production import needs its release context; the development shape is refused.
+        let err = transfer_import(
+            &ctx,
+            &json!({"flavor": "production", "instance_id": 4, "transfer": "op-transfer-1",
+                "sha256": "a".repeat(64), "bytes": 10}),
+        )
+        .unwrap_err();
+        assert!(err.message().starts_with("invalid params"), "{err}");
+        let err = transfer_restore(
+            &ctx,
+            &json!({"flavor": "production", "instance_id": 4, "transfer": "x", "address": "10.253.0.30",
+                "application": "/srv/workspace", "routes": [{"domain": "shop.orbit", "publication": "public"}],
+                "health_path": "/up"}),
+        )
+        .unwrap_err();
+        assert!(err.message().starts_with("params.transfer"), "{err}");
     }
 
     #[test]
@@ -1021,13 +1481,16 @@ mod tests {
             &json!({"instance_id": 3, "transfer": "operation-1", "sha256": "x", "bytes": 1}),
         )
         .unwrap_err();
-        assert_eq!(err, "params.sha256 is 64 lowercase hexadecimal characters");
+        assert_eq!(
+            err.message(),
+            "params.sha256 is 64 lowercase hexadecimal characters"
+        );
         let err = transfer_import(
             &ctx,
             &json!({"instance_id": 3, "transfer": "operation-1", "sha256": "a".repeat(64), "bytes": 0}),
         )
         .unwrap_err();
-        assert!(err.starts_with("params.bytes"), "{err}");
+        assert!(err.message().starts_with("params.bytes"), "{err}");
         // The Conn Server's place on this node is checked before any work too.
         let err = transfer_import(
             &ctx,
@@ -1035,6 +1498,6 @@ mod tests {
                 "conn": {"listen": "10.44.0.11", "port": 80, "label": "x.shop", "title": "Shop"}}),
         )
         .unwrap_err();
-        assert_eq!(err, "params.conn.port must be 1024 or higher");
+        assert_eq!(err.message(), "params.conn.port must be 1024 or higher");
     }
 }

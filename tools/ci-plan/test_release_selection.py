@@ -614,6 +614,16 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("apps/macos/Sources/OrbitApp/OrbitApp.swift"), {ORBIT_MACOS})
         self.assertSelects(select("apps/macos/Package.swift"), {ORBIT_MACOS})
         self.assertSelects(select("apps/macos/Tests/OrbitCoreTests/ModelsTests.swift"), set())
+        self.assertSelects(
+            select("apps/macos/Resources/Orbit.icns"),
+            {ORBIT_MACOS, TECHNICIAN_LINUX, TECHNICIAN_DARWIN},
+            current={TECHNICIAN_LINUX, TECHNICIAN_DARWIN},
+        )
+        self.assertSelects(
+            select("scripts/package-orbit-agent-app.sh"),
+            {TECHNICIAN_LINUX, TECHNICIAN_DARWIN},
+            current={TECHNICIAN_LINUX, TECHNICIAN_DARWIN},
+        )
 
     def test_manifests_lockfiles_and_release_workflows_need_a_base(self):
         for path in ("conn/Cargo.lock", "Cargo.lock", "crates/gateway/Cargo.toml",

@@ -180,6 +180,7 @@ pub trait Machine {
     /// Warms the Phpactor cache for the seed. Returns an index that has yet to reach the seed.
     fn php_index(&mut self, policy: IndexPolicy) -> Result<Option<PendingIndex>, ActionError>;
     fn php_index_seeded(&mut self, index: PendingIndex) -> Result<(), ActionError>;
+    /// Whole pairs in creation order, oldest first.
     fn snapshots(&mut self) -> Result<Vec<String>, ActionError>;
     /// Stops the Instance's active units; answers them.
     fn stop_units(&mut self) -> Result<Vec<String>, ActionError>;
@@ -814,7 +815,9 @@ fn seed(
     for old in m
         .snapshots()?
         .into_iter()
+        .rev()
         .filter(|n| n.starts_with("seed-") && *n != seed)
+        .skip(1)
     {
         m.snapshot_delete(&old)?;
     }
@@ -1042,6 +1045,9 @@ mod tests {
         fn stop_units(&mut self) -> Result<Vec<String>, ActionError> {
             self.call("stop_units")?;
             self.units_active = false;
+            if self.nested {
+                self.call("stop_guests")?;
+            }
             Ok(vec!["web".into()])
         }
         fn resume_units(&mut self, _units: &[String]) -> Result<(), ActionError> {
@@ -1053,6 +1059,13 @@ mod tests {
             self.call("write_manifest")
         }
         fn snapshot_create(&mut self, name: &str) -> Result<(), ActionError> {
+            if self.nested {
+                let machine = std::cell::RefCell::new(&mut *self);
+                super::super::machine::snapshot_inner(
+                    |argv| machine.borrow_mut().call(&argv.join(" ")),
+                    || machine.borrow_mut().call(&format!("inner_snapshot:{name}")),
+                )?;
+            }
             self.call(&format!("snapshot_create:{name}"))?;
             self.snapshots.push(name.into());
             self.snapshots_attached.push(self.attached);
@@ -1470,7 +1483,11 @@ mod tests {
         let out = create(&mut m, &plan(&steps)).unwrap();
         let at = |m: &Fake, call: &str| m.calls.iter().position(|c| c == call).expect(call);
         assert!(at(&m, "start_units") < at(&m, "check_fleet"));
-        assert!(at(&m, "check_fleet") < at(&m, "snapshot_create:next-c1"));
+        let sync = "sync -f /srv/inner-pool";
+        assert!(at(&m, "check_fleet") < at(&m, "stop_guests"));
+        assert!(at(&m, "stop_guests") < at(&m, sync));
+        assert!(at(&m, sync) < at(&m, "inner_snapshot:next-c1"));
+        assert!(at(&m, "inner_snapshot:next-c1") < at(&m, "snapshot_create:next-c1"));
         assert_eq!(out["phases"]["fleet"]["state"], "done");
         assert_eq!(m.snapshots, ["seed-c1"]);
 
@@ -1486,14 +1503,51 @@ mod tests {
             m.calls
         );
 
+        m.calls.clear();
+        m.fail_at = Some(sync.into());
+        let err = deploy(&mut m, &deploy_plan(&steps)).unwrap_err();
+        assert_eq!(err.code(), "instance.container_seed_failed");
+        assert!(
+            err.message().contains("sync -f /srv/inner-pool broke"),
+            "{err}"
+        );
+        assert!(!m.calls.iter().any(|c| c.starts_with("inner_snapshot:")));
+        assert_eq!(m.snapshots, ["seed-c1"]);
+        assert!(m.units_active);
+
         let deployed = deploy(&mut m, &deploy_plan(&steps)).unwrap();
         assert_eq!(deployed["fleet"]["guests"], json!(["gateway"]));
-        assert_eq!(m.snapshots, ["seed-c2"]);
+        assert_eq!(m.snapshots, ["seed-c1", "seed-c2"]);
 
         let mut plain = fresh();
         let out = create(&mut plain, &plan(&steps)).unwrap();
-        assert!(!plain.calls.iter().any(|c| c == "check_fleet"));
+        assert!(!plain.calls.iter().any(|c| c == "check_fleet" || c == sync));
         assert!(out["phases"].get("fleet").is_none());
+    }
+
+    #[test]
+    fn pruning_keeps_the_newest_previous_pair_across_a_retake() {
+        let mut m = fresh();
+        m.nested = true;
+        let ordered = super::super::incus::ordered_snapshots(
+            [
+                ("seed-aaa", "2026-01-02T00:00:00Z"),
+                ("seed-zzz", "2026-01-02T01:00:00+02:00"),
+                ("seed-unpaired", "2026-01-03T00:00:00Z"),
+            ]
+            .into_iter()
+            .map(|(name, time)| (name.into(), time.into())),
+        )
+        .unwrap();
+        m.snapshots =
+            super::super::nested::paired(ordered, &["seed-zzz".into(), "seed-aaa".into()]);
+        for _ in 0..2 {
+            seed(&mut m, "bbb", true, false, None).unwrap();
+            assert_eq!(m.snapshots, ["seed-aaa", "seed-bbb"]);
+        }
+        let at = |step: &str| m.calls.iter().position(|c| c == step).unwrap();
+        assert!(at("snapshot_rename:next-bbb:seed-bbb") < at("snapshot_delete:seed-zzz"));
+        assert!(at("snapshot_rename:seed-bbb:prev-bbb") < at("snapshot_delete:prev-bbb"));
     }
 
     /// Retaking the same commit never loses the current seed: it moves aside to `prev-` until the new one holds the name;
@@ -1605,7 +1659,7 @@ mod tests {
         m.fail_at = Some("php_index".into());
         let deployed = deploy(&mut m, &deploy_plan).unwrap();
         assert_eq!(deployed["phases"]["php_index"]["state"], "failed");
-        assert_eq!(m.snapshots, ["seed-c2"]);
+        assert_eq!(m.snapshots, ["seed-c1", "seed-c2"]);
         assert!(m.units_active);
 
         m.index_pending = true;
@@ -1674,7 +1728,7 @@ mod tests {
     }
 
     /// A new commit that changes only `package.json`: composer is skipped, npm and the step without inputs run, and the
-    /// seed is retaken for the new commit while the old one goes only after the new one is whole.
+    /// seed is retaken for the new commit and the previous seed stays available for refresh.
     #[test]
     fn a_deploy_runs_only_the_steps_whose_inputs_changed_and_retakes_the_seed() {
         let steps = steps();
@@ -1698,9 +1752,8 @@ mod tests {
                 ("migrate", "done")
             ]
         );
-        assert_eq!(m.snapshots, ["seed-c2"]);
+        assert_eq!(m.snapshots, ["seed-c1", "seed-c2"]);
         let at = |c: &str| m.calls.iter().position(|x| x == c).unwrap();
-        assert!(at("snapshot_rename:next-c2:seed-c2") < at("snapshot_delete:seed-c1"));
         assert!(at("check") < at("snapshot_create:next-c2"));
     }
 
@@ -1719,7 +1772,7 @@ mod tests {
             ..deploy_plan(&steps)
         };
         deploy(&mut m, &plan).unwrap();
-        assert_eq!(m.snapshots, ["seed-c2"]);
+        assert_eq!(m.snapshots, ["seed-c1", "seed-c2"]);
         assert_eq!(m.snapshots_attached, [false]);
         assert!(m.attached && m.units_active);
         let at = |c: &str| m.calls.iter().position(|x| x == c).unwrap();
@@ -1749,7 +1802,7 @@ mod tests {
         };
         let out = deploy(&mut m, &plan).unwrap();
         assert_eq!(out["seed"]["snapshot"], "seed-c2");
-        assert_eq!(m.snapshots, ["seed-c2"]);
+        assert_eq!(m.snapshots, ["seed-c1", "seed-c2"]);
         assert!(m.attached, "the running default needs its credentials");
         assert!(
             m.attachment_access,
@@ -1780,7 +1833,7 @@ mod tests {
         assert!(!m.calls.contains(&"deploy_checkout".to_owned()));
         assert!(!m.calls.contains(&"step:npm".to_owned()));
         assert!(m.calls.contains(&"step:migrate".to_owned()));
-        assert_eq!(m.snapshots, ["seed-c2"]);
+        assert_eq!(m.snapshots, ["seed-c1", "seed-c2"]);
     }
 
     #[test]

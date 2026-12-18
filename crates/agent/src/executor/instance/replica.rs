@@ -7,12 +7,14 @@ use super::{
     instances,
     nested::FeatureMemory,
 };
+mod inner;
 mod relay;
 use crate::executor::instance_lock;
+use inner::{Side, Stage};
 use orbit_incus::{Local, PoolQuery, State, VolumeRequest};
 use orbit_proto::{
     ActionError, nested_fleet,
-    replica::{self, Identity, Offer, Order, Part, Plan, Step, Verified},
+    replica::{self, Identity, InnerTransfer, Offer, Order, Part, Plan, Probe, Step, Verified},
     seal,
 };
 use serde::{Deserialize, Serialize};
@@ -775,6 +777,8 @@ fn scrub(fs: &mut impl Stopped, prefix: &str) -> Result<(), ActionError> {
 // No Debug implementation. Only the sealed bytes may reach a receipt.
 #[derive(Serialize, Deserialize)]
 struct Ticket {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inner_transfer: Option<InnerTransfer>,
     plan: Plan,
     part: Part,
     operation: String,
@@ -786,7 +790,34 @@ struct Ticket {
 }
 
 impl Ticket {
+    fn open_refresh(ctx: &Context, offer: &Offer) -> Result<Self, ActionError> {
+        let key =
+            crate::credentials::seal_key(&crate::credentials::seal_key_path(&ctx.roles.state))
+                .map_err(|_| invalid())?;
+        let bytes = Zeroizing::new(key.open_sealed(&offer.sealed).map_err(|_| invalid())?);
+        let ticket: Ticket = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        if ticket.inner_transfer != Some(InnerTransfer::ZfsRefresh)
+            || offer.inner_transfer != ticket.inner_transfer
+        {
+            return Err(invalid());
+        }
+        Ok(ticket)
+    }
+
     fn source(&self, p: &Plan, part: Part, operation: &str) -> Result<Value, ActionError> {
+        self.validate(p, part, operation)?;
+        if self.inner_transfer.is_some() {
+            return Err(invalid());
+        }
+        // Restricted projects accept a push receiver. Keep the remote operation,
+        // certificate and secrets in the agent, out of the local Incus request.
+        Ok(
+            json!({"type":"migration","mode":"push","refresh":false,"live":false,
+            "instance_only":true,"volume_only":true}),
+        )
+    }
+
+    fn validate(&self, p: &Plan, part: Part, operation: &str) -> Result<(), ActionError> {
         if self.plan != *p
             || self.part != part
             || self.operation != operation
@@ -799,13 +830,7 @@ impl Ticket {
         {
             return Err(invalid());
         }
-        relay::validate_secrets(&self.secrets)?;
-        // Restricted projects accept a push receiver. Keep the remote operation,
-        // certificate and secrets in the agent, out of the local Incus request.
-        Ok(
-            json!({"type":"migration","mode":"push","refresh":false,"live":false,
-            "instance_only":true,"volume_only":true}),
-        )
+        relay::validate_secrets(&self.secrets)
     }
 }
 
@@ -816,18 +841,28 @@ fn offer(
     part: Part,
     expected: &Identity,
     recipient: &str,
+    requested: Option<InnerTransfer>,
 ) -> Result<Value, ActionError> {
     let peer = p.destination_ip.ok_or_else(lan_error)?;
     route(peer, Some(p.source_ip))?;
+    let mut inner_transfer = None;
     let name = match part {
         Part::Container => {
             store.stage(ctx, p, expected)?;
             replica::container(p.generation)
         }
         Part::Inner if p.nested.is_some() => {
-            let name = replica::volume(p.generation);
-            store.volume_owned(p, &name)?;
-            name
+            let stage = Stage::new(store, p, Side::Source)?;
+            if requested == Some(InnerTransfer::ZfsRefresh)
+                && stage.source(expected.inner.as_deref().ok_or_else(invalid)?)?
+            {
+                inner_transfer = requested;
+                stage.name
+            } else {
+                let name = replica::volume(p.generation);
+                store.volume_owned(p, &name)?;
+                name
+            }
         }
         Part::Inner => return Err(invalid()),
     };
@@ -850,14 +885,18 @@ fn offer(
         p.port,
         &[8443, settings.http_port, settings.https_port],
     )?;
-    let (operation, secrets) = store
-        .local
-        .migration_offer(
+    let (operation, secrets) = if inner_transfer.is_some() {
+        store
+            .local
+            .volume_offer(&store.project, &store.pool, &name, deadline(60))
+    } else {
+        store.local.migration_offer(
             &store.path(part, &name, &p.snapshot),
             &json!({"name":p.snapshot,"migration":true,"live":false,"volume_only":true}),
             deadline(60),
         )
-        .map_err(incus_error)?;
+    }
+    .map_err(incus_error)?;
     let (certificate, port) = relay::open(
         listener,
         peer,
@@ -868,6 +907,7 @@ fn offer(
         &ctx.running,
     )?;
     let ticket = Ticket {
+        inner_transfer,
         port,
         plan: p.clone(),
         operation: operation.clone(),
@@ -879,7 +919,11 @@ fn offer(
     };
     let bytes = Zeroizing::new(serde_json::to_vec(&ticket).map_err(|_| invalid())?);
     let sealed = seal::seal(recipient, &bytes).map_err(|_| invalid())?;
-    Ok(json!(Offer { operation, sealed }))
+    Ok(json!(Offer {
+        operation,
+        sealed,
+        inner_transfer
+    }))
 }
 
 pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
@@ -897,7 +941,10 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
     {
         return Err(invalid());
     }
-    let cleanup = matches!(action, Step::Cleanup { .. });
+    let cleanup = matches!(
+        action,
+        Step::Cleanup { .. } | Step::CleanupSourceStage | Step::CleanupDestinationStage
+    );
     let _guard = claim(ctx, &p, cleanup)?;
     let store = if cleanup {
         Store::storage(ctx, p.nested.is_some())
@@ -905,9 +952,19 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         Store::new(ctx, p.nested.is_some())?
     };
     match action {
-        Step::Probe => {
+        Step::Probe { inner_transfer } => {
             let ip = route(p.source_ip, p.destination_ip)?;
             store.capacity(ctx, &p)?;
+            if inner_transfer.is_some() && p.nested.is_some() {
+                return Ok(json!(Probe::Extended {
+                    address: Some(ip),
+                    inner_transfer: if store.driver()? == "zfs" {
+                        inner_transfer
+                    } else {
+                        None
+                    }
+                }));
+            }
             return Ok(json!(ip));
         }
         Step::Inspect => return Ok(json!(store.source(&p)?)),
@@ -915,7 +972,30 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
             part,
             recipient,
             expected,
-        } => return offer(ctx, &store, &p, part, &expected, &recipient),
+            inner_transfer,
+        } => return offer(ctx, &store, &p, part, &expected, &recipient, inner_transfer),
+        Step::PullInnerRefresh { offer } => {
+            let offer = offer.ok_or_else(invalid)?;
+            let ticket = Ticket::open_refresh(ctx, &offer)?;
+            ticket.validate(&p, Part::Inner, &offer.operation)?;
+            route(p.source_ip, p.destination_ip)?;
+            Stage::new(&store, &p, Side::Destination)?.pull(&ticket)?;
+        }
+        Step::CleanupSourceStage | Step::CleanupDestinationStage => {
+            let source = matches!(action, Step::CleanupSourceStage);
+            Stage::new(
+                &store,
+                &p,
+                if source {
+                    Side::Source
+                } else {
+                    Side::Destination
+                },
+            )?
+            .remove()?;
+            return Ok(json!({"generation":p.generation,"stage_removed":true,"source":source}));
+        }
+        Step::Pull { ref offer, .. } if offer.inner_transfer.is_some() => return Err(invalid()),
         Step::Pull { part, offer } => store.pull(ctx, &p, part, offer)?,
         Step::Finish { operation, .. } => {
             relay::close(&ctx.roles, p.generation, Some(&operation))?;

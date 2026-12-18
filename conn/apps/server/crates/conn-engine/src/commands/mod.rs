@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::shell::{ACTIVE_RUN_STATUSES, LIVE_RUN_STATUSES};
 use crate::store::{Draft, StoreResult, Tx};
 
+mod acp_admission;
 mod message;
 mod organize;
 mod preparation;
@@ -172,6 +173,8 @@ pub(crate) enum CommandError {
     Rejected(String),
     /// A send to an archived thread: T3 `ThreadManagementThreadArchivedError`, with its message.
     ThreadArchived(String),
+    /// The provider admission hook refused a selection ([`admit_selection`]). Never recorded.
+    SelectionRefused(SelectionRefusal),
     /// The store failed. A defect.
     Store(String),
 }
@@ -449,4 +452,252 @@ pub(super) fn refuse_archived(tx: &Tx<'_>, command: &Value) -> Result<(), Comman
 
 pub(super) fn is_null(thread: &Value, field: &str) -> bool {
     thread.get(field).is_none_or(Value::is_null)
+}
+
+/// Codex's reasoning effort option, as its model descriptors name it
+/// (`mapCodexModelCapabilities`).
+const CODEX_EFFORT: &str = "reasoningEffort";
+
+/// The longest provider refusal reason, in UTF-8 bytes: the public refusal contract's bound.
+pub(crate) const MAX_SELECTION_REFUSAL_BYTES: usize = 512;
+
+/// The longest model or instance name a selection refusal repeats, in characters.
+const MAX_REFUSAL_NAME_CHARS: usize = 96;
+
+/// Which part of a selection the provider admission hook refused. The public dispatch and
+/// launch name it in their error's `cause` ([`crate::SELECTION_REFUSED_ERROR`]), so `/mcp` can
+/// mark a task's refusal without checking the selection itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionRefusalKind {
+    /// The instance cannot run the model: not listed, or it needs a newer CLI.
+    Model,
+    /// The model does not offer the requested reasoning effort.
+    Effort,
+    /// The model does not offer another option or its value.
+    Option,
+}
+
+impl SelectionRefusalKind {
+    /// The kind's name in an error's `cause.refusal`.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Effort => "effort",
+            Self::Option => "option",
+        }
+    }
+
+    /// The kind a `cause.refusal` names, if any.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        [Self::Model, Self::Effort, Self::Option]
+            .into_iter()
+            .find(|kind| kind.tag() == tag)
+    }
+}
+
+/// One refusal of the provider admission hook: its kind and its bounded, one-line text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelectionRefusal {
+    pub(crate) kind: SelectionRefusalKind,
+    pub(crate) message: String,
+}
+
+impl SelectionRefusal {
+    pub(crate) fn new(kind: SelectionRefusalKind, text: &str) -> Self {
+        Self {
+            kind,
+            message: selection_refusal(text),
+        }
+    }
+}
+
+/// Whether `command` can carry a model selection that [`admit_selection`] checks. The engine
+/// reads the provider listing only for these.
+pub(crate) fn names_selection(command: &Value) -> bool {
+    matches!(
+        command["type"].as_str(),
+        Some(
+            "thread.create" | "provider.switch" | "thread.model-selection.set" | "message.dispatch"
+        )
+    )
+}
+
+/// The provider admission hook (Phase 2E-4): every selection a command would start work with,
+/// or save as the thread's next one, is checked against `listing` (`ServerConfig.providers`,
+/// what `orchestrator_capabilities` reads) before its handler writes anything. It runs after
+/// the receipt check, so an accepted command replays its recorded result whatever the
+/// listing says now.
+///
+/// The selections it checks: a `thread.create`'s own and its first message's; the target of
+/// `provider.switch` and `thread.model-selection.set` (with a session or without); a
+/// message's own selection; and, for a message that names none, the saved selection of a
+/// thread that has no run yet (its first run).
+///
+/// A refusal is not recorded, so the same command ID may be retried once the selection or the
+/// listing changes. It names the instance, the model, the refused value and the allowed
+/// choices, never the message text.
+pub(crate) fn admit_selection(
+    tx: &Tx<'_>,
+    command: &Value,
+    listing: &[Value],
+) -> Result<(), CommandError> {
+    for selection in selections_to_admit(tx, command)? {
+        check_selection(listing, &selection).map_err(CommandError::SelectionRefused)?;
+    }
+    Ok(())
+}
+
+/// The normalized selections [`admit_selection`] checks for `command`.
+fn selections_to_admit(tx: &Tx<'_>, command: &Value) -> StoreResult<Vec<Value>> {
+    let given = |value: &Value| value.is_object().then(|| normalize_model_selection(value));
+    Ok(match command["type"].as_str().unwrap_or_default() {
+        "thread.create" => [
+            given(&command["modelSelection"]),
+            given(&command["initialMessage"]["modelSelection"]),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        "provider.switch" | "thread.model-selection.set" => {
+            given(&command["modelSelection"]).into_iter().collect()
+        }
+        "message.dispatch" => {
+            let Some(thread_id) = command["threadId"].as_str() else {
+                return Ok(vec![]);
+            };
+            let Some(thread) = tx.thread(thread_id)? else {
+                // The handler refuses a message to a thread that does not exist.
+                return Ok(vec![]);
+            };
+            match given(&command["modelSelection"]) {
+                Some(mut selection) => {
+                    // A message's selection without an instance runs on the thread's.
+                    if !selection["instanceId"].is_string() {
+                        selection["instanceId"] = thread["modelSelection"]["instanceId"].clone();
+                    }
+                    vec![selection]
+                }
+                None if !tx.has(thread_id, "runs")? => {
+                    given(&thread["modelSelection"]).into_iter().collect()
+                }
+                None => vec![],
+            }
+        }
+        _ => vec![],
+    })
+}
+
+/// Checks one normalized selection against the listing, by its instance's driver. Codex: an
+/// explicit `reasoningEffort` must be one the selected model lists now. An omitted or blank
+/// effort leaves the model's default. An instance that is not listed or not enabled there,
+/// a model it does not list, or a model with no effort choices is left to the dispatch
+/// admission (`provider_instance_enabled`) and the provider, as before.
+pub(crate) fn check_selection(
+    listing: &[Value],
+    selection: &Value,
+) -> Result<(), SelectionRefusal> {
+    let (Some(instance), Some(model)) = (
+        selection["instanceId"].as_str(),
+        selection["model"].as_str(),
+    ) else {
+        return Ok(());
+    };
+    let Some(entry) = listing
+        .iter()
+        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
+    else {
+        return Ok(());
+    };
+    match entry["driver"].as_str() {
+        Some("codex") => check_codex_selection(entry, instance, model, selection),
+        Some("claudeAgent") => crate::claude_admission::check(entry, instance, model, selection),
+        Some(acp_admission::GROK | acp_admission::ANTIGRAVITY) => {
+            acp_admission::check_acp_selection(entry, instance, model, selection)
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_codex_selection(
+    entry: &Value,
+    instance: &str,
+    model: &str,
+    selection: &Value,
+) -> Result<(), SelectionRefusal> {
+    let requested: Vec<&str> = selection["options"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|o| o["id"] == CODEX_EFFORT)
+        .filter_map(|o| o["value"].as_str())
+        .filter(|v| !v.trim().is_empty())
+        .collect();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let choices = entry["models"]
+        .as_array()
+        .and_then(|models| models.iter().find(|m| m["slug"] == model))
+        .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())
+        .and_then(|d| {
+            d.iter()
+                .find(|d| d["id"] == CODEX_EFFORT && d["type"] == "select")
+        })
+        .and_then(|d| d["options"].as_array())
+        .filter(|choices| !choices.is_empty());
+    let Some(choices) = choices else {
+        return Ok(());
+    };
+    let allowed: Vec<&str> = choices.iter().filter_map(|c| c["id"].as_str()).collect();
+    match requested.into_iter().find(|v| !allowed.contains(v)) {
+        Some(rejected) => Err(SelectionRefusal::new(
+            SelectionRefusalKind::Effort,
+            &format!(
+                "Model {} on Codex instance {} does not support {CODEX_EFFORT} \"{}\". Choose one of: {}.",
+                refusal_name(model),
+                refusal_name(instance),
+                refusal_name(rejected),
+                allowed
+                    .iter()
+                    .map(|choice| refusal_name(choice))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// A caller's or a listing's name as a refusal repeats it: one line, at most
+/// [`MAX_REFUSAL_NAME_CHARS`] characters.
+fn refusal_name(name: &str) -> String {
+    let mut out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(MAX_REFUSAL_NAME_CHARS)
+        .collect();
+    if name.chars().count() > MAX_REFUSAL_NAME_CHARS {
+        out.push('…');
+    }
+    out
+}
+
+/// Bounds a refusal to [`MAX_SELECTION_REFUSAL_BYTES`], cut at a character boundary.
+fn selection_refusal(text: &str) -> String {
+    if text.len() <= MAX_SELECTION_REFUSAL_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_SELECTION_REFUSAL_BYTES - '…'.len_utf8();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = text.get(..end).unwrap_or_default().to_owned();
+    out.push('…');
+    out
 }

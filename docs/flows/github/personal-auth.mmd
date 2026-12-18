@@ -1,0 +1,18 @@
+sequenceDiagram
+  %% command: github:personal-auth:set
+  %% kind: github.personal_auth_set
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=auth tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane GH icon=cloud pill=verify tone=amber
+  participant C as HTTP<br/>Conn Desktop · iOS (http_only)
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>github_personal_tokens
+  participant GH as GitHub<br/>GET /user
+  C->>G: Save or remove encrypted personal GitHub auth for non-App projects<br/>PUT/DELETE /api/v1/github/personal-auth
+  G->>GH: Verify token via GET /user
+  GH-->>G: GitHub login, id & avatar_url
+  G->>D: Store encrypted personal token in github_personal_tokens
+  D-->>G: Saved
+  G-->>C: 200 Personal auth status (no-store, zero secret echoed)

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { normalizeHubEntry } from "../src/bridge";
 import {
   buildUnifiedDiffFromContents,
   extractFilesFromDiffPage,
@@ -603,5 +604,47 @@ describe("optical inset, reduced motion, theme tokens and superhero icons", () =
         expect(registered.has(m[1]!)).toBe(true);
       }
     }
+  });
+});
+
+describe("Orbit Hub pull requests contract", () => {
+  const panelRoot = resolve(import.meta.dir, "..");
+
+  test("normalizes Hub entries with defaults for provider and mergeability", () => {
+    const normalized = normalizeHubEntry({
+      host: "github.com",
+      projectId: "78",
+      projectSlug: "orbit",
+      projectTitle: "Orbit",
+      projectCode: "OR",
+      repository: "hardimpactdev/orbit",
+      number: 388,
+      title: "Hub PR",
+      url: "https://github.com/hardimpactdev/orbit/pull/388",
+      headBranch: "feat/hub",
+      baseBranch: "main",
+      state: "open",
+      isDraft: false,
+      additions: 10,
+      deletions: 2,
+      createdAt: "2026-12-17T10:00:00Z",
+      updatedAt: "2026-12-17T12:00:00Z",
+      viewerReviewRequested: false,
+      labels: [],
+      mergeability: null,
+    });
+    expect(normalized.provider).toBe("github");
+    expect(normalized.mergeability).toBe("unknown");
+    expect(normalized.projectSlug).toBe("orbit");
+  });
+
+  test("defaults the unified Pull requests panel to the inbox overview", () => {
+    const appTsx = readFileSync(resolve(panelRoot, "src/App.tsx"), "utf8");
+    expect(appTsx).toContain('useState<PanelViewMode>("inbox")');
+    expect(appTsx).toContain('ev.event === "orbit.pull_requests.invalidation"');
+    const manifest = JSON.parse(readFileSync(resolve(panelRoot, "conn-panel.json"), "utf8")) as {
+      name: string;
+    };
+    expect(manifest.name).toBe("Pull requests");
   });
 });

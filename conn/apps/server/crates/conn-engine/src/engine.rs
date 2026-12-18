@@ -1117,10 +1117,40 @@ impl SqliteEngine {
     }
 }
 
+/// A launch that did not go through: its message, whether it is a defect rather than a
+/// refusal, and the part of its selection the provider admission hook refused, if that was why.
+struct LaunchFailure {
+    message: String,
+    internal: bool,
+    refusal: Option<commands::SelectionRefusalKind>,
+}
+
+impl From<(String, bool)> for LaunchFailure {
+    fn from((message, internal): (String, bool)) -> Self {
+        Self {
+            message,
+            internal,
+            refusal: None,
+        }
+    }
+}
+
+impl From<commands::SelectionRefusal> for LaunchFailure {
+    fn from(refusal: commands::SelectionRefusal) -> Self {
+        Self {
+            message: refusal.message,
+            internal: false,
+            refusal: Some(refusal.kind),
+        }
+    }
+}
+
 pub(crate) enum DispatchError {
     Rejected(String),
     /// [`CommandError::ThreadArchived`]: the public dispatch names T3's error as the cause.
     ThreadArchived(String),
+    /// [`CommandError::SelectionRefused`]: the public dispatch names its kind in the cause.
+    SelectionRefused(commands::SelectionRefusal),
     /// Transient SQLite `BUSY`/`LOCKED` contention; retryable by callers such as steer fallback.
     StoreBusy(String),
     Internal(String),
@@ -1130,6 +1160,7 @@ impl std::fmt::Display for DispatchError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let (Self::Rejected(message)
         | Self::ThreadArchived(message)
+        | Self::SelectionRefused(commands::SelectionRefusal { message, .. })
         | Self::StoreBusy(message)
         | Self::Internal(message)) = self;
         f.write_str(message)
@@ -1495,6 +1526,20 @@ impl Inner {
         }
     }
 
+    /// The provider listing the selection admission reads: the host's, else this engine's own
+    /// instances' entries, as the server lists them.
+    fn provider_listing(&self) -> Vec<Value> {
+        if let Some(listing) = self.host.as_ref().and_then(|host| host.provider_listing()) {
+            return listing;
+        }
+        let checked_at = conn_support::time::iso_from_ms(conn_support::time::now_ms());
+        self.providers
+            .snapshot()
+            .iter()
+            .filter_map(|provider| provider.server_provider_entry(&checked_at))
+            .collect()
+    }
+
     /// `ProviderSwitchService.plan` for a model change on the thread's instance: the provider
     /// classifies it (`planSelectionTransition`) against its live session's capabilities.
     /// Without a session row the change applies at the next turn, as in T3. The plan travels
@@ -1773,6 +1818,9 @@ impl Inner {
             ));
         };
         let host = self.host.clone();
+        // The listing the selection admission reads, taken once per command that can carry
+        // a selection.
+        let listing = commands::names_selection(&command).then(|| self.provider_listing());
         self.ensure_effect_worker();
         #[cfg(test)]
         let inner = self.clone();
@@ -1830,6 +1878,15 @@ impl Inner {
                             "Provider instance \"{instance}\" is disabled for project {}.",
                             project.unwrap_or_default()
                         )));
+                    }
+                    // The provider admission hook (Phase 2E-4): the selection this command
+                    // starts work with or saves must be one the listing allows now. Not
+                    // recorded, so a corrected retry under the same id goes through.
+                    if let Some(listing) = &listing
+                        && let Err(error) = commands::admit_selection(&tx, &command, listing)
+                    {
+                        tx.rollback();
+                        return Err(error);
                     }
                     match handler(&mut tx, command) {
                         Ok(effects) => {
@@ -1893,6 +1950,7 @@ impl Inner {
         outcome.map_err(|e| match e {
             CommandError::Rejected(message) => DispatchError::Rejected(message),
             CommandError::ThreadArchived(message) => DispatchError::ThreadArchived(message),
+            CommandError::SelectionRefused(refusal) => DispatchError::SelectionRefused(refusal),
             CommandError::Store(message) if locked => DispatchError::StoreBusy(message),
             CommandError::Store(message) => DispatchError::Internal(message),
         })
@@ -2261,7 +2319,9 @@ impl Inner {
         };
         match receipt {
             Some(receipt) => replay(&key, receipt, false).map(drop).map_err(|e| match e {
-                CommandError::Rejected(message) | CommandError::ThreadArchived(message) => {
+                CommandError::Rejected(message)
+                | CommandError::ThreadArchived(message)
+                | CommandError::SelectionRefused(commands::SelectionRefusal { message, .. }) => {
                     (message, false)
                 }
                 CommandError::Store(message) => (message, true),
@@ -2274,7 +2334,14 @@ impl Inner {
         self: &Arc<Self>,
         input: Value,
         missing_base: MissingBase,
-    ) -> Result<Value, (String, bool)> {
+    ) -> Result<Value, LaunchFailure> {
+        self.admit_launch(&input).await?;
+        self.launch_admitted(input, missing_base).await
+    }
+
+    /// The launch's admission, before anything is made: the project, the provider instance's
+    /// enablement and the provider admission hook. A launch already accepted passes.
+    async fn admit_launch(&self, input: &Value) -> Result<(), LaunchFailure> {
         let command_id = input["commandId"].as_str().unwrap_or_default().to_owned();
         let thread_id = input["threadId"]
             .as_str()
@@ -2297,8 +2364,12 @@ impl Inner {
                 .as_str()
                 .map(str::to_owned),
         );
+        // The launch's selection passes the same admission as its `thread.create` will, before
+        // a worktree is made for it.
+        let listing = self.provider_listing();
+        let selection = input["modelSelection"].clone();
         let disabled = self
-            .db(move |store| -> Result<Option<String>, String> {
+            .db(move |store| -> Result<Option<LaunchFailure>, String> {
                 let accepted = store.receipt(&ids.0)?.is_some()
                     || store.accepted_first_message(&ids.1, &ids.2)?;
                 // T3's `resolve-project` step: a new thread never binds a project this server
@@ -2308,27 +2379,47 @@ impl Inner {
                     let found = tx.project(project);
                     tx.rollback();
                     if found?.is_none() {
-                        return Ok(Some(format!(
+                        return Ok(Some(LaunchFailure::from((format!(
                             "Project {project} was not found. conn_project_list lists this environment's projects."
-                        )));
+                        ), false))));
                     }
                 }
                 Ok(match (accepted, host, target) {
                     (false, Some(host), (Some(project), Some(instance)))
                         if !host.provider_instance_enabled(Some(&project), &instance) =>
                     {
-                        Some(format!(
+                        Some(LaunchFailure::from((format!(
                             "Provider instance \"{instance}\" is disabled for project {project}."
-                        ))
+                        ), false)))
                     }
+                    (false, ..) if selection.is_object() => commands::check_selection(
+                        &listing,
+                        &commands::normalize_model_selection(&selection),
+                    )
+                    .err()
+                    .map(LaunchFailure::from),
                     _ => None,
                 })
             })
             .await
             .map_err(|e| (e, true))?;
-        if let Some(refusal) = disabled {
-            return Err((refusal, false));
+        match disabled {
+            Some(refusal) => Err(refusal),
+            None => Ok(()),
         }
+    }
+
+    /// [`Self::launch`] after [`Self::admit_launch`] passed.
+    async fn launch_admitted(
+        self: &Arc<Self>,
+        input: Value,
+        missing_base: MissingBase,
+    ) -> Result<Value, LaunchFailure> {
+        let command_id = input["commandId"].as_str().unwrap_or_default().to_owned();
+        let thread_id = input["threadId"]
+            .as_str()
+            .map_or_else(|| format!("thread:{command_id}"), str::to_owned);
+        let message_command_id = format!("{command_id}:initial-message");
         // T3 reads the `:initial-message` receipt only when the claim needs a separate first
         // message; its own dispatch replays it then.
         self.refuse_receipt_for_other_thread(&command_id, &thread_id)
@@ -2339,13 +2430,13 @@ impl Inner {
         if strategy["type"] != "existing_folder"
             && strategy.get("folderPath").is_some_and(|v| !v.is_null())
         {
-            return Err((
+            return Err(LaunchFailure::from((
                 format!(
                     "folderPath belongs to an existing_folder launch, not to a `{}` launch.",
                     strategy["type"].as_str().unwrap_or("unknown")
                 ),
                 false,
-            ));
+            )));
         }
         // A thread that already exists under this id (a retry, or a reuse) keeps its folder
         // binding: only an `existing_folder` launch naming that same folder may continue it.
@@ -2362,13 +2453,13 @@ impl Inner {
             .await
             .map_err(|e| (e, true))?;
         if stored_folder.is_some() && strategy["type"] != "existing_folder" {
-            return Err((
+            return Err(LaunchFailure::from((
                 format!(
                     "Thread {thread_id} is bound to its own folder. A launch retry must name \
                      that folder with existing_folder."
                 ),
                 false,
-            ));
+            )));
         }
         let mut provisioned = None;
         let mut launch_folder = None;
@@ -2390,24 +2481,24 @@ impl Inner {
                     .iter()
                     .any(|key| strategy.get(*key).is_some_and(|v| !v.is_null()))
                 {
-                    return Err((
+                    return Err(LaunchFailure::from((
                         "An existing_folder launch cannot also name a worktree, base or \
                          branch."
                             .to_owned(),
                         false,
-                    ));
+                    )));
                 }
                 if input["reuseExistingThread"] == true {
-                    return Err((
+                    return Err(LaunchFailure::from((
                         "An existing_folder launch cannot reuse an existing thread.".to_owned(),
                         false,
-                    ));
+                    )));
                 }
                 let Some(path) = strategy["folderPath"].as_str() else {
-                    return Err((
+                    return Err(LaunchFailure::from((
                         "An existing_folder launch needs a folderPath.".to_owned(),
                         false,
-                    ));
+                    )));
                 };
                 let project = input["projectId"].as_str().unwrap_or_default();
                 let folder = self.admit_launch_folder(project, path).await?;
@@ -2424,13 +2515,13 @@ impl Inner {
                     .await
                     .map_err(|e| (e, true))?;
                 if existing && stored_folder != Some(json!(folder)) {
-                    return Err((
+                    return Err(LaunchFailure::from((
                         format!(
                             "Thread {thread_id} is not bound to the folder {folder}. A launch \
                              retry must name the thread's own folder."
                         ),
                         false,
-                    ));
+                    )));
                 }
                 launch_folder = Some(folder);
                 (Value::Null, Value::Null)
@@ -2457,27 +2548,34 @@ impl Inner {
                 }
             }
             other => {
-                return Err((
+                return Err(LaunchFailure::from((
                     format!(
                         "Conn Server cannot prepare a `{}` workspace yet.",
                         other.unwrap_or("unknown")
                     ),
                     false,
-                ));
+                )));
             }
         };
         let made_worktree = provisioned.is_some();
         let creation_source = input["creationSource"].as_str().unwrap_or("web").to_owned();
         // `ThreadLaunchService` records the launch's own actor (a scheduled task's creator).
         let created_by = input["createdBy"].as_str().unwrap_or("user").to_owned();
-        let to_err = |e: DispatchError| match e {
-            DispatchError::Rejected(message) | DispatchError::ThreadArchived(message) => {
-                let text = crate::families::MODE_REFUSALS
-                    .iter()
-                    .find_map(|code| message.strip_prefix(code)?.strip_prefix(": "));
-                (text.map_or(message.clone(), str::to_owned), false)
+        let to_err = |e: DispatchError| -> LaunchFailure {
+            match e {
+                DispatchError::Rejected(message) | DispatchError::ThreadArchived(message) => {
+                    let text = crate::families::MODE_REFUSALS
+                        .iter()
+                        .find_map(|code| message.strip_prefix(code)?.strip_prefix(": "));
+                    (text.map_or(message.clone(), str::to_owned), false).into()
+                }
+                // A first message refused by the admission hook (an accepted launch's thread,
+                // whose selection the listing no longer allows) keeps its kind.
+                DispatchError::SelectionRefused(refusal) => refusal.into(),
+                DispatchError::Internal(message) | DispatchError::StoreBusy(message) => {
+                    (message, true).into()
+                }
             }
-            DispatchError::Internal(message) | DispatchError::StoreBusy(message) => (message, true),
         };
         let first_message = input
             .get("initialMessage")
@@ -2590,12 +2688,12 @@ impl Inner {
                     .map(|receipt| receipt.command_type)
                     .unwrap_or_default();
                 if kind != "thread.create" {
-                    return Err((
+                    return Err(LaunchFailure::from((
                         format!(
                             "Command {command_id} was already handled as {kind} and cannot be replayed as a launch."
                         ),
                         false,
-                    ));
+                    )));
                 }
             }
             resumed = replayed;
@@ -2635,19 +2733,25 @@ impl Inner {
             .await
             .map_err(|e| (e, true))?;
         let Some((claimed_project, claimed_folder)) = claimed else {
-            return Err(("Project identity changed.".into(), false));
+            return Err(LaunchFailure::from((
+                "Project identity changed.".into(),
+                false,
+            )));
         };
         if claimed_project != input["projectId"] {
-            return Err(("Project identity changed.".into(), false));
+            return Err(LaunchFailure::from((
+                "Project identity changed.".into(),
+                false,
+            )));
         }
         if claimed_folder != launch_folder.as_ref().map_or(Value::Null, |f| json!(f)) {
-            return Err((
+            return Err(LaunchFailure::from((
                 format!(
                     "Thread {thread_id} is bound to another folder than this launch chose. \
                      Conn sends nothing to it."
                 ),
                 false,
-            ));
+            )));
         }
         let mut resumed = resumed;
         if let Some(mut command) = first_message.filter(|_| separate_message) {
@@ -2682,10 +2786,10 @@ impl Inner {
             match checkout {
                 Some(path) => command["launchCheckout"] = json!({"worktreePath": path}),
                 None if !sent => {
-                    return Err((
+                    return Err(LaunchFailure::from((
                         "The launch's checkout cannot be recovered.".to_owned(),
                         false,
-                    ));
+                    )));
                 }
                 None => {}
             }
@@ -2704,10 +2808,10 @@ impl Inner {
                 .await
                 .map_err(|e| (e, true))?;
             if !ran {
-                return Err((
+                return Err(LaunchFailure::from((
                     "Initial message was accepted without a durable run.".into(),
                     false,
-                ));
+                )));
             }
             sequence = Some(seq);
             resumed = replayed;
@@ -2726,7 +2830,10 @@ impl Inner {
             .ok_or_else(|| (format!("Thread {thread_id} does not exist."), false))?;
         // The answer is for the launch's project; a thread moved since is not its thread.
         if projection["thread"]["projectId"] != input["projectId"] {
-            return Err(("Project identity changed.".into(), false));
+            return Err(LaunchFailure::from((
+                "Project identity changed.".into(),
+                false,
+            )));
         }
         let mut result = json!({
             "threadId": thread_id,
@@ -2879,10 +2986,21 @@ fn dispatch_refusal(command: &Value, error: DispatchError) -> EngineError<Dispat
             });
             rejected(contract_error(body))
         }
+        DispatchError::SelectionRefused(refusal) => {
+            let mut body = body(&refusal.message);
+            body["cause"] = selection_refused_cause(refusal.kind);
+            rejected(contract_error(body))
+        }
         DispatchError::Internal(message) | DispatchError::StoreBusy(message) => {
             EngineError::Internal(message)
         }
     }
+}
+
+/// The `cause` of a dispatch or launch error that the provider admission hook refused: its
+/// [`crate::SELECTION_REFUSED_ERROR`] tag and the refused part.
+fn selection_refused_cause(kind: commands::SelectionRefusalKind) -> Value {
+    json!({"_tag": crate::SELECTION_REFUSED_ERROR, "refusal": kind.tag()})
 }
 
 /// An `OrchestrationV2DispatchCommandError` as T3's `ws.ts` builds it: a user-facing reason
@@ -2957,16 +3075,17 @@ impl Engine for SqliteEngine {
         })
     }
 
-    fn thread_folder_bound(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
+    fn thread_folder(&self, thread_id: &str) -> BoxFuture<'_, Result<Option<String>, String>> {
         let id = thread_id.to_owned();
         Box::pin(async move {
-            self.inner
-                .read(move |store| {
-                    Ok(store
-                        .thread_record(&id)?
-                        .is_some_and(|t| crate::directory::is_bound(&t)))
-                })
-                .await
+            let thread = self
+                .inner
+                .read(move |store| store.thread_record(&id))
+                .await?;
+            match thread {
+                Some(thread) => crate::directory::bound_folder(&thread).await,
+                None => Ok(None),
+            }
         })
     }
 
@@ -3122,7 +3241,11 @@ impl Engine for SqliteEngine {
                 .await
                 .map(|_| ())
                 .map_err(|e| match e {
-                    DispatchError::Rejected(message) | DispatchError::ThreadArchived(message) => {
+                    DispatchError::Rejected(message)
+                    | DispatchError::ThreadArchived(message)
+                    | DispatchError::SelectionRefused(commands::SelectionRefusal {
+                        message, ..
+                    }) => {
                         let refusal = crate::families::MODE_REFUSALS.iter().find_map(|code| {
                             let text = message.strip_prefix(code)?.strip_prefix(": ")?;
                             Some(json!({"code": code, "message": text}))
@@ -3149,7 +3272,11 @@ impl Engine for SqliteEngine {
                 .await
                 .map(|_| ())
                 .map_err(|e| match e {
-                    DispatchError::Rejected(message) | DispatchError::ThreadArchived(message) => {
+                    DispatchError::Rejected(message)
+                    | DispatchError::ThreadArchived(message)
+                    | DispatchError::SelectionRefused(commands::SelectionRefusal {
+                        message, ..
+                    }) => {
                         let refusal = crate::families::MODE_REFUSALS.iter().find_map(|code| {
                             let text = message.strip_prefix(code)?.strip_prefix(": ")?;
                             Some(json!({"code": code, "message": text}))
@@ -3242,7 +3369,11 @@ impl Engine for SqliteEngine {
             command["modeLimit"] = limit;
             match self.inner.dispatch_value(command).await {
                 Ok((sequence, _)) => Ok(sequence),
-                Err(DispatchError::Rejected(message) | DispatchError::ThreadArchived(message)) => {
+                Err(
+                    DispatchError::Rejected(message)
+                    | DispatchError::ThreadArchived(message)
+                    | DispatchError::SelectionRefused(commands::SelectionRefusal { message, .. }),
+                ) => {
                     let refusal = crate::families::MODE_REFUSALS.iter().find_map(|code| {
                         let text = message.strip_prefix(code)?.strip_prefix(": ")?;
                         Some(json!({"code": code, "message": text}))
@@ -3369,23 +3500,26 @@ impl Engine for SqliteEngine {
                     .shutting_down
                     .load(std::sync::atomic::Ordering::SeqCst)
                 {
-                    return Err(("The server is shutting down.".to_owned(), false));
+                    return Err(("The server is shutting down.".to_owned(), false).into());
                 }
                 inner.launch(detached, missing_base).await
             })
             .await
-            .unwrap_or_else(|e| Err((format!("launch ended: {e}"), true)))
-            .map_err(|(message, internal)| {
-                if internal {
-                    EngineError::Internal(message)
-                } else {
-                    EngineError::Rejected(json!({
-                        "_tag": "OrchestrationV2ThreadLaunchError",
-                        "commandId": input["commandId"],
-                        "projectId": input["projectId"],
-                        "message": message,
-                    }))
+            .unwrap_or_else(|e| Err((format!("launch ended: {e}"), true).into()))
+            .map_err(|failure| {
+                if failure.internal {
+                    return EngineError::Internal(failure.message);
                 }
+                let mut error = json!({
+                    "_tag": "OrchestrationV2ThreadLaunchError",
+                    "commandId": input["commandId"],
+                    "projectId": input["projectId"],
+                    "message": failure.message,
+                });
+                if let Some(kind) = failure.refusal {
+                    error["cause"] = selection_refused_cause(kind);
+                }
+                EngineError::Rejected(error)
             })
         })
     }

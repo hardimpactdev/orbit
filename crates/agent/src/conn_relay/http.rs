@@ -2,7 +2,7 @@ use std::io;
 use std::time::Duration;
 
 use futures::{Stream, TryStreamExt as _};
-use orbit_proto::conn::{LineDiff, Usage};
+use orbit_proto::conn::{LineDiff, ThreadActivity, Usage};
 use orbit_proto::rpc::{TaskMetricsReply, TaskTurn, TaskTurnModel, TaskTurnReply, TaskTurnTarget};
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::Serialize;
@@ -150,11 +150,26 @@ impl Session {
         thread: &str,
         timeout: Duration,
     ) -> TaskMetricsReply {
-        let (usage, line_diff) = tokio::join!(
+        let (usage, line_diff, activity) = tokio::join!(
             self.metric::<Usage>(http, thread, "usage", timeout),
             self.metric::<LineDiff>(http, thread, "line-diff", timeout),
+            tokio::time::timeout(timeout, self.activity(http, thread)),
         );
-        TaskMetricsReply { usage, line_diff }
+        TaskMetricsReply {
+            usage,
+            line_diff,
+            activity: activity.ok().flatten(),
+        }
+    }
+
+    /// The thread's live activity, from the read-only tools every Conn Server serves:
+    /// `conn_thread_read` for its runs and items, and `conn_thread_wait` with
+    /// `untilDelegatedWorkSettled` and a 1 ms limit for whether its delegated work is settled.
+    /// `None` when Conn did not answer the read.
+    async fn activity(&self, http: &Client, thread: &str) -> Option<ThreadActivity> {
+        // Dropping the session closes it in Conn, also when the metrics deadline cancels the read.
+        let mcp = self.wait_session(http).await.ok()?;
+        read_activity(&mcp.request(http), thread).await
     }
 
     async fn metric<T: DeserializeOwned>(
@@ -367,6 +382,61 @@ struct Project {
 
 const MCP_INVALID: &str = "conn.response_invalid: Conn returned an unreadable MCP answer";
 
+/// Reads [`ThreadActivity`] on an open MCP session. Unknown answer fields are ignored.
+async fn read_activity(mcp: &RequestBuilder, thread: &str) -> Option<ThreadActivity> {
+    #[derive(serde::Deserialize)]
+    struct Read {
+        thread: ReadThread,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ReadThread {
+        thread_id: String,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        active_run_id: Option<String>,
+        #[serde(default)]
+        run_count: u64,
+        #[serde(default)]
+        item_count: u64,
+        #[serde(default)]
+        updated_at: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Wait {
+        timed_out: bool,
+    }
+
+    let read: Read = tool(
+        mcp,
+        "conn_thread_read",
+        json!({"threadId": thread, "limit": 1, "runLimit": 1, "maxCharsPerItem": 1}),
+    )
+    .await
+    .ok()?;
+    if read.thread.thread_id != thread {
+        return None;
+    }
+    // A wait that times out at once means Conn still holds a run or delegated work open.
+    let wait = tool::<Wait>(
+        mcp,
+        "conn_thread_wait",
+        json!({"threadId": thread, "untilDelegatedWorkSettled": true, "timeoutMs": 1}),
+    )
+    .await
+    .ok();
+    Some(ThreadActivity {
+        status: read.thread.status,
+        active_run_id: read.thread.active_run_id,
+        run_count: read.thread.run_count,
+        item_count: read.thread.item_count,
+        updated_at: read.thread.updated_at,
+        work_settled: wait.map(|wait| !wait.timed_out),
+    })
+}
+
 /// Sends `call`'s prompt, on its thread or on one launched for it.
 async fn prompt(
     mcp: &RequestBuilder,
@@ -390,22 +460,19 @@ async fn prompt(
                 }),
             )
             .await?;
-            selection_applied(&model, launched.model_selection.as_ref())?;
+            match launched.model_selection.as_ref() {
+                // A retried launch replays the first one: its idle thread keeps the selection it launched with
+                // when that launch's first send was refused. A corrected selection is configured on it before
+                // the prompt goes out.
+                Some(saved) if saved.get("exact").is_none() && !selection_saved(&model, saved) => {
+                    configure(mcp, &launched.thread_id, &model).await?;
+                }
+                saved => selection_applied(&model, saved)?,
+            }
             launched.thread_id
         }
         TaskTurnTarget::Configure { thread_id, model } => {
-            let selection = model_selection(&model);
-            tool::<serde::de::IgnoredAny>(
-                mcp,
-                "conn_thread_configure",
-                json!({"threadId": thread_id, "modelSelection": selection}),
-            )
-            .await?;
-            // Read back what the Conn Server saved: it shows whether the selection was checked.
-            let saved =
-                tool::<Thread>(mcp, "conn_thread_configure", json!({"threadId": thread_id}))
-                    .await?;
-            selection_applied(&model, saved.model_selection.as_ref())?;
+            configure(mcp, &thread_id, &model).await?;
             thread_id
         }
     };
@@ -437,6 +504,45 @@ async fn prompt(
         thread_id,
         run_id: sent.run_id,
     })
+}
+
+/// Selects `model` on the thread, then reads back what the Conn Server saved: it shows whether the selection was
+/// checked.
+async fn configure(
+    mcp: &RequestBuilder,
+    thread_id: &str,
+    model: &TaskTurnModel,
+) -> Result<(), String> {
+    tool::<serde::de::IgnoredAny>(
+        mcp,
+        "conn_thread_configure",
+        json!({"threadId": thread_id, "modelSelection": model_selection(model)}),
+    )
+    .await?;
+    let saved =
+        tool::<Thread>(mcp, "conn_thread_configure", json!({"threadId": thread_id})).await?;
+    selection_applied(model, saved.model_selection.as_ref())
+}
+
+/// Whether a thread's saved selection is `model`: the same instance and model, and the effort as the value of the
+/// option the Conn Server turned it into, or no option when `model` has no effort. Option IDs stay the driver's.
+fn selection_saved(model: &TaskTurnModel, saved: &serde_json::Value) -> bool {
+    let values: Vec<&serde_json::Value> = match saved.get("options") {
+        Some(serde_json::Value::Array(options)) => {
+            options.iter().filter_map(|o| o.get("value")).collect()
+        }
+        Some(serde_json::Value::Object(options)) => options.values().collect(),
+        _ => Vec::new(),
+    };
+    let effort = match &model.effort {
+        Some(effort) => values
+            .iter()
+            .any(|value| value.as_str() == Some(effort.as_str())),
+        None => values.is_empty(),
+    };
+    saved.get("instanceId").and_then(serde_json::Value::as_str) == Some(model.instance_id.as_str())
+        && saved.get("model").and_then(serde_json::Value::as_str) == Some(model.model.as_str())
+        && effort
 }
 
 /// The text for an effort an older Conn Server accepted and did not apply.

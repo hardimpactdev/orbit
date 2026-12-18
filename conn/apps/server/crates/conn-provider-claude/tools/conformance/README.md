@@ -15,9 +15,10 @@ every SDK or CLI change and after porting an upstream provider fix. Exit 0 means
 
 - `stub-claude` stands in for the CLI. It records its argv, environment, working directory and
   every stdin line, and replays a recorded CLI transcript from `testdata/cli`.
-- `claudeConformance.test.ts` runs each scenario through the T3 server's own `ClaudeAdapterV2`
-  with its real Agent SDK query runner (`layerQueryRunner`), with the environment
-  `createClaudeAdapterV2` builds. `run.sh` copies it into the upstream checkout, runs it with
+- `claudeConformance.test.ts` runs each scenario through the T3 server's own Claude adapter
+  (`ClaudeAdapter.ts`, or `ClaudeAdapterV2.ts` before upstream #55591) with its real Agent SDK
+  query runner (`layerQueryRunner`), with the environment `createClaudeAdapter` builds. `run.sh`
+  copies it into the upstream checkout with the adapter module filled in, runs it with
   `vp test`, and deletes it.
 - `examples/conformance.rs` runs the same scenarios through `ClaudeProvider` and the SDK helper.
 - Both start from the same base environment (`env -i`, a throwaway `HOME`, an empty
