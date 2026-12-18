@@ -345,6 +345,10 @@ pub struct BrokerInspection {
     pub unit: String,
     /// The program the unit file's `ExecStart=` runs, `None` without a unit file.
     pub exec_start: Option<String>,
+    /// [`Self::exec_start`] with every symlink resolved on the node (a legacy unit runs
+    /// `/opt/orbit-runtime/current/bin/nats-server`, and `current` names a release), `None` when it does not resolve.
+    #[serde(default)]
+    pub exec_start_resolved: Option<String>,
     /// The unit's live main process.
     pub main_pid: Option<u32>,
     /// The main process's executable path and SHA-256.

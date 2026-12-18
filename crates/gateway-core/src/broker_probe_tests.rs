@@ -61,6 +61,7 @@ fn inspection(keys: &Keys) -> BrokerInspection {
     BrokerInspection {
         unit: UNIT.into(),
         exec_start: Some(binary.clone()),
+        exec_start_resolved: Some(binary.clone()),
         main_pid: Some(41),
         executable: Some(binary),
         executable_sha256: Some(nats::NATS_SERVER_LINUX_AMD64_SHA256.into()),
@@ -259,6 +260,25 @@ fn service_passes_the_pinned_unit_and_names_each_mismatch() {
     assert_eq!(
         codes(&check_service(&swapped)),
         vec!["service.executable_mismatch", "service.unpinned_binary"]
+    );
+
+    // A legacy Hub's unit runs `/opt/orbit-runtime/current/bin/nats-server`; the kernel names the release it resolves to.
+    let mut legacy = inspection(&keys);
+    legacy.exec_start = Some("/opt/orbit-runtime/current/bin/nats-server".into());
+    legacy.exec_start_resolved = Some("/opt/orbit-runtime/2026.12.1/bin/nats-server".into());
+    legacy.executable = legacy.exec_start_resolved.clone();
+    assert_eq!(
+        check_service(&legacy).status,
+        Status::Passed,
+        "{:?}",
+        check_service(&legacy)
+    );
+
+    let mut unresolved = legacy.clone();
+    unresolved.exec_start_resolved = None;
+    assert_eq!(
+        codes(&check_service(&unresolved)),
+        vec!["service.executable_mismatch"]
     );
 
     let mut elsewhere = inspection(&keys);

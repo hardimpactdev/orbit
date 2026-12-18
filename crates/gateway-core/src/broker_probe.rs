@@ -396,6 +396,8 @@ pub fn check_service(inspection: &BrokerInspection) -> Check {
     let mut facts = BTreeMap::new();
     facts.insert("unit", json!(inspection.unit));
     facts.insert("main_pid", json!(inspection.main_pid));
+    facts.insert("exec_start", json!(inspection.exec_start));
+    facts.insert("exec_start_resolved", json!(inspection.exec_start_resolved));
     facts.insert("executable", json!(inspection.executable));
     facts.insert("executable_sha256", json!(inspection.executable_sha256));
     facts.insert("args", json!(inspection.args));
@@ -422,7 +424,12 @@ pub fn check_service(inspection: &BrokerInspection) -> Check {
             format!("{UNIT} runs {program}, not nats-server"),
         )),
         Some(program) => {
-            if inspection.main_pid.is_some() && inspection.executable.as_deref() != Some(program) {
+            // The kernel names the main process's executable with every symlink resolved, so it is compared with the
+            // unit's program as the node resolves it, never with the literal `ExecStart=` path.
+            if inspection.main_pid.is_some()
+                && (inspection.exec_start_resolved.is_none()
+                    || inspection.executable != inspection.exec_start_resolved)
+            {
                 failures.push(fail(
                     "service.executable_mismatch",
                     format!(

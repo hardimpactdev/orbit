@@ -728,9 +728,14 @@ fn inspect_with(
     let exe = process("exe");
     let text = o.config.as_deref().unwrap_or("");
     let websocket_cert_file = value_of(text, "cert_file");
+    let exec_start = o.unit_file.as_deref().and_then(exec_program);
     Ok(BrokerInspection {
         unit: UNIT.to_owned(),
-        exec_start: o.unit_file.as_deref().and_then(exec_program),
+        exec_start_resolved: exec_start
+            .as_deref()
+            .and_then(|program| fs::canonicalize(program).ok())
+            .map(|path| path.display().to_string()),
+        exec_start,
         main_pid,
         executable: exe
             .as_ref()
@@ -1651,5 +1656,47 @@ mod tests {
             "{:?}",
             got.args
         );
+    }
+
+    /// A legacy Hub's unit runs `<runtime>/current/bin/nats-server`, `current` being a symlink to a release: the
+    /// inspection resolves it as the kernel names the running executable.
+    #[test]
+    fn inspect_resolves_a_symlinked_runtime_release_in_exec_start() {
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("runtime/2026.12.1/bin");
+        fs::create_dir_all(&release).unwrap();
+        let binary = release.join("nats-server");
+        fs::write(&binary, b"binary").unwrap();
+        let current = root.path().join("runtime/current");
+        std::os::unix::fs::symlink(root.path().join("runtime/2026.12.1"), &current).unwrap();
+        let unit_file = root.path().join("nats-server.service");
+        let literal = current.join("bin/nats-server");
+        fs::write(
+            &unit_file,
+            format!("[Service]\nExecStart={} -c {CONFIG}\n", literal.display()),
+        )
+        .unwrap();
+        let proc = root.path().join("proc");
+        fs::create_dir_all(proc.join("net")).unwrap();
+        fs::write(proc.join("net/tcp"), "  sl  local_address\n").unwrap();
+        fs::create_dir_all(proc.join("41/fd")).unwrap();
+        std::os::unix::fs::symlink(&binary, proc.join("41/exe")).unwrap();
+        let paths = Paths {
+            unit_file: unit_file.display().to_string(),
+            config: root.path().join("absent.conf").display().to_string(),
+            store: root.path().join("store").display().to_string(),
+            ..Paths::default()
+        };
+        let got = inspect_with(
+            &BrokerInspect { ports: vec![4222] },
+            &paths,
+            &proc,
+            Some(41),
+        )
+        .unwrap();
+        let real = fs::canonicalize(&binary).unwrap().display().to_string();
+        assert_eq!(got.exec_start.as_deref(), literal.to_str());
+        assert_eq!(got.exec_start_resolved.as_deref(), Some(real.as_str()));
+        assert_eq!(got.executable, got.exec_start_resolved);
     }
 }
