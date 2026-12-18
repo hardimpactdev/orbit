@@ -2173,8 +2173,6 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
      */
     func connectEnvironment(environmentId: String) 
     
-    func connectManually() 
-    
     func connectPrimaryAgent() 
     
     /**
@@ -2187,7 +2185,7 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
     func foreground() 
     
     /**
-     * The app's main session at launch: a saved manual server, else the primary agent.
+     * The app's main session at launch: the primary agent, reusing a saved Orbit session.
      */
     func launch(saved: FfiSavedSession?) 
     
@@ -2223,15 +2221,13 @@ public protocol ConnSessionProtocol: AnyObject, Sendable {
      */
     func orbitNodeName() async  -> String?
     
-    func pairManual(serverUrl: String, pairingCode: String) 
-    
     /**
      * Read at presentation time: a callback queued before a socket retry carries no stale rows.
      */
     func publishedShell(connectionId: UInt64)  -> FfiShellSnapshot?
     
     /**
-     * A linked environment's session at launch: its saved Orbit environment or manual server.
+     * A linked environment's session at launch: its saved Orbit environment, if any.
      */
     func restore(saved: FfiSavedSession?) 
     
@@ -2374,14 +2370,6 @@ open func connectEnvironment(environmentId: String)  {try! rustCall() {
 }
 }
     
-open func connectManually()  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_conn_ffi_fn_method_connsession_connect_manually(
-            self.uniffiCloneHandle(),uniffiCallStatus
-    )
-}
-}
-    
 open func connectPrimaryAgent()  {try! rustCall() {
         uniffiCallStatus in
     uniffi_conn_ffi_fn_method_connsession_connect_primary_agent(
@@ -2421,7 +2409,7 @@ open func foreground()  {try! rustCall() {
 }
     
     /**
-     * The app's main session at launch: a saved manual server, else the primary agent.
+     * The app's main session at launch: the primary agent, reusing a saved Orbit session.
      */
 open func launch(saved: FfiSavedSession?)  {try! rustCall() {
         uniffiCallStatus in
@@ -2530,16 +2518,6 @@ open func orbitNodeName()async  -> String?  {
         )
 }
     
-open func pairManual(serverUrl: String, pairingCode: String)  {try! rustCall() {
-        uniffiCallStatus in
-    uniffi_conn_ffi_fn_method_connsession_pair_manual(
-            self.uniffiCloneHandle(),
-        FfiConverterString.lower(serverUrl),
-        FfiConverterString.lower(pairingCode),uniffiCallStatus
-    )
-}
-}
-    
     /**
      * Read at presentation time: a callback queued before a socket retry carries no stale rows.
      */
@@ -2554,7 +2532,7 @@ open func publishedShell(connectionId: UInt64) -> FfiShellSnapshot?  {
 }
     
     /**
-     * A linked environment's session at launch: its saved Orbit environment or manual server.
+     * A linked environment's session at launch: its saved Orbit environment, if any.
      */
 open func restore(saved: FfiSavedSession?)  {try! rustCall() {
         uniffiCallStatus in
@@ -11468,8 +11446,8 @@ public struct FfiSessionState: Equatable, Hashable {
     public var offlineReady: Bool
     public var showsOffline: Bool
     /**
-     * This session has had a working connection since launch (or since the user last chose to
-     * connect manually). The app then keeps the workspace up through reconnects and re-pairs.
+     * This session has had a working connection since launch (or since the user last signed
+     * out). The app then keeps the workspace up through reconnects and re-pairs.
      */
     public var hasConnected: Bool
     /**
@@ -11498,8 +11476,8 @@ public struct FfiSessionState: Equatable, Hashable {
          * The connection's offline thread cache is open; read it with [`ConnSession::offline_reader`].
          */offlineReady: Bool, showsOffline: Bool, 
         /**
-         * This session has had a working connection since launch (or since the user last chose to
-         * connect manually). The app then keeps the workspace up through reconnects and re-pairs.
+         * This session has had a working connection since launch (or since the user last signed
+         * out). The app then keeps the workspace up through reconnects and re-pairs.
          */hasConnected: Bool, 
         /**
          * Grows when this scope connects to a different server than before (an Orbit primary
@@ -18755,7 +18733,7 @@ public func FfiConverterTypeFfiSendMode_lower(_ value: FfiSendMode) -> RustBuffe
 public enum FfiSessionPhase: Equatable, Hashable {
     
     /**
-     * No attempt: the pairing form, with the last manual failure if any.
+     * No attempt: signed out, or a start that failed with no attempt left, with its message.
      */
     case idle(message: String?
     )
@@ -18879,11 +18857,6 @@ public enum FfiSessionTarget: Equatable, Hashable {
      */
     case environment(environmentId: String, wake: Bool
     )
-    /**
-     * A server paired by URL.
-     */
-    case manual(serverUrl: String
-    )
 
 
 
@@ -18910,9 +18883,6 @@ public struct FfiConverterTypeFfiSessionTarget: FfiConverterRustBuffer {
         case 2: return .environment(environmentId: try FfiConverterString.read(from: &buf), wake: try FfiConverterBool.read(from: &buf)
         )
         
-        case 3: return .manual(serverUrl: try FfiConverterString.read(from: &buf)
-        )
-        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -18929,11 +18899,6 @@ public struct FfiConverterTypeFfiSessionTarget: FfiConverterRustBuffer {
             writeInt(&buf, Int32(2))
             FfiConverterString.write(environmentId, into: &buf)
             FfiConverterBool.write(wake, into: &buf)
-            
-        
-        case let .manual(serverUrl):
-            writeInt(&buf, Int32(3))
-            FfiConverterString.write(serverUrl, into: &buf)
             
         }
     }
@@ -24504,9 +24469,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_connsession_connect_environment() != 29138) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_connsession_connect_manually() != 23016) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_conn_ffi_checksum_method_connsession_connect_primary_agent() != 43391) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -24519,7 +24481,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_connsession_foreground() != 24799) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_connsession_launch() != 24523) {
+    if (uniffi_conn_ffi_checksum_method_connsession_launch() != 22962) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_launch_view() != 22571) {
@@ -24540,13 +24502,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_connsession_orbit_node_name() != 53982) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_connsession_pair_manual() != 12047) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_conn_ffi_checksum_method_connsession_published_shell() != 24802) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_connsession_restore() != 5191) {
+    if (uniffi_conn_ffi_checksum_method_connsession_restore() != 63665) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_connsession_retry() != 5291) {
