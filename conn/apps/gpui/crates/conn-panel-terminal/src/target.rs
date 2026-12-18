@@ -1,10 +1,10 @@
 //! Where a thread's terminal runs, and which session belongs to which thread.
 //!
-//! A terminal belongs to the thread on screen. A thread on this Mac's own server gets a local
-//! PTY. A thread on a linked environment (or on a primary server that runs elsewhere) gets a
-//! shell on that machine, through that connection's `terminal.*` RPCs (T3 Conn's terminal
-//! protocol). Sessions are keyed by environment and thread, so one thread's terminal never shows
-//! on another.
+//! A terminal belongs to the thread on screen. Its shell runs on the thread's server, through
+//! that connection's `terminal.*` RPCs (T3 Conn's terminal protocol), so it outlives this app.
+//! That holds for a server on this Mac too, and before Orbit confirms one: the terminal waits for
+//! the connection. Only the offline demo fixture, which has no server, gets a local PTY.
+//! Sessions are keyed by environment and thread, so one thread's terminal never shows on another.
 
 use conn_contract::TerminalAttachInput;
 
@@ -52,20 +52,15 @@ pub struct TerminalTarget {
     pub remote: bool,
 }
 
-/// Whether the primary server at `url` runs on this Mac. An unknown address counts as local, as
-/// the terminal did before it followed the thread.
-pub fn is_local_server_url(url: Option<&str>) -> bool {
-    let Some(host) = url
-        .and_then(|url| url::Url::parse(url).ok())
-        .and_then(|url| url.host_str().map(str::to_owned))
-    else {
-        return true;
-    };
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+/// Whether the thread's shell runs on its server (`terminal.attach`) rather than as a PTY on this
+/// Mac. `linked` is a thread on a linked environment; `primary_server` is the primary server's
+/// address, `None` before Orbit confirms one; `offline_demo` is the offline demo fixture, which
+/// never has a server.
+///
+/// A server on this Mac (a loopback address) still runs the shell, so it outlives the app. With
+/// no server yet the terminal waits for the Hub-confirmed connection and never starts here.
+pub fn runs_on_server(linked: bool, primary_server: Option<&str>, offline_demo: bool) -> bool {
+    linked || primary_server.is_some() || !offline_demo
 }
 
 /// The tab title: `Terminal`, or `Terminal · agent` when the machine is known.
@@ -124,13 +119,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loopback_servers_are_local_and_others_are_not() {
-        assert!(is_local_server_url(Some("http://127.0.0.1:3780/")));
-        assert!(is_local_server_url(Some("http://localhost:3780")));
-        assert!(is_local_server_url(Some("http://[::1]:3780")));
-        assert!(is_local_server_url(None));
-        assert!(!is_local_server_url(Some("https://agent.example.com")));
-        assert!(!is_local_server_url(Some("http://10.0.0.8:3780")));
+    fn every_server_runs_the_shell_even_on_this_mac() {
+        for url in [
+            "http://127.0.0.1:3891/",
+            "http://localhost:3780",
+            "http://[::1]:3780",
+            "http://10.44.0.18:3773",
+            "https://agent.example.com",
+        ] {
+            assert!(runs_on_server(false, Some(url), false), "{url}");
+            assert!(runs_on_server(false, Some(url), true), "{url}");
+        }
+    }
+
+    #[test]
+    fn no_server_yet_waits_and_only_the_offline_demo_runs_locally() {
+        assert!(
+            runs_on_server(false, None, false),
+            "before Orbit confirms a server the terminal waits for it"
+        );
+        assert!(
+            !runs_on_server(false, None, true),
+            "the offline demo fixture has no server to ask"
+        );
+        assert!(
+            runs_on_server(true, None, true),
+            "a linked thread never runs here"
+        );
     }
 
     #[test]

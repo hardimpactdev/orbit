@@ -28,9 +28,7 @@ use conn_state::environments::{LinkedShellSnapshot, LinkedShells, Origins};
 use gpui_kit::Context;
 
 use super::ConnApp;
-use crate::panels::terminal_target::{
-    SessionKey, TerminalFolder, TerminalTarget, is_local_server_url,
-};
+use crate::panels::terminal_target::{SessionKey, TerminalFolder, TerminalTarget, runs_on_server};
 
 /// How often a linked shell is written at most: the file is megabytes.
 pub(super) const SHELL_SAVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -1181,9 +1179,10 @@ impl ConnApp {
         }
     }
 
-    /// Where the terminal of what is open runs. A thread on a linked environment (or on a primary
-    /// server that is not on this Mac) gets its shell on that server, in the thread's folder
-    /// there; any other thread keeps the local shell, still in the thread's folder.
+    /// Where the terminal of what is open runs: on the thread's server through `terminal.attach`,
+    /// in the thread's folder there, also when that server is on this Mac. Before Orbit confirms
+    /// a server (`AwaitOrbit`) the terminal waits for that connection and starts nothing here.
+    /// Only the offline demo fixture, which has no server, keeps a local shell.
     ///
     /// `folder` is the thread's binding as its record says. A bound folder travels as `cwd` with
     /// [`TerminalFolder::Bound`]: the local shell checks it on this Mac before each launch, and a
@@ -1201,7 +1200,11 @@ impl ConnApp {
             ThreadFolder::InvalidBinding => (None, TerminalFolder::Invalid),
         };
         let environment = self.context_environment();
-        let remote = environment.is_some() || !is_local_server_url(self.server_url.as_deref());
+        let remote = runs_on_server(
+            environment.is_some(),
+            self.server_url.as_deref(),
+            self.offline_demo,
+        );
         let label = match environment.as_deref() {
             Some(id) => self
                 .linked

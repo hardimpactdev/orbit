@@ -411,6 +411,10 @@ pub(crate) struct ConnApp {
     /// The connected primary confirmed `primary_environment` since it (re)connected. Until
     /// then an agent's panel request is refused: its thread could be another server's.
     primary_confirmed: bool,
+    /// The window opened on the offline demo fixture (`Launch::Demo`), with no server. Only then,
+    /// and only while no server is chosen, does the terminal run a local shell; a launch that
+    /// awaits Orbit waits for the Hub-confirmed server's `terminal.attach` instead.
+    offline_demo: bool,
     /// App-owned Orbit Tasks client & shared NATS follower (`EVENTS` + `PROFILE_NOTICES`),
     /// independent of whether the Tasks panel is mounted.
     orbit_tasks: std::sync::Arc<crate::orbit_tasks::OrbitTasksRuntime>,
@@ -704,7 +708,7 @@ impl ConnApp {
         let server_label = server.as_ref().and_then(|s| s.label.clone());
         let initial_orbit_server_id = server.as_ref().and_then(|s| s.orbit_server_id.clone());
 
-        let (shell, connection) = match server {
+        let (shell, connection, offline_demo) = match server {
             Some(startup) => {
                 let (connection, events) = Self::start_connection(
                     startup.config,
@@ -712,11 +716,11 @@ impl ConnApp {
                     startup.orbit_server_id.is_some(),
                 );
                 Self::pump_events(1, startup.orbit_server_id, events, cx);
-                (ShellState::default(), Some(connection))
+                (ShellState::default(), Some(connection), false)
             }
             // A saved Orbit session waits for the Hub: no fixture, and no connection yet.
             None if crate::live::launch() == crate::live::Launch::AwaitOrbit => {
-                (ShellState::default(), None)
+                (ShellState::default(), None, false)
             }
             None => {
                 let shell = demo_shell_state();
@@ -728,7 +732,7 @@ impl ConnApp {
                     layout.selected_project_id = Some(thread.project_id.clone());
                     layout.selected_thread_id = Some(thread.id.clone());
                 }
-                (shell, None)
+                (shell, None, true)
             }
         };
 
@@ -1178,6 +1182,7 @@ impl ConnApp {
             browser_unusable: false,
             primary_environment: None,
             primary_confirmed: false,
+            offline_demo,
             orbit_tasks,
             right_panel_add_menu_open: false,
             right_panel_maximized: false,
