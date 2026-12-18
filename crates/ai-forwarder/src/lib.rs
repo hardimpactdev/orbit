@@ -32,7 +32,7 @@ pub use task_guard::{
     CredentialClient, CredentialDecision, CredentialRequest, InstanceCredential, TaskGuard,
     TaskGuardClient, TaskGuardDecision, TaskGuardRequest, credential_subject, task_guard_subject,
 };
-pub use watch::{Connection, connection_options, follow, track_connection};
+pub use watch::{Connection, PermissionRefresh, connection_options, follow, track_connection};
 
 /// Fixed port on the private Instance bridge gateway.
 pub const PORT: u16 = 8319;

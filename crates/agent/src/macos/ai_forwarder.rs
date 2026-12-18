@@ -49,14 +49,14 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::Context as _;
 use orbit_ai_forwarder::codex_config as codex_config_for;
 use orbit_ai_forwarder::{
-    Forwarder, PORT, TaskGuardClient, connection_options, container_environment, follow,
-    node_proof, placeholder,
+    Forwarder, PORT, PermissionRefresh, TaskGuardClient, connection_options, container_environment,
+    follow, node_proof, placeholder,
 };
 use orbit_proto::{ActionError, action, subject};
 use serde_json::{Value, json};
@@ -289,11 +289,17 @@ async fn supervise(settings: &Settings, clones: &'static Clones) -> anyhow::Resu
         &settings.subject_prefix,
         &settings.node,
     )?;
-    let (options, connection) = connection_options(seed.to_owned(), subject::inbox(&settings.node));
+    let refresh = Arc::<PermissionRefresh>::default();
+    let (options, connection) = connection_options(
+        seed.to_owned(),
+        subject::inbox(&settings.node),
+        Arc::clone(&refresh),
+    );
     let client = options
         .connect(&settings.nats_url)
         .await
         .context("connect the model forwarder to NATS")?;
+    refresh.attach(&client);
     let (current, snapshot) = watch::channel(None);
     let mut wakes = clones.wakes();
 
