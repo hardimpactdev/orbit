@@ -34420,6 +34420,10 @@
             ],
             "description": "Why the Factory merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
           },
+          "evidence": {
+            "$ref": "#/components/schemas/TaskEvidence",
+            "description": "Only on `task:show` (`GET /api/v1/tasks/{task}`) and its MCP tool, never on `task:list` rows."
+          },
           "hub": {
             "type": "object",
             "required": [
@@ -34507,10 +34511,6 @@
             },
             "description": "Read-only snapshot for Hub. Commands recheck admission when invoked.",
             "title": "HubTaskState"
-          },
-          "evidence": {
-            "$ref": "#/components/schemas/TaskEvidence",
-            "description": "Only on `task:show` (`GET /api/v1/tasks/{task}`) and its MCP tool, never on `task:list` rows."
           }
         }
       },
