@@ -1,132 +1,13 @@
-//! The private DNS zone the hub answers. A port of Orbit's listener catalog (`PrivateDnsAnswerCatalog`,
-//! `CatalogPrivateDnsAnswerSelector`, `WireGuardDnsRequesterResolver`, `ClusterRouterDnsSelection` overrides; the
-//! shape `DnsmasqPrivateDnsManager` writes to `catalog.json`), with the answer rules of `docs/reference/private-dns.md`.
-//!
-//! - `records`: exact names (Route domains, `gateway.orbit` and the other platform names).
-//! - `suffixes`: Cluster and Node TLDs; a suffix answers itself and every name below it.
-//! - `requesters`: WireGuard source address → node; `overrides`: per node, a name or suffix with another address. This
-//!   is the split horizon that gives a Cluster's members its Router's LAN address.
-//!
-//! Lookup order, as Orbit's: the requester's override for the exact name, the exact record, then the suffix (the
-//! requester's override for that suffix first). Changes from Orbit, both from ADR 0248: the most specific suffix wins
-//! (dnsmasq's rule) where Orbit took the first in file order, and a non-A question on a zone name answers NODATA where
-//! Orbit forwarded it (and answered unknown types as A).
+//! The private DNS zone the hub answers: [`Zone`] and its lookup are `orbit-vpn-zone`'s, the one shape the Gateway
+//! builds (`orbit-gateway-core`'s `vpn_zone`) and this agent validates, saves and serves (see [`super::dns`]). The
+//! lookup order and the changes from Orbit are documented there.
 
-use std::{
-    collections::BTreeMap,
-    net::{IpAddr, Ipv4Addr},
-};
-
-use serde::{Deserialize, Serialize};
-
-use super::net::valid_domain;
-
-/// TTL of every answer (`PrivateDnsAnswerExpiry`).
-pub const TTL: u32 = orbit_proto::cluster::DNS_TTL;
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct Zone {
-    #[serde(default)]
-    pub records: BTreeMap<String, Ipv4Addr>,
-    #[serde(default)]
-    pub suffixes: BTreeMap<String, Ipv4Addr>,
-    #[serde(default)]
-    pub requesters: BTreeMap<IpAddr, String>,
-    #[serde(default)]
-    pub overrides: BTreeMap<String, BTreeMap<String, Ipv4Addr>>,
-}
-
-/// What a question gets.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Answer {
-    /// One A record, authoritative.
-    Address(Ipv4Addr),
-    /// The name is in the zone but has no record of the asked type: NOERROR, no answer.
-    NoData,
-    /// Not a zone name: the hub's upstream resolvers answer it.
-    Forward,
-}
-
-/// At most this many entries per map, so a zone stays a small file.
-const MAX_ENTRIES: usize = 100_000;
-
-impl Zone {
-    pub fn validate(&self) -> Result<(), String> {
-        let invalid = |what: String| Err(format!("vpn.dns_zone_invalid: {what}"));
-        for map in [&self.records, &self.suffixes] {
-            if map.len() > MAX_ENTRIES {
-                return invalid("too many entries".into());
-            }
-            if let Some(name) = map.keys().find(|n| !valid_domain(n)) {
-                return invalid(format!("name {name:?}"));
-            }
-        }
-        if self.requesters.len() > MAX_ENTRIES {
-            return invalid("too many requesters".into());
-        }
-        for (node, names) in &self.overrides {
-            if !self.requesters.values().any(|n| n == node) {
-                return invalid(format!("override for {node:?}, which is no requester"));
-            }
-            if let Some(name) = names.keys().find(|n| !valid_domain(n)) {
-                return invalid(format!("override name {name:?}"));
-            }
-        }
-        Ok(())
-    }
-
-    /// Answers a question for `name` (any case, with or without the final dot) from `source`.
-    pub fn answer(&self, name: &str, is_a: bool, source: IpAddr) -> Answer {
-        let name = normalize(name);
-        let overrides = self
-            .requesters
-            .get(&canonical(source))
-            .and_then(|node| self.overrides.get(node));
-        let found = overrides
-            .and_then(|o| o.get(&name))
-            .or_else(|| self.records.get(&name))
-            .copied()
-            .or_else(|| {
-                let suffix = self.suffix_of(&name)?;
-                overrides
-                    .and_then(|o| o.get(suffix))
-                    .or_else(|| self.suffixes.get(suffix))
-                    .copied()
-            });
-        match found {
-            Some(address) if is_a => Answer::Address(address),
-            Some(_) => Answer::NoData,
-            None => Answer::Forward,
-        }
-    }
-
-    /// The most specific suffix that is `name` or one of its parents.
-    fn suffix_of(&self, name: &str) -> Option<&str> {
-        let mut candidate = name;
-        loop {
-            if let Some((key, _)) = self.suffixes.get_key_value(candidate) {
-                return Some(key);
-            }
-            candidate = candidate.split_once('.')?.1;
-        }
-    }
-}
-
-/// Lowercase, without the final dot (`DnsQuestion`).
-pub fn normalize(name: &str) -> String {
-    name.trim_end_matches('.').to_ascii_lowercase()
-}
-
-/// An IPv4 address seen as `::ffff:a.b.c.d` on a dual-stack socket is the IPv4 address (`inet_pton` normalization).
-fn canonical(source: IpAddr) -> IpAddr {
-    match source {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
-        v4 => v4,
-    }
-}
+pub use orbit_vpn_zone::{Answer, Zone};
 
 #[cfg(test)]
 mod tests {
+    use std::{collections::BTreeMap, net::Ipv4Addr};
+
     use super::*;
 
     fn zone() -> Zone {

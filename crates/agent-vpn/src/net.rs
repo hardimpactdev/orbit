@@ -70,19 +70,8 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-/// A DNS name Orbit routes or answers: lowercase labels of `[a-z0-9-]`, 1 to 63 bytes each, at most 253 in all, with
-/// no leading or trailing dot. Orbit's `PeerDnsPolicy` and `DnsQuestion` normalize to this form.
-pub fn valid_domain(name: &str) -> bool {
-    (1..=253).contains(&name.len())
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-}
+/// A DNS name Orbit routes or answers: the zone's own check, so a routed name and a zone name agree.
+pub use orbit_vpn_zone::valid_domain;
 
 /// A Linux interface name: 1 to 15 bytes, none of `/`, whitespace or `:`.
 pub fn valid_interface(name: &str) -> bool {
