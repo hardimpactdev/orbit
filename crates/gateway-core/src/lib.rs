@@ -27,6 +27,8 @@ pub mod state;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod testing;
 pub mod validation;
+/// The Rust-owned operation definitions, for handler crates that register a defined route.
+pub use orbit_gateway_operations;
 pub use state::{AppState, Config, Serving};
 pub mod access;
 pub mod bootstrap;
