@@ -153,9 +153,31 @@ pub fn fence(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
     retire_with(ctx, params, orbit_agent_vpn::fence_hub)
 }
 
-/// `vpn.hub_retire`. The private DNS stays.
+/// `vpn.hub_retire`. The private DNS stays. Once the hub is gone the node no longer holds the `vpn` role: its role
+/// mark goes, so the node takes `node.wireguard_converge` as any peer. The `dns` mark and its server stay.
 pub fn retire(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
-    retire_with(ctx, params, orbit_agent_vpn::retire_hub)
+    retire_with(ctx, params, |host| {
+        let mut out = orbit_agent_vpn::retire_hub(host)?;
+        let mark = std::path::Path::new(&ctx.roles.role_marks()).join("vpn");
+        let forgot = match std::fs::remove_file(&mark) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(format!("vpn.hub_retire_failed: forget role vpn: {err}")),
+        };
+        out["role_forgotten"] = json!(forgot);
+        Ok(out)
+    })
+}
+
+/// `vpn.hub_handshakes`: the hub's peers as the kernel runs them. Changes nothing.
+pub fn handshakes(ctx: &Context, params: &Value) -> Result<Value, ActionError> {
+    let order: HubRetirement = input(params)?;
+    order
+        .validate()
+        .map_err(|err| ActionError::coded("hub_switch.input_invalid", err))?;
+    let host = orbit_agent_vpn::host(ctx.roles.wireguard_interface(), &ctx.roles.prefix)
+        .map_err(vpn_failure)?;
+    orbit_agent_vpn::handoff::handshakes(&host).map_err(vpn_failure)
 }
 
 fn broker_failure(code: &str) -> impl Fn(String) -> ActionError + '_ {
@@ -381,6 +403,7 @@ mod tests {
             action::HUB_SWITCH_ROLLBACK,
             action::VPN_HUB_FENCE,
             action::VPN_HUB_RETIRE,
+            action::VPN_HUB_HANDSHAKES,
             action::BROKER_PASSIVE_INSTALL,
             action::BROKER_HANDOFF_STAGE,
             action::BROKER_SOURCE_FENCE,

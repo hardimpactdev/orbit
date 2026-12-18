@@ -518,9 +518,17 @@ const IMAGE_PACKAGES: [&str; 8] = [
 /// The small command-line tools a development Instance image adds for the people and agents working in it. `pkgconf`
 /// provides `pkg-config`; `fd-find` names its command `fdfind`, which [`FD_LINK`] also makes `fd`. `python3` runs the
 /// task instance's `orbit-receipt`, which needs only Python 3.9's standard library: the image names it rather than
-/// relying on the stock Ubuntu image to carry it.
-const DEV_PACKAGES: [&str; 7] = [
-    "jq", "ripgrep", "fd-find", "make", "pkgconf", "file", "python3",
+/// relying on the stock Ubuntu image to carry it. `musl-tools` provides `musl-gcc`, which Conn Server's x86_64 musl
+/// production build links with in a task check (`monorepo/check.py`), as CI's does.
+const DEV_PACKAGES: [&str; 8] = [
+    "jq",
+    "ripgrep",
+    "fd-find",
+    "make",
+    "pkgconf",
+    "file",
+    "python3",
+    "musl-tools",
 ];
 
 /// `fd` for `fd-find`'s `fdfind`, as upstream names it.

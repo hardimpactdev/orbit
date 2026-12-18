@@ -532,7 +532,7 @@ async fn settled(app: &Application, id: uuid::Uuid, task: i64) -> db::Operation 
     host.wait_operation(id, Duration::from_secs(5))
         .await
         .unwrap();
-    let _lock = host.lock("tasks", &task.to_string()).await.unwrap();
+    crate::api::tests::task_settled(app, task).await;
     db::get_operation(id).await.unwrap().unwrap()
 }
 

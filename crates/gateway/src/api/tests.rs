@@ -86,6 +86,43 @@ pub(crate) async fn settle_run(
     crate::conn_relay::observed(node, &settled).await.unwrap();
 }
 
+/// How long each phase of [`admission_signals_settled`] and [`task_settled`] may take before the test fails. Above 10 s:
+/// a resume a copy-admission signal starts can wait that long for its admission decision.
+const SETTLE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Waits until every admission signal `app` sent so far was handled by every enabled extension. Signals of other
+/// applications, such as a parallel test's, are not waited for. Panics after [`SETTLE_WAIT`].
+pub(crate) async fn admission_signals_settled(app: &Application) {
+    let state = app.resolve::<crate::AppState>().await;
+    tokio::time::timeout(SETTLE_WAIT, state.admission_signals.settled())
+        .await
+        .unwrap_or_else(|_| panic!("admission signals did not settle within {SETTLE_WAIT:?}"));
+}
+
+/// Waits until every admission signal `app` sent so far was handled, then until no start, cancel, resume or merge
+/// holds task `task`, so the work a signal or an Operation started for it has ended. Each phase panics after
+/// [`SETTLE_WAIT`], naming the phase and the task.
+pub(crate) async fn task_settled(app: &Application, task: impl std::fmt::Display) {
+    let task = task.to_string();
+    let state = app.resolve::<crate::AppState>().await;
+    tokio::time::timeout(SETTLE_WAIT, state.admission_signals.settled())
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "admission signals did not settle within {SETTLE_WAIT:?} while settling task {task}"
+            )
+        });
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let lock = tokio::time::timeout(SETTLE_WAIT, host.lock("tasks", &task))
+        .await
+        .unwrap_or_else(|_| {
+            panic!("the tasks lock for task {task} was not free within {SETTLE_WAIT:?}")
+        });
+    drop(lock.unwrap_or_else(|error| {
+        panic!("could not take the tasks lock for task {task}: {error:?}")
+    }));
+}
+
 /// A test application whose node.add gives up at once.
 fn zero_timeout() -> Application {
     crate::app::testing_with(|s| s.node_add_timeout = TimeDelta::zero())
@@ -1230,15 +1267,25 @@ async fn resume_takes_back_the_instances_running_operations_hold(app: Applicatio
     let mut restarted = (*state).clone();
     restarted.locks = crate::locks::Locks::default();
     assert!(!restarted.locks.held(&held));
+    // A claim on the node parks the rebuilt deploy before it starts, so its failure on the missing Instance cannot
+    // release the hold before the check.
+    let node = crate::locks::Key::new(crate::locks::ResourceKind::Node, "n");
+    let parked = restarted.locks.try_claim([node.clone()]).unwrap();
     crate::operations::resume(&restarted).await.unwrap();
     assert!(
         restarted
             .locks
             .held_by(&held, &crate::operations::instances::busy_kinds())
     );
-    // Its end releases the hold (here on the Gateway the end reaches).
+    // Freed, it runs; its end releases the hold (here on the Gateway the end reaches).
+    drop(parked);
     finished(&state, &deploy.id.to_string()).await;
     assert!(!state.locks.held(&held));
+    // The woken job leaves neither its hold nor its node entry behind on the restarted map.
+    let free = std::time::Duration::from_secs(5);
+    let kinds = crate::operations::instances::busy_kinds();
+    assert!(restarted.locks.wait_free(&held, &kinds, free).await);
+    restarted.locks.claim([node], Some(free)).await.unwrap();
 }
 
 #[laravel::test(app = crate::app::testing)]

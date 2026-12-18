@@ -152,6 +152,25 @@ pub async fn active_dns_owner() -> Result<std::result::Result<DnsOwner, DnsOwner
     }))
 }
 
+/// How many nodes hold `vpn` `active`. A hub relocation keeps it at one or fewer at every commit.
+pub async fn active_hubs() -> Result<i64> {
+    Ok(
+        sql("SELECT COUNT(*) FROM node_roles WHERE role = 'vpn' AND status = 'active'")?
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0),
+    )
+}
+
+/// Forgets what the hub and the peers last applied, so the next push sends the hub input and the peer policy again.
+/// The zone digest and the first explicit converge stay.
+pub async fn reset_convergence() -> Result<()> {
+    sql("UPDATE vpn SET applied_input = NULL, peer_policy = NULL WHERE id = 1")?
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// Records what the hub answered to `vpn.converge`.
 pub async fn set_converged(digest: &str, input: &str, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE vpn SET zone_digest = ?1, applied_input = ?2, converged_at = ?3 WHERE id = 1")?

@@ -17,7 +17,7 @@ use orbit_proto::{
 use serde_json::{Value, json};
 
 use super::{C1, T, lifecycle_done, ready, reserved, show, todo_task};
-use crate::api::tests::{TestState, call, finished};
+use crate::api::tests::{TestState, admission_signals_settled, call, finished};
 use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, clusters, instances as idb};
 
@@ -233,8 +233,8 @@ async fn begin_start(app: &Application, s: &TestState, task: &Value) -> db::Oper
     db::get_operation(done.id).await.unwrap().unwrap()
 }
 
-async fn settle_linux_wakeups() {
-    orbit_gateway_core::extensions::copy_admission_signals_settled().await;
+async fn settle_linux_wakeups(app: &Application) {
+    admission_signals_settled(app).await;
     crate::extensions::settle_background().await;
 }
 
@@ -392,7 +392,7 @@ async fn linux_task_fifo_no_head_of_line_blocking_and_preserved_queued_at(app: A
         );
         assert_eq!(shown["start_waiting"]["position"], pos);
     }
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let qa_before = queued_at_col(&task_a).await.expect("task A queued_at");
 
     // Cancel Task C while waiting -> waiting state and reservation cleaned up.
@@ -408,7 +408,7 @@ async fn linux_task_fifo_no_head_of_line_blocking_and_preserved_queued_at(app: A
     idb::set_power(shark_holder, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
 
     let copy_b = task_copy(proj_b, &task_b)
         .await
@@ -431,7 +431,7 @@ async fn linux_task_fifo_no_head_of_line_blocking_and_preserved_queued_at(app: A
     idb::set_power(beast_holder, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
 
     let copy_a = task_copy(proj_a, &task_a)
         .await
@@ -521,7 +521,7 @@ async fn linux_task_concurrent_race_for_last_slot_admits_one_and_queues_second(a
     idb::set_power(winner_id, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
 
     // 2. Feature `instance:create` + `task:start` racing for the single slot on `beast` (`task_slots = 1`).
     // A feature create is never blocked by `task_slots` and never takes the slot, so the task always admits.
@@ -589,7 +589,7 @@ async fn linux_task_slots_count_task_instances_never_feature_instances(app: Appl
     idb::set_power(features[0], idb::power::AWAKE, Utc::now())
         .await
         .unwrap();
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     assert!(task_copy(project, &waiter).await.is_none());
     assert_eq!(
         show(&s, &waiter).await["start_waiting"]["code"],
@@ -602,7 +602,7 @@ async fn linux_task_slots_count_task_instances_never_feature_instances(app: Appl
     idb::set_power(held, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let copy = wait_task_copy(project, &waiter).await;
     assert_eq!(copy.node, "beast");
     let created = wait_create_for(&s, copy.id).await;
@@ -634,7 +634,7 @@ async fn linux_task_parked_task_instance_frees_its_slot_for_a_queued_start(app: 
         .unwrap();
     assert_eq!(ended.status, orbit_extension::OperationStatus::Succeeded);
     assert_eq!(idb::get(parked).await.unwrap().unwrap().power, "asleep");
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let copy = wait_task_copy(project, &waiter).await;
     assert_eq!(copy.node, "beast");
     let created = wait_create_for(&s, copy.id).await;
@@ -767,7 +767,7 @@ async fn linux_task_waiting_task_parks_when_its_nodes_agent_comes_back_and_a_que
     crate::extensions::reconcile_runtime("tasks").await;
     settle_sleeps(1).await;
     assert_eq!(idb::get(copy).await.unwrap().unwrap().power, "awake");
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     assert!(task_copy(project, &waiter).await.is_none());
 
     let put = async |beat: &orbit_proto::Heartbeat| {
@@ -785,7 +785,7 @@ async fn linux_task_waiting_task_parks_when_its_nodes_agent_comes_back_and_a_que
     // The old agent process keeps beating: no event, nothing is tried again.
     let old = s.presence.online_heartbeat("beast").unwrap();
     put(&old).await;
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(sleeps(), 1);
 
@@ -797,10 +797,10 @@ async fn linux_task_waiting_task_parks_when_its_nodes_agent_comes_back_and_a_que
     beat.sent_at = beat.started_at;
     assert_eq!(beat.version, old.version);
     put(&beat).await;
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     settle_sleeps(2).await;
     assert_eq!(idb::get(copy).await.unwrap().unwrap().power, "asleep");
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let admitted = wait_task_copy(project, &waiter).await;
     assert_eq!(admitted.node, "beast");
     let created = wait_create_for(&s, admitted.id).await;
@@ -808,7 +808,7 @@ async fn linux_task_waiting_task_parks_when_its_nodes_agent_comes_back_and_a_que
 
     // The new process's next heartbeats are no event either.
     put(&beat).await;
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(sleeps(), 2);
 }
@@ -842,7 +842,7 @@ async fn linux_task_waiting_task_parks_when_its_offline_node_comes_online(app: A
             .await
             .unwrap()
     );
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     for _ in 0..400 {
         if idb::get(copy).await.unwrap().unwrap().power == "asleep" {
             break;
@@ -905,7 +905,7 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
     assert_eq!(st, StatusCode::ACCEPTED, "{body}");
     let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let c_destroy = task_copy(project, &t_destroy)
         .await
         .expect("destroy commit woke t_destroy");
@@ -940,7 +940,7 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
     );
     let resp = orbit_gateway_core::power_notices::answer(&s, "beast", &notice).await;
     assert!(resp.ok, "{resp:?}");
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let c_sleep = task_copy(project, &t_sleep)
         .await
         .expect("sleep commit woke t_sleep");
@@ -956,7 +956,7 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
         INSTANCE_TASK_CAPACITY_REACHED
     );
     enable_replica(&s, default_id, "shark").await;
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let c_replica = task_copy(project, &t_replica)
         .await
         .expect("replica verified publish woke t_replica");
@@ -970,7 +970,7 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
         INSTANCE_TASK_CAPACITY_REACHED
     );
     patch_task_settings(&s, "shark", json!(true), json!(2)).await;
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let c_settings = task_copy(project, &t_settings)
         .await
         .expect("task_slots raise woke t_settings");
@@ -996,7 +996,7 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
             .await
             .unwrap()
     );
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let c_online = task_copy(project, &t_online)
         .await
         .expect("node online transition woke t_online");
@@ -1032,7 +1032,7 @@ async fn linux_task_event_driven_wakeups_on_destroy_sleep_replica_settings_onlin
         .await
         .unwrap();
     crate::extensions::reconcile_runtime("tasks").await;
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let c_restart = task_copy(project, &t_restart)
         .await
         .expect("reconcile_runtime woke persisted Linux FIFO waiter");
@@ -1071,7 +1071,7 @@ async fn linux_task_failed_create_releases_slot_and_wakes_waiter(app: Applicatio
         failed_provision.status,
         orbit_extension::OperationStatus::Failed
     );
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
 
     let failed_copy = task_copy(project, &t_fail).await.unwrap();
     assert_eq!(failed_copy.status, idb::status::FAILED);
@@ -1129,7 +1129,7 @@ async fn linux_task_failed_destroy_keeps_slot_while_destroying_and_wakes_on_fail
         1,
         "destroying copy stays counted until deletion commits or fails"
     );
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     assert_eq!(
         task_copy(project, &t_wait).await,
         None,
@@ -1145,7 +1145,7 @@ async fn linux_task_failed_destroy_keeps_slot_while_destroying_and_wakes_on_fail
         idb::status::FAILED
     );
 
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let woken = task_copy(project, &t_wait)
         .await
         .expect("failed destroy woke t_wait");
@@ -1220,7 +1220,7 @@ async fn linux_task_retrying_failed_pinned_copy_enforces_task_slots_and_keeps_pi
     idb::set_power(holder, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
 
     let created = wait_create_for(&s, pinned_copy.id).await;
     assert_eq!(created["status"], "succeeded", "{created}");
@@ -1277,7 +1277,7 @@ async fn linux_task_strict_fifo_prevents_queue_jumping_without_hol_blocking(app:
     //    it enqueues behind `t_a1`, wakes the drain worker, and admits onto idle Shark with zero HOL blocking!
     let t_b1 = todo_task(&s, proj_b).await;
     let _ = begin_start(&app, &s, &t_b1).await;
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let copy_b1 = task_copy(proj_b, &t_b1)
         .await
         .expect("fresh Project B task admitted on idle Shark without HOL blocking");
@@ -1302,7 +1302,7 @@ async fn linux_task_strict_fifo_prevents_queue_jumping_without_hol_blocking(app:
         op_a2.result.as_ref().unwrap()["waiting"]["code"],
         INSTANCE_TASK_CAPACITY_REACHED
     );
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
 
     let copy_a1 = task_copy(proj_a, &t_a1)
         .await
@@ -1359,7 +1359,7 @@ async fn linux_task_resumed_from_seed_wait_into_capacity_wait_wakes_cleanly(app:
     orbit_gateway_core::extensions::copy_admission_may_reopen(default_id)
         .await
         .unwrap();
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
 
     let shown = show(&s, &t_seed).await;
     assert_eq!(
@@ -1373,7 +1373,7 @@ async fn linux_task_resumed_from_seed_wait_into_capacity_wait_wakes_cleanly(app:
     idb::set_power(holder, idb::power::ASLEEP, Utc::now())
         .await
         .unwrap();
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let copy_seed = task_copy(project, &t_seed)
         .await
         .expect("resumed task woke once capacity freed");
@@ -1407,7 +1407,7 @@ async fn linux_task_resumed_from_seed_wait_into_capacity_wait_wakes_cleanly(app:
     );
     reopen_res.unwrap();
     sleep_res.unwrap();
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
 
     let copy_race = wait_task_copy(project, &t_race).await;
     assert_eq!(copy_race.node, "beast");
@@ -1454,7 +1454,7 @@ async fn linux_task_wakes_on_replica_opt_out_fallback_and_instance_transfer(app:
     // Disabling `task_instances` on `shark` returns the Project to unconfigured fallback on `beast`
     // and wakes `t_fallback` post-commit!
     patch_task_settings(&s, "shark", json!(false), json!(null)).await;
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let copy_fallback = task_copy(project, &t_fallback)
         .await
         .expect("disabling replica woke t_fallback onto unconfigured default beast");
@@ -1479,7 +1479,7 @@ async fn linux_task_wakes_on_replica_opt_out_fallback_and_instance_transfer(app:
     )
     .await
     .unwrap();
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let copy_transfer = task_copy(project, &t_transfer)
         .await
         .expect("instance transfer off beast woke t_transfer");
@@ -1564,7 +1564,7 @@ async fn linux_task_admitted_after_a_stale_replica_refreshes_by_itself(app: Appl
     );
     let verified = refreshed_replica(&s, default_id, "shark", &failed["id"]).await;
     assert_eq!(verified["status"], "succeeded", "{verified}");
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     assert_eq!(wait_task_copy(project, &task).await.node, "shark");
 }
 
@@ -1628,7 +1628,7 @@ async fn linux_queue_ignores_non_task_node_convergence_and_full_capacity_wakes(a
         .await
         .unwrap();
     orbit_gateway_core::extensions::node_converged("beast").await;
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
 
     assert_eq!(
         count_provisions().await,
@@ -1647,7 +1647,7 @@ async fn linux_queue_ignores_non_task_node_convergence_and_full_capacity_wakes(a
     assert_eq!(st, StatusCode::ACCEPTED, "{body}");
     let done = finished(&s, body["data"]["id"].as_str().unwrap()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     assert_eq!(wait_task_copy(project, &queued_task).await.node, "beast");
 }
 
@@ -1814,7 +1814,7 @@ async fn incoming_task_transfer_blocks_placement_and_pinned_retry_until_failure_
     assert_eq!(failed_transfer["status"], "failed", "{failed_transfer}");
     assert_eq!(idb::incoming_task_transfer_count("shark").await.unwrap(), 0);
 
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let woke = wait_task_copy(project, &t_fresh).await;
     assert_eq!(
         woke.node, "shark",
@@ -1911,7 +1911,7 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
     assert_eq!(st, StatusCode::ACCEPTED, "{body}");
     let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
     assert_eq!(done.status, orbit_extension::OperationStatus::Succeeded);
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     assert_eq!(reserved(&moved).await.as_deref(), Some(name.as_str()));
     assert_eq!(queued_at_col(&moved).await, queued_at);
     assert_eq!(show(&s, &moved).await["start_waiting"]["position"], 2);
@@ -1928,7 +1928,7 @@ async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_li
         orbit_extension::OperationStatus::Succeeded,
         "{done:?}"
     );
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let next = wait_task_copy(project, &created).await;
     assert_eq!(next.node, "beast");
     for (place, task) in (1..).zip([&moved, &json!(factory)]) {
@@ -1963,7 +1963,7 @@ async fn the_gateway_start_queues_unqueued_todo_tasks_once(app: Application) {
     .unwrap();
 
     crate::extensions::reconcile_runtime("tasks").await;
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let host = app.resolve::<dyn orbit_extension::Host>().await;
     let ops: Vec<String> = db::sql("SELECT id FROM operations WHERE kind = 'tasks.provision'")
         .unwrap()
@@ -1979,7 +1979,7 @@ async fn the_gateway_start_queues_unqueued_todo_tasks_once(app: Application) {
             .await
             .unwrap();
     }
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     // Oldest ready first: the first task to enter todo holds the first place.
     for (place, task) in (1..).zip([&first, &second]) {
         let shown = show(&s, task).await;
@@ -2002,7 +2002,7 @@ async fn the_gateway_start_queues_unqueued_todo_tasks_once(app: Application) {
         .unwrap();
 
     crate::extensions::reconcile_runtime("tasks").await;
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     assert_eq!((reserved(&first).await, reserved(&second).await), names);
     assert_eq!(reserved(&flagged).await, None);
     assert_eq!(
@@ -2075,7 +2075,7 @@ async fn a_resumed_start_whose_copy_holds_the_last_slot_replays_it_before_the_qu
         Some("ai_router.guards_unavailable"),
         "{resumed:?}"
     );
-    settle_linux_wakeups().await;
+    settle_linux_wakeups(&app).await;
     let queued = db::sql("SELECT queued_at IS NOT NULL FROM task_instances WHERE task_id = ?1")
         .unwrap()
         .bind(cut.as_i64().unwrap())

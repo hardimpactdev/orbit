@@ -992,7 +992,10 @@ impl ConnApp {
             );
         let project_id = Some(thread.project_id.clone());
         // Match the foreground panel context: remote roots are valid metadata for web
-        // panels. Only the MCP scope omits a linked or non-project workspace.
+        // panels. Only the MCP scope omits a linked or non-project workspace. Like the
+        // foreground panels, this keeps the worktree or project root for a bound thread until
+        // Commander Files and relative links serve bound threads (2G-7); the Station checks a
+        // bound thread's folder for the MCP path tools itself.
         let workspace_root = thread.worktree_path.clone().or(project_root);
         // Every bridged host takes this MCP scope from its owner, whatever its panel id.
         let mcp = crate::panels::web_panel::WebPanelMcpScope {

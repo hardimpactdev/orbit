@@ -135,6 +135,16 @@ impl<'a> ThreadRecord<'a> {
             .filter(|p| !p.is_empty())
     }
 
+    /// How the record binds the thread to its own folder, read before any empty-string
+    /// filtering: a stored `Some("")` is an invalid binding, never an unbound thread.
+    #[must_use]
+    pub fn folder(self) -> ThreadFolder<'a> {
+        ThreadFolder::of(
+            record_field!(self, folder_path).as_deref(),
+            record_field!(self, worktree_path).as_deref(),
+        )
+    }
+
     /// The shell row, for what only the shell carries (run status, background tasks).
     #[must_use]
     pub fn listed(self) -> Option<&'a ThreadShell> {
@@ -206,10 +216,78 @@ impl<'a> ThreadRecord<'a> {
     }
 }
 
-/// The folder the thread works in: its worktree, else its project's root.
+/// How a thread record binds the thread to its own folder (`folderPath`), from the record
+/// alone. It mirrors the Station's `directory::resolve` and never touches the filesystem:
+/// this crate also runs on the iPhone, and a linked thread's folder is on another machine.
+/// Whether the folder still exists is checked only where a local shell starts in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadFolder<'a> {
+    /// No binding (missing or null): the thread works in its worktree or project root.
+    Unbound,
+    /// Bound to this canonical absolute path.
+    Bound(&'a str),
+    /// A binding that cannot be used: an empty path (a stored value of another type decodes
+    /// as one), a relative or non-canonical path, or a managed worktree beside the folder.
+    /// Nothing may fall back to the worktree or the project root for it.
+    InvalidBinding,
+}
+
+impl<'a> ThreadFolder<'a> {
+    /// The binding of a record holding `folder_path` and `worktree_path` exactly as stored
+    /// (`Some("")` included, before any empty-string filtering).
+    #[must_use]
+    pub fn of(folder_path: Option<&'a str>, worktree_path: Option<&str>) -> Self {
+        let Some(path) = folder_path else {
+            return Self::Unbound;
+        };
+        // The Station refuses a folder beside any stored worktree value, even an empty one.
+        if worktree_path.is_some() || !is_canonical_absolute(path) {
+            return Self::InvalidBinding;
+        }
+        Self::Bound(path)
+    }
+
+    /// Whether the record carries a folder binding, valid or not.
+    #[must_use]
+    pub fn is_bound(self) -> bool {
+        !matches!(self, Self::Unbound)
+    }
+}
+
+/// `path` is absolute and already normalized: no empty part, no `.` or `..`, no trailing
+/// separator, no NUL. Only the string is read (the Station's `check_form`).
+fn is_canonical_absolute(path: &str) -> bool {
+    use std::path::{Component, Path, PathBuf};
+    if path.is_empty() || path.contains('\0') {
+        return false;
+    }
+    let parsed = Path::new(path);
+    if !parsed.is_absolute() {
+        return false;
+    }
+    let mut rebuilt = PathBuf::new();
+    for component in parsed.components() {
+        match component {
+            Component::RootDir | Component::Prefix(_) | Component::Normal(_) => {
+                rebuilt.push(component);
+            }
+            Component::CurDir | Component::ParentDir => return false,
+        }
+    }
+    rebuilt.as_os_str() == parsed.as_os_str()
+}
+
+/// The folder the thread works in: its bound folder, else its worktree, else its project's
+/// root. `None` for an invalid binding, so copy-path, Git status and Git init never act on
+/// the worktree, the project root or a malformed path instead.
 #[must_use]
 pub fn thread_cwd<'a>(shell: &ShellState, thread: impl Into<ThreadRecord<'a>>) -> Option<String> {
     let thread = thread.into();
+    match thread.folder() {
+        ThreadFolder::Bound(path) => return Some(path.to_owned()),
+        ThreadFolder::InvalidBinding => return None,
+        ThreadFolder::Unbound => {}
+    }
     thread.worktree_path().map(str::to_owned).or_else(|| {
         shell
             .project(thread.project_id())
@@ -1786,6 +1864,139 @@ mod tests {
             let g = open_after.goal().expect("Gamma active");
             assert_eq!(g.objective, "Gamma");
             assert_eq!(g.status, GoalStatus::Active);
+        }
+    }
+
+    /// A shell with project `p` rooted at `/Users/nick/apps` and the listed `threads`.
+    fn shell_with_project(threads: Vec<ThreadShell>) -> ShellState {
+        let project: crate::ProjectShell = conn_contract::from_json(json!({
+            "id": "p", "title": "apps", "workspaceRoot": "/Users/nick/apps",
+            "defaultModelSelection": null, "scripts": [],
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
+            "deletedAt": null
+        }))
+        .expect("project decodes");
+        ShellState::from_parts(vec![project], threads, Vec::new(), Some(1))
+    }
+
+    /// The open-only record of thread `id` in project `p`, its wire record edited by `edit`.
+    fn open_only(id: &str, edit: impl FnOnce(&mut Value)) -> ThreadState {
+        let frames: Vec<Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/thread_turn_stream.json"))
+                .expect("fixture decodes");
+        let mut snap = frames[0].clone();
+        let thread = &mut snap["projection"]["thread"];
+        thread["id"] = json!(id);
+        thread["projectId"] = json!("p");
+        edit(thread);
+        let mut timeline = ThreadState::new(id);
+        timeline.apply(serde_json::from_value(snap).expect("snapshot decodes"));
+        timeline
+    }
+
+    /// `folderPath` on the record, as the wire carries it (absent when `None`).
+    fn bind(folder: Option<Value>, worktree: Option<&str>) -> impl Fn(&mut Value) {
+        move |value: &mut Value| {
+            if let Some(folder) = &folder {
+                value["folderPath"] = folder.clone();
+            }
+            value["worktreePath"] = worktree.map_or(Value::Null, |w| json!(w));
+        }
+    }
+
+    #[test]
+    fn folder_binding_is_read_from_the_record_alone() {
+        assert_eq!(ThreadFolder::of(None, None), ThreadFolder::Unbound);
+        assert_eq!(ThreadFolder::of(None, Some("/w")), ThreadFolder::Unbound);
+        assert_eq!(
+            ThreadFolder::of(Some("/Users/nick/notes"), None),
+            ThreadFolder::Bound("/Users/nick/notes")
+        );
+        assert_eq!(ThreadFolder::of(Some("/"), None), ThreadFolder::Bound("/"));
+        for malformed in [
+            "",
+            "notes",
+            "./notes",
+            "/Users/nick/../notes",
+            "/Users/nick/./notes",
+            "/Users/nick/notes/",
+            "/Users//nick",
+            "/Users/nick\0/notes",
+        ] {
+            assert_eq!(
+                ThreadFolder::of(Some(malformed), None),
+                ThreadFolder::InvalidBinding,
+                "{malformed:?} is not a usable binding"
+            );
+        }
+        // A folder beside any stored worktree, even an empty one, is a conflict.
+        for worktree in ["/Users/nick/apps/wt", ""] {
+            assert_eq!(
+                ThreadFolder::of(Some("/Users/nick/notes"), Some(worktree)),
+                ThreadFolder::InvalidBinding
+            );
+        }
+        assert!(ThreadFolder::InvalidBinding.is_bound());
+        assert!(!ThreadFolder::Unbound.is_bound());
+    }
+
+    #[test]
+    fn thread_cwd_follows_the_binding_for_listed_and_open_only_records() {
+        // (folderPath, worktreePath, expected binding, expected cwd)
+        let cases: [(Option<Value>, Option<&str>, ThreadFolder<'_>, Option<&str>); 7] = [
+            (None, None, ThreadFolder::Unbound, Some("/Users/nick/apps")),
+            (
+                Some(Value::Null),
+                Some("/Users/nick/apps/wt"),
+                ThreadFolder::Unbound,
+                Some("/Users/nick/apps/wt"),
+            ),
+            (
+                Some(json!("/Users/nick/notes")),
+                None,
+                ThreadFolder::Bound("/Users/nick/notes"),
+                Some("/Users/nick/notes"),
+            ),
+            // `Some("")` is an invalid binding: no fallback to the project root.
+            (Some(json!("")), None, ThreadFolder::InvalidBinding, None),
+            // A binding of another type decodes as `Some("")`.
+            (Some(json!(42)), None, ThreadFolder::InvalidBinding, None),
+            (
+                Some(json!("notes")),
+                None,
+                ThreadFolder::InvalidBinding,
+                None,
+            ),
+            // Conflicting metadata: no fallback to the worktree.
+            (
+                Some(json!("/Users/nick/notes")),
+                Some("/Users/nick/apps/wt"),
+                ThreadFolder::InvalidBinding,
+                None,
+            ),
+        ];
+        for (folder, worktree, binding, cwd) in cases {
+            let listed = thread("t", "p", bind(folder.clone(), worktree));
+            let shell = shell_with_project(vec![listed]);
+            let record = ThreadRecord::resolve(&shell, None, "t").expect("listed");
+            assert!(record.listed().is_some());
+            assert_eq!(record.folder(), binding, "listed {folder:?}");
+            assert_eq!(
+                thread_cwd(&shell, record).as_deref(),
+                cwd,
+                "listed {folder:?}"
+            );
+
+            let shell = shell_with_project(Vec::new());
+            let timeline = open_only("t", bind(folder.clone(), worktree));
+            let record = ThreadRecord::resolve(&shell, Some(&timeline), "t").expect("open");
+            assert!(record.listed().is_none());
+            assert_eq!(record.folder(), binding, "open-only {folder:?}");
+            assert_eq!(
+                thread_cwd(&shell, record).as_deref(),
+                cwd,
+                "open-only {folder:?}"
+            );
         }
     }
 }

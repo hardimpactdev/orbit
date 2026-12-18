@@ -879,24 +879,28 @@ pub(crate) async fn force_push_profile_sections(
     client.patch_sections(profile_id, &patches).await
 }
 
-/// Retrieves the held bearer session for an Orbit Instance.
-pub(crate) async fn orbit_held_session(
+/// The connection plan for an Orbit Node or Instance, once the Hub confirms its held session.
+///
+/// This is the shared rule in `conn-orbit` ([`OrbitFleetClient::resolve_environment_connect`]):
+/// every Orbit connection the app opens (a chosen target, a restored primary, a linked
+/// environment) starts from this plan, never from a saved bearer.
+pub(crate) async fn orbit_confirmed_connect(
     server_id: String,
-) -> Result<conn_desktop::orbit::OrbitHeldSession, ProfileError> {
+) -> Result<conn_desktop::orbit::EnvironmentConnectPlan, ProfileError> {
     #[cfg(test)]
     if let Some(transport) = held_session_gateway::scripted(&server_id) {
         return OrbitFleetClient::new(transport)
-            .held_session(&server_id)
+            .resolve_environment_connect(&server_id)
             .await;
     }
     let client =
         OrbitFleetClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
-    client.held_session(&server_id).await
+    client.resolve_environment_connect(&server_id).await
 }
 
 /// Test seam: a scripted Gateway for one environment's held-session read. The app's entry points
-/// still go through [`orbit_held_session`] and the shared [`OrbitFleetClient::held_session`];
-/// only the transport under them is replaced. Keyed by environment, so parallel tests that use
+/// still go through [`orbit_confirmed_connect`] and the shared
+/// [`OrbitFleetClient::resolve_environment_connect`]; only the transport under them is replaced. Keyed by environment, so parallel tests that use
 /// distinct ids never share a script.
 #[cfg(test)]
 pub(crate) mod held_session_gateway {

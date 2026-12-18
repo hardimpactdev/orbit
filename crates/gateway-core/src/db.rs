@@ -1125,7 +1125,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         }
         // Only after the holds went: a waiting copy that rechecks admission must not find this Operation running.
         if let Some(instance) = seeded {
-            crate::extensions::spawn_copy_admission_signal(instance);
+            crate::extensions::spawn_copy_admission_signal(instance).await;
         }
         Ok(())
     })

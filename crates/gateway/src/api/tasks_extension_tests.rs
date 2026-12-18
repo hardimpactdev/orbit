@@ -6,7 +6,7 @@ use laravel::Application;
 use laravel::testing::MakesHttpRequests;
 use serde_json::{Value, json};
 
-use crate::api::tests::{TestState, call, state};
+use crate::api::tests::{TestState, admission_signals_settled, call, state, task_settled};
 use crate::db;
 
 const T: &str = "/api/v1/tasks";
@@ -1038,23 +1038,6 @@ async fn last_provision() -> db::Operation {
         .await
         .unwrap()
         .unwrap()
-}
-
-/// Waits until every copy-admission signal sent so far was handled, then until no start, cancel or resume holds the
-/// task, so the resume a signal started has ended.
-async fn task_settled(app: &Application, task: &Value) {
-    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
-    tokio::time::timeout(
-        WAIT,
-        orbit_gateway_core::extensions::copy_admission_signals_settled(),
-    )
-    .await
-    .expect("copy-admission signals did not settle within 10 s");
-    let host = app.resolve::<dyn orbit_extension::Host>().await;
-    let lock = tokio::time::timeout(WAIT, host.lock("tasks", &task.to_string()))
-        .await
-        .unwrap_or_else(|_| panic!("the tasks lock for task {task} was not free within 10 s"));
-    drop(lock.unwrap());
 }
 
 const C1: &str = "1111111111111111111111111111111111111111";
@@ -5484,7 +5467,7 @@ async fn interrupted_start_replays_after_default_promotion() {
 
         let (status, body) = promote_instance(&s, staged).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        orbit_gateway_core::extensions::copy_admission_signals_settled().await;
+        admission_signals_settled(&app).await;
         let promoted = db::instances::by_name(project, "default")
             .await
             .unwrap()

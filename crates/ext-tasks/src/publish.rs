@@ -4,8 +4,8 @@ use std::{future::Future, sync::Arc, time::Duration};
 
 use chrono::{DateTime, Utc};
 use orbit_extension::{
-    Host, HostResult, OperationStatus, PublishedPullRequest, Refusal, ReviewedPullRequest,
-    TaskPullRequest,
+    Host, HostResult, OperationOutput, OperationStatus, PublishedPullRequest, Refusal,
+    ReviewedPullRequest, TaskPullRequest,
     task_merge::TaskMergeQueue,
     task_publication::{TaskPublicationHook, TaskPublished},
 };
@@ -355,12 +355,16 @@ async fn step<T: Send + 'static>(
     let lock = host.try_lock(SLUG, &format!("{kind}:{task}"))?;
     let (send, receive) = tokio::sync::oneshot::channel();
     let operation = host
-        .start_internal_operation(
+        .start_internal_operation_with_input(
             kind,
+            crate::operation_input(task),
             lock,
             Box::pin(async move {
                 let result = job.await;
-                let status = result.as_ref().map(|_| ()).map_err(Clone::clone);
+                let status = result
+                    .as_ref()
+                    .map(|_| OperationOutput::default())
+                    .map_err(Clone::clone);
                 let _ = send.send(result);
                 status
             }),

@@ -12,10 +12,12 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{linked_mini_shell, mount_two_thread_app, render_frames};
+use super::{
+    linked_mini_shell, make_thread_shell, mount_two_thread_app, render_frames, two_project_shell,
+};
 use crate::live::RT;
 use crate::panels::terminal::TerminalPanel;
-use crate::panels::terminal_target::{SessionKey, TerminalTarget};
+use crate::panels::terminal_target::{SessionKey, TerminalFolder, TerminalTarget};
 
 type Requests = std::sync::mpsc::Receiver<(String, Value)>;
 
@@ -96,8 +98,22 @@ fn target(environment: Option<&str>, thread: &str, cwd: &str, remote: bool) -> T
             thread: Some(thread.to_owned()),
         },
         cwd: Some(cwd.to_owned()),
+        folder: TerminalFolder::Unbound,
         label: environment.map(str::to_owned),
         remote,
+    }
+}
+
+/// A target for a thread bound to its own folder `path` (as the record carries it).
+fn bound_target(
+    environment: Option<&str>,
+    thread: &str,
+    path: &str,
+    remote: bool,
+) -> TerminalTarget {
+    TerminalTarget {
+        folder: TerminalFolder::Bound,
+        ..target(environment, thread, path, remote)
     }
 }
 
@@ -669,6 +685,362 @@ fn the_app_points_the_terminal_at_the_threads_machine_and_folder(cx: &mut TestAp
         shown.cwd.is_some(),
         "and still opens in the thread's folder"
     );
+}
+
+// ------------------------------------------------ a thread bound to its own folder
+
+/// A fresh, canonical scratch directory (the Mac's temp folder sits behind `/var` -> `/private`),
+/// removed on drop.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = std::fs::canonicalize(std::env::temp_dir()).expect("temp dir resolves");
+        let dir = base.join(format!("conn-bound-term-{}-{name}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        Self(dir)
+    }
+
+    fn path(&self, rel: &str) -> String {
+        self.0.join(rel).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn launched_in(cx: &mut TestAppContext, panel: &Entity<TerminalPanel>) -> Option<String> {
+    cx.read(|cx| panel.read(cx).launched_in_for_test())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn failure(cx: &mut TestAppContext, panel: &Entity<TerminalPanel>) -> Option<String> {
+    cx.read(|cx| panel.read(cx).failure_for_test())
+}
+
+fn restart(cx: &mut TestAppContext, panel: &Entity<TerminalPanel>) {
+    cx.update(|cx| panel.update(cx, |panel, cx| panel.restart_for_test(cx)));
+}
+
+/// Shows `target` and asserts the folder check is pending when the launch returns: it runs on
+/// the background executor, not on the UI thread.
+fn show_bound(cx: &mut TestAppContext, panel: &Entity<TerminalPanel>, target: TerminalTarget) {
+    let checking = cx.update(|cx| {
+        panel.update(cx, |panel, cx| {
+            panel.set_target(target, None, cx);
+            panel.ensure_started(cx);
+            panel.checking_folder_for_test()
+        })
+    });
+    assert!(checking, "the folder check runs off the UI thread");
+}
+
+/// Runs until the shown local session started its shell or ended.
+fn settle_launch(cx: &mut TestAppContext, panel: &Entity<TerminalPanel>) {
+    wait_until(cx, "the folder check", |cx| {
+        !cx.read(|cx| panel.read(cx).checking_folder_for_test())
+    });
+}
+
+#[gpui_kit::test]
+fn a_bound_local_thread_starts_its_shell_in_the_checked_folder(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scratch = Scratch::new("valid");
+    let folder = scratch.path("notes");
+    std::fs::create_dir(&folder).unwrap();
+    let panel = new_panel(cx);
+
+    show_bound(
+        cx,
+        &panel,
+        bound_target(None, "thread-bound", &folder, false),
+    );
+    settle_launch(cx, &panel);
+    assert_eq!(launched_in(cx, &panel).as_deref(), Some(folder.as_str()));
+    assert_eq!(failure(cx, &panel), None);
+    assert!(!cx.read(|cx| panel.read(cx).exited_for_test()));
+
+    // Showing the thread again keeps its running shell: no new launch, no new check.
+    show(
+        cx,
+        &panel,
+        bound_target(None, "thread-bound", &folder, false),
+        None,
+    );
+    assert!(!cx.read(|cx| panel.read(cx).checking_folder_for_test()));
+    assert_eq!(sessions(cx, &panel).len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_bound_local_shell_keeps_running_across_a_dropped_connection(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut server = ScriptedServer::start();
+    let scratch = Scratch::new("reconnect");
+    let folder = scratch.path("notes");
+    std::fs::create_dir(&folder).unwrap();
+    let panel = new_panel(cx);
+    let bound = bound_target(None, "thread-bound", &folder, false);
+    show(cx, &panel, bound.clone(), Some(server.connection.clone()));
+    settle_launch(cx, &panel);
+    assert_eq!(launched_in(cx, &panel).as_deref(), Some(folder.as_str()));
+
+    server.tell(Control::Drop);
+    for _ in 0..20 {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(300));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    show(cx, &panel, bound, Some(server.connection.clone()));
+    assert!(
+        !cx.read(|cx| panel.read(cx).checking_folder_for_test()),
+        "a reconnect neither checks nor relaunches the running shell"
+    );
+    assert_eq!(launched_in(cx, &panel).as_deref(), Some(folder.as_str()));
+    assert!(!cx.read(|cx| panel.read(cx).exited_for_test()));
+    assert!(
+        server.requests().is_empty(),
+        "a local shell sends no terminal RPC"
+    );
+}
+
+#[gpui_kit::test]
+fn a_missing_bound_folder_refuses_the_shell_until_it_is_restored(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scratch = Scratch::new("missing");
+    let folder = scratch.path("notes");
+    let panel = new_panel(cx);
+
+    show_bound(
+        cx,
+        &panel,
+        bound_target(None, "thread-bound", &folder, false),
+    );
+    settle_launch(cx, &panel);
+    let why = failure(cx, &panel).expect("the launch is refused");
+    assert!(why.contains("no longer exists"), "{why}");
+    assert_eq!(
+        launched_in(cx, &panel),
+        None,
+        "no shell started anywhere else"
+    );
+    assert!(cx.read(|cx| panel.read(cx).exited_for_test()));
+    assert!(
+        !std::path::Path::new(&folder).exists(),
+        "the folder is not recreated"
+    );
+
+    // Restored at the same path: Restart checks again and starts there.
+    std::fs::create_dir(&folder).unwrap();
+    restart(cx, &panel);
+    settle_launch(cx, &panel);
+    assert_eq!(failure(cx, &panel), None);
+    assert_eq!(launched_in(cx, &panel).as_deref(), Some(folder.as_str()));
+
+    // Gone again: each new launch checks, so Restart refuses once more.
+    std::fs::remove_dir_all(&folder).unwrap();
+    restart(cx, &panel);
+    settle_launch(cx, &panel);
+    assert!(failure(cx, &panel).is_some_and(|why| why.contains("no longer exists")));
+    assert_eq!(launched_in(cx, &panel), None);
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn a_bound_folder_retargeted_through_an_ancestor_link_is_refused(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let scratch = Scratch::new("symlink");
+    let parent = scratch.path("parent");
+    let folder = scratch.path("parent/notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::create_dir_all(scratch.path("elsewhere/notes")).unwrap();
+    let panel = new_panel(cx);
+    let bound = bound_target(None, "thread-bound", &folder, false);
+    show_bound(cx, &panel, bound.clone());
+    settle_launch(cx, &panel);
+    assert_eq!(launched_in(cx, &panel).as_deref(), Some(folder.as_str()));
+
+    // The parent is swapped for a link to another tree holding a `notes` folder.
+    std::fs::remove_dir_all(&parent).unwrap();
+    std::os::unix::fs::symlink(scratch.path("elsewhere"), &parent).unwrap();
+    restart(cx, &panel);
+    settle_launch(cx, &panel);
+    let why = failure(cx, &panel).expect("refused");
+    assert!(why.contains("resolves to another path"), "{why}");
+    assert_eq!(launched_in(cx, &panel), None);
+
+    // A remounted panel (the terminal restored after a relaunch) checks before its first launch.
+    let remounted = new_panel(cx);
+    show_bound(cx, &remounted, bound);
+    settle_launch(cx, &remounted);
+    assert!(failure(cx, &remounted).is_some());
+    assert_eq!(launched_in(cx, &remounted), None);
+
+    // The real folder restored in place: the remounted panel recovers on Restart.
+    std::fs::remove_file(&parent).unwrap();
+    std::fs::create_dir_all(&folder).unwrap();
+    restart(cx, &remounted);
+    settle_launch(cx, &remounted);
+    assert_eq!(
+        launched_in(cx, &remounted).as_deref(),
+        Some(folder.as_str())
+    );
+}
+
+#[gpui_kit::test]
+fn an_invalid_binding_starts_no_local_shell(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let panel = new_panel(cx);
+    let invalid = TerminalTarget {
+        cwd: None,
+        folder: TerminalFolder::Invalid,
+        ..target(None, "thread-invalid", "", false)
+    };
+    show(cx, &panel, invalid, None);
+    assert_eq!(
+        failure(cx, &panel).as_deref(),
+        Some(crate::panels::terminal::folder::INVALID_BINDING)
+    );
+    assert_eq!(launched_in(cx, &panel), None, "no $HOME or / fallback");
+    assert!(cx.read(|cx| panel.read(cx).exited_for_test()));
+}
+
+#[gpui_kit::test]
+fn a_remote_bound_thread_sends_its_folder_unchanged_and_reattaches(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let mut server = ScriptedServer::start();
+    let panel = new_panel(cx);
+    // A path that does not exist on this Mac: the Mac never checks it.
+    let remote_folder = "/srv/agent-only/conn-bound-notes";
+    assert!(!std::path::Path::new(remote_folder).exists());
+    show(
+        cx,
+        &panel,
+        bound_target(Some("agent"), "thread-a", remote_folder, true),
+        Some(server.connection.clone()),
+    );
+    wait_until(cx, "the first attach", |_| {
+        server.count("terminal.attach") == 1
+    });
+    assert!(!cx.read(|cx| panel.read(cx).checking_folder_for_test()));
+    assert_eq!(failure(cx, &panel), None);
+
+    server.tell(Control::Drop);
+    wait_until(cx, "the reattach", |_| server.count("terminal.attach") == 2);
+    let attaches: Vec<Value> = server
+        .requests()
+        .iter()
+        .filter(|(_, tag, _)| tag == "terminal.attach")
+        .map(|(_, _, payload)| payload.clone())
+        .collect();
+    for attach in &attaches {
+        assert_eq!(attach["cwd"], remote_folder, "forwarded unchanged");
+        assert_eq!(attach["threadId"], "thread-a");
+        assert_eq!(attach["terminalId"], "term-1");
+    }
+    assert_eq!(server.count("terminal.close"), 0);
+    let kinds: Vec<&str> = sessions(cx, &panel).iter().map(|(_, kind)| *kind).collect();
+    assert_eq!(kinds, ["remote"]);
+}
+
+#[gpui_kit::test]
+fn the_app_gives_the_terminal_the_threads_folder_binding(cx: &mut TestAppContext) {
+    let (window, app) = mount_two_thread_app(cx);
+    let terminal = cx.read(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .terminal_entity()
+    });
+    let shown = |cx: &mut TestAppContext| cx.read(|cx| terminal.read(cx).target_for_test().clone());
+    let rebind = |cx: &mut TestAppContext, folder: Option<&str>, worktree: Option<&str>| {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let mut shell = two_project_shell();
+                let mut other = make_thread_shell(super::ThreadSeedSpec {
+                    id: "thread-other",
+                    project_id: "proj-other",
+                    title: "Other project thread",
+                    status: "completed",
+                    activity_run_status: None,
+                    pinned_at: None,
+                    settled_at: None,
+                    pending_kind: None,
+                });
+                other.folder_path = folder.map(str::to_owned);
+                other.worktree_path = worktree.map(str::to_owned);
+                shell.threads.push(other);
+                shell.synchronized = true;
+                app.set_shell(shell, cx);
+                app.select_thread("thread-other", cx);
+            })
+        });
+        render_frames(cx, window);
+    };
+
+    // Unbound: the project root, as before.
+    rebind(cx, None, None);
+    let target = shown(cx);
+    assert_eq!(target.folder, TerminalFolder::Unbound);
+    assert_eq!(target.cwd.as_deref(), Some("/tmp/orbit-parity"));
+    assert!(!target.remote);
+
+    // Bound: the folder, never the project root.
+    rebind(cx, Some("/Users/nick/notes"), None);
+    let target = shown(cx);
+    assert_eq!(target.folder, TerminalFolder::Bound);
+    assert_eq!(target.cwd.as_deref(), Some("/Users/nick/notes"));
+
+    // `Some("")` and a folder beside a worktree are invalid: no cwd at all.
+    for (folder, worktree) in [
+        (Some(""), None),
+        (Some("/Users/nick/notes"), Some("/tmp/orbit-parity/wt")),
+    ] {
+        rebind(cx, folder, worktree);
+        let target = shown(cx);
+        assert_eq!(
+            target.folder,
+            TerminalFolder::Invalid,
+            "{folder:?} {worktree:?}"
+        );
+        assert_eq!(target.cwd, None);
+    }
+
+    // A worktree thread without a binding keeps its worktree.
+    rebind(cx, None, Some("/tmp/orbit-parity/wt"));
+    let target = shown(cx);
+    assert_eq!(target.folder, TerminalFolder::Unbound);
+    assert_eq!(target.cwd.as_deref(), Some("/tmp/orbit-parity/wt"));
+}
+
+#[gpui_kit::test]
+fn a_linked_bound_thread_forwards_its_folder_to_its_machine(cx: &mut TestAppContext) {
+    let (window, app) = mount_two_thread_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let mut shell = linked_mini_shell("/work/mini", "Mini diagnostics");
+            shell.threads[0].folder_path = Some("/home/agent/bound-notes".to_owned());
+            app.add_linked_shell_for_test("mini", "mini", shell, cx);
+            app.select_thread("thread-mini", cx);
+        })
+    });
+    render_frames(cx, window);
+    let terminal = cx.read(|cx| {
+        app.read(cx)
+            .right_panel_for_test()
+            .read(cx)
+            .terminal_entity()
+    });
+    let shown = cx.read(|cx| terminal.read(cx).target_for_test().clone());
+    assert!(shown.remote);
+    assert_eq!(shown.key.environment.as_deref(), Some("mini"));
+    assert_eq!(shown.folder, TerminalFolder::Bound);
+    assert_eq!(shown.cwd.as_deref(), Some("/home/agent/bound-notes"));
 }
 
 // ------------------------------------------------ sessions that go

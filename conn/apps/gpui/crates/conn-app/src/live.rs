@@ -27,8 +27,11 @@ pub(crate) struct StartupServer {
 
 /// Resolves the initial `conn-server` target to connect to on launch:
 /// 1. Explicit env vars (`CONN_GPUI_SERVER` / `CONN_GPUI_PAIRING_URL`) always win.
-/// 2. Unless `CONN_GPUI_DEMO=1`, the most recently used saved direct server (`server.json`)
-///    or cached Orbit Node/Instance session (`orbit-sessions.json`).
+/// 2. Unless `CONN_GPUI_DEMO=1`, the most recently used saved direct server (`server.json`).
+///
+/// A saved Orbit Node or Instance session (`orbit-sessions.json`) never connects here: its
+/// bearer is no grant. When it is the most recent, this returns `None` and the first Orbit fetch
+/// reconnects it once the Hub confirms its held session (`ConnApp::finish_orbit_fetch`).
 pub(crate) fn startup_server() -> Option<StartupServer> {
     if let Some(config) = server_config_from_env() {
         return Some(StartupServer {
@@ -55,45 +58,32 @@ pub(crate) fn startup_server() -> Option<StartupServer> {
             },
         ))
     });
+    newer_than_orbit(direct, saved_orbit_session_at())
+}
 
-    let orbit = if crate::orbit_sync::orbit_sync_enabled_by_env() {
-        let store = conn_desktop::orbit::OrbitSessionStore::load_default();
-        store
-            .active_server_id
-            .as_deref()
-            .and_then(|sid| store.sessions.get(sid))
-            .and_then(|session| {
-                if session.bearer.trim().is_empty() {
-                    return None;
-                }
-                let http_base_url = url::Url::parse(&session.url).ok()?;
-                Some((
-                    session.paired_at_unix,
-                    StartupServer {
-                        config: ServerConfig {
-                            http_base_url,
-                            credential: Credential::Bearer(session.bearer.clone()),
-                        },
-                        label: Some(session.label.clone()),
-                        orbit_server_id: Some(session.server_id.clone()),
-                    },
-                ))
-            })
-    } else {
-        None
-    };
-
-    match (direct, orbit) {
-        (Some((d_ts, d_srv)), Some((o_ts, o_srv))) => {
-            if d_ts >= o_ts {
-                Some(d_srv)
-            } else {
-                Some(o_srv)
-            }
-        }
-        (Some((_, srv)), None) | (None, Some((_, srv))) => Some(srv),
-        (None, None) => None,
+/// The saved direct server, unless a saved Orbit session is newer: that one waits for the Hub,
+/// so launch connects to nothing.
+fn newer_than_orbit<T>(direct: Option<(i64, T)>, orbit_at: Option<i64>) -> Option<T> {
+    match (direct, orbit_at) {
+        (Some((direct_at, _)), Some(orbit_at)) if orbit_at > direct_at => None,
+        (direct, _) => direct.map(|(_, server)| server),
     }
+}
+
+/// When the active saved Orbit session was paired, if there is one and Orbit sync runs.
+fn saved_orbit_session_at() -> Option<i64> {
+    if !crate::orbit_sync::orbit_sync_enabled_by_env() {
+        return None;
+    }
+    let store = conn_desktop::orbit::OrbitSessionStore::load_default();
+    let session = store.sessions.get(store.active_server_id.as_deref()?)?;
+    (!session.bearer.trim().is_empty()).then_some(session.paired_at_unix)
+}
+
+/// Whether launch waits for the Hub to confirm a saved Orbit session, rather than showing the
+/// demo fixture: the window then starts empty until the Orbit fetch reconnects it.
+pub(crate) fn awaits_orbit_restore() -> bool {
+    !demo_mode_enabled() && server_config_from_env().is_none() && saved_orbit_session_at().is_some()
 }
 
 /// The server to connect to, or `None` to run on the demo fixture.
@@ -177,4 +167,24 @@ pub(crate) fn load_theme_file(path: &std::path::Path) -> Result<(ThemeDefinition
     let theme = conn_theme::parse_theme_json(&id, &json).map_err(|e| e.to_string())?;
     let tokens = Tokens::derive(&theme);
     Ok((theme, tokens))
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::newer_than_orbit;
+
+    #[test]
+    fn a_newer_saved_orbit_session_connects_nothing_at_launch() {
+        assert_eq!(newer_than_orbit(Some((10, "direct")), Some(20)), None);
+        assert_eq!(newer_than_orbit::<&str>(None, Some(20)), None);
+        assert_eq!(
+            newer_than_orbit(Some((20, "direct")), Some(10)),
+            Some("direct")
+        );
+        assert_eq!(
+            newer_than_orbit(Some((20, "direct")), Some(20)),
+            Some("direct")
+        );
+        assert_eq!(newer_than_orbit(Some((20, "direct")), None), Some("direct"));
+    }
 }

@@ -212,59 +212,22 @@ impl ConnApp {
         crate::orbit_sync::orbit_sync_enabled_by_env()
     }
 
-    /// Connects to an Orbit Node or running Orbit Instance, reusing a cached local bearer token
-    /// when available or retrieving the Instance’s held session from Orbit Gateway.
+    /// Connects to an Orbit Node or running Orbit Instance once the Hub confirms its held session
+    /// ([`crate::orbit_sync::orbit_confirmed_connect`]). A saved bearer never opens the
+    /// connection: a target the fleet no longer lists, or one the Hub refuses, stays closed.
     pub(crate) fn connect_orbit_target(&mut self, server_id: String, cx: &mut Context<'_, Self>) {
         let Some(target) = self.orbit.fleet.find_by_server_id(&server_id).cloned() else {
-            if !self.orbit.sessions.is_instance(&server_id)
-                && let Some(saved) = self.orbit.sessions.sessions.get(&server_id).cloned()
-                && let Ok(http_base_url) = url::Url::parse(&saved.url)
-                && !saved.bearer.is_empty()
-            {
-                self.connect_to_server_config(
-                    ServerConfig {
-                        http_base_url,
-                        credential: conn_client::Credential::Bearer(saved.bearer),
-                    },
-                    Some(server_id),
-                    Some(saved.label),
-                    true,
-                    cx,
-                );
-                return;
-            }
             self.orbit.notice = Some(format!("Orbit target {server_id} was not found."));
             self.refresh_settings_orbit_info(cx);
             return;
         };
 
-        if let Some(bearer) = self
-            .orbit
-            .sessions
-            .bearer_for(&server_id)
-            .map(str::to_owned)
-            && let Ok(http_base_url) = url::Url::parse(&target.url)
-        {
-            let config = ServerConfig {
-                http_base_url,
-                credential: conn_client::Credential::Bearer(bearer),
-            };
-            self.connect_to_server_config(
-                config,
-                Some(target.server_id.clone()),
-                Some(target.display_title()),
-                true,
-                cx,
-            );
-            return;
-        }
-
         self.fetch_and_connect_orbit_target(server_id, target.display_title(), cx);
     }
 
     /// Fetches a held session for `server_id` from Orbit Gateway and connects as the primary
-    /// server. Does not require `self.orbit.fleet` to be populated yet (e.g. cold-launch auth
-    /// rejection recovery before the initial fleet fetch finishes).
+    /// server once the Hub confirms it. Does not require `self.orbit.fleet` to be populated yet
+    /// (e.g. cold-launch auth rejection recovery before the initial fleet fetch finishes).
     pub(super) fn fetch_and_connect_orbit_target(
         &mut self,
         server_id: String,
@@ -282,7 +245,9 @@ impl ConnApp {
         self.orbit.target_read_generation = self.orbit.target_read_generation.wrapping_add(1);
         let read = (self.orbit.target_read_generation, self.connection_gen);
         self.stop_target_read();
-        let task = crate::live::RT.spawn(crate::orbit_sync::orbit_held_session(server_id.clone()));
+        let task = crate::live::RT.spawn(crate::orbit_sync::orbit_confirmed_connect(
+            server_id.clone(),
+        ));
         self.orbit.target_read = Some(task.abort_handle());
         cx.spawn(async move |this, cx| {
             let outcome = match task.await {
@@ -293,17 +258,18 @@ impl ConnApp {
             };
             let _ = this.update(cx, |app, cx| match outcome {
                 _ if (app.orbit.target_read_generation, app.connection_gen) != read => {}
-                Ok(session) => {
+                Ok(plan) => {
                     app.orbit.target_read = None;
+                    let (http_base_url, bearer) = plan.into_parts();
                     let config = ServerConfig {
-                        http_base_url: session.url,
-                        credential: conn_client::Credential::Bearer(session.access_token.clone()),
+                        http_base_url,
+                        credential: conn_client::Credential::Bearer(bearer.clone()),
                     };
                     app.orbit.sessions.record_bearer(
                         server_id.clone(),
                         config.http_base_url.to_string(),
                         target_title.clone(),
-                        session.access_token,
+                        bearer,
                     );
                     if let Some(target) = app.orbit.fleet.find_by_server_id(&server_id) {
                         if target.is_instance() {

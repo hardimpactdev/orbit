@@ -902,6 +902,18 @@ pub trait Host: Transactions {
         kind: &'static str,
         lock: HostLock,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
+        self.start_operation_with_input(kind, serde_json::json!({}), lock, job)
+    }
+    /// [`Host::start_operation_with_output`] that records `input` as the Operation's input, which `operation:show`
+    /// returns and a restart that interrupts the Operation reads. `input` holds only identifiers that are safe to
+    /// publish, never a secret.
+    fn start_operation_with_input(
+        &self,
+        kind: &'static str,
+        input: serde_json::Value,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>>;
     /// Records a Gateway-local Operation, lets `admit` commit the work that names it while the caller still holds `lock`,
     /// then runs `job` and returns the standard HTTP 202 response. When `admit` refuses, the Operation settles failed
@@ -909,6 +921,17 @@ pub trait Host: Transactions {
     fn start_admitted_operation(
         &self,
         kind: &'static str,
+        lock: HostLock,
+        admit: AdmitOperation,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
+        self.start_admitted_operation_with_input(kind, serde_json::json!({}), lock, admit, job)
+    }
+    /// [`Host::start_admitted_operation`] that records `input` as [`Host::start_operation_with_input`] does.
+    fn start_admitted_operation_with_input(
+        &self,
+        kind: &'static str,
+        input: serde_json::Value,
         lock: HostLock,
         admit: AdmitOperation,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
@@ -925,7 +948,13 @@ pub trait Host: Transactions {
         kind: &'static str,
         lock: HostLock,
         job: BoxFuture<'static, HostResult<()>>,
-    ) -> BoxFuture<'_, HostResult<OperationFacts>>;
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        self.start_internal_operation_with_output(
+            kind,
+            lock,
+            Box::pin(async move { job.await.map(|()| OperationOutput::default()) }),
+        )
+    }
     /// [`Host::start_internal_operation`] for a job whose successful result `operation:show` returns. A Host that keeps
     /// no results runs the job and drops its result.
     fn start_internal_operation_with_output(
@@ -934,8 +963,17 @@ pub trait Host: Transactions {
         lock: HostLock,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<OperationFacts>> {
-        self.start_internal_operation(kind, lock, Box::pin(async move { job.await.map(drop) }))
+        self.start_internal_operation_with_input(kind, serde_json::json!({}), lock, job)
     }
+    /// [`Host::start_internal_operation_with_output`] that records `input` as [`Host::start_operation_with_input`]
+    /// does.
+    fn start_internal_operation_with_input(
+        &self,
+        kind: &'static str,
+        input: serde_json::Value,
+        lock: HostLock,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>>;
     /// [`Host::start_internal_operation_with_output`] whose Operation, a keyed request's `Idempotency-Key` receipt and the
     /// work `admit` writes for it commit in one transaction before `job` is dispatched. `admit` runs inside that
     /// transaction and must not open its own or wait. When it refuses, everything rolls back, `job` never runs and the
@@ -943,6 +981,23 @@ pub trait Host: Transactions {
     fn start_admitted_internal_operation(
         &self,
         kind: &'static str,
+        lock: HostLock,
+        admit: AdmitOperation,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
+    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
+        self.start_admitted_internal_operation_with_input(
+            kind,
+            serde_json::json!({}),
+            lock,
+            admit,
+            job,
+        )
+    }
+    /// [`Host::start_admitted_internal_operation`] that records `input` as [`Host::start_operation_with_input`] does.
+    fn start_admitted_internal_operation_with_input(
+        &self,
+        kind: &'static str,
+        input: serde_json::Value,
         lock: HostLock,
         admit: AdmitOperation,
         job: BoxFuture<'static, HostResult<OperationOutput>>,

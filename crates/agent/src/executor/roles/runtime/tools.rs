@@ -6,8 +6,10 @@
 //! - `vite-plus/<vp-home-id>`, the read-only Vite+ home
 //! - `nats-server/<version>/{nats-server,LICENSE,README.md}`, the pinned `nats-server` release without its top folder,
 //!   which development Instances' live NATS tests run (`ORBIT_TEST_NATS_SERVER`); no broker runs from it
+//! - `actionlint/<version>/{actionlint,LICENSE.txt,README.md,docs,man}`, the pinned `actionlint` release
+//!   ([`super::ACTIONLINT`]), which development Instances' task checks lint workflows with, as CI does
 //!
-//! Composer, Node.js, `vp` and `nats-server` unpack under a sibling staging name and are renamed into place last ([`super::stage`]),
+//! Composer, Node.js, `vp`, `nats-server` and `actionlint` unpack under a sibling staging name and are renamed into place last ([`super::stage`]),
 //! so a version folder that exists is complete and a failure leaves the live one as it was.
 //!
 //! The Vite+ home is `vp`'s own setup from the pinned release archive: it installs `vite-plus` from the archive's
@@ -82,6 +84,13 @@ pub enum Tool {
         version: String,
         archive: String,
     },
+    /// The `actionlint` release `.tar.gz` ([`super::ACTIONLINT`]) unpacked at `<root>/actionlint/<version>`, with an
+    /// executable `actionlint` that reports `version`.
+    Actionlint {
+        root: String,
+        version: String,
+        archive: String,
+    },
 }
 
 impl Tool {
@@ -93,6 +102,7 @@ impl Tool {
             Self::Vp { version, .. } => format!("runtime vp {version}"),
             Self::ViteHome { id, .. } => format!("runtime vite-plus home {id}"),
             Self::NatsServer { version, .. } => format!("runtime nats-server {version}"),
+            Self::Actionlint { version, .. } => format!("runtime actionlint {version}"),
         }
     }
 
@@ -102,7 +112,8 @@ impl Tool {
             Self::Composer { root, phar, .. } => [root, phar],
             Self::Node { root, archive, .. }
             | Self::Vp { root, archive, .. }
-            | Self::NatsServer { root, archive, .. } => [root, archive],
+            | Self::NatsServer { root, archive, .. }
+            | Self::Actionlint { root, archive, .. } => [root, archive],
             Self::ViteHome {
                 root, node_archive, ..
             } => [root, node_archive],
@@ -157,6 +168,11 @@ pub(super) fn install_with(tool: &Tool, inspect: &Inspect) -> Result<bool, Strin
             version,
             archive,
         } => nats_server(Path::new(root), version, Path::new(archive)),
+        Tool::Actionlint {
+            root,
+            version,
+            archive,
+        } => actionlint(Path::new(root), version, Path::new(archive)),
     }
 }
 
@@ -335,15 +351,44 @@ fn nats_server(root: &Path, version: &str, archive: &Path) -> Result<bool, Strin
         Symlinks::Reject,
     )
     .map_err(|e| format!("the nats-server {version} archive does not unpack: {e}"))?;
-    let binary = stage.path().join("nats-server");
+    let stdout = staged_version(stage.path(), LABEL, version)?;
+    let got = stdout.trim_end();
+    if got != format!("nats-server: v{version}") {
+        return Err(format!("the nats-server {version} archive holds {got}"));
+    }
+    publish(stage, LABEL, version)
+}
+
+/// Unpacks the `actionlint` release `archive`, whose files have no top folder, and proves the first line of its
+/// `--version` is `version`.
+fn actionlint(root: &Path, version: &str, archive: &Path) -> Result<bool, String> {
+    const LABEL: &str = "actionlint";
+    let Some(dir) = version_dir(root, "actionlint", LABEL, version)? else {
+        return Ok(false);
+    };
+    let stage = Staged::new(&dir).map_err(io_error(LABEL, version, "stage"))?;
+    tarball::unpack_tree(archive, stage.path(), Symlinks::Reject)
+        .map_err(|e| format!("the actionlint {version} archive does not unpack: {e}"))?;
+    let stdout = staged_version(stage.path(), LABEL, version)?;
+    let got = stdout.lines().next().unwrap_or_default();
+    if got != version {
+        return Err(format!("the actionlint {version} archive holds {got}"));
+    }
+    publish(stage, LABEL, version)
+}
+
+/// Runs the executable regular file `<staged>/<label>` with `--version` in a scratch home on system folders only and
+/// answers what it printed.
+fn staged_version(staged: &Path, label: &str, version: &str) -> Result<String, String> {
+    let binary = staged.join(label);
     if !fs::symlink_metadata(&binary)
         .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
     {
         return Err(format!(
-            "the nats-server {version} archive has no executable nats-server"
+            "the {label} {version} archive has no executable {label}"
         ));
     }
-    let scratch = scratch_home().map_err(io_error(LABEL, version, "scratch home"))?;
+    let scratch = scratch_home().map_err(io_error(label, version, "scratch home"))?;
     let output = run_unpacked(|| {
         let mut command = BoundedCommand::new(&binary, CHECK_LIMIT);
         command
@@ -355,16 +400,11 @@ fn nats_server(root: &Path, version: &str, archive: &Path) -> Result<bool, Strin
             .discard_stderr();
         command
     })
-    .map_err(|_| format!("nats-server {version} does not run"))?;
+    .map_err(|_| format!("{label} {version} does not run"))?;
     if !output.success() {
-        return Err(format!("nats-server {version} does not run"));
+        return Err(format!("{label} {version} does not run"));
     }
-    let stdout = output.stdout_lossy();
-    let got = stdout.trim_end();
-    if got != format!("nats-server: v{version}") {
-        return Err(format!("the nats-server {version} archive holds {got}"));
-    }
-    publish(stage, LABEL, version)
+    Ok(output.stdout_lossy())
 }
 
 fn scratch_home() -> io::Result<tempfile::TempDir> {
