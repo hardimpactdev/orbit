@@ -1441,6 +1441,7 @@ mod tests {
                 .unwrap().statement().await.unwrap();
             for statement in [
                 "DROP TABLE vpn_cluster_answers",
+                "DROP TABLE vpn_cluster_direct_answers",
                 "DROP TABLE private_dns_records",
                 "DROP TABLE vpn_peers",
                 "DROP TABLE vpn",

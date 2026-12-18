@@ -313,6 +313,7 @@ fn shape(kind: &str) -> Vec<&'static str> {
             "name",
             "tld",
             "state",
+            "mode",
             "router",
             "router_status",
             "retiring_router",

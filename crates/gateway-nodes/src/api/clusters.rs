@@ -18,7 +18,7 @@ use crate::{
     AppState,
     db::{
         self,
-        clusters::{self, Cluster, Fields, Membership, State},
+        clusters::{self, Cluster, Fields, Membership, Mode, State},
         idempotency::ClusterKey,
     },
     locks::{Claim, Key, ResourceKind},
@@ -58,6 +58,7 @@ pub fn routes(route: &mut Api<'_>) {
         "/clusters/{cluster}/router",
         router_unset,
     );
+    route.put("cluster:mode:set", "/clusters/{cluster}/mode", mode_set);
 }
 
 const FIELDS: &[&str] = &["name", "tld"];
@@ -337,6 +338,9 @@ async fn set_state(
     if cluster.retiring_router.is_some() || !allowed {
         return Err(transition_conflict());
     }
+    if cluster.mode == Mode::Direct {
+        return Err(direct_mode_active());
+    }
     if cluster.state == desired && matches!(status, None | Some("active")) {
         return skip_with_receipt(receipt, cluster, "cluster.state_unchanged").await;
     }
@@ -368,6 +372,13 @@ async fn skip_with_receipt(
     Ok(reply.into_response())
 }
 
+fn direct_mode_active() -> ApiError {
+    ApiError::conflict(
+        "cluster.direct_mode_active",
+        "The Cluster serves its private names directly. Switch it to Router mode with cluster:mode:set first.",
+    )
+}
+
 fn transition_conflict() -> ApiError {
     ApiError::conflict(
         "cluster.router_transition_conflict",
@@ -375,16 +386,10 @@ fn transition_conflict() -> ApiError {
     )
 }
 
-async fn router_set(
-    state: Inject<AppState>,
-    Path((id, node)): Path<(String, String)>,
-    receipt: Option<Extension<ClusterKey>>,
-) -> ApiResult<Response> {
-    let id = cluster_id(&id)?;
-    let claim = claim(&state, id, None)?;
-    let cluster = find(id).await?;
-    let router = super::nodes::find_node(&node).await?;
-    if !cluster.nodes.contains(&node)
+/// A Router must be a managed Linux member with a WireGuard IPv4 address.
+async fn check_router_node(cluster: &Cluster, node: &str) -> ApiResult<()> {
+    let router = super::nodes::find_node(node).await?;
+    if !cluster.nodes.iter().any(|member| member == node)
         || !router.agent
         || router.platform != "linux"
         || !router
@@ -397,6 +402,21 @@ async fn router_set(
             "The Router must be a managed Linux member with a WireGuard IPv4 address.",
         ));
     }
+    Ok(())
+}
+
+async fn router_set(
+    state: Inject<AppState>,
+    Path((id, node)): Path<(String, String)>,
+    receipt: Option<Extension<ClusterKey>>,
+) -> ApiResult<Response> {
+    let id = cluster_id(&id)?;
+    let claim = claim(&state, id, None)?;
+    let cluster = find(id).await?;
+    if cluster.mode == Mode::Direct {
+        return Err(direct_mode_active());
+    }
+    check_router_node(&cluster, &node).await?;
     let same = cluster.router.as_deref() == Some(&node);
     let allowed = match cluster.router_status.as_deref() {
         Some("staging") => cluster.retiring_router.as_deref() == Some(&node),
@@ -475,6 +495,37 @@ async fn start_router(
             ApiError::conflict("node.unreachable", "The Router Node is offline.")
         })?;
     }
+    let id = cluster.id;
+    let params = json!({"cluster_id": id, "node": node});
+    let op = admit(
+        state,
+        claim,
+        &cluster,
+        &node,
+        change.kind(),
+        params,
+        receipt,
+    )
+    .await?;
+    let (op, held) = op;
+    operations::run_held(state, op.clone(), held, move |state| {
+        jobs::job(state, id, node, change)
+    });
+    Ok(super::accepted(op))
+}
+
+type Held = (Claim, Claim);
+
+/// Records a Cluster-wide Operation on `node` once every member is free, holding the Cluster and its members.
+async fn admit(
+    state: &AppState,
+    claim: Claim,
+    cluster: &Cluster,
+    node: &str,
+    kind: &str,
+    params: Value,
+    receipt: Option<Extension<ClusterKey>>,
+) -> ApiResult<(db::Operation, Held)> {
     let nodes = super::nodes::claim_node_operation(state, &cluster.nodes)?;
     let id = cluster.id;
     let op = transaction(async || {
@@ -493,12 +544,7 @@ async fn start_router(
                 "A member's private Route publication is in progress.",
             ));
         }
-        let op = operations::record(
-            &node,
-            change.kind(),
-            json!({"cluster_id": id, "node": node}),
-        )
-        .await?;
+        let op = operations::record(node, kind, params.clone()).await?;
         if let Some(Extension(key)) = receipt {
             key.save(&json!({"data": super::operations::view(op.clone())}))
                 .await?;
@@ -506,13 +552,142 @@ async fn start_router(
         Ok(op)
     })
     .await?;
-    operations::run_held(state, op.clone(), (claim, nodes), move |state| {
-        jobs::job(state, id, node, change)
+    Ok((op, (claim, nodes)))
+}
+
+/// `cluster:mode:set`: selects `direct` explicitly, or leaves it for an explicitly named Router. Never inferred from
+/// a Router's state: a missing, failed or cleared Router leaves the mode as it is.
+async fn mode_set(
+    state: Inject<AppState>,
+    Path(id): Path<String>,
+    receipt: Option<Extension<ClusterKey>>,
+    body: Bytes,
+) -> ApiResult<Response> {
+    let body = object(&body, &["mode", "router"])?;
+    let target = match (body.get("mode").and_then(Value::as_str), body.get("router")) {
+        (Some("direct"), None) => jobs::Target::Direct,
+        (Some("direct"), Some(_)) => {
+            return Err(ApiError::validation(
+                "router",
+                "Direct mode takes no Router.",
+            ));
+        }
+        (Some("router"), Some(Value::String(node))) if !node.is_empty() => {
+            jobs::Target::Router(node.clone())
+        }
+        (Some("router"), _) => {
+            return Err(ApiError::validation(
+                "router",
+                "Name the Router Node explicitly when leaving direct mode.",
+            ));
+        }
+        _ => {
+            return Err(ApiError::validation(
+                "mode",
+                "The mode field must be router or direct.",
+            ));
+        }
+    };
+    let id = cluster_id(&id)?;
+    let claim = claim(&state, id, None)?;
+    let cluster = find(id).await?;
+    if cluster.state != State::Active {
+        return Err(ApiError::conflict(
+            "cluster.inactive",
+            "Activate the Cluster before changing its routing mode.",
+        ));
+    }
+    let status = cluster.router_status.as_deref();
+    let settled = status.is_none() && cluster.retiring_router.is_none();
+    let node = match &target {
+        jobs::Target::Direct => {
+            // A published cutover whose cleanup failed retries; anything else must start from settled Router mode.
+            let retry = cluster.mode == Mode::Direct && status == Some("withdrawing");
+            if cluster.mode == Mode::Direct && settled {
+                return skip_with_receipt(receipt, cluster, "cluster.mode_unchanged").await;
+            }
+            if !retry
+                && (cluster.mode != Mode::Router
+                    || cluster.retiring_router.is_some()
+                    || !matches!(status, None | Some("active")))
+            {
+                return Err(transition_conflict());
+            }
+            if cluster.tld.is_some() {
+                return Err(ApiError::conflict(
+                    "cluster.direct_tld_ambiguous",
+                    "A Cluster TLD is a catch-all no single member owns. Clear it before selecting direct mode.",
+                ));
+            }
+            // Every member must answer the capability probe.
+            for member in &cluster.nodes {
+                let node = super::nodes::find_node(member).await?;
+                super::require_online_at_request(&state, &node, || {
+                    ApiError::conflict("node.unreachable", "A member Node is offline.")
+                })?;
+            }
+            cluster
+                .router
+                .clone()
+                .or_else(|| cluster.retiring_router.clone())
+                .or_else(|| cluster.nodes.first().cloned())
+        }
+        jobs::Target::Router(node) => {
+            let same = cluster.router.as_deref() == Some(node.as_str());
+            if cluster.mode == Mode::Router
+                && same
+                && status == Some("active")
+                && cluster.retiring_router.is_none()
+            {
+                return skip_with_receipt(receipt, cluster, "cluster.mode_unchanged").await;
+            }
+            let retry = cluster.mode == Mode::Router && same && status == Some("activating");
+            if !retry && !(cluster.mode == Mode::Direct && settled) {
+                return Err(transition_conflict());
+            }
+            check_router_node(&cluster, node).await?;
+            let candidate = super::nodes::find_node(node).await?;
+            super::require_online_at_request(&state, &candidate, || {
+                ApiError::conflict("node.unreachable", "The Router Node is offline.")
+            })?;
+            Some(node.clone())
+        }
+    };
+    let Some(node) = node else {
+        // A Cluster without members serves nothing: only the record changes.
+        let response = mutate(receipt, async || {
+            clusters::set_routing(id, Mode::Direct, None, None, None, Utc::now()).await?;
+            changed(id, ClusterChange::Updated).await
+        })
+        .await?;
+        return Ok(response.into_response());
+    };
+    let params = json!({
+        "cluster_id": id,
+        "node": node,
+        "mode": match &target { jobs::Target::Direct => "direct", jobs::Target::Router(_) => "router" },
+        "router": match &target { jobs::Target::Router(r) => Some(r.clone()), jobs::Target::Direct => None },
+    });
+    let (op, held) = admit(
+        &state,
+        claim,
+        &cluster,
+        &node,
+        jobs::MODE_SET,
+        params,
+        receipt,
+    )
+    .await?;
+    operations::run_held(&state, op.clone(), held, move |state| {
+        jobs::mode_job(state, id, target)
     });
     Ok(super::accepted(op))
 }
 
 fn check_membership_transition(cluster: &Cluster) -> ApiResult<()> {
+    if cluster.mode == Mode::Direct {
+        return Err(direct_mode_active());
+    }
     let status = cluster.router_status.as_deref();
     if cluster.retiring_router.is_some()
         || !matches!(status, None | Some("active"))
