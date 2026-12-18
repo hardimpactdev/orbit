@@ -130,3 +130,119 @@ cases:
           path: instances
           body: {project: "${proj.slug}", node: app-dev-2, name: another}
           expect: {status: 409, code: instance.default_elsewhere, request: none}
+
+  - id: nested-zfs-refresh-keeps-private-stages-and-independent-generations
+    batch: service-fleet
+    pending: "Requires two nested app-dev Nodes in one Cluster on a direct LAN, ZFS orbit-instances pools and the matched nested source pair from the nested create proof."
+    exclusive: true
+    timeout: 43200
+    covers: [main, succeeded, disabled]
+    summary: Refresh a nested replica twice. Only seed history reaches the private base and the named generation stays independent.
+    setup:
+      - project_fixture:
+          as: proj
+          type: monorepo
+          repository_url: "https://github.com/hardimpactdev/orbit.git"
+          default_branch: main
+          root: docs
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: default}
+          operation_seconds: 5400
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: PATCH
+          path: "projects/${proj.slug}"
+          body: {nested_fleet: {api: "http://10.232.2.11:8080", nodes: [app-dev, app-prod]}}
+          expect: {status: 200, request: none}
+      - api:
+          method: POST
+          path: instances
+          body: {project: "${proj.slug}", node: app-dev, name: orbit-default, stage: default}
+          operation_seconds: 14400
+          save: {data.input.instance_id: staged}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: "instances/${staged}/promote"
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
+          path: "instances/${staged}"
+          save: {data.seed.commit: seeded}
+          expect: {status: 200, request: none}
+    act:
+      - api:
+          method: POST
+          path: "instances/${staged}/replicas"
+          body: {destination: app-dev-2, enabled: true}
+          operation_seconds: 7200
+          save: {data.id: first}
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.phases.inner_pull.state, equals: done}
+      - api:
+          method: POST
+          path: "instances/${staged}/deploy"
+          body: {commit: "${seeded}"}
+          operation_seconds: 3600
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: GET
+          path: "instances/${staged}/replicas"
+          until_seconds: 7200
+          save: {data.0.operation_id: second}
+          expect:
+            status: 200
+            json:
+              - {path: data.0.operation_id, not_equals: "${first}"}
+              - {path: data.0.readiness, equals: ready}
+      - node_sh:
+          on: app-dev
+          timeout: 30
+          cmd: |
+            suffix=$(printf %s app-dev-2 | sha256sum | cut -c1-12)
+            incus query "/1.0/storage-pools/orbit-instances/volumes/custom/inner-stage-src-${staged}-$suffix/snapshots?project=orbit-nested&recursion=1" |
+              python3 -c 'import json,sys
+            names = [s["name"] for s in json.load(sys.stdin)]
+            assert "seed-${seeded}" in names and len(names) <= 2 and all(s.startswith("seed-") for s in names)
+            print("source sanitized")'
+          contains: ["source sanitized"]
+      - node_sh:
+          on: app-dev-2
+          timeout: 30
+          cmd: |
+            python3 - <<'PY'
+            import json, subprocess
+            def read(name):
+                return json.loads(subprocess.check_output(["incus", "query", "/1.0/storage-pools/orbit-instances/volumes/custom/" + name + "?project=orbit-nested&recursion=1"]))
+            base = "inner-stage-${staged}"
+            assert read(base)["used_by"] == []
+            cfg = read(base)["config"]
+            assert cfg["user.orbit.replica_stage"] and "user.orbit.replica_incomplete" not in cfg
+            names = [s["name"] for s in read(base + "/snapshots")]
+            assert "seed-${seeded}" in names and len(names) <= 2 and all(s.startswith("seed-") for s in names)
+            for generation in ["${first}", "${second}"]:
+                volume = "inner-" + generation.replace("-", "")
+                config = read(volume)["config"]
+                assert config["user.orbit.replica"] == generation and "user.orbit.replica_stage" not in config
+                assert [s["name"] for s in read(volume + "/snapshots")] == ["seed-${seeded}"]
+            print("both generations verified")
+            PY
+          contains: ["both generations verified"]
+      - api:
+          method: POST
+          path: "instances/${staged}/replicas"
+          body: {destination: app-dev-2, enabled: false}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+    expect:
+      - api:
+          method: GET
+          path: "instances/${staged}/replicas"
+          expect:
+            status: 200
+            request: none
+            json: [{path: data.0.readiness, equals: disabled}]
