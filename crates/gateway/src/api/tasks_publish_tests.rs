@@ -26,7 +26,7 @@ use orbit_proto::{
 use serde_json::{Value, json};
 
 use super::{
-    READY, T, call, command, create, last_check, lifecycle_done, ready, settle_check, show,
+    READY, T, call, command, create_unqueued, last_check, lifecycle_done, ready, settle_check, show,
 };
 use crate::{AppState, api::tests::TestState, bus, db};
 
@@ -400,16 +400,15 @@ async fn checked_task(
     mode: Option<&str>,
     candidate: &str,
 ) -> (Value, u64, String) {
-    let (status, body) = create(
+    let task = create_unqueued(
         s,
         json!({
             "project_id": project, "title": "Fix checkout", "status": "todo", "brief": READY,
             "deliverables": command(), "pr_mode": mode,
         }),
     )
-    .await;
-    assert_eq!(status, axum::http::StatusCode::CREATED, "{body}");
-    let task = body["data"]["id"].clone();
+    .await["id"]
+        .clone();
     let (status, start) = call(
         s,
         axum::http::Method::POST,

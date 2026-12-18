@@ -6,9 +6,12 @@
 //! an earlier call read. A server from before the delegate launch refuses the task before it
 //! starts anything.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize},
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize},
+    },
 };
 
 use axum::{Router, response::IntoResponse, routing::any};
@@ -44,11 +47,6 @@ impl Server {
         let dir =
             std::env::temp_dir().join(format!("conn-delegate-{name}-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"linkedEnvironmentsEnabled":true}"#,
-        )
-        .unwrap();
         Self::open(dir, label, orbit).await
     }
 
@@ -431,28 +429,31 @@ fn gateway(environment: String, url: String, token: String) -> OrbitAccess {
     OrbitAccess::with_transport(transport)
 }
 
-/// Stores a full-access peer link to `there` whose token is `token`, as a link's pairing does.
+/// The file an older version kept its manual peer links in. This server never reads it.
+fn legacy_file(peers: &PeerLinks) -> PathBuf {
+    peers.environment.state_dir.join("peer-links.json")
+}
+
+fn legacy_secrets(peers: &PeerLinks) -> PathBuf {
+    peers.environment.state_dir.join("secrets")
+}
+
+/// Leaves an older version's full-access peer link to `there` on disk, its token `token` in
+/// the secret store, as a link's pairing once stored it.
 async fn store_link(peers: &Arc<PeerLinks>, there: &Server, token: &str) {
-    let (id, url, access) = (there.id(), there.url.clone(), "full-access".to_owned());
     let now = now_ms();
-    peers
-        .change(move |rows| {
-            rows.push(Row {
-                environment_id: id,
-                secret_name: "peer-link-delegate".into(),
-                label: "There".into(),
-                urls: vec![url],
-                access,
-                linked_at_ms: now,
-                expires_at_ms: now + 60 * 60 * 1000,
-                last_reached_at_ms: None,
-                last_error: None,
-            })
-        })
-        .await
-        .unwrap();
-    conn_support::secret_store::write(&peers.secrets_dir, "peer-link-delegate", token.as_bytes())
-        .unwrap();
+    let file = json!({"version": 1, "links": [{
+        "environmentId": there.id(), "secretName": "peer-link-delegate", "label": "There",
+        "urls": [there.url], "access": "full-access", "linkedAtMs": now,
+        "expiresAtMs": now + 60 * 60 * 1000, "lastReachedAtMs": null, "lastError": null,
+    }]});
+    std::fs::write(legacy_file(peers), file.to_string()).unwrap();
+    conn_support::secret_store::write(
+        &legacy_secrets(peers),
+        "peer-link-delegate",
+        token.as_bytes(),
+    )
+    .unwrap();
 }
 
 /// Delegates from a running thread here to `there`, and checks the child there names that
@@ -1135,7 +1136,7 @@ async fn held_session_refusals_end_the_delegate_over_http() {
         "a refused delegate started a thread"
     );
     // Nothing from outside reached what this server stores.
-    let stored = std::fs::read_to_string(&here.peers.file).unwrap_or_default();
+    let stored = std::fs::read_to_string(legacy_file(&here.peers)).unwrap_or_default();
     assert!(
         !stored.contains(CANARY) && !stored.contains(&held),
         "{stored}"
@@ -1391,7 +1392,7 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
     let here = Server::start("bypass-here", "Here", Some(gateway.orbit())).await;
     gateway.list(&[&there, &warm]);
     store_link(&here.peers, &there, &saved).await;
-    let stored = std::fs::read_to_string(&here.peers.file).unwrap();
+    let stored = std::fs::read_to_string(legacy_file(&here.peers)).unwrap();
     let (parent, token) = here.running_thread().await;
 
     // ---- Cold: the saved link to a target Orbit refuses.
@@ -1421,11 +1422,12 @@ async fn a_saved_link_cannot_bypass_hub_denial() {
             "saved-link bypass: the parent has subagents {rows}"
         ));
     }
-    if std::fs::read_to_string(&here.peers.file).unwrap() != stored {
+    if std::fs::read_to_string(legacy_file(&here.peers)).unwrap() != stored {
         defects.push("the saved link's row changed".into());
     }
     let secret =
-        conn_support::secret_store::read(&here.peers.secrets_dir, "peer-link-delegate").unwrap();
+        conn_support::secret_store::read(&legacy_secrets(&here.peers), "peer-link-delegate")
+            .unwrap();
     if secret.as_deref() != Some(saved.as_bytes()) {
         defects.push("the saved link's secret changed".into());
     }

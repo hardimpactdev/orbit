@@ -244,6 +244,8 @@ pub enum TaskTurnStatus {
         usage: Option<orbit_proto::conn::Usage>,
         /// Latest thread line diff reported by Conn, if available.
         line_diff: Option<orbit_proto::conn::LineDiff>,
+        /// Live run, item and delegated-work activity, if the agent and Conn reported it.
+        activity: Option<Box<orbit_proto::conn::ThreadActivity>>,
     },
     /// The thread (HTTP 404), Conn environment, or task Instance failed or no longer exists.
     Failed {

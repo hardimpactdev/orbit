@@ -35,17 +35,55 @@ impl NodeSystem {
     ///
     /// Returns an error if the archive cannot be streamed or Incus cannot restore it.
     pub fn import_backup(&self, target: &BackupTarget<'_>, file: &File) -> Result<(), Failure> {
-        resources(&[target.project, target.name, target.pool])?;
         let size = file
             .metadata()
             .map_err(|e| Failure::new(API_FAILED, e.to_string()))?
             .len();
+        self.import_backup_from(target, file, size)
+    }
+
+    /// Imports an instance backup of `size` bytes read from `content`, such as one part of a larger file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the archive cannot be streamed or Incus cannot restore it.
+    pub fn import_backup_from(
+        &self,
+        target: &BackupTarget<'_>,
+        content: impl Read,
+        size: u64,
+    ) -> Result<(), Failure> {
+        resources(&[target.project, target.name, target.pool])?;
         let path = format!("/1.0/instances?project={}", encoded(target.project));
         let headers = format!(
             "Content-Type: application/octet-stream\r\nX-Incus-pool: {}\r\nX-Incus-name: {}\r\n",
             target.pool, target.name
         );
-        self.upload_backup(&path, &headers, size, file)
+        self.upload_backup(&path, &headers, size, content)
+    }
+
+    /// Imports a custom volume backup of `size` bytes read from `content` as volume `target.name` on `target.pool`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the archive cannot be streamed or Incus cannot restore it.
+    pub fn import_volume_backup(
+        &self,
+        target: &BackupTarget<'_>,
+        content: impl Read,
+        size: u64,
+    ) -> Result<(), Failure> {
+        resources(&[target.project, target.name, target.pool])?;
+        let path = format!(
+            "/1.0/storage-pools/{}/volumes/custom?project={}",
+            encoded(target.pool),
+            encoded(target.project)
+        );
+        let headers = format!(
+            "Content-Type: application/octet-stream\r\nX-Incus-name: {}\r\n",
+            target.name
+        );
+        self.upload_backup(&path, &headers, size, content)
     }
 
     /// Clears source-managed files and applies this node's settings before a restored container starts.
@@ -288,6 +326,34 @@ impl Local {
         self.export_instance(project, instance, writer, deadline, "none")
     }
 
+    /// Streams a portable zstd backup of custom volume `volume` on `pool` into the writer, excluding snapshots.
+    ///
+    /// # Errors
+    /// Returns an error for invalid names, a failed or incomplete backup stream, a failed writer,
+    /// or an expired deadline. An error may leave partial data in the writer.
+    pub fn export_volume_zstd(
+        &self,
+        project: &str,
+        pool: &str,
+        volume: &str,
+        writer: &mut impl Write,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        resources(&[project, pool, volume])?;
+        let url = format!(
+            "/1.0/storage-pools/{}/volumes/custom/{}/backups?project={}",
+            encoded(pool),
+            encoded(volume),
+            encoded(project)
+        );
+        let body = json!({
+            "volume_only": true,
+            "optimized_storage": false,
+            "compression_algorithm": "zstd",
+        });
+        self.export_direct(&url, &body, writer, deadline)
+    }
+
     fn export_instance(
         &self,
         project: &str,
@@ -305,9 +371,20 @@ impl Local {
             "instance_only": true,
             "optimized_storage": false,
             "compression_algorithm": compression,
-        })
-        .to_string();
-        transfer("POST", &url, || {
+        });
+        self.export_direct(&url, &body, writer, deadline)
+    }
+
+    /// Streams the backup Incus answers to `POST url` with `body` directly, without keeping it on the server.
+    fn export_direct(
+        &self,
+        url: &str,
+        body: &serde_json::Value,
+        writer: &mut impl Write,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let body = body.to_string();
+        transfer("POST", url, || {
             let mut socket = self.server.until(deadline).timed_stream()?;
             // Incus aborts a failed direct backup mid-stream. HTTP/1.1 lets us detect a missing
             // final chunk even if the server has already sent 200 and part of the archive.

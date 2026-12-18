@@ -7,12 +7,12 @@ description: "Gateway extension that drives coding tasks from backlog to a merge
 
 ## Task lifecycle
 
-Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task between `backlog` and `todo`, [`task:start`](/api/task/start) starts it, and from there the Gateway moves it on as the agents and the pull request progress.
+Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task from `backlog` to `todo`, entering `todo` starts it, and from there the Gateway moves it on as the agents and the pull request progress.
 
 | Status | Meaning |
 | --- | --- |
 | `backlog` | Preparation. The title, brief, deliverables and subtasks change freely, and `todo_readiness` lists what stops the move to `todo`. |
-| `todo` | Ready to start. The task met the todo brief contract; its title and brief are fixed. A start that waits for the Project's default or for a macOS VM slot keeps the task in `todo` and shows `start_waiting`. |
+| `todo` | Started. The task met the todo brief contract; its title and brief are fixed, and its start begins as it enters `todo`, with no [`task:start`](/api/task/start). A start that waits for the Project's default, a macOS VM slot or a Linux task slot keeps the task in `todo` and shows `start_waiting`. A waiting task only cancels. |
 | `running` | The task has its Instance, and the implementer agent works on the current subtask, a fixup or a requested correction. |
 | `reviewing` | The Project check passed on the implementer's commit, and the reviewer agent reviews it. |
 | `waiting_for_review` | The reviewer approved the last subtask. The pull request is open and ready for review, and the task keeps its task instance, awake or asleep. |
@@ -28,7 +28,7 @@ Every task follows one lifecycle. [`task:update`](/api/task/update) moves a task
 | `agent_question`, `approval` | An agent asks a question or asks for approval. Answer it in Conn. |
 | `missing_receipt`, `turn_failed` | An agent turn failed, its work settled twice (once after a nudge) without a valid receipt (the message says why, with the receipt's ID), or the Conn Server refused to report when the work settles (the message has Conn's text). Retry with `task:start`. |
 | `check_failed` | The Project check failed after three repairs in a row. A delivery that names the commit the reviewer last rejected counts as a failed check; after such a failure, `task:start` gives the implementer one new turn with the refusal and the reviewer's last findings instead of checking the same commit again. |
-| `start_failed` | An automatic resume of a waiting start failed. Start the task again with `task:start`. |
+| `start_failed` | The automatic start of a task that entered `todo`, or an automatic resume of a waiting start, failed. Start the task again with `task:start`. |
 | `publish_failed` | The approved commit could not be published. Retrying it with `task:start` is being built; until then `task:complete` publishes it and ends the task. A merge of the pull request ends the task and clears the flag. |
 | `wake_failed` | The task instance was asleep and could not be woken for the step that needed it (the message has the wake's error). The step waits; `task:start` requests the wake again, and the wake's end resumes the step. |
 | `review_limit` | The reviewer requested changes three times on the same piece of work. The implementer's next turn is held with the reviewer's last findings, shown in the message. `task:start` sends it for one more round. |

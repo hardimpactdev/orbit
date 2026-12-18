@@ -425,8 +425,12 @@ async fn admissible(host: &dyn Host, task: &Row, number: Option<u64>) -> HostRes
     if live.head != approved || live.base_branch != default_branch {
         return Err(moved(&live));
     }
-    // An answer GitHub computed for an older base commit is no answer for the live target.
-    match live.mergeable.filter(|_| live.base == live.base_tip) {
+    // GitHub's recorded base lags the target. A clean answer for an older base is no answer for the live target, but a
+    // conflict found there still needs a round, against the live tip.
+    match live
+        .mergeable
+        .filter(|clean| !clean || live.base == live.base_tip)
+    {
         None => Err(refuse(
             "tasks.mergeability_unknown",
             "GitHub has not computed mergeability for the current target yet. Nothing started; call Resolve conflicts again, or a later relevant event checks again.",
@@ -440,7 +444,7 @@ async fn admissible(host: &dyn Host, task: &Row, number: Option<u64>) -> HostRes
             number: publication.number,
             round: MergeRound {
                 head: approved,
-                base: live.base,
+                base: live.base_tip,
                 base_branch: live.base_branch,
             },
             implementer,
@@ -642,6 +646,8 @@ async fn republish(
         };
         tasks::transaction(async {
             publish::published(task.id, &pull).await?;
+            // A publication step a restart cut off holds nothing once the branch has the approved commit.
+            workflow::record_publish(task.id, None).await?;
             workflow::changed(task.id).await
         })
         .await?;

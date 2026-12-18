@@ -140,7 +140,25 @@ struct Desired {
     domains: Vec<String>,
 }
 
-async fn desired(settings: &store::Settings, hub_name: Option<&str>) -> db::Result<Desired> {
+/// The Gateway's serving host (`ORBIT_SERVING_NODE` at `ORBIT_SERVING_ADDRESS`), independent of the VPN hub.
+pub fn serving(state: &AppState) -> Option<zone::Serving> {
+    let node = state.serving_node.as_deref()?;
+    Some(zone::Serving {
+        node: node.to_owned(),
+        address: state
+            .node_http_address
+            .and_then(|address| match address.ip().to_canonical() {
+                IpAddr::V4(address) => Some(address),
+                IpAddr::V6(_) => None,
+            }),
+    })
+}
+
+async fn desired(
+    settings: &store::Settings,
+    hub_name: Option<&str>,
+    serving: Option<zone::Serving>,
+) -> db::Result<Desired> {
     let mut nodes = db::list_nodes(None, usize::MAX >> 1).await?;
     let removing = store::removing_nodes().await?;
     nodes.retain(|node| !removing.contains(&node.name));
@@ -182,6 +200,7 @@ async fn desired(settings: &store::Settings, hub_name: Option<&str>) -> db::Resu
             .flat_map(|c| c.nodes.iter().cloned())
             .collect(),
         imported: store::imported().await?,
+        serving,
     });
     let domains = peer_domains(
         [settings.domain.as_str(), "orbit"]
@@ -226,7 +245,8 @@ async fn peer_policy(hub: &Hub) -> Result<PeerPolicy, JobError> {
             "The hub has no recorded public key.",
         ));
     };
-    let domains = desired(&hub.settings, Some(&hub.node.name))
+    // The serving host only answers `gateway.orbit`, which the `orbit` routing domain always covers.
+    let domains = desired(&hub.settings, Some(&hub.node.name), None)
         .await
         .map_err(db_err)?
         .domains;
@@ -321,7 +341,8 @@ fn peer_domains<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<Vec<Stri
     Ok(domains)
 }
 
-pub async fn view() -> db::Result<serde_json::Value> {
+pub async fn view(state: &AppState) -> db::Result<serde_json::Value> {
+    let serving = serving(state);
     db::transaction(async |_| {
         let Some(settings) = store::settings().await? else {
             return Ok(serde_json::Value::Null);
@@ -331,7 +352,7 @@ pub async fn view() -> db::Result<serde_json::Value> {
             .as_ref()
             .map(|h| h.node.name.as_str())
             .or(settings.hub_node.as_deref());
-        let desired = desired(&settings, name).await?;
+        let desired = desired(&settings, name, serving).await?;
         Ok(json!({
             "address": settings.address,
             "listen_port": settings.listen_port,
@@ -374,7 +395,7 @@ async fn publish_claimed(state: &AppState, push: Push) -> JobResult {
         if push == Push::Changed && hub.settings.converged_at.is_none() {
             return Ok(None);
         }
-        let desired = desired(&hub.settings, Some(&hub.node.name)).await?;
+        let desired = desired(&hub.settings, Some(&hub.node.name), serving(state)).await?;
         Ok(Some((hub, desired)))
     })
     .await

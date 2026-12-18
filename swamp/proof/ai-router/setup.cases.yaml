@@ -279,3 +279,84 @@ cases:
           cmd: curl -s --noproxy '*' "http://127.0.0.1:${cliproxy.port}/__stub/requests"
           contains:
             - /v1/models?client_version=0.177.4
+
+  - id: forwarding-binds-each-placeholder-to-its-own-container
+    batch: prod-fleet
+    exclusive: true
+    timeout: 900
+    covers:
+      - "On a Linux node, the bridge forwarder admits a development Instance's own placeholder from that Instance's container and lists the router's models (GET /v1/models 200)"
+      - "On a Linux node, a container that presents another container's placeholder from its own bridge address is refused 403 model_key_mismatch, and the refused request never reaches CLIProxyAPI"
+    summary: >-
+      Configure AI Router against a local stub and create two development Instances. Each container lists the stub's
+      model with its own placeholder, and each is refused 403 model_key_mismatch when it presents the other's.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - http_stub:
+          as: cliproxy
+          on: gateway
+          routes:
+            "GET /v1/models": {status: 200, body: {"object": "list", "data": [{"id": "proof-bound-model"}]}}
+            "*": {status: 200, body: {}}
+      - api:
+          method: POST
+          path: ai-router
+          body:
+            cliproxy_url: "${cliproxy.url}"
+            cliproxy_management_key: proof-management-key
+            cliproxy_client_key: proof-client-key
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.enabled, equals: true}
+      - project_fixture: {as: proj, slug: proof-bind}
+      - instance_fixture: {as: first, project: "${proj.slug}", node: app-dev, name: bind-first}
+      - instance_fixture: {as: second, project: "${proj.slug}", node: app-dev, name: bind-second}
+    act:
+      - node_sh:
+          on: app-dev
+          timeout: 120
+          cmd: sh -s
+          stdin: |
+            # Placeholders move only through shell variables and curl's stdin (-H @-): none reaches an argument or the
+            # output. Each probe prints its HTTP status, its refusal code, and whether it listed the stub's model.
+            # Every incus exec that needs no input reads /dev/null, so it cannot consume the rest of this script.
+            P=orbit-instances
+            model_env() {
+              incus exec --project "$P" "$1" -- sed -n "s/^$2=//p" /etc/systemd/system/conn-server.service.d/model.env </dev/null
+            }
+            probe() {
+              base=$(model_env "$1" GROK_MODELS_BASE_URL)
+              token=$(model_env "$2" ROUTER_TOKEN)
+              if [ -z "$base" ] || [ -z "$token" ]; then echo "$3 model-env-missing"; return; fi
+              out=$(printf 'Authorization: Bearer %s\n' "$token" | incus exec --project "$P" "$1" -- \
+                curl -s --noproxy '*' -m 20 -H @- -w '\nstatus=%{http_code}' "$base/models")
+              status=$(printf '%s\n' "$out" | sed -n 's/^status=//p')
+              code=$(printf '%s\n' "$out" | sed -n 's/.*"code":"\([a-z_]*\)".*/\1/p' | head -n 1)
+              [ -n "$code" ] || code=none
+              models=none
+              printf '%s\n' "$out" | grep -q '"id":"proof-bound-model"' && models=listed
+              echo "$3 status=$status code=$code models=$models"
+            }
+            probe "${first.container}" "${first.container}" first-own
+            probe "${second.container}" "${second.container}" second-own
+            probe "${second.container}" "${first.container}" second-with-first
+            probe "${first.container}" "${second.container}" first-with-second
+          contains:
+            - first-own status=200 code=none models=listed
+            - second-own status=200 code=none models=listed
+            - second-with-first status=403 code=model_key_mismatch models=none
+            - first-with-second status=403 code=model_key_mismatch models=none
+          lacks:
+            - model-env-missing
+            - proof-client-key
+    expect:
+      # Only the two own-placeholder listings reach the stub; the two refusals stop at the forwarder.
+      - node_sh:
+          on: gateway
+          cmd: >-
+            echo "models-requests=$(curl -s --noproxy '*' "http://127.0.0.1:${cliproxy.port}/__stub/requests"
+            | grep -o '"path": "/v1/models"' | wc -l)"
+          contains:
+            - models-requests=2

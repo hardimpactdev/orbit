@@ -2151,7 +2151,7 @@ pub async fn hub_caller(state: &AppState) -> Result<Caller, SignError> {
     Ok(caller)
 }
 
-/// Verifies `caller` has strict Hub control-plane authority (serving host or active `gateway` role)
+/// Verifies `caller` has strict Hub control-plane authority (the serving host, `ORBIT_SERVING_NODE`)
 /// and matches the registered node's identity scope.
 ///
 /// Ordinary peers, `mini` itself, CI runners, and external nodes holding only a `node_access` grant

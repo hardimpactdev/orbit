@@ -76,12 +76,11 @@ fn held(shown: &Value) -> bool {
 async fn running(app: &Application) -> (TestState, Value, u64) {
     let (s, project) = gateway(app).await;
     store_app_with_secret(TEST_KEY, Some(SECRET)).await;
-    let (status, body) = create(&s, json!({
+    let task = create_unqueued(&s, json!({
         "project_id": project, "title": "Fix", "status": "todo", "brief": READY, "deliverables": command(),
     }))
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    let task = body["data"]["id"].clone();
+    .await["id"]
+        .clone();
     let instance = started(app, &s, project, &task).await;
     publication(&task).await;
     (s, task, instance)

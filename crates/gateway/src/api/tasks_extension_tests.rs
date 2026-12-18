@@ -173,13 +173,30 @@ async fn moving_to_todo_follows_the_todo_brief_contract(app: Application) {
     assert_eq!(task["todo_readiness"], Value::Null);
     assert!(task["ready_at"].is_string());
 
+    // Entering todo started the task: until its start ends or the task is cancelled, it takes no change and does not
+    // move back to backlog.
+    auto_start(&app).await;
+    for change in [
+        json!({"title": "New"}),
+        json!({"status": "backlog"}),
+        json!({"deliverables": command()}),
+    ] {
+        let (status, body) = update(&s, &id, change).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "tasks.provisioning"),
+            "{body}"
+        );
+    }
+
     // Out of backlog, the title and brief are fixed and only backlog and todo are set here.
-    let (status, body) = update(&s, &id, json!({"title": "New"})).await;
+    let unqueued = todo_task(&s, project).await;
+    let (status, body) = update(&s, &unqueued, json!({"title": "New"})).await;
     assert_eq!(
         (status, code(&body)),
         (StatusCode::CONFLICT, "tasks.not_in_backlog")
     );
-    let (status, body) = update(&s, &id, json!({"status": "running"})).await;
+    let (status, body) = update(&s, &unqueued, json!({"status": "running"})).await;
     assert_eq!(
         (status, code(&body)),
         (
@@ -188,7 +205,7 @@ async fn moving_to_todo_follows_the_todo_brief_contract(app: Application) {
         )
     );
     // A todo task's own deliverables still change, but never to a list without proof.
-    let (status, body) = update(&s, &id, json!({"deliverables": review()})).await;
+    let (status, body) = update(&s, &unqueued, json!({"deliverables": review()})).await;
     assert_eq!(
         (status, code(&body)),
         (
@@ -196,7 +213,7 @@ async fn moving_to_todo_follows_the_todo_brief_contract(app: Application) {
             "tasks.command_deliverable_required"
         )
     );
-    let (status, _) = update(&s, &id, json!({"status": "backlog"})).await;
+    let (status, _) = update(&s, &unqueued, json!({"status": "backlog"})).await;
     assert_eq!(status, StatusCode::OK);
     let (status, body) = update(&s, &id, json!({"driving_mode": "manual"})).await;
     assert_eq!(
@@ -820,14 +837,9 @@ async fn tasks_check_gate(app: &Application, s: &TestState, project: i64, node: 
         })).await;
         assert_eq!(status, StatusCode::CREATED, "{body}");
         let task = &body["data"]["id"];
-        let (status, start) = call(s, Method::POST, &format!("{T}/{task}/start"), None).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{start}");
-        assert_eq!(
-            lifecycle_done(app, &start["data"], "tasks.provision")
-                .await
-                .status,
-            orbit_extension::OperationStatus::Succeeded
-        );
+        // Entering todo starts the task: no task:start.
+        let started = auto_start(app).await;
+        assert_eq!(started.status, db::Status::Succeeded, "{started:?}");
         let instance = show(s, task).await["instance_id"].as_u64().unwrap();
         let turns = || {
             agent
@@ -1031,9 +1043,18 @@ async fn last_provision() -> db::Operation {
 /// Waits until every copy-admission signal sent so far was handled, then until no start, cancel or resume holds the
 /// task, so the resume a signal started has ended.
 async fn task_settled(app: &Application, task: &Value) {
-    orbit_gateway_core::extensions::copy_admission_signals_settled().await;
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+    tokio::time::timeout(
+        WAIT,
+        orbit_gateway_core::extensions::copy_admission_signals_settled(),
+    )
+    .await
+    .expect("copy-admission signals did not settle within 10 s");
     let host = app.resolve::<dyn orbit_extension::Host>().await;
-    drop(host.lock("tasks", &task.to_string()).await.unwrap());
+    let lock = tokio::time::timeout(WAIT, host.lock("tasks", &task.to_string()))
+        .await
+        .unwrap_or_else(|_| panic!("the tasks lock for task {task} was not free within 10 s"));
+    drop(lock.unwrap());
 }
 
 const C1: &str = "1111111111111111111111111111111111111111";
@@ -1072,14 +1093,64 @@ async fn waiting_fixture(s: &TestState, slug: &str, ids: i64) -> (i64, i64) {
     (default, project)
 }
 
+/// A `todo` task whose start is not queued, as one that entered `todo` just before a Gateway restart: `task:start`
+/// starts it, and the Gateway's start queues it. It is created in `backlog` and moved to `todo` without the automatic
+/// start, so a test drives the start itself.
 async fn todo_task(s: &TestState, project: i64) -> Value {
-    let (status, body) = create(
+    let body = create_unqueued(
         s,
         json!({"project_id": project, "title": "Fix", "status": "todo", "brief": READY, "deliverables": command()}),
     )
     .await;
+    body["id"].clone()
+}
+
+/// A ready task in `backlog`: it never starts.
+async fn backlog_task(s: &TestState, project: i64) -> Value {
+    let (status, body) = create(
+        s,
+        json!({"project_id": project, "title": "Fix", "brief": READY, "deliverables": command()}),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     body["data"]["id"].clone()
+}
+
+/// `task:create` of a `todo` task, made in `backlog` and moved to `todo` in the database, so its start is not queued
+/// (see [`todo_task`]). Answers the task.
+async fn create_unqueued(s: &TestState, mut body: Value) -> Value {
+    assert_eq!(body["status"], "todo", "{body}");
+    body["status"] = json!("backlog");
+    let (status, created) = create(s, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["data"]["id"].clone();
+    move_to_todo_unqueued(&id).await;
+    show(s, &id).await
+}
+
+/// Moves a ready `backlog` task to `todo` in the database, without queuing its start (see [`todo_task`]).
+async fn move_to_todo_unqueued(id: &Value) {
+    db::sql("UPDATE tasks SET status = 'todo', ready_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(id.as_i64().unwrap())
+        .bind(chrono::Utc::now().format("%F %T%.f%:z").to_string())
+        .statement()
+        .await
+        .unwrap();
+}
+
+/// Waits for the automatic start that a task's move into `todo` began, and any queue drain it woke, and answers its
+/// `tasks.provision` Operation.
+async fn auto_start(app: &Application) -> db::Operation {
+    crate::extensions::settle_background().await;
+    let started = last_provision().await;
+    app.resolve::<dyn orbit_extension::Host>()
+        .await
+        .wait_operation(started.id, std::time::Duration::from_secs(10))
+        .await
+        .unwrap();
+    crate::extensions::settle_background().await;
+    db::get_operation(started.id).await.unwrap().unwrap()
 }
 
 async fn start_task(app: &Application, s: &TestState, id: &Value, body: Option<Value>) -> Value {
@@ -1191,7 +1262,7 @@ async fn deploy_ends(default: i64, deploy: &db::Operation, commit: &str, succeed
     db::finish_operation(&done).await.unwrap();
 }
 
-/// A start refused because the default is refreshing waits without a lock, survives a restart, ignores untouched
+/// A start refused because the default is refreshing waits without a lock, survives a restart, ignores backlog
 /// and cancelled tasks, and resumes on the signal the deploy's end sends; a different failure then ends the request.
 #[laravel::test(app = crate::app::testing)]
 async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application) {
@@ -1202,7 +1273,7 @@ async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application
     let deploy = running_deploy(default).await;
     let (waiting, untouched, cancelled) = (
         todo_task(&s, project).await,
-        todo_task(&s, project).await,
+        backlog_task(&s, project).await,
         todo_task(&s, project).await,
     );
 
@@ -1269,7 +1340,7 @@ async fn a_start_waits_for_the_default_refresh_and_resumes_once(app: Application
     task_settled(&app, &waiting).await;
     assert_eq!(provisions().await, 5);
     let untouched = show(&s, &untouched).await;
-    assert_eq!(untouched["status"], "todo");
+    assert_eq!(untouched["status"], "backlog");
     assert_eq!(untouched["start_waiting"], Value::Null);
     assert_eq!(reserved(&untouched["id"]).await, None);
 }
@@ -1517,10 +1588,20 @@ async fn tasks_reconcile_interrupted_check_and_publication(app: Application) {
             None,
             Some("check_failed"),
         ),
+        // An automatic publication the restart cut off runs again instead of being flagged. This fixture has no review
+        // receipt, so the replay stops before it publishes or flags anything.
         (
             "waiting_for_review",
             json!({"Approved": commit}),
             Some("pr_when_done"),
+            Some(publish.id),
+            None,
+        ),
+        // A release only `task:complete` started is not replayed: it is flagged, and `task:wake` retries it.
+        (
+            "waiting_for_review",
+            json!({"Approved": commit}),
+            Some("review_before_pr"),
             Some(publish.id),
             Some("publish_failed"),
         ),
@@ -1805,9 +1886,8 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             } else {
                 brief["deliverables"] = command();
             }
-            let (status, body) = create(&s, brief).await;
-            assert_eq!(status, StatusCode::CREATED, "{body}");
-            let task = &body["data"]["id"];
+            let body = create_unqueued(&s, brief).await;
+            let task = &body["id"];
             REFUSE_TURN.store(ending == "complete", Ordering::SeqCst);
             let (started, error) = tool(
                 &s,
@@ -2441,13 +2521,12 @@ async fn wake_fixture(
     instance_status: &str,
     power: &str,
 ) -> (Value, i64) {
-    let (code, body) = create(
+    let task = create_unqueued(
         s,
         json!({"project_id": project, "title": "Wake", "status": "todo", "brief": READY, "deliverables": command()}),
     )
-    .await;
-    assert_eq!(code, StatusCode::CREATED, "{body}");
-    let task = body["data"]["id"].clone();
+    .await["id"]
+        .clone();
     let instance = wake_bind(project, &task, status, instance_status, power).await;
     (task, instance)
 }
@@ -2514,19 +2593,19 @@ async fn wake_sql(sql: &'static str, id: i64, value: &str) {
 
 /// A task with no task instance in `status`.
 async fn unbound_task(s: &TestState, project: i64, status: &str) -> Value {
-    let (code, body) = create(
+    let task = create_unqueued(
         s,
         json!({"project_id": project, "title": "Unbound", "status": "todo", "brief": READY, "deliverables": command()}),
     )
-    .await;
-    assert_eq!(code, StatusCode::CREATED, "{body}");
+    .await["id"]
+        .clone();
     wake_sql(
         "UPDATE tasks SET status = ?2 WHERE id = ?1",
-        body["data"]["id"].as_i64().unwrap(),
+        task.as_i64().unwrap(),
         status,
     )
     .await;
-    body["data"]["id"].clone()
+    task
 }
 
 /// The task as HTTP `task:show` answers it, after checking that MCP `task-show` and both lists answer the same.

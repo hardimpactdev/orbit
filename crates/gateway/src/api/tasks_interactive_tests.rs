@@ -38,7 +38,7 @@ use super::runner::{
 };
 use super::{
     READY, T, code, command, create, last_check, lifecycle_done, ready, reserved, settle_check,
-    show, tool,
+    show, tool, update,
 };
 use crate::api::tests::{GatewayRequests as _, TestState, call};
 use crate::bus::{Bus, fake::Agent};
@@ -331,9 +331,7 @@ async fn interactive_todo(s: &TestState, project: i64, extra: Value) -> Value {
     body.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    let (status, body) = create(s, body).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    body["data"].clone()
+    super::create_unqueued(s, body).await
 }
 
 /// Interactive tasks opt in explicitly, refuse without a macOS runner (no silent Linux fallback), refuse an offline
@@ -512,14 +510,15 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
             "missing task-finish tool"
         );
 
-        // 2. Create interactive task via MCP `task-create`.
+        // 2. Create interactive task via MCP `task-create`, in backlog, and move it to todo without its automatic
+        // start: this fixture binds its copy itself.
         let (created_task, is_err) = tool(
             &s,
             "task-create",
             json!({
                 "project_id": project,
                 "title": "Polish macOS sidebar",
-                "status": "todo",
+                "status": "backlog",
                 "mode": "interactive",
                 "runner": runner(MAC, TEMPLATE),
                 "brief": READY,
@@ -531,6 +530,12 @@ async fn interactive_mac_task_end_to_end_incremental_edits_mcp_conn_relay_and_ex
         let task_id = created_task["data"]["id"].as_i64().unwrap();
         assert_eq!(created_task["data"]["mode"], "interactive");
         assert_eq!(created_task["data"]["interactive"]["phase"], "pending");
+        db::sql("UPDATE tasks SET status = 'todo' WHERE id = ?1")
+            .unwrap()
+            .bind(task_id)
+            .statement()
+            .await
+            .unwrap();
 
         // Bind its active disposable macOS VM copy on `nick` (`nick-vm`) and start Turn 1 via MCP `task-start`.
         let instance_id =
@@ -2248,6 +2253,27 @@ async fn interactive_web_task_edits_a_private_linux_preview_until_finish() {
 async fn interactive_package_task_still_requires_a_macos_runner(app: Application) {
     let s = crate::api::tests::state(&app).await;
     let (_, project) = web_default(&s, "lib", "laravel-package").await;
+    // Entering todo refuses a task that can never start: nothing is created, reserved or sent.
+    let body = json!({
+        "project_id": project, "title": "Package tweak", "status": "todo", "mode": "interactive",
+        "brief": READY, "deliverables": command(),
+    });
+    let (status, refused) = create(&s, body.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(code(&refused), "tasks.macos_runner_required");
+    let mut backlog = body;
+    backlog["status"] = json!("backlog");
+    let (status, created) = create(&s, backlog).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let task = created["data"].clone();
+    let (status, refused) = update(&s, &task["id"], json!({"status": "todo"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{refused}");
+    assert_eq!(code(&refused), "tasks.macos_runner_required");
+    assert_eq!(show(&s, &task["id"]).await["status"], "backlog");
+    assert_eq!(reserved(&task["id"]).await, None);
+    assert!(creates(&s).is_empty());
+
+    // A task that reached todo another way still refuses task:start for the same reason.
     let task = interactive_todo(&s, project, json!({})).await;
     assert_eq!(
         show(&s, &task["id"]).await["hub"]["available_actions"],

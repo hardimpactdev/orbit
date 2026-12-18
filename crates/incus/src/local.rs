@@ -810,8 +810,13 @@ impl Local {
             .server
             .until(deadline)
             .envelope("POST", path, Some(body))?;
-        crate::volume::parse_push_sink_operation(path, code, &response)
-            .map_err(|e| Failure::new(e.code, "could not open migration receiver"))
+        crate::volume::parse_push_sink_operation(path, code, &response).map_err(|e| {
+            if body["source"]["volume_only"] == false && e.detail.contains("GUID mismatch") {
+                Failure::new("incus.guid_mismatch", "volume snapshot GUID mismatch")
+            } else {
+                Failure::new(e.code, "could not open migration receiver")
+            }
+        })
     }
 
     /// Waits on a locally opened migration. Never surface websocket URLs in a failure.
@@ -832,5 +837,223 @@ impl Local {
             .until(deadline)
             .wait(operation)
             .map_err(|e| Failure::new(e.code, "snapshot migration failed"))
+    }
+}
+
+type Migration = (String, std::collections::BTreeMap<String, String>);
+
+fn volume_path(project: &str, pool: &str, name: &str) -> Result<String, Failure> {
+    if ![project, pool, name]
+        .iter()
+        .all(|s| crate::NAME.is_match(s))
+    {
+        return Err(Failure::new(
+            "incus.input_invalid",
+            "invalid custom volume name",
+        ));
+    }
+    Ok(format!(
+        "/1.0/storage-pools/{pool}/volumes/custom/{name}?project={project}"
+    ))
+}
+
+impl Local {
+    /// Offers a whole custom volume and its snapshots. No caller-supplied path or target.
+    ///
+    /// # Errors
+    /// Returns an error on an invalid name, refused offer or missing capabilities.
+    pub fn volume_offer(
+        &self,
+        project: &str,
+        pool: &str,
+        name: &str,
+        deadline: Instant,
+    ) -> Result<Migration, Failure> {
+        let path = volume_path(project, pool, name)?;
+        let body = json!({"name":name, "migration":true, "live":false, "volume_only":false});
+        let (code, response) = self
+            .server
+            .until(deadline)
+            .envelope("POST", &path, Some(&body))?;
+        crate::volume::parse_push_sink_operation(&path, code, &response)
+    }
+
+    /// Transfers a custom volume and its snapshots between two operations on this daemon.
+    /// Both operations share one deadline, including the four WebSocket handshakes.
+    ///
+    /// # Errors
+    /// Returns an error if either operation fails, the bridge fails or the deadline expires.
+    pub fn migrate_volume(
+        &self,
+        project: &str,
+        pool: &str,
+        source: &str,
+        receiver: &Value,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let name = receiver["name"].as_str().unwrap_or_default();
+        volume_path(project, pool, name)?;
+        if name == source
+            || receiver["source"]["volume_only"] != false
+            || receiver["source"]["live"] != false
+        {
+            return Err(Failure::new(
+                "incus.input_invalid",
+                "invalid local volume receiver",
+            ));
+        }
+        let offer = self.volume_offer(project, pool, source, deadline)?;
+        let path = format!("/1.0/storage-pools/{pool}/volumes/custom?project={project}");
+        let sink = self
+            .migration_sink(&path, receiver, deadline)
+            .inspect_err(|_| self.cancel_migration(&offer.0))?;
+        self.bridge_volumes(&offer, &sink, deadline)
+    }
+
+    fn cancel_migration(&self, operation: &str) {
+        let until = Instant::now() + std::time::Duration::from_secs(10);
+        let _ = self.change::<Value>("DELETE", operation, None, None, until);
+    }
+
+    fn bridge_volumes(
+        &self,
+        source: &Migration,
+        target: &Migration,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        // A synchronous executor may already be inside Tokio. The scoped runtime
+        // drops all four sockets together and joins both blocking operation waits.
+        let result = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|_| bridge_error())?;
+                    runtime.block_on(async {
+                        tokio::time::timeout_at(
+                            deadline.into(),
+                            self.transfer(source, target, deadline),
+                        )
+                        .await
+                        .map_err(|_| Failure::new(TIMEOUT, "local volume migration timed out"))?
+                    })
+                })
+                .map_err(|_| bridge_error())?
+                .join()
+                .map_err(|_| bridge_error())?
+        });
+        if result.is_err() {
+            self.cancel_migration(&source.0);
+            self.cancel_migration(&target.0);
+        }
+        result
+    }
+
+    async fn transfer(
+        &self,
+        source: &Migration,
+        target: &Migration,
+        deadline: Instant,
+    ) -> Result<(), Failure> {
+        let server = self.server.until(deadline);
+        let handshake =
+            server.until(deadline.min(Instant::now() + std::time::Duration::from_secs(90)));
+        let endpoint = &handshake;
+        let connect = |channel| async move {
+            let a = migration_socket(endpoint, source, channel).await?;
+            let b = migration_socket(endpoint, target, channel).await?;
+            Ok::<_, Failure>((a, b))
+        };
+        let (control, fs) = tokio::time::timeout(std::time::Duration::from_secs(90), async {
+            tokio::try_join!(connect("control"), connect("fs"))
+        })
+        .await
+        .map_err(|_| Failure::new(TIMEOUT, "local volume handshake timed out"))??;
+        let wait = |op: &Migration, peer: &Migration| {
+            let server = server.clone();
+            let local = self.clone();
+            let (operation, sibling) = (op.0.clone(), peer.0.clone());
+            tokio::task::spawn_blocking(move || {
+                server
+                    .wait(&operation)
+                    .inspect_err(|_| local.cancel_migration(&sibling))
+            })
+        };
+        let a = wait(source, target);
+        let b = wait(target, source);
+        let completed = async {
+            let (first, second) = tokio::try_join!(a, b).map_err(|_| bridge_error())?;
+            if [&first, &second].iter().any(|r| {
+                r.as_ref()
+                    .is_err_and(|e| e.detail.contains("GUID mismatch"))
+            }) {
+                return Err(Failure::new(
+                    "incus.guid_mismatch",
+                    "local volume snapshot GUID mismatch",
+                ));
+            }
+            first
+                .and(second)
+                .map_err(|e| Failure::new(e.code, "local volume migration failed"))
+        };
+        tokio::pin!(completed);
+        tokio::select! {
+            result = &mut completed => result,
+            _ = async { tokio::join!(bridge_channel(control), bridge_channel(fs)) } => completed.await,
+        }
+    }
+}
+
+type VolumeSocket = tokio_websockets::WebSocketStream<tokio::net::UnixStream>;
+
+fn bridge_error() -> Failure {
+    Failure::new(API_FAILED, "local volume WebSocket failed")
+}
+
+async fn migration_socket(
+    server: &NodeSystem,
+    operation: &Migration,
+    channel: &str,
+) -> Result<VolumeSocket, Failure> {
+    if operation.1.len() != 2 || operation.1.get("control") == operation.1.get("fs") {
+        return Err(bridge_error());
+    }
+    let secret = operation
+        .1
+        .get(channel)
+        .filter(|s| {
+            s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        })
+        .ok_or_else(bridge_error)?;
+    let socket = server.stream().map_err(|_| bridge_error())?;
+    socket.set_nonblocking(true).map_err(|_| bridge_error())?;
+    let socket = tokio::net::UnixStream::from_std(socket).map_err(|_| bridge_error())?;
+    let url = format!("ws://incus{}/websocket?secret={secret}", operation.0);
+    tokio_websockets::ClientBuilder::new()
+        .uri(&url)
+        .map_err(|_| bridge_error())?
+        .connect_on(socket)
+        .await
+        .map(|(ws, _)| ws)
+        .map_err(|_| bridge_error())
+}
+
+async fn bridge_channel((mut a, mut b): (VolumeSocket, VolumeSocket)) {
+    use futures::{SinkExt as _, StreamExt as _};
+    loop {
+        let (message, to) = tokio::select! {
+            m = a.next() => (m, &mut b),
+            m = b.next() => (m, &mut a),
+        };
+        // Incus may drop a stream at EOF. Only the two operation receipts prove success.
+        let Some(Ok(message)) = message else { return };
+        if message.is_close() {
+            return;
+        }
+        if (message.is_binary() || message.is_text()) && to.send(message).await.is_err() {
+            return;
+        }
     }
 }
