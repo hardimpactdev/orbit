@@ -387,3 +387,62 @@ cases:
           stdin: |
             test "$(php /srv/workspace/public/bridge-test.php)" = "321M off"
             test "$(curl --retry 5 --retry-connrefused --noproxy '*' -fsS http://127.0.0.1:8080/bridge-test.php)" = "321M 0.3.1"
+
+  - id: deferred-maintenance-survives-restart
+    batch: service-fleet
+    exclusive: true
+    covers: [converge, drift, instance-busy, restart]
+    timeout: 1200
+    summary: >-
+      After an agent restart, an ordinary app-dev converge repairs a deferred Instance and
+      clears the record of a deleted container without a role plan change.
+    setup:
+      - project_fixture: {as: proj, type: laravel-app, root: public}
+      - instance_fixture: {as: inst, project: "${proj.slug}"}
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            dir=/var/lib/orbit/agent/maintenance-deferred/orbit-instances &&
+            incus exec --project orbit-instances "${inst.container}" -- rm /etc/netplan/90-orbit-no-dns.yaml &&
+            mkdir -p "$dir" &&
+            for name in "${inst.container}" instance-999999999; do
+              printf 'orbit-instances/%s: instance.busy: maintenance deferred' "$name" > "$dir/$name" || exit 1;
+            done &&
+            date -u +%Y-%m-%dT%H:%M:%S.%NZ &&
+            systemctl restart orbit-agent.service
+          save_stdout: deferred_at
+      - agent_observation: {on: app-dev, after: "${deferred_at}"}
+    act:
+      - api:
+          method: GET
+          path: nodes/app-dev/doctor
+          until_seconds: 120
+          expect:
+            status: 200
+            json:
+              - {path: data.health, equals: drifted}
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {roles: [app-dev]}
+          operation_seconds: 600
+          expect:
+            status: 202
+            operation:
+              - {path: status, equals: succeeded}
+              - {path: result.nodes.app-dev.roles.app-dev.status, equals: converged}
+    expect:
+      - node_sh:
+          on: app-dev
+          cmd: >-
+            dir=/var/lib/orbit/agent/maintenance-deferred/orbit-instances &&
+            test ! -e "$dir/${inst.container}" && test ! -e "$dir/instance-999999999" &&
+            incus exec --project orbit-instances "${inst.container}" -- grep -q 'use-dns: false' /etc/netplan/90-orbit-no-dns.yaml
+      - api:
+          method: GET
+          path: nodes/app-dev/doctor
+          until_seconds: 120
+          expect:
+            status: 200
+            json:
+              - {path: data.health, equals: healthy}

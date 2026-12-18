@@ -318,26 +318,40 @@ fn finished(code: u64) -> Reply {
 }
 
 #[test]
-fn a_migration_wait_tells_an_evicted_operation_from_a_failed_one() {
+fn replica_migration_wait_only_reports_fixed_categories() {
     let deadline = || std::time::Instant::now() + Duration::from_secs(5);
-    let fake = Fake::new(vec![missing(), finished(400)]);
+    let secret = "wss://host/operation/websocket?secret=private bearer token";
+    let fake = Fake::new(vec![
+        Reply::Json(404, json!({"type":"error","error":secret})),
+        ok(json!({"status_code":400,"status":secret,"err":secret})),
+        ok(json!({"status_code":401,"err":secret})),
+        ok(json!({"status_code":400,"err":format!("GUID mismatch {secret}")})),
+        Reply::Json(200, json!({"type":secret})),
+    ]);
     let local = Local::at(&fake.socket());
-
-    let gone = local
-        .finish_migration("/1.0/operations/op1", deadline())
+    let operation = "/1.0/operations/op1";
+    for (code, category) in [
+        (OPERATION_GONE, "operation not found"),
+        ("incus.api_failed", "operation failed"),
+        ("incus.api_failed", "cancelled"),
+        ("incus.api_failed", "GUID mismatch"),
+        ("incus.api_failed", "invalid response"),
+    ] {
+        let failure = local.finish_migration(operation, deadline()).unwrap_err();
+        assert_eq!(failure.code, code);
+        assert_eq!(
+            failure.detail,
+            format!("snapshot migration failed ({category})")
+        );
+    }
+    let failure = local
+        .finish_migration(operation, std::time::Instant::now())
         .unwrap_err();
-    assert_eq!(gone.code, OPERATION_GONE);
-    assert!(gone.detail.contains("/1.0/operations/op1/wait?") && gone.detail.contains("404"));
-
-    let failed = local
-        .finish_migration("/1.0/operations/op1", deadline())
-        .unwrap_err();
-    assert_eq!(failed.code, "incus.api_failed");
-    assert!(
-        failed.detail.contains("Failure copy failed"),
-        "{}",
-        failed.detail
-    );
+    assert_eq!(failure.code, "incus.operation_timeout");
+    assert_eq!(failure.detail, "snapshot migration failed (timeout)");
+    let missing = Local::at(&format!("{}.missing", fake.socket()));
+    let failure = missing.finish_migration(operation, deadline()).unwrap_err();
+    assert_eq!(failure.detail, "snapshot migration failed (transport)");
 }
 
 #[test]

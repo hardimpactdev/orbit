@@ -114,7 +114,7 @@ async fn relocate_follows_orbits_rules(app: Application) {
             json!({"force": true, "extra": 1}),
             "validation.failed",
         ),
-        ("b", "database", json!({"force": true}), "validation.failed"),
+        ("b", "app-prod", json!({"force": true}), "validation.failed"),
         ("b", "metrics", json!({"force": true}), "validation.failed"),
         ("b", "gateway", json!({"force": true}), "validation.failed"),
         // Two nodes hold websocket: name the source.
@@ -1156,7 +1156,7 @@ async fn hub_gateway_relocate_is_refused_with_or_without_force_before_any_operat
         assert_eq!(
             reply["error"]["details"]["role"],
             json!([
-                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev."
+                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database."
             ]),
             "{body}"
         );

@@ -1,6 +1,6 @@
 //! `task:resolve-conflicts` and the signed-event trigger on disposable GitHub, node and Conn fixtures: every refusal
-//! starts nothing, MCP matches HTTP, an undelivered turn resumes with its own client request ID, and a failed
-//! publication is retried only as a publication.
+//! starts nothing, MCP matches HTTP, an undelivered turn resumes with its own client request ID, a round whose base
+//! was never fetched follows `main`, and a failed publication is retried only as a publication.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -281,6 +281,8 @@ async fn resolve_conflicts_resumes_an_undelivered_turn_with_its_own_request_id()
         assert_eq!(signed_sync(&s, &github).await["data"]["handled"], "ignored");
         let turns = || webhook::runs(&s, rpc::kind::TASK_TURN);
         assert_eq!(turns().len(), 1);
+        // The pinned base is already in the checkout: `main` moving on does not re-pin the round.
+        github.lock().unwrap().tip = Some(TIP);
 
         // A moved head stops the resume before anything is sent.
         github.lock().unwrap().pulls.get_mut(&61).unwrap()["head"]["sha"] = json!(MOVED);
@@ -320,6 +322,7 @@ async fn resolve_conflicts_resumes_an_undelivered_turn_with_its_own_request_id()
         );
         assert_eq!(turns().len(), 3);
         assert_eq!(webhook::runs(&s, action::INSTANCE_TASK_MERGE_BASE).len(), 1);
+        assert_eq!(round_bases(task).await, [BASE]);
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["needs_attention"], false);
 
@@ -331,6 +334,201 @@ async fn resolve_conflicts_resumes_an_undelivered_turn_with_its_own_request_id()
             "{body}"
         );
         assert_eq!(turns().len(), 3);
+    })
+    .await;
+}
+
+/// Later tips of `main`, after the round pinned [`BASE`].
+const TIP: &str = "1111111111111111111111111111111111111111";
+const NEXT_TIP: &str = "2222222222222222222222222222222222222222";
+
+/// The pinned bases of the task's conflict rounds.
+async fn round_bases(task: i64) -> Vec<String> {
+    db::sql("SELECT base FROM task_conflict_rounds WHERE task_id = ?1 ORDER BY id")
+        .unwrap()
+        .bind(task)
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.try_get(0).unwrap())
+        .collect()
+}
+
+/// Base fetches the node refuses because `main` moved past the pinned base.
+static MOVED_FETCHES: AtomicUsize = AtomicUsize::new(0);
+
+fn moving_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_TASK_MERGE_BASE => {
+            match MOVED_FETCHES.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            }) {
+                Ok(_) => Err(ActionError::coded(
+                    "tasks.merge_base_changed",
+                    "The default branch advanced.",
+                )),
+                Err(_) => Ok(Value::Null),
+            }
+        }
+        rpc::kind::TASK_TURN => {
+            Ok(json!({"thread_id": "implementer", "run_id": params["request_id"]}))
+        }
+        _ => conflict_node_order(kind, params),
+    }
+}
+
+/// `main` moved between admission and the first fetch: the pinned base is gone and the round is flagged `turn_failed`.
+/// Resolve conflicts re-pins the unprepared round to the live tip under a fresh client request ID, keeps the flag while
+/// `main` moves again, and sends exactly one turn once the fetch of the live tip succeeds, still in the same round.
+#[tokio::test]
+async fn resolve_conflicts_repins_a_round_whose_base_was_never_fetched() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), moving_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        MOVED_FETCHES.store(1, Ordering::SeqCst);
+        let reason = async || {
+            let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+            shown["data"]["attention"]["reason"].clone()
+        };
+        let fetched = || -> Vec<Value> {
+            webhook::runs(&s, action::INSTANCE_TASK_MERGE_BASE)
+                .iter()
+                .map(|fetch| fetch["base"].clone())
+                .collect()
+        };
+        let turns = || webhook::runs(&s, rpc::kind::TASK_TURN);
+
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let round: uuid::Uuid = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        settled(&app, round, task).await;
+        assert_eq!(reason().await, "turn_failed");
+        assert_eq!(fetched(), [BASE]);
+
+        // `main` moves on and again during the retry's fetch: the round follows it and stays flagged.
+        github.lock().unwrap().tip = Some(TIP);
+        MOVED_FETCHES.store(1, Ordering::SeqCst);
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(
+            (status, code(&body)),
+            (StatusCode::CONFLICT, "tasks.merge_base_changed"),
+            "{body}"
+        );
+        assert_eq!(reason().await, "turn_failed");
+        assert_eq!(fetched(), [BASE, TIP]);
+        assert_eq!(round_bases(task).await, [TIP]);
+        assert!(turns().is_empty());
+
+        github.lock().unwrap().tip = Some(NEXT_TIP);
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["data"]["id"].as_str().unwrap().parse().unwrap();
+        let resumed = settled(&app, id, task).await.result.unwrap();
+        assert_eq!(
+            (&resumed["outcome"], &resumed["base"]),
+            (&json!("resumed"), &json!(NEXT_TIP))
+        );
+        assert_eq!(fetched(), [BASE, TIP, NEXT_TIP]);
+        assert_eq!(round_bases(task).await, [NEXT_TIP]);
+        let sent = turns();
+        assert_eq!(sent.len(), 1);
+        let prompt = sent[0]["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains(&format!("fetched main at {NEXT_TIP}")),
+            "{prompt}"
+        );
+        assert!(!prompt.contains(BASE) && !prompt.contains(TIP), "{prompt}");
+        let request: String =
+            db::sql("SELECT request_id FROM task_conflict_rounds WHERE task_id = ?1")
+                .unwrap()
+                .bind(task)
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(sent[0]["request_id"], request.as_str());
+        assert_eq!(reason().await, Value::Null);
+
+        // Still the one round: a repeat returns the Operation that started it and sends nothing.
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(
+            (status, &body["data"]["id"]),
+            (StatusCode::ACCEPTED, &json!(round)),
+            "{body}"
+        );
+        assert_eq!(turns().len(), 1);
+    })
+    .await;
+}
+
+/// A round saved under the instruction template before its generated-files sentence (`bc07212a`) is re-pinned too: the
+/// sent prompt names the live tip and never the vanished base.
+/// Refuses only the fetch of [`BASE`], which `main` already left.
+fn left_base_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_TASK_MERGE_BASE if params["base"] == BASE => Err(ActionError::coded(
+            "tasks.merge_base_changed",
+            "The default branch advanced.",
+        )),
+        action::INSTANCE_TASK_MERGE_BASE => Ok(Value::Null),
+        _ => moving_node_order(kind, params),
+    }
+}
+
+#[tokio::test]
+async fn resolve_conflicts_repins_a_round_saved_under_the_earlier_instruction() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), left_base_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+
+        // The earlier template ended at the delivery receipt sentence.
+        let earlier = db::sql(
+            "UPDATE task_workflows SET state = replace(state, ?2, '') WHERE task_id = ?1 AND instr(state, ?2) > 0",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(
+            " When only generated files or recorded digests conflicted and no source file changed, regenerate them \
+             and run the checks that cover them instead of the full test suite.",
+        )
+        .statement()
+        .await
+        .unwrap();
+        assert_eq!(earlier.rows_affected(), 1);
+
+        github.lock().unwrap().tip = Some(TIP);
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        assert_eq!(round_bases(task).await, [TIP]);
+        let sent = webhook::runs(&s, rpc::kind::TASK_TURN);
+        assert_eq!(sent.len(), 1);
+        let prompt = sent[0]["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains(&format!(
+                "fetched main at {TIP} into this checkout. Merge that exact commit"
+            )) && prompt.contains("write a delivery receipt for the new commit.\n"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains(BASE) && !prompt.contains("When only generated"), "{prompt}");
     })
     .await;
 }

@@ -210,7 +210,6 @@ final class CoreStore {
         cursor: String? = nil,
         as: T.Type
     ) async throws -> T {
-        struct Envelope<Payload: Decodable>: Decodable { let data: Payload }
         let orbit = try orbitCore()
         let resolvedProject: String
         if let project, !project.isEmpty {
@@ -228,7 +227,7 @@ final class CoreStore {
             newPath: nil,
             changeType: nil
         )
-        return try JSONDecoder().decode(Envelope<T>.self, from: Data(raw.utf8)).data
+        return try JSONDecoder().decode(DataEnvelope<T>.self, from: Data(raw.utf8)).data
     }
 
     func hubRefreshPullRequests(project: String? = nil) async {
@@ -1484,6 +1483,9 @@ final class CoreStore {
         providersRevision &+= 1
     }
 }
+
+/// A Gateway reply's `data` payload. Swift does not allow a type nested in a generic function.
+private struct DataEnvelope<Payload: Decodable>: Decodable { let data: Payload }
 
 /// Stores what Rust hands over in this store's Keychain scope, and hops session events to the
 /// main actor.
