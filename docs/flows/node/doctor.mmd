@@ -10,7 +10,7 @@ sequenceDiagram
   participant B as NATS<br/>Node state
   participant N as Linux node<br/>orbit-agent
   opt Independent agent observation
-    Note over N: Read kernel, time sync, and public DNS state
+    Note over N: Read kernel, time sync, public DNS,<br/>WireGuard, and broker state
     %%> - Select the newest applicable installed image and record its release and package version. Keep unknown fields null.
     %%> - Observe host time synchronization (active service, sync status, offset where reliable, fixed vs rotating sources, active public NTP IPs, local UDP ports, and warnings) and active public DNS upstreams (IPv4/IPv6, excluding stub, LAN, tunnel, and split-DNS links) read-only.
     alt Ubuntu security evidence available
@@ -19,12 +19,13 @@ sequenceDiagram
     else Inconclusive check
       Note over N: Keep availability and target unknown
     end
-    N->>B: Publish node state<br/>kernel · time · dns · reboot flag
+    %%> - Read each WireGuard peer's latest handshake and traffic, and the agent's own NATS connection state with its broker servers as scheme://host:port, never credentials.
+    N->>B: Publish node state<br/>kernel · time · dns · wireguard · broker · reboot flag
     %%> - Observation and security check times can differ. The check installs nothing, writes no host time or DNS config, and never reboots the node.
     B-->>G: Update the recorded state
     opt Observed facts or reboot flag changed
       G->>B: Publish node.updated
-      %%> - Changes to sampling times or sub-threshold clock offset jitter alone do not trigger this event.
+      %%> - Changes to sampling times, handshake times, byte counters or sub-threshold clock offset jitter alone do not trigger this event.
     end
   end
   C->>G: doctor<br/>GET /api/v1/nodes/{node}/doctor
@@ -45,5 +46,12 @@ sequenceDiagram
     else Other platform or operator node
       Note over G: Return null for kernel, time, and dns
     end
-    G-->>C: 200 Node<br/>health · drift · kernel · time · dns · reboot_required
+    alt Online agent with a fresh wireguard or broker observation
+      Note over G: Read status ok or failing from the observation
+      %%> - Failing only when measured: expired handshakes, or a disconnected or still-connecting broker. A broker target other than the configured one shows in target_matches only.
+    else Agentless, heartbeat expired, no fresh report, not reported, or no usable evidence
+      Note over G: Read status unknown with its reason
+      %%> - Unknown never counts as failure. Neither signal changes health or drift, or starts a repair.
+    end
+    G-->>C: 200 Node<br/>health · drift · kernel · time · dns · wireguard · broker · reboot_required
   end

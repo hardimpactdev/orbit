@@ -1,0 +1,398 @@
+//! Post-merge deployment verification (`task/publish-and-merge`): what became of a merged task's commit in its Project's
+//! live release. The task Instance still goes at the merge; this only follows the commit.
+//!
+//! The merge records `merge_commit_sha`, the commit GitHub's merge created on the default branch. Each live release
+//! that settles ([`DeploymentSettled`]) is then checked against the merged tasks of its Project, by GitHub's compare of
+//! the two commits ([`Host::commit_is_ancestor`]):
+//!
+//! - `verified` release of `T`: each merged task not yet deployed whose commit `T` contains records `deployed_at`,
+//!   `deploy_commit = T`, its release and `deploy_outcome = verified`. A recorded `deployed_at` is never overwritten.
+//! - `failed` release of `T` over the serving `B`: each merged task not yet deployed whose commit `T` contains and `B`
+//!   does not (or with no `B`, a first release) records `deploy_outcome = failed`; `deployed_at` stays empty.
+//! - `rolled_back` from `B` to `T`: each merged task whose commit `B` contains and `T` does not clears `deployed_at`
+//!   and records `deploy_outcome = rolled_back` with `deploy_commit = B`. A later verified release verifies it again.
+//!
+//! A compare GitHub could not answer changes nothing. A Project on the Gateway's release repository (Orbit itself)
+//! deploys through `gateway.release`, so only Gateway releases verify its tasks, never its default Instance; every
+//! other Project follows its production Instance, or its default when it has none. A task merged before
+//! `merge_commit_sha` was recorded is never looked at.
+//!
+//! The signal can be lost to a Gateway restart, and `gateway.release` restarts the Gateway itself, so Gateway start
+//! replays the latest settled releases ([`reconcile_deployments`]); so does a newly recorded merge for its Project
+//! ([`after_merge`]), in case its release settled before the merge webhook arrived. A release reads every merged task
+//! it may concern, page by page, however old; a rollback asks GitHub only about tasks whose verified release the restored
+//! commit does not already hold, and each pair of commits once. Releases apply one at a time, and a
+//! replayed release never changes a task whose outcome a later release of the same kind recorded.
+
+use std::collections::HashMap;
+
+use chrono::Utc;
+use orbit_extension::{DeploymentOutcome, DeploymentSettled, DeploymentSource, Host, HostResult};
+
+use crate::{SLUG, store, tasks, workflow};
+
+/// One release applies at a time, so an older one never interleaves with a newer one.
+static APPLY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// How many merged tasks a release reads at a time, newest merge first; it reads them all, page by page.
+const PAGE: i64 = 200;
+
+/// A live release settled.
+pub(crate) async fn settled(host: &dyn Host, event: &DeploymentSettled) -> HostResult<()> {
+    if !host.extension_enabled(SLUG).await? {
+        return Ok(());
+    }
+    let _serial = APPLY.lock().await;
+    apply(host, event, None).await
+}
+
+/// At Gateway start: the releases that decide what serves now apply again in the order they settled, as their signal may
+/// have been lost.
+pub(crate) async fn reconcile_deployments(host: &dyn Host) -> HostResult<()> {
+    let _serial = APPLY.lock().await;
+    for event in host.recent_settled_deployments().await? {
+        apply(host, &event, None).await?;
+    }
+    Ok(())
+}
+
+/// A merge recorded its commit on a task of `project`: a release that already settled may contain it.
+pub(crate) async fn after_merge(host: &dyn Host, project: i64) -> HostResult<()> {
+    let _serial = APPLY.lock().await;
+    for event in host.recent_settled_deployments().await? {
+        apply(host, &event, Some(project)).await?;
+    }
+    Ok(())
+}
+
+async fn apply(host: &dyn Host, event: &DeploymentSettled, only: Option<i64>) -> HostResult<()> {
+    apply_paged(host, event, only, PAGE).await
+}
+
+/// [`settled`] reading merged tasks `page` at a time, so a test can cross pages with a few tasks.
+#[cfg(test)]
+pub(crate) async fn settled_paged(
+    host: &dyn Host,
+    event: &DeploymentSettled,
+    page: i64,
+) -> HostResult<()> {
+    let _serial = APPLY.lock().await;
+    apply_paged(host, event, None, page).await
+}
+
+async fn apply_paged(
+    host: &dyn Host,
+    event: &DeploymentSettled,
+    only: Option<i64>,
+    page: i64,
+) -> HostResult<()> {
+    let release_projects = host.gateway_release_projects().await?;
+    let projects = match event.source {
+        DeploymentSource::GatewayRelease => release_projects,
+        DeploymentSource::InstanceDeploy => event
+            .project_id
+            .filter(|project| !release_projects.contains(project))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    for project in projects {
+        if only.is_none_or(|only| only == project) {
+            let mut compare = Compare {
+                host,
+                project,
+                answers: HashMap::new(),
+            };
+            apply_to(&mut compare, event, page).await?;
+        }
+    }
+    Ok(())
+}
+
+/// A merged task a release may concern.
+struct Merged {
+    id: i64,
+    commit: String,
+    /// Set while a verified release holds the task deployed.
+    deployed: bool,
+    /// The release commit its outcome is about.
+    deploy_commit: Option<String>,
+}
+
+/// Whether `recorded`, the release whose outcome a task carries, is a later release of the same kind than `release`:
+/// replayed at Gateway start, an older release never undoes a newer one's outcome.
+fn superseded(recorded: Option<&str>, release: &str) -> bool {
+    let parse = |id: &str| {
+        id.split_once(':')
+            .and_then(|(kind, number)| Some((kind.to_owned(), number.parse::<i64>().ok()?)))
+    };
+    match (recorded.and_then(parse), parse(release)) {
+        (Some((kind, recorded)), Some((release_kind, release))) => {
+            kind == release_kind && recorded > release
+        }
+        _ => false,
+    }
+}
+
+/// GitHub's compares for one release and Project, each pair asked once.
+struct Compare<'a> {
+    host: &'a dyn Host,
+    project: i64,
+    answers: HashMap<(String, String), Option<bool>>,
+}
+
+impl Compare<'_> {
+    /// Whether `release` contains `commit`; `None` when GitHub could not tell.
+    async fn contains(&mut self, commit: &str, release: &str) -> Option<bool> {
+        if commit == release {
+            return Some(true);
+        }
+        let key = (commit.to_owned(), release.to_owned());
+        if let Some(answer) = self.answers.get(&key) {
+            return *answer;
+        }
+        let answer = match self
+            .host
+            .commit_is_ancestor(self.project, commit, release)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(error) => {
+                tracing::warn!(
+                    project = self.project,
+                    code = error.code,
+                    "Could not compare a merged commit with a release"
+                );
+                None
+            }
+        };
+        self.answers.insert(key, answer);
+        answer
+    }
+
+    /// `commit` is known not to be in `baseline`, or there was no baseline (a first release).
+    async fn not_in(&mut self, commit: &str, baseline: Option<&str>) -> bool {
+        match baseline {
+            None => true,
+            Some(baseline) => self.contains(commit, baseline).await == Some(false),
+        }
+    }
+}
+
+/// Which merged tasks a release reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Candidates {
+    /// Not deployed: a verified or failed release.
+    Undeployed,
+    /// Any not verified after it: a rollback.
+    Rollback,
+}
+
+async fn apply_to(
+    compare: &mut Compare<'_>,
+    event: &DeploymentSettled,
+    page: i64,
+) -> HostResult<()> {
+    let target = event.target_commit.as_deref();
+    let displaced = event.displaced_commit.as_deref();
+    let candidates = match event.outcome {
+        DeploymentOutcome::Verified | DeploymentOutcome::Failed if target.is_some() => {
+            Candidates::Undeployed
+        }
+        DeploymentOutcome::RolledBack if displaced.is_some() => Candidates::Rollback,
+        _ => return Ok(()),
+    };
+    let mut cursor = None;
+    loop {
+        let (tasks, next) = batch(compare.project, event, candidates, cursor, page).await?;
+        for task in tasks {
+            match (event.outcome, target, displaced) {
+                (DeploymentOutcome::Verified, Some(target), _) => {
+                    if compare.contains(&task.commit, target).await == Some(true) {
+                        record(task.id, Record::Verified, event, target).await?;
+                    }
+                }
+                (DeploymentOutcome::Failed, Some(target), _) => {
+                    if compare.contains(&task.commit, target).await == Some(true)
+                        && compare.not_in(&task.commit, displaced).await
+                    {
+                        record(task.id, Record::Failed, event, target).await?;
+                    }
+                }
+                (DeploymentOutcome::RolledBack, _, Some(bad)) => {
+                    // A task whose whole verified release the restored one holds is not in what the rollback removed.
+                    if let (true, Some(verified), Some(target)) =
+                        (task.deployed, task.deploy_commit.as_deref(), target)
+                        && compare.contains(verified, target).await == Some(true)
+                    {
+                        continue;
+                    }
+                    if compare.contains(&task.commit, bad).await == Some(true)
+                        && compare.not_in(&task.commit, target).await
+                    {
+                        record(task.id, Record::RolledBack, event, bad).await?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        match next {
+            Some(next) => cursor = Some(next),
+            None => return Ok(()),
+        }
+    }
+}
+
+/// Where the next page of merged tasks starts: after this `(merged_at, id)`, newest merge first.
+type Cursor = (String, i64);
+
+/// One page of the Project's merged tasks with a recorded merge commit that `event` has not already judged, newest
+/// merge first from `cursor`, and the cursor of the next page when this one was full. A task whose outcome a later
+/// release recorded is left out of the answer, but not out of the paging.
+///
+/// - [`Candidates::Undeployed`]: those with no `deployed_at`.
+/// - [`Candidates::Rollback`]: those not verified at the commit it restored. Release IDs, not clocks, decide which
+///   release came later.
+async fn batch(
+    project: i64,
+    event: &DeploymentSettled,
+    candidates: Candidates,
+    cursor: Option<Cursor>,
+    page: i64,
+) -> HostResult<(Vec<Merged>, Option<Cursor>)> {
+    let (after, before) = cursor.unzip();
+    let query = match candidates {
+        Candidates::Undeployed => store::sql(
+            "SELECT id, merge_commit_sha, deploy_release_id, merged_at, deployed_at IS NOT NULL, deploy_commit
+             FROM tasks
+             WHERE project_id = ?1 AND parent_id IS NULL AND merged_at IS NOT NULL AND merge_commit_sha IS NOT NULL
+               AND deployed_at IS NULL AND deploy_release_id IS NOT ?2
+               AND (?3 IS NULL OR merged_at < ?3 OR (merged_at = ?3 AND id < ?4))
+             ORDER BY merged_at DESC, id DESC LIMIT ?5",
+        )?,
+        Candidates::Rollback => store::sql(
+            "SELECT id, merge_commit_sha, deploy_release_id, merged_at, deployed_at IS NOT NULL, deploy_commit
+             FROM tasks
+             WHERE project_id = ?1 AND parent_id IS NULL AND merged_at IS NOT NULL AND merge_commit_sha IS NOT NULL
+               AND deploy_release_id IS NOT ?2
+               AND (?3 IS NULL OR merged_at < ?3 OR (merged_at = ?3 AND id < ?4))
+               AND (?6 IS NULL OR deploy_commit IS NOT ?6)
+             ORDER BY merged_at DESC, id DESC LIMIT ?5",
+        )?,
+    };
+    let mut query = query
+        .bind(project)
+        .bind(&event.release_id)
+        .bind(after)
+        .bind(before)
+        .bind(page);
+    if candidates == Candidates::Rollback {
+        query = query.bind(event.target_commit.as_deref());
+    }
+    let rows = query.select().await.map_err(crate::database_error)?;
+    let read = |row: &laravel::db::Row| -> laravel::Result<(Merged, Option<String>, Cursor)> {
+        Ok((
+            Merged {
+                id: row.try_get(0)?,
+                commit: row.try_get(1)?,
+                deployed: row.try_get(4)?,
+                deploy_commit: row.try_get(5)?,
+            },
+            row.try_get(2)?,
+            (row.try_get(3)?, row.try_get(0)?),
+        ))
+    };
+    let mut tasks = Vec::with_capacity(rows.len());
+    let mut last = None;
+    for row in &rows {
+        let (task, recorded, at) = read(row).map_err(crate::database_error)?;
+        last = Some(at);
+        if !superseded(recorded.as_deref(), &event.release_id) {
+            tasks.push(task);
+        }
+    }
+    let full = i64::try_from(rows.len()).is_ok_and(|read| read >= page);
+    Ok((tasks, last.filter(|_| full)))
+}
+
+/// What a release records on a task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Record {
+    Verified,
+    Failed,
+    RolledBack,
+}
+
+/// Records the release's outcome on task `task`, about release commit `commit`, unless the task changed since it was
+/// read: a verified `deployed_at` stays, and a rollback never undoes an outcome a later release of the same kind
+/// recorded ([`superseded`], by release ID, so clock skew between releases does not matter).
+async fn record(
+    task: i64,
+    record: Record,
+    event: &DeploymentSettled,
+    commit: &str,
+) -> HostResult<()> {
+    let settled = store::ts(event.settled_at);
+    tasks::transaction(async {
+        if record == Record::RolledBack {
+            let recorded: Option<String> =
+                store::sql("SELECT deploy_release_id FROM tasks WHERE id = ?1")?
+                    .bind(task)
+                    .scalar::<Option<String>>()
+                    .await
+                    .map_err(crate::database_error)?
+                    .flatten();
+            if superseded(recorded.as_deref(), &event.release_id) {
+                return Ok(());
+            }
+        }
+        let query = match record {
+            Record::Verified => store::sql(
+                "UPDATE tasks SET deployed_at = ?2, deploy_commit = ?3, deploy_release_id = ?4,
+                     deploy_outcome = 'verified', updated_at = ?5
+                 WHERE id = ?1 AND merge_commit_sha IS NOT NULL AND deployed_at IS NULL",
+            )?,
+            Record::Failed => store::sql(
+                "UPDATE tasks SET deploy_commit = ?3, deploy_release_id = ?4, deploy_outcome = 'failed',
+                     updated_at = ?5
+                 WHERE id = ?1 AND merge_commit_sha IS NOT NULL AND deployed_at IS NULL
+                   AND deploy_release_id IS NOT ?4 AND ?2 IS NOT NULL",
+            )?,
+            Record::RolledBack => store::sql(
+                "UPDATE tasks SET deployed_at = NULL, deploy_commit = ?3, deploy_release_id = ?4,
+                     deploy_outcome = 'rolled_back', updated_at = ?5
+                 WHERE id = ?1 AND merge_commit_sha IS NOT NULL AND deploy_release_id IS NOT ?4
+                   AND ?2 IS NOT NULL",
+            )?,
+        };
+        let changed = query
+            .bind(task)
+            .bind(&settled)
+            .bind(commit)
+            .bind(&event.release_id)
+            .bind(store::ts(Utc::now()))
+            .update()
+            .await
+            .map_err(crate::database_error)?;
+        if changed > 0 {
+            workflow::changed(task).await?;
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::superseded;
+
+    #[test]
+    fn only_a_later_release_of_the_same_kind_supersedes() {
+        assert!(superseded(Some("gateway_release:9"), "gateway_release:8"));
+        assert!(!superseded(Some("gateway_release:8"), "gateway_release:8"));
+        assert!(!superseded(Some("gateway_release:7"), "gateway_release:8"));
+        assert!(!superseded(Some("deployment:9"), "gateway_release:8"));
+        assert!(!superseded(None, "deployment:1"));
+        assert!(!superseded(Some("nonsense"), "deployment:1"));
+    }
+}

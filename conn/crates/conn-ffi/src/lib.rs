@@ -21,12 +21,21 @@ mod mcp_app;
 mod model_picker;
 pub use mcp_app::{FfiMcpToolInfo, ThreadMcpApp};
 mod offline;
+mod open_thread;
+pub use crate::open_thread::{
+    FfiOpenActivity, FfiOpenGoal, FfiOpenGoalStatus, FfiOpenRequest, FfiOpenRequestKind,
+    FfiOpenThreadState, connection_lost,
+};
 mod orbit;
 mod orbit_panels;
 mod outbox;
-pub use crate::orbit_panels::FfiOrbitPanel;
+pub use crate::orbit_panels::{
+    FfiOrbitPanel, FfiPanelBridgeError, FfiPanelBridgeHeader, FfiPanelBridgeRequest,
+    FfiPanelBridgeResponse,
+};
 pub use crate::outbox::{FfiOutboxRow, FfiOutboxState};
 mod phone_tasks;
+mod project_sync;
 mod questions;
 mod queued;
 mod session;
@@ -108,6 +117,10 @@ pub use crate::phone_tasks::{
     FfiPhoneNotice, FfiPhoneTaskLane, FfiPhoneTaskRow, FfiPhoneTasks, FfiPhoneTasksView,
     FfiTaskDot, phone_tasks_error_text, phone_tasks_view, task_receipt_row,
 };
+pub use crate::project_sync::{
+    FfiCachedProjectIdentity, FfiOrbitProjectIconFace, hub_filings_of, hub_filings_of_cached,
+    orbit_project_icon_face, orbit_project_identity_color, orbit_project_monogram,
+};
 pub use crate::questions::{
     FfiPendingQuestion, FfiQuestionDraft, FfiQuestionPanel, FfiQuestionPanelOption, FfiTextFits,
     question_answers, question_context_clamp, question_panel, question_set_custom_answer,
@@ -159,6 +172,7 @@ const _: () = {
     assert_send_sync::<FfiWorkGroupTiming>();
     assert_send_sync::<FfiTimelineEntry>();
     assert_send_sync::<FfiThreadSnapshot>();
+    assert_send_sync::<FfiOpenThreadState>();
     assert_send_sync::<FfiOrbitErrorReason>();
     assert_send_sync::<FfiError>();
     assert_send_sync::<FfiOrbitMe>();

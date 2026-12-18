@@ -287,7 +287,7 @@ async fn relocate_refuses_conflicting_target_roles_with_node_role_conflict(app: 
 }
 
 /// `vpn` moves only through its own playbook, which refuses a fleet with no converged VPN before anything is recorded.
-/// The other protected roles (`dns`, `nats`) have no relocation and stay refused as before.
+/// `dns` has no relocation and stays refused as before; `nats` moves through its own playbook (`relocate::nats`).
 #[laravel::test(app = crate::app::testing)]
 async fn relocate_admits_vpn_only_through_its_playbook(app: Application) {
     let state = state(&app).await;
@@ -301,14 +301,14 @@ async fn relocate_admits_vpn_only_through_its_playbook(app: Application) {
         json!(["Role [vpn] is protected from generic mutation."]),
         "{res}"
     );
-    for role in ["dns", "nats"] {
+    for role in ["dns"] {
         let (status, res) = relocate(&state, "vpn-dst", role, json!({"force": true})).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{role}: {res}");
         assert_eq!(res["error"]["code"], "validation.failed");
         assert_eq!(
             res["error"]["details"]["role"],
             json!([format!(
-                "Role [{role}] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, vpn."
+                "Role [{role}] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn."
             )]),
             "{role}"
         );
@@ -546,6 +546,8 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             time: None,
             dns: None,
             wireguard_peer: None,
+            wireguard: None,
+            broker: None,
             instance_power: Default::default(),
             node: "beast-clear".into(),
             observed_at: Utc::now(),
@@ -666,6 +668,8 @@ fn clearing_only_override_marks_drifted_and_sends_empty_settings_on_converge_and
             time: None,
             dns: None,
             wireguard_peer: None,
+            wireguard: None,
+            broker: None,
             instance_power: Default::default(),
             node: "beast-clear".into(),
             observed_at: Utc::now(),
@@ -1182,7 +1186,7 @@ async fn hub_gateway_relocate_is_refused_with_or_without_force_before_any_operat
         assert_eq!(
             reply["error"]["details"]["role"],
             json!([
-                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, vpn."
+                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats, vpn."
             ]),
             "{body}"
         );

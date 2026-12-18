@@ -20,10 +20,21 @@ use uuid::Uuid;
 type Phases = Map<String, Value>;
 
 fn record(phases: &mut Phases, name: &str, since: Instant) {
-    phases.insert(
-        name.into(),
-        json!({"state": "done", "seconds": secs(since)}),
-    );
+    phases.insert(name.into(), timing(since));
+}
+
+fn timing(since: Instant) -> Value {
+    json!({"state": "done", "seconds": secs(since)})
+}
+
+async fn timed<T: DeserializeOwned>(
+    state: &AppState,
+    p: &Plan,
+    step: Step,
+) -> Result<(T, Value), JobError> {
+    let start = Instant::now();
+    let result = send(state, p, step).await?;
+    Ok((result, timing(start)))
 }
 
 pub fn start(state: &AppState, op: db::Operation) {
@@ -225,56 +236,79 @@ async fn copy(
     if !before.complete(p.nested.is_some()) {
         return Err(stale());
     }
+    let request = |part, verified_version: Option<String>| Step::Offer {
+        part,
+        recipient: recipient.clone(),
+        expected: before.clone(),
+        inner_transfer: mode,
+        inner_base_snapshot: mode
+            .filter(|_| part == Part::Inner)
+            .and(verified_version)
+            .filter(|v| crate::api::instances::valid_commit(v))
+            .map(|v| format!("seed-{v}"))
+            .filter(|seed| *seed != p.snapshot),
+    };
+    let nested_refresh = p.nested.is_some() && mode == Some(InnerTransfer::ZfsRefresh);
+    let mut claim = None;
+    let mut prepared = None;
     for part in p.parts() {
-        let verified_version = check(state, p).await?;
         let (offer_phase, pull_phase, finish_phase) = match part {
             Part::Container => ("root_offer", "root_pull", "root_finish"),
             Part::Inner => ("inner_offer", "inner_pull", "inner_finish"),
         };
-        let t = Instant::now();
-        let inner_transfer = mode.filter(|_| part == Part::Inner);
         let root_refresh = part == Part::Container && root.is_some();
-        let _claim = if root_refresh || inner_transfer.is_some() {
-            let claim = stage_claim(state, p).await.map_err(db_err)?;
-            check(state, p).await?;
-            replicas::track_stages(p, part).await.map_err(db_err)?;
-            Some(claim)
+        let inner_refresh = part == Part::Inner && mode.is_some();
+        let offer: Offer = if let Some(offer) = prepared.take() {
+            offer
         } else {
-            None
+            let verified_version = check(state, p).await?;
+            let t = Instant::now();
+            if root_refresh || nested_refresh || inner_refresh {
+                claim = Some(stage_claim(state, p).await.map_err(db_err)?);
+                check(state, p).await?;
+            }
+            if root_refresh || inner_refresh {
+                replicas::track_stages(p, part).await.map_err(db_err)?;
+            }
+            let offer = send(state, p, request(part, verified_version)).await?;
+            record(phases, offer_phase, t);
+            offer
         };
-        let offer: Offer = send(
-            state,
-            p,
-            Step::Offer {
-                part,
-                recipient: recipient.clone(),
-                expected: before.clone(),
-                inner_transfer: mode,
-                inner_base_snapshot: inner_transfer
-                    .and(verified_version)
-                    .filter(|v| crate::api::instances::valid_commit(v))
-                    .map(|v| format!("seed-{v}"))
-                    .filter(|seed| *seed != p.snapshot),
-            },
-        )
-        .await?;
-        record(phases, offer_phase, t);
+        let overlap = part == Part::Container && nested_refresh && offer.concurrent_parts;
         let operation = offer.operation.clone();
-        check(state, p).await?;
-        let t = Instant::now();
+        let verified_version = check(state, p).await?;
         let pull = match offer.inner_transfer {
             None if root_refresh => Step::PullRootRefresh { offer },
             None => Step::Pull { part, offer },
-            Some(InnerTransfer::ZfsRefresh) if inner_transfer.is_some() => {
+            Some(InnerTransfer::ZfsRefresh) if inner_refresh => {
                 Step::PullInnerRefresh { offer: Some(offer) }
             }
             Some(_) => return Err(stale()),
         };
-        send::<Value>(state, p, pull).await?;
-        record(phases, pull_phase, t);
+        if overlap {
+            replicas::track_stages(p, Part::Inner)
+                .await
+                .map_err(db_err)?;
+            // Drain both RPCs before Finish or failure cleanup can reach the source.
+            let (root, inner) = tokio::join!(
+                timed::<Value>(state, p, pull),
+                timed::<Offer>(state, p, request(Part::Inner, verified_version)),
+            );
+            let (_, elapsed) = root?;
+            phases.insert(pull_phase.into(), elapsed);
+            let (offer, elapsed) = inner?;
+            phases.insert("inner_offer".into(), elapsed);
+            prepared = Some(offer);
+        } else {
+            let (_, elapsed) = timed::<Value>(state, p, pull).await?;
+            phases.insert(pull_phase.into(), elapsed);
+        }
         let t = Instant::now();
         send::<Value>(state, p, Step::Finish { part, operation }).await?;
         record(phases, finish_phase, t);
+        if !overlap {
+            drop(claim.take());
+        }
     }
     check(state, p).await?;
     let t = Instant::now();

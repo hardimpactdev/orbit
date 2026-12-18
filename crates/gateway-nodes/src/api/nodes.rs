@@ -74,6 +74,10 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
         .as_ref()
         .filter(|(_, at)| converge::is_fresh(*at, now));
     let heartbeat = state.presence.online_heartbeat(&n.name);
+    // Observed health reads the bucket report alone: a converge receipt carries no broker observation.
+    let reported = state.node_states.reported(&n.name, now);
+    let wireguard = converge::wireguard_health(&n, liveness, reported.as_ref());
+    let broker = converge::broker_health(&n, liveness, reported.as_ref(), state.broker.agent_url());
     let mut desired = converge::desired(&n, ctx.tools, ctx.fleet_root_ca);
     desired.runtimes = ctx.runtimes;
     let items = converge::items(&desired, fresh.map(|(s, _)| s), heartbeat.as_ref());
@@ -87,6 +91,8 @@ pub(super) fn view(state: &AppState, n: db::Node, ctx: ViewContext<'_>) -> Value
         "kernel": fresh.and_then(|(report, _)| converge::kernel_observation(&n, report)),
         "time": fresh.and_then(|(report, _)| converge::time_observation(&n, report)),
         "dns": fresh.and_then(|(report, _)| converge::dns_observation(&n, report)),
+        "wireguard": wireguard,
+        "broker": broker,
         "agent": liveness.agent_json(),
         "last_seen": state.presence.last_seen(&n.name),
         "version": n.version,

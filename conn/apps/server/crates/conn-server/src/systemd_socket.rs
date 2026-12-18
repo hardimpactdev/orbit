@@ -332,9 +332,29 @@ mod tests {
         use std::io::Read;
         use std::os::fd::IntoRawFd;
         use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        // Negative control: while the writer fd stays open, a non-blocking read must not see EOF.
+        let (mut control_reader, _control_writer) = UnixStream::pair().expect("control pair");
+        control_reader
+            .set_nonblocking(true)
+            .expect("nonblocking control reader");
+        let mut control_buf = [0u8; 1];
+        assert_eq!(
+            control_reader
+                .read(&mut control_buf)
+                .expect_err("open peer must yield WouldBlock")
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
 
         let (mut reader, writer) = UnixStream::pair().expect("unix stream pair");
-        reader.set_nonblocking(true).expect("nonblocking reader");
+        // Use a bounded blocking read rather than a single non-blocking probe: in a shared
+        // multi-threaded test binary, a sibling thread between fork() and exec() can briefly hold
+        // a CLOEXEC duplicate of `writer` before exec closes it. A real leak still times out.
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
         // Transfer ownership to the simulated inherited fd range so the RAII guard closes it.
         let raw_fd = writer.into_raw_fd();
         let err = adopt_tcp_listener_range(raw_fd, raw_fd, 1)

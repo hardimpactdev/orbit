@@ -819,6 +819,8 @@ class SelectorOnRealGraphs(unittest.TestCase):
                  surfaces.GATEWAY_API_DOCUMENT]
         for name in ("conn-server-checks.yml", "conn-server-ci.yml"):
             for sparse in checkouts(name):
+                if sparse is None:
+                    continue  # a full checkout holds every path
                 entries = [e.strip("/") + ("/" if e.endswith("/") else "") for e in sparse.split()]
                 needed = files if name == "conn-server-checks.yml" else files[:-1]  # check.sh runs gen --check
                 for path in needed:
@@ -830,65 +832,34 @@ class SelectorOnRealGraphs(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(set(checkouts(name)), {None})
 
-    def test_sparse_server_checkouts_hold_every_path_package_they_build(self):
-        """Every sparse checkout that builds the Conn Server (its checks, the musl build, both
-        release builds) holds each path package the real server graphs resolve outside
-        conn/apps/server, and no such package inherits from a workspace manifest the checkout
-        lacks. Then `cargo metadata --locked` resolves in a copy of exactly those files (tracked
-        and new), and fails once the shared operations crate is dropped from the list."""
-        import shutil
-        import tempfile
-        import tomllib
+    def test_server_builds_check_out_the_whole_tree(self):
+        """Every checkout that builds the Conn Server (its checks, the musl build, both release
+        builds, the Station archive, the signing inputs) takes the whole tree. A sparse checkout
+        implies --filter=blob:none, whose promisor fetch at checkout time has no retry, and a
+        partial tree would also have to list each path package the server resolves outside
+        conn/apps/server."""
         import yaml
 
-        def covered(path, entries):
-            return any(path == e.strip("/") or (e.endswith("/") and path.startswith(e.lstrip("/")))
-                       for e in entries)
-
-        builds = {}
-        for name in ("conn-server-checks.yml", "conn-server-ci.yml", "conn-server-release.yml"):
+        names = ("conn-server-checks.yml", "conn-server-ci.yml", "conn-server-release.yml",
+                 "station-linux-build.yml", "apple-signing-inputs.yml")
+        seen = 0
+        for name in names:
             for job_name, job in yaml.safe_load((ROOT / ".github/workflows" / name).read_text())["jobs"].items():
                 for step in job.get("steps", []):
-                    sparse = (step.get("with") or {}).get("sparse-checkout")
-                    if sparse and "/conn/apps/server/" in sparse.split():
-                        builds[f"{name}:{job_name}"] = sparse.split()
-        self.assertEqual(set(builds), {"conn-server-checks.yml:check", "conn-server-ci.yml:musl",
-                                       "conn-server-release.yml:linux", "conn-server-release.yml:macos"})
+                    if str(step.get("uses", "")).startswith("actions/checkout@"):
+                        seen += 1
+                        with self.subTest(name, job=job_name):
+                            options = step.get("with") or {}
+                            self.assertNotIn("sparse-checkout", options)
+                            self.assertNotIn("sparse-checkout-cone-mode", options)
+                            self.assertNotIn("filter", options)
+        self.assertGreater(seen, 0)
+        # The server's path packages outside conn/apps/server are in the tree.
         workspaces = ("conn-server", "conn-gateway-api", "conn-decode-check")
         outside = {f for ws in workspaces for f in GRAPHS.packages[ws] if not f.startswith("conn/apps/server/")}
         self.assertEqual(outside, {SHARED_OPERATIONS, "contracts/github-pr"})
         for folder in sorted(outside):
-            manifest = tomllib.loads((ROOT / folder / "Cargo.toml").read_text())
-            # `x.workspace = true` (package keys, dependencies, lints) reads the workspace manifest,
-            # contracts/Cargo.toml, which no list below holds.
-            self.assertNotIn('"workspace": true', json.dumps(manifest), f"{folder} inherits from its workspace")
-            for build, entries in builds.items():
-                with self.subTest(build, package=folder):
-                    self.assertTrue(covered(f"{folder}/Cargo.toml", entries) and covered(f"{folder}/src/lib.rs", entries))
-        files = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-co", "--exclude-standard", "-z"],
-                               check=True, capture_output=True, text=True).stdout.split("\0")
-
-        def resolves(entries, folder):
-            with tempfile.TemporaryDirectory() as tmp:
-                for path in files:
-                    if path and covered(path, entries) and (ROOT / path).is_file():
-                        (Path(tmp) / path).parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(ROOT / path, Path(tmp) / path)
-                done = subprocess.run(["cargo", "metadata", "--locked", "--offline", "--format-version", "1"],
-                                      cwd=Path(tmp) / folder, capture_output=True, text=True)
-                return done.returncode == 0, done.stderr
-        server = "conn/apps/server"
-        for build, entries in sorted(builds.items()):
-            folders = [server, surfaces.GATEWAY_API] if build.startswith("conn-server-checks") else [server]
-            for folder in folders:
-                with self.subTest(build, resolves=folder):
-                    ok, err = resolves(entries, folder)
-                    self.assertTrue(ok, err)
-        # The negative: the same checkout without the shared crate does not resolve.
-        entries = [e for e in builds["conn-server-ci.yml:musl"] if e.strip("/") != SHARED_OPERATIONS]
-        ok, err = resolves(entries, server)
-        self.assertFalse(ok)
-        self.assertIn("orbit-gateway-operations", err)
+            self.assertTrue((ROOT / folder / "Cargo.toml").is_file(), folder)
 
     def test_cross_workspace_users(self):
         result = select("conn/apps/server/crates/conn-ws/src/lib.rs")
@@ -958,8 +929,13 @@ class SelectorOnRealGraphs(unittest.TestCase):
             step for step in workflow["jobs"]["check"]["steps"]
             if str(step.get("uses", "")).startswith("actions/checkout@")
         ]
-        sparse = checkout["with"]["sparse-checkout"]
-        for entry in sparse.split():
+        # The job checks out the whole tree; these are the inputs its checks read (its former
+        # sparse list): rustfmt's config, every workflow for the release tools' runner rules, the
+        # server, the two contracts it builds and the Gateway API document `gateway-api --check` reads.
+        self.assertNotIn("sparse-checkout", checkout["with"])
+        entries = ("/conn/rustfmt.toml", "/.github/workflows/", "/conn/apps/server/",
+                   "/contracts/gateway-operations/", "/contracts/github-pr/", "/docs/openapi.json")
+        for entry in entries:
             path = entry.strip("/")
             if path == ".github/workflows":
                 # Every workflow, for the release tools' runner rules: each selects the server checks,

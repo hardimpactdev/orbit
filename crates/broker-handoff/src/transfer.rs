@@ -1014,17 +1014,23 @@ impl Pull {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use std::sync::Mutex;
+/// The fixtures the handoff's tests share, here and in the Technician: an operation key, a populated store and a tree
+/// reader.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+#[allow(clippy::unwrap_used, clippy::missing_panics_doc)]
+pub mod test_support {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::path::{Path, PathBuf};
 
-    use super::*;
+    use super::Key;
 
-    pub(crate) const KEY: Key = [7u8; 32];
+    pub const KEY: Key = [7u8; 32];
 
     /// A store as nats-server lays it out, with a stream's blocks, a durable consumer's state (its ack floor and
     /// pending deliveries) and a KV bucket.
-    pub(crate) fn populate(store: &Path) {
+    pub fn populate(store: &Path) {
         let files: &[(&str, &[u8])] = &[
             (
                 "jetstream/ORBIT/streams/ORDERS/meta.inf",
@@ -1066,7 +1072,7 @@ pub(crate) mod tests {
     }
 
     /// Every file under `root` with its bytes and mode.
-    pub(crate) fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>, u32)> {
+    pub fn tree(root: &Path) -> Vec<(PathBuf, Vec<u8>, u32)> {
         let mut out = Vec::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
@@ -1089,6 +1095,15 @@ pub(crate) mod tests {
         out.sort();
         out
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    use super::test_support::*;
 
     #[test]
     fn a_sealed_archive_refuses_another_key_operation_or_a_cut() {

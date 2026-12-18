@@ -1,9 +1,9 @@
 ---
-title: "Conn Desktop (GPUI)"
-description: "Native macOS 120 fps Metal desktop application built on GPUI, shared Rust core, native side panels, on-demand CEF, and bundled Bun web panels."
+title: "Commander on Mac (GPUI)"
+description: "Commander on Mac: native macOS 120 fps Metal desktop application built on GPUI, shared Rust core, native side panels, on-demand CEF, and bundled Bun web panels."
 ---
 
-`apps/gpui` is Conn's native macOS desktop client. It combines a **120 fps Metal GPUI shell** (`gpui-kit = "=0.9.0"`) with the shared GPUI-free Rust core (`crates/`), native workspace panels, an on-demand Chromium engine (`conn-web`) for the collaborative browser and web-panel add-ons, and full macOS Accessibility instrumentation.
+`apps/gpui` is Commander on Mac, the native macOS client (Conn Desktop in code and build paths). It combines a **120 fps Metal GPUI shell** (`gpui-kit = "=0.9.0"`) with the shared GPUI-free Rust core (`crates/`), native workspace panels, an on-demand Chromium engine (`conn-web`) for the collaborative browser and web-panel add-ons, and full macOS Accessibility instrumentation.
 
 ## Threading model
 
@@ -20,7 +20,7 @@ GPUI runs on the macOS main thread without a Tokio runtime. To keep scrolling, t
 | `conn-app` | macOS desktop binary: window frame, workspace rail, thread sidebar, 44 px glass header, chat timeline, composer, right-panel container, command palette, `superheroicons` 16/solid mapping, AX tree (`a11y.rs`), and scripted automation hooks. |
 | `conn-settings-ui` | GPUI Settings modal (General, Appearance, Terminal, Editor, Connections, Providers, Passwords, Projects, Scheduled Tasks, Keyboard) and Orbit settings display DTOs. |
 | `conn-ui` | Reusable GPUI chrome controls, tooltips, floating surfaces, file icons, color conversion (`to_hsla`), and `ConnA11yExt`. |
-| `conn-desktop` | Desktop-only non-UI backends: Database (`sqlx`), local API/MCP clients, Vault/Keychain, Operator hooks, and Application Support storage wrapping `conn-orbit`. |
+| `conn-desktop` | Mac-only non-UI backends: Database (`sqlx`), local API/MCP clients, Vault/Keychain, Operator hooks, and Application Support storage wrapping `conn-orbit` (the cached Hub session store `orbit-sessions.json`, mode `0600`, and profile sync snapshots). |
 | `conn-web` | On-demand Chromium runtime built on `cef-rs` (`cef = "=156.4.0"`), loaded lazily via `dlopen` only when a browser or web-panel tab opens. |
 | `conn-preview-driver` | Desktop Chrome DevTools Protocol (CDP) runner (`DesktopTabRunner`) that handles server `preview_*` calls against the user's live CEF tab. |
 | `conn-panel-browser` | Collaborative Browser panel, declarative native-chrome browser, isolated web surfaces, bundled/Orbit web-panel host (`WebPanelHost`, `WebBridge`, `web_host_bridge`), preview-host driver wiring, and Annotator surface hit-testing. |
@@ -48,7 +48,7 @@ GPUI runs on the macOS main thread without a Tokio runtime. To keep scrolling, t
 
 ## Shell geometry and theming
 
-Conn Desktop follows strict geometric and token rules defined in `apps/gpui/docs/design-spec.md` and `crates/conn-theme`:
+Commander on Mac follows strict geometric and token rules defined in `apps/gpui/docs/design-spec.md` and `crates/conn-theme`:
 
 - **Geometry:** 18 px window corner radius, 4 px shell inset, 14 px concentric card corners (`--shell-corner`), 44 px transparent glass header (`--shell-header-height`) with traffic lights centered on 44 px, 0.5 px inner borders, and 1 px two-tone dividers switching at 44 px.
 - **Typography:** `13 px` (`text-ui`, `20 px` line height) sans-serif for chrome, trees, and controls; monospace only for code and terminal surfaces; `tabular-nums` for aligned counters.
@@ -57,10 +57,10 @@ Conn Desktop follows strict geometric and token rules defined in `apps/gpui/docs
 
 ## Bundled and Orbit-hosted web panels
 
-Alongside native GPUI panels, Conn Desktop supports two kinds of web-panel add-ons hosted inside `conn-web`:
+Alongside native GPUI panels, Commander on Mac supports two kinds of web-panel add-ons hosted inside `conn-web`:
 
 1. **Bundled Bun panels:** Listed in `apps/gpui/panels/bundled-panels.txt` (`apps/gpui/panels/api`, `apps/gpui/panels/mcp`, `apps/gpui/panels/linked-items`, `apps/gpui/panels/tasks`, `apps/gpui/panels/pull-request`). Each pins its Bun version in `package.json`, declares a `conn-panel.json` manifest, and is staged by `apps/gpui/scripts/stage-panels.sh` into `Conn GPUI.app/Contents/Resources/panels/<manifest id>`.
-2. **Orbit profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 descriptors). Agents can inspect their schemas with `panel_list_tools`, call them live with `panel_call_tool`, or temporarily point an Orbit-backed panel to a feature instance URL with `panel_set_route`.
+2. **Orbit profile panels:** Synced via the `panels` section of the user's Orbit profile (up to 64 descriptors). Agents can inspect their schemas with `panel_list_tools`, call them live with `panel_call_tool`, or temporarily point an Orbit-backed panel to a feature instance URL with `panel_set_route`. Orbit web panels such as Mission Control reach the Hub this way, through the panel bridge.
 
 ### A registration takes over a packaged panel
 
@@ -78,12 +78,23 @@ Before Conn has read or cached any profile, a packaged panel's place says the pr
 
 A registration with `webmcp: true` is found and called like a packaged panel: listing its tools starts it hidden, a cold call may name a tool the page registers at run time, and the tool hints the page reports reach agents. On the Tasks tab and both Pull request tabs, a registered panel shows the route controls (served panel or a live-edit instance, reset) and Reload. Saved API requests and the Laravel toolbar still work only in the packaged API Client.
 
+### Preview a panel's dev server in an Orbit Instance
+
+A packaged Bun panel's Vite dev server (the Tasks panel is the reference) runs in an Orbit development Instance as a managed Process. Orbit serves it at the Instance's private HTTPS address, with hot reload, and needs no proxy rules added by hand:
+
+1. **Instance:** create a development Instance of the monorepo Project with the panel's folder as its `root` (for Tasks, `conn/apps/gpui/panels/tasks`). That folder becomes the application folder. Install the panel's dependencies there (`bun install --frozen-lockfile`) so `node_modules/.bin/vite` exists.
+2. **Process:** give the Project a development-only `systemd` Project process with the `vite` preset (`preset: "vite"`, command `["vite", "--host=0.0.0.0", "--port=5173", "--strictPort"]`). Orbit runs the panel's own Vite with `--base=/__orbit/vite/ --port=5173 --strictPort`, which overrides the config's `base: "./"` and port `5184`. See [development presets](https://github.com/hardimpactdev/orbit/blob/main/docs/concepts/processes.mdx#development-presets).
+3. **Preview URL:** open `https://<instance domain>/__orbit/vite/`. The Instance's FrankenPHP proxies `/__orbit/vite` and everything below it, websocket upgrades included, to Vite on `127.0.0.1:5173`.
+4. **Hot reload:** the panel's Vite config (`managed-preview.ts`) sees the preset's `--base` and the Instance's `ORBIT_DEV_SERVER_ORIGIN` and sets `server.origin` to the Instance's domain and HMR to `wss://<domain>:443/__orbit/vite/`. With either signal missing, as in a plain local `bun run dev`, Vite keeps port `5184` and `ws://localhost` HMR. `bun test tests/managed-preview.test.ts` in the panel's folder checks both modes against a real Vite server.
+5. **Bridge:** to use the preview with the panel bridge, set the profile row's `dev.url` to the preview URL. Pointing the panel there with `panel_set_route` (which writes `previewUrl`) only shows the page: a preview URL never registers its own origin, so it gets no bridge (`preview_url_override_does_not_register_its_own_origin` in `conn-panel-browser`).
+6. **Reset:** use the route control's reset or `panel_set_route` with `url: null` to go back to the registered address. Stopping or restarting the Process changes no Route.
+
 ### Panel bridge capabilities
 
 A panel's bridge has one switch, **`api.send`** (decision 2026-12-16). A registration that declares it, packaged or not, gets the whole bridge at the address it is mounted at:
 
-- **Requests from the Mac:** `POST /api/send` relays any HTTP request through the desktop app.
-- **Conn data:** `POST /conn/rpc` runs the allowed Conn calls through the owning thread's server connection (primary or linked environment), and `POST /conn/pull-requests/diff` returns a pull request diff page. Server tokens never enter the page.
+- **Requests from the Mac:** `POST /api/send` relays any HTTP request through Commander on Mac.
+- **Conn data:** `POST /conn/rpc` runs the allowed Conn calls through the owning thread's Agent Station connection (primary or linked environment), and `POST /conn/pull-requests/diff` returns a pull request diff page. Server tokens never enter the page.
 - **Events:** `GET /conn/events` streams every feed: linked pull request refreshes, pull request refreshes, shell updates and Orbit Tasks status and invalidations.
 - **Host actions:** `POST /conn/host-action` opens pull requests, the inbox, issues, external links and tabs, sends prompts and opens or closes task agents. There is no second, per-domain grant.
 - **MCP:** `POST /mcp` lists, configures, connects and calls MCP servers in the owner's MCP scope, including starting a local MCP program, without a confirmation prompt. Agents' `mcp_connect` and `mcp_call` go to the panel registered as `mcp-addon` when it holds the bridge, whether that is the packaged MCP Client or a registration.
@@ -101,7 +112,7 @@ Safety checks that hold for every bridged panel:
 - A panel that holds the bridge runs no agent scripts on its desktop tabs.
 - **No host/TLD allowlist on `/api/send`:** When a relayed request targets host `gateway.orbit`, `WebBridge` strips caller routing headers (`Host`, `:authority`, `Origin`, `Referer`, `Forwarded`, `X-Forwarded-*`) and does not follow redirects.
 
-Still tied to one packaged panel: saved API requests and the Laravel toolbar feed (the API Client), the Desktop Nodes relay (the Orbit panel) and the legacy MCP server recovery banner (the MCP Client).
+Still tied to one packaged panel: saved API requests and the Laravel toolbar feed (the API Client), the Commander Nodes relay (the Orbit panel) and the legacy MCP server recovery banner (the MCP Client).
 
 <Warning>
   Web-panel hosts can outlive closed tabs. Explicit tab close revokes the panel's Nodes session, whereas switching tabs keeps the session alive.

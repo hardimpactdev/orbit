@@ -237,7 +237,15 @@ pub fn broker_source_fence(ctx: &Context, params: &Value) -> Result<Value, Actio
         .map_err(broker_failure("broker.fence_failed"))?;
     let manifest = nats::export_store(&paths, &handoff, &step, &nats::System)
         .map_err(broker_failure("broker.export_failed"))?;
-    Ok(json!({"stopped": fenced.stopped, "replay": fenced.replay, "manifest": manifest}))
+    // This agent dialed the broker it just fenced, and no order reaches it any more: it follows the moved broker with
+    // the switch the Hub prepared for this Operation. The Hub confirms it once it reaches the destination.
+    let switched = stager(ctx)
+        .switch_prepared(step.operation_id, Utc::now())
+        .map_err(|err| failure(&err))?
+        .is_some();
+    Ok(
+        json!({"stopped": fenced.stopped, "replay": fenced.replay, "manifest": manifest, "switched": switched}),
+    )
 }
 
 /// `broker.export`.

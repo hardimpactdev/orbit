@@ -181,6 +181,8 @@ pub enum MergeEvent {
         head: Commit,
         /// When GitHub recorded the merge, if supplied by the delivery.
         merged_at: Option<DateTime<Utc>>,
+        /// The commit the merge created on the base branch, if supplied by the delivery.
+        merge_commit_sha: Option<String>,
     },
     /// GitHub requested checks for a synthetic merge group that includes this pull request.
     MergeGroup {

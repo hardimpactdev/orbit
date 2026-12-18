@@ -186,12 +186,9 @@ struct InboxView: View {
 
     /// The environment is switched on but lost: it failed, or is still reconnecting after its
     /// first retry (desktop's grace period). Its rows wear the red bolt.
+    /// The core's Disconnected rule, the same one the open thread's activity reads.
     static func isLost(_ owner: CoreStore) -> Bool {
-        switch owner.status {
-        case .failed: true
-        case let .reconnecting(attempt): attempt >= 2
-        default: false
-        }
+        owner.status.map { connectionLost(status: $0) } ?? false
     }
 
     private func threadRow(_ thread: FfiThreadSummary, owner: CoreStore, project: FfiProject?, settled: Bool) -> some View {

@@ -752,8 +752,8 @@ def main_push_checks(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
 
 # How far before the released commit's time a merge group run may have started (a busy queue).
 GROUP_WINDOW_DAYS = 7
-# Exact repository paths whose bytes define the Linux Station archive (matches
-# station-linux-build.yml's sparse checkout plus the build workflow itself).
+# Exact repository paths whose bytes define the Linux Station archive (the Conn Server and the
+# two contracts station-linux-build.yml builds from, plus the build workflow itself).
 STATION_INPUT_PATHS = (
     "conn/apps/server",
     "contracts/gateway-operations",

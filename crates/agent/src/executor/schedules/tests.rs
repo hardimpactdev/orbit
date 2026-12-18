@@ -636,11 +636,18 @@ fn the_service_runs_the_script_in_a_clean_login_shell() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{argv:?}");
-    // A login shell's profile may add folders to PATH after the given ones.
     let out = String::from_utf8(output.stdout).unwrap();
     let parts: Vec<&str> = out.split('|').collect();
     assert_eq!(parts[0], "/var/www");
-    assert!(parts[1].starts_with("/opt/rt/bin:/usr/bin:/bin"), "{out}");
+    // A login shell reads the host's profiles, which may add folders before or after the given ones (an Orbit
+    // Instance's runtime profile puts its own folders first): the given PATH stays, in its order.
+    let mut entries = parts[1].split(':');
+    for given in ["/opt/rt/bin", "/usr/bin", "/bin"] {
+        assert!(
+            entries.any(|entry| entry == given),
+            "{given} is missing or out of order: {out}"
+        );
+    }
     assert_eq!(
         parts[2], "",
         "the outer environment does not reach the command"

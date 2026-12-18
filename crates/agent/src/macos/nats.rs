@@ -111,6 +111,8 @@ impl MacContext {
             bridge_address: None,
             firewall: None,
             wireguard_peer: None,
+            wireguard: None,
+            broker: None,
             instance_power: BTreeMap::new(),
         }
     }
@@ -250,6 +252,10 @@ impl rpc::Handler for MacRpcHandler {
 
     async fn task_metrics(&self, call: rpc::TaskMetrics) -> Result<rpc::TaskMetricsReply, String> {
         self.relay.task_metrics(call).await
+    }
+
+    async fn task_history(&self, call: rpc::TaskHistory) -> Result<rpc::TaskHistoryReply, String> {
+        self.relay.task_history(call).await
     }
 
     async fn task_receipt(

@@ -169,6 +169,14 @@ pub fn is_login_user(user: &str) -> bool {
 pub const HEARTBEAT_INTERVAL_SECS: u64 = 5;
 
 /// Roles a node can hold.
+/// The agent carries out `dns.converge` ([`action::DNS_CONVERGE`]): the Hub publishes private DNS to it on its own,
+/// outside `vpn.converge`.
+pub const DNS_CONVERGE_CAPABILITY: &str = "dns.converge";
+
+/// What this agent build can do beyond its roles, reported beside its node state ([`state::KnownRoles`]). The Hub
+/// gates newer orders on these, never on a version.
+pub const CAPABILITIES: &[&str] = &[DNS_CONVERGE_CAPABILITY];
+
 pub const ROLES: &[&str] = &[
     "gateway",
     "app-dev",
@@ -614,6 +622,11 @@ pub mod action {
     /// "suffixes", "requesters", "overrides"}}`. On the `vpn` node: makes the WireGuard hub hold exactly these peers
     /// (live, without dropping the others) and serves the private DNS zone on the hub address.
     pub const VPN_CONVERGE: &str = "vpn.converge";
+    /// Params `orbit_vpn_zone::Published` `{"listen", "lan"?, "zone"}`. On the `dns` role holder: saves the private
+    /// DNS zone for `orbit-dns.service` (or the agent's in-process fallback) on the `WireGuard` address and the
+    /// optional LAN address, verifies the answers on every address, and answers its digest. Independent of the `vpn`
+    /// role; the Hub sends it only to an agent that reports [`super::DNS_CONVERGE_CAPABILITY`].
+    pub const DNS_CONVERGE: &str = "dns.converge";
     /// Params `{"address", "hub": {"public_key", "endpoint", "allowed_ips"}, "dns": {"server", "domains", "check"?} |
     /// null}`. A node's own tunnel to the hub and its split DNS, as a phase of node converge. Makes a new key pair when
     /// the private key is missing and answers only the public key.
@@ -804,6 +817,7 @@ pub mod action {
         TOOL_APT_REPOSITORY_REMOVE,
         TOOL_MANAGER_LIST,
         VPN_CONVERGE,
+        DNS_CONVERGE,
         NODE_WIREGUARD_CONVERGE,
         HUB_SWITCH_PREPARE,
         HUB_SWITCH_EXECUTE,

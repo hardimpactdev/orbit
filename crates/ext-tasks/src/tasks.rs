@@ -175,6 +175,11 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "runner": runner::view(runner.as_ref()),
         "pull_request": publish::pull_request(r.id).await?,
         "last_admission_refusal": r.admission_refusal,
+        "merge_commit_sha": r.deploy.merge_commit_sha,
+        "deployed_at": time(r.deploy.deployed_at),
+        "deploy_commit": r.deploy.commit,
+        "deploy_release_id": r.deploy.release_id,
+        "deploy_outcome": r.deploy.outcome,
         "needs_attention": r.attention.is_some(),
         "attention": r.attention.as_ref().map(|a| json!({
             "reason": a.reason,
@@ -189,6 +194,7 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "ended_at": time(r.ended_at),
         "created_at": r.created_at,
         "updated_at": r.updated_at,
+        "archived_at": time(r.archived_at),
     });
     if let Some(reader) = reader {
         if r.mode.is_interactive()

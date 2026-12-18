@@ -16,7 +16,7 @@
 //! The serialized form is the `dns` part of `vpn.converge` and the `zone` of the agent's `vpn/dns.json`: compact JSON
 //! with the fields in this order, every map ordered by key. The agent digests those bytes, so the field order, the map
 //! types and the derived serialization are part of the wire format. [`Published`] is that file's whole envelope, which
-//! the agent and the standalone `orbit-dns` server both read.
+//! the agent and the standalone `orbit-dns` server both read, and the params of `dns.converge`.
 
 use std::{
     collections::BTreeMap,
@@ -32,14 +32,55 @@ pub const MAX_ENTRIES: usize = 100_000;
 /// same value; `orbit-agent-vpn`'s tests pin the two together.
 pub const DNS_TTL: u32 = 30;
 
-/// The listen address and zone a converge last applied: the agent's `vpn/dns.json`, and the file `orbit-dns` serves.
+/// The listen addresses and zone a converge last applied: the agent's `vpn/dns.json`, the file `orbit-dns` serves, and
+/// the params of `dns.converge`.
+///
+/// `lan` is optional and left out when absent, so an envelope without it has the bytes (and the digest) it had before
+/// the field existed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Published {
-    /// The address the server answers on.
+    /// The `WireGuard` address the server answers on.
     pub listen: IpAddr,
+    /// A LAN address the server also answers on, for nodes whose resolver is the `dns` holder's `lan_ip`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<IpAddr>,
     /// The zone it answers from.
     pub zone: Zone,
+}
+
+impl Published {
+    /// Every address the server answers on: `listen`, then `lan` when it is another address.
+    #[must_use]
+    pub fn listeners(&self) -> Vec<IpAddr> {
+        let mut out = vec![self.listen];
+        out.extend(self.lan.filter(|lan| *lan != self.listen));
+        out
+    }
+
+    /// The canonical bytes: compact JSON in field order, the form the agent saves and digests.
+    ///
+    /// # Panics
+    ///
+    /// Never: the envelope is plain data with string keys.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("a published zone serializes")
+    }
+
+    /// SHA-256 of [`Published::to_bytes`] as lowercase hex: the digest the agent answers and the Hub expects.
+    #[must_use]
+    pub fn digest(&self) -> String {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+        sha2::Sha256::digest(self.to_bytes()).iter().fold(
+            String::with_capacity(64),
+            |mut hex, b| {
+                let _ = write!(hex, "{b:02x}");
+                hex
+            },
+        )
+    }
 }
 
 /// The private DNS zone: exact records, suffixes, and per-requester overrides.
