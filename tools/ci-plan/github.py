@@ -23,8 +23,8 @@ CHECK = "Required checks"
 WORKFLOW = ".github/workflows/ci.yml"
 BRANCH = "main"
 # Every input that defines what a run checks and how Required checks judges it: the root
-# workflow, each workflow it calls, the selector and gate (tools/ci-plan), the import record and
-# its checks (monorepo/), and the bundled panel list the selector reads. A proof counts only when
+# workflow, each workflow it calls, the selector and gate (tools/ci-plan), the step scripts it
+# runs (tools/ci), the import record and its checks (monorepo/), and the bundled panel list the selector reads. A proof counts only when
 # its run carried main's own copy of every one, so a change to any of them verifies clean.
 TRUSTED = (
     WORKFLOW,
@@ -37,6 +37,7 @@ TRUSTED = (
     ".github/workflows/macos-ipc.yml",
     ".github/workflows/station-linux-build.yml",
     "tools/ci-plan",
+    "tools/ci",
     "monorepo",
     "conn/apps/gpui/panels/bundled-panels.txt",
 )

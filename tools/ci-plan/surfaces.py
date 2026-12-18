@@ -71,6 +71,7 @@ FULL_TRUSTED_PREFIXES = (
     ".github/workflows/ci.yml",
     ".github/workflows/station-linux-build.yml",
     "tools/ci-plan/",
+    "tools/ci/",
     "monorepo/",
 )
 TRUSTED_TEST_PREFIXES = (
@@ -91,6 +92,7 @@ TRUSTED_PREFIXES = (
     *SCOPED_WORKFLOWS,
     ".github/workflows/station-linux-build.yml",
     "tools/ci-plan/",
+    "tools/ci/",
     "monorepo/",
 )
 # The cross-product guide is prose inside monorepo/: no check, build or test reads it, and

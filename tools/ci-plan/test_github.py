@@ -601,7 +601,7 @@ class GitHubTests(unittest.TestCase):
     def test_trusted_inputs_cover_every_definition_selector_and_gate_input(self):
         for name in (".github/workflows/ci.yml", ".github/workflows/conn-gpui-checks.yml",
                      ".github/workflows/conn-server-checks.yml", ".github/workflows/conn-server-ci.yml",
-                     ".github/workflows/conn-checks.yml", "tools/ci-plan", "monorepo",
+                     ".github/workflows/conn-checks.yml", "tools/ci-plan", "tools/ci", "monorepo",
                      "conn/apps/gpui/panels/bundled-panels.txt"):
             self.assertIn(name, github.TRUSTED)
 

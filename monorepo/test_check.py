@@ -1240,6 +1240,80 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertEqual(orbit.releases, [])
 
 
+class CargoAuditStep(unittest.TestCase):
+    """ci.yml's dependency audit: only the RustSec advisory-db git fetch retries. `cargo audit`
+    exits non-zero for a real advisory as well as for a network error, so it runs once, offline."""
+
+    SCRIPT = "tools/ci/cargo-audit.sh"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = (ROOT / cls.SCRIPT).read_text()
+        cls.lines = [line.strip() for line in cls.script.splitlines()]
+
+    def loop_end(self):
+        """The index of the retry loop's `done`."""
+        start = next(i for i, line in enumerate(self.lines) if line.startswith("for ((attempt"))
+        return next(i for i in range(start, len(self.lines)) if self.lines[i] == "done")
+
+    def loop(self):
+        """The retry loop: from its `for` header to the matching `done`."""
+        end = self.loop_end()
+        start = max(i for i in range(end) if self.lines[i].startswith("for ((attempt"))
+        return self.lines[start:end + 1]
+
+    def function(self, name):
+        start = self.lines.index(f"{name}() {{")
+        return self.lines[start:self.lines.index("}", start) + 1]
+
+    def test_ci_runs_the_script_in_the_audit_step(self):
+        import yaml
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())
+        steps = [step for step in workflow["jobs"]["rust-clippy"]["steps"]
+                 if step.get("name") == "Audit locked dependencies"]
+        self.assertEqual([step["run"].strip() for step in steps], [self.SCRIPT])
+        self.assertNotIn("cargo audit", (ROOT / ".github/workflows/ci.yml").read_text())
+        self.assertTrue(os.access(ROOT / self.SCRIPT, os.X_OK), "the step runs it directly")
+
+    def test_the_retry_loop_wraps_only_the_bounded_advisory_db_fetch(self):
+        self.assertIn("repo=https://github.com/RustSec/advisory-db.git", self.lines)
+        self.assertIn('db="${CARGO_HOME:-$HOME/.cargo}/advisory-db"', self.lines)
+        self.assertIn("attempts=3", self.lines)
+        self.assertIn("backoff=(5 15)", self.lines)
+        loop = self.loop()
+        self.assertIn("if fetch_advisory_db; then", loop)
+        self.assertIn("if ((attempt >= attempts)); then", loop)
+        self.assertIn("exit 1", loop)
+        self.assertIn('usable_copy || rm -rf -- "$db"', loop, "a partial clone is removed before a retry")
+        fetch = self.function("fetch_advisory_db")
+        self.assertTrue(any(line.startswith("git clone") and '"$repo" "$db"' in line for line in fetch))
+        for body in (loop, fetch):
+            self.assertFalse(any("cargo" in line for line in body), "nothing but git retries")
+
+    def test_cargo_audit_runs_once_offline_after_the_loop(self):
+        audits = [i for i, line in enumerate(self.lines) if line.startswith("cargo audit")]
+        self.assertEqual(len(audits), 1, "cargo audit runs exactly once")
+        self.assertEqual(self.lines[audits[0]], 'cargo audit --no-fetch --db "$db" "${options[@]}"')
+        self.assertGreater(audits[0], self.loop_end())
+        self.assertEqual(self.lines[-1], self.lines[audits[0]], "its exit status is the step's")
+
+    def test_the_dalek_advisory_is_ignored_only_where_it_was(self):
+        """RUSTSEC-2026-0620 is ignored only on rustc 1.100.1 with curve25519-dalek v4.1.3 locked."""
+        condition = [
+            'options=()',
+            '# The affected AVX-512 backend in dalek 4.1.3 builds only on nightly.',
+            'if [[ "$(rustc --version)" == "rustc 1.100.1 "* &&',
+            '"$(cargo tree --workspace --locked --target all -i curve25519-dalek --depth 0 --prefix none)"'
+            ' == "curve25519-dalek v4.1.3" ]]; then',
+            'options+=(--ignore RUSTSEC-2026-0620)',
+            'fi',
+        ]
+        start = self.lines.index(condition[0])
+        self.assertEqual(self.lines[start:start + len(condition)], condition)
+        self.assertEqual(self.script.count("--ignore"), 1)
+        self.assertEqual(self.script.count("RUSTSEC-"), 1)
+
+
 class GatewayInventorySelection(unittest.TestCase):
     """The light Gateway inventory (tooling) runs on everything it, the caller scan and the gate's name
     check read; the API job on the inventory's tools and the gate scripts; a fixture's Rust readers
