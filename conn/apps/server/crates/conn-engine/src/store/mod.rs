@@ -27,6 +27,7 @@ mod schema;
 mod search;
 pub(crate) mod seek;
 mod starts;
+mod task_history;
 mod timeline;
 mod tx_read;
 mod wakes;
@@ -42,6 +43,8 @@ pub(crate) use read_pool::ReadPool;
 pub(crate) use receipts::RECEIPT_SQL;
 pub(crate) use receipts::{Receipt, ReceiptKey, ReceiptOwner, StoredOwner};
 pub(crate) use search::{readable_search_text, refold_message_search};
+#[cfg(test)]
+pub(crate) use task_history::{TASK_CHILDREN_SQL, TASK_EXPORT_SQL};
 #[cfg(test)]
 pub(crate) use timeline::TRANSCRIPT_INTERRUPTS_SQL;
 pub(crate) use timeline::TRANSCRIPT_ITEMS_SQL;

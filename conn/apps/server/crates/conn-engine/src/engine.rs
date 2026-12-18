@@ -3283,6 +3283,43 @@ impl Engine for SqliteEngine {
         Box::pin(async move { self.inner.line_diff(&thread_id).await })
     }
 
+    fn task_history_export(
+        &self,
+        thread_id: &str,
+        cursor: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<crate::task_history::TaskHistoryPage, String>> {
+        let thread_id = thread_id.to_owned();
+        Box::pin(async move {
+            self.inner
+                .read(move |store| store.task_history_export(&thread_id, cursor.as_deref(), limit))
+                .await
+        })
+    }
+
+    fn task_history_children(
+        &self,
+        thread_id: &str,
+        environment_id: &str,
+        cursor: Option<String>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<crate::task_history::TaskHistoryPage, String>> {
+        let thread_id = thread_id.to_owned();
+        let environment_id = environment_id.to_owned();
+        Box::pin(async move {
+            self.inner
+                .read(move |store| {
+                    store.task_history_children(
+                        &thread_id,
+                        &environment_id,
+                        cursor.as_deref(),
+                        limit,
+                    )
+                })
+                .await
+        })
+    }
+
     fn thread_ever_deleted(&self, thread_id: &str) -> BoxFuture<'_, Result<bool, String>> {
         let thread_id = thread_id.to_owned();
         Box::pin(async move {

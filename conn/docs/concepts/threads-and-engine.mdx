@@ -53,6 +53,16 @@ Older releases uploaded thread titles to Orbit Gateway (`POST /api/v1/conn/envir
 - The table and its index stay in `engine.sqlite`, so existing stores open and compact without loss. Retention still keeps a thread that has a legacy row.
 - Orbit learns that a thread needs the user from the Station event stream (`GET /api/orbit/events`). Project filing uses thread metadata.
 
+## Task history export for Orbit
+
+Orbit keeps one copy of each task agent's conversation before it deletes the task instance. The Instance's Conn Server serves that copy to Orbit's agent over the sidecar API: `GET /api/orbit/threads/{threadId}/export` and `GET /api/orbit/threads/{threadId}/children` ([contract](https://github.com/hardimpactdev/orbit/blob/main/conn/apps/server/docs/orbit-sidecar.md)). It is the one sidecar answer that holds message text, so its rules are narrow:
+
+- **Observer only.** A route answers only Orbit's observer session: the `orchestration:read` scope and the subject `orbit-agent-conn-observe`. Every other session gets `403`, whatever its scopes.
+- **Output allowlist.** `conn-engine/src/task_history.rs` builds each entry from named fields. User messages, assistant messages and proposed plans are exported. Every other turn item is omitted and counted: tool calls and their output, reasoning, file changes, approval, secret and link requests, notifications and errors. An item type added later is omitted until the allowlist names it.
+- **Own rows only.** The export reads the thread's own stored turn items under its visibility rule. A fork's inherited history and its fork marker are not exported. The source thread's export holds them.
+- **Paged by cursor.** Pages follow timeline order `(ordinal, id)`. The byte budget counts the redacted entries a page sends, never the stored rows it reads, so a large omitted tool payload cannot stall paging.
+- **Delegated children.** `/children` lists the live threads whose `delegatedFrom` names this server's environment and the thread. Orbit exports each child with its own `/export`.
+
 ## Next steps
 
 <CardGroup cols={2}>

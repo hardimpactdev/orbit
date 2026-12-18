@@ -1,11 +1,11 @@
 # Orbit sidecar API
 
 Read routes for a process on the same host as a Conn Server: Orbit's agent (`orbit-agent`) in
-a task instance. The agent follows the server's events, pulls usage, line diffs and unpushed
-work, and relays them to the Gateway over NATS. **The Conn Server never calls the Gateway for
-these.** Code: `crates/conn-server/src/routes/orbit.rs` and `src/orbit_events.rs`;
-`crates/conn-engine/src/usage.rs` and `checkpoint.rs` (`line_diff`);
-`crates/conn-vcs/src/work.rs`.
+a task instance. The agent follows the server's events, pulls usage, line diffs, unpushed
+work and the task history export, and relays them to the Gateway over NATS. **The Conn
+Server never calls the Gateway for these.** Code: `crates/conn-server/src/routes/orbit.rs`
+and `src/orbit_events.rs`; `crates/conn-engine/src/usage.rs`, `checkpoint.rs` (`line_diff`),
+`task_history.rs` and `store/task_history.rs`; `crates/conn-vcs/src/work.rs`.
 
 ## Access
 
@@ -17,6 +17,14 @@ these.** Code: `crates/conn-server/src/routes/orbit.rs` and `src/orbit_events.rs
 - Answers hold IDs, counts, times, model and provider names, error classes and codes, branch
   names, paths and commit subjects. They never hold message text, thread titles, error
   messages or credentials. The server logs no token.
+- **One exception:** the task history export (section 4) holds the text of user messages,
+  assistant messages and proposed plans, and nothing else of the conversation. Its two
+  routes, `/export` and `/children`, also need the observer session: the session's
+  `Principal.subject` must be `orbit-agent-conn-observe`, the read-only relay session
+  `orbit-agent` holds. Any other session, a generic `orchestration:read` bearer or one with
+  every scope included, gets `403` with `{"_tag": "OrbitObserverRequiredError",
+  "code": "forbidden", "reason": "observer_required"}`. The scope is checked first, so an
+  observer session without `orchestration:read` gets the scope error above.
 
 ## 1. Events: `GET /api/orbit/events`
 
@@ -152,3 +160,106 @@ most 32, in path order; `truncated` is `true` when it left some out.
   checkout was read and none holds work.
 - `work` is `null` with `reason` `not_a_repository` or `git_failed` when a checkout cannot be
   read.
+
+## 4. Task history export
+
+Orbit keeps one redacted, ordered copy of each task agent's conversation before it deletes
+the task instance. The agent reads it here page by page. Both routes need the observer
+session (see Access).
+
+### 4a. `GET /api/orbit/threads/{threadId}/export?cursor=&limit=`
+
+```json
+{
+  "version": 1,
+  "threadId": "t1",
+  "delegatedFrom": null,
+  "items": [
+    {"itemId": "turn-item:1", "runId": "run:t1:1", "type": "user_message", "role": "user",
+     "status": "completed", "startedAt": "…", "completedAt": "…", "updatedAt": "…",
+     "text": "Fix the build", "createdBy": "user", "inputIntent": "turn_start",
+     "attachmentCount": 0},
+    {"itemId": "turn-item:2", "runId": "run:t1:1", "type": "assistant_message",
+     "role": "assistant", "status": "completed", "updatedAt": "…", "text": "Done.",
+     "phase": "final_answer", "attachmentCount": 0, "streaming": false}
+  ],
+  "omittedItems": 3,
+  "nextCursor": "eyJ2Ijox…",
+  "hasMore": true
+}
+```
+
+**Output allowlist.** Each entry is built from named fields only; no stored field passes
+through by default.
+
+| `type` | `role` | `text` from | Extra fields |
+| --- | --- | --- | --- |
+| `user_message` | `user` | `text` | `createdBy`, `inputIntent`, `attachmentCount` |
+| `assistant_message` | `assistant` | `text` | `phase`, `attachmentCount`, `streaming` |
+| `proposed_plan` | `assistant` | `markdown` | `streaming` |
+
+- Every entry has `itemId`, `runId` (or `null`), `type`, `role` and `text`; and `status`,
+  `startedAt`, `completedAt` and `updatedAt` when the item has them. `status`, `createdBy`,
+  `inputIntent` and `phase` are copied only when they hold a known value.
+- An item whose text was dropped from the store (`textOmitted`) has `"text": null` and
+  `"textOmitted": true`.
+- Every other turn item is omitted whole and counted in `omittedItems`: tool calls and their
+  output, commands, reasoning, file changes, searches, approval, question, secret and link
+  requests, notifications, notices, errors, compactions, handoffs, subagent and fork items. A
+  type added later is omitted until this table names it.
+- Never exported: thread titles, attachment names and contents, message context, linked
+  sender labels, provider IDs and references, tool fields, error messages, credentials.
+
+**Own rows only.** The export holds the thread's own stored turn items, in timeline order
+`(ordinal, id)`, under the thread's visibility rule (rolled-back runs, cancelled queued
+turns and superseded interrupt results stay hidden, as in the thread view). A fork's
+inherited history and its "Forked from conversation" marker are never exported: the source
+thread's own export holds them.
+
+**Pages.**
+
+- `limit`: entries per page, `1` to `500`; `100` when absent.
+- A page also stops at 1 MiB of encoded entries and after 2,000 stored rows read. The
+  budget counts the redacted entries, never the stored rows: an omitted tool payload of any
+  size costs nothing, and the first entry of a page always fits. A page can therefore hold
+  fewer than `limit` entries, or none, with `hasMore: true`.
+- `nextCursor` is opaque. Pass it back as `cursor` for the next page. It is `null` when
+  `hasMore` is `false`. A cursor belongs to one thread and one route.
+- A page is read once. A row that changes after its page was read is not sent again, and a
+  row placed before the cursor later is not read. Export a settled thread, with no run
+  active, for a final copy.
+
+**`delegatedFrom`**: `{"environmentId", "threadId"}` of the thread that delegated this one,
+or `null`. The parent's title is not sent.
+
+### 4b. `GET /api/orbit/threads/{threadId}/children?cursor=&limit=`
+
+The live threads on this server whose `delegatedFrom` is `(environmentId, threadId)`, where
+`environmentId` is this server's own environment ID. Sorted by thread ID; `limit` as above.
+Deleted children are left out; archived ones are listed. Export each child with its own
+`/export`, and list its children the same way.
+
+```json
+{
+  "version": 1,
+  "threadId": "t1",
+  "environmentId": "env-1",
+  "children": [{"threadId": "t2", "projectId": "…", "createdAt": "…", "archived": false,
+                "delegatedFrom": {"environmentId": "env-1", "threadId": "t1"}}],
+  "nextCursor": null,
+  "hasMore": false
+}
+```
+
+### 4c. Errors
+
+| Status | `reason` | When |
+| --- | --- | --- |
+| `401` | `missing_credential`, `invalid_credential` | As in Access. |
+| `403` | `requiredPermission: "orchestration:read"` | The session lacks the scope. |
+| `403` | `observer_required` | The session is not the observer session. |
+| `400` | `invalid_limit` | `limit` is not a whole number from 1 to 500. |
+| `400` | `invalid_cursor` | The cursor is empty, malformed, or from another thread or route. |
+| `400` | `invalid_query` | The query string cannot be read. |
+| `404` | `thread_not_found` | The thread is unknown or deleted. |
+| `500` | `orbit_export_failed`, `orbit_children_failed` | The store read failed; the cause is logged, never sent. |
