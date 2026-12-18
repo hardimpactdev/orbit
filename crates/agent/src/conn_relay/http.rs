@@ -390,22 +390,19 @@ async fn prompt(
                 }),
             )
             .await?;
-            selection_applied(&model, launched.model_selection.as_ref())?;
+            match launched.model_selection.as_ref() {
+                // A retried launch replays the first one: its idle thread keeps the selection it launched with
+                // when that launch's first send was refused. A corrected selection is configured on it before
+                // the prompt goes out.
+                Some(saved) if saved.get("exact").is_none() && !selection_saved(&model, saved) => {
+                    configure(mcp, &launched.thread_id, &model).await?;
+                }
+                saved => selection_applied(&model, saved)?,
+            }
             launched.thread_id
         }
         TaskTurnTarget::Configure { thread_id, model } => {
-            let selection = model_selection(&model);
-            tool::<serde::de::IgnoredAny>(
-                mcp,
-                "conn_thread_configure",
-                json!({"threadId": thread_id, "modelSelection": selection}),
-            )
-            .await?;
-            // Read back what the Conn Server saved: it shows whether the selection was checked.
-            let saved =
-                tool::<Thread>(mcp, "conn_thread_configure", json!({"threadId": thread_id}))
-                    .await?;
-            selection_applied(&model, saved.model_selection.as_ref())?;
+            configure(mcp, &thread_id, &model).await?;
             thread_id
         }
     };
@@ -437,6 +434,45 @@ async fn prompt(
         thread_id,
         run_id: sent.run_id,
     })
+}
+
+/// Selects `model` on the thread, then reads back what the Conn Server saved: it shows whether the selection was
+/// checked.
+async fn configure(
+    mcp: &RequestBuilder,
+    thread_id: &str,
+    model: &TaskTurnModel,
+) -> Result<(), String> {
+    tool::<serde::de::IgnoredAny>(
+        mcp,
+        "conn_thread_configure",
+        json!({"threadId": thread_id, "modelSelection": model_selection(model)}),
+    )
+    .await?;
+    let saved =
+        tool::<Thread>(mcp, "conn_thread_configure", json!({"threadId": thread_id})).await?;
+    selection_applied(model, saved.model_selection.as_ref())
+}
+
+/// Whether a thread's saved selection is `model`: the same instance and model, and the effort as the value of the
+/// option the Conn Server turned it into, or no option when `model` has no effort. Option IDs stay the driver's.
+fn selection_saved(model: &TaskTurnModel, saved: &serde_json::Value) -> bool {
+    let values: Vec<&serde_json::Value> = match saved.get("options") {
+        Some(serde_json::Value::Array(options)) => {
+            options.iter().filter_map(|o| o.get("value")).collect()
+        }
+        Some(serde_json::Value::Object(options)) => options.values().collect(),
+        _ => Vec::new(),
+    };
+    let effort = match &model.effort {
+        Some(effort) => values
+            .iter()
+            .any(|value| value.as_str() == Some(effort.as_str())),
+        None => values.is_empty(),
+    };
+    saved.get("instanceId").and_then(serde_json::Value::as_str) == Some(model.instance_id.as_str())
+        && saved.get("model").and_then(serde_json::Value::as_str) == Some(model.model.as_str())
+        && effort
 }
 
 /// The text for an effort an older Conn Server accepted and did not apply.

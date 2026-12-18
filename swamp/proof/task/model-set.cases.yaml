@@ -1232,16 +1232,17 @@ cases:
                 - {path: rows.1.effort, equals: low}
                 - {path: rows.1.state, equals: accepted}
 
-  - id: a-refused-first-send-on-an-idle-launch-is-corrected-back-to-the-launch-choice
+  - id: a-refused-first-launch-is-corrected-back-to-the-builtin-choice-on-one-request
     batch: web-task-model-set
     exclusive: true
     timeout: 5400
     covers:
-      - "an idle task whose first send is refused (an unavailable model) and corrected to another refused choice (an unavailable effort) keeps one turn row for its one request: each retry resolves the refused row again to the current choice"
-      - "switching back to the built-in launch choice (claudeAgent, claude-opus-5-5, effort medium) resends the same request with that choice: the row is accepted on it and the scripted provider receives exactly one call, with that model and effort"
+      - "a task whose first launch is refused (an unavailable model) and corrected to another choice the launch refuses (an unavailable effort) keeps one turn row for its one request: each task:start retry resolves the refused row again to the current choice, and no thread runs"
+      - "switching back to the built-in choice (claudeAgent, claude-opus-5-5, effort medium) resends the same request with that choice: the row is accepted on it and the scripted provider receives exactly one call, with that model and effort"
       - "no refused choice reaches the provider and no duplicate provider call is made"
+      - "an idle launch whose first send is refused cannot be staged here (the launch and the 2E-4 first-run check read the same listing); the relay's configure of a replayed launch is proven by conn_relay task_refusal_a_corrected_retry_configures_the_replayed_idle_launch_before_the_send"
     summary: >-
-      Set an unavailable model before the first send, see it refused, correct it to an unavailable effort, see that
+      Set an unavailable model before the first launch, see it refused, correct it to an unavailable effort, see that
       refused, switch back to the built-in choice and see the same request reach the provider once with it.
     setup:
       - use: candidate-station
@@ -1323,7 +1324,7 @@ cases:
                 - {path: rows.0.model, equals: claude-sonnet-5-5}
                 - {path: rows.0.effort, equals: proof-absent-effort}
                 - {path: rows.0.state, equals: refused}
-      # Back to the built-in launch choice: the same request goes out with it, is accepted, and reaches the provider once.
+      # Back to the built-in choice: the same request goes out with it, is accepted, and reaches the provider once.
       - act:
           - api:
               method: PUT
@@ -1369,12 +1370,11 @@ cases:
                 - {path: rows.0.effort, equals: medium}
                 - {path: rows.0.state, equals: accepted}
           - sqlite_facts:
-              query: "SELECT provider, model, effort, configure_unsettled FROM task_agents WHERE task_id = ${web.id}"
+              query: "SELECT provider, model, effort FROM task_agents WHERE task_id = ${web.id}"
               expect:
                 - {path: count, equals: 1}
                 - {path: rows.0.model, equals: claude-opus-5-5}
                 - {path: rows.0.effort, equals: medium}
-                - {path: rows.0.configure_unsettled, equals: 0}
 
   - id: custom-codex-driver-instance-effort-reaches-the-provider
     batch: web-task-model-set
