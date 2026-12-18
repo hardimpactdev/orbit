@@ -246,10 +246,7 @@ pub fn toolbar_receipt_for_http(
         return None;
     }
     let payload = toolbar_payload_from_headers(&response.headers)?;
-    let origin = url::Url::parse(&response.url)
-        .ok()?
-        .origin()
-        .ascii_serialization();
+    let origin = http_origin(&response.url)?;
     match payload {
         ToolbarHeaderPayload::Full { data } => {
             let row = row_from_data(&data)?;
@@ -287,9 +284,26 @@ pub fn toolbar_receipt_for_http(
     }
 }
 
-/// `GET {origin}/_toolbar/requests/{id}`, which returns the full payload.
-pub fn toolbar_details_request(origin: &str, id: &str) -> ApiRequest {
-    ApiRequest {
+/// The `scheme://host[:port]` origin of an `http`/`https` URL, as browsers write it, or `None`
+/// for another scheme or a URL without a host.
+#[must_use]
+pub fn http_origin(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(parsed.origin().ascii_serialization())
+}
+
+/// `GET {origin}/_toolbar/requests/{id}`, which returns the full payload. `None` unless `origin`
+/// is exactly an `http`/`https` origin (no path, query, user or fragment) and `id` is not empty,
+/// so the request can only go back to the app that reported the id.
+#[must_use]
+pub fn toolbar_details_request(origin: &str, id: &str) -> Option<ApiRequest> {
+    if id.is_empty() || http_origin(origin).as_deref() != Some(origin) {
+        return None;
+    }
+    Some(ApiRequest {
         method: "GET".to_owned(),
         url: format!("{origin}/_toolbar/requests/{}", encode_uri_component(id)),
         headers: vec![
@@ -298,12 +312,22 @@ pub fn toolbar_details_request(origin: &str, id: &str) -> ApiRequest {
         ],
         body: None,
         timeout_ms: None,
-    }
+    })
 }
 
-/// The payload in a [`toolbar_details_request`] response: its `raw` object, else the body.
-pub fn parse_toolbar_details(response: &ApiResponse) -> Option<ToolbarData> {
+/// The payload in a [`toolbar_details_request`] response for `id` from `origin`: its `raw`
+/// object, else the body. `None` for a failed answer, one that ended on another origin (the
+/// client follows redirects), or a payload naming another request.
+#[must_use]
+pub fn parse_toolbar_details(
+    origin: &str,
+    id: &str,
+    response: &ApiResponse,
+) -> Option<ToolbarData> {
     if response.error.is_some() || !(200..300).contains(&response.status) {
+        return None;
+    }
+    if http_origin(&response.url).as_deref() != Some(origin) {
         return None;
     }
     let mut parsed: Value = serde_json::from_str(&response.body).ok()?;
@@ -311,9 +335,12 @@ pub fn parse_toolbar_details(response: &ApiResponse) -> Option<ToolbarData> {
         Some(raw) if !raw.is_null() => raw.take(),
         _ => parsed,
     };
-    match raw {
-        Value::Object(object) => Some(object),
-        _ => None,
+    let Value::Object(object) = raw else {
+        return None;
+    };
+    match object.get("request_id") {
+        Some(Value::String(found)) if found != id => None,
+        _ => Some(object),
     }
 }
 
@@ -596,7 +623,7 @@ mod tests {
 
     #[test]
     fn details_request_and_parsing() {
-        let request = toolbar_details_request("https://app.test", "a b/é");
+        let request = toolbar_details_request("https://app.test", "a b/é").expect("request");
         assert_eq!(
             request.url, "https://app.test/_toolbar/requests/a%20b%2F%C3%A9",
             "encoded id"
@@ -606,20 +633,29 @@ mod tests {
             ApiHeader::new("X-Laravel-Toolbar-Internal", "true"),
             "internal"
         );
-        let mut details = response("https://app.test/", Vec::new());
+        let mut details = response("https://app.test/_toolbar/requests/r1", Vec::new());
         details.body = json!({ "raw": { "request_id": "r1" } }).to_string();
         assert_eq!(
-            parse_toolbar_details(&details).map(|d| d.len()),
+            parse_toolbar_details("https://app.test", "r1", &details).map(|d| d.len()),
             Some(1),
             "raw"
         );
         details.body = json!({ "request_id": "r1", "raw": null }).to_string();
-        assert!(parse_toolbar_details(&details).is_some(), "body itself");
+        assert!(
+            parse_toolbar_details("https://app.test", "r1", &details).is_some(),
+            "body itself"
+        );
         details.body = "[1]".to_owned();
-        assert!(parse_toolbar_details(&details).is_none(), "array");
+        assert!(
+            parse_toolbar_details("https://app.test", "r1", &details).is_none(),
+            "array"
+        );
         details.body = "{}".to_owned();
         details.status = 404;
-        assert!(parse_toolbar_details(&details).is_none(), "not ok");
+        assert!(
+            parse_toolbar_details("https://app.test", "r1", &details).is_none(),
+            "not ok"
+        );
     }
 
     #[test]
@@ -670,6 +706,182 @@ mod tests {
                 &response("https://app.test/health", Vec::new()),
             )
             .is_none()
+        );
+    }
+
+    // ─── php-data-bridge v0.3.1 fixtures ────────────────────────────────────
+
+    use crate::fixtures;
+
+    #[test]
+    fn v031_full_headers_decode_with_the_bridges_own_history_row() {
+        for app in fixtures::APPS {
+            for kind in ["html", "forced-header", "xhr"] {
+                let name = format!("{app}-{kind}");
+                let fixture = fixtures::load(&name);
+                let response = fixtures::response(&fixture);
+                let Some(ToolbarHeaderPayload::Full { data }) =
+                    toolbar_payload_from_headers(&response.headers)
+                else {
+                    panic!("{name}: a full payload");
+                };
+                let id = data["request_id"].as_str().expect("id");
+                assert_eq!(id.len(), 16, "{name}: 16 hex digits");
+                assert_eq!(data["data_bridge"]["version"], json!("0.3.1"), "{name}");
+                let row = row_from_data(&data).expect("row");
+                assert_eq!(row.id, id, "{name}: the sent row wins");
+                assert_eq!(row.is_xhr, Some(kind == "xhr"), "{name}: is_xhr");
+                assert_eq!(row.status_code, Some(200), "{name}");
+                assert!(row.duration.is_some() && row.size.is_some(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn v031_forced_header_request_gives_an_api_receipt_with_the_full_payload() {
+        for app in fixtures::APPS {
+            let fixture = fixtures::load(&format!("{app}-forced-header"));
+            let (method, url) = fixtures::request(&fixture);
+            let receipt = toolbar_receipt_for_http(&method, &url, &fixtures::response(&fixture))
+                .expect("receipt");
+            assert_eq!(receipt.origin, format!("http://{app}-app.test"), "{app}");
+            assert!(
+                receipt.data.is_some(),
+                "{app}: the payload came in the header"
+            );
+            assert_eq!(receipt.row.is_xhr, Some(false), "{app}");
+            assert!(
+                fixture["response"]["body"]
+                    .as_str()
+                    .is_some_and(|b| !b.contains("__LARAVEL_TOOLBAR_DATA__")),
+                "{app}: an X-Toolbar request keeps its body"
+            );
+        }
+    }
+
+    #[test]
+    fn v031_large_payload_sends_a_summary_and_its_details_load_from_the_same_origin() {
+        for app in fixtures::APPS {
+            let fixture = fixtures::load(&format!("{app}-large"));
+            let summary = fixtures::header(&fixture, "x-toolbar-summary").expect("summary");
+            assert!(
+                summary.len() < 32 * 1024,
+                "{app}: the summary fits a header"
+            );
+            assert!(fixtures::header(&fixture, "x-toolbar").is_none(), "{app}");
+            let (method, url) = fixtures::request(&fixture);
+            let receipt = toolbar_receipt_for_http(&method, &url, &fixtures::response(&fixture))
+                .expect("receipt");
+            assert!(receipt.data.is_none(), "{app}: a summary has no payload");
+            assert_eq!(
+                receipt.row.is_xhr,
+                Some(false),
+                "{app}: the bridge's row is kept"
+            );
+            let request = toolbar_details_request(&receipt.origin, &receipt.id).expect("request");
+            assert_eq!(
+                request.url,
+                fixture["details"]["request"]["url"].as_str().expect("url"),
+                "{app}"
+            );
+            let details = fixtures::details_response(&fixture);
+            assert!(
+                details.body.len() > 32 * 1024,
+                "{app}: over the header cut-off"
+            );
+            let raw =
+                parse_toolbar_details(&receipt.origin, &receipt.id, &details).expect("details");
+            assert_eq!(raw["request_id"], json!(receipt.id), "{app}");
+            assert!(
+                raw["queries"]["queries"]
+                    .as_array()
+                    .is_some_and(|q| q.len() > 100),
+                "{app}"
+            );
+        }
+    }
+
+    #[test]
+    fn v031_details_from_another_origin_or_for_another_request_are_refused() {
+        let fixture = fixtures::load("laravel-large");
+        let origin = "http://laravel-app.test";
+        let id = "1a00000000000005";
+        let details = fixtures::details_response(&fixture);
+        assert!(parse_toolbar_details(origin, id, &details).is_some());
+        // The client follows redirects: an answer that ended elsewhere does not count.
+        let mut moved = details.clone();
+        moved.url = "http://elsewhere.test/_toolbar/requests/1a00000000000005".to_owned();
+        assert!(
+            parse_toolbar_details(origin, id, &moved).is_none(),
+            "redirected"
+        );
+        let mut other_port = details.clone();
+        other_port.url =
+            "http://laravel-app.test:8080/_toolbar/requests/1a00000000000005".to_owned();
+        assert!(
+            parse_toolbar_details(origin, id, &other_port).is_none(),
+            "port"
+        );
+        assert!(
+            parse_toolbar_details(origin, "1a00000000000004", &details).is_none(),
+            "another request's payload"
+        );
+        // Only a bare http(s) origin makes a request.
+        for bad in [
+            "",
+            "laravel-app.test",
+            "javascript:alert(1)",
+            "file:///etc",
+            "http://laravel-app.test/",
+            "http://laravel-app.test/x",
+            "http://user@laravel-app.test",
+            "http://laravel-app.test?x=1",
+            "HTTP://LARAVEL-APP.TEST",
+        ] {
+            assert!(toolbar_details_request(bad, id).is_none(), "{bad:?}");
+        }
+        assert!(toolbar_details_request(origin, "").is_none(), "empty id");
+        assert!(toolbar_details_request("https://app.test:8443", id).is_some());
+    }
+
+    #[test]
+    fn v031_unrelated_and_malformed_responses_carry_nothing() {
+        let unrelated = fixtures::load("unrelated");
+        assert_eq!(
+            toolbar_payload_from_headers(&fixtures::response(&unrelated).headers),
+            None
+        );
+        let malformed = fixtures::load("malformed");
+        for case in malformed["cases"].as_array().expect("cases") {
+            assert_eq!(
+                decode_toolbar_headers(
+                    case["x-toolbar"].as_str(),
+                    case["x-toolbar-summary"].as_str()
+                ),
+                None,
+                "{case}"
+            );
+        }
+    }
+
+    #[test]
+    fn v031_a_full_header_wins_over_a_summary_of_the_same_response() {
+        let full = fixtures::load("laravel-xhr");
+        let large = fixtures::load("laravel-large");
+        let payload = decode_toolbar_headers(
+            fixtures::header(&full, "x-toolbar"),
+            fixtures::header(&large, "x-toolbar-summary"),
+        );
+        assert!(
+            matches!(&payload, Some(ToolbarHeaderPayload::Full { data }) if data["request_id"] == json!("1a00000000000003"))
+        );
+        // A broken full header falls back to the summary.
+        let payload = decode_toolbar_headers(
+            Some("not base64 json!"),
+            fixtures::header(&large, "x-toolbar-summary"),
+        );
+        assert!(
+            matches!(&payload, Some(ToolbarHeaderPayload::Summary { id, row: Some(_) }) if id == "1a00000000000005")
         );
     }
 }

@@ -431,3 +431,388 @@ fn an_api_response_with_toolbar_headers_shows_the_bar_under_the_response(cx: &mu
 fn payload_value() -> Value {
     Value::Object(payload())
 }
+
+// ─── php-data-bridge v0.3.1 fixtures, with the Orbit Gateway unavailable ─────
+
+mod bridge {
+    use super::*;
+    use conn_web::ToolbarResponse;
+
+    use crate::OrbitTool;
+
+    macro_rules! fixture {
+        ($name:literal) => {
+            include_str!(concat!(
+                "../../conn-web-toolbar/tests/fixtures/php-data-bridge-v0.3.1/",
+                $name,
+                ".json"
+            ))
+        };
+    }
+
+    fn load(text: &str) -> Value {
+        serde_json::from_str(text).expect("fixture json")
+    }
+
+    fn url(fixture: &Value) -> String {
+        fixture["request"]["url"].as_str().expect("url").to_owned()
+    }
+
+    fn header(fixture: &Value, name: &str) -> Option<String> {
+        fixture["response"]["headers"]
+            .as_array()?
+            .iter()
+            .find(|pair| pair[0].as_str() == Some(name))
+            .and_then(|pair| pair[1].as_str())
+            .map(str::to_owned)
+    }
+
+    /// The response as the browser reads it natively.
+    fn native(fixture: &Value, document: bool) -> ToolbarResponse {
+        ToolbarResponse {
+            document,
+            method: fixture["request"]["method"]
+                .as_str()
+                .unwrap_or("GET")
+                .to_owned(),
+            url: url(fixture),
+            full: header(fixture, "x-toolbar"),
+            summary: header(fixture, "x-toolbar-summary"),
+        }
+    }
+
+    /// `window.__LARAVEL_TOOLBAR_DATA__` of an inline page.
+    fn inline(fixture: &Value) -> ToolbarData {
+        const MARK: &str = "window.__LARAVEL_TOOLBAR_DATA__=";
+        let body = fixture["response"]["body"].as_str().expect("body");
+        let start = body.find(MARK).expect("inline data") + MARK.len();
+        serde_json::Deserializer::from_str(&body[start..])
+            .into_iter::<ToolbarData>()
+            .next()
+            .expect("object")
+            .expect("json")
+    }
+
+    /// The `raw` payload of a large fixture's same-origin details reply.
+    fn details(fixture: &Value) -> (String, ToolbarData) {
+        let id = fixture["details"]["request"]["url"]
+            .as_str()
+            .and_then(|u| u.rsplit('/').next())
+            .expect("id")
+            .to_owned();
+        let body: Value = serde_json::from_str(
+            fixture["details"]["response"]["body"]
+                .as_str()
+                .expect("body"),
+        )
+        .expect("details json");
+        (id, data(body["raw"].clone()))
+    }
+
+    /// A page load as the browser panel reports it: load start, the document's headers, then
+    /// DOMContentLoaded with the inline data or without. The Orbit item looks the page's domain
+    /// up once per domain change (2C-5 owns that lookup); here it has already found nothing, as
+    /// it does when the Hub is unavailable, so only the diagnostics paths remain to run.
+    fn load_page(
+        cx: &mut TestAppContext,
+        bar: &Entity<WebToolbar>,
+        fixture: &Value,
+        inline_data: Option<ToolbarData>,
+    ) {
+        let response = native(fixture, true);
+        let page = url(fixture);
+        cx.update(|cx| {
+            bar.update(cx, |bar, cx| {
+                bar.on_response(response, cx);
+                bar.on_load_start(cx);
+                OrbitTool::lookup_failed_for_test(bar, &page, cx);
+                bar.on_page_data(inline_data, &page, cx);
+            });
+        });
+    }
+
+    /// The bar as mounted, with a Gateway client that panics on any use.
+    fn mount_without_hub(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<WebToolbar>) {
+        let (window, bar) = mount(cx);
+        cx.update(|cx| bar.update(cx, |bar, _| bar.orbit.panic_on_gateway_for_test()));
+        (window, bar)
+    }
+
+    fn bars(cx: &mut TestAppContext, window: AnyWindowHandle) -> usize {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find_all_by_label("Laravel toolbar").len()
+        })
+        .unwrap_or(0)
+    }
+
+    fn shown(cx: &mut TestAppContext, bar: &Entity<WebToolbar>) -> (Option<String>, usize, bool) {
+        cx.update(|cx| {
+            let bar = bar.read(cx);
+            let tab = bar.store.tab(super::super::PAGE_TAB);
+            (
+                tab.and_then(|t| t.current_id.clone()),
+                tab.map_or(0, |t| t.history.len()),
+                tab.and_then(|t| t.shown_data()).is_some(),
+            )
+        })
+    }
+
+    #[gpui_kit::test]
+    fn every_v031_response_kind_shows_one_bar_without_the_hub(cx: &mut TestAppContext) {
+        let (window, bar) = mount_without_hub(cx);
+        for (html, inline_page, xhr, large, framework) in [
+            (
+                fixture!("laravel-html"),
+                fixture!("laravel-inline"),
+                fixture!("laravel-xhr"),
+                fixture!("laravel-large"),
+                "Laravel and PHP",
+            ),
+            (
+                fixture!("symfony-html"),
+                fixture!("symfony-inline"),
+                fixture!("symfony-xhr"),
+                fixture!("symfony-large"),
+                "Symfony and PHP",
+            ),
+        ] {
+            // Ordinary HTML with a policy: the header payload.
+            let html = load(html);
+            load_page(cx, &bar, &html, None);
+            assert_eq!(bars(cx, window), 1);
+            assert!(has(cx, window, "Timings"), "{framework}: html");
+            assert!(has(cx, window, framework), "{framework}: html");
+            // XHR on that page: relayed from its header.
+            let xhr = load(xhr);
+            cx.update(|cx| bar.update(cx, |bar, cx| bar.on_response(native(&xhr, false), cx)));
+            assert_eq!(shown(cx, &bar).1, 2, "{framework}: page and xhr");
+            assert_eq!(bars(cx, window), 1);
+
+            // Inline page: the page reports, and its XHR shows once though the browser also
+            // reads the header.
+            let inline_page = load(inline_page);
+            load_page(cx, &bar, &inline_page, Some(inline(&inline_page)));
+            assert_eq!(shown(cx, &bar).1, 1, "{framework}: inline starts over");
+            let ToolbarResponse { full, .. } = native(&xhr, false);
+            let update = data(
+                serde_json::from_slice(&base64_decode(full.as_deref().expect("full")))
+                    .expect("json"),
+            );
+            cx.update(|cx| {
+                bar.update(cx, |bar, cx| {
+                    bar.on_page_update(update.clone(), cx);
+                    bar.on_response(native(&xhr, false), cx);
+                    bar.on_page_update(update, cx);
+                });
+            });
+            assert_eq!(shown(cx, &bar).1, 2, "{framework}: inline xhr once");
+            assert!(has(cx, window, framework), "{framework}: inline");
+            assert_eq!(bars(cx, window), 1);
+
+            // Over 32 KiB: the summary row, then the same-origin details.
+            let large = load(large);
+            load_page(cx, &bar, &large, None);
+            let (current, rows, loaded) = shown(cx, &bar);
+            assert_eq!((rows, loaded), (1, false), "{framework}: row only");
+            assert!(has(cx, window, "Request details"));
+            assert!(!has(cx, window, "Timings"), "{framework}: no payload yet");
+            let (id, raw) = details(&large);
+            assert_eq!(current.as_deref(), Some(id.as_str()));
+            cx.update(|cx| bar.update(cx, |bar, cx| bar.on_details(&id, raw, cx)));
+            assert!(shown(cx, &bar).2, "{framework}: details shown");
+            assert!(has(cx, window, "Timings"), "{framework}: large");
+            assert!(has(cx, window, framework), "{framework}: large");
+            assert_eq!(bars(cx, window), 1);
+            cx.update(|cx| bar.update(cx, |bar, cx| bar.toggle(PanelId::Database, cx)));
+            assert!(has(cx, window, "database panel"), "{framework}");
+            cx.update(|cx| bar.update(cx, |bar, cx| bar.toggle(PanelId::Database, cx)));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_forced_header_api_response_shows_the_bar_without_the_hub(cx: &mut TestAppContext) {
+        use conn_api_client::{ApiHeader, ApiResponse, BodyEncoding};
+        let (window, bar) = mount_without_hub(cx);
+        for forced in [
+            fixture!("laravel-forced-header"),
+            fixture!("symfony-forced-header"),
+        ] {
+            let forced = load(forced);
+            let response = ApiResponse {
+                error: None,
+                status: 200,
+                status_text: "OK".to_owned(),
+                url: url(&forced),
+                headers: vec![ApiHeader::new(
+                    "x-toolbar",
+                    header(&forced, "x-toolbar").expect("x-toolbar"),
+                )],
+                body: forced["response"]["body"].as_str().unwrap_or("").to_owned(),
+                body_encoding: BodyEncoding::Text,
+                size: 0,
+                truncated: false,
+                duration_ms: 1.0,
+            };
+            cx.update(|cx| {
+                bar.update(cx, |bar, cx| {
+                    bar.set_tab_key(&format!("api:{}", url(&forced)), cx);
+                    OrbitTool::lookup_failed_for_test(bar, &url(&forced), cx);
+                    bar.receive_http_response("GET", &url(&forced), &response, cx);
+                });
+            });
+            assert!(has(cx, window, "Timings"));
+            assert_eq!(bars(cx, window), 1);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn navigating_away_clears_the_old_bar_at_load_start(cx: &mut TestAppContext) {
+        let (window, bar) = mount_without_hub(cx);
+        let html = load(fixture!("laravel-html"));
+        load_page(cx, &bar, &html, None);
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.toggle(PanelId::Timings, cx)));
+        assert!(has(cx, window, "timings panel"));
+        // The next document starts: the old page's bar and panel go before it says anything.
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.on_load_start(cx)));
+        assert!(
+            !cx.update(|cx| bar.read(cx).is_visible()),
+            "cleared at load start"
+        );
+        assert!(!has(cx, window, "Timings"));
+        assert!(!has(cx, window, "timings panel"));
+        assert_eq!(cx.update(|cx| bar.read(cx).active()), None);
+        // An unrelated page leaves it clean.
+        let unrelated = load(fixture!("unrelated"));
+        load_page(cx, &bar, &unrelated, None);
+        assert!(!cx.update(|cx| bar.read(cx).is_visible()));
+        assert!(!has(cx, window, "Request details"));
+    }
+
+    #[gpui_kit::test]
+    fn a_details_reply_after_a_new_document_starts_cannot_restore_the_old_page(
+        cx: &mut TestAppContext,
+    ) {
+        let (window, bar) = mount_without_hub(cx);
+        let large = load(fixture!("laravel-large"));
+        let (id, raw) = details(&large);
+        load_page(cx, &bar, &large, None);
+        assert_eq!(shown(cx, &bar), (Some(id.clone()), 1, false));
+        // The reply is late: the next document has already started.
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.on_load_start(cx)));
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.on_details(&id, raw.clone(), cx)));
+        assert!(
+            !cx.update(|cx| bar.read(cx).is_visible()),
+            "nothing restored"
+        );
+        assert!(!has(cx, window, "Timings"));
+        // Nor once the next page shows the same kind of summary again with another id.
+        let other = load(fixture!("symfony-large"));
+        load_page(cx, &bar, &other, None);
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.on_details(&id, raw.clone(), cx)));
+        assert!(!shown(cx, &bar).2, "the old id's payload is not taken");
+        // A reply naming another request than the one asked about is refused too.
+        let (other_id, _) = details(&other);
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.on_details(&other_id, raw, cx)));
+        assert!(!shown(cx, &bar).2, "a mismatched payload is refused");
+        assert!(!has(cx, window, "Timings"));
+    }
+
+    #[gpui_kit::test]
+    fn malformed_toolbar_data_keeps_the_page_clean(cx: &mut TestAppContext) {
+        let (window, bar) = mount_without_hub(cx);
+        let malformed = load(fixture!("malformed"));
+        for case in malformed["cases"].as_array().expect("cases") {
+            let response = ToolbarResponse {
+                document: true,
+                method: "GET".to_owned(),
+                url: url(&malformed),
+                full: case["x-toolbar"].as_str().map(str::to_owned),
+                summary: case["x-toolbar-summary"].as_str().map(str::to_owned),
+            };
+            let page = url(&malformed);
+            cx.update(|cx| {
+                bar.update(cx, |bar, cx| {
+                    bar.on_response(response, cx);
+                    bar.on_load_start(cx);
+                    OrbitTool::lookup_failed_for_test(bar, &page, cx);
+                    bar.on_page_data(None, &page, cx);
+                });
+            });
+            assert!(!cx.update(|cx| bar.read(cx).is_visible()), "{case}");
+            assert_eq!(bars(cx, window), 1, "the bar itself stays one empty strip");
+        }
+    }
+
+    #[gpui_kit::test]
+    fn an_api_details_reply_from_another_origin_is_refused(cx: &mut TestAppContext) {
+        use conn_web_toolbar::headers::{parse_toolbar_details, toolbar_details_request};
+        let large = load(fixture!("laravel-large"));
+        let (id, _) = details(&large);
+        let origin = "http://laravel-app.test";
+        let request = toolbar_details_request(origin, &id).expect("same-origin request");
+        assert_eq!(request.url, format!("{origin}/_toolbar/requests/{id}"));
+        assert!(toolbar_details_request("http://laravel-app.test/evil", &id).is_none());
+        let reply = |url: &str| conn_api_client::ApiResponse {
+            error: None,
+            status: 200,
+            status_text: "OK".to_owned(),
+            url: url.to_owned(),
+            headers: Vec::new(),
+            body: large["details"]["response"]["body"]
+                .as_str()
+                .unwrap_or("")
+                .to_owned(),
+            body_encoding: conn_api_client::BodyEncoding::Text,
+            size: 0,
+            truncated: false,
+            duration_ms: 1.0,
+        };
+        assert!(parse_toolbar_details(origin, &id, &reply(&request.url)).is_some());
+        assert!(
+            parse_toolbar_details(origin, &id, &reply("http://elsewhere.test/x")).is_none(),
+            "a redirect to another origin"
+        );
+        // Without a page origin the bar never runs an in-page fetch either.
+        let (_window, bar) = mount_without_hub(cx);
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.on_load_start(cx)));
+        assert_eq!(cx.update(|cx| bar.read(cx).page_origin.clone()), None);
+        load_page(cx, &bar, &large, None);
+        assert_eq!(
+            cx.update(|cx| bar.read(cx).page_origin.clone()).as_deref(),
+            Some(origin)
+        );
+    }
+
+    #[gpui_kit::test]
+    #[should_panic(expected = "reached the Orbit Gateway")]
+    fn the_gateway_fake_panics_when_anything_reaches_it(cx: &mut TestAppContext) {
+        // The fake is live: the Orbit item's lookup of a new domain reaches it.
+        let (_window, bar) = mount_without_hub(cx);
+        let html = load(fixture!("laravel-html"));
+        cx.update(|cx| bar.update(cx, |bar, cx| bar.on_page_data(None, &url(&html), cx)));
+    }
+
+    fn base64_decode(text: &str) -> Vec<u8> {
+        let value = |c: u8| -> u32 {
+            match c {
+                b'A'..=b'Z' => u32::from(c - b'A'),
+                b'a'..=b'z' => u32::from(c - b'a') + 26,
+                b'0'..=b'9' => u32::from(c - b'0') + 52,
+                b'+' => 62,
+                _ => 63,
+            }
+        };
+        let mut out = Vec::new();
+        for chunk in text.trim_end_matches('=').as_bytes().chunks(4) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |acc, (i, &c)| acc | (value(c) << (18 - 6 * i)));
+            for i in 0..chunk.len().saturating_sub(1) {
+                out.push(((n >> (16 - 8 * i)) & 0xFF) as u8);
+            }
+        }
+        out
+    }
+}

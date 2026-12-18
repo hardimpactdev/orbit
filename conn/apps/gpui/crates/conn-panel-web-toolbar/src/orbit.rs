@@ -86,6 +86,9 @@ struct AppLog {
 /// What the bar knows about the page's Orbit Instance.
 pub struct OrbitTool {
     client: Option<OrbitToolClient>,
+    /// Tests: any use of the Gateway client panics (see [`OrbitTool::panic_on_gateway_for_test`]).
+    #[cfg(test)]
+    gateway_tripwire: bool,
     domain: Option<String>,
     pub(crate) state: OrbitState,
     /// The Instance the thread's own server runs in: the only one the tool may change.
@@ -124,6 +127,8 @@ impl OrbitTool {
     pub(super) fn new(_cx: &mut Context<'_, WebToolbar>) -> Self {
         Self {
             client: OrbitToolClient::new().ok(),
+            #[cfg(test)]
+            gateway_tripwire: false,
             domain: None,
             state: OrbitState::None,
             own_instance: None,
@@ -156,6 +161,41 @@ impl OrbitTool {
     #[cfg(test)]
     pub(super) fn offline_for_test(&mut self) {
         self.client = None;
+    }
+
+    /// Tests: a Gateway client that panics on any use, the fake behind "diagnostics make no
+    /// Gateway call". Every call the tool makes takes its client from [`Self::gateway`].
+    #[cfg(test)]
+    pub(super) fn panic_on_gateway_for_test(&mut self) {
+        self.client = OrbitToolClient::new().ok();
+        assert!(self.client.is_some(), "the fake needs a client to guard");
+        self.gateway_tripwire = true;
+    }
+
+    /// Tests: the Orbit item's lookup of `url`'s domain has run and found nothing, as it does
+    /// while the Hub is unavailable. The guarded client stays untouched.
+    #[cfg(test)]
+    pub(super) fn lookup_failed_for_test(
+        bar: &mut WebToolbar,
+        url: &str,
+        cx: &mut Context<'_, WebToolbar>,
+    ) {
+        let tripwire = std::mem::replace(&mut bar.orbit.gateway_tripwire, false);
+        let client = bar.orbit.client.take();
+        bar.orbit_page_changed(url, cx);
+        bar.orbit.client = client;
+        bar.orbit.gateway_tripwire = tripwire;
+        assert!(!bar.orbit.is_ready());
+    }
+
+    /// The Gateway client, for a call about to be made.
+    fn gateway(&self) -> Option<OrbitToolClient> {
+        #[cfg(test)]
+        assert!(
+            !self.gateway_tripwire,
+            "the toolbar reached the Orbit Gateway (OrbitToolClient)"
+        );
+        self.client.clone()
     }
 
     #[cfg(test)]
@@ -256,7 +296,10 @@ impl WebToolbar {
             error: None,
         };
         cx.notify();
-        let (Some(domain), Some(client)) = (domain, self.orbit.client.clone()) else {
+        let Some(domain) = domain else {
+            return;
+        };
+        let Some(client) = self.orbit.gateway() else {
             return;
         };
         self.orbit.state = OrbitState::Loading;
@@ -302,9 +345,10 @@ impl WebToolbar {
     }
 
     fn load_dependencies(&mut self, cx: &mut Context<'_, Self>) {
-        let (OrbitState::Ready { page, .. }, Some(client)) =
-            (&self.orbit.state, self.orbit.client.clone())
-        else {
+        let OrbitState::Ready { page, .. } = &self.orbit.state else {
+            return;
+        };
+        let Some(client) = self.orbit.gateway() else {
             return;
         };
         let instance_id = page.instance_id;
@@ -381,9 +425,10 @@ impl WebToolbar {
     }
 
     pub(crate) fn refresh_processes(&mut self, cx: &mut Context<'_, Self>) {
-        let (OrbitState::Ready { page, .. }, Some(client)) =
-            (&self.orbit.state, self.orbit.client.clone())
-        else {
+        let OrbitState::Ready { page, .. } = &self.orbit.state else {
+            return;
+        };
+        let Some(client) = self.orbit.gateway() else {
             return;
         };
         let instance_id = page.instance_id;
@@ -410,10 +455,10 @@ impl WebToolbar {
     /// A read that fails keeps the last tail while following, and ends in an error with Retry
     /// otherwise.
     pub(crate) fn read_process_log(&mut self, cx: &mut Context<'_, Self>) {
-        let (Some(process), Some(client)) = (
-            self.orbit.selected_process().cloned(),
-            self.orbit.client.clone(),
-        ) else {
+        let Some(process) = self.orbit.selected_process().cloned() else {
+            return;
+        };
+        let Some(client) = self.orbit.gateway() else {
             return;
         };
         if self.orbit.reading_process_log {
@@ -458,9 +503,10 @@ impl WebToolbar {
     }
 
     fn read_app_log(&mut self, cx: &mut Context<'_, Self>) {
-        let (OrbitState::Ready { page, .. }, Some(client)) =
-            (&self.orbit.state, self.orbit.client.clone())
-        else {
+        let OrbitState::Ready { page, .. } = &self.orbit.state else {
+            return;
+        };
+        let Some(client) = self.orbit.gateway() else {
             return;
         };
         if self.orbit.reading_app_log {
@@ -508,9 +554,10 @@ impl WebToolbar {
         action: ProcessAction,
         cx: &mut Context<'_, Self>,
     ) {
-        let (OrbitState::Ready { page, .. }, Some(client)) =
-            (&self.orbit.state, self.orbit.client.clone())
-        else {
+        let OrbitState::Ready { page, .. } = &self.orbit.state else {
+            return;
+        };
+        let Some(client) = self.orbit.gateway() else {
             return;
         };
         let page_instance = page.instance_id;
