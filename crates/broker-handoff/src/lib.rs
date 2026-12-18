@@ -5,6 +5,18 @@
 //! the Gateway calls them in-process when the source is the local agentless serving Hub ([`Systemd`] is its service
 //! manager there). [`transfer`] is the encrypted archive and its staged WireGuard HTTPS pull.
 
+
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::unwrap_used,
+        clippy::dbg_macro,
+        clippy::todo,
+        clippy::undocumented_unsafe_blocks,
+        clippy::panic_in_result_fn
+    )
+)]
+
 pub mod transfer;
 
 use std::fs;

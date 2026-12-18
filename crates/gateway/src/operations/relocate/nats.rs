@@ -33,7 +33,7 @@
 //! 8. `broker.retire` on the source (in-process on the local Hub): it stays masked for good.
 //!
 //! Nothing here ever starts the fenced source again: no step, rollback, deadline or restart sends or runs a start. The
-//! Technician's own guard ([`orbit_agent::broker_handoff::restart_fenced_source`]) refuses one once the archive left.
+//! Technician's own guard ([`orbit_broker_handoff::restart_fenced_source`]) refuses one once the archive left.
 
 use std::sync::{Arc, Mutex};
 
@@ -644,28 +644,28 @@ pub fn handoff_dir(db_path: &std::path::Path) -> std::path::PathBuf {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."))
-        .join(orbit_agent::broker_handoff::HANDOFF_DIR)
+        .join(orbit_broker_handoff::HANDOFF_DIR)
 }
 
 /// The local source's side, on the real handoff primitives.
 pub(crate) struct Local<S> {
-    pub paths: orbit_agent::broker_handoff::Paths,
-    pub handoff: orbit_agent::broker_handoff::Handoff,
+    pub paths: orbit_broker_handoff::Paths,
+    pub handoff: orbit_broker_handoff::Handoff,
     pub service: S,
 }
 
 /// How long a local fence waits for the broker's process to exit, as the Technician's.
 const FENCE_EXIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(90);
 
-impl<S: orbit_agent::broker_handoff::Service + Send + Sync + 'static> Local<S> {
+impl<S: orbit_broker_handoff::Service + Send + Sync + 'static> Local<S> {
     pub fn stage(&self, stage: &BrokerHandoffStage) -> Result<String, String> {
-        use orbit_agent::broker_handoff as h;
+        use orbit_broker_handoff as h;
         self.handoff.save_stage(stage, Utc::now())?;
         h::source_identity(&self.handoff, stage)?.fingerprint()
     }
 
     pub fn fence(&self, step: &BrokerHandoffStep) -> Result<Value, String> {
-        use orbit_agent::broker_handoff as h;
+        use orbit_broker_handoff as h;
         let fenced = h::fence_source(
             &self.paths,
             &self.handoff,
@@ -680,7 +680,7 @@ impl<S: orbit_agent::broker_handoff::Service + Send + Sync + 'static> Local<S> {
     }
 
     pub fn retire(&self, step: &BrokerHandoffStep) -> Result<bool, String> {
-        use orbit_agent::broker_handoff as h;
+        use orbit_broker_handoff as h;
         let retired = h::retire_source(&self.paths, &self.handoff, step, &self.service)?;
         if let Ok(Some(BrokerHandoffStage {
             side: BrokerHandoffSide::Source { listen, .. },
@@ -702,8 +702,8 @@ static SERVING: Mutex<Option<Serving>> = Mutex::new(None);
 
 /// Serves `handoff`'s exported store on its staged listener from one thread of this process, until the destination
 /// reports that it accepts writes or the stage's deadline. Answers that thread's outcome.
-fn start_serving(handoff: orbit_agent::broker_handoff::Handoff) -> Serving {
-    use orbit_agent::broker_handoff::{self as h, marker};
+fn start_serving(handoff: orbit_broker_handoff::Handoff) -> Serving {
+    use orbit_broker_handoff::{self as h, marker};
     let mut serving = SERVING
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -746,7 +746,7 @@ fn start_serving(handoff: orbit_agent::broker_handoff::Handoff) -> Serving {
 
 /// The serving Hub's own host.
 struct System {
-    local: Arc<Local<orbit_agent::broker_handoff::Systemd>>,
+    local: Arc<Local<orbit_broker_handoff::Systemd>>,
 }
 
 impl System {
@@ -754,11 +754,11 @@ impl System {
         let db = std::env::var_os("ORBIT_DB").unwrap_or_else(|| "orbit.db".into());
         Self {
             local: Arc::new(Local {
-                paths: orbit_agent::broker_handoff::Paths::default(),
-                handoff: orbit_agent::broker_handoff::Handoff::new(handoff_dir(
+                paths: orbit_broker_handoff::Paths::default(),
+                handoff: orbit_broker_handoff::Handoff::new(handoff_dir(
                     std::path::Path::new(&db),
                 )),
-                service: orbit_agent::broker_handoff::Systemd,
+                service: orbit_broker_handoff::Systemd,
             }),
         }
     }
@@ -882,7 +882,7 @@ fn host(state: &crate::AppState) -> Arc<dyn Host> {
 /// Gateway that stopped before the destination accepted writes dials the destination ([`crate::EffectiveBroker`]
 /// picks it once this broker is fenced), which needs this store to start.
 pub fn resume_local_source(db_path: &std::path::Path) {
-    use orbit_agent::broker_handoff::{self as h, marker};
+    use orbit_broker_handoff::{self as h, marker};
     let handoff = h::Handoff::new(handoff_dir(db_path));
     let stage = match handoff.stage() {
         Ok(Some(stage)) => stage,
