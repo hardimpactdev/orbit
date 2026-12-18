@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::shell::{ACTIVE_RUN_STATUSES, LIVE_RUN_STATUSES};
 use crate::store::{Draft, StoreResult, Tx};
 
+mod acp_admission;
 mod message;
 mod organize;
 mod preparation;
@@ -560,7 +561,9 @@ pub(crate) fn check_selection(listing: &[Value], selection: &Value) -> Result<()
     match entry["driver"].as_str() {
         Some("codex") => check_codex_selection(entry, instance, model, selection),
         Some("claudeAgent") => crate::claude_admission::check(entry, instance, model, selection),
-        // Claude moves here in 2E-21, ACP providers in 2E-22.
+        Some(acp_admission::GROK | acp_admission::ANTIGRAVITY) => {
+            acp_admission::check_acp_selection(entry, instance, model, selection)
+        }
         _ => Ok(()),
     }
 }
