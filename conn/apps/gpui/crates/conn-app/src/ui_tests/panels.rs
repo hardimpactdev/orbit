@@ -2743,6 +2743,7 @@ fn legacy_mcp_actions_refuse_an_mcp_addon_registration_without_the_bridge(cx: &m
             sections: Some(sections),
         }),
         fleet: conn_desktop::orbit::OrbitFleet::default(),
+        project_sync: None,
     };
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -3227,6 +3228,7 @@ fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::T
             sections: Some(sections),
         }),
         fleet: conn_desktop::orbit::OrbitFleet::default(),
+        project_sync: None,
     };
 
     cx.update(|cx| {
@@ -3289,6 +3291,7 @@ fn profile_synced_panels_appear_live_and_filter_mobile_only(cx: &mut gpui_kit::T
             sections: Some(std::collections::BTreeMap::new()),
         }),
         fleet: conn_desktop::orbit::OrbitFleet::default(),
+        project_sync: None,
     };
     cx.update(|cx| {
         app.update(cx, |app, cx| {
@@ -3368,6 +3371,7 @@ fn external_panel_route_switching_and_orbit_project_metadata(cx: &mut TestAppCon
                 sections: Some(sections),
             }),
             fleet: conn_desktop::orbit::OrbitFleet::default(),
+            project_sync: None,
         }
     };
 

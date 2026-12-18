@@ -462,6 +462,10 @@ pub(crate) async fn start(
     {
         runner::admit(&*host, &runner, task.project_id).await?;
     }
+    // The manual resume verb takes over from any automatic retry, with a fresh budget for a failure that follows, and
+    // starts with its own policy, not one a failed automatic attempt kept.
+    store::drop_kept_start_policy(id).await?;
+    crate::retries::clear(id).await?;
     let worker = Arc::clone(&host);
     host.start_operation_with_input(
         PROVISION,
@@ -777,7 +781,8 @@ impl Drop for AdmissionSignal {
 }
 
 /// One provisioning attempt. A refusal because the default is not ready or Linux capacity is full
-/// records the wait; any other failure ends it and is not retried.
+/// records the wait; any other failure ends it. A resumed start's transient failure waits for an automatic retry
+/// ([`crate::retries`]); no other is retried.
 async fn attempt(
     host: &Arc<dyn Host>,
     id: i64,
@@ -786,6 +791,13 @@ async fn attempt(
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<Outcome> {
     let mut admitted = AdmissionSignal(admitted);
+    // The policy a resumed start runs with, kept for its automatic retry: a refused macOS copy's reservation goes with it.
+    let kept = match trigger {
+        Trigger::Requested => None,
+        Trigger::Resumed | Trigger::LinuxDrain => store::task_instance(id)
+            .await?
+            .and_then(|binding| binding.start_policy),
+    };
     let mut start = start;
     let evidence = start.as_mut().and_then(|start| start.evidence.take());
     match provision(host, id, start, trigger, &mut admitted).await {
@@ -816,11 +828,72 @@ async fn attempt(
             })
         }
         Err(error) => {
-            end_wait(id, trigger, &error).await?;
+            let retry = match trigger {
+                Trigger::Requested => None,
+                Trigger::Resumed | Trigger::LinuxDrain => {
+                    start_retry(&**host, id, &error, kept).await?
+                }
+            };
+            end_wait(id, trigger, &error, retry).await?;
             admitted.signal();
             Err(error)
         }
     }
+}
+
+/// A resumed start's failure that a later attempt may fix, the node whose agent's return pulls the retry forward, and
+/// the requested start policy the retry resumes with.
+#[derive(Debug)]
+struct StartRetry {
+    node: Option<String>,
+    policy: Option<String>,
+}
+
+/// Whether a resumed start's failure is transient: a macOS runner node that is offline (core refuses its copy at once,
+/// so the runner's own admission tells), or a `5xx` refusal. A `4xx` configuration or validation refusal, such as an
+/// unknown node, a template core refused or a Project without a `default_branch`, waits for its operator.
+async fn start_retry(
+    host: &dyn Host,
+    id: i64,
+    error: &Refusal,
+    policy: Option<String>,
+) -> HostResult<Option<StartRetry>> {
+    let Some(task) = store::get(id).await? else {
+        return Ok(None);
+    };
+    let Ok(target) = target(host, &task).await else {
+        return Ok(None);
+    };
+    Ok(match target {
+        Target::Mac(runner) => {
+            let transient = match runner::admit(host, &runner, task.project_id).await {
+                Ok(()) => error.code == runner::NODE_UNAVAILABLE || error.status >= 500,
+                Err(refusal) => refusal.code == runner::NODE_UNAVAILABLE,
+            };
+            transient.then_some(StartRetry {
+                node: Some(runner.node),
+                policy,
+            })
+        }
+        Target::Linux { .. } => (error.status >= 500).then_some(StartRetry { node: None, policy }),
+    })
+}
+
+/// The automatic retry of a resumed start that failed ([`crate::retries`]): the start is requested again and resumes
+/// as a waiting start does, once the task lock is free, with the requested start policy its failed attempt kept; a
+/// refused macOS copy's reservation is made again. Its failure flags and records again.
+pub(crate) async fn retry_start(host: &Arc<dyn Host>, id: i64) -> HostResult<()> {
+    let policy = crate::retries::start_policy(id).await?;
+    tasks::transaction(async {
+        queue_start(id).await?;
+        if let Some(policy) = &policy {
+            store::restore_start_policy(id, policy).await?;
+        }
+        Ok(())
+    })
+    .await?;
+    resume_task(Arc::clone(host), id, Claim::Wait).await;
+    Ok(())
 }
 
 /// A resumed start whose copy is ready but whose first implementer turn could not be handed off: the task needs
@@ -847,9 +920,19 @@ async fn turn_failed(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<(
 
 /// Ends the request after a failure that waiting cannot fix. A resumed start has no caller, so the task needs
 /// attention.
-async fn end_wait(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<()> {
+async fn end_wait(
+    id: i64,
+    trigger: Trigger,
+    error: &Refusal,
+    retry: Option<StartRetry>,
+) -> HostResult<()> {
     tasks::transaction(async {
-        let mut changed = store::end_request(id).await?;
+        // A transient failure keeps the requested start policy for its retry; any other ends it.
+        let kept = match retry {
+            Some(_) => store::StartPolicy::Keep,
+            None => store::StartPolicy::Clear,
+        };
+        let mut changed = store::end_request(id, kept).await?;
         if trigger != Trigger::Requested {
             changed |= store::flag(
                 id,
@@ -858,6 +941,19 @@ async fn end_wait(id: i64, trigger: Trigger, error: &Refusal) -> HostResult<()> 
                 Utc::now(),
             )
             .await?;
+        }
+        match &retry {
+            Some(retry) => {
+                crate::retries::record_start(
+                    id,
+                    &error.message,
+                    retry.node.as_deref(),
+                    retry.policy.as_deref(),
+                )
+                .await?;
+            }
+            // A failure no wait fixes ends any retry the start waited for.
+            None => crate::retries::done(id, crate::retries::RetryKind::Start).await?,
         }
         if changed {
             tasks::publish(tasks::UPDATED, id).await?;
@@ -1104,6 +1200,7 @@ pub(crate) async fn bind(id: i64, instance: i64, applied: &str) -> HostResult<()
         store::provisioned(id, instance, Utc::now()).await?;
         store::set_applied_policy(id, Some(applied)).await?;
         clear_start_failed(id).await?;
+        crate::retries::done(id, crate::retries::RetryKind::Start).await?;
         workflow::queue_first_turn(id).await?;
         workflow::changed(id).await
     })
@@ -1342,6 +1439,7 @@ pub(crate) async fn end(
 ) -> HostResult<axum::response::Response> {
     let lock = host.try_lock(SLUG, &id.to_string())?;
     end.check(&group(id).await?)?;
+    crate::retries::clear(id).await?;
     let worker = Arc::clone(&host);
     host.start_operation_with_input(
         "tasks.cancel",
@@ -1441,8 +1539,8 @@ async fn remove(host: &dyn Host, task: &Row, instance: i64, end: End) -> HostRes
     Ok(())
 }
 
-/// Flags a merged task whose Instance could not be removed; `task:complete`, the next Gateway start, and the end of a
-/// park or wake that held the Instance retry it.
+/// Flags a merged task whose Instance could not be removed; `task:complete`, the next Gateway start, the end of a park
+/// or wake that held the Instance, and the automatic retry ([`crate::retries`]) retry it.
 async fn cleanup_failed(id: i64, error: &Refusal) -> HostResult<()> {
     let message = format!(
         "The pull request merged, but the task Instance could not be removed: {} Use task:complete to retry.",
@@ -1456,6 +1554,8 @@ async fn cleanup_failed(id: i64, error: &Refusal) -> HostResult<()> {
             Utc::now(),
         )
         .await?;
+        crate::retries::record(id, crate::retries::RetryKind::Cleanup, &error.message, None)
+            .await?;
         workflow::changed(id).await
     })
     .await

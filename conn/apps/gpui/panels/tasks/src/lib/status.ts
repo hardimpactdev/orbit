@@ -76,6 +76,7 @@ const ATTENTION_REASON_TEXT: Record<string, string> = {
   turn_failed: "agent turn failed",
   start_failed: "start failed",
   missing_receipt: "agent handoff missing",
+  node_offline: "node offline",
 };
 
 /** An attention the user has to answer: an agent's question or an approval request. */

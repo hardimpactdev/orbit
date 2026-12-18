@@ -763,6 +763,8 @@ pub(crate) async fn request(host: Arc<dyn Host>, id: i64) -> HostResult<Response
     }
     let lock = host.try_lock(SLUG, &id.to_string())?;
     let task = tasks::find(id).await?;
+    // The manual verb takes over from any automatic retry.
+    crate::retries::clear(id).await?;
     match saved(&task).await? {
         Saved::Active(record) => replay(&*host, &record).await,
         Saved::Undelivered(record, request) => resume(host, lock, &task, record, request).await,

@@ -110,14 +110,13 @@ There are **no** CLI flags or environment variables to override the signing host
 
 All local signing material lives under `~/.config/conn-ios-signing/` (`0700`, owned by the signing user, no symlinks; every file `0600` or `0400`):
 
-1. `~/.config/conn-ios-signing/conn.mobileprovision` — Apple Development provisioning profile for `9SVJ4SYB9B.com.nckrtl.conn.ios` authorizing Polar's UDID, sandbox push (`aps-environment: development`), team `9SVJ4SYB9B`, and `keychain-access-groups` granting `9SVJ4SYB9B.*` / `9SVJ4SYB9B.com.nckrtl.conn.ios` (literal `com.apple.token` is permitted in the profile only alongside the team grant; never permitted in the signed app). Verified via `/usr/bin/security cms -D`.
+1. `~/.config/conn-ios-signing/conn.mobileprovision` — Apple Development provisioning profile for `9SVJ4SYB9B.com.nckrtl.conn.ios` authorizing Polar's UDID, team `9SVJ4SYB9B`, and `keychain-access-groups` granting `9SVJ4SYB9B.*` / `9SVJ4SYB9B.com.nckrtl.conn.ios` (literal `com.apple.token` is permitted in the profile only alongside the team grant; never permitted in the signed app). Verified via `/usr/bin/security cms -D`.
 2. `~/.config/conn-ios-signing/Conn-Release.xcent` — Dedicated release entitlements file (preserves legacy `~/.config/conn-ios-signing/Conn.xcent` untouched):
    - `application-identifier`: `"9SVJ4SYB9B.com.nckrtl.conn.ios"`
    - `com.apple.developer.team-identifier`: `"9SVJ4SYB9B"`
-   - `aps-environment`: `"development"`
    - `keychain-access-groups`: `["9SVJ4SYB9B.com.nckrtl.conn.ios"]`
    - `get-task-allow`: omitted (or `false`; `true` is refused in production Release builds)
-   - No other keys allowed (no `com.apple.token`, no wildcards).
+   - No other keys allowed (no `aps-environment`, no `com.apple.token`, no wildcards). Conn registers for no push; the profile may still grant `aps-environment`, but neither the profile nor the app needs it.
 3. `~/.config/conn-ios-signing/polar-device.json` — Concrete local pin for Polar (never committed to Git):
    ```json
    {

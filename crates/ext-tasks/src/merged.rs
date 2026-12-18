@@ -170,11 +170,19 @@ enum MergedHead {
     Published,
     /// Another head, or a head or base the delivery did not name.
     Unknown,
+    /// The end a failed Instance removal cut off: it was authorized, so a task still flagged `cleanup_failed` ends.
+    Cleanup,
 }
 
 /// Looks at ending merged task `task` in the background, once the task lock is free.
 pub(crate) fn schedule(task: i64) {
     spawn(task, MergedHead::Unknown);
+}
+
+/// The automatic retry of a merged task's failed cleanup (`crate::retries`): its end was authorized, so it runs again
+/// while the task is still flagged `cleanup_failed`, even for a task still at work.
+pub(crate) fn retry_cleanup(task: i64) {
+    spawn(task, MergedHead::Cleanup);
 }
 
 /// [`schedule`], ending a task still at work too when its recorded publication merged into the default branch.
@@ -207,8 +215,13 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
     let held = held(task).await?;
     // A task that only waits ends, also one whose merge was held while its agents finished their round. A task still at
     // work ends too when its reviewed publication is what merged into the default branch.
+    let cleanup = merged == MergedHead::Cleanup
+        && row
+            .attention
+            .as_ref()
+            .is_some_and(|attention| attention.reason == AttentionReason::CleanupFailed);
     if status == TaskStatus::WaitingForReview
-        || (status.active() && merged == MergedHead::Published)
+        || (status.active() && (merged == MergedHead::Published || cleanup))
     {
         let worker = Arc::clone(&host);
         host.start_internal_operation_with_input(

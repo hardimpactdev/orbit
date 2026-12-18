@@ -139,7 +139,8 @@ impl ConnApp {
             shell_thread.map(|t| t.title.clone())
         };
         let linked_environment = self.context_environment();
-        let goal = self.goal_input(shell_thread, linked_environment.as_deref());
+        let open_thread = self.open_thread_projection();
+        let goal = self.goal_input(open_thread.as_ref(), linked_environment.as_deref());
         let owner_shell = linked_environment
             .as_deref()
             .and_then(|env| self.linked.shell_for_cache(env))
@@ -352,6 +353,7 @@ impl ConnApp {
             chat.set_draft(draft_view, cx);
             chat.set_project_id(project_id.clone(), cx);
             chat.set_workspace_root(root, cx);
+            chat.set_open_thread(open_thread.map(|open| (open.state, open.stale)), cx);
             chat.set_thread(
                 thread,
                 title,
@@ -659,6 +661,9 @@ impl ConnApp {
                 if matches!(status, ConnectionStatus::Connected) {
                     self.orbit.connecting_server_id = None;
                     self.orbit.primary_can_repair_auth = true;
+                    // A reconnect may be to another environment, or after filings moved.
+                    self.sync_hub_environment_ids();
+                    self.refresh_project_sync(cx);
                     let env = self.server_url.clone();
                     if let Some(env) = env.as_deref() {
                         self.clear_checked_agent_parents_for(env);

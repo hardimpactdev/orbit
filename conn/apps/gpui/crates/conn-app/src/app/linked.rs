@@ -1273,6 +1273,7 @@ impl ConnApp {
     /// Merges the linked environments' shells into `self.shell` again. Call after the primary
     /// shell or a linked one changed.
     pub(super) fn remerge_linked_shells(&mut self) {
+        self.sync_hub_environment_ids();
         if self.linked.is_empty() {
             return;
         }

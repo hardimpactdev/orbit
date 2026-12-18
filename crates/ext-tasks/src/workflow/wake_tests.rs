@@ -88,6 +88,12 @@ pub(super) struct Fake {
     operations: Mutex<Vec<Run>>,
     /// How GitHub refuses the next pull request publications, while set.
     publish_refusal: Mutex<Option<Refusal>>,
+    /// How core refuses the next Instance destroys, while set.
+    destroy_refusal: Mutex<Option<Refusal>>,
+    /// How core refuses the next restricted clones, while set; otherwise the Project has no default Instance.
+    clone_refusal: Mutex<Option<Refusal>>,
+    /// The restricted clones core was asked for.
+    clones: std::sync::atomic::AtomicUsize,
     /// While set, a transaction that leaves a task publication recorded rolls back, as a failed commit would.
     rollback_publication: Mutex<bool>,
     /// Optional `task_slots` reported for the fake Linux node (`None` = uncapped).
@@ -683,17 +689,25 @@ impl Host for Fake {
         clone: RestrictedClone,
     ) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>> {
         // A start reaches core's clone and fails there cleanly: no copy is made.
+        self.clones
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let refusal = self.clone_refusal.lock().unwrap().clone();
         Box::pin(async {
-            Err(Refusal::conflict(
-                "instance.default_missing",
-                "The Project has no default Instance.",
-            ))
+            Err(refusal.unwrap_or_else(|| {
+                Refusal::conflict(
+                    "instance.default_missing",
+                    "The Project has no default Instance.",
+                )
+            }))
         })
     }
 
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
         Box::pin(async move {
             self.called("instance_destroy");
+            if let Some(refusal) = self.destroy_refusal.lock().unwrap().clone() {
+                return Err(refusal);
+            }
             Ok(None)
         })
     }
@@ -3420,6 +3434,9 @@ mod publication_tests;
 
 #[path = "conflict_tests.rs"]
 mod conflict_tests;
+
+#[path = "retry_tests.rs"]
+mod retry_tests;
 
 /// A `task:wake` wake whose task instance was replaced after the request was accepted and before its job ran sends
 /// nothing to the node and fails with `tasks.instance_unavailable`; the task keeps no running wake.
