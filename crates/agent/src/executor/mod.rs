@@ -11,7 +11,7 @@ mod cancellation;
 mod converge;
 mod database;
 pub mod firewall;
-mod hub_switch;
+pub(crate) mod hub_switch;
 pub(crate) mod instance;
 mod instance_lock;
 pub(crate) use crate::journal;
@@ -275,6 +275,13 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::HUB_SWITCH_ROLLBACK => hub_switch::rollback(ctx, &req.params),
         action::VPN_HUB_FENCE => hub_switch::fence(ctx, &req.params),
         action::VPN_HUB_RETIRE => hub_switch::retire(ctx, &req.params),
+        action::BROKER_PASSIVE_INSTALL => hub_switch::broker_passive_install(ctx, &req.params),
+        action::BROKER_HANDOFF_STAGE => hub_switch::broker_handoff_stage(ctx, &req.params),
+        action::BROKER_SOURCE_FENCE => hub_switch::broker_source_fence(ctx, &req.params),
+        action::BROKER_EXPORT => hub_switch::broker_export(ctx, &req.params),
+        action::BROKER_PULL_IMPORT => hub_switch::broker_pull_import(ctx, &req.params),
+        action::BROKER_ACTIVATE => hub_switch::broker_activate(ctx, &req.params),
+        action::BROKER_RETIRE => hub_switch::broker_retire(ctx, &req.params),
         action::NODE_POOL_EXPAND => storage::expand_pool(ctx, &req.params),
         action::INCUS_PEER_CLIENT_IDENTITY => instance::peer_client_identity(ctx, &req.params),
         action::INCUS_PEER_TRUST_ENSURE => instance::peer_trust_ensure(ctx, &req.params),
