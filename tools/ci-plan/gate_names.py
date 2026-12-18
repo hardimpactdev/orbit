@@ -29,9 +29,9 @@ import surfaces  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ("contracts/check-gateway-api.sh", "contracts/check-gateway-negative.sh")
 GATEWAY_API = "conn/apps/server/crates/conn-gateway-api"
-# The crates whose tests the scripts run by name. A name resolves in exactly one of them.
-CRATES = ("crates/gateway", "crates/gateway-core", "contracts/gateway-operations", "conn/crates/conn-orbit",
-          GATEWAY_API)
+# The crates whose tests the scripts run by name. A name resolves in exactly one of them. The selector
+# reads the same list, so a `.rs` change below their src/ or tests/ runs this check.
+CRATES = surfaces.GATE_CRATES
 # The files that define every name and anchor, committed in surfaces.GATE_TEST_FILES so the selector,
 # which the agent copies without this file, never has to find a name that a change removed.
 NAMED = surfaces.GATE_TEST_FILES

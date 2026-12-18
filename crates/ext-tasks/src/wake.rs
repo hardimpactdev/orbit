@@ -383,8 +383,9 @@ async fn begin(
     });
     let expected = request.map(|request| request.instance);
     let operation = host
-        .start_admitted_internal_operation(
+        .start_admitted_internal_operation_with_input(
             KIND,
+            crate::operation_input(task),
             lock,
             admit,
             Box::pin(async move { wake(&worker, task, expected, slot).await }),
@@ -912,8 +913,9 @@ async fn answer_without_wake(
     let admit: AdmitOperation =
         Box::new(move |operation| Box::pin(async move { request.record(task, operation).await }));
     let operation = host
-        .start_admitted_internal_operation(
+        .start_admitted_internal_operation_with_input(
             KIND,
+            crate::operation_input(task),
             HostLock::new(()),
             admit,
             Box::pin(async move { Ok(output) }),

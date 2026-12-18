@@ -564,6 +564,16 @@ fn hold(state: &AppState, node: &str) -> ApiResult<Claim> {
         })
 }
 
+async fn ensure_tool_node_available(state: &AppState, node: &str) -> ApiResult<()> {
+    if state.locks.has_node_claim(node) || db::has_open_node_lifecycle_operation(node).await? {
+        return Err(ApiError::conflict(
+            "node.busy",
+            format!("another Operation holds node {node}"),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeQuery {
@@ -729,7 +739,7 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     )
     .await?;
     check_reserved(&state, &b.node, &b.manager, &b.package)?;
-    let claim = hold(&state, &b.node)?;
+    ensure_tool_node_available(&state, &b.node).await?;
     let existing = tdb::find(&b.node, &b.manager, &b.package).await?;
     if let Some(t) = &existing {
         check_retryable(t, "install")?;
@@ -742,35 +752,58 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
     };
     let previous = existing.as_ref().and_then(Tool::rollback_intent);
     let now = Utc::now();
-    let (op, tool) = super::transaction(async || {
-        let id = match &existing {
+    let repo_id = repository.as_ref().map(|r| r.id);
+    let (op, tool, deferred_existing) = super::transaction(async || {
+        ensure_tool_node_available(&state, &b.node).await?;
+        let existing = tdb::find(&b.node, &b.manager, &b.package).await?;
+        if let Some(t) = &existing {
+            check_retryable(t, "install")?;
+            if db::has_open_tool_operation(t.id).await? {
+                return Err(refuse(
+                    "node.busy",
+                    format!("another Operation holds tool {}", t.id),
+                ));
+            }
+        }
+        match &existing {
             Some(t) => {
-                let status = if t.status == "installed" {
-                    "updating"
+                let input = json!({"tool_id": t.id, "manager": b.manager, "package": b.package,
+                    "desired_version": b.desired_version, "version_constraint": constraint, "repository": b.repository,
+                    "previous": previous});
+                let op = operations::record(&b.node, jobs::INSTALL, input).await?;
+                if op.status == db::Status::Running {
+                    let status = if t.status == "installed" {
+                        "updating"
+                    } else {
+                        "installing"
+                    };
+                    tdb::set_intent(
+                        t.id,
+                        b.desired_version.as_deref(),
+                        repo_id,
+                        b.release.as_ref(),
+                        status,
+                        now,
+                    )
+                    .await?;
+                    tdb::set_constraint(t.id, constraint).await?;
+                    if let Some(pinned) = b.pinned {
+                        tdb::set_pinned(t.id, pinned).await?;
+                    }
+                    Ok((op, t.id, false))
                 } else {
-                    "installing"
-                };
-                tdb::set_intent(
-                    t.id,
-                    b.desired_version.as_deref(),
-                    repository.as_ref().map(|r| r.id),
-                    b.release.as_ref(),
-                    status,
-                    now,
-                )
-                .await?;
-                tdb::set_constraint(t.id, constraint).await?;
-                t.id
+                    Ok((op, t.id, true))
+                }
             }
             None => {
-                tdb::insert(
+                let id = tdb::insert(
                     &NewTool {
                         node: &b.node,
                         manager: &b.manager,
                         package: &b.package,
                         desired_version: b.desired_version.as_deref(),
                         version_constraint: constraint,
-                        apt_repository_id: repository.as_ref().map(|r| r.id),
+                        apt_repository_id: repo_id,
                         release: b.release.as_ref(),
                         status: "installing",
                         installed_version: None,
@@ -779,22 +812,77 @@ async fn install(state: Inject<AppState>, bytes: Bytes) -> ApiResult<Response> {
                     now,
                 )
                 .await?
-                .id
+                .id;
+                if let Some(pinned) = b.pinned {
+                    tdb::set_pinned(id, pinned).await?;
+                }
+                let input = json!({"tool_id": id, "manager": b.manager, "package": b.package,
+                    "desired_version": b.desired_version, "version_constraint": constraint, "repository": b.repository,
+                    "previous": previous});
+                Ok((
+                    operations::record(&b.node, jobs::INSTALL, input).await?,
+                    id,
+                    false,
+                ))
             }
-        };
-        if let Some(pinned) = b.pinned {
-            tdb::set_pinned(id, pinned).await?;
         }
-        let input = json!({"tool_id": id, "manager": b.manager, "package": b.package,
-            "desired_version": b.desired_version, "version_constraint": constraint, "repository": b.repository,
-            "previous": previous});
-        Ok((operations::record(&b.node, jobs::INSTALL, input).await?, id))
     })
     .await?;
-    let held = claim.keys().to_vec();
-    operations::run_held(&state, op.clone(), claim, move |s| {
-        jobs::write(s, tool, "install", held)
-    });
+    let held = vec![crate::locks::Key::new(
+        crate::locks::ResourceKind::Node,
+        &b.node,
+    )];
+    if deferred_existing {
+        let desired_version = b.desired_version;
+        let constraint = constraint.map(str::to_owned);
+        let release = b.release;
+        let pinned = b.pinned;
+        operations::run(&state, op.clone(), move |s| async move {
+            let apply = db::transaction(async |_| {
+                let Some(t) = tdb::get(tool).await? else {
+                    return Ok(Err(operations::JobError::from(format!(
+                        "tool {tool} was removed"
+                    ))));
+                };
+                if !retryable(&t, "install") {
+                    return Ok(Err(operations::JobError::coded(
+                        "tool.state_invalid",
+                        format!(
+                            "tool {} is {} and cannot install in this state",
+                            t.id, t.status
+                        ),
+                    )));
+                }
+                let status = if t.status == "installed" {
+                    "updating"
+                } else {
+                    "installing"
+                };
+                tdb::set_intent(
+                    t.id,
+                    desired_version.as_deref(),
+                    repo_id,
+                    release.as_ref(),
+                    status,
+                    Utc::now(),
+                )
+                .await?;
+                tdb::set_constraint(t.id, constraint.as_deref()).await?;
+                if let Some(pinned) = pinned {
+                    tdb::set_pinned(t.id, pinned).await?;
+                }
+                Ok(Ok(()))
+            })
+            .await
+            .map_err(|err| operations::JobError::from(err.to_string()))?;
+            apply?;
+            jobs::write(s, tool, "install", held).await
+        });
+    } else {
+        operations::run(&state, op.clone(), move |s| {
+            jobs::write(s, tool, "install", held)
+        });
+    }
     Ok(accepted(op))
 }
 
@@ -825,7 +913,7 @@ async fn update(
     check_enabled(&tool.manager, b.enabled)?;
     let node = require_node(&tool.node).await?;
     check_manager(&node, &tool.manager)?;
-    let claim = hold(&state, &tool.node)?;
+    ensure_tool_node_available(&state, &tool.node).await?;
     let tool = find_tool(&raw).await?;
     check_retryable(&tool, "update")?;
     let desired = b.desired_version.unwrap_or(tool.desired_version.clone());
@@ -851,21 +939,53 @@ async fn update(
         None => None,
     };
     let id = tool.id;
+    let node_name = tool.node.clone();
+    let repo_id = repository.as_ref().map(|r| r.id);
     let op = super::transaction(async || {
-        if let Some(pinned) = b.pinned {
-            tdb::set_pinned(id, pinned).await?;
+        ensure_tool_node_available(&state, &node_name).await?;
+        let current = find_tool(&raw).await?;
+        check_retryable(&current, "update")?;
+        if db::has_open_tool_operation(current.id).await? {
+            return Err(refuse(
+                "node.busy",
+                format!("another Operation holds tool {}", current.id),
+            ));
         }
         let repository = repository
             .as_ref()
             .zip(repository_name.as_deref())
             .map(|(r, name)| (r.id, name));
-        Ok(jobs::record_update(&tool, desired.as_deref(), repository, release.as_ref()).await?)
+        Ok(jobs::record_update(
+            &current,
+            desired.as_deref(),
+            repository,
+            release.as_ref(),
+            b.pinned,
+            current.is_core(),
+        )
+        .await?)
     })
     .await?;
-    let held = claim.keys().to_vec();
-    operations::run_held(&state, op.clone(), claim, move |s| {
-        jobs::write(s, id, "update", held)
-    });
+    let held = vec![crate::locks::Key::new(
+        crate::locks::ResourceKind::Node,
+        &node_name,
+    )];
+    if op.status == db::Status::Queued {
+        let deferred = jobs::DeferredUpdate {
+            tool_id: id,
+            desired,
+            repository_id: repo_id,
+            release,
+            pinned: b.pinned,
+        };
+        operations::run(&state, op.clone(), move |s| {
+            jobs::write_deferred_update(s, deferred, held)
+        });
+    } else {
+        operations::run(&state, op.clone(), move |s| {
+            jobs::write(s, id, "update", held)
+        });
+    }
     Ok(accepted(op))
 }
 
@@ -877,7 +997,7 @@ async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<R
     let node = require_node(&tool.node).await?;
     check_manager(&node, &tool.manager)?;
     check_removal_settled(&state, &tool).await?;
-    let claim = hold(&state, &tool.node)?;
+    ensure_tool_node_available(&state, &tool.node).await?;
     let tool = find_tool(&raw).await?;
     let confirmed_gone = check_removal_settled(&state, &tool).await?;
     check_retryable(&tool, "remove")?;
@@ -885,6 +1005,13 @@ async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<R
     // only given up: the agent forgets the record and never removes the package (Orbit's relinquish).
     let id = tool.id;
     let op = super::transaction(async || {
+        ensure_tool_node_available(&state, &tool.node).await?;
+        if db::has_open_tool_operation(id).await? {
+            return Err(refuse(
+                "node.busy",
+                format!("another Operation holds tool {id}"),
+            ));
+        }
         let processes = tdb::dependents(tool.id).await?;
         if !processes.is_empty() {
             return Err(refuse(
@@ -892,18 +1019,51 @@ async fn remove(state: Inject<AppState>, Path(raw): Path<String>) -> ApiResult<R
                 format!("Processes {processes:?} run this Tool; remove them first"),
             ));
         }
-        if tool.owned
-            && (confirmed_gone
-                || reserved_code(&state, &tool.node, &tool.manager, &tool.package).is_some())
-        {
-            tdb::relinquish(id).await?;
-        }
-        tdb::set_status(id, "removing", Utc::now()).await?;
         let input = json!({"tool_id": id, "manager": tool.manager, "package": tool.package});
-        Ok(operations::record(&tool.node, jobs::REMOVE, input).await?)
+        let op = operations::record(&tool.node, jobs::REMOVE, input).await?;
+        if op.status == db::Status::Running {
+            if tool.owned
+                && (confirmed_gone
+                    || reserved_code(&state, &tool.node, &tool.manager, &tool.package).is_some())
+            {
+                tdb::relinquish(id).await?;
+            }
+            tdb::set_status(id, "removing", Utc::now()).await?;
+        }
+        Ok(op)
     })
     .await?;
-    operations::run_held(&state, op.clone(), claim, move |s| jobs::remove(s, id));
+    let deferred = op.status == db::Status::Queued;
+    operations::run(&state, op.clone(), move |s| async move {
+        if deferred {
+            super::transaction(async || {
+                let current = tdb::get(id)
+                    .await?
+                    .ok_or_else(|| ApiError::not_found(format!("tool {id} not found")))?;
+                let confirmed_gone = check_removal_settled(&s, &current).await?;
+                check_retryable(&current, "remove")?;
+                let processes = tdb::dependents(id).await?;
+                if !processes.is_empty() {
+                    return Err(refuse(
+                        "tool.in_use",
+                        format!("Processes {processes:?} run this Tool; remove them first"),
+                    ));
+                }
+                if current.owned
+                    && (confirmed_gone
+                        || reserved_code(&s, &current.node, &current.manager, &current.package)
+                            .is_some())
+                {
+                    tdb::relinquish(id).await?;
+                }
+                tdb::set_status(id, "removing", Utc::now()).await?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| operations::JobError::coded(e.code, e.message))?;
+        }
+        jobs::remove(s, id).await
+    });
     Ok(accepted(op))
 }
 
@@ -928,7 +1088,7 @@ async fn converge(
     };
     let record = require_node(&node).await?;
     check_node_eligible(&record)?;
-    let claim = hold(&state, &node)?;
+    ensure_tool_node_available(&state, &node).await?;
     let tools = tdb::list(&node).await?;
     let chosen: Vec<&Tool> = match &b.tool_ids {
         Some(ids) if ids.is_empty() => {
@@ -982,10 +1142,20 @@ async fn converge(
     let ids: Vec<i64> = chosen.iter().map(|t| t.id).collect();
     let input = json!({"tool_ids": ids});
     let n = node.clone();
-    let op = operations::record(&node, jobs::CONVERGE, input).await?;
-    operations::run_held(&state, op.clone(), claim, move |s| {
-        jobs::converge(s, n, ids)
-    });
+    let op = super::transaction(async || {
+        ensure_tool_node_available(&state, &node).await?;
+        for id in &ids {
+            if db::has_open_tool_operation(*id).await? {
+                return Err(refuse(
+                    "node.busy",
+                    format!("another Operation holds tool {id}"),
+                ));
+            }
+        }
+        Ok(operations::record(&node, jobs::CONVERGE, input).await?)
+    })
+    .await?;
+    operations::run(&state, op.clone(), move |s| jobs::converge(s, n, ids));
     Ok(accepted(op))
 }
 
@@ -1408,8 +1578,9 @@ async fn repository_add(
         .auth
         .as_ref()
         .map(|a| json!({"login": a.login, "password": a.password}));
-    let claim = hold(&state, &b.node)?;
+    ensure_tool_node_available(&state, &b.node).await?;
     let (op, id) = super::transaction(async || {
+        ensure_tool_node_available(&state, &b.node).await?;
         let existing = tdb::list_repositories(&b.node).await?;
         for other in existing.iter().filter(|r| r.name != b.name) {
             let theirs = entries(&other.definition);
@@ -1420,22 +1591,29 @@ async fn repository_add(
                 ));
             }
         }
-        if let Some(same) = existing.iter().find(|r| r.name == b.name)
-            && same.definition != definition
-        {
-            return Err(refuse(
-                "tool.repository_conflict",
-                "the node has this repository with another definition: remove it, then add it again",
-            ));
+        if let Some(same) = existing.iter().find(|r| r.name == b.name) {
+            if same.definition != definition {
+                return Err(refuse(
+                    "tool.repository_conflict",
+                    "the node has this repository with another definition: remove it, then add it again",
+                ));
+            }
+            if db::has_open_apt_repository_operation(same.id).await? {
+                return Err(refuse(
+                    "node.busy",
+                    format!("another Operation holds apt repository {}", same.name),
+                ));
+            }
         }
         let repo = tdb::upsert_repository(&b.node, &b.name, &definition, auth, Utc::now()).await?;
         let input = json!({"repository_id": repo.id, "name": repo.name});
-        Ok((operations::record(&b.node, jobs::APT_REPOSITORY_ADD, input).await?, repo.id))
+        Ok((
+            operations::record(&b.node, jobs::APT_REPOSITORY_ADD, input).await?,
+            repo.id,
+        ))
     })
     .await?;
-    operations::run_held(&state, op.clone(), claim, move |s| {
-        jobs::apt_repository_add(s, id)
-    });
+    operations::run(&state, op.clone(), move |s| jobs::apt_repository_add(s, id));
     Ok(accepted(op))
 }
 
@@ -1446,7 +1624,7 @@ async fn repository_remove(
     let repo = find_repository(&raw).await?;
     let node = require_node(&repo.node).await?;
     check_manager(&node, "apt")?;
-    let claim = hold(&state, &repo.node)?;
+    ensure_tool_node_available(&state, &repo.node).await?;
     let repo = find_repository(&raw).await?;
     if repo.tool_count > 0 {
         return Err(refuse(
@@ -1456,13 +1634,41 @@ async fn repository_remove(
     }
     let id = repo.id;
     let op = super::transaction(async || {
-        tdb::set_repository_status(id, "removing", None, Utc::now()).await?;
+        ensure_tool_node_available(&state, &repo.node).await?;
+        if db::has_open_apt_repository_operation(id).await? {
+            return Err(refuse(
+                "node.busy",
+                format!("another Operation holds apt repository {}", repo.name),
+            ));
+        }
         let input = json!({"repository_id": id, "name": repo.name});
-        Ok(operations::record(&repo.node, jobs::APT_REPOSITORY_REMOVE, input).await?)
+        let op = operations::record(&repo.node, jobs::APT_REPOSITORY_REMOVE, input).await?;
+        if op.status == db::Status::Running {
+            tdb::set_repository_status(id, "removing", None, Utc::now()).await?;
+        }
+        Ok(op)
     })
     .await?;
-    operations::run_held(&state, op.clone(), claim, move |s| {
-        jobs::apt_repository_remove(s, id)
+    let deferred = op.status == db::Status::Queued;
+    operations::run(&state, op.clone(), move |s| async move {
+        if deferred {
+            super::transaction(async || {
+                let current = tdb::get_repository(id)
+                    .await?
+                    .ok_or_else(|| ApiError::not_found(format!("repository {id} not found")))?;
+                if current.tool_count > 0 {
+                    return Err(refuse(
+                        "tool.repository_in_use",
+                        "Tools reference this apt repository: remove them first",
+                    ));
+                }
+                tdb::set_repository_status(id, "removing", None, Utc::now()).await?;
+                Ok(())
+            })
+            .await
+            .map_err(|e| operations::JobError::coded(e.code, e.message))?;
+        }
+        jobs::apt_repository_remove(s, id).await
     });
     Ok(accepted(op))
 }

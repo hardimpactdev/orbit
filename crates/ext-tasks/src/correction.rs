@@ -381,10 +381,12 @@ async fn eligible(host: &dyn Host, task: &Row) -> HostResult<Eligible> {
     let not_correctable = || {
         refusal(
             "tasks.not_correctable",
-            "Request changes on an automated task that is waiting for review with an approved candidate.",
+            "Request changes on a task that is waiting for review with an approved candidate. An interactive task takes changes only after task:finish.",
         )
     };
-    if task.mode.is_interactive() || tasks::status_of(task)? != TaskStatus::WaitingForReview {
+    if tasks::status_of(task)? != TaskStatus::WaitingForReview
+        || workflow::interactive_editing(task).await?
+    {
         return Err(not_correctable());
     }
     let approval = workflow::held_approval(task.id)
@@ -403,7 +405,7 @@ async fn eligible(host: &dyn Host, task: &Row) -> HostResult<Eligible> {
         && task.merged_at.is_none()
         && workflow::conflict_view(task.id)
             .await?
-            .is_some_and(|view| view.round.is_none() && !view.publishing && !view.interactive)
+            .is_some_and(|view| view.round.is_none() && !view.publishing)
     {
         published = publish::pull_request(task.id)
             .await?
@@ -597,8 +599,9 @@ pub(crate) async fn request(
         })
     });
     let worker = Arc::clone(&host);
-    host.start_admitted_operation(
+    host.start_admitted_operation_with_input(
         KIND,
+        crate::operation_input(id),
         lock,
         admit,
         Box::pin(async move {

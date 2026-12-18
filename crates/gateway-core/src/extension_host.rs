@@ -1225,9 +1225,10 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
-    fn start_operation_with_output(
+    fn start_operation_with_input(
         &self,
         kind: &'static str,
+        input: serde_json::Value,
         lock: HostLock,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
@@ -1239,7 +1240,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                 .ok_or_else(|| {
                     Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
                 })?;
-            let op = crate::operations::record(&node, kind, serde_json::json!({}))
+            let op = crate::operations::record(&node, kind, input)
                 .await
                 .map_err(db_error)?;
             crate::operations::run_local(&self.state, op.clone(), extension_job(job), lock);
@@ -1247,9 +1248,10 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
-    fn start_admitted_operation(
+    fn start_admitted_operation_with_input(
         &self,
         kind: &'static str,
+        input: serde_json::Value,
         lock: HostLock,
         admit: orbit_extension::AdmitOperation,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
@@ -1262,7 +1264,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                 .ok_or_else(|| {
                     Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
                 })?;
-            let op = crate::operations::record(&node, kind, serde_json::json!({}))
+            let op = crate::operations::record(&node, kind, input)
                 .await
                 .map_err(db_error)?;
             if let Err(refusal) = admit(op.id).await {
@@ -1292,32 +1294,10 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
-    fn start_internal_operation(
+    fn start_internal_operation_with_input(
         &self,
         kind: &'static str,
-        lock: HostLock,
-        job: BoxFuture<'static, HostResult<()>>,
-    ) -> BoxFuture<'_, HostResult<OperationFacts>> {
-        Box::pin(async move {
-            outside_transaction()?;
-            let node = crate::access::gateway_node(&self.state)
-                .await
-                .map_err(db_error)?
-                .ok_or_else(|| {
-                    Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
-                })?;
-            let op = crate::operations::record(&node, kind, serde_json::json!({}))
-                .await
-                .map_err(db_error)?;
-            let job = extension_job(async move { job.await.map(|()| OperationOutput::default()) });
-            crate::operations::run_internal(&self.state, op.clone(), job, lock);
-            Ok(operation_facts(op))
-        })
-    }
-
-    fn start_internal_operation_with_output(
-        &self,
-        kind: &'static str,
+        input: serde_json::Value,
         lock: HostLock,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<OperationFacts>> {
@@ -1329,7 +1309,7 @@ impl<S: Resources> Host for GatewayHost<S> {
                 .ok_or_else(|| {
                     Refusal::conflict("gateway.not_adopted", "The Gateway has no serving node.")
                 })?;
-            let op = crate::operations::record(&node, kind, serde_json::json!({}))
+            let op = crate::operations::record(&node, kind, input)
                 .await
                 .map_err(db_error)?;
             crate::operations::run_internal(&self.state, op.clone(), extension_job(job), lock);
@@ -1337,9 +1317,10 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
-    fn start_admitted_internal_operation(
+    fn start_admitted_internal_operation_with_input(
         &self,
         kind: &'static str,
+        input: serde_json::Value,
         lock: HostLock,
         admit: orbit_extension::AdmitOperation,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
@@ -1357,7 +1338,7 @@ impl<S: Resources> Host for GatewayHost<S> {
             // no Operation, no receipt, nothing dispatched, so the same key and request start once on a retry.
             let mut recorded = None;
             let admitted = api::transaction(async || {
-                let op = crate::operations::record(&node, kind, serde_json::json!({})).await?;
+                let op = crate::operations::record(&node, kind, input).await?;
                 recorded = Some(op.id);
                 admit(op.id).await?;
                 Ok(op)

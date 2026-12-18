@@ -15,7 +15,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use futures::future::BoxFuture;
-use orbit_extension::{Host, HostResult, Refusal, task_pull_requests::TaskPullRequests};
+use orbit_extension::{
+    Host, HostResult, OperationOutput, Refusal, task_pull_requests::TaskPullRequests,
+};
 
 use crate::{
     SLUG,
@@ -163,10 +165,14 @@ async fn run(task: i64) -> HostResult<()> {
     // A task that only waits ends, also one whose merge was held while its agents finished their round.
     if status == TaskStatus::WaitingForReview {
         let worker = Arc::clone(&host);
-        host.start_internal_operation(
+        host.start_internal_operation_with_input(
             KIND,
+            crate::operation_input(task),
             lock,
-            Box::pin(async move { lifecycle::close(&worker, task, End::Complete).await }),
+            Box::pin(async move {
+                lifecycle::close(&worker, task, End::Complete).await?;
+                Ok(OperationOutput::default())
+            }),
         )
         .await?;
     } else if status.active() && (!held || row.attention.is_none()) {

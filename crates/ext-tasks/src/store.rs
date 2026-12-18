@@ -748,6 +748,25 @@ pub(crate) async fn unqueued_todo() -> Result<Vec<i64>> {
     .collect()
 }
 
+/// The `running` top-level tasks bound to an Instance that have no workflow and are not yet flagged `turn_failed`.
+/// Binding sets `running` (`provisioned`), and only a workflow moves a task on to `reviewing` or `waiting_for_review`,
+/// so a start cut off between binding and saving its first turn is always `running`.
+pub(crate) async fn stranded() -> Result<Vec<i64>> {
+    sql(
+        "SELECT t.id FROM tasks t JOIN task_instances b ON b.task_id = t.id
+         WHERE t.parent_id IS NULL AND t.status = 'running'
+            AND b.instance_id IS NOT NULL
+            AND t.attention_reason IS NOT 'turn_failed'
+            AND NOT EXISTS (SELECT 1 FROM task_workflows w WHERE w.task_id = t.id)
+         ORDER BY t.id",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| r.try_get(0).map_err(Error::from))
+    .collect()
+}
+
 /// The requested start policy the task Instance's model guard was written from; `None` is the default policy.
 pub(crate) async fn applied_policy(task: i64) -> Result<Option<String>> {
     Ok(sql(

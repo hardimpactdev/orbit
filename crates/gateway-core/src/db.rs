@@ -549,13 +549,17 @@ pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<
     .await
 }
 
-/// Whether a running node lifecycle, role, or converge Operation already holds `node` (as its
-/// target, as a `node.role_relocate` source, or inside a multi-node `node.converge` batch).
+/// Whether an open (queued or running) node lifecycle, role, converge, or pool Operation
+/// already owns or waits on `node` (as its target, as a `node.role_relocate` source, or inside a
+/// multi-node `node.converge` batch).
 pub async fn has_running_node_operation(node: &str) -> Result<bool> {
     Ok(sql("SELECT 1 FROM operations
-         WHERE status = 'running'
+         WHERE status IN ('queued', 'running')
            AND (
-             (kind IN ('node.add', 'node.remove', 'node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge', 'node.pool_expand')
+             (kind IN (
+                 'node.add', 'node.remove', 'node.role_add', 'node.role_remove',
+                 'node.role_relocate', 'node.converge', 'node.pool_expand'
+               )
               AND node = ?1)
              OR (kind = 'node.role_relocate' AND json_extract(params, '$.from') = ?1)
              OR (kind = 'node.converge' AND node = '*'
@@ -563,6 +567,49 @@ pub async fn has_running_node_operation(node: &str) -> Result<bool> {
            )
          LIMIT 1")?
     .bind(node)
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
+/// Whether an open (queued or running) `node.add` or `node.remove` Operation targets `node`.
+pub async fn has_open_node_lifecycle_operation(node: &str) -> Result<bool> {
+    Ok(sql("SELECT 1 FROM operations
+         WHERE status IN ('queued', 'running')
+           AND kind IN ('node.add', 'node.remove')
+           AND node = ?1
+         LIMIT 1")?
+    .bind(node)
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
+/// Whether an open (queued or running) Tool write Operation already targets `tool_id`.
+pub async fn has_open_tool_operation(tool_id: i64) -> Result<bool> {
+    Ok(sql("SELECT 1 FROM operations
+         WHERE status IN ('queued', 'running')
+           AND (
+             (kind IN ('tool.install', 'tool.update', 'tool.remove')
+              AND json_extract(params, '$.tool_id') = ?1)
+             OR (kind = 'tool.converge'
+                 AND EXISTS (SELECT 1 FROM json_each(params, '$.tool_ids') WHERE value = ?1))
+           )
+         LIMIT 1")?
+    .bind(tool_id)
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
+/// Whether an open (queued or running) apt repository write Operation already targets `repo_id`.
+pub async fn has_open_apt_repository_operation(repo_id: i64) -> Result<bool> {
+    Ok(sql("SELECT 1 FROM operations
+         WHERE status IN ('queued', 'running')
+           AND kind IN ('tool.apt_repository_add', 'tool.apt_repository_remove')
+           AND json_extract(params, '$.repository_id') = ?1
+         LIMIT 1")?
+    .bind(repo_id)
     .scalar::<i64>()
     .await?
     .is_some())
@@ -795,22 +842,57 @@ pub struct Operation {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-pub async fn insert_operation(op: &Operation) -> Result<()> {
-    if idempotency::awaits_operation() && !crate::locks::in_transaction() {
-        // The Operation and its Idempotency-Key commit together, or neither does.
-        transaction(async |_| store_operation(op).await).await?;
-    } else {
-        store_operation(op).await?;
+/// Inserts `op`, registers its holds and FIFO node ownership atomically inside a transaction
+/// before commit, and flips `op.status` to [`Status::Queued`] when earlier Hub FIFO entries precede
+/// it. Never commits the SQLite row before the lock map knows about it.
+pub async fn insert_operation_admitted(op: &mut Operation) -> Result<()> {
+    Box::pin(async move {
+        if !crate::locks::in_transaction() {
+            // Ensure the AppState singleton is initialized before opening the SQLite write
+            // transaction so test/startup singleton factories that touch SQLite never run inside
+            // this transaction.
+            let _ = laravel::container::resolve::<crate::AppState>().await;
+            let mut owned = op.clone();
+            let status = transaction(async |_| {
+                insert_operation_in_tx(&mut owned).await?;
+                Ok(owned.status)
+            })
+            .await?;
+            op.status = status;
+            Ok(())
+        } else {
+            insert_operation_in_tx(op).await
+        }
+    })
+    .await
+}
+
+async fn insert_operation_in_tx(op: &mut Operation) -> Result<()> {
+    let rowid = store_operation(op).await?;
+    let granted = crate::operations::hold_at(op, rowid).await?;
+    if !granted && op.status == Status::Running {
+        op.status = Status::Queued;
+        sql("UPDATE operations SET status = 'queued' WHERE id = ?1")?
+            .bind(op.id.to_string())
+            .update()
+            .await?;
     }
-    crate::operations::hold(op).await?;
-    realtime::created(Record::Operation(op.id)).await
+    realtime::created(Record::Operation(op.id)).await?;
+    Ok(())
+}
+
+pub async fn insert_operation(op: &Operation) -> Result<()> {
+    let mut copy = op.clone();
+    insert_operation_admitted(&mut copy).await
 }
 
 /// The Operation's record and, for a keyed request, its Idempotency-Key ([`idempotency::admitting`]).
-async fn store_operation(op: &Operation) -> Result<()> {
-    sql(
+/// Returns the SQLite `rowid` assigned to this Operation (its stable Hub acceptance sequence).
+async fn store_operation(op: &Operation) -> Result<i64> {
+    let rowid = sql(
         "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         RETURNING rowid",
     )?
     .bind(op.id.to_string())
     .bind(&op.node)
@@ -822,9 +904,11 @@ async fn store_operation(op: &Operation) -> Result<()> {
     .bind(ts(op.created_at))
     .bind(op.finished_at.map(ts))
     .bind(&op.error_code)
-    .insert()
-    .await?;
-    idempotency::admit(op).await
+    .insert_returning_id()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("insert operation returned no rowid"))?;
+    idempotency::admit(op).await?;
+    Ok(rowid)
 }
 
 /// Claims a queued Operation before its runner can send orders. A superseded one cannot start.
@@ -887,7 +971,13 @@ fn node_operation_targets(op: &Operation) -> Vec<&str> {
         | kind::ROLE_ADD
         | kind::ROLE_REMOVE
         | kind::NODE_CONVERGE
-        | "node.pool_expand" => {
+        | kind::NODE_POOL_EXPAND
+        | kinds::tools::INSTALL
+        | kinds::tools::UPDATE
+        | kinds::tools::REMOVE
+        | kinds::tools::CONVERGE
+        | kinds::tools::APT_REPOSITORY_ADD
+        | kinds::tools::APT_REPOSITORY_REMOVE => {
             vec![op.node.as_str()]
         }
         _ => Vec::new(),
@@ -1031,7 +1121,7 @@ pub async fn finish_operation_in_tx(op: &Operation) -> Result<()> {
         }
         // Only after the holds went: a waiting copy that rechecks admission must not find this Operation running.
         if let Some(instance) = seeded {
-            crate::extensions::spawn_copy_admission_signal(instance);
+            crate::extensions::spawn_copy_admission_signal(instance).await;
         }
         Ok(())
     })
@@ -1196,17 +1286,27 @@ pub async fn list_operations(
     .collect()
 }
 
-/// Every open Operation, whole, newest first: a resume rebuilds each job from its input.
-pub async fn running_operations() -> Result<Vec<Operation>> {
+/// Every open Operation, whole, in Hub acceptance order (`rowid ASC`): a resume rebuilds each job
+/// from its input and restores the persisted FIFO queue order.
+pub async fn open_operations_ordered() -> Result<Vec<(i64, Operation)>> {
     sql(
         "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
-         FROM operations WHERE status IN ('queued', 'running') ORDER BY rowid DESC",
+         FROM operations WHERE status IN ('queued', 'running') ORDER BY rowid ASC",
     )?
     .select()
     .await?
     .iter()
-    .map(|r| operation_row(r).map(|(_, op)| op))
+    .map(operation_row)
     .collect()
+}
+
+/// Every open Operation, whole, in Hub acceptance order (`rowid ASC`).
+pub async fn running_operations() -> Result<Vec<Operation>> {
+    Ok(open_operations_ordered()
+        .await?
+        .into_iter()
+        .map(|(_, op)| op)
+        .collect())
 }
 
 /// Operations a Gateway database restore ended (`failed` with `code`) whose records no startup has released yet: the

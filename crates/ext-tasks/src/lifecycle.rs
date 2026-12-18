@@ -463,8 +463,9 @@ pub(crate) async fn start(
         runner::admit(&*host, &runner, task.project_id).await?;
     }
     let worker = Arc::clone(&host);
-    host.start_operation_with_output(
+    host.start_operation_with_input(
         PROVISION,
+        crate::operation_input(id),
         lock,
         Box::pin(async move {
             OperationOutput::new(attempt(&worker, id, Some(start), Trigger::Requested, None).await?)
@@ -487,8 +488,9 @@ pub(crate) async fn turn(
     let task = group(id).await?;
     workflow::check_interactive_turn(&*host, &task, &input).await?;
     let worker = Arc::clone(&host);
-    host.start_operation_with_output(
+    host.start_operation_with_input(
         TURN,
+        crate::operation_input(id),
         lock,
         Box::pin(async move {
             OperationOutput::new(workflow::interactive_turn(&worker, id, input).await?)
@@ -506,8 +508,9 @@ pub(crate) async fn finish_interactive(
     let task = group(id).await?;
     workflow::check_interactive_finish(&*host, &task, &input).await?;
     let worker = Arc::clone(&host);
-    host.start_operation_with_output(
+    host.start_operation_with_input(
         FINISH,
+        crate::operation_input(id),
         lock,
         Box::pin(async move {
             OperationOutput::new(workflow::interactive_finish(&worker, id, input).await?)
@@ -691,8 +694,9 @@ async fn start_resumed(
     admitted: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> HostResult<()> {
     let worker = Arc::clone(host);
-    host.start_operation_with_output(
+    host.start_operation_with_input(
         PROVISION,
+        crate::operation_input(id),
         lock,
         Box::pin(async move {
             OperationOutput::new(attempt(&worker, id, None, trigger, admitted).await?)
@@ -1088,16 +1092,43 @@ async fn provision(
         None => start.policy(&required)?,
     };
     policy.apply(&**host, instance).await?;
-    let applied = start.origin_text();
-    tasks::transaction(async {
-        store::provisioned(id, instance, Utc::now()).await?;
-        store::set_applied_policy(id, Some(&applied)).await?;
-        clear_start_failed(id).await?;
-        workflow::changed(id).await
-    })
-    .await?;
+    bind(id, instance, &start.origin_text()).await?;
     crate::relay::changed(&**host).await;
     Ok(Provisioned::Instance(instance))
+}
+
+/// Binds the ready copy to the task and saves the implementer's first turn, pending, in one transaction: a restart
+/// after it commits resends that turn, and one before it leaves the start requested, so it runs again.
+pub(crate) async fn bind(id: i64, instance: i64, applied: &str) -> HostResult<()> {
+    tasks::transaction(async {
+        store::provisioned(id, instance, Utc::now()).await?;
+        store::set_applied_policy(id, Some(applied)).await?;
+        clear_start_failed(id).await?;
+        workflow::queue_first_turn(id).await?;
+        workflow::changed(id).await
+    })
+    .await
+}
+
+/// The message of a task [`flag_stranded`] flags.
+pub(crate) const STRANDED: &str = "The Gateway stopped before it queued the implementer's first turn. Use task:start to queue it.";
+
+/// Flags each `running` task that has its Instance but no workflow `turn_failed`, so `task:start` queues its first turn.
+/// Only a start a restart cut off between binding the Instance and saving the first turn, before both shared one
+/// transaction ([`bind`]), leaves one. A task another step holds is skipped: that step owns it.
+pub(crate) async fn flag_stranded(host: &dyn Host) -> HostResult<()> {
+    for id in store::stranded().await? {
+        let _lock = match host.try_lock(SLUG, &id.to_string()) {
+            Ok(lock) => lock,
+            Err(error) if error.code == "extension.busy" => continue,
+            Err(error) => return Err(error),
+        };
+        if store::stranded().await?.contains(&id) {
+            tracing::warn!(task = id, "Flagging a running task that has no workflow");
+            crate::flag_attention(id, AttentionReason::TurnFailed, Some(STRANDED)).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the task's restricted copy exists, awake and `creating` or `active`, so it holds a Linux task slot.
@@ -1312,10 +1343,14 @@ pub(crate) async fn end(
     let lock = host.try_lock(SLUG, &id.to_string())?;
     end.check(&group(id).await?)?;
     let worker = Arc::clone(&host);
-    host.start_operation(
+    host.start_operation_with_input(
         "tasks.cancel",
+        crate::operation_input(id),
         lock,
-        Box::pin(async move { close(&worker, id, end).await }),
+        Box::pin(async move {
+            close(&worker, id, end).await?;
+            Ok(OperationOutput::default())
+        }),
     )
     .await
 }

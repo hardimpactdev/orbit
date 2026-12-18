@@ -8,6 +8,7 @@
 //! preparation failed), the playbook's fence steps, then `source.removed`.
 
 mod app_dev;
+mod app_prod;
 mod database;
 mod ingress;
 pub(crate) mod nats;
@@ -27,7 +28,6 @@ use crate::{
     AppState,
     api::{ApiError, ApiResult},
     db::{self, Operation},
-    locks::ResourceKind,
 };
 
 pub use orbit_gateway_core::operations::kinds::ROLE_RELOCATE as KIND;
@@ -38,6 +38,7 @@ static PLAYBOOKS: &[&dyn Playbook] = &[
     &websocket::Websocket,
     &ingress::Ingress,
     &app_dev::AppDev,
+    &app_prod::AppProd,
     &database::Database,
     &nats::Nats,
     &Hub,
@@ -236,19 +237,33 @@ pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
     if playbook(role).is_none() || from == op.node {
         return None;
     }
-    let claim = state
-        .locks
-        .try_claim_all(ResourceKind::Node, &[from.to_owned(), op.node.clone()])
-        .ok()?;
-    Some(Resumed::held(
-        claim,
-        Box::pin(job(state.clone(), op.clone())),
-    ))
+    if state.locks.has_node_claim(from) || state.locks.has_node_claim(&op.node) {
+        return None;
+    }
+    let job_fut: super::Job = Box::pin(job(state.clone(), op.clone()));
+    Some(Resumed::from(job_fut))
 }
 
-/// The calling Operation holds the source and target nodes ([`crate::operations::run_held`]).
+/// The calling Operation holds exclusive Hub FIFO ownership of the source and target nodes.
 pub async fn job(state: AppState, op: Operation) -> JobResult {
     let movement = Movement::of(state, &op)?;
+    // A queued relocation defers recording `continued` or marking the target role `pending` until
+    // exclusive Hub FIFO ownership is acquired (both on initial wait and after a Gateway restart). A playbook that
+    // moves the role's one row at the cutover ([`Playbook::moves_row`]) gives the target no `pending` row.
+    if load_step(CUTOVER).await?.is_none() && load_step(ROLLBACK).await?.is_none() {
+        if op.input["continued"] == Value::Bool(true) {
+            record_continued(&op).await.map_err(db_err)?;
+        } else if !movement.playbook.moves_row()
+            && db::get_role(&op.node, movement.playbook.role())
+                .await
+                .map_err(db_err)?
+                .is_none()
+        {
+            db::set_role(&op.node, movement.playbook.role(), "pending", Utc::now())
+                .await
+                .map_err(db_err)?;
+        }
+    }
     let mut result = match load_step(CUTOVER).await? {
         Some(result) => result,
         None => {

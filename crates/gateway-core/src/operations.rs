@@ -497,7 +497,7 @@ async fn record_with_status(
     input: Value,
     status: Status,
 ) -> crate::db::Result<Operation> {
-    let op = Operation {
+    let mut op = Operation {
         id: Uuid::new_v4(),
         node: node.into(),
         kind: kind.into(),
@@ -509,8 +509,124 @@ async fn record_with_status(
         created_at: Utc::now(),
         finished_at: None,
     };
-    db::insert_operation(&op).await?;
+    db::insert_operation_admitted(&mut op).await?;
     Ok(op)
+}
+
+/// The Hub FIFO node ownership `(mode, target_nodes)` of `op`, if any.
+///
+/// Exclusive operations (agent updates, node converge/add/remove, role mutations, pool expansion,
+/// Tool writes) run alone on every target node. Shared operations (ordinary instance lifecycle,
+/// split worker deploys, replicas on both source and destination, instance/database transfers,
+/// database imports and mutations) may run concurrently with other shared readers at the front of
+/// each target node's FIFO queue, but never concurrently with an exclusive operation and never
+/// overtaking a waiting exclusive.
+pub fn node_ownership(op: &Operation) -> Option<(crate::locks::Mode, Vec<String>)> {
+    use crate::locks::Mode;
+
+    let push_opt = |nodes: &mut Vec<String>, value: Option<&str>| {
+        if let Some(name) = value
+            && !name.is_empty()
+            && name != kinds::CONVERGE_MANY
+            && !nodes.iter().any(|existing| existing == name)
+        {
+            nodes.push(name.to_owned());
+        }
+    };
+
+    let (mode, mut nodes) = match op.kind.as_str() {
+        kind::NODE_CONVERGE if op.node == kinds::CONVERGE_MANY => {
+            let mut nodes = Vec::new();
+            for item in op.input["nodes"].as_array().into_iter().flatten() {
+                push_opt(&mut nodes, item.as_str());
+            }
+            (Mode::Exclusive, nodes)
+        }
+        kinds::ROLE_RELOCATE => {
+            let mut nodes = Vec::new();
+            push_opt(&mut nodes, op.input["from"].as_str());
+            push_opt(&mut nodes, Some(op.node.as_str()));
+            (Mode::Exclusive, nodes)
+        }
+        kind::NODE_ADD
+        | kind::NODE_REMOVE
+        | kind::ROLE_ADD
+        | kind::ROLE_REMOVE
+        | kind::NODE_CONVERGE
+        | kind::NODE_POOL_EXPAND
+        | kinds::tools::INSTALL
+        | kinds::tools::UPDATE
+        | kinds::tools::REMOVE
+        | kinds::tools::CONVERGE
+        | kinds::tools::APT_REPOSITORY_ADD
+        | kinds::tools::APT_REPOSITORY_REMOVE => {
+            let mut nodes = Vec::new();
+            push_opt(&mut nodes, Some(op.node.as_str()));
+            (Mode::Exclusive, nodes)
+        }
+        action::INSTANCE_REPLICA => {
+            let mut nodes = Vec::new();
+            if op.input["enabled"] != Value::Bool(false) {
+                push_opt(&mut nodes, op.input["source"].as_str());
+            }
+            push_opt(
+                &mut nodes,
+                op.input["destination"].as_str().or(Some(op.node.as_str())),
+            );
+            (Mode::Shared, nodes)
+        }
+        kinds::INSTANCE_TRANSFER | kinds::databases::SERVER_TRANSFER => {
+            let mut nodes = Vec::new();
+            push_opt(&mut nodes, op.input["source"].as_str());
+            push_opt(&mut nodes, op.input["destination"].as_str());
+            if nodes.is_empty() {
+                push_opt(&mut nodes, Some(op.node.as_str()));
+            }
+            (Mode::Shared, nodes)
+        }
+        kinds::INSTANCE_CLONE => {
+            let mut nodes = Vec::new();
+            push_opt(&mut nodes, Some(op.node.as_str()));
+            push_opt(&mut nodes, op.input["candidate_node"].as_str());
+            push_opt(&mut nodes, op.input["worker_node"].as_str());
+            (Mode::Shared, nodes)
+        }
+        kinds::instances::CREATE
+        | kinds::instances::DEPLOY
+        | kinds::instances::DESTROY
+        | kinds::INSTANCE_ROLLBACK
+        | kinds::ENV_SYNC
+        | kinds::INSTANCE_SETUP
+        | kinds::INSTANCE_SLEEP
+        | kinds::INSTANCE_WAKE
+        | kinds::INSTANCE_ENVIRONMENT
+        | action::INSTANCE_MAILPIT_SETUP
+        | kinds::NODE_SERVICE_ATTACH
+        | kinds::NODE_SERVICE_DETACH
+        | attach::kind::DATABASE_ADD
+        | attach::kind::DATABASE_REMOVE
+        | attach::kind::WEBSOCKET_ADD
+        | attach::kind::WEBSOCKET_REMOVE
+        | kinds::databases::IMPORT
+        | kinds::databases::SERVER_CREATE
+        | kinds::databases::SERVER_DESTROY
+        | kinds::databases::CREATE
+        | kinds::databases::REGISTER
+        | kinds::databases::DESTROY
+        | kinds::databases::USER_CREATE
+        | kinds::databases::WRITE
+        | kinds::databases::TEST_POOL_RELEASE
+        | kinds::databases::TEST_POOL_CLEANUP => {
+            let mut nodes = Vec::new();
+            push_opt(&mut nodes, Some(op.node.as_str()));
+            push_opt(&mut nodes, op.input["worker_node"].as_str());
+            (Mode::Shared, nodes)
+        }
+        _ => return None,
+    };
+    nodes.sort();
+    nodes.dedup();
+    (!nodes.is_empty()).then_some((mode, nodes))
 }
 
 /// The resources a running Operation holds. The input also supplies the keys when durable jobs resume.
@@ -563,22 +679,41 @@ pub fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
     keys
 }
 
-/// Registers what running `op` holds ([`held_keys`]) in the lock map, right away so the next
-/// admission sees them. A rollback of the transaction that records `op` drops them; its end releases them
-/// ([`db::finish_operation`]).
-pub async fn hold(op: &Operation) -> crate::db::Result<()> {
+/// Registers what open `op` holds ([`held_keys`] and [`node_ownership`]) in the lock map at its
+/// persisted acceptance sequence `rowid`, inside the transaction that records `op`. A rollback of
+/// that transaction drops every hold and FIFO entry; its end releases them ([`db::finish_operation`]).
+///
+/// Returns `Ok(true)` when all FIFO node keys are immediately granted (or `op` has none), and
+/// `Ok(false)` when `op` must wait in FIFO order.
+pub(crate) async fn hold_at(op: &Operation, rowid: i64) -> crate::db::Result<bool> {
     if !op.status.is_open() {
-        return Ok(());
+        return Ok(true);
     }
-    let keys = held_keys(&op.kind, &op.input);
-    if keys.is_empty() {
-        return Ok(());
+    let resource_keys = held_keys(&op.kind, &op.input);
+    let node_plan = node_ownership(op);
+    if resource_keys.is_empty() && node_plan.is_none() {
+        return Ok(true);
     }
     // A tool run of the Gateway binary has no state and runs no Operation.
     let Ok(state) = laravel::container::resolve::<AppState>().await else {
-        return Ok(());
+        return Ok(true);
     };
-    state.locks.hold(op.id, &op.kind, &keys);
+    let seq = u64::try_from(rowid).ok();
+    let granted = match node_plan {
+        Some((mode, nodes)) => {
+            let fifo_keys: Vec<crate::locks::Key> = nodes
+                .into_iter()
+                .map(|n| crate::locks::Key::new(crate::locks::ResourceKind::Node, n))
+                .collect();
+            state
+                .locks
+                .enqueue_operation(op.id, &op.kind, seq, mode, &fifo_keys, &resource_keys)
+        }
+        None => {
+            state.locks.hold(op.id, &op.kind, &resource_keys);
+            true
+        }
+    };
     let pending = PendingHold {
         locks: state.locks.clone(),
         id: op.id,
@@ -589,7 +724,8 @@ pub async fn hold(op: &Operation) -> crate::db::Result<()> {
         pending.kept = true;
         std::future::ready(Ok(()))
     })
-    .await
+    .await?;
+    Ok(granted)
 }
 
 /// The holds of an Operation whose record has not committed yet: dropped unkept (the transaction rolled back and
@@ -709,6 +845,20 @@ pub fn run_internal(
     });
 }
 
+/// Safety guard ensuring an Operation's lock map holds and FIFO entries are always released if the
+/// spawned task exits early or panics. On normal completion `finish_operation` releases them in
+/// `after_commit` first, making this drop a no-op.
+struct OperationLockGuard {
+    locks: crate::locks::Locks,
+    id: Uuid,
+}
+
+impl Drop for OperationLockGuard {
+    fn drop(&mut self) {
+        self.locks.release(self.id);
+    }
+}
+
 fn spawn(
     state: &AppState,
     mut op: Operation,
@@ -716,10 +866,29 @@ fn spawn(
     guard: impl Send + 'static,
 ) -> tokio::task::JoinHandle<Operation> {
     let id = op.id;
+    let locks = state.locks.clone();
     let settle_release = state.hooks.settle_release;
     spawn_job(state, id, async move {
         // Dropped when this block ends, after `finish` stored the outcome.
+        let _op_lock = OperationLockGuard {
+            locks: locks.clone(),
+            id,
+        };
         let _guard = guard;
+        if !locks.operation_granted(id) {
+            let waited = cancel::wait(async {
+                locks.acquire_operation(id).await;
+                Ok::<(), JobError>(())
+            })
+            .await;
+            if let Err(cancelled) = waited {
+                if let Err(release) = interrupt::release(&op).await {
+                    tracing::error!(%release, id = %op.id, "release records after queued cancel failed");
+                }
+                finish(&mut op, Err(cancelled), settle_release).await;
+                return op;
+            }
+        }
         if op.status == Status::Queued {
             match db::claim_operation(id).await {
                 Ok(true) => op.status = Status::Running,
@@ -747,8 +916,37 @@ pub fn run_committing<T, Job, Commit>(
     Commit: Future<Output = db::Result<Value>> + Send + 'static,
 {
     let job = job(state.clone());
+    let locks = state.locks.clone();
     let settle_release = state.hooks.settle_release;
     drop(spawn_job(state, op.id, async move {
+        let _op_lock = OperationLockGuard {
+            locks: locks.clone(),
+            id: op.id,
+        };
+        if !locks.operation_granted(op.id) {
+            let waited = cancel::wait(async {
+                locks.acquire_operation(op.id).await;
+                Ok::<(), JobError>(())
+            })
+            .await;
+            if let Err(cancelled) = waited {
+                if let Err(release) = interrupt::release(&op).await {
+                    tracing::error!(%release, id = %op.id, "release records after queued cancel failed");
+                }
+                finish(&mut op, Err(cancelled), settle_release).await;
+                return;
+            }
+        }
+        if op.status == Status::Queued {
+            match db::claim_operation(op.id).await {
+                Ok(true) => op.status = Status::Running,
+                Ok(false) => return,
+                Err(err) => {
+                    finish(&mut op, Err(db_err(err).into()), settle_release).await;
+                    return;
+                }
+            }
+        }
         let error = match job.await {
             Ok(candidate) => {
                 let result = db::transaction(async |_| {
@@ -874,30 +1072,52 @@ pub const DURABLE: [&str; 12] = [
 ];
 
 /// After a Gateway restart: every running durable Operation runs again and waits for the orders it already sent;
-/// every other one ends `failed` with [`interrupt::ERROR`], and its records take the state its failure path leaves
-/// ([`interrupt::release`]), so its caller runs it again.
+/// every other one ends `failed` with [`interrupt::error`], and its records take the state its failure path leaves
+/// ([`interrupt::release`]), so its caller runs it again, or, for a task's Operation, checks the task the tasks
+/// extension reconciles.
 pub async fn resume(
     state: &AppState,
     resumable: fn(&AppState, &Operation) -> Option<Resumed>,
 ) -> crate::db::Result<()> {
     interrupt::release_restored().await?;
     db::conn::release_orphaned_node_ports().await?;
-    let running = db::running_operations().await?;
-    // Every running Operation holds its resources again before any job starts; one that cannot resume releases them
-    // when it is marked failed.
-    for op in &running {
-        state
-            .locks
-            .hold(op.id, &op.kind, &held_keys(&op.kind, &op.input));
+    let running = db::open_operations_ordered().await?;
+    // Every open Operation restores its per-resource holds and persisted FIFO node order
+    // (`rowid ASC`) before any job starts; one that cannot resume releases them when marked failed.
+    for (rowid, op) in &running {
+        let resource_keys = held_keys(&op.kind, &op.input);
+        if let Some((mode, nodes)) = node_ownership(op) {
+            let fifo_keys: Vec<crate::locks::Key> = nodes
+                .into_iter()
+                .map(|n| crate::locks::Key::new(crate::locks::ResourceKind::Node, n))
+                .collect();
+            let _ = state.locks.enqueue_operation(
+                op.id,
+                &op.kind,
+                u64::try_from(*rowid).ok(),
+                mode,
+                &fifo_keys,
+                &resource_keys,
+            );
+        } else if !resource_keys.is_empty() {
+            state.locks.hold(op.id, &op.kind, &resource_keys);
+        }
     }
-    for mut op in running {
+    for (_, mut op) in running {
         // A default's manual deploy queued behind copies stays queued: the copies resumed above hold the seed again,
         // and the default's automatic deployment worker claims it once the last one ends.
         if kinds::instances::waits_for_seed(&op) {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation stays queued behind copies");
             continue;
         }
-        let job = if DURABLE.contains(&op.kind.as_str()) {
+        // Only a queued, never-dispatched agent `tool.update` carrying persisted non-secret
+        // `deferred_update` resumes in its original FIFO place; a `running` `tool.update` may
+        // already have sent an order and never blindly replays.
+        let resumable_queued_agent_update = op.kind == kinds::tools::UPDATE
+            && op.status == Status::Queued
+            && op.input["manager"].as_str() == Some(db::tools::AGENT_MANAGER)
+            && op.input.get("deferred_update").is_some();
+        let job = if DURABLE.contains(&op.kind.as_str()) || resumable_queued_agent_update {
             resumable(state, &op)
         } else {
             None
@@ -908,7 +1128,7 @@ pub async fn resume(
         } else {
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation interrupted by the restart");
             op.status = Status::Failed;
-            op.error = Some(interrupt::ERROR.into());
+            op.error = Some(interrupt::error(&op));
             op.error_code = Some(interrupt::CODE.into());
             op.finished_at = Some(Utc::now());
             // Keep the Operation eligible for recovery until its records are out of their in-progress states.
@@ -1734,10 +1954,12 @@ mod run_held_tests {
             .await
             .unwrap();
         let op = record("n1", kind::NODE_CONVERGE, json!({})).await.unwrap();
-        fn resumable(state: &AppState, _: &Operation) -> Option<Resumed> {
+        s.locks.release(op.id);
+        fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
+            assert!(state.locks.has_queued_operation(op.id));
             let claim = state
                 .locks
-                .try_claim_all(crate::locks::ResourceKind::Node, &["n1".to_owned()])
+                .try_claim([Key::new(ResourceKind::Extension("resume-guard"), "n1")])
                 .ok()?;
             Some(Resumed::held(
                 claim,
@@ -1748,7 +1970,10 @@ mod run_held_tests {
         let next = s
             .locks
             .claim(
-                [Key::new(ResourceKind::Node, "n1")],
+                [
+                    Key::new(ResourceKind::Node, "n1"),
+                    Key::new(ResourceKind::Extension("resume-guard"), "n1"),
+                ],
                 Some(Duration::from_secs(10)),
             )
             .await

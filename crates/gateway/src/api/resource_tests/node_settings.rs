@@ -1156,7 +1156,7 @@ async fn hub_gateway_relocate_is_refused_with_or_without_force_before_any_operat
         assert_eq!(
             reply["error"]["details"]["role"],
             json!([
-                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database, nats."
+                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, app-prod, database, nats."
             ]),
             "{body}"
         );

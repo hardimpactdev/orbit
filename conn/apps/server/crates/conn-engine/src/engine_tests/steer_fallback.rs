@@ -2755,3 +2755,111 @@ async fn unread_steer_is_requeued_when_turn_completes_without_reading_it() {
     assert_eq!(follow_up["steerFollowUpOfRunId"], "run:t1:1");
     assert_eq!(follow_up["status"], "completed");
 }
+
+/// A steer the provider marked read (`steer.updated` `completed`, not at a prompt start)
+/// before the turn ended normally is not queued again: no follow-up run takes its message,
+/// and its turn item keeps its run and position (live report, Antigravity run 591).
+#[tokio::test(flavor = "current_thread")]
+async fn steer_read_before_turn_completes_is_not_requeued_as_a_duplicate_run() {
+    let db = TempDb::new("read-steer-not-requeued-on-complete");
+    let (engine, _) = open_with(&db, FakeProvider::new("claudeAgent"));
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    dispatch(&engine, message("t1", "c2", "hang")).await;
+    until_provider_turn(&mut thread).await;
+
+    engine
+        .inner()
+        .write(|tx| {
+            let now = tx.now().to_owned();
+            tx.append(
+                crate::store::Draft::new(
+                    "t1",
+                    "message.updated",
+                    json!({
+                        "id": "m-read",
+                        "threadId": "t1",
+                        "runId": "run:t1:1",
+                        "nodeId": "node:t1:1",
+                        "createdBy": "user",
+                        "creationSource": "user",
+                        "role": "user",
+                        "text": "read follow-up",
+                        "attachments": [],
+                        "streaming": false,
+                        "createdAt": now,
+                        "updatedAt": now,
+                    }),
+                )
+                .run(Some("run:t1:1")),
+            )?;
+            tx.append(
+                crate::store::Draft::new(
+                    "t1",
+                    "turn-item.updated",
+                    json!({
+                        "id": "turn-item:m-read",
+                        "threadId": "t1",
+                        "runId": "run:t1:1",
+                        "nodeId": "node:t1:1",
+                        "providerThreadId": "pt:t1:1",
+                        "providerTurnId": null,
+                        "nativeItemRef": null,
+                        "parentItemId": null,
+                        "ordinal": 2,
+                        "status": "pending",
+                        "title": null,
+                        "startedAt": now,
+                        "completedAt": null,
+                        "updatedAt": now,
+                        "type": "user_message",
+                        "messageId": "m-read",
+                        "inputIntent": "steer",
+                        "text": "read follow-up",
+                        "attachments": [],
+                    }),
+                )
+                .run(Some("run:t1:1")),
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let read_steer = |p: &Value| {
+        p["turnItems"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == "turn-item:m-read")
+            .cloned()
+            .expect("read steer turn item")
+    };
+    let seeded = read_steer(&projection(&engine, "t1").await);
+    engine
+        .inner()
+        .steer_updated_for_test("t1", "m-read".to_owned(), "completed", false)
+        .await;
+    engine
+        .inner()
+        .end_run_for_test("t1", "run:t1:1", "completed")
+        .await;
+    until_run_ends(&mut thread).await;
+
+    let p = projection(&engine, "t1").await;
+    let runs: Vec<_> = p["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(runs, ["run:t1:1"]);
+    let item = read_steer(&p);
+    assert_eq!(item["status"], "completed");
+    assert_eq!(item["runId"], "run:t1:1");
+    assert_eq!(item["ordinal"], seeded["ordinal"]);
+}

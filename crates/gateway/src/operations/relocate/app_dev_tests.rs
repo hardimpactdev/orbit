@@ -322,6 +322,7 @@ async fn a_failed_instance_stops_the_move_and_a_continuation_finishes_it(app: Ap
         .statement()
         .await
         .unwrap();
+    s.locks.release(running.id);
 
     // A continuation does not retake the role: it moves what is left and retires the source.
     let (status, reply) = relocate(&s).await;

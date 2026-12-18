@@ -98,7 +98,9 @@ pub(crate) struct ThreadDetailsState {
 
 /// Where a child agent is in its run.
 pub(crate) use conn_state::thread_details::ThreadAgentState as AgentState;
-/// Working directory the card's git rows use: the worktree, else the project root.
+use conn_state::thread_details::ThreadFolder;
+/// Working directory the card's git rows use: the bound folder, else the worktree, else the
+/// project root; `None` for an invalid folder binding.
 pub(crate) use conn_state::thread_details::{ThreadRecord, thread_cwd};
 
 /// One child of the thread (`conn_state::thread_details::ThreadAgent`), its model named from
@@ -564,20 +566,29 @@ fn render_workspace_section(
     let mut rows = div().flex().flex_col();
 
     // Environment / host + workspace row (`RunContextSelector`, locked for server threads).
+    // The bound folder, else the worktree or project root. An invalid binding has no path:
+    // nothing falls back to the worktree or project root, and there is nothing to copy.
+    let folder = thread.folder();
     let path = thread_cwd(props.shell, thread).unwrap_or_default();
-    let has_worktree = thread.worktree_path().is_some();
+    let has_worktree = !folder.is_bound() && thread.worktree_path().is_some();
     let workspace_icon = if has_worktree {
         "superhero/folder-git.svg"
     } else {
         "superhero/folder.svg"
     };
-    let has_workspace = !path.is_empty();
+    // Files does not serve a bound thread's folder on the Mac yet (2G-7): no "Open in Files" row
+    // for a bound thread, so Files never stands in with the project root.
+    let has_workspace = !path.is_empty() && !folder.is_bound();
     let project = props
         .shell
         .project_for_thread(thread.id(), thread.project_id());
     let copy_path = path.clone();
+    let empty_path = match folder {
+        ThreadFolder::InvalidBinding => "Folder binding is not valid",
+        _ => "No workspace path",
+    };
     let workspace_label = if path.is_empty() {
-        "No workspace path".to_owned()
+        empty_path.to_owned()
     } else {
         format!("Workspace {path}")
     };
@@ -592,6 +603,9 @@ fn render_workspace_section(
                 MouseButton::Right,
                 cx.listener(move |app, event: &gpui_kit::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    if copy_path.is_empty() {
+                        return;
+                    }
                     app.open_details_copy_menu(
                         DetailsCopyTarget::Path(copy_path.clone()),
                         event.position,
@@ -601,7 +615,7 @@ fn render_workspace_section(
             )
             .conn_tooltip(
                 if path.is_empty() {
-                    "No workspace path".to_owned()
+                    empty_path.to_owned()
                 } else {
                     path
                 },

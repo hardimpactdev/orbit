@@ -912,6 +912,9 @@ fn wake_container_with_ready(
                 if wake.visitors == Visitors::Release {
                     swap(&ctx.roles, instance_id, false)?;
                 }
+                refresh_resumed(how, instance_id, || {
+                    super::rebind::refresh_running_runtime_env(ctx, &project, &name)
+                });
                 if how == "resumed"
                     && let Err(error) = super::rebind::sync_running_model_env(ctx, &project, &name)
                 {
@@ -941,6 +944,19 @@ fn wake_container_with_ready(
         tracing::warn!(instance_id, %error, "converge GitHub credentials after wake");
     }
     result
+}
+
+/// Refreshes the runtime environment of a container the wake resumed from Frozen: `node.converge` skips a frozen
+/// container, so a task instance parked through a converge would otherwise keep the files it froze with (without
+/// `ORBIT_TEST_NATS_SERVER`, say). A booted container got this node's files from [`super::rebind::rewrite`] before its
+/// boot. Best effort, as the converge's own pass: the next converge writes them into the running container.
+fn refresh_resumed(how: &str, instance_id: u64, refresh: impl FnOnce() -> Result<bool, String>) {
+    if how != "resumed" {
+        return;
+    }
+    if let Err(error) = refresh() {
+        tracing::warn!(instance_id, %error, "refresh the runtime environment after wake failed");
+    }
 }
 
 fn wake_env(current: Option<&DevEnv>, staged: Option<DevEnv>) -> Option<DevEnv> {
@@ -1314,7 +1330,7 @@ fn checked_id(id: u64) -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
 
@@ -1485,6 +1501,26 @@ mod tests {
                 .map(|url| url.application.as_str()),
             Some("/srv/workspace")
         );
+    }
+
+    /// Only a resumed container's runtime environment is refreshed after the wake (a booted one was rewritten before its
+    /// boot), and a failed refresh does not fail the wake.
+    #[test]
+    fn a_resumed_container_refreshes_its_runtime_environment_and_a_booted_one_does_not() {
+        let refreshed = Cell::new(0);
+        let refresh = |result: Result<bool, String>| {
+            let refreshed = &refreshed;
+            move || {
+                refreshed.set(refreshed.get() + 1);
+                result
+            }
+        };
+        refresh_resumed("resumed", 7, refresh(Ok(true)));
+        assert_eq!(refreshed.get(), 1);
+        refresh_resumed("resumed", 7, refresh(Err("incus.unreachable".into())));
+        assert_eq!(refreshed.get(), 2);
+        refresh_resumed("booted", 7, refresh(Ok(true)));
+        assert_eq!(refreshed.get(), 2);
     }
 
     #[test]

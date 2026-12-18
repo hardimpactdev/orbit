@@ -80,6 +80,9 @@ struct Segment {
 #[derive(Clone, Debug)]
 struct PendingPromptSteer {
     message_id: String,
+    /// The steer `session/prompt` agy took (echo, execution evidence or its reply). A turn
+    /// that completes normally has read it, unless that prompt then ended without `end_turn`.
+    accepted: Option<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -1049,6 +1052,7 @@ impl<E: Env> Mapper<E> {
                 if let Some(turn) = self.turn.as_mut() {
                     turn.pending_prompt_steers.push(PendingPromptSteer {
                         message_id: message_id.to_owned(),
+                        accepted: None,
                     });
                 }
                 self.emit_steer_updated(message_id, "pending", false, &mut out);
@@ -1056,6 +1060,52 @@ impl<E: Env> Mapper<E> {
             crate::antigravity::SteerQueuedAction::None => {}
         }
         out
+    }
+
+    /// Called when agy accepted a steer's `session/prompt`. The steer stays deferred for
+    /// display, but a turn that completes normally now marks it read (see
+    /// [`Self::complete_accepted_steers`]).
+    pub(crate) fn mark_steer_accepted(&mut self, message_id: &str, request: i64) {
+        if let Some(steer) = self.turn.as_mut().and_then(|turn| {
+            turn.pending_prompt_steers
+                .iter_mut()
+                .find(|s| s.message_id == message_id)
+        }) {
+            steer.accepted = Some(request);
+        }
+    }
+
+    /// A steer prompt that ended without `end_turn` (cancelled, refused, failed, cut off) did
+    /// not prove the steer read. It leaves the deferred steers, so neither a reply boundary nor
+    /// the turn's completion marks it read: it stays `pending`, and the engine queues it after
+    /// the run.
+    pub(crate) fn steer_prompt_unfinished(&mut self, request: i64) {
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        let before = turn.pending_prompt_steers.len();
+        turn.pending_prompt_steers
+            .retain(|steer| steer.accepted != Some(request));
+        if turn.pending_prompt_steers.is_empty() && before > 0 {
+            turn.completed_pre_steer_reply = None;
+        }
+    }
+
+    /// A turn that completes normally answered every steer agy accepted, even when no reply
+    /// boundary released it for display. Leaving it `pending` would make the engine queue it
+    /// again as a duplicate run. Steers agy never accepted stay `pending`, so the engine still
+    /// queues them after the run.
+    fn complete_accepted_steers(&mut self, out: &mut Vec<Out>) {
+        let Some(turn) = self.turn.as_mut() else {
+            return;
+        };
+        let (accepted, unread): (Vec<_>, Vec<_>) = std::mem::take(&mut turn.pending_prompt_steers)
+            .into_iter()
+            .partition(|s| s.accepted.is_some());
+        turn.pending_prompt_steers = unread;
+        for steer in accepted {
+            self.emit_steer_updated(&steer.message_id, "completed", false, out);
+        }
     }
 
     /// Called when agy refused or failed a steer that `steer_turn` already returned `Ok` for:
@@ -2612,6 +2662,7 @@ impl<E: Env> Mapper<E> {
         let settled = if interrupted { "interrupted" } else { status };
         if settled == "completed" {
             self.terminalize_open_tools("completed", &mut out);
+            self.complete_accepted_steers(&mut out);
         } else if settled == "interrupted" || settled == "cancelled" {
             // Nothing owns a cancelled turn's open tools afterwards, not even the agent's exit.
             self.terminalize_open_tools("interrupted", &mut out);
@@ -4011,6 +4062,128 @@ mod tests {
             };
             assert!(released_fails(&outs), "close: {close}");
         }
+    }
+
+    /// An Antigravity mapper inside turn `r1` of thread `t1`.
+    fn antigravity_turn() -> Mapper<FixedEnv> {
+        let mut mapper = Mapper::new(
+            FixedEnv::default(),
+            &crate::antigravity::ANTIGRAVITY,
+            "antigravity",
+            "s",
+        );
+        mapper.set_root_session("sess-1");
+        let thread = mapper.make_provider_thread("t1", "sess-1");
+        let input = TurnInput {
+            native_thread_has_turns: None,
+            restart_continuation_of_run_id: None,
+            app_context: vec![],
+            app_thread: conn_contract::from_json(json!({
+                "createdBy": "user", "creationSource": "web", "id": "t1", "projectId": "p1",
+                "title": "T", "providerInstanceId": "antigravity",
+                "modelSelection": {"instanceId": "antigravity", "model": "gemini-3"},
+                "runtimeMode": "full-access", "interactionMode": "default", "branch": null,
+                "worktreePath": null, "activeProviderThreadId": null,
+                "lineage": {"parentThreadId": null, "relationshipToParent": null, "rootThreadId": "t1"},
+                "forkedFrom": null, "createdAt": "x", "updatedAt": "x", "archivedAt": null,
+            }))
+            .unwrap(),
+            thread_id: "t1".into(),
+            run_id: "r1".into(),
+            run_ordinal: 1,
+            provider_turn_ordinal: 1,
+            attempt_id: "a1".into(),
+            root_node_id: "n1".into(),
+            provider_thread: conn_contract::from_json(thread).unwrap(),
+            message: conn_provider::TurnMessage::user("m1".into(), "start".into(), vec![]),
+            model_selection: conn_contract::from_json(
+                json!({"instanceId": "antigravity", "model": "gemini-3"}),
+            )
+            .unwrap(),
+            runtime_policy: conn_contract::from_json(
+                json!({"runtimeMode": "full-access", "interactionMode": "default", "cwd": "/w"}),
+            )
+            .unwrap(),
+        };
+        let _ = mapper.begin_turn(&input, "sess-1", "start");
+        mapper
+    }
+
+    fn events_of(outs: &[Out]) -> Vec<Value> {
+        outs.iter()
+            .filter_map(|o| match o {
+                Out::Event(e) => Some(serde_json::to_value(e).unwrap()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A deferred steer that agy accepted was read by the turn, even when no reply boundary
+    /// released it: a normal completion marks it `completed` before `turn.terminal`, so the
+    /// engine does not queue it again as a duplicate run. A steer agy never accepted stays
+    /// `pending`, so the engine still queues it after the run.
+    #[test]
+    fn a_completed_turn_marks_only_accepted_deferred_steers_read() {
+        let mut mapper = antigravity_turn();
+        let _ = mapper.session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "First answer"}
+            }
+        }));
+        for id in ["accepted", "unread"] {
+            let events = events_of(&mapper.on_steer_dispatched(id));
+            assert!(
+                events.iter().any(|e| e["type"] == "steer.updated"
+                    && e["messageId"] == id
+                    && e["status"] == "pending"),
+                "{id} must be deferred: {events:?}"
+            );
+        }
+        mapper.mark_steer_accepted("accepted", 2);
+        mapper.mark_steer_accepted("not-a-deferred-steer", 3);
+
+        let events = events_of(&mapper.finalize("completed", None));
+        let steers: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "steer.updated" || e["type"] == "steer.declined")
+            .collect();
+        assert_eq!(
+            steers,
+            [&json!({
+                "type": "steer.updated",
+                "threadId": "t1",
+                "runId": "r1",
+                "messageId": "accepted",
+                "status": "completed",
+            })]
+        );
+        let steer_at = events.iter().position(|e| e["type"] == "steer.updated");
+        let terminal_at = events.iter().position(|e| e["type"] == "turn.terminal");
+        assert!(steer_at < terminal_at, "{events:?}");
+    }
+
+    /// An interrupted turn leaves accepted steers to the engine, which cancels them.
+    #[test]
+    fn an_interrupted_turn_does_not_mark_accepted_steers_read() {
+        let mut mapper = antigravity_turn();
+        let _ = mapper.session_update(&json!({
+            "sessionId": "sess-1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": "First answer"}
+            }
+        }));
+        let _ = mapper.on_steer_dispatched("accepted");
+        mapper.mark_steer_accepted("accepted", 2);
+        let events = events_of(&mapper.finalize("interrupted", None));
+        assert!(
+            !events
+                .iter()
+                .any(|e| e["type"] == "steer.updated" && e["status"] == "completed"),
+            "{events:?}"
+        );
     }
 
     #[test]

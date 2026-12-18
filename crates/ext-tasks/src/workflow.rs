@@ -998,6 +998,48 @@ fn interactive_followup_prompt(caller_prompt: &str) -> String {
     )
 }
 
+/// The workflow of a task's first implementer turn, pending with a new request ID. It reads only the Gateway's
+/// records, so it runs in the caller's transaction.
+async fn first_turn(task: i64) -> HostResult<Workflow> {
+    let group = tasks::find(task).await?;
+    let mut settings = tasks_store::orchestration(group.project_id).await?;
+    if group.mode.is_interactive() {
+        settings.implementer_agent = AgentScope::PerTaskGroup;
+        let mut workflow = queue(
+            &group,
+            &group,
+            settings,
+            Role::Implementer,
+            None,
+            INTERACTIVE_START_INSTRUCTION,
+        )
+        .await?;
+        workflow.interactive = Some(InteractiveWorkflow::default());
+        return Ok(workflow);
+    }
+    let subtask = next_subtask(task).await?;
+    let work = subtask.as_ref().unwrap_or(&group);
+    queue(
+        &group,
+        work,
+        settings,
+        Role::Implementer,
+        None,
+        "Implement the requested work.",
+    )
+    .await
+}
+
+/// Saves a newly bound task's first implementer turn, pending, in the caller's transaction: the transaction that binds
+/// the task's Instance. A restart after it commits resends the turn with its saved request ID ([`reconcile`]), so no
+/// running task is left with an Instance and no workflow. A task that already has a workflow keeps it.
+pub(crate) async fn queue_first_turn(task: i64) -> HostResult<()> {
+    if store::workflow(task).await?.is_none() {
+        store::save(task, &first_turn(task).await?).await?;
+    }
+    Ok(())
+}
+
 async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
     // Evidence goes only to a review a blocked review still holds, never dropped on one already released.
     if evidence.is_some()
@@ -1009,35 +1051,7 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
     }
     match store::workflow(task).await? {
         None => {
-            let group = tasks::find(task).await?;
-            let mut settings = tasks_store::orchestration(group.project_id).await?;
-            let workflow = if group.mode.is_interactive() {
-                settings.implementer_agent = AgentScope::PerTaskGroup;
-                let mut workflow = queue(
-                    &group,
-                    &group,
-                    settings,
-                    Role::Implementer,
-                    None,
-                    INTERACTIVE_START_INSTRUCTION,
-                )
-                .await?;
-                workflow.interactive = Some(InteractiveWorkflow::default());
-                workflow
-            } else {
-                let subtask = next_subtask(task).await?;
-                let work = subtask.as_ref().unwrap_or(&group);
-                queue(
-                    &group,
-                    work,
-                    settings,
-                    Role::Implementer,
-                    None,
-                    "Implement the requested work.",
-                )
-                .await?
-            };
-            store::save(task, &workflow).await?;
+            store::save(task, &first_turn(task).await?).await?;
             Ok(true)
         }
         Some(mut workflow) => {
@@ -1446,7 +1460,6 @@ pub(crate) struct ConflictView {
     pub unacknowledged: Option<Uuid>,
     /// A publication of the approval is running or was asked for.
     pub publishing: bool,
-    pub interactive: bool,
 }
 
 pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>> {
@@ -1472,7 +1485,6 @@ pub(crate) async fn conflict_view(task: i64) -> HostResult<Option<ConflictView>>
         },
         unacknowledged,
         publishing: workflow.publish_operation.is_some(),
-        interactive: workflow.interactive.is_some(),
         round: workflow.merge_round,
     }))
 }
@@ -1487,34 +1499,69 @@ pub(crate) async fn repair_allows_merge(task: i64, commit: &Commit) -> HostResul
     }))
 }
 
+/// Whether `task` is an interactive task its own turns still edit, before `task:finish` hands its candidate to delivery.
+/// Nothing automatic touches it then. After `task:finish` it is delivered exactly as an automated task. A
+/// `mode: interactive` task whose workflow holds no finished interactive state counts as still editing.
+pub(crate) async fn interactive_editing(task: &Row) -> HostResult<bool> {
+    let workflow = store::workflow(task.id).await?;
+    Ok(editing(task, workflow.as_ref()))
+}
+
+fn editing(task: &Row, workflow: Option<&Workflow>) -> bool {
+    match workflow.and_then(|workflow| workflow.interactive.as_ref()) {
+        Some(state) => state.finished_commit.is_none(),
+        None => task.mode.is_interactive(),
+    }
+}
+
+/// The checks [`record_feedback`] makes before it changes anything: the task and its workflow when the feedback can
+/// act, else the admission to answer. Called with the task lock.
+async fn feedback_admission(
+    task: i64,
+    input: &GitHubFeedback,
+) -> HostResult<Result<(Row, Workflow), FeedbackAdmission>> {
+    let Some(current) = store::workflow(task).await? else {
+        return Ok(Err(FeedbackAdmission::Ignored));
+    };
+    let group = tasks::find(task).await?;
+    if !tasks::status_of(&group)?.active() {
+        return Ok(Err(FeedbackAdmission::Ignored));
+    }
+    let checks = matches!(input.source, FeedbackSource::Checks(_));
+    // Red CI fixes only a task that only waits on its pull request, without an operator hold. An interactive task
+    // takes it once `task:finish` handed its candidate to delivery, never while it is still edited.
+    if checks
+        && (group.attention.is_some()
+            || editing(&group, Some(&current))
+            || tasks::status_of(&group)? != TaskStatus::WaitingForReview)
+    {
+        return Ok(Err(FeedbackAdmission::Ignored));
+    }
+    if let Some(completed) = feedback::completed(task, &input.source).await? {
+        return Ok(Err(if completed {
+            FeedbackAdmission::Ignored
+        } else {
+            FeedbackAdmission::Pending
+        }));
+    }
+    Ok(Ok((group, current)))
+}
+
+/// Whether [`record_feedback`] would act on `input`: record a round, or flag `check_failed` at the red CI limit. Changes
+/// nothing, so a caller can leave GitHub's merge queue alone for feedback the task ignores. Called with the task lock.
+pub(crate) async fn admits_feedback(task: i64, input: &GitHubFeedback) -> HostResult<bool> {
+    Ok(feedback_admission(task, input).await?.is_ok())
+}
+
 pub(crate) async fn record_feedback(
     task: i64,
     input: GitHubFeedback,
 ) -> HostResult<FeedbackAdmission> {
-    let Some(current) = store::workflow(task).await? else {
-        return Ok(FeedbackAdmission::Ignored);
+    let (group, current) = match feedback_admission(task, &input).await? {
+        Ok(admitted) => admitted,
+        Err(admission) => return Ok(admission),
     };
-    let group = tasks::find(task).await?;
-    if !tasks::status_of(&group)?.active() {
-        return Ok(FeedbackAdmission::Ignored);
-    }
     let checks = matches!(input.source, FeedbackSource::Checks(_));
-    // Red CI fixes only an automated task that only waits on its pull request, without an operator hold.
-    if checks
-        && (group.attention.is_some()
-            || group.mode.is_interactive()
-            || current.interactive.is_some()
-            || tasks::status_of(&group)? != TaskStatus::WaitingForReview)
-    {
-        return Ok(FeedbackAdmission::Ignored);
-    }
-    if let Some(completed) = feedback::completed(task, &input.source).await? {
-        return Ok(if completed {
-            FeedbackAdmission::Ignored
-        } else {
-            FeedbackAdmission::Pending
-        });
-    }
     if checks && feedback::red_rounds(task).await? >= u32::from(REVIEW_LIMIT) {
         crate::flag_attention(
             task,
@@ -2805,7 +2852,7 @@ pub(crate) async fn held_approval(task: i64) -> HostResult<Option<HeldApproval>>
         && workflow.publish_operation.is_none()
         && workflow.merge_round.is_none()
         && workflow.feedback_base.is_none()
-        && workflow.interactive.is_none();
+        && !workflow.is_interactive_editing();
     Ok(Some(HeldApproval {
         commit: commit.clone(),
         approval_id: workflow.review_approval_id.clone(),
@@ -2838,6 +2885,10 @@ pub(crate) async fn begin_correction(
     )
     .await?;
     next.correction = Some(round);
+    // A finished interactive task keeps its interactive state through the round, as through every other round.
+    next.interactive = store::workflow(task)
+        .await?
+        .and_then(|workflow| workflow.interactive);
     tasks_store::clear(task, Utc::now()).await?;
     store::save(task, &next).await?;
     changed(task).await
@@ -5366,3 +5417,6 @@ mod finish_recovery_tests;
 
 #[cfg(test)]
 mod context_tests;
+
+#[cfg(test)]
+mod durable_start_tests;

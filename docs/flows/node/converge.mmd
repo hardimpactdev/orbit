@@ -54,10 +54,13 @@ sequenceDiagram
     %% path: target-busy
     GW--xC: Refused<br/>409 operation.target_busy · node.busy · operation.idempotency_conflict
     %%> Result:
-    %%> - another node lifecycle, role or converge Operation holds a target node (`operation.target_busy`), a role was left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`); no node is held
+    %%> - an active synchronous node claim or incompatible node lifecycle, role, or duplicate converge Operation holds a target node (`operation.target_busy`), a role was left `pending` or `removing` with no Operation (`node.busy`), or `Idempotency-Key` belongs to another `node.converge` request (`operation.idempotency_conflict`); no node is held
   else admitted
     %% path: admitted
-    GW-->>C: 202 Accepted<br/>Operation ID · poll_after_seconds
+    GW-->>C: 202 Accepted<br/>Operation ID · running or queued · poll_after_seconds
+    %%> Hub FIFO node ownership:
+    %%> - acquires exclusive ownership of every target node all-or-none in stable acceptance (`rowid`) order
+    %%> - if earlier shared work (such as `instance.deploy`, `instance.create`, `instance.replica`, split attachments, transfers, or database imports) or an independent Tool write holds any target node, admits with `status: queued`, retains its place on every target node so later readers do not overtake it while unrelated nodes proceed, and waits before writing deferred fleet agent pins, planning, or sending orders
     Note over GW: Compare each node's state, record the plan<br/>roles · Tools · host
     %%> What it does:
     %%> - records each node's work as the Operation's `plan` step before it sends anything, and takes each node's order IDs up front; after a Gateway restart the job sends the recorded work under the same IDs, and the agent answers an order it already ran from its journal

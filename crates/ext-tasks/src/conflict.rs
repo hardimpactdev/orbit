@@ -394,7 +394,10 @@ async fn admissible(
     task: &Row,
     number: Option<u64>,
 ) -> HostResult<Result<Plan, LivePullRequest>> {
-    if task.mode.is_interactive() || tasks::status_of(task)? != TaskStatus::WaitingForReview {
+    // An interactive task takes a round only once `task:finish` handed its candidate to delivery.
+    if tasks::status_of(task)? != TaskStatus::WaitingForReview
+        || workflow::interactive_editing(task).await?
+    {
         return Err(unavailable());
     }
     let view = workflow::conflict_view(task.id)
@@ -405,7 +408,7 @@ async fn admissible(
         .await?
         .filter(|pr| pr.commit == approved)
         .ok_or_else(unavailable)?;
-    if number.is_some_and(|number| number != publication.number) || view.interactive {
+    if number.is_some_and(|number| number != publication.number) {
         return Err(unavailable());
     }
     // Only a verified approving receipt makes the published commit the current approval.
@@ -548,8 +551,9 @@ async fn start(
         })
     });
     let worker = Arc::clone(&host);
-    host.start_admitted_operation(
+    host.start_admitted_operation_with_input(
         KIND,
+        crate::operation_input(task),
         lock,
         admit,
         Box::pin(async move {
@@ -593,8 +597,9 @@ async fn replay(host: &dyn Host, record: &Record) -> HostResult<Response> {
 
 /// An Operation that records an outcome decided under the lock.
 async fn settled(host: &dyn Host, lock: HostLock, output: Output) -> HostResult<Response> {
-    host.start_operation_with_output(
+    host.start_operation_with_input(
         KIND,
+        crate::operation_input(output.task_id),
         lock,
         Box::pin(async move { OperationOutput::new(output) }),
     )
@@ -742,8 +747,9 @@ async fn republish(
     let output = Output::new(task.id, record.pull_request, &record.round, "published");
     let worker = Arc::clone(&host);
     let id = task.id;
-    host.start_operation_with_output(
+    host.start_operation_with_input(
         KIND,
+        crate::operation_input(id),
         lock,
         Box::pin(async move {
             // The push is non-forced: it lands only over the pinned head, never over a racing push.

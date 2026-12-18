@@ -48,7 +48,9 @@ pub struct LinkedPlanInput<'a> {
 /// The changes that bring the client's connections in line with the fleet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LinkedPlan {
-    /// Saved servers to connect to with their stored bearer token.
+    /// Saved servers to reconnect. A client opens each only with the held session the Hub
+    /// confirms now ([`crate::fleet::OrbitFleetClient::resolve_environment_connect`]); a stored
+    /// bearer token alone opens nothing.
     pub connect: Vec<String>,
     /// Servers to pair with first (mint a pairing link, then connect). Record each attempt.
     pub pair: Vec<String>,

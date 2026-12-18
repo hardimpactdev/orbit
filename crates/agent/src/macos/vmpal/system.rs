@@ -50,9 +50,13 @@ fn limit(command: &VmpalCommand) -> Duration {
 
 impl SystemHost {
     /// A `0600` host file holding `contents`, owned by the user VMPal runs as, so the user's `vmpal cp` can read it.
-    /// It is deleted when the returned file drops, whatever the copy did.
-    fn stage(&self, contents: &[u8]) -> std::io::Result<tempfile::NamedTempFile> {
+    /// The directory owns the file and removes it on every return path.
+    pub(super) fn stage(
+        &self,
+        contents: &[u8],
+    ) -> std::io::Result<(tempfile::TempDir, std::path::PathBuf)> {
         use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, chown};
 
         // The root daemon's own temp directory is not one the user can enter; `/tmp` is.
         let dir = if self.run_as.is_some() {
@@ -60,29 +64,35 @@ impl SystemHost {
         } else {
             std::env::temp_dir()
         };
-        let mut file = tempfile::Builder::new()
-            .prefix("orbit-model-")
-            .tempfile_in(dir)?;
-        file.write_all(contents)?;
-        file.flush()?;
+        let dir = tempfile::Builder::new()
+            .prefix("orbit-copy-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(dir)?;
+        let file = dir.path().join("payload");
+        std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&file)?
+            .write_all(contents)?;
         if let Some(uid) = self.run_as {
-            std::os::unix::fs::chown(file.path(), Some(uid), None)?;
+            // Keep the directory private to root until all writes and file ownership changes are done.
+            chown(&file, Some(uid), None)?;
+            chown(dir.path(), Some(uid), None)?;
         }
-        Ok(file)
+        Ok((dir, file))
     }
 }
 
 impl Host for SystemHost {
     fn copy_in(&self, name: &str, guest_path: &str, contents: &[u8]) -> Result<CmdOutput, String> {
-        let staged = self
+        let (_dir, staged) = self
             .stage(contents)
             .map_err(|e| format!("cannot stage the file to copy: {e}"))?;
         let host_path = staged
-            .path()
             .to_str()
             .ok_or("the staged file path is not UTF-8")?
             .to_owned();
-        // `staged` drops after the run on every path, which deletes the host file.
         self.run(&VmpalCommand::Copy {
             from: host_path,
             to: format!("{name}:{guest_path}"),
@@ -122,14 +132,13 @@ mod tests {
     #[test]
     fn the_staged_file_is_private_and_gone_once_dropped() {
         let host = SystemHost::new(None);
-        let staged = host.stage(b"token").unwrap();
-        let path = staged.path().to_owned();
+        let (dir, path) = host.stage(b"token").unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"token");
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        drop(staged);
+        drop(dir);
         assert!(!path.exists());
     }
 }

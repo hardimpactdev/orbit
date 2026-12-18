@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
-# The combined repository's Orbit task check (a Project's task_check), for Linux Instance containers:
+# The combined repository's Orbit task check (a Project's task_check), for Linux and macOS task Instances:
 #
 #   cd /srv/workspace && monorepo/task-check.sh                     # base: refs/remotes/origin/main
 #   cd /srv/workspace && TASK_CHECK_BASE=<40-hex commit> monorepo/task-check.sh
 #   cd /srv/workspace && monorepo/task-check.sh --plan              # print the selection only
 #
-# Orbit runs task_check with non-login bash -e in the Instance's application folder (`/srv/workspace/<root>`,
-# a `docs` root override included), with HOME and USER set and no profile loaded. So this script reads no
-# profile: PATH is Orbit's read-only runtime folder, the Instance user's rustup toolchains, the system and
-# Homebrew, in that order. It selects Python 3.11+ explicitly (a Mac's /usr/bin/python3 is older) and puts a
-# private `python3` link to it first on PATH, so every step and nested tool that runs bare python3 uses it. It requires
-# git, cargo, rustup and node, resolves the base with checked assignments, and runs
-# `monorepo/check.py run --strict` on base's merge base..HEAD. The strict run fails a missing tool,
-# an empty selection or a run where no step executed, and reports platform and live steps as
-# inapplicable, never as passed. A task check never replaces CI's hosted Required checks.
+# Orbit runs task_check with bash -e in the Instance's application folder (`/srv/workspace/<root>`, a `docs`
+# root override included). On Linux the launcher starts from a fresh environment (HOME, USER, Conn Server's unit
+# variables and the system PATH) and sources Orbit's runtime profile, which puts Orbit's runtime folders first. On a
+# Mac, `vmpal exec` runs it with the guest account's tool folders and Homebrew ahead of the system. This script reads
+# no profile and keeps that environment: PATH is the launcher's own PATH in its order, so Orbit's managed runtime
+# keeps its precedence, then any of the user's tool folders it lacks (`~/.vite-plus/bin`, `~/.local/bin`, rustup's
+# `~/.cargo/bin`, `~/.bun/bin`), then Orbit's runtime, the system and Homebrew, each folder once and only absolute ones. It selects Python 3.11+ explicitly
+# (a Mac's /usr/bin/python3 is older) and puts a private `python3` link to it first on PATH, so every step and nested
+# tool that runs bare python3 uses it. It requires git, cargo, rustup and node, resolves the base with checked
+# assignments, and runs `monorepo/check.py run --strict` on base's merge base..HEAD. The strict run fails a missing
+# tool, an empty selection or a run where no step executed, and reports platform and live steps as inapplicable,
+# never as passed. A task check never replaces CI's hosted Required checks.
 set -euo pipefail
 
 fail() { printf 'task-check: %s\n' "$*" >&2; exit 1; }
@@ -25,11 +28,30 @@ case "$#:${1:-}" in
   *) printf 'usage: %s [--plan]\n' "$0" >&2; exit 2 ;;
 esac
 
+unset CDPATH
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$root"
 
-[ -n "${HOME:-}" ] || fail "HOME is not set"
-export PATH="/opt/orbit-runtime/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/opt/homebrew/bin"
+case "${HOME:-}" in
+  /*) ;;
+  *) fail "HOME is not an absolute path" ;;
+esac
+# The launcher's PATH first (Orbit's runtime profile, then the system, on Linux; the user's tool folders, Homebrew
+# and the system on a Mac), then the user's tool folders it lacks, then the fallbacks: each folder once, in that order. A relative or empty entry (the current folder) is dropped.
+path=""
+add_path() {
+  case "$1" in
+    /*) case ":$path:" in *":$1:"*) ;; *) path=${path:+$path:}$1 ;; esac ;;
+  esac
+}
+rest=${PATH:-}:
+while [ -n "$rest" ]; do
+  add_path "${rest%%:*}"
+  rest=${rest#*:}
+done
+for dir in "$HOME/.vite-plus/bin" "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.bun/bin"; do add_path "$dir"; done
+for dir in /opt/orbit-runtime/bin /usr/local/bin /usr/bin /bin /opt/homebrew/bin /opt/homebrew/sbin; do add_path "$dir"; done
+export PATH=$path
 
 python=""
 for name in python3.15 python3.14 python3.13 python3.12 python3.11 python3; do
