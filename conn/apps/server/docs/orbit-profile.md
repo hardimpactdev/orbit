@@ -1016,7 +1016,7 @@ C is the container verdict, H the host verdict. "Size if built": S under 300 lin
 | `panels.respond` | yes | U | U |  | agent opens a panel in the client |
 | `peerLinks.answerRequest` | yes | X | N |  | threads on other machines (mini reaches every machine); not served since 2B-7 (2026-12-17) |
 | `peerLinks.link` | yes | X | N |  | threads on other machines (mini reaches every machine); not served since 2B-7 (2026-12-17) |
-| `peerLinks.list` | yes | X | N |  | threads on other machines (mini reaches every machine) |
+| `peerLinks.list` | yes | X | N |  | threads on other machines (mini reaches every machine); not served since 2026-12-18 |
 | `peerLinks.unlink` | yes | X | N |  | threads on other machines (mini reaches every machine); not served since 2B-7 (2026-12-17) |
 | `preview.adjust` | yes | X | N |  | agent browser and preview tabs; container previews go through the app Route |
 | `preview.clearProfile` | yes | X | N |  | agent browser and preview tabs; container previews go through the app Route |
