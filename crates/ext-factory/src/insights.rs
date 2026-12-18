@@ -2,8 +2,18 @@
 //! [`TaskInsights`] summary that Metrics scrapes.
 //!
 //! The report follows the archived Orbit's task insights. A row is one top-level task that ended (completed, failed or
-//! cancelled) or whose pull request merged, at the time it ended, or at its merge while it is still open. A number
-//! with no sample is null, never 0.
+//! cancelled) or whose pull request merged. It counts at its merge when its pull request merged, as the per-Project
+//! summary counts merges, and otherwise when it ended. A number with no sample is null, never 0.
+//!
+//! - Touchless: a merged row whose verified deploy settled (or whose Project deploys nothing it verifies), whose merged
+//!   head Orbit produced, and that no operator verb touched after it was ready ([`OPERATOR_VERBS`], from the
+//!   Activities of `task` targets). Only tasks created since `track_touchless` was recorded count; a merged row still
+//!   waiting for its deploy is not yet judged.
+//! - First pass: a merged row whose first conclusive CI result (`factory_first_ci`) passed, with no feedback fix-up,
+//!   conflict round, failed Project check or outside commit. A row with no CI result recorded is not judged.
+//! - Waste: every known token of a failed or cancelled row that did not merge, and of a merged row the tokens of the
+//!   agents of its feedback fix-up subtasks. A completed row that did not merge wasted nothing.
+//! - Open: the tasks that have not ended, now, apart from the window.
 
 use std::{collections::BTreeMap, ops::Range};
 
@@ -11,7 +21,7 @@ use axum::{
     Json,
     extract::{Query, rejection::QueryRejection},
 };
-use chrono::{DateTime, DurationRound, SecondsFormat, TimeDelta, Utc};
+use chrono::{DateTime, Datelike, DurationRound, SecondsFormat, TimeDelta, Utc};
 use futures::future::BoxFuture;
 use laravel::{container::Inject, db::Connection};
 use orbit_extension::{
@@ -21,8 +31,21 @@ use orbit_extension::{
 use orbit_proto::conn::Usage;
 use serde::{Deserialize, Serialize};
 
-/// The trend covers this many whole UTC weeks, whatever the period.
+/// The trend covers this many whole UTC weeks, Monday to Monday, whatever the period.
 const WEEKS: i32 = 12;
+
+/// The Activities of an operator on a ready task that make it not touchless. Moving a task from the backlog to todo
+/// (`task:update`) and the `task:finish` gate of an interactive task are its intended path, so they do not count.
+const OPERATOR_VERBS: [&str; 8] = [
+    "task:start",
+    "task:wake",
+    "task:turn",
+    "task:resolve-conflicts",
+    "task:complete",
+    "task:request-changes",
+    "task:model-set",
+    "task:cancel",
+];
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 enum Period {
@@ -95,6 +118,42 @@ struct Report {
     breakdowns: Breakdowns,
     /// The per-Project summary of the same window, as Metrics reads it.
     projects: Vec<ProjectTaskInsights>,
+    /// The tasks that have not ended, now.
+    open: OpenSummary,
+    /// The `needs_attention` flags raised in the window, by reason.
+    attention_causes: AttentionCauses,
+}
+
+/// The top-level tasks that have not ended and are out of the backlog, as they are now.
+#[derive(Debug, Default, PartialEq, Serialize)]
+struct OpenSummary {
+    total: u64,
+    by_status: BTreeMap<String, u64>,
+    /// Open tasks that need attention.
+    stuck_count: u64,
+    stuck_by_reason: BTreeMap<String, u64>,
+    /// The nearest-rank median time since each open task was ready (or created, if it never was), by status.
+    median_age_ms_by_status: BTreeMap<String, i64>,
+    /// The open, unmerged task pull request whose recorded red check is the oldest.
+    oldest_red_pr: Option<OldestRedPr>,
+}
+
+#[derive(Debug, PartialEq, Serialize)]
+struct OldestRedPr {
+    task_id: i64,
+    project_id: i64,
+    pull_request: i64,
+    failed_at: String,
+    failed_check: Option<String>,
+    age_ms: i64,
+}
+
+/// `needs_attention` flags of top-level tasks raised in the window: still open, cleared since, and both.
+#[derive(Debug, Default, PartialEq, Serialize)]
+struct AttentionCauses {
+    active: BTreeMap<String, u64>,
+    cleared: BTreeMap<String, u64>,
+    total: BTreeMap<String, u64>,
 }
 
 /// The numbers of the rows of one window. Shares run from 0 to 1, durations are nearest-rank medians in milliseconds.
@@ -108,18 +167,20 @@ struct Summary {
     tokens_per_merged_pr: Option<u64>,
     /// Ready to merged, over merged rows.
     lead_time_ms: Option<i64>,
-    /// Ready to deployed. Orbit records no deploy of a merged task yet, so this stays null.
+    /// Ready to verified deploy, over merged rows with a recorded deploy.
     delivery_time_ms: Option<i64>,
-    /// Merged to deployed. Null for the same reason.
+    /// Merged to verified deploy, over the same rows.
     deploy_wait_ms: Option<i64>,
     /// Pull request first published to merged, over merged rows with a recorded publication time.
     pr_merge_wait_ms: Option<i64>,
-    /// Merged rows that needed no feedback fixup.
+    /// Merged rows that passed their first CI with no rework, of merged rows with a recorded first CI result.
     pr_first_pass: Option<f64>,
-    /// Tokens of rows that did not merge, of every known token.
+    /// Wasted tokens of every known token.
     wasted_share: Option<f64>,
     /// Review verdicts per reviewed subtask.
     review_rounds: Option<f64>,
+    /// Touchless rows of the judged rows of tracked tasks.
+    touchless_share: Option<f64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -162,6 +223,7 @@ struct BreakdownRow {
     lead_time_ms: Option<i64>,
     #[serde(rename = "yield")]
     merged_share: Option<f64>,
+    touchless_share: Option<f64>,
 }
 
 pub(super) async fn show(
@@ -180,10 +242,14 @@ pub(super) async fn show(
         return Err(invalid());
     }
     require_factory(&*host).await?;
+    let deployed_by_release = host.gateway_release_projects().await?;
     let data = report(
         &host.database()?,
+        Scope {
+            project_id: filters.project_id,
+            deployed_by_release: &deployed_by_release,
+        },
         filters.period,
-        filters.project_id,
         Utc::now(),
     )
     .await
@@ -225,18 +291,37 @@ impl TaskInsights for Summarizer {
     }
 }
 
+/// What the report reads: one Project or all, and the Projects a Gateway release deploys.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    project_id: Option<i64>,
+    deployed_by_release: &'a [i64],
+}
+
+/// The Monday 00:00 UTC that starts the week of `time`.
+fn week_start(time: DateTime<Utc>) -> DateTime<Utc> {
+    let day = truncate(time, TimeDelta::days(1));
+    day - TimeDelta::days(i64::from(day.weekday().num_days_from_monday()))
+}
+
 async fn report(
     db: &Connection,
+    scope: Scope<'_>,
     period: Period,
-    project_id: Option<i64>,
     now: DateTime<Utc>,
 ) -> laravel::Result<Report> {
+    let project_id = scope.project_id;
     let window = period.window(now);
     let length = TimeDelta::days(period.days());
     let previous = window.start - length..window.start;
-    let trend_start =
-        truncate(now, TimeDelta::days(1)) + TimeDelta::days(1) - TimeDelta::weeks(WEEKS.into());
-    let rows = rows(db, project_id, trend_start.min(previous.start)..window.end).await?;
+    let trend_start = week_start(now) - TimeDelta::weeks(i64::from(WEEKS - 1));
+    let trend_end = trend_start + TimeDelta::weeks(WEEKS.into());
+    let rows = rows(
+        db,
+        scope,
+        trend_start.min(previous.start)..window.end.max(trend_end),
+    )
+    .await?;
     let within = |range: Range<DateTime<Utc>>| -> Vec<&Row> {
         let range = range.start.timestamp_millis()..range.end.timestamp_millis();
         rows.iter().filter(|row| range.contains(&row.at)).collect()
@@ -291,7 +376,9 @@ async fn report(
         },
         previous: summary(&within(previous)),
         current: summary(&current),
-        projects: summarize(db, project_id, window).await?,
+        projects: summarize(db, project_id, window.clone()).await?,
+        open: open(db, project_id, now).await?,
+        attention_causes: attention_causes(db, project_id, window).await?,
     })
 }
 
@@ -300,9 +387,9 @@ fn rfc3339(time: DateTime<Utc>) -> String {
 }
 
 /// One top-level task, with the facts the report reads from it.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Row {
-    /// When the row counts, in Unix milliseconds: when the task ended, or when its pull request merged while it is open.
+    /// When the row counts, in Unix milliseconds: when its pull request merged, or else when the task ended.
     at: i64,
     completed: bool,
     merged: bool,
@@ -310,87 +397,267 @@ struct Row {
     model: Option<String>,
     /// The tokens of every agent of the task whose usage is known; null when none is.
     tokens: Option<u64>,
-    /// Tokens spent on work that did not merge.
+    /// Known tokens spent on work that did not land: all of a failed or cancelled task that did not merge, and the
+    /// agents of the feedback fix-up subtasks of a merged one.
     wasted: Option<u64>,
     lead: Option<i64>,
     pr_merge_wait: Option<i64>,
-    /// The task has no feedback fixup subtask.
-    first_pass: bool,
+    /// Ready to verified deploy.
+    delivery: Option<i64>,
+    /// Merged to verified deploy.
+    deploy_wait: Option<i64>,
+    /// Whether a merged row passed its first CI with no rework; null when no first CI result is recorded.
+    first_pass: Option<bool>,
     verdicts: u64,
     reviewed_subtasks: u64,
+    /// Whether the row was touchless; null when it is not judged: an untracked task, or a merge waiting for its deploy.
+    touchless: Option<bool>,
+}
+
+/// What became of a merged row's deploy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Deploy {
+    /// A verified release contains the merge.
+    Verified,
+    /// The release with the merge failed or was rolled back.
+    Failed,
+    /// The Project deploys what it verifies, and no release has settled with the merge yet.
+    Pending,
+    /// Nothing verifies a deploy of the merge: no recorded merge commit, or no Gateway release or automatic deploy.
+    Untracked,
+}
+
+impl Deploy {
+    fn parse(word: Option<&str>) -> Self {
+        match word {
+            Some("verified") => Self::Verified,
+            Some("failed") => Self::Failed,
+            Some("pending") => Self::Pending,
+            _ => Self::Untracked,
+        }
+    }
+}
+
+/// How a row's task ended.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// Not yet: its pull request merged while it is still open.
+    #[default]
+    Open,
+    Completed,
+    /// Failed or cancelled.
+    Abandoned,
+}
+
+/// What an operator did to a row's task once it was ready.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Operator {
+    /// The task predates `track_touchless`, so its operator Activities are not known.
+    #[default]
+    Untracked,
+    Untouched,
+    /// An operator verb succeeded on the task after it was ready.
+    Touched,
+}
+
+/// The facts of a row as SQLite read them, before the report judges them.
+#[derive(Debug, Default)]
+struct Facts {
+    at: i64,
+    end: End,
+    ready: Option<i64>,
+    merged: Option<i64>,
+    published: Option<i64>,
+    deployed: Option<i64>,
+    deploy: Option<Deploy>,
+    /// `passed` or `failed`, the first conclusive CI result on the task's pull request.
+    first_ci: Option<String>,
+    /// A feedback fix-up, a conflict round, a failed Project check or an outside commit.
+    reworked: bool,
+    verdicts: u64,
+    reviewed_subtasks: u64,
+    /// The task's agents in order: role, model, Conn usage, and whether it works a feedback fix-up subtask.
+    agents: Vec<(String, String, Option<String>, bool)>,
+    operator: Operator,
+    external_commit: bool,
+}
+
+impl Facts {
+    fn row(self) -> Row {
+        // Each agent's known tokens, and whether it worked a feedback fix-up subtask.
+        let known: Vec<(u64, bool)> = self
+            .agents
+            .iter()
+            .filter_map(|(_, _, usage, fixup)| Some((agent_tokens(usage.as_deref())?, *fixup)))
+            .collect();
+        let tokens = (!known.is_empty()).then(|| known.iter().map(|(tokens, _)| tokens).sum());
+        let merged = self.merged.is_some();
+        let wasted = tokens.map(|tokens| {
+            if merged {
+                known
+                    .iter()
+                    .filter(|(_, fixup)| *fixup)
+                    .map(|(tokens, _)| tokens)
+                    .sum()
+            } else if self.end == End::Abandoned {
+                tokens
+            } else {
+                0
+            }
+        });
+        let first_pass = if !merged {
+            None
+        } else if self.reworked || self.first_ci.as_deref() == Some("failed") {
+            Some(false)
+        } else if self.first_ci.as_deref() == Some("passed") {
+            Some(true)
+        } else {
+            None
+        };
+        let touchless = if self.operator == Operator::Untracked || self.ready.is_none() {
+            None
+        } else if !merged {
+            Some(false)
+        } else {
+            match self.deploy.unwrap_or(Deploy::Untracked) {
+                Deploy::Pending => None,
+                Deploy::Failed => Some(false),
+                Deploy::Verified | Deploy::Untracked => {
+                    Some(self.operator == Operator::Untouched && !self.external_commit)
+                }
+            }
+        };
+        Row {
+            at: self.at,
+            completed: self.end == End::Completed,
+            merged,
+            model: self
+                .agents
+                .iter()
+                .find(|(role, _, _, _)| role == "implementer")
+                .map(|(_, model, _, _)| model.clone()),
+            tokens,
+            wasted,
+            lead: span(self.ready, self.merged),
+            pr_merge_wait: span(self.published, self.merged),
+            delivery: self.merged.and(span(self.ready, self.deployed)),
+            deploy_wait: span(self.merged, self.deployed),
+            first_pass,
+            verdicts: self.verdicts,
+            reviewed_subtasks: self.reviewed_subtasks,
+            touchless,
+        }
+    }
 }
 
 /// The rows that count in the half-open window, in one SQLite read snapshot.
 async fn rows(
     db: &Connection,
-    project_id: Option<i64>,
+    scope: Scope<'_>,
     window: Range<DateTime<Utc>>,
 ) -> laravel::Result<Vec<Row>> {
     let rows = db
         .query(
             "WITH groups AS (
-                SELECT t.id, t.status,
+                SELECT t.id, t.status, t.track_touchless, t.external_commit, t.ready_at,
                        CAST(round(unixepoch(t.ready_at, 'subsec') * 1000) AS INTEGER) AS ready,
                        CAST(round(unixepoch(t.merged_at, 'subsec') * 1000) AS INTEGER) AS merged,
+                       CAST(round(unixepoch(t.deployed_at, 'subsec') * 1000) AS INTEGER) AS deployed,
                        CAST(round(unixepoch(p.published_at, 'subsec') * 1000) AS INTEGER) AS published,
                        CAST(round(unixepoch(
-                           CASE WHEN t.status IN ('completed', 'failed', 'cancelled') AND t.ended_at IS NOT NULL
-                                THEN t.ended_at ELSE t.merged_at END, 'subsec') * 1000) AS INTEGER) AS at
+                           CASE WHEN t.merged_at IS NOT NULL THEN t.merged_at
+                                WHEN t.status IN ('completed', 'failed', 'cancelled') THEN t.ended_at END,
+                           'subsec') * 1000) AS INTEGER) AS at,
+                       CASE WHEN t.merged_at IS NULL THEN NULL
+                            WHEN t.deployed_at IS NOT NULL THEN 'verified'
+                            WHEN t.deploy_outcome IN ('failed', 'rolled_back') THEN 'failed'
+                            WHEN t.merge_commit_sha IS NOT NULL
+                                 AND (t.project_id IN (SELECT value FROM json_each(?4))
+                                      OR EXISTS (SELECT 1 FROM instances i
+                                                 WHERE i.project_id = t.project_id
+                                                   AND (i.kind = 'production' OR i.name = 'default')
+                                                   AND i.auto_deploy = 1 AND i.status = 'active'))
+                            THEN 'pending' ELSE 'untracked' END AS deploy
                 FROM tasks t LEFT JOIN task_publications p ON p.task_id = t.id
                 WHERE t.parent_id IS NULL AND (?1 IS NULL OR t.project_id = ?1)
              )
-             SELECT at, status = 'completed', ready, merged, published,
-                    NOT EXISTS (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id = groups.id),
+             SELECT at, status = 'completed', status IN ('failed', 'cancelled'), ready, merged, published, deployed,
+                    deploy,
+                    (SELECT c.outcome FROM factory_first_ci c WHERE c.task_id = groups.id),
+                    external_commit = 1
+                       OR EXISTS (SELECT 1 FROM task_feedback_fixups f WHERE f.task_id = groups.id)
+                       OR EXISTS (SELECT 1 FROM task_conflict_rounds r WHERE r.task_id = groups.id)
+                       OR EXISTS (SELECT 1 FROM task_checks c
+                                  WHERE c.task_id = groups.id AND c.kind = 'command' AND c.status = 'failed'),
                     (SELECT count(*) FROM task_handoffs h WHERE h.task_id = groups.id AND h.kind = 'review'
                        AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'),
                     (SELECT count(DISTINCT h.work_id) FROM task_handoffs h
                      WHERE h.task_id = groups.id AND h.kind = 'review'
                        AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'),
-                    (SELECT json_group_array(json_array(a.role, a.model, a.usage))
-                     FROM (SELECT role, model, usage FROM task_agents WHERE task_id = groups.id ORDER BY id) a)
+                    (SELECT json_group_array(json_array(a.role, a.model, a.usage, json(CASE WHEN a.fixup THEN 'true' ELSE 'false' END)))
+                     FROM (SELECT role, model, usage,
+                                  scope_id IN (SELECT f.subtask_id FROM task_feedback_fixups f
+                                               WHERE f.task_id = groups.id) AS fixup
+                           FROM task_agents WHERE task_id = groups.id ORDER BY id) a),
+                    track_touchless = 1,
+                    ready_at IS NOT NULL AND EXISTS (
+                        SELECT 1 FROM activities v
+                        WHERE v.target_type = 'task' AND v.target_id = CAST(groups.id AS TEXT)
+                          AND v.command IN (SELECT value FROM json_each(?5))
+                          AND v.method <> 'SYSTEM' AND v.http_status BETWEEN 200 AND 299
+                          AND unixepoch(v.created_at, 'subsec') > unixepoch(groups.ready_at, 'subsec')),
+                    external_commit = 1
              FROM groups
              WHERE at >= ?2 AND at < ?3
              ORDER BY id",
         )
-        .bind(project_id)
+        .bind(scope.project_id)
         .bind(window.start.timestamp_millis())
         .bind(window.end.timestamp_millis())
+        .bind(json(&scope.deployed_by_release)?)
+        .bind(json(&OPERATOR_VERBS)?)
         .select()
         .await?;
     rows.iter()
         .map(|row| {
-            let ready = row.try_get::<Option<i64>>(2)?;
-            let merged_at = row.try_get::<Option<i64>>(3)?;
-            let published = row.try_get::<Option<i64>>(4)?;
-            let agents: Vec<(String, String, Option<String>)> =
-                serde_json::from_str(&row.try_get::<String>(8)?)
+            let agents: Vec<(String, String, Option<String>, bool)> =
+                serde_json::from_str(&row.try_get::<String>(12)?)
                     .map_err(|error| laravel::Error::msg(error.to_string()))?;
-            let known: Vec<u64> = agents
-                .iter()
-                .filter_map(|(_, _, usage)| agent_tokens(usage.as_deref()))
-                .collect();
-            let tokens = (!known.is_empty()).then(|| known.iter().sum());
-            let merged = merged_at.is_some();
-            Ok(Row {
+            Ok(Facts {
                 at: row.try_get(0)?,
-                completed: row.try_get(1)?,
-                merged,
-                model: agents
-                    .iter()
-                    .find(|(role, _, _)| role == "implementer")
-                    .map(|(_, model, _)| model.clone()),
-                tokens,
-                // Tasks keeps one agent per subtask and role and continues it in place, so a merged task has no
-                // replaced agent whose tokens went to waste.
-                wasted: tokens.map(|tokens| if merged { 0 } else { tokens }),
-                lead: span(ready, merged_at),
-                pr_merge_wait: span(published, merged_at),
-                first_pass: row.try_get(5)?,
-                verdicts: row.try_get(6)?,
-                reviewed_subtasks: row.try_get(7)?,
-            })
+                end: if row.try_get(1)? {
+                    End::Completed
+                } else if row.try_get(2)? {
+                    End::Abandoned
+                } else {
+                    End::Open
+                },
+                ready: row.try_get(3)?,
+                merged: row.try_get(4)?,
+                published: row.try_get(5)?,
+                deployed: row.try_get(6)?,
+                deploy: row
+                    .try_get::<Option<String>>(7)?
+                    .map(|word| Deploy::parse(Some(&word))),
+                first_ci: row.try_get(8)?,
+                reworked: row.try_get(9)?,
+                verdicts: row.try_get(10)?,
+                reviewed_subtasks: row.try_get(11)?,
+                agents,
+                operator: match (row.try_get::<bool>(13)?, row.try_get::<bool>(14)?) {
+                    (false, _) => Operator::Untracked,
+                    (true, false) => Operator::Untouched,
+                    (true, true) => Operator::Touched,
+                },
+                external_commit: row.try_get(15)?,
+            }
+            .row())
         })
         .collect()
+}
+
+fn json(value: &impl Serialize) -> laravel::Result<String> {
+    serde_json::to_string(value).map_err(|error| laravel::Error::msg(error.to_string()))
 }
 
 /// An agent's tokens: input with cache reads and writes, output with reasoning, and the usage its provider counted
@@ -431,19 +698,28 @@ fn summary(rows: &[&Row]) -> Summary {
         tokens,
         tokens_per_merged_pr: tokens_per_merged_pr(rows),
         lead_time_ms: median(merged.iter().filter_map(|row| row.lead)),
-        delivery_time_ms: None,
-        deploy_wait_ms: None,
+        delivery_time_ms: median(merged.iter().filter_map(|row| row.delivery)),
+        deploy_wait_ms: median(merged.iter().filter_map(|row| row.deploy_wait)),
         pr_merge_wait_ms: median(merged.iter().filter_map(|row| row.pr_merge_wait)),
         pr_first_pass: share(
-            count(&merged, |row| row.first_pass),
-            count(&merged, |_| true),
+            count(&merged, |row| row.first_pass == Some(true)),
+            count(&merged, |row| row.first_pass.is_some()),
         ),
         wasted_share: share(wasted, tokens.unwrap_or(0)),
         review_rounds: share(
             rows.iter().map(|row| row.verdicts).sum(),
             rows.iter().map(|row| row.reviewed_subtasks).sum(),
         ),
+        touchless_share: touchless_share(rows),
     }
+}
+
+/// Touchless rows of the rows judged; null when none is.
+fn touchless_share(rows: &[&Row]) -> Option<f64> {
+    share(
+        count(rows, |row| row.touchless == Some(true)),
+        count(rows, |row| row.touchless.is_some()),
+    )
 }
 
 /// The known tokens of the rows over their merged rows with known tokens; null without such a row.
@@ -482,6 +758,7 @@ fn by_model(rows: &[&Row]) -> Vec<BreakdownRow> {
                         .filter_map(|row| row.lead),
                 ),
                 merged_share: share(merged, count(&rows, |_| true)),
+                touchless_share: touchless_share(&rows),
             }
         })
         .collect()
@@ -510,18 +787,19 @@ async fn summarize(
     project_id: Option<i64>,
     window: Range<DateTime<Utc>>,
 ) -> laravel::Result<Vec<ProjectTaskInsights>> {
-    // Keep the task outcomes and receipt counts in one SQLite read snapshot.
+    // Keep the task outcomes, receipt counts and attention flags in one SQLite read snapshot. A merge counts at its
+    // `merged_at`, as the report's rows do.
     let rows = db
         .query(
             "WITH outcomes AS (
-                SELECT id, project_id, status, attention_reason,
+                SELECT id, project_id, status,
                        unixepoch(started_at, 'subsec') AS started,
                        unixepoch(ended_at, 'subsec') AS ended,
                        unixepoch(merged_at, 'subsec') AS merged
                 FROM tasks
                 WHERE parent_id IS NULL AND (?1 IS NULL OR project_id = ?1)
              ), in_window AS (
-                SELECT id, project_id, started, attention_reason,
+                SELECT id, project_id, started,
                        CASE WHEN status = 'completed' AND ended >= ?2 / 1000.0 AND ended < ?3 / 1000.0
                             THEN ended END AS completed,
                        CASE WHEN status = 'failed' AND ended >= ?2 / 1000.0 AND ended < ?3 / 1000.0
@@ -531,13 +809,19 @@ async fn summarize(
              )
              SELECT project_id, completed IS NOT NULL, failed IS NOT NULL, merged IS NOT NULL,
                     round(coalesce(merged, completed) - started, 3) AS cycle_seconds,
-                    attention_reason,
+                    NULL,
                     (SELECT count(*) FROM task_handoffs h
                      WHERE h.task_id = in_window.id AND h.kind = 'review'
                        AND coalesce(json_extract(h.receipt, '$.verdict'), '') <> 'blocked'
                        AND unixepoch(h.created_at, 'subsec') < ?3 / 1000.0)
              FROM in_window
-             WHERE completed IS NOT NULL OR failed IS NOT NULL OR merged IS NOT NULL",
+             WHERE completed IS NOT NULL OR failed IS NOT NULL OR merged IS NOT NULL
+             UNION ALL
+             SELECT t.project_id, 0, 0, 0, NULL, e.reason, 0
+             FROM task_attention_events e JOIN tasks t ON t.id = e.task_id
+             WHERE t.parent_id IS NULL AND (?1 IS NULL OR t.project_id = ?1)
+               AND unixepoch(e.flagged_at, 'subsec') >= ?2 / 1000.0
+               AND unixepoch(e.flagged_at, 'subsec') < ?3 / 1000.0",
         )
         .bind(project_id)
         .bind(window.start.timestamp_millis())
@@ -549,13 +833,9 @@ async fn summarize(
         let project = projects.entry(row.try_get(0)?).or_default();
         project.throughput.completed += row.try_get::<u64>(1)?;
         project.throughput.merged += row.try_get::<u64>(3)?;
-        if row.try_get::<bool>(2)? {
-            project.throughput.failed += 1;
-            let cause = row.try_get::<Option<String>>(5)?;
-            *project
-                .failure_causes
-                .entry(cause.unwrap_or_else(|| "unknown".into()))
-                .or_default() += 1;
+        project.throughput.failed += row.try_get::<u64>(2)?;
+        if let Some(reason) = row.try_get::<Option<String>>(5)? {
+            *project.failure_causes.entry(reason).or_default() += 1;
         }
         if let Some(seconds) = row.try_get::<Option<f64>>(4)?
             && seconds >= 0.0
@@ -574,6 +854,111 @@ async fn summarize(
             failure_causes: project.failure_causes,
         })
         .collect())
+}
+
+/// The open top-level tasks out of the backlog, now, and the oldest red check on an open task pull request.
+async fn open(
+    db: &Connection,
+    project_id: Option<i64>,
+    now: DateTime<Utc>,
+) -> laravel::Result<OpenSummary> {
+    let now_ms = now.timestamp_millis();
+    let tasks = db
+        .query(
+            "SELECT status, attention_reason,
+                    CAST(round(unixepoch(coalesce(ready_at, created_at), 'subsec') * 1000) AS INTEGER)
+             FROM tasks
+             WHERE parent_id IS NULL AND ended_at IS NULL AND status <> 'backlog'
+               AND (?1 IS NULL OR project_id = ?1)",
+        )
+        .bind(project_id)
+        .select()
+        .await?;
+    let mut open = OpenSummary::default();
+    let mut ages: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for row in tasks {
+        let status: String = row.try_get(0)?;
+        open.total += 1;
+        *open.by_status.entry(status.clone()).or_default() += 1;
+        if let Some(reason) = row.try_get::<Option<String>>(1)? {
+            open.stuck_count += 1;
+            *open.stuck_by_reason.entry(reason).or_default() += 1;
+        }
+        if let Some(since) = row.try_get::<Option<i64>>(2)? {
+            ages.entry(status)
+                .or_default()
+                .push(now_ms.saturating_sub(since).max(0));
+        }
+    }
+    open.median_age_ms_by_status = ages
+        .into_iter()
+        .filter_map(|(status, ages)| Some((status, median(ages.into_iter())?)))
+        .collect();
+    open.oldest_red_pr = db
+        .query(
+            "SELECT t.id, t.project_id, s.pull_request, s.failed_at, s.failed_check,
+                    CAST(round(unixepoch(s.failed_at, 'subsec') * 1000) AS INTEGER) AS failed
+             FROM tasks t
+             JOIN task_publications p ON p.task_id = t.id
+             JOIN factory_pull_state s ON s.project_id = t.project_id
+                  AND s.pull_request = json_extract(p.pull_request, '$.number')
+             WHERE t.parent_id IS NULL AND t.ended_at IS NULL AND t.merged_at IS NULL
+               AND s.failed_at IS NOT NULL AND (?1 IS NULL OR t.project_id = ?1)
+             ORDER BY failed, t.id
+             LIMIT 1",
+        )
+        .bind(project_id)
+        .select()
+        .await?
+        .first()
+        .map(|row| -> laravel::Result<OldestRedPr> {
+            let failed: Option<i64> = row.try_get(5)?;
+            Ok(OldestRedPr {
+                task_id: row.try_get(0)?,
+                project_id: row.try_get(1)?,
+                pull_request: row.try_get(2)?,
+                failed_at: row.try_get(3)?,
+                failed_check: row.try_get(4)?,
+                age_ms: failed.map_or(0, |failed| now_ms.saturating_sub(failed).max(0)),
+            })
+        })
+        .transpose()?;
+    Ok(open)
+}
+
+/// The `needs_attention` flags of top-level tasks raised in the window, by reason: still open, and cleared since.
+async fn attention_causes(
+    db: &Connection,
+    project_id: Option<i64>,
+    window: Range<DateTime<Utc>>,
+) -> laravel::Result<AttentionCauses> {
+    let rows = db
+        .query(
+            "SELECT e.reason, e.cleared_at IS NULL, count(*)
+             FROM task_attention_events e JOIN tasks t ON t.id = e.task_id
+             WHERE t.parent_id IS NULL AND (?1 IS NULL OR t.project_id = ?1)
+               AND unixepoch(e.flagged_at, 'subsec') >= ?2 / 1000.0
+               AND unixepoch(e.flagged_at, 'subsec') < ?3 / 1000.0
+             GROUP BY 1, 2",
+        )
+        .bind(project_id)
+        .bind(window.start.timestamp_millis())
+        .bind(window.end.timestamp_millis())
+        .select()
+        .await?;
+    let mut causes = AttentionCauses::default();
+    for row in rows {
+        let reason: String = row.try_get(0)?;
+        let count: u64 = row.try_get(2)?;
+        let side = if row.try_get::<bool>(1)? {
+            &mut causes.active
+        } else {
+            &mut causes.cleared
+        };
+        *side.entry(reason.clone()).or_default() += count;
+        *causes.total.entry(reason).or_default() += count;
+    }
+    Ok(causes)
 }
 
 #[derive(Default)]
@@ -643,6 +1028,296 @@ mod tests {
         assert_eq!(
             Period::Month.window(now),
             at("2026-11-13T00:00:00Z")..at("2026-12-13T00:00:00Z")
+        );
+    }
+
+    #[test]
+    fn weeks_start_on_monday_at_midnight_utc() {
+        let at = |text| DateTime::parse_from_rfc3339(text).unwrap().to_utc();
+        // 2026-12-12 is a Saturday, 2026-12-07 its Monday.
+        assert_eq!(
+            week_start(at("2026-12-12T10:42:05Z")),
+            at("2026-12-07T00:00:00Z")
+        );
+        assert_eq!(
+            week_start(at("2026-12-07T00:00:00Z")),
+            at("2026-12-07T00:00:00Z")
+        );
+        assert_eq!(
+            week_start(at("2026-12-13T23:59:59Z")),
+            at("2026-12-07T00:00:00Z")
+        );
+        assert_eq!(
+            week_start(at("2026-12-14T00:00:00Z")),
+            at("2026-12-14T00:00:00Z")
+        );
+    }
+
+    /// The usage of an agent with `tokens` complete tokens.
+    fn usage(tokens: u64) -> String {
+        serde_json::json!({
+            "threadId": "t",
+            "totals": {"inputTokens": tokens, "cachedInputTokens": 0, "cacheCreationTokens": 0,
+                       "outputTokens": 0, "reasoningTokens": 0, "otherInputTokens": 0,
+                       "otherOutputTokens": 0, "turns": 1},
+            "models": [], "turnsWithoutUsage": 0, "costUsd": null, "costSource": "unreported"
+        })
+        .to_string()
+    }
+
+    /// An implementer agent with `tokens` known tokens on the task's own work.
+    fn agent(tokens: u64) -> (String, String, Option<String>, bool) {
+        ("implementer".into(), "m".into(), Some(usage(tokens)), false)
+    }
+
+    /// An implementer agent with `tokens` known tokens on a feedback fix-up subtask.
+    fn fixup_agent(tokens: u64) -> (String, String, Option<String>, bool) {
+        ("implementer".into(), "m".into(), Some(usage(tokens)), true)
+    }
+
+    /// A tracked task, ready at 1000 and merged at 5000 with no deploy to verify.
+    fn merged() -> Facts {
+        Facts {
+            ready: Some(1000),
+            merged: Some(5000),
+            deploy: Some(Deploy::Untracked),
+            operator: Operator::Untouched,
+            agents: vec![agent(100)],
+            ..Facts::default()
+        }
+    }
+
+    #[test]
+    fn delivery_and_deploy_wait_run_to_the_verified_deploy() {
+        let row = Facts {
+            deployed: Some(9000),
+            deploy: Some(Deploy::Verified),
+            ..merged()
+        }
+        .row();
+        assert_eq!(
+            (row.lead, row.delivery, row.deploy_wait),
+            (Some(4000), Some(8000), Some(4000))
+        );
+        let row = merged().row();
+        assert_eq!((row.delivery, row.deploy_wait), (None, None));
+        let summary = summary(&[
+            &Facts {
+                deployed: Some(9000),
+                ..merged()
+            }
+            .row(),
+            &Facts {
+                deployed: Some(7000),
+                ..merged()
+            }
+            .row(),
+            &merged().row(),
+        ]);
+        assert_eq!(
+            (summary.delivery_time_ms, summary.deploy_wait_ms),
+            (Some(6000), Some(2000))
+        );
+    }
+
+    #[test]
+    fn first_pass_needs_a_passed_first_ci_and_no_rework() {
+        let first = |facts: Facts| facts.row().first_pass;
+        let passed = || Facts {
+            first_ci: Some("passed".into()),
+            ..merged()
+        };
+        assert_eq!(first(passed()), Some(true));
+        assert_eq!(
+            first(Facts {
+                first_ci: Some("failed".into()),
+                ..merged()
+            }),
+            Some(false)
+        );
+        // A fix-up, a conflict round, a failed Project check or an outside commit is rework.
+        assert_eq!(
+            first(Facts {
+                reworked: true,
+                ..passed()
+            }),
+            Some(false)
+        );
+        assert_eq!(
+            first(Facts {
+                reworked: true,
+                ..merged()
+            }),
+            Some(false)
+        );
+        // No first CI result: not judged, rather than a first pass.
+        assert_eq!(first(merged()), None);
+        assert_eq!(
+            first(Facts {
+                merged: None,
+                ..passed()
+            }),
+            None
+        );
+        let rows = [
+            passed().row(),
+            merged().row(),
+            Facts {
+                reworked: true,
+                ..merged()
+            }
+            .row(),
+        ];
+        assert_eq!(
+            summary(&rows.iter().collect::<Vec<_>>()).pr_first_pass,
+            Some(0.5)
+        );
+        assert_eq!(summary(&[&merged().row()]).pr_first_pass, None);
+    }
+
+    #[test]
+    fn only_abandoned_work_and_fixup_agents_are_waste() {
+        let wasted = |facts: Facts| facts.row().wasted;
+        let unmerged = || Facts {
+            merged: None,
+            agents: vec![agent(100), agent(50)],
+            ..merged()
+        };
+        // Completed without a pull request: nothing went to waste.
+        assert_eq!(
+            wasted(Facts {
+                end: End::Completed,
+                ..unmerged()
+            }),
+            Some(0)
+        );
+        assert_eq!(
+            wasted(Facts {
+                end: End::Abandoned,
+                ..unmerged()
+            }),
+            Some(150)
+        );
+        // Merged: only the agents of its feedback fix-up subtasks.
+        assert_eq!(
+            wasted(Facts {
+                agents: vec![agent(100), fixup_agent(40)],
+                ..merged()
+            }),
+            Some(40)
+        );
+        assert_eq!(wasted(merged()), Some(0));
+        assert_eq!(
+            wasted(Facts {
+                agents: vec![],
+                ..merged()
+            }),
+            None
+        );
+        let rows = [
+            Facts {
+                agents: vec![agent(100), fixup_agent(40)],
+                ..merged()
+            }
+            .row(),
+            Facts {
+                end: End::Abandoned,
+                ..unmerged()
+            }
+            .row(),
+            Facts {
+                end: End::Completed,
+                ..unmerged()
+            }
+            .row(),
+        ];
+        assert_eq!(
+            summary(&rows.iter().collect::<Vec<_>>()).wasted_share,
+            Some(190.0 / 440.0)
+        );
+    }
+
+    #[test]
+    fn touchless_counts_tracked_untouched_merges_whose_deploy_settled() {
+        let touchless = |facts: Facts| facts.row().touchless;
+        assert_eq!(touchless(merged()), Some(true));
+        assert_eq!(
+            touchless(Facts {
+                deploy: Some(Deploy::Verified),
+                ..merged()
+            }),
+            Some(true)
+        );
+        // Waiting for its deploy: not judged yet. A failed or rolled back deploy is not touchless.
+        assert_eq!(
+            touchless(Facts {
+                deploy: Some(Deploy::Pending),
+                ..merged()
+            }),
+            None
+        );
+        assert_eq!(
+            touchless(Facts {
+                deploy: Some(Deploy::Failed),
+                ..merged()
+            }),
+            Some(false)
+        );
+        assert_eq!(
+            touchless(Facts {
+                operator: Operator::Touched,
+                ..merged()
+            }),
+            Some(false)
+        );
+        assert_eq!(
+            touchless(Facts {
+                external_commit: true,
+                ..merged()
+            }),
+            Some(false)
+        );
+        assert_eq!(
+            touchless(Facts {
+                merged: None,
+                end: End::Abandoned,
+                ..merged()
+            }),
+            Some(false)
+        );
+        // A legacy task, or one never ready, is not judged.
+        assert_eq!(
+            touchless(Facts {
+                operator: Operator::Untracked,
+                ..merged()
+            }),
+            None
+        );
+        assert_eq!(
+            touchless(Facts {
+                ready: None,
+                ..merged()
+            }),
+            None
+        );
+        let legacy = Facts {
+            operator: Operator::Untracked,
+            ..merged()
+        }
+        .row();
+        assert_eq!(summary(&[&legacy]).touchless_share, None);
+        let rows = [
+            merged().row(),
+            Facts {
+                operator: Operator::Touched,
+                ..merged()
+            }
+            .row(),
+            legacy,
+        ];
+        assert_eq!(
+            summary(&rows.iter().collect::<Vec<_>>()).touchless_share,
+            Some(0.5)
         );
     }
 

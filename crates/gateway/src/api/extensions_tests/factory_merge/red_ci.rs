@@ -27,6 +27,22 @@ fn repair_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
     }
 }
 
+/// The first conclusive CI result Factory kept for `task`: its head, outcome and first red check.
+async fn first_ci(task: i64) -> Option<(String, String, Option<String>)> {
+    let row =
+        db::sql("SELECT head_sha, outcome, first_check FROM factory_first_ci WHERE task_id = ?1")
+            .unwrap()
+            .bind(task)
+            .select_one()
+            .await
+            .unwrap()?;
+    Some((
+        row.try_get(0).unwrap(),
+        row.try_get(1).unwrap(),
+        row.try_get(2).unwrap(),
+    ))
+}
+
 /// Waits until every red CI round sent so far has run.
 async fn rounds_settled(app: &Application, tasks: &[i64]) {
     for op in operations("tasks.feedback_dispatch").await {
@@ -127,6 +143,14 @@ async fn a_red_ci_brief_shows_bounded_redacted_log_tails_and_notes_a_log_github_
             "{brief}"
         );
         assert_operations_hold_none_of(&[ACTIONS_TOKEN]).await;
+
+        // The first red result on the head is the task's first CI result, and a later green one never replaces it.
+        let (head, outcome, check) = first_ci(task).await.unwrap();
+        assert_eq!((head.as_str(), outcome.as_str()), (HEAD, "failed"));
+        assert!(check.is_some());
+        github.lock().unwrap().actions = vec![("test", "completed", Some("success"))];
+        tick().await;
+        assert_eq!(first_ci(task).await.unwrap().1, "failed");
     })
     .await;
 }
@@ -759,13 +783,19 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
         deliver_signed(&s, "pull_request", &dequeued).await;
         deliver_signed(&s, "merge_group", &destroyed).await;
         rounds_settled(&app, &[task]).await;
-        // The head is not green yet: its own rerun may still fail, so the group's failure starts nothing.
+        // The head is not green yet: its own rerun may still fail, so the group's failure starts nothing, and the head
+        // has no conclusive CI result.
         assert!(subtasks(&s, task).await.is_empty());
+        assert_eq!(first_ci(task).await, None);
 
         // Once the head settled green, the group's failure starts the head's round.
         github.lock().unwrap().actions.clear();
         tick().await;
         rounds_settled(&app, &[task]).await;
+        assert_eq!(
+            first_ci(task).await,
+            Some((HEAD.to_owned(), "passed".to_owned(), None))
+        );
         let work = subtasks(&s, task).await;
         assert_eq!(work.len(), 1);
         let brief = work[0]["brief"].as_str().unwrap();

@@ -635,7 +635,7 @@ pub struct ProjectListResponse {
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct ProjectTaskInsights {
     pub cycle_time_seconds: ProjectTaskInsightsCycleTimeSeconds,
-    ///Failed tasks by recorded attention reason. Missing reasons count as unknown.
+    ///The needs_attention flags of the Project's top-level tasks raised in the period, by reason, whether still open or cleared since.
     pub failure_causes: ::std::collections::HashMap<::std::string::String, i64>,
     pub project_id: i64,
     ///Review receipts recorded before the end of the period for included tasks and their subtasks, except blocked reviews, which are no verdict.
@@ -914,6 +914,8 @@ impl ::std::convert::TryFrom<::std::string::String> for SourceAccess {
 ///`TaskInsights`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
 pub struct TaskInsights {
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub attention_causes: ::std::option::Option<TaskInsightsAttentionCauses>,
     pub breakdowns: TaskInsightsBreakdowns,
     pub current: TaskInsightsSummary,
     ///Each UTC day of a 7d or 30d period, oldest first. Empty for 24h.
@@ -922,6 +924,8 @@ pub struct TaskInsights {
     pub from: ::std::string::String,
     ///Each UTC hour of a 24h period, oldest first. Empty for 7d and 30d.
     pub hourly: ::std::vec::Vec<TaskInsightsHourlyItem>,
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub open: ::std::option::Option<TaskInsightsOpen>,
     pub period: TaskInsightsPeriod,
     ///The window of equal length just before the period.
     pub previous: TaskInsightsSummary,
@@ -929,8 +933,15 @@ pub struct TaskInsights {
     pub projects: ::std::vec::Vec<ProjectTaskInsights>,
     ///End of the period, exclusive.
     pub to: ::std::string::String,
-    ///The last 12 whole UTC weeks, oldest first, whatever the period.
+    ///The last 12 whole UTC weeks, each from Monday 00:00 UTC, oldest first and the current one last, whatever the period.
     pub weekly: ::std::vec::Vec<TaskInsightsWeeklyItem>,
+}
+///The needs_attention flags of top-level tasks raised in the period, by reason: still open, cleared since (by a clear, another reason or the task's end), and both. Absent from older Gateways.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskInsightsAttentionCauses {
+    pub active: ::std::collections::HashMap<::std::string::String, i64>,
+    pub cleared: ::std::collections::HashMap<::std::string::String, i64>,
+    pub total: ::std::collections::HashMap<::std::string::String, i64>,
 }
 ///`TaskInsightsBreakdowns`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
@@ -951,6 +962,9 @@ pub struct TaskInsightsBreakdownsModelItem {
     pub tasks: i64,
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
+    ///As the summary's touchless_share, over the model's rows. Absent from older Gateways.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub touchless_share: ::std::option::Option<f64>,
     ///Share of the rows that merged.
     #[serde(rename = "yield", deserialize_with = "::std::option::Option::deserialize")]
     pub yield_: ::std::option::Option<f64>,
@@ -962,10 +976,10 @@ pub struct TaskInsightsDailyItem {
     pub completed: i64,
     ///The day, YYYY-MM-DD.
     pub date: ::std::string::String,
-    ///Median from ready to deployed. Orbit records no deploy of a merged task yet, so this is null.
+    ///Median from ready to the verified live release that contains the merge, over merged rows with a recorded deploy.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub delivery_time_ms: ::std::option::Option<i64>,
-    ///Median from merged to deployed. Null for the same reason.
+    ///Median from merged to the verified live release that contains the merge, over merged rows with a recorded deploy.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub deploy_wait_ms: ::std::option::Option<i64>,
     ///Median from ready to merged, over merged rows.
@@ -973,7 +987,7 @@ pub struct TaskInsightsDailyItem {
     pub lead_time_ms: ::std::option::Option<i64>,
     ///Rows whose pull request merged.
     pub merged: i64,
-    ///Share of merged rows that needed no feedback fixup subtask.
+    ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result. Null when none has one.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_first_pass: ::std::option::Option<f64>,
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
@@ -990,7 +1004,10 @@ pub struct TaskInsightsDailyItem {
     ///Known tokens of the rows divided by their merged rows with known tokens, rounded down.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
-    ///Share of known tokens spent on rows that did not merge.
+    ///Share of judged rows that were touchless: merged, with its verified deploy settled or nothing deploying it that Orbit verifies, at a head Orbit produced, and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its deploy is not judged yet. Null when no row is judged; absent from older Gateways.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub touchless_share: ::std::option::Option<f64>,
+    ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub wasted_share: ::std::option::Option<f64>,
 }
@@ -999,10 +1016,10 @@ pub struct TaskInsightsDailyItem {
 pub struct TaskInsightsHourlyItem {
     ///Rows whose task completed.
     pub completed: i64,
-    ///Median from ready to deployed. Orbit records no deploy of a merged task yet, so this is null.
+    ///Median from ready to the verified live release that contains the merge, over merged rows with a recorded deploy.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub delivery_time_ms: ::std::option::Option<i64>,
-    ///Median from merged to deployed. Null for the same reason.
+    ///Median from merged to the verified live release that contains the merge, over merged rows with a recorded deploy.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub deploy_wait_ms: ::std::option::Option<i64>,
     ///The start of the hour, YYYY-MM-DDTHH:00:00Z.
@@ -1012,7 +1029,7 @@ pub struct TaskInsightsHourlyItem {
     pub lead_time_ms: ::std::option::Option<i64>,
     ///Rows whose pull request merged.
     pub merged: i64,
-    ///Share of merged rows that needed no feedback fixup subtask.
+    ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result. Null when none has one.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_first_pass: ::std::option::Option<f64>,
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
@@ -1029,9 +1046,40 @@ pub struct TaskInsightsHourlyItem {
     ///Known tokens of the rows divided by their merged rows with known tokens, rounded down.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
-    ///Share of known tokens spent on rows that did not merge.
+    ///Share of judged rows that were touchless: merged, with its verified deploy settled or nothing deploying it that Orbit verifies, at a head Orbit produced, and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its deploy is not judged yet. Null when no row is judged; absent from older Gateways.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub touchless_share: ::std::option::Option<f64>,
+    ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub wasted_share: ::std::option::Option<f64>,
+}
+///The top-level tasks that have not ended and are out of the backlog, as they are at the time of the read, whatever the period. Absent from older Gateways.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskInsightsOpen {
+    ///Open tasks by status.
+    pub by_status: ::std::collections::HashMap<::std::string::String, i64>,
+    ///Nearest-rank median time since each open task was ready, or created when it never was, by status.
+    pub median_age_ms_by_status: ::std::collections::HashMap<::std::string::String, i64>,
+    ///The open task pull request, not merged, whose recorded red check is the oldest; null when there is none.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub oldest_red_pr: ::std::option::Option<TaskInsightsOpenOldestRedPr>,
+    ///Open tasks that need attention, by attention reason.
+    pub stuck_by_reason: ::std::collections::HashMap<::std::string::String, i64>,
+    ///Open tasks that need attention.
+    pub stuck_count: i64,
+    pub total: i64,
+}
+///`TaskInsightsOpenOldestRedPr`
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+pub struct TaskInsightsOpenOldestRedPr {
+    pub age_ms: i64,
+    ///When Factory recorded the red check on the pull request's head.
+    pub failed_at: ::std::string::String,
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub failed_check: ::std::option::Option<::std::string::String>,
+    pub project_id: i64,
+    pub pull_request: i64,
+    pub task_id: i64,
 }
 ///`TaskInsightsPeriod`
 #[derive(
@@ -1102,10 +1150,10 @@ pub struct TaskInsightsResponse {
 pub struct TaskInsightsSummary {
     ///Rows whose task completed.
     pub completed: i64,
-    ///Median from ready to deployed. Orbit records no deploy of a merged task yet, so this is null.
+    ///Median from ready to the verified live release that contains the merge, over merged rows with a recorded deploy.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub delivery_time_ms: ::std::option::Option<i64>,
-    ///Median from merged to deployed. Null for the same reason.
+    ///Median from merged to the verified live release that contains the merge, over merged rows with a recorded deploy.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub deploy_wait_ms: ::std::option::Option<i64>,
     ///Median from ready to merged, over merged rows.
@@ -1113,7 +1161,7 @@ pub struct TaskInsightsSummary {
     pub lead_time_ms: ::std::option::Option<i64>,
     ///Rows whose pull request merged.
     pub merged: i64,
-    ///Share of merged rows that needed no feedback fixup subtask.
+    ///Share of merged rows whose first conclusive CI result passed with no feedback fixup, conflict round, failed Project check or commit pushed outside Orbit, of the merged rows with a recorded first CI result. Null when none has one.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub pr_first_pass: ::std::option::Option<f64>,
     ///Median from the first publication of the pull request to its merge, over merged rows with a recorded publication time.
@@ -1130,7 +1178,10 @@ pub struct TaskInsightsSummary {
     ///Known tokens of the rows divided by their merged rows with known tokens, rounded down.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub tokens_per_merged_pr: ::std::option::Option<i64>,
-    ///Share of known tokens spent on rows that did not merge.
+    ///Share of judged rows that were touchless: merged, with its verified deploy settled or nothing deploying it that Orbit verifies, at a head Orbit produced, and with no succeeded task:start, task:wake, task:turn, task:resolve-conflicts, task:complete, task:request-changes, task:model-set or task:cancel after the task was ready. Only tasks created since Orbit records task Activity targets are judged; a merge still waiting for its deploy is not judged yet. Null when no row is judged; absent from older Gateways.
+    #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+    pub touchless_share: ::std::option::Option<f64>,
+    ///Share of known tokens that went to waste: every token of a failed or cancelled row that did not merge, and on a merged row the tokens of the agents of its feedback fixup subtasks. A completed row that did not merge wasted nothing.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub wasted_share: ::std::option::Option<f64>,
 }

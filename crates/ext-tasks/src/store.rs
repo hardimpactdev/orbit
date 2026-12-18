@@ -427,7 +427,9 @@ pub(crate) async fn set_orchestration(
     Ok(())
 }
 
-/// Marks a task as needing attention. A task that already needs attention keeps the time it first did.
+/// Marks a task as needing attention. A task that already needs attention keeps the time it first did. A trigger on
+/// `tasks` records the flag in `task_attention_events` in the same statement: a new reason closes the open event and
+/// opens one, and the same reason again opens no second one.
 pub(crate) async fn flag(
     task: i64,
     reason: AttentionReason,
@@ -451,6 +453,7 @@ pub(crate) async fn flag(
 /// Clears a task's attention. Returns whether it changed. A merge's own flags stay until the task ends
 /// (`crate::merged`): `pull_request_merged` and `cleanup_failed` are never cleared here, and clearing another reason on
 /// a task whose merge is held shows `pull_request_merged` again, so an agent's finished turn cannot hide the hold.
+/// The same trigger closes the cleared reason's open event, and opens a `pull_request_merged` one when the hold shows.
 pub(crate) async fn clear(task: i64, now: DateTime<Utc>) -> Result<bool> {
     Ok(sql(
         "UPDATE tasks SET
@@ -867,6 +870,7 @@ pub(crate) async fn provisioned(task: i64, instance: i64, now: DateTime<Utc>) ->
     Ok(())
 }
 
+/// Ends a task with `status`, clearing its attention, which closes its open `task_attention_events` row.
 pub(crate) async fn end(
     task: i64,
     status: crate::model::TaskStatus,

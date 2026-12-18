@@ -800,6 +800,140 @@ mod tests {
         assert!(!store::clear(id, Utc::now()).await.unwrap());
     }
 
+    /// Each task's `task_attention_events`, oldest first: reason, message, and whether it is still open.
+    async fn attention_events(task: i64) -> Vec<(String, Option<String>, bool)> {
+        store::sql(
+            "SELECT reason, message, cleared_at IS NULL FROM task_attention_events WHERE task_id = ?1 ORDER BY id",
+        )
+        .unwrap()
+        .bind(task)
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row.try_get(0).unwrap(),
+                row.try_get(1).unwrap(),
+                row.try_get(2).unwrap(),
+            )
+        })
+        .collect()
+    }
+
+    #[laravel::test(app = app)]
+    async fn attention_flags_are_kept_as_events_that_open_and_close_with_the_flag(
+        _app: Application,
+    ) {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let id = task(None).await;
+        let subtask = task(Some((id, 1))).await;
+        let event = |reason: &str, message: Option<&str>, open: bool| {
+            (reason.to_owned(), message.map(str::to_owned), open)
+        };
+
+        store::flag(
+            id,
+            AttentionReason::AgentQuestion,
+            Some("Which?"),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        // The same reason again opens no second event; its message follows the flag.
+        store::flag(
+            id,
+            AttentionReason::AgentQuestion,
+            Some("Which table?"),
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            attention_events(id).await,
+            [event("agent_question", Some("Which table?"), true)]
+        );
+
+        // Another reason closes the open event and opens its own.
+        store::flag(id, AttentionReason::TurnFailed, None, Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            attention_events(id).await,
+            [
+                event("agent_question", Some("Which table?"), false),
+                event("turn_failed", None, true)
+            ]
+        );
+        assert!(store::clear(id, Utc::now()).await.unwrap());
+        assert!(attention_events(id).await.iter().all(|(_, _, open)| !open));
+
+        // A clear on a held merge shows `pull_request_merged` again, as an open event of its own.
+        store::sql("UPDATE tasks SET merge_held_at = ?2 WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .bind(store::ts(Utc::now()))
+            .statement()
+            .await
+            .unwrap();
+        store::flag(id, AttentionReason::AgentQuestion, None, Utc::now())
+            .await
+            .unwrap();
+        assert!(store::clear(id, Utc::now()).await.unwrap());
+        let events = attention_events(id).await;
+        assert_eq!(
+            events[2..],
+            [
+                event("agent_question", None, false),
+                event("pull_request_merged", Some(crate::merged::HELD), true)
+            ]
+        );
+        // The merge's own flag stays through a clear, and its event stays open.
+        assert!(!store::clear(id, Utc::now()).await.unwrap());
+        assert_eq!(attention_events(id).await.len(), 4);
+
+        // The end of the task closes it. A subtask has no attention and no events.
+        store::end(id, crate::model::TaskStatus::Completed, Utc::now())
+            .await
+            .unwrap();
+        assert!(attention_events(id).await.iter().all(|(_, _, open)| !open));
+        assert!(
+            !store::flag(subtask, AttentionReason::Approval, None, Utc::now())
+                .await
+                .unwrap()
+        );
+        assert_eq!(attention_events(subtask).await, Vec::new());
+    }
+
+    #[laravel::test(app = app)]
+    async fn tasks_created_after_the_migration_are_tracked_for_touchless(_app: Application) {
+        laravel::db::default_connection()
+            .unwrap()
+            .query("INSERT INTO projects (id, name, slug, code, source_access) VALUES (1, 'p', 'p', 'PPP', 'github_app')")
+            .statement()
+            .await
+            .unwrap();
+        let id = task(None).await;
+        let tracked: (bool, bool) = {
+            let row = store::sql(
+                "SELECT track_touchless = 1, external_commit = 1 FROM tasks WHERE id = ?1",
+            )
+            .unwrap()
+            .bind(id)
+            .select_one()
+            .await
+            .unwrap()
+            .unwrap();
+            (row.try_get(0).unwrap(), row.try_get(1).unwrap())
+        };
+        assert_eq!(tracked, (true, false));
+    }
+
     /// A `todo` task with a requested start, as a macOS start that asked for its copy is.
     async fn requested(project: i64) -> i64 {
         let id = store::insert(
