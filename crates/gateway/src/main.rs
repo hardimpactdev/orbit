@@ -16,6 +16,7 @@
 use orbit_gateway_core::access;
 mod api;
 mod app;
+mod broker_adopt;
 use orbit_gateway_core::bootstrap;
 #[cfg(test)]
 use orbit_gateway_core::bus;
@@ -159,6 +160,36 @@ fn main() -> ExitCode {
                 } else {
                     ExitCode::FAILURE
                 }
+            }
+            Err(err) => {
+                eprintln!("orbit-gateway: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // `orbit-gateway broker-adopt` records an installed broker the probe verified, in place: it never changes the broker.
+    if std::env::args().nth(1).as_deref() == Some(broker_adopt::ADOPT) {
+        return match broker_adopt::adopt(&std::env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(outcome) => {
+                print!("{}", outcome.render());
+                if outcome.adopted() {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                eprintln!("orbit-gateway: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // `orbit-gateway broker-unadopt` undoes that record when nothing changed since; the broker stays as it is.
+    if std::env::args().nth(1).as_deref() == Some(broker_adopt::UNADOPT) {
+        return match broker_adopt::unadopt(&std::env::args().skip(2).collect::<Vec<_>>()) {
+            Ok(line) => {
+                print!("{line}");
+                ExitCode::SUCCESS
             }
             Err(err) => {
                 eprintln!("orbit-gateway: {err:#}");

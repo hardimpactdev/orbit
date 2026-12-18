@@ -224,7 +224,8 @@ fn read_fleet_reads_holders_and_leaves_the_database_untouched() {
     let wal = || std::fs::metadata(dir.path().join("orbit.db-wal")).map_or(0, |m| m.len());
     let (before, wal_before) = (data(), wal());
     let fleet = read_fleet(&path).unwrap();
-    assert_eq!(fleet.nats, vec!["broker-1".to_owned()]);
+    // Every `nats` row counts, a failed one on a node that never checked in too: the singleton index keeps one.
+    assert_eq!(fleet.nats, vec!["broker-1".to_owned(), "ghost".to_owned()]);
     assert_eq!(fleet.gateway, vec!["hub".to_owned()]);
     assert_eq!(
         fleet.seal_keys.get("broker-1").map(String::as_str),
@@ -475,6 +476,132 @@ fn an_unreadable_database_fails_before_any_connection() {
     assert!(!report.passed);
     assert_eq!(codes(&report.checks[0]), vec!["owner.unreadable"]);
     assert!(!dir.path().join("absent.db").exists());
+}
+
+fn adoption(node: &str, local: bool) -> Adoption {
+    Adoption {
+        node: node.into(),
+        local,
+        seal_key: (!local).then(|| format!("seal-{node}")),
+    }
+}
+
+#[test]
+fn adoption_owner_needs_no_other_nats_holder_and_a_readable_host() {
+    assert!(check_adoption_owner(&fleet(&[]), &adoption(NATS_NODE, false)).passed());
+    assert!(
+        check_adoption_owner(&fleet(&[NATS_NODE]), &adoption(NATS_NODE, false)).passed(),
+        "adopting the node's own placement again"
+    );
+    assert!(check_adoption_owner(&fleet(&[]), &adoption(GATEWAY_NODE, true)).passed());
+    let other = check_adoption_owner(&fleet(&["broker-2"]), &adoption(NATS_NODE, false));
+    assert_eq!(codes(&other), vec!["owner.other_nats_holder"]);
+    let mut unsealed = adoption(NATS_NODE, false);
+    unsealed.seal_key = None;
+    assert_eq!(
+        codes(&check_adoption_owner(&fleet(&[]), &unsealed)),
+        vec!["owner.not_checked_in"]
+    );
+}
+
+#[test]
+fn adopted_endpoint_must_be_the_inspected_process_with_a_server_name() {
+    let keys = keys();
+    let mut check = Check::new("endpoint", Vec::new(), BTreeMap::new());
+    check_adopted_endpoint(&mut check, "nats://10.8.0.5:4222", &inspection(&keys));
+    assert!(check.passed());
+
+    let mut check = Check::new("endpoint", Vec::new(), BTreeMap::new());
+    check_adopted_endpoint(&mut check, "nats://127.0.0.1:5222", &inspection(&keys));
+    assert_eq!(codes(&check), vec!["endpoint.not_this_broker"]);
+    assert_eq!(check.status, Status::Failed);
+
+    let mut anonymous = inspection(&keys);
+    anonymous.server_name = None;
+    let mut check = Check::new("endpoint", Vec::new(), BTreeMap::new());
+    check_adopted_endpoint(&mut check, "nats://10.8.0.5:4222", &anonymous);
+    assert_eq!(codes(&check), vec!["endpoint.no_server_name"]);
+}
+
+#[test]
+fn local_main_pid_reads_an_active_unit_only() {
+    assert_eq!(local_main_pid("ActiveState=active\nMainPID=41\n"), Some(41));
+    assert_eq!(local_main_pid("MainPID=41\nActiveState=active\n"), Some(41));
+    assert_eq!(local_main_pid("ActiveState=inactive\nMainPID=0\n"), None);
+    assert_eq!(local_main_pid("ActiveState=activating\nMainPID=41\n"), None);
+    assert_eq!(local_main_pid("ActiveState=active\nMainPID=0\n"), None);
+    assert_eq!(local_main_pid(""), None);
+}
+
+fn adoption_database(dir: &tempfile::TempDir, nats: &[&str]) -> std::path::PathBuf {
+    let path = dir.path().join("orbit.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE nodes (name TEXT PRIMARY KEY, seal_key TEXT, version TEXT);
+         CREATE TABLE node_roles (node TEXT, role TEXT, status TEXT, created_at TEXT);
+         INSERT INTO nodes VALUES ('hub', NULL, NULL), ('broker-1', 'seal-b', '1'), ('broker-2', NULL, NULL);",
+    )
+    .unwrap();
+    for node in nats {
+        conn.execute(
+            "INSERT INTO node_roles VALUES (?1, 'nats', 'failed', '')",
+            [node],
+        )
+        .unwrap();
+    }
+    path
+}
+
+/// The serving Hub's broker is read in this process, never through a Technician, and only after the Hub's URL
+/// admitted the Gateway: an unreachable broker fails before the host is read.
+#[test]
+fn adoption_probe_reads_the_serving_hub_locally_and_stops_at_an_unreachable_broker() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = adoption_database(&dir, &[]);
+    let inputs = Inputs {
+        db_path: path.clone(),
+        broker: EffectiveBroker::from_env_values(Some("nats://127.0.0.1:1".into()), None),
+        keys: keys(),
+        subject_prefix: "orbit".into(),
+        realtime_url: None,
+        root_certificate: None,
+    };
+    let read: &LocalRead =
+        &|_: &BrokerInspect| panic!("the host is read only after the endpoint admits the Gateway");
+    let report = block_on(run_adoption(
+        &inputs,
+        &adoption(GATEWAY_NODE, true),
+        Some(read),
+    ));
+    assert!(!report.passed);
+    assert_eq!(report.node.as_deref(), Some(GATEWAY_NODE));
+    assert!(report.checks[0].passed());
+    assert_eq!(codes(&report.checks[1]), vec!["service.unreachable"]);
+    assert!(
+        report.checks[2..]
+            .iter()
+            .all(|c| c.status == Status::Skipped)
+    );
+
+    let held_dir = tempfile::tempdir().unwrap();
+    let held = adoption_database(&held_dir, &["broker-2"]);
+    let inputs = Inputs {
+        db_path: held,
+        ..inputs
+    };
+    let report = block_on(run_adoption(
+        &inputs,
+        &adoption(GATEWAY_NODE, true),
+        Some(read),
+    ));
+    assert_eq!(
+        codes(&report.checks[0]),
+        vec!["owner.other_nats_holder"],
+        "a failed nats row elsewhere blocks adoption"
+    );
+
+    let report = block_on(run_adoption(&inputs, &adoption(GATEWAY_NODE, true), None));
+    assert!(!report.passed);
 }
 
 fn block_on<F: std::future::Future>(future: F) -> F::Output {
