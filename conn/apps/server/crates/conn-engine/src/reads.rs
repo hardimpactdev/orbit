@@ -398,16 +398,10 @@ impl StoreRead<'_> {
                     ]
                 })
                 .collect();
+            // Counted by Conn project only: Orbit Project filings are the Hub's, so no
+            // `filedCounts` (an optional field older clients do without).
             let mut counts: BTreeMap<String, u64> = BTreeMap::new();
-            let mut filed = BTreeMap::new();
             for row in rows.iter().filter(|r| older_settled(r, before)) {
-                if let (Some(id), Some(slug), Some(owner)) = (
-                    row["orbitProject"]["id"].as_i64(),
-                    row["orbitProject"]["slug"].as_str(),
-                    row["projectId"].as_str(),
-                ) {
-                    *filed.entry((owner, id, slug)).or_insert(0_u64) += 1;
-                }
                 *counts
                     .entry(row["projectId"].as_str().unwrap_or("").to_owned())
                     .or_default() += 1;
@@ -432,11 +426,6 @@ impl StoreRead<'_> {
                 "asOfSequence": snapshot["snapshotSequence"],
                 "counts": counts,
             });
-            if !filed.is_empty() {
-                snapshot["olderSettled"]["filedCounts"] = Value::Array(filed.into_iter().map(|((project, id, slug), count)| {
-                    json!({"projectId": project, "orbitProject": {"id":id, "slug":slug}, "count":count})
-                }).collect());
-            }
         }
         snapshot["threads"] = json!(keep);
         Ok(snapshot)
@@ -535,8 +524,16 @@ impl StoreRead<'_> {
             .and_then(millis_from_iso)
             .unwrap_or(i64::MAX);
         let after_id = input["before"]["threadId"].as_str();
+        // `orbitProjectIds` from an older client is accepted and its ids ignored: Station no
+        // longer files threads, the Hub does. Such a client scoped by filing sent the rest of its
+        // scope as `projectIds`, so that filter would hide every filed row: page every project
+        // and let the client match the rows instead.
+        let scoped_by_filing = input["orbitProjectIds"]
+            .as_array()
+            .is_some_and(|ids| !ids.is_empty());
         let projects: Option<Vec<&str>> = input["projectIds"]
             .as_array()
+            .filter(|_| !scoped_by_filing)
             .map(|ids| ids.iter().filter_map(Value::as_str).collect());
         let limit = input["limit"].as_u64().unwrap_or(0) as usize;
         let mut rows: Vec<(i64, Value)> = self
@@ -544,12 +541,6 @@ impl StoreRead<'_> {
             .into_iter()
             .filter(|row| row["archivedAt"].is_null() && listed(row))
             .filter(|row| {
-                if let (Some(ids), Some(id)) = (
-                    input["orbitProjectIds"].as_array(),
-                    row["orbitProject"].get("id"),
-                ) {
-                    return ids.contains(id);
-                }
                 projects
                     .as_ref()
                     .is_none_or(|ids| ids.contains(&row["projectId"].as_str().unwrap_or("")))

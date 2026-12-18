@@ -19,6 +19,7 @@ pub mod diff_parser;
 mod discard_undo;
 mod drafts;
 pub mod environments;
+mod hub_filings;
 mod layout;
 mod mcp_sign_in;
 pub mod model_preferences;
@@ -96,6 +97,7 @@ pub use crate::drafts::{
     ProjectDraftSlots, Retarget, keeps_displaced_draft, persists_across_restart, project_draft_key,
     retarget_draft,
 };
+pub use crate::hub_filings::{HubFiling, HubFilings, HubProject, HubProjectIcon};
 pub use crate::layout::{
     BrowserTabId, CHAT_BESIDE_PANEL_MIN_WIDTH, LayoutState, MAIN_CONTENT_MIN_WIDTH, PanelSurface,
     RIGHT_PANEL_DEFAULT_WIDTH, RIGHT_PANEL_MAX_WIDTH, RIGHT_PANEL_MIN_WIDTH, RightPanelTab,
@@ -123,9 +125,9 @@ pub use crate::settled_shelf::{
 };
 pub use crate::shell::{
     ChildApprovalThread, OLDER_SETTLED_PAGE_SIZE, OlderPageRequest, OlderSettledCut,
-    OlderSettledView, PageStatus, PendingSubagentRequest, SettledCursor, ShellChange, ShellState,
-    ThreadActivity, ThreadAttention, ThreadStatusSummary, is_listed_lineage, is_older_settled,
-    orbit_filing_id, orbit_filing_key, sidebar_project_key, thread_running_work,
+    OlderSettledView, OrbitFiling, PageStatus, PendingSubagentRequest, SettledCursor, ShellChange,
+    ShellState, ThreadActivity, ThreadAttention, ThreadStatusSummary, is_listed_lineage,
+    is_older_settled, orbit_filing_id, orbit_filing_key, sidebar_project_key, thread_running_work,
 };
 pub use crate::sidebar::{
     DRAFT_STATUS_LABEL, DraftRowKey, SidebarDraft, SidebarDraftRow, draft_has_content,
