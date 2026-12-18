@@ -79,6 +79,20 @@ pub(super) async fn github_event(project: i64, event: MergeEvent) -> HostResult<
         }
     }
 
+    // Red CI on a published head starts a fix-up round once every check on it settled, whichever check ended last.
+    if let MergeEvent::Checks { head, .. } = &event {
+        for &(task, number) in &published {
+            if repairing.contains(&task) {
+                continue;
+            }
+            // A GitHub read that fails leaves the head for a later event; queue admission still goes on.
+            match crate::feedback::checks(project, number, head).await {
+                Ok(round) => started += usize::from(round),
+                Err(error) => tracing::warn!(task, code = error.code, "Red CI round did not start"),
+            }
+        }
+    }
+
     // Queue admission keeps its own policy: `auto_merge` on, a green check, and never on a push.
     let admits = match &event {
         MergeEvent::Checks { green, .. } => *green,
