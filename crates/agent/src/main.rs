@@ -414,7 +414,12 @@ async fn serve() -> anyhow::Result<()> {
     config.validate()?;
     // An active staged hub switch decides the broker over ORBIT_NATS_URL until it is confirmed or rolled back.
     let switch_store = hub_switch::Store::in_state_dir(&config.roles.state);
-    let hub_switch_active = match hub_switch::startup(&switch_store, &config.nats_url, Utc::now()) {
+    let hub_switch_active = match hub_switch::startup(
+        &switch_store,
+        hub_switch::HubTarget::system(&config.roles),
+        &config.nats_url,
+        Utc::now(),
+    ) {
         Ok(start) => {
             let active = start.active.is_some();
             if active {
@@ -465,17 +470,25 @@ async fn serve() -> anyhow::Result<()> {
         }) => match result {
             Ok(client) => client,
             Err(err) => {
-                // The switched broker cannot be reached: roll back locally, so the restart uses the prior one.
+                // The switched broker cannot be reached: roll back locally (broker and WireGuard tunnel), so the restart
+                // uses the prior one.
                 if hub_switch_active {
-                    hub_switch::Stager::new(switch_store.clone(), hub_switch::BrokerTarget::default())
-                        .broker_unreachable()
-                        .context("roll back the hub switch")?;
+                    hub_switch::Stager::new(
+                        switch_store.clone(),
+                        hub_switch::HubTarget::system(&config.roles),
+                    )
+                    .broker_unreachable()
+                    .context("roll back the hub switch")?;
                 }
                 return Err(err);
             }
         },
     };
-    let hub_switch_watch = tokio::spawn(hub_switch::watch(switch_store, Duration::from_secs(15)));
+    let hub_switch_watch = tokio::spawn(hub_switch::watch(
+        switch_store,
+        hub_switch::HubTarget::system(&config.roles),
+        Duration::from_secs(15),
+    ));
     tracing::info!(
         node = %config.node,
         nats = %config.nats_url,
@@ -571,6 +584,7 @@ async fn serve() -> anyhow::Result<()> {
         session_key,
         agent_unit: config.agent_unit,
         nats_credentials: config.nats_credentials,
+        nats_url: config.nats_url.clone(),
         journal_dir: journal_dir.clone(),
         roles: config.roles,
         nats: Some(executor::Nats {

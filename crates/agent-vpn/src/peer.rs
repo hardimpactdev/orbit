@@ -82,7 +82,7 @@ pub fn render(input: &Input) -> String {
 }
 
 /// The network address of a prefix: `10.6.0.0/24` for `10.6.0.5/24`.
-fn network(cidr: Cidr) -> Cidr {
+pub(super) fn network(cidr: Cidr) -> Cidr {
     let mask = u32::MAX << (32 - u32::from(cidr.prefix));
     Cidr {
         ip: (u32::from(cidr.ip) & mask).into(),
