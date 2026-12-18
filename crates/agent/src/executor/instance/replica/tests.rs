@@ -1182,3 +1182,147 @@ fn finish_holds_the_relay_until_incus_answers_even_on_failure() {
         }
     }
 }
+
+fn source_op() -> String {
+    format!("/1.0/operations/{}", Uuid::new_v4())
+}
+
+fn waits(fake: &orbit_incus::fake::Fake) -> usize {
+    fake.calls()
+        .iter()
+        .filter(|c| c.target.contains("/wait"))
+        .count()
+}
+
+#[test]
+fn finish_reads_the_source_result_after_incus_forgot_the_operation() {
+    let ctx = crate::executor::tests::ctx();
+    let fake = orbit_incus::fake::Fake::new();
+    let mut store = Store::storage(&ctx, false);
+    store.local = Local::at(&fake.socket());
+    let failed = orbit_incus::Failure {
+        code: "incus.api_failed",
+        detail: "snapshot migration failed (operation failed)".into(),
+    };
+    for outcome in [Ok(()), Err(failed.clone())] {
+        let (p, operation) = (plan(), source_op());
+        // The streams ended (no relay is active) and Incus already deleted the operation.
+        let gone = store.local.finish_migration(&operation, deadline(5));
+        assert_eq!(gone.unwrap_err().code, orbit_incus::OPERATION_GONE);
+        let cached = outcome.clone();
+        relay::watch(p.generation, &operation, move || cached);
+        let before = waits(&fake);
+        let result = store.finish(&ctx, &p, &operation);
+        assert_eq!(waits(&fake), before);
+        match outcome {
+            Ok(()) => result.unwrap(),
+            Err(_) => assert_eq!(
+                result.unwrap_err().message(),
+                "incus.api_failed: snapshot migration failed (operation failed)"
+            ),
+        }
+        // Consumed: a repeated or post-restart Finish asks Incus, and a 404 is no success.
+        let again = store.finish(&ctx, &p, &operation).unwrap_err();
+        assert_eq!(again.code(), orbit_incus::OPERATION_GONE);
+        assert_eq!(waits(&fake), before + 1);
+    }
+}
+
+#[test]
+fn finish_waits_for_a_running_source_then_closes_the_relay() {
+    let ctx = crate::executor::tests::ctx();
+    let store = Store::storage(&ctx, false);
+    let p = plan();
+    let ticket = test_ticket(&p, Part::Container);
+    let running = crate::executor::bus::Running::default();
+    let ip = Ipv4Addr::LOCALHOST;
+    let listener = std::net::TcpListener::bind((ip, 0)).unwrap();
+    let (op, secrets) = (&ticket.operation, &ticket.secrets);
+    relay::open(listener, ip, p.generation, op, secrets, None, &running).unwrap();
+    let (done, result) = std::sync::mpsc::channel();
+    relay::watch(p.generation, op, move || result.recv().unwrap());
+    std::thread::scope(|scope| {
+        let finish = scope.spawn(|| store.finish(&ctx, &p, op));
+        assert!(!finish.is_finished());
+        assert_eq!(running.relays_now(), 1);
+        done.send(Err(orbit_incus::Failure {
+            code: "incus.api_failed",
+            detail: "snapshot migration failed (cancelled)".into(),
+        }))
+        .unwrap();
+        let error = finish.join().unwrap().unwrap_err();
+        assert_eq!(
+            error.message(),
+            "incus.api_failed: snapshot migration failed (cancelled)"
+        );
+    });
+    assert_eq!(running.relays_now(), 0);
+}
+
+#[test]
+fn finish_refuses_a_foreign_operation_and_keeps_the_wait() {
+    let ctx = crate::executor::tests::ctx();
+    let store = Store::storage(&ctx, false);
+    let (p, operation) = (plan(), source_op());
+    relay::watch(p.generation, &operation, || Ok(()));
+    let foreign = store.finish(&ctx, &p, &source_op()).unwrap_err();
+    assert_eq!(foreign.code(), INVALID);
+    store.finish(&ctx, &p, &operation).unwrap();
+}
+
+#[test]
+fn a_timed_out_finish_keeps_the_wait_until_terminal_cleanup() {
+    let ctx = crate::executor::tests::ctx();
+    let fake = orbit_incus::fake::Fake::new();
+    let mut store = Store::storage(&ctx, false);
+    store.local = Local::at(&fake.socket());
+    let (p, operation) = (plan(), source_op());
+    let (done, result) = std::sync::mpsc::channel::<()>();
+    relay::watch(p.generation, &operation, move || {
+        result.recv().unwrap_err();
+        Ok(())
+    });
+    let tiny = Duration::from_millis(10);
+    let error = store.finish_within(&ctx, &p, &operation, tiny).unwrap_err();
+    assert_eq!(error.code(), "incus.operation_timeout");
+    let kept = relay::settled(p.generation, &operation, Duration::ZERO).unwrap();
+    assert!(matches!(kept, relay::Source::Running));
+    relay::close(&ctx.roles, p.generation, None).unwrap();
+    let left = relay::settled(p.generation, &operation, Duration::ZERO).unwrap();
+    assert!(matches!(left, relay::Source::Unwatched));
+    drop(done); // The source ends after cleanup and records nothing.
+    assert_eq!(waits(&fake), 0);
+}
+
+#[test]
+fn source_waits_expire_and_stay_bounded() {
+    let now = Instant::now();
+    let entry = |state, started| relay::WaitEntry::test(&source_op(), state, started);
+    let mut waiters = BTreeMap::new();
+    waiters.insert(Uuid::new_v4(), entry(Some(now), now));
+    let expired = Uuid::new_v4();
+    waiters.insert(expired, entry(Some(now), now));
+    relay::prune(&mut waiters, now + Duration::from_secs(3599));
+    assert_eq!(waiters.len(), 2);
+    relay::prune(&mut waiters, now + Duration::from_secs(3600));
+    assert!(waiters.is_empty());
+
+    let later = now + Duration::from_secs(1);
+    let (pending, oldest_done) = (Uuid::new_v4(), Uuid::new_v4());
+    waiters.insert(pending, entry(None, now));
+    waiters.insert(oldest_done, entry(Some(now), now));
+    while waiters.len() < 256 {
+        waiters.insert(Uuid::new_v4(), entry(Some(later), now));
+    }
+    relay::prune(&mut waiters, later);
+    assert_eq!(waiters.len(), 255);
+    assert!(!waiters.contains_key(&oldest_done) && waiters.contains_key(&pending));
+
+    let mut waiters: BTreeMap<_, _> = (0..256)
+        .map(|i| (Uuid::new_v4(), entry(None, later + Duration::from_secs(i))))
+        .collect();
+    waiters.insert(pending, entry(None, now));
+    relay::prune(&mut waiters, later);
+    assert_eq!(waiters.len(), 255);
+    assert!(!waiters.contains_key(&pending));
+}
