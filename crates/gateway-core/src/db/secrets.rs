@@ -590,4 +590,32 @@ mod tests {
         }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// A secret that `laravel-rust` 0.3.0 encrypted under this `APP_KEY` still reads after the upgrade, and stays
+    /// on the current key so start-up has nothing to move.
+    #[test]
+    fn a_secret_encrypted_before_the_upgrade_still_reads() {
+        const KEY: &str = "base64:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+        // `Encrypter::new(KEY, Cipher::Aes256Cbc).encrypt_string("stored-before-0.4.0")` in laravel-rust 0.3.0.
+        const STORED: &str = "eyJpdiI6Ikx0eFhla3FmenlZeFplS0ZkT1dkUWc9PSIsInZhbHVlIjoiV2ttZXB4Y21tNlF1cWtmbmJVcVA0MzZEaFRyVThLaUQzOTg3N3R6YU1qWT0iLCJtYWMiOiI0MmRiMjQ5Y2IyYWViY2Y4ZDI3ZjAzZDA3ZWJhODE3MTgyNTU4YTJjOWVlZjJhZTM3MzAzMWYwYWMwZjNkMDEwIiwidGFnIjoiIn0=";
+        let dir = tempfile::tempdir().unwrap();
+        let app = gateway(&dir.path().join("gateway.db"), KEY, None);
+        laravel::testing::__run(app.scope(async || {
+            crate::app::migrate().await.unwrap();
+            assert!(
+                db::github::insert_app(&github_identity(), "placeholder", None, None, Utc::now())
+                    .await
+                    .unwrap()
+            );
+            sql("UPDATE github_app SET private_key = ?1")
+                .unwrap()
+                .bind(STORED)
+                .statement()
+                .await
+                .unwrap();
+            let app = db::github::app().await.unwrap().unwrap();
+            assert_eq!(app.private_key.as_str(), "stored-before-0.4.0");
+            assert_eq!(reencrypt().await.unwrap(), 0);
+        }));
+    }
 }
