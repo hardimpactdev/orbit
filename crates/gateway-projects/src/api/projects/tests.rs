@@ -865,8 +865,8 @@ async fn update_checks_development_instances(app: Application) {
 }
 
 /// A monorepo whose Instances that inherit its root are neither routed nor production may change
-/// its root, also to the checkout root `.`; a routed or production one still holds it, and another
-/// type still holds it and refuses `.`.
+/// its root to the checkout root `.`, and only to it; a routed or production one still holds it,
+/// and another type still holds it and refuses `.`.
 #[laravel::test(app = crate::app::testing)]
 async fn update_moves_an_unrouted_monorepo_root(app: Application) {
     let s = state(&app).await;
@@ -891,20 +891,30 @@ async fn update_moves_an_unrouted_monorepo_root(app: Application) {
     assert_eq!(status, StatusCode::CREATED, "{res}");
     assert_eq!(res["data"]["root"], ".");
 
+    // Two web roots: an unrouted Instance that inherits the root holds it, since FrankenPHP would have to follow.
+    let mut apps = monorepo("apps");
+    apps["root"] = json!("apps/a/public");
+    create(&s, apps).await;
+    held("apps", "default", None, false, false).await;
+    let body = json!({"root": "apps/b/public"});
+    let (status, res) = patch(&s, "apps", body.clone()).await;
+    refused(status, &res, "project.root_in_use", &body);
+
+    // A stale web root may become the checkout root, and stays there while the Instance inherits it.
     create(&s, monorepo("orbit")).await;
     held("orbit", "default", None, false, false).await;
-    for root in [".", "apps/web/public", "."] {
-        let (status, res) = patch(&s, "orbit", json!({"root": root})).await;
-        assert_eq!(status, StatusCode::OK, "{root}: {res}");
-        assert_eq!(res["data"]["root"], root);
-    }
-    // A production Instance that inherits the root holds it.
-    held("orbit", "prod", None, false, true).await;
-    for body in [
-        json!({"root": "apps/web/public"}),
-        json!({"root": "crates"}),
-    ] {
-        let (status, res) = patch(&s, "orbit", body.clone()).await;
+    let (status, res) = patch(&s, "orbit", json!({"root": "."})).await;
+    assert_eq!(status, StatusCode::OK, "{res}");
+    assert_eq!(res["data"]["root"], ".");
+    let body = json!({"root": "apps/web/public"});
+    let (status, res) = patch(&s, "orbit", body.clone()).await;
+    refused(status, &res, "project.root_in_use", &body);
+
+    // A production Instance that inherits the root holds it, also for `.`.
+    create(&s, monorepo("prod")).await;
+    held("prod", "prod", None, false, true).await;
+    for body in [json!({"root": "."}), json!({"root": "apps/web/public"})] {
+        let (status, res) = patch(&s, "prod", body.clone()).await;
         refused(status, &res, "project.root_in_use", &body);
     }
 

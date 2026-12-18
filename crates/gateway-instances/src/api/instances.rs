@@ -99,6 +99,7 @@ pub fn routes(route: &mut super::Api<'_>) {
 /// The Instance as the API shows it, with its Conn Server's environment id and URL. Its `.env` values never show.
 fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
     let effective_root = i.root.clone().or_else(|| p.root.clone());
+    let web_port = ops::instance_serves_web(&i, p).then_some(crate::db::routes::WEB_PORT);
     let url = i.domain.as_ref().map(|d| format!("https://{d}"));
     let seed = i
         .seed_snapshot
@@ -120,7 +121,7 @@ fn view(i: Instance, p: &Project, conn: Option<cdb::Environment>) -> Value {
         "url": url,
         "container": i.container,
         "address": i.address,
-        "web_port": (ops::serves_web(p) && effective_root.as_deref() != Some(".")).then_some(8080),
+        "web_port": web_port,
         "checkout_path": WORKSPACE,
         "starting_commit": i.starting_commit,
         "source_instance_id": i.source_instance_id,
@@ -1314,8 +1315,8 @@ async fn create_instance(
                 ),
             ));
         }
-        // The checkout root `.` is no web root ([`ops::web_root`]): send a web root of the Instance's own with a domain.
-        if c.domain.is_some() && c.root.as_deref().or(p.root.as_deref()) == Some(".") {
+        // The checkout root `.` is no web root ([`ops::serves_web_at`]): send a web root of the Instance's own with a domain.
+        if c.domain.is_some() && !ops::serves_web_at(&p.kind, c.root.as_deref().or(p.root.as_deref())) {
             return Err(ApiError::validation(
                 "domain",
                 "the Instance's root . is the checkout root, which serves no web pages; send a web root with the domain",

@@ -28,7 +28,7 @@ description: "Update one or more fields on a Project."
   - A `default_branch` change is refused while the default development Instance follows the default branch (`project.source_switch_failed`).
   - A `repository_url` for another repository is refused: `project.production_repository_mismatch` (with `details.instance_id`) when a production Instance serves the Project, else `project.repository_preflight_failed`. Another URL for the same repository is allowed.
   - A `slug` change is refused (`project.slug_projection_failed`).
-  - A `root` change is refused while an Instance inherits the Project's root (`project.root_in_use`). Instances with their own root do not block it. A `monorepo` that stays a `monorepo` may change its `root`, also to `.`, while no Instance that inherits it has a Route or is a production Instance.
+  - A `root` change is refused while an Instance inherits the Project's root (`project.root_in_use`). Instances with their own root do not block it. A `monorepo` that stays a `monorepo` may change its `root` to `.` while no Instance that inherits it has a Route or is a production Instance. A change to a web root, from `.` or from another web root, is still refused while an Instance inherits the root.
 
 - **`nested_fleet`**: `null`, or `{api, nodes, gateway?, inner_size?, memory?, swap?}`. `api` is the inner Gateway's `http://<private IPv4>:<port>`, and `nodes` lists the inner app nodes. The Project's plain Instances stay plain. A change applies at each nested Instance's next fleet phase. Clearing it while a nested Instance exists returns `409 project.nested_fleet_in_use`. See [Nested-fleet defaults](/concepts/projects-and-instances#nested-fleet-defaults).
 - **Tasks settings**: with the [Tasks](/concepts/tasks) extension enabled, the request may set `task_orchestration`, `task_pr_mode`, `task_check`, and `task_runner`, alone or with other fields. `null` resets each one: `task_orchestration` goes back to its defaults, `task_pr_mode` drops the Project's mode so the Gateway default applies, `task_check` clears the check, and `task_runner` clears the runner. `task_check` otherwise takes a nonblank command of at most 8192 bytes, containing no NUL characters. While the Tasks extension is disabled, any of these settings returns `409 extension.disabled`.
@@ -112,7 +112,7 @@ A refused conversion changes nothing: every check runs before the Project is sav
 | `409` | `project.production_repository_mismatch` | A production Instance serves the current repository. |
 | `409` | `project.repository_preflight_failed` | The Project's Instances hold checkouts of the current repository. |
 | `409` | `project.slug_projection_failed` | The Project has Instances. |
-| `409` | `project.root_in_use` | An Instance inherits the Project's root. For a `monorepo`, only a routed or production Instance that inherits it. |
+| `409` | `project.root_in_use` | An Instance inherits the Project's root. A `monorepo` changing to `.` is refused only by a routed or production Instance that inherits it. |
 | `409` | `project.nested_fleet_in_use` | `nested_fleet: null` was sent while a nested Instance needs the nested fleet. |
 | `409` | `extension.disabled` | An extension's Project setting, such as `task_check`, was sent while that extension is disabled. |
 | `422` | `project.update_required` | Request body contained no field to change. |

@@ -970,8 +970,8 @@ struct Held {
 ///    repository for development checkouts (`project.repository_preflight_failed`) and the slug's
 ///    Route projection (`project.slug_projection_failed`). A root an Instance inherits
 ///    (`project.root_in_use`) and a type that changes what Instances serve (`project.type_in_use`)
-///    follow Orbit's `project.nested_fleet_in_use`. A monorepo's root passes while no Instance that
-///    inherits it is routed or production.
+///    follow Orbit's `project.nested_fleet_in_use`. A monorepo's root may change to `.` while no
+///    Instance that inherits it is routed or production.
 ///
 /// Another URL for the same repository passes: every action carries the Project's URL, and a
 /// checkout is matched by repository identity.
@@ -1083,12 +1083,14 @@ fn check_held(p: &Project, f: &ProjectFields, b: &UpdateBody, held: &[Held]) -> 
         );
     }
 
-    // A monorepo Instance that serves no Route and no release has nothing to follow the root: the root names only where
-    // its Project check runs. So an unrouted monorepo can leave a stale root, or switch to its checkout root `.`.
+    // A monorepo may drop a stale web root for its checkout root `.` while no Instance that inherits it has a Route or
+    // a release: at `.` they serve nothing, so FrankenPHP has no new root to follow. A new web root, from `.` or
+    // another one, still waits for Instances that would have to serve it.
     let monorepo = ProjectType::Monorepo.as_str();
+    let to_checkout_root =
+        p.kind == monorepo && f.kind == monorepo && f.root.as_deref() == Some(".");
     let held_root = |h: &&Held| {
-        inherits_root(h)
-            && (p.kind != monorepo || f.kind != monorepo || h.routed || h.instance.is_production())
+        inherits_root(h) && (!to_checkout_root || h.routed || h.instance.is_production())
     };
     if f.root != p.root
         && let Some(h) = held.iter().find(held_root)
