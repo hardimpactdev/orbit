@@ -225,6 +225,8 @@ pub(crate) fn thread_detail_from_read(
         page,
     );
     detail["pendingRequests"] = Value::Array(read.pending_requests.clone());
+    detail["blockedOnThreadWait"] = json!(read.blocked_on_thread_wait);
+    detail["pendingBackgroundTasks"] = background_work(&read.pending_background_tasks);
     detail
 }
 
