@@ -26,6 +26,11 @@ const UNREACHABLE_LISTENER: &str = "10.0.0.66";
 /// A public Route domain whose DNS never names the ingress target.
 const UNMOVED_DOMAIN: &str = "unmoved.example.test";
 
+/// The WireGuard keys of a `vpn` relocation's source, target and peer.
+const VPN_SRC_KEY: &str = "SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSA=";
+const VPN_DST_KEY: &str = "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDA=";
+const VPN_PEER_KEY: &str = "PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPA=";
+
 /// The install id of every agent swap the fake agent starts.
 const SWAP: &str = "6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b";
 
@@ -41,6 +46,17 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
         ));
     }
     Ok(match kind {
+        action::HUB_SWITCH_PREPARE => json!({
+            "phase": "prepared", "replay": false, "nats_url": params["destination"]["nats_url"],
+            "wireguard": {"public_key": if params["wireguard_hub"].is_null() { "mover" } else { VPN_DST_KEY }},
+        }),
+        action::VPN_HUB_HANDSHAKES => {
+            let at = Utc::now().timestamp();
+            let peers = [VPN_SRC_KEY, VPN_PEER_KEY].map(|key| {
+                json!({"public_key": key, "last_handshake": at, "rx_bytes": 92, "tx_bytes": 92})
+            });
+            json!({"peers": peers})
+        }
         orbit_proto::rpc::kind::WEBSOCKET_HEALTH => json!(true),
         action::DATABASE_SERVER_CREATE => {
             json!({"addresses": ["10.0.0.8"], "bridge_address": null})
@@ -3349,6 +3365,143 @@ fn relocate_resumes_cleanly_while_app_dev_instances_move() {
                     .map(|r| r.order.rsplit('.').next().unwrap())
                     .collect();
                 assert_eq!(exports, ["i1-export", "i2-export"], "{label}");
+            },
+        );
+    }
+}
+
+/// Every order a `vpn` relocation carries out, once each and in order, as `<node> <order id without the Operation id>`.
+const VPN_MOVED: &[&str] = &[
+    "dst hub-switch.prepare.stage-dst",
+    "src hub-switch.prepare.stage-src",
+    "peer hub-switch.prepare.stage-peer",
+    "src vpn.hub-fence.fence-hub",
+    "dst hub-switch.execute.switch-dst",
+    "src hub-switch.execute.switch-src",
+    "peer hub-switch.execute.switch-peer",
+    "dst hub-switch.execute.reach-dst",
+    "src hub-switch.execute.reach-src",
+    "peer hub-switch.execute.reach-peer",
+    "dst vpn.hub-handshakes.handshakes-0",
+    "dst role.add.vpn",
+    "dst hub-switch.confirm.confirm-dst",
+    "src hub-switch.confirm.confirm-src",
+    "peer hub-switch.confirm.confirm-peer",
+    "src vpn.hub-retire.retire-hub",
+];
+
+/// A Gateway restart while a `vpn` relocation stages, fences, switches, verifies, records the role on the target,
+/// confirms and retires the old hub: the restarted Gateway sends the order it waited on again under the same id (the
+/// staged switches keep their deadline), carries out every other order once and in order, never removes a role, and
+/// ends with one active hub on the target and `dns` still on the source.
+#[test]
+fn relocate_resumes_cleanly_while_the_vpn_hub_moves() {
+    let cases = [
+        (action::HUB_SWITCH_PREPARE, 2),
+        (action::VPN_HUB_FENCE, 1),
+        (action::HUB_SWITCH_EXECUTE, 2),
+        (action::HUB_SWITCH_EXECUTE, 5),
+        (action::VPN_HUB_HANDSHAKES, 1),
+        (action::ROLE_ADD, 1),
+        (action::HUB_SWITCH_CONFIRM, 2),
+        (action::VPN_HUB_RETIRE, 1),
+    ];
+    for held in cases {
+        let label = format!("{} #{}", held.0, held.1);
+        restart(
+            After::Resumed,
+            Some(held),
+            async |agent, _| {
+                let now = Utc::now();
+                for (node, host, wireguard, key) in [
+                    ("src", "10.0.0.10", "10.44.0.1", VPN_SRC_KEY),
+                    ("dst", "10.0.0.11", "10.44.0.5", VPN_DST_KEY),
+                    ("peer", "10.0.0.12", "10.44.0.6", VPN_PEER_KEY),
+                ] {
+                    db::insert_node(node, host, &[], now).await.unwrap();
+                    db::record_seal_key(node, &agent.seal_key(node))
+                        .await
+                        .unwrap();
+                    crate::presence::test_seen(node, "0.1.0", now)
+                        .await
+                        .unwrap();
+                    db::vpn::set_wireguard_ip(node, Some(wireguard.parse().unwrap()))
+                        .await
+                        .unwrap();
+                    db::node_settings::set_wireguard_key(node, key)
+                        .await
+                        .unwrap();
+                }
+                for role in ["vpn", "dns"] {
+                    db::set_role("src", role, "active", now).await.unwrap();
+                }
+                db::vpn::set_settings(
+                    &db::vpn::Settings {
+                        address: "10.44.0.1/24".into(),
+                        listen_port: 51820,
+                        endpoint: None,
+                        domain: "orbit.test".into(),
+                        hub_node: Some("src".into()),
+                        imported_domains: vec![],
+                        zone_digest: None,
+                        applied_input: None,
+                        peer_policy: None,
+                        converged_at: None,
+                    },
+                    now,
+                )
+                .await
+                .unwrap();
+                db::vpn::set_converged(&"a".repeat(64), "input", now)
+                    .await
+                    .unwrap();
+                (
+                    Method::POST,
+                    "/api/v1/nodes/dst/roles/vpn/relocate".into(),
+                    Some(json!({"force": true})),
+                )
+            },
+            async |_| {
+                for node in ["src", "dst", "peer"] {
+                    crate::presence::test_seen(node, "0.1.0", Utc::now())
+                        .await
+                        .unwrap();
+                }
+            },
+            async |done, runs| {
+                let id = done["id"].as_str().unwrap();
+                let ran: Vec<String> = runs
+                    .iter()
+                    .map(|r| {
+                        let order = r.order.strip_prefix(&format!("{id}.")).unwrap_or(&r.order);
+                        format!("{} {order}", r.node)
+                    })
+                    .collect();
+                assert_eq!(ran, VPN_MOVED, "{label}");
+                let deadlines: Vec<&Value> = runs
+                    .iter()
+                    .filter(|r| r.kind == action::HUB_SWITCH_PREPARE)
+                    .map(|r| &r.params["deadline"])
+                    .collect();
+                assert!(deadlines.windows(2).all(|w| w[0] == w[1]), "{label}");
+                assert_eq!(
+                    db::get_role("dst", "vpn").await.unwrap().unwrap().status,
+                    "active",
+                    "{label}"
+                );
+                assert!(
+                    db::get_role("src", "vpn").await.unwrap().is_none(),
+                    "{label}"
+                );
+                assert_eq!(
+                    db::get_role("src", "dns").await.unwrap().unwrap().status,
+                    "active",
+                    "{label}"
+                );
+                assert_eq!(db::vpn::active_hubs().await.unwrap(), 1, "{label}");
+                let settings = db::vpn::settings().await.unwrap().unwrap();
+                assert_eq!(settings.hub_node.as_deref(), Some("dst"), "{label}");
+                assert_eq!(settings.address, "10.44.0.5/24", "{label}");
             },
         );
     }

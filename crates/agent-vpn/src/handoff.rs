@@ -341,6 +341,29 @@ pub(crate) fn retire(host: &Host) -> Result<Value, String> {
     })
 }
 
+/// The hub's peers as the kernel runs them now: each key, its latest handshake (Unix seconds, null before the first)
+/// and its traffic. Changes nothing.
+pub fn handshakes(host: &Host) -> Result<Value, String> {
+    let device = host
+        .kernel
+        .device(&host.interface)
+        .map_err(|error| format!("vpn.handshakes_unreadable: {error}"))?
+        .ok_or("vpn.hub_missing: the interface is missing")?;
+    let peers: Vec<Value> = device
+        .peers
+        .iter()
+        .map(|peer| {
+            json!({
+                "public_key": super::keys::encode(&peer.public_key),
+                "last_handshake": peer.last_handshake.map(|at| at.as_secs()),
+                "rx_bytes": peer.rx_bytes,
+                "tx_bytes": peer.tx_bytes,
+            })
+        })
+        .collect();
+    Ok(json!({"interface": host.interface, "listen_port": device.listen_port, "peers": peers}))
+}
+
 #[cfg(test)]
 #[path = "handoff_tests.rs"]
 mod tests;

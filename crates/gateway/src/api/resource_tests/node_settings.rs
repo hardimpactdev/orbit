@@ -286,15 +286,33 @@ async fn relocate_refuses_conflicting_target_roles_with_node_role_conflict(app: 
     }
 }
 
+/// `vpn` moves only through its own playbook, which refuses a fleet with no converged VPN before anything is recorded.
+/// The other protected roles (`dns`, `nats`) have no relocation and stay refused as before.
 #[laravel::test(app = crate::app::testing)]
-async fn relocate_refuses_immutable_vpn_role(app: Application) {
+async fn relocate_admits_vpn_only_through_its_playbook(app: Application) {
     let state = state(&app).await;
-    node("vpn-src", &["vpn"]).await;
+    node("vpn-src", &["vpn", "dns", "nats"]).await;
     node("vpn-dst", &[]).await;
 
     let (status, res) = relocate(&state, "vpn-dst", "vpn", json!({"force": true})).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{res}");
-    assert_eq!(res["error"]["code"], "validation.failed");
+    assert_ne!(status, StatusCode::ACCEPTED, "{res}");
+    assert_ne!(
+        res["error"]["details"]["role"],
+        json!(["Role [vpn] is protected from generic mutation."]),
+        "{res}"
+    );
+    for role in ["dns", "nats"] {
+        let (status, res) = relocate(&state, "vpn-dst", role, json!({"force": true})).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{role}: {res}");
+        assert_eq!(res["error"]["code"], "validation.failed");
+        assert_eq!(
+            res["error"]["details"]["role"],
+            json!([format!(
+                "Role [{role}] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database, vpn."
+            )]),
+            "{role}"
+        );
+    }
     assert!(
         db::list_operations(&db::OperationFilter::default(), 10)
             .await
@@ -302,6 +320,14 @@ async fn relocate_refuses_immutable_vpn_role(app: Application) {
             .is_empty()
     );
     assert!(db::list_roles("vpn-dst").await.unwrap().is_empty());
+    assert_eq!(
+        db::get_role("vpn-src", "vpn")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
 }
 
 #[laravel::test(app = crate::app::testing)]
@@ -1156,7 +1182,7 @@ async fn hub_gateway_relocate_is_refused_with_or_without_force_before_any_operat
         assert_eq!(
             reply["error"]["details"]["role"],
             json!([
-                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database."
+                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress, app-dev, database, vpn."
             ]),
             "{body}"
         );

@@ -257,10 +257,20 @@ async fn peer_policy(hub: &Hub) -> Result<PeerPolicy, JobError> {
             allowed_ips: hub.address.subnet.to_string(),
         },
         dns: PeerDns {
-            server: hub.address.address,
+            server: dns_server(hub).await.map_err(db_err)?,
             domains,
         },
     })
+}
+
+/// Where peers resolve private names: the `dns` owner's WireGuard address, which stays when the hub relocates, or the
+/// hub's own address without one.
+async fn dns_server(hub: &Hub) -> db::Result<Ipv4Addr> {
+    Ok(store::dns_owner_address()
+        .await?
+        .and_then(|address| address.parse::<Ipv4Addr>().ok())
+        .filter(|address| hub.address.subnet.contains(address))
+        .unwrap_or(hub.address.address))
 }
 
 async fn peer_input(hub: &Hub, node: &db::Node) -> Result<Option<Value>, JobError> {

@@ -77,6 +77,34 @@ pub async fn active_hub() -> Result<Option<String>> {
         .await
 }
 
+/// How many nodes hold `vpn` `active`. A hub relocation keeps it at one or fewer at every commit.
+pub async fn active_hubs() -> Result<i64> {
+    Ok(
+        sql("SELECT COUNT(*) FROM node_roles WHERE role = 'vpn' AND status = 'active'")?
+            .scalar::<i64>()
+            .await?
+            .unwrap_or(0),
+    )
+}
+
+/// The WireGuard address of the node that holds `dns` `active`, if any. Peers resolve private names there: it stays
+/// where it is when the `vpn` hub relocates.
+pub async fn dns_owner_address() -> Result<Option<String>> {
+    sql("SELECT n.wireguard_ip FROM node_roles r JOIN nodes n ON n.name = r.node
+         WHERE r.role = 'dns' AND r.status = 'active' AND n.wireguard_ip IS NOT NULL ORDER BY r.node LIMIT 1")?
+    .scalar::<String>()
+    .await
+}
+
+/// Forgets what the hub and the peers last applied, so the next push sends the hub input and the peer policy again.
+/// The zone digest and the first explicit converge stay.
+pub async fn reset_convergence() -> Result<()> {
+    sql("UPDATE vpn SET applied_input = NULL, peer_policy = NULL WHERE id = 1")?
+        .statement()
+        .await?;
+    Ok(())
+}
+
 /// Records what the hub answered to `vpn.converge`.
 pub async fn set_converged(digest: &str, input: &str, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE vpn SET zone_digest = ?1, applied_input = ?2, converged_at = ?3 WHERE id = 1")?

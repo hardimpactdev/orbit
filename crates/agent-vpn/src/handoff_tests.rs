@@ -267,3 +267,31 @@ fn switch_stages_and_makes_a_destination_hub() {
     };
     assert!(render_hub(&f.host, &own).is_err());
 }
+
+#[test]
+fn handshakes_report_every_hub_peer_and_change_nothing() {
+    let f = Fixture::new("orbit");
+    make_hub(&f);
+    let before = f.live_peers();
+    let out = handshakes(&f.host).unwrap();
+    assert_eq!(out["listen_port"], 51820);
+    let mut keys: Vec<&str> = out["peers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["public_key"].as_str().unwrap())
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, [key('E'), key('F')]);
+    // No handshake yet: the fixture kernel reports none.
+    assert!(out["peers"][0]["last_handshake"].is_null());
+    assert_eq!(f.live_peers(), before);
+
+    // A node without the interface has no hub to read.
+    let empty = Fixture::new("orbit");
+    assert!(
+        handshakes(&empty.host)
+            .unwrap_err()
+            .starts_with("vpn.hub_missing")
+    );
+}
