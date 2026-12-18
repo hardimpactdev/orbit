@@ -1119,6 +1119,38 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three
         assert!(subtasks(&s, task).await.is_empty());
         assert!(operations("tasks.feedback_dispatch").await.is_empty());
 
+        // An interactive task takes no automatic red CI round.
+        set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1").await;
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        set("UPDATE tasks SET mode = NULL WHERE id = ?1").await;
+        assert!(subtasks(&s, task).await.is_empty());
+
+        // GitHub refuses to take the queued pull request out of the queue: nothing is recorded, and a later event
+        // starts the round once the withdrawal works.
+        {
+            let mut github = github.lock().unwrap();
+            github.queued = vec![61];
+            github.dequeue_fails = true;
+        }
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        assert!(subtasks(&s, task).await.is_empty());
+        let recorded = db::sql("SELECT COUNT(*) FROM task_feedback_fixups WHERE task_id = ?1")
+            .unwrap().bind(task).scalar::<i64>().await.unwrap();
+        assert_eq!(recorded, Some(0));
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["status"], "waiting_for_review", "{shown}");
+        github.lock().unwrap().dequeue_fails = false;
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "scheduled").await;
+        assert!(github.lock().unwrap().queued.is_empty());
+        for op in operations("tasks.feedback_dispatch").await {
+            assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
+        }
+        assert_eq!(subtasks(&s, task).await.len(), 1);
+        // Start over on the same head with three earlier red CI rounds on other heads.
+        set("DELETE FROM task_feedback_fixups WHERE task_id = ?1").await;
+        set("DELETE FROM tasks WHERE parent_id = ?1").await;
+        set("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1").await;
+
         // After three red CI rounds the next red head flags check_failed instead of a fourth round.
         for (position, head) in [(1, PENDING), (2, WRONG_CHECK), (3, BASE)] {
             let subtask: i64 = db::sql(
@@ -1134,7 +1166,7 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three
         assert_eq!(shown["data"]["attention"]["reason"], "check_failed", "{shown}");
         assert!(shown["data"]["attention"]["message"].as_str().unwrap().contains("lint (failure)"));
         assert_eq!(subtasks(&s, task).await.len(), 3);
-        assert!(operations("tasks.feedback_dispatch").await.is_empty());
+        assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
     }).await;
 }
 

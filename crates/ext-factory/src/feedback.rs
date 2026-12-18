@@ -12,8 +12,10 @@ use orbit_extension::{
 use orbit_proto::instance_check::Commit;
 
 use crate::{
-    github::{CheckRun, CommitStatus},
-    merge::{self, TASKS, connected_repository, github_error, queued, resolve_services},
+    github::{CheckRun, CommitStatus, PullRequest},
+    merge::{
+        self, Repository, TASKS, connected_repository, github_error, queued, resolve_services,
+    },
 };
 
 /// The only App whose check runs count for red CI, as for the Required check.
@@ -205,6 +207,11 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
     {
         return Ok(false);
     }
+    // Red CI leaves the queue before its round is recorded, so a GitHub failure records nothing and a later event
+    // retries. Trusted feedback keeps its local hold even if GitHub is unavailable; redelivery retries the withdrawal.
+    if checks {
+        withdraw(&repository, &pull, &publication.commit).await?;
+    }
     let admission = reviews.record_feedback(task, feedback).await?;
     // A red CI round already recorded for this head is not sent again.
     if admission == FeedbackAdmission::Ignored
@@ -212,13 +219,8 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
     {
         return Ok(false);
     }
-    // Keep the local hold even if GitHub is unavailable. Redelivery can retry withdrawing the queue entry.
-    if queued(&repository, &pull, &publication.commit).await? {
-        repository
-            .github
-            .dequeue(&pull.node_id)
-            .await
-            .map_err(github_error)?;
+    if !checks {
+        withdraw(&repository, &pull, &publication.commit).await?;
     }
     // The round's turn may first wake the task instance, which can outlast the webhook request: it runs as its own
     // Operation under the task lock, so GitHub closing the delivery never drops it.
@@ -230,6 +232,18 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
     )
     .await?;
     Ok(admission == FeedbackAdmission::Recorded)
+}
+
+/// Takes the pull request out of GitHub's merge queue, if it is queued on `head`.
+async fn withdraw(repository: &Repository, pull: &PullRequest, head: &Commit) -> HostResult<()> {
+    if queued(repository, pull, head).await? {
+        repository
+            .github
+            .dequeue(&pull.node_id)
+            .await
+            .map_err(github_error)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

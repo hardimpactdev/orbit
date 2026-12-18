@@ -103,8 +103,9 @@ sequenceDiagram
       GH-)G: A check on the published head completed<br/>check_run · check_suite · status
       %%> Checks:
       %%> - every GitHub Actions run and commit status on the published head has finished and at least one failed; while one still runs, a later event decides, whichever run ends last
-      %%> - the task is `waiting_for_review` with no `needs_attention` flag, the pull request is open on the task's branch with the published head, and GitHub does not report it `mergeable: false`, which a conflict round handles
+      %%> - the task is `mode: automated` and `waiting_for_review` with no `needs_attention` flag, the pull request is open on the task's branch with the published head, and GitHub does not report it `mergeable: false`, which a conflict round handles
       %%> - one round per head: a redelivery or a later event on the same head changes nothing; a check of no trusted account is needed
+      %%> - a queued pull request leaves the merge queue before the round is recorded; when GitHub cannot be read or refuses, nothing is recorded and a later event on the head retries
       alt fewer than three red CI rounds on the task
         G->>D: Append a fixup subtask<br/>Fix red CI · failing check names · head commit
       else three red CI rounds already ran

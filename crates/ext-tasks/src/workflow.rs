@@ -1447,9 +1447,12 @@ pub(crate) async fn record_feedback(
         return Ok(FeedbackAdmission::Ignored);
     }
     let checks = matches!(input.source, FeedbackSource::Checks(_));
-    // Red CI waits on a task that only waits on its pull request, without an operator hold.
+    // Red CI fixes only an automated task that only waits on its pull request, without an operator hold.
     if checks
-        && (group.attention.is_some() || tasks::status_of(&group)? != TaskStatus::WaitingForReview)
+        && (group.attention.is_some()
+            || group.mode.is_interactive()
+            || current.interactive.is_some()
+            || tasks::status_of(&group)? != TaskStatus::WaitingForReview)
     {
         return Ok(FeedbackAdmission::Ignored);
     }
