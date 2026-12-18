@@ -1247,6 +1247,7 @@ async fn refusals_change_nothing() {
         let (status, reply) = call(&s, Method::POST, &format!("{T}/{ended}/cancel"), None).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
         lifecycle_done(&app, &reply["data"], "tasks.cancel").await;
+        super::task_settled(&app, &ended).await;
         let (status, reply) = put(&s, &ended, "implementer", valid.clone()).await;
         assert_eq!(
             (status, code(&reply)),
