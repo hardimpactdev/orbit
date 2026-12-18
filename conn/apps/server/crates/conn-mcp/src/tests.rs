@@ -5196,6 +5196,60 @@ async fn an_unawaited_background_command_does_not_hold_settled_work() {
     assert!(wait["resultRun"].is_null());
 }
 
+/// `conn_thread_read` reports a thread's pending background work as `conn_thread_list` does,
+/// from the same stored shell row.
+#[tokio::test(flavor = "current_thread")]
+async fn a_thread_read_shows_pending_background_work_as_the_list_does() {
+    let f = fixture("read-bg");
+    let mut operator = Client::open(&f.service, client(true)).await;
+    let busy = launch_as_swamp(
+        &mut operator,
+        "Dev server",
+        "background-task",
+        "auto",
+        "default",
+    )
+    .await;
+    let idle = launch_as_swamp(&mut operator, "Plain", "hello", "auto", "default").await;
+    for thread in [&busy, &idle] {
+        operator
+            .ok(
+                "conn_thread_wait",
+                json!({"threadId": thread, "timeoutMs": 5000}),
+            )
+            .await;
+    }
+    let list = operator
+        .ok("conn_thread_list", json!({"allProjects": true}))
+        .await;
+    for (thread, pending) in [(&busy, true), (&idle, false)] {
+        let listed = list["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["threadId"] == thread.as_str())
+            .unwrap();
+        let read = operator
+            .ok("conn_thread_read", json!({"threadId": thread}))
+            .await;
+        let tasks = &read["thread"]["pendingBackgroundTasks"];
+        assert_eq!(tasks, &listed["pendingBackgroundTasks"], "{thread}");
+        assert_eq!(
+            read["thread"]["blockedOnThreadWait"],
+            listed["blockedOnThreadWait"]
+        );
+        assert_eq!(
+            tasks
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["kind"] == "command"),
+            pending,
+            "{tasks}"
+        );
+    }
+}
+
 /// User messages of `thread` that name `task_id`: the parent's wakes for that task. The fake
 /// provider's `echo:` answer to a wake names the task too, so assistant messages do not count.
 async fn wakes_for(f: &Fixture, thread: &str, task_id: &str) -> usize {
