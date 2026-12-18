@@ -1605,9 +1605,9 @@ async fn launch_rejects_unsupported_codex_effort() {
         assert_eq!(launched["modelSelection"]["model"], model);
     }
 
-    // Another environment's delegate launch keeps its admission as it was.
-    let delegated = c
-        .ok(
+    // Another environment's delegate launch meets the engine's admission as every launch does.
+    let (code, message) = c
+        .failure(
             crate::remote_tasks::DELEGATE_LAUNCH,
             json!({"projectId": project_id(), "title": "delegated", "message": "hello",
                 "delegatedFrom": {"environmentId": "env-peer", "threadId": "parent-there", "title": "P"},
@@ -1615,11 +1615,8 @@ async fn launch_rejects_unsupported_codex_effort() {
                     "options": {"reasoningEffort": "high"}}}),
         )
         .await;
-    settle(&mut c, &delegated).await;
-    assert_eq!(
-        delegated["modelSelection"]["options"],
-        json!([{"id": "reasoningEffort", "value": "high"}])
-    );
+    assert_eq!(code, "invalid_request", "{message}");
+    assert!(message.contains("\"high\""), "{message}");
 }
 
 /// A choice accepted while the model listed it still replays after discovery drops it; a

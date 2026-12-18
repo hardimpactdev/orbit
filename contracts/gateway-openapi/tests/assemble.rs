@@ -7,9 +7,9 @@ use orbit_gateway_openapi::{
 };
 use orbit_gateway_operations::{
     Access, Auth, Body, ConnMe, ErrorBody, HeldSession, InstanceResolution, KernelObservation,
-    Method, OPERATIONS, Operation, OperationRecord, Response, Schema,
+    Method, OPERATIONS, Operation, OperationRecord, ProjectDestination, Response, Schema,
     conn_environment_session as session, conn_me, instance_resolve as resolve,
-    instance_wake as wake, operation_show as show,
+    instance_wake as wake, operation_show as show, project_destination_resolve as destination,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -132,6 +132,7 @@ fn missing_duplicate_and_leftover_routes_are_refused() {
         &wake::OPERATION,
         &conn_me::OPERATION,
         &resolve::OPERATION,
+        &destination::OPERATION,
     ];
     let err = assemble(DOCUMENT, &without_show, &fixtures()).expect_err("orphan");
     assert_eq!(err, ExportError::Orphan(SHOW_PATH.into()));
@@ -236,6 +237,7 @@ fn http_only_is_explicit_on_every_derived_operation() {
         wake::OPERATION.auth,
         conn_me::OPERATION.auth,
         resolve::OPERATION.auth,
+        destination::OPERATION.auth,
     ];
     assert_eq!(
         auth,
@@ -250,6 +252,10 @@ fn http_only_is_explicit_on_every_derived_operation() {
             },
             Auth {
                 access: Access::ServingNodeGrant,
+                http_only: false
+            },
+            Auth {
+                access: Access::AnyNodeGrant,
                 http_only: false
             },
             Auth {
@@ -330,6 +336,10 @@ fn derived_schemas_agree_with_the_wire_types() {
     let me: Value = serde_json::from_str(include_str!("../../conn-me.json")).expect("conn-me.json");
     agrees::<ConnMe>("ConnMe", &me["bound"]["data"]);
     agrees::<InstanceResolution>("InstanceResolution", &json!({ "instance_id": 263 }));
+    agrees::<ProjectDestination>(
+        "ProjectDestination",
+        &json!({ "project_id": 12, "project_slug": "ludix", "instance_id": 263, "effective_root": "public" }),
+    );
     let derived = components();
     let names: Vec<&String> = derived.keys().collect();
     assert_eq!(
@@ -342,6 +352,7 @@ fn derived_schemas_agree_with_the_wire_types() {
             "ErrorResponse",
             "ConnMe",
             "InstanceResolution",
+            "ProjectDestination",
             "KernelObservation",
             "TimeObservation",
             "TimeSourceKind",
@@ -529,6 +540,9 @@ fn every_example_decodes_with_its_operation() {
                     "instance-wake" => wake::decode(r.status, &bytes).map(|_| ()),
                     "conn-me" => conn_me::decode(r.status, &bytes).map(|_| ()),
                     "instance-resolve" => resolve::decode(r.status, &bytes).map(|_| ()),
+                    "project-destination-resolve" => {
+                        destination::decode(r.status, &bytes).map(|_| ())
+                    }
                     other => panic!("{other}: no reader"),
                 };
                 ok.unwrap_or_else(|err| panic!("{at}: {err}"));

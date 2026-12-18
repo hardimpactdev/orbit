@@ -1,6 +1,6 @@
 //! The DNS server over real sockets on loopback, on a port the kernel picks.
 
-use std::net::UdpSocket;
+use std::{collections::BTreeMap, net::UdpSocket};
 
 use hickory_server::proto::{
     op::{Message, MessageType, OpCode, Query},
@@ -173,4 +173,130 @@ fn upstreams_skip_loopback_and_the_hub_itself() {
             "8.8.8.8".parse().unwrap()
         ]
     );
+}
+
+/// A `vpn/dns.json` and its digest as this agent wrote them before the zone moved to `orbit-vpn-zone` (91abb4f2).
+const PUBLISHED: &str = r#"{"listen":"10.6.0.1","zone":{"records":{"app.test":"10.6.0.9","gateway.orbit":"10.6.0.2","shop.example.com":"10.6.0.9"},"suffixes":{"beast":"10.6.0.5","dev.test":"10.6.0.8","test":"10.6.0.7"},"requesters":{"10.6.0.5":"beast","10.6.0.6":"sabre","10.6.0.10":"laptop","fd00::7":"phone"},"overrides":{"beast":{"app.test":"192.168.6.20","test":"192.168.6.20"},"sabre":{"test":"192.168.6.20"}}}}"#;
+const PUBLISHED_DIGEST: &str = "5579373d17b6491cfcedc116791458b1ffee8d3258c89c0910f672c001067b4a";
+
+#[test]
+fn the_saved_file_and_its_digest_are_unchanged_by_the_shared_zone() {
+    let dir = state();
+    let dns = Dns::detached(&dir);
+    let published: Published = serde_json::from_str(PUBLISHED).unwrap();
+    let out = dns.apply(published.clone()).unwrap();
+    assert_eq!(out["digest"], PUBLISHED_DIGEST);
+    assert_eq!(fs::read(&dns.file).unwrap(), PUBLISHED.as_bytes());
+    assert_eq!(dns.saved().unwrap(), Some(published.clone()));
+    // Writing the same bytes back is no change.
+    let file: Published = serde_json::from_slice(&fs::read(&dns.file).unwrap()).unwrap();
+    assert_eq!(dns.apply(file).unwrap()["changed"], false);
+    assert_eq!(hex(&Sha256::digest(PUBLISHED.as_bytes())), PUBLISHED_DIGEST);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_invalid_saved_zone_is_refused_at_startup_and_left_on_disk() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    let file = PathBuf::from(&dir).join("vpn").join("dns.json");
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    // Readable JSON, but an override for a node that is no requester and a name the agent never answers.
+    let invalid = br#"{"listen":"127.0.0.1","zone":{"records":{"Bad Name":"10.6.0.2"},"suffixes":{},"requesters":{},"overrides":{"ghost":{"test":"10.6.0.3"}}}}"#;
+    fs::write(&file, invalid).unwrap();
+
+    let err = Dns::new(None, &dir, 0).saved().unwrap_err();
+    assert!(err.contains("vpn.dns_zone_invalid"), "{err}");
+    assert!(err.contains("dns.json"), "names the file: {err}");
+
+    let dns = Dns::start(runtime.handle().clone(), &dir, 0);
+    assert_eq!(dns.port(), None, "the listener stays down");
+    assert_eq!(
+        **dns.zone.read().unwrap(),
+        Zone::default(),
+        "nothing is served"
+    );
+    assert_eq!(
+        fs::read(&file).unwrap(),
+        invalid,
+        "the file is left as it was"
+    );
+
+    // A valid zone from the Gateway replaces it and serves.
+    let out = dns
+        .apply(Published {
+            listen: "127.0.0.1".parse().unwrap(),
+            zone: zone(),
+        })
+        .unwrap();
+    assert_eq!(out["changed"], true);
+    let port = dns.port().expect("listening");
+    assert_eq!(
+        addresses(&ask(port, "gateway.orbit.", RecordType::A)),
+        vec![("10.6.0.2".to_string(), 30)]
+    );
+    drop(dns);
+
+    // A valid saved zone still loads and serves at startup.
+    let again = Dns::start(runtime.handle().clone(), &dir, 0);
+    let port = again.port().expect("listening");
+    assert_eq!(
+        addresses(&ask(port, "gateway.orbit.", RecordType::A)),
+        vec![("10.6.0.2".to_string(), 30)]
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_invalid_apply_leaves_the_saved_file_and_the_served_zone_unchanged() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    let dns = Dns::new(Some(runtime.handle().clone()), &dir, 0);
+    let good = Published {
+        listen: "127.0.0.1".parse().unwrap(),
+        zone: zone(),
+    };
+    dns.apply(good.clone()).unwrap();
+    let port = dns.port().expect("listening");
+    let saved = fs::read(&dns.file).unwrap();
+
+    let mut orphan = zone();
+    orphan
+        .records
+        .insert("gateway.orbit".into(), "10.6.0.4".parse().unwrap());
+    orphan.overrides.insert("ghost".into(), BTreeMap::new());
+    let mut bad_name = zone();
+    bad_name
+        .records
+        .insert("Not A Name".into(), "10.6.0.4".parse().unwrap());
+    bad_name
+        .records
+        .insert("gateway.orbit".into(), "10.6.0.4".parse().unwrap());
+    for zone in [orphan, bad_name] {
+        let err = dns
+            .apply(Published {
+                listen: "127.0.0.2".parse().unwrap(),
+                zone,
+            })
+            .unwrap_err();
+        assert!(err.starts_with("vpn.dns_zone_invalid"), "{err}");
+        assert_eq!(
+            fs::read(&dns.file).unwrap(),
+            saved,
+            "the saved file is untouched"
+        );
+        assert_eq!(
+            **dns.zone.read().unwrap(),
+            good.zone,
+            "the served zone is untouched"
+        );
+        assert_eq!(dns.port(), Some(port), "the listener stays where it was");
+        assert_eq!(dns.saved().unwrap(), Some(good.clone()));
+        assert_eq!(
+            addresses(&ask(port, "gateway.orbit.", RecordType::A)),
+            vec![("10.6.0.2".to_string(), 30)],
+            "the previous zone still answers"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
