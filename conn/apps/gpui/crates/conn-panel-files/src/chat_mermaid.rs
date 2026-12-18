@@ -1,5 +1,5 @@
-//! Mermaid fences in the chat. The chat draws them with the Files panel's page: the same Orbit
-//! renderer, dot-grid canvas, CSP and escaping. Inline the page only shows the chart and
+//! Mermaid fences in the chat. The chat draws them with the Files panel's page: the same shared
+//! sequence and flowchart renderer, dot-grid canvas, CSP and escaping. Inline the page only shows the chart and
 //! reports the height that shows it whole. Expanded it pans, zooms and fits like the Files
 //! preview.
 
@@ -16,14 +16,10 @@ const EXPANDED_INSET_PX: f32 = 16.0;
 /// Longest error text kept from a page message.
 const MAX_ERROR_CHARS: usize = 300;
 
-/// Whether the installed renderer draws this kind of chart. Orbit's renderer draws Mermaid
-/// `sequenceDiagram` charts; any other kind stays source.
+/// Whether the installed renderer draws this kind of chart: a Mermaid `sequenceDiagram` or
+/// flowchart, as the Files panel previews. Any other kind stays source.
 pub fn is_supported(source: &str) -> bool {
-    source
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with("%%"))
-        == Some("sequenceDiagram")
+    mermaid::DiagramKind::detect(source).is_some()
 }
 
 /// Where the chat shows a chart.
@@ -112,20 +108,48 @@ mod tests {
 ";
 
     #[test]
-    fn mermaid_sequence_charts_are_the_supported_kind() {
+    fn mermaid_sequence_charts_and_flowcharts_are_the_supported_kinds() {
         assert!(is_supported(SEQUENCE));
         assert!(is_supported("%% kind: x\n\n  sequenceDiagram  \nA->>B: hi"));
         for source in [
             "flowchart TD\nA-->B",
             "graph LR\nA-->B",
+            "graph\nA-->B",
+            "graph LR; A-->B",
+            "%%{init: {\"flowchart\": {\"curve\": \"basis\"}}}%%\nflowchart LR\nA-->B",
+            "---\ntitle: Deploy\n---\nflowchart TB\nA-->B",
+            "\r\n  flowchart TD\r\nA-->B",
+        ] {
+            assert!(is_supported(source), "{source:?}");
+        }
+        for source in [
             "classDiagram\nA <|-- B",
+            "stateDiagram-v2\n[*] --> A",
+            "erDiagram\nA ||--o{ B : has",
+            "gantt\ntitle x",
+            "pie\n\"a\": 1",
+            "flowchart-elk TD\nA-->B",
+            "flowcharts\nA-->B",
+            "graphs LR",
+            // The sequence renderer reads no front matter.
             "---\ntitle: x\n---\nsequenceDiagram",
+            // Front matter that never closes.
+            "---\ntitle: x\nflowchart TD",
             "sequenceDiagram2",
             "",
             "%% only a comment",
         ] {
             assert!(!is_supported(source), "{source:?}");
         }
+        // The chat gates on the very check the Files page draws with.
+        assert_eq!(
+            mermaid::DiagramKind::detect("graph TD\nA-->B"),
+            Some(mermaid::DiagramKind::Flowchart)
+        );
+        assert_eq!(
+            mermaid::DiagramKind::detect(SEQUENCE),
+            Some(mermaid::DiagramKind::Sequence)
+        );
     }
 
     #[test]
@@ -149,6 +173,19 @@ mod tests {
         }
         assert!(inline.contains(r#""top":12.0"#) && inline.contains(r#""edge":12.0"#));
         assert!(expanded.contains(r#""top":16.0"#) && expanded.contains(r#""edge":16.0"#));
+        // A flowchart fence gets the same page, mounted as a flowchart.
+        let flow = "flowchart TD\nA[\"</script>\"] --> B";
+        for placement in [Placement::Inline, Placement::Expanded] {
+            let page = page(flow, &tokens, "__CONN_DOC_n2__:", placement);
+            assert!(page.contains("default-src 'none'; script-src 'nonce-__CONN_DOC_n2__'"));
+            assert!(page.contains(mermaid::RENDERER));
+            assert!(page.contains(r#""diagram":"flowchart""#));
+            assert_eq!(page.to_ascii_lowercase().matches("</script").count(), 2);
+        }
+        assert!(
+            page(source, &tokens, "__CONN_DOC_n1__:", Placement::Inline)
+                .contains(r#""diagram":"sequence""#)
+        );
     }
 
     #[test]
