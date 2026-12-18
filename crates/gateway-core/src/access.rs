@@ -607,6 +607,10 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         // A host name names no Instance before the lookup: admission needs any access, then the handler checks the
         // resolved Instance's own scope.
         "instances/resolve" if matches!(*method, Method::GET | Method::HEAD) => Scope::Collection,
+        // An environment ID names no Instance before the lookup either: the handler checks the Instance that holds it.
+        "project-destinations/resolve" if matches!(*method, Method::GET | Method::HEAD) => {
+            Scope::Collection
+        }
         "conn/environments" if *method == Method::POST => Scope::Peer,
         "conn/environments/{environment}" if *method == Method::DELETE => Scope::Peer,
         "conn/environments/{environment}/session" => param("environment")

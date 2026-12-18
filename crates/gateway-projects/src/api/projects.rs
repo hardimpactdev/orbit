@@ -5,6 +5,9 @@
 //! minus task, maintenance, review-and-merge, container and engine settings. Projects are
 //! Gateway records only: no Node contact and no Operation.
 
+mod destination;
+#[cfg(test)]
+mod destination_tests;
 pub mod detect;
 mod dev_deploy_steps;
 pub mod processes;
@@ -46,6 +49,11 @@ use crate::validation::process::StrictValue;
 use rules::{Errors, ProjectType};
 
 pub fn routes(route: &mut super::Api<'_>) {
+    // Outside `/projects/{project}`, so no Project slug collides with it.
+    route.defined(
+        &crate::orbit_gateway_operations::project_destination_resolve::OPERATION,
+        destination::resolve,
+    );
     route.get("project:list", "/projects", list);
     route.post("project:create", "/projects", create);
     route.get("project:show", "/projects/{project}", show);
