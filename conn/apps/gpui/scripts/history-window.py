@@ -274,10 +274,9 @@ def prove(app, server_bin, directory, phases, expect_baseline):
               state, "--sdk-host", "/usr/bin/false", "--no-browser"]
     relay = Relay(port)
     url = f"http://127.0.0.1:{relay.port}/"
-    env = dict(os.environ, HOME=str(home), CONN_GPUI_SERVER=url, CONN_GPUI_CONFIG_DIR=str(config),
+    env = dict(os.environ, HOME=str(home), CONN_GPUI_CONFIG_DIR=str(config),
                CONN_GPUI_ORBIT_SYNC="0", CONN_GPUI_PERF_LOG="1",
                CONN_GPUI_AUTOMATION=str(automation), CONN_GPUI_DISABLE_CONTROL_SOCKET="1",
-               CONN_GPUI_TOKEN_FILE=str(token_file),
                CONN_GPUI_WINDOW=",".join(map(str, WINDOW)))
     for key in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "CARGO_HTTP_PROXY"):
         env.pop(key, None)
@@ -304,6 +303,7 @@ def prove(app, server_bin, directory, phases, expect_baseline):
         bs.until(listening, "GPUI automation")
         client = AutomationClient(int(automation.read_text()))
         stack.callback(client.close)
+        client.connect_dev_server(url, token_file)
         return client
 
     def say_done(thread, text):

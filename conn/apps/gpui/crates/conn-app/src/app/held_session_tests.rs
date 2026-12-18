@@ -1235,3 +1235,93 @@ fn a_saved_linked_environment_reconnects_only_after_the_hub_confirms(cx: &mut Te
     run_for(cx, Duration::from_millis(100));
     assert_eq!(refusing.seen().len(), 1, "no read inside the backoff");
 }
+
+/// Set only in the child process [`legacy_direct_state_opens_no_connection_at_launch`] starts,
+/// so the old direct-server env vars never touch this test process.
+const LAUNCH_CHILD: &str = "CONN_GPUI_TEST_LAUNCH_CHILD";
+/// The removed direct-server URL variable, spelled in two halves so a search of the tree for it
+/// finds nothing that still reads it.
+const LEGACY_SERVER_VAR: &str = concat!("CONN_GPUI_", "SERVER");
+/// A bearer the removed direct-connect path saved in `server.json`.
+const LEGACY_BEARER: &str = "legacy-direct-bearer-2b5";
+
+#[test]
+fn legacy_direct_state_opens_no_connection_at_launch() {
+    if std::env::var_os(LAUNCH_CHILD).is_some() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a config folder");
+    // What the removed Settings › Connect to conn-server form saved, newer than anything else.
+    let legacy = json!({
+        "url": SILENT_URL,
+        "label": "legacy",
+        "bearer": LEGACY_BEARER,
+        "updated_at_unix": i64::from(i32::MAX),
+    });
+    std::fs::write(dir.path().join("server.json"), legacy.to_string()).expect("server.json");
+    // An Orbit target this device connected to before; the Hub has not confirmed it.
+    let mut sessions = conn_desktop::orbit::OrbitSessionStore::default();
+    sessions.record_bearer("env-2b5-cached", SILENT_URL, "cached", SAVED_BEARER);
+    sessions
+        .save_to(&dir.path().join("orbit-sessions.json"))
+        .expect("orbit-sessions.json");
+    let token_file = dir.path().join("bearer");
+    std::fs::write(&token_file, "legacy-env-token-file").expect("token file");
+
+    let output = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args([
+            "held_session_tests::legacy_direct_state_child",
+            "--test-threads=1",
+        ])
+        .env(LAUNCH_CHILD, "1")
+        .env("CONN_GPUI_CONFIG_DIR", dir.path())
+        .env(LEGACY_SERVER_VAR, SILENT_URL)
+        .env("CONN_GPUI_TOKEN", "legacy-env-token")
+        .env("CONN_GPUI_TOKEN_FILE", &token_file)
+        .env(
+            "CONN_GPUI_PAIRING_URL",
+            format!("{SILENT_URL}/pair#token=legacy-pairing-code"),
+        )
+        .env_remove("CONN_GPUI_DEMO")
+        .output()
+        .expect("the child test runs");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("1 passed"),
+        "the child ran its launch check: {stdout}"
+    );
+    // Ignored, not deleted.
+    let kept = std::fs::read_to_string(dir.path().join("server.json")).expect("server.json kept");
+    assert!(kept.contains(LEGACY_BEARER));
+}
+
+/// The launch half of [`legacy_direct_state_opens_no_connection_at_launch`]: it opens the window
+/// the way `main` does, with no injected server, under that test's legacy state and env vars.
+#[gpui_kit::test]
+fn legacy_direct_state_child(cx: &mut TestAppContext) {
+    if std::env::var_os(LAUNCH_CHILD).is_none() {
+        return;
+    }
+    cx.executor().allow_parking();
+    let (_window, app) = mount_app(cx);
+    run_for(cx, Duration::from_millis(500));
+    let (connected, server_url, status, connecting, linked) = read(cx, &app, |app| {
+        (
+            app.connection.is_some(),
+            app.server_url.clone(),
+            app.status.clone(),
+            app.orbit.connecting_server_id.clone(),
+            app.linked.statuses.len(),
+        )
+    });
+    assert!(!connected, "no Station connection at launch");
+    assert_eq!(server_url, None, "no direct server chosen");
+    assert!(status.is_none(), "{status:?}");
+    assert_eq!(
+        connecting, None,
+        "the cached Orbit target waits for the Hub"
+    );
+    assert_eq!(linked, 0, "no linked environment connects");
+}

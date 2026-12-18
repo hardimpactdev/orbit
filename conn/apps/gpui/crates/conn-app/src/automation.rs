@@ -23,6 +23,9 @@
 //! - `{"cmd":"sidebar"}`, `{"cmd":"panel","tab":"files"}`, `{"cmd":"close-panel"}`
 //! - `{"cmd":"resize","width":1440,"height":900}`
 //! - `{"cmd":"deep-link","url":"conn://document/orbit/341"}`: open a deep link as macOS would
+//! - `{"cmd":"connect-dev-server","url":"http://127.0.0.1:3891","token_file":".."}`: connect to a
+//!   disposable dev server with the bearer in `token_file`. The scripts' only way to reach a
+//!   server without an Orbit Hub; the app itself connects only to Hub-confirmed Orbit targets.
 
 use conn_state::RightPanelTab;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
@@ -189,6 +192,13 @@ pub(crate) async fn run(
         "connect-saved-environment" => {
             app.update(cx, |app, cx| {
                 app.automation_connect_saved(text(cmd, "id"), cx)
+            })
+            .map_err(|e| err(e.into()))??;
+            Ok(json!(true))
+        }
+        "connect-dev-server" => {
+            app.update(cx, |app, cx| {
+                app.automation_connect_dev_server(text(cmd, "url"), text(cmd, "token_file"), cx)
             })
             .map_err(|e| err(e.into()))??;
             Ok(json!(true))

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Verify Desktop late-connect device caching in a real macOS GPUI window.
 
-Launches the automation-enabled `conn-app` binary with NO startup server (no `CONN_GPUI_SERVER`,
-no `server.json`, and `orbit-sessions.json` with `active_server_id: null`), then connects through
+Launches the automation-enabled `conn-app` binary with NO startup server (the app has no
+direct-server env var, and `orbit-sessions.json` has `active_server_id: null`), then connects through
 `connect-saved-primary` (`connect_orbit_target` -> `connect_to_server_config` -> `reset` ->
 `start_engine`) and proves:
 1. Unvisited thread background-syncs into `threads.sqlite3`.
