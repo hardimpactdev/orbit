@@ -40,8 +40,10 @@ sequenceDiagram
       opt Destination supports root refresh
         G->>D: Claim the pair and record the destination root stage before allocation
       end
-      G->>S: Hold the source against deployment while cloning both halves locally
-      S->>S: Release the hold, scrub and snapshot the stopped staging pair
+      G->>S: Request the container snapshot with the destination's inner refresh preference
+      S->>S: Hold the source against deployment, check the full seed and clone the container
+      %%> For a nested default, also clone the paired inner snapshot unless the destination requested ZFS refresh.
+      S->>S: Release the hold, snapshot any temporary inner volume, then scrub and snapshot the stopped container
       loop Container and, for nested defaults, inner volume
         alt Inner volume and destination offers ZFS refresh
           G->>D: Track both persistent stages before allocation
@@ -52,6 +54,7 @@ sequenceDiagram
             S->>S: Keep only the requested seed and at most one earlier seed, restore to the requested seed and check again
             S-->>G: Seal the whole stage offer with its transfer mode
           else Snapshot transfer
+            S->>S: If the temporary inner volume is missing, recheck both snapshots and clone and snapshot the inner volume under the source hold
             S-->>G: Seal only the selected snapshot
           end
         else Container or snapshot-only peer
@@ -98,7 +101,7 @@ sequenceDiagram
         %%> Skip intermediate revisions. A failure on the current revision waits for a retry signal.
       end
       G->>D: After completion or Gateway restart, recover tracked work for terminal Operations
-      G->>S: Revoke access and remove only the owned staging pair
+      G->>S: Revoke access and remove only the owned temporary resources
       opt Disabled or source removed and no open transfer for the pair
         G->>S: Remove the owned inner source stage when tracked
         G->>T: Remove the owned root and inner destination stages independently when tracked
