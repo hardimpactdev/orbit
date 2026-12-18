@@ -1,6 +1,6 @@
 # Proof cases for Slice 5 `node` family: `node:role:relocate` (`node.role_relocate`).
 # Ported from archived Orbit contract specs
-# and aligned with crates/gateway/src/api/node_settings.rs & operations/relocate.rs.
+# and aligned with crates/gateway/src/api/node_relocate.rs & operations/relocate.rs.
 command: node:role:relocate
 chart: node/role-relocate
 target: app-prod
@@ -84,3 +84,117 @@ cases:
           expect: {status: 404, code: not_found, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: hub-gateway-relocation-refused
+    batch: enrolled-nodes
+    covers: [refused, validation, gateway, hub, mcp]
+    summary: >-
+      Relocating Hub (role `gateway`) over HTTP or MCP, with or without force, returns 422 validation.failed naming
+      the relocatable roles, starts no Operation, and leaves Hub's address, roles, DNS, and access grants as they were.
+    setup:
+      # Pin a known access grant on Hub so the after-snapshot can show it still holds.
+      - api: {method: PUT, path: nodes/gateway/access/app-prod, expect: {status: 200, request: none}}
+      - api:
+          method: GET
+          path: nodes/gateway
+          save:
+            data.host: hub_host
+            data.lan_ip: hub_lan_ip
+            data.roles: hub_roles
+            data.dns.resolver: hub_dns_resolver
+            data.dns.public_upstreams: hub_dns_upstreams
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.name, equals: gateway}
+      - api:
+          method: GET
+          path: nodes/app-prod/roles
+          save: {data: target_roles}
+          expect: {status: 200, request: none}
+      - api:
+          method: GET
+          path: nodes/gateway
+          as: app-prod
+          expect: {status: 200, request: none, json: [{path: data.name, equals: gateway}]}
+    act:
+      - api:
+          method: POST
+          path: nodes/app-prod/roles/gateway/relocate
+          body: {force: true}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+            json:
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress."}
+      - api:
+          method: POST
+          path: nodes/app-prod/roles/gateway/relocate
+          body: {force: true, from: gateway}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+            json:
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress."}
+      - api:
+          method: POST
+          path: nodes/app-prod/roles/gateway/relocate
+          body: {force: false}
+          expect:
+            status: 422
+            code: validation.failed
+            request: none
+            json:
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress."}
+      - mcp:
+          tool: node-role-relocate
+          arguments: {node: app-prod, role: gateway, force: true}
+          is_error: true
+          expect:
+            status: 200
+            code: validation.failed
+            request: none
+            json:
+              - {path: status, equals: 422}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress."}
+      - mcp:
+          tool: node-role-relocate
+          arguments: {node: app-prod, role: gateway, force: false}
+          is_error: true
+          expect:
+            status: 200
+            code: validation.failed
+            request: none
+            json:
+              - {path: status, equals: 422}
+              - {path: error.details.role.0, equals: "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress."}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+      - api:
+          method: GET
+          path: nodes/gateway
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.host, equals: "${hub_host}"}
+              - {path: data.lan_ip, equals: "${hub_lan_ip}"}
+              - {path: data.roles, equals: "${hub_roles}"}
+              - {path: data.dns.resolver, equals: "${hub_dns_resolver}"}
+              - {path: data.dns.public_upstreams, equals: "${hub_dns_upstreams}"}
+      - api:
+          method: GET
+          path: nodes/app-prod/roles
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data, equals: "${target_roles}"}
+      - api:
+          method: GET
+          path: nodes/gateway
+          as: app-prod
+          expect: {status: 200, request: none, json: [{path: data.name, equals: gateway}]}

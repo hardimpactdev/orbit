@@ -4,8 +4,11 @@ sequenceDiagram
   participant T as Destination Node
   participant S as Source Node
   C->>G: POST /api/v1/nodes/{node}/roles/{role}/relocate
-  G->>G: Validate and hold both Nodes
-  alt refused
+  G->>G: Check the role can move, then validate and hold both Nodes
+  alt role is gateway (Hub), even with force
+    G-->>C: 422 validation.failed with no Operation
+    Note over G: Hub stays on its serving host
+  else other refusal
     G-->>C: 403, 404, 409, or 422
   else admitted
     G-->>C: 202 Accepted with Operation ID

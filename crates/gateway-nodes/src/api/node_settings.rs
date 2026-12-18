@@ -4,8 +4,9 @@
 //!   (subjects, consumer, permissions), so only a node whose agent never connected (an operator device) is renamed. The
 //!   WireGuard key is set only for an operator device: a Linux node's agent makes its own key. Setting
 //!   `wireguard_ip` or `wireguard_public_key` needs Gateway authority; a grant to the node is not enough.
-//! - `POST /nodes/{node}/roles/{role}/relocate` with `force: true` and an optional `from`: moves `gateway`,
-//!   `websocket`, or `ingress` to `{node}` (Operation `node.role_relocate`, [`crate::operations::relocate`]).
+//! - `POST /nodes/{node}/roles/{role}/relocate` with `force: true` and an optional `from`: moves `websocket`
+//!   or `ingress` to `{node}` (Operation `node.role_relocate`, [`crate::operations::relocate`]). Hub (`gateway`) stays
+//!   on its serving host: a request to move it is refused with `422 validation.failed`.
 //!
 //! Ported from Orbit's `UpdateNodeRequest`, `UpdateNodeAction::record`, `SetNodeWireGuardKeyRequest` and
 //! `SetNodeWireGuardKeyAction`, `RelocateNodeRoleRequest` and `NodeRoleRelocateInput::prepare`. Left out with their
