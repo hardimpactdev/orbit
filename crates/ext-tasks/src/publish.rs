@@ -147,6 +147,43 @@ pub(crate) fn schedule(host: Arc<dyn Host>, task: i64) {
     });
 }
 
+/// Follows up a publication retry that `task:start` ran under its own task lock, once that lock is released, as
+/// [`schedule`] does: after a publication, the merge queue looks at the pull request again, since a retried head may
+/// bring no new GitHub event; then the waiting task may park, whether the retry published or failed again.
+pub(crate) fn follow_up(host: Arc<dyn Host>, task: i64, retried: &HostResult<()>) {
+    let published = retried.is_ok();
+    laravel::task::spawn(async move {
+        match host.lock(SLUG, &task.to_string()).await {
+            Ok(lock) => drop(lock),
+            Err(error) => {
+                tracing::warn!(
+                    task,
+                    code = error.code,
+                    "Could not follow up the publication retry"
+                );
+                return;
+            }
+        }
+        if published
+            && let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await
+            && let Err(error) = queue.task_published(task).await
+        {
+            tracing::warn!(
+                task,
+                code = error.code,
+                "The merge queue could not look at the retried publication"
+            );
+        }
+        if let Err(error) = crate::park::consider(&host, task).await {
+            tracing::warn!(
+                task,
+                code = error.code,
+                "Could not look at parking the task"
+            );
+        }
+    });
+}
+
 /// Releases the approved commit while the caller owns the task lock.
 pub(crate) async fn release(host: &Arc<dyn Host>, task: i64) -> HostResult<()> {
     // A merged pull request is the task's result: nothing more is published to its branch, and the task, which only

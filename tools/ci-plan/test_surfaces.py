@@ -226,11 +226,12 @@ class SelectorTests(unittest.TestCase):
         # prose and select nothing.
         for path in ("contracts/gateway-openapi/src/lib.rs", "contracts/gateway-openapi/check-shape.sh",
                      "contracts/gateway-openapi/Cargo.toml", "contracts/gateway-openapi/tests/assemble.rs",
-                     "contracts/gateway-operations/tests/session_contract.rs"):
+                     "contracts/gateway-operations/tests/session_contract.rs",
+                     "contracts/gateway-operations/tests/new_contract.rs"):
             with self.subTest(path):
                 result = self.select(path)
                 self.assertTrue(result.contracts and result.gateway_api and result.typescript)
-                # The definitions' sources and the gate's test files are the light inventory's too.
+                # The definitions' sources and tests are the gate name check's (light inventory) too.
                 light = path.startswith("contracts/gateway-operations/")
                 self.assertEqual(result.jobs(), {"conn-checks"} | ({"tooling"} if light else set()))
                 self.assertFalse(result.full or result.server_release)
@@ -340,7 +341,14 @@ class SelectorTests(unittest.TestCase):
                      "swamp/proof/conn/conn.cases.yaml"):
             with self.subTest(path):
                 self.assertTrue(self.select(path).gateway_inventory, path)
-        for path in ("docs/index.mdx", "crates/gateway/Cargo.toml", "crates/gateway/tests/x.rs", "dev/cargo.sh",
+        # The gate name check resolves names in a `.rs` file below its crates' src/ and tests/, so a new
+        # test file there (which could define a name twice) runs it; nothing else in those crates does.
+        for crate in surfaces.GATE_CRATES:
+            for path in (f"{crate}/tests/new_contract.rs", f"{crate}/src/new_module.rs"):
+                with self.subTest(path):
+                    self.assertTrue(self.select(path).gateway_inventory, path)
+        for path in ("docs/index.mdx", "crates/gateway/Cargo.toml", "crates/gateway/benches/x.rs",
+                     "crates/gateway/tests/fixture.txt", "crates/agent/tests/x.rs", "dev/cargo.sh",
                      "contracts/typescript/README.md", "README.md"):
             with self.subTest(path):
                 self.assertFalse(self.select(path).gateway_inventory, path)

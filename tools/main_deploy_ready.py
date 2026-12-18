@@ -41,7 +41,7 @@ def releases(base):
             changed = json.loads(line.removeprefix("releases="))
             if not isinstance(changed, list) or not all(isinstance(name, str) for name in changed):
                 raise ValueError(f"{base}: invalid releases list")
-            # Unlike runtime.rs, ignore unrelated packages so a DNS-only release
+            # As runtime.rs, ignore unrelated packages so a DNS-only release
             # cannot invalidate both runtime builds until both are republished.
             return [name for name in changed if name in BINARIES]
     raise ValueError(f"{base}: planner returned no releases")

@@ -157,6 +157,7 @@
               "api/cluster/node-add",
               "api/cluster/node-remove",
               "api/cluster/router-set",
+              "api/cluster/mode-set",
               "api/cluster/router-unset"
             ]
           },

@@ -21,11 +21,11 @@ For each binary, the Gateway follows the first parent of each commit on `main`, 
 
 The Gateway orders online managed Linux Nodes by their highest-risk role. Nodes with no roles and `app-dev` Nodes go first, then other non-production roles, then `database`, `websocket`, `vpn`, and `nats`, then `app-prod`, and finally `ingress`. Node name breaks ties. The first Node that needs an Agent change acts as the canary before the Gateway sends the remaining Agent Tool work.
 
-Agent pins and the fleet's [converge Operation](/api/node/converge#converge-several-nodes) commit together. A busy target defers the batch until the target is free. Nodes outside the batch keep their pins.
+When every target Node is free, agent pins and the fleet's [converge Operation](/api/node/converge#converge-several-nodes) commit together as `running`. When earlier shared work (such as an `instance.deploy`, `instance.create`, `instance.replica`, transfer, or database import) holds any target Node, the fleet converge admits as `queued` in Hub FIFO order across all target Nodes, defers writing the agent Tool pins until exclusive ownership of every target Node is acquired, sends no orders and consumes no retries while waiting, and blocks later shared readers on those Nodes from overtaking it. When another exclusive Operation already owns or waits on a target Node (`operation.target_busy`), automation defers the batch until that exclusive lock clears. Nodes outside the batch keep their pins.
 
 ## Busy agent swaps
 
-A Linux Node refuses to swap its agent while a development replica transfer still streams from it. The agent keeps running, finishes the transfer and reports `tool.agent_update_busy` with `busy_reason` `replica_transfer`. The Gateway never forces a restart. The fleet converge Operation still fails and keeps that error in its history, but release automation defers instead of pausing.
+Hub FIFO ordering prevents fleet converges and manual agent updates from starting while earlier Hub-managed shared work is still executing on a Node. As defense in depth, a Linux Node agent also refuses to swap while a development replica transfer still streams from it. The agent keeps running, finishes the transfer and reports `tool.agent_update_busy` with `busy_reason` `replica_transfer`. The Gateway never forces a restart. The fleet converge Operation still fails and keeps that error in its history, but release automation defers instead of pausing.
 
 The Gateway separates four Node outcomes. It reads only the structured fields in each Node's [converge result](/api/node/converge#result), never the error text or timestamps.
 
@@ -68,7 +68,7 @@ When the Gateway dispatches a macOS `orbit-agent` Tool order (`tool.install`, `t
 
 ### Canary order and two-step fixed-path rollout
 
-Before any macOS Node performs its first signed fixed-path install, the selected commit must be `4397f0a3e78f52a436503c33f524f08c46c7cae3` or a proven descendant on protected `refs/heads/main` (transient GitHub ancestry lookup errors defer safely and retry after 60 seconds). Automation sequences canary `nick` strictly before signing host `mini`: `mini` waits until `nick` is online, idle, confirmed on the target commit, signed tarball digest, and signed binary digest, and durably recorded on the fixed path. The Gateway never dispatches a macOS swap while the target Node holds an active Node, signing, CI Scale Set, or Polar lock, an open Operation, or a `Swapping` heartbeat.
+Before any macOS Node performs its first signed fixed-path install, the selected commit must be `4397f0a3e78f52a436503c33f524f08c46c7cae3` or a proven descendant on protected `refs/heads/main` (transient GitHub ancestry lookup errors defer safely and retry after 60 seconds). Automation sequences canary `nick` strictly before signing host `mini`: `mini` waits until `nick` is online, idle, confirmed on the target commit, signed tarball digest, and signed binary digest, and durably recorded on the fixed path. The Gateway never dispatches a macOS swap while the target Node holds an active exclusive Node, signing, CI Scale Set, or Polar lock, a non-FIFO open Operation, or a `Swapping` heartbeat; when only shared Hub FIFO work holds the macOS Node, automation queues `tool.update` behind it in Hub FIFO order without mutating the Tool pin until exclusive ownership is acquired.
 
 An initial rollout on a macOS Node runs two passes with the same verified signed `(commit, pin)`:
 

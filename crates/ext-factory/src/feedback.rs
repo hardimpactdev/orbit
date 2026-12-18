@@ -208,8 +208,12 @@ async fn apply(project: i64, number: u64, feedback: GitHubFeedback) -> HostResul
         return Ok(false);
     }
     // Red CI leaves the queue before its round is recorded, so a GitHub failure records nothing and a later event
-    // retries. Trusted feedback keeps its local hold even if GitHub is unavailable; redelivery retries the withdrawal.
+    // retries. Red CI the task ignores, such as on an interactive task still being edited, leaves the queue alone.
+    // Trusted feedback keeps its local hold even if GitHub is unavailable; redelivery retries the withdrawal.
     if checks {
+        if !reviews.admits_feedback(task, &feedback).await? {
+            return Ok(false);
+        }
         withdraw(&repository, &pull, &publication.commit).await?;
     }
     let admission = reviews.record_feedback(task, feedback).await?;

@@ -2983,7 +2983,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`.",
+            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3053,7 +3053,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `node.removing`, `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `cluster.router_required`, `route.router_required`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`.",
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `node.removing`, `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `cluster.router_required`, `route.router_required`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3142,7 +3142,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`.",
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3220,7 +3220,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`.",
+            "description": "Conflict codes include `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3317,6 +3317,109 @@
           },
           "409": {
             "description": "Conflict codes include `cluster.active_router_required` or `cluster.routes_require_router`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/mode": {
+      "put": {
+        "operationId": "cluster-mode-set",
+        "summary": "Set the Cluster routing mode",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Switches an active Cluster between `router` mode, where its Router answers every private name, and `direct` mode, where each private name answers its owning member over direct HTTPS. The mode is always explicit: a missing, failed or cleared Router never selects `direct`. Selecting `direct` refuses a Cluster with a TLD (a catch-all no single member owns) and any member whose Technician does not report the direct-client capability. It then stages each owner's direct-client policy while the Router still serves, proves every name on port 443 of each published address with the Fleet Root CA and the policy's HTTP allow and deny decisions, publishes the proved per-name answers, waits the private DNS TTL, and withdraws the Router. Leaving `direct` names the Router explicitly: Orbit stages its proxies while members keep direct access, proves the Router and its upstreams, publishes the Router's answers, waits the private DNS TTL, and removes direct access. A failure before publication restores the prior DNS, policies and routing; cleanup after publication retries with the same request. While a Cluster is in `direct` mode, deactivation, membership, Router and private Route changes return `cluster.direct_mode_active`. Requires Gateway authority.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClusterId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "mode"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "router",
+                      "direct"
+                    ],
+                    "description": "The routing mode to select."
+                  },
+                  "router": {
+                    "type": "string",
+                    "description": "The Router Node. Required with `router`, refused with `direct`."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The routing mode is unchanged. Returns the Cluster with `meta.skipped` set to `cluster.mode_unchanged`. A Cluster without members changes its mode here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the `cluster.mode_set` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict codes include `cluster.inactive`, `cluster.direct_tld_ambiguous`, `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. The Operation fails with `cluster.direct_capability_missing` when a member's Technician lacks the direct-client capability, `route.probe_failed` when a name fails its TLS or HTTP access probe, and `cluster.direct_owner_invalid` or `cluster.direct_owner_ambiguous` when a name has no single identifiable owner.",
             "content": {
               "application/json": {
                 "schema": {
@@ -7030,7 +7133,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`). Adding a private Route to a member of an active Cluster returns `route.router_required`. A Cluster Router change in progress returns `cluster.router_busy`.",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`). Adding a private Route to a member of an active Cluster returns `route.router_required`. A Cluster Router change in progress returns `cluster.router_busy`. A member of an active Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14373,7 +14476,7 @@
         "tags": [
           "Nodes"
         ],
-        "description": "Moves `websocket`, `ingress`, `app-dev` or `database` to `{node}`. Hub (`gateway`) stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation. `app-dev` moves every development Instance the source owns, and no production Instance. It refuses before anything changes when an Instance cannot move. The destination takes `app-dev` before any Instance moves. Then the Instances move one at a time, feature copies first and each default after its copies. A default moves only with all of its copies. When an Instance fails to move, its own move is undone if the failure came before that Instance switched over. Otherwise its move goes forward. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every moved Instance. A new request for the same source and destination continues that relocation: it moves the remaining Instances and retires the source, without adding the role again. While an `app-dev` relocation runs, a new development Instance, task copy or incoming Instance transfer on either node is refused with `409 operation.target_busy`. `database` moves every database server the source runs, PostgreSQL, MySQL and Valkey alike, one at a time in slug order, each like `database:server:transfer`, then retires the source. A source with no server hands over only the role. It refuses before anything changes when a server is not active (`database.server_inactive`), another Operation holds a server (`operation.target_busy`), a node is offline (`database.node_offline`), the destination has no private IPv4 address (`validation.failed`) or already publishes a server's port (`database.server_port_in_use`), or an attached Instance runs an Operation (`instance.lifecycle_busy`). The destination takes `database` before any server moves. A server that fails before its ownership switch runs on the source again; one that fails after it stays on the destination and never goes back. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_server_ids`, `remaining_server_ids`, `failed_server_id`, `failed_server`, `failed_code` (such as `database.server_transfer_incomplete` or `database.server_transfer_cleanup_failed`), `failed_error` and, for a server that switched, `switched`. A new request for the same source and destination continues: it finishes a switched server without exporting it again, moves the remaining servers and retires the source, without adding the role again. While a `database` relocation runs, a new database server or an independent `database:server:transfer` into or out of either node is refused with `409 operation.target_busy`.",
+        "description": "Moves `websocket`, `ingress`, `app-dev`, `app-prod` or `database` to `{node}`. Hub (`gateway`) stays on its serving host: a request to relocate it is refused with `422 validation.failed`, even with `force: true`, before any Operation is recorded. Orbit prepares and activates the destination before retiring the source. Ingress checks that HTTPS for every public DNS address reaches the destination for one full observed DNS TTL. If the one-hour watch expires before it confirms the cutover, Orbit leaves the source active and reports `ingress.dns_unchanged` in the Operation. `app-dev` moves every development Instance the source owns, and no production Instance. It refuses before anything changes when an Instance cannot move. The destination takes `app-dev` before any Instance moves. Then the Instances move one at a time, feature copies first and each default after its copies. A default moves only with all of its copies. When an Instance fails to move, its own move is undone if the failure came before that Instance switched over. Otherwise its move goes forward. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every moved Instance. A new request for the same source and destination continues that relocation: it moves the remaining Instances and retires the source, without adding the role again. While an `app-dev` relocation runs, a new development Instance, task copy or incoming Instance transfer on either node is refused with `409 operation.target_busy`. `app-prod` moves the web release of every production Instance the source serves, one at a time in id order, each like a production `instance:transfer`: a single-node Instance moves with its Processes and Schedules, and a split Instance whose worker runs on a third node moves only its web release and keeps its `worker_node`. Before anything changes, it reads every production Instance placed on the source as web node or as worker node and refuses the whole relocation when one would end with its web and worker on one node, web on the source and worker on the destination or web on the destination and worker on the source (`role.relocate_consolidation`), when the source runs the worker of a split Instance whose web runs elsewhere (`role.relocate_worker_host`), or when an Instance cannot move (such as `instance.production_exists`, `instance.lifecycle_conflict` or `instance.lifecycle_busy`). It never clears a `worker_node` to let the source retire. The destination takes `app-prod` before any Instance moves. A failed move ends the Operation as `role.relocate_incomplete`, with `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`, and a new request for the same source and destination continues it. While an `app-prod` relocation runs, a production clone, a `worker_node` change or an incoming production `instance:transfer` onto either node is refused with `409 operation.target_busy`. `database` moves every database server the source runs, PostgreSQL, MySQL and Valkey alike, one at a time in slug order, each like `database:server:transfer`, then retires the source. A source with no server hands over only the role. It refuses before anything changes when a server is not active (`database.server_inactive`), another Operation holds a server (`operation.target_busy`), a node is offline (`database.node_offline`), the destination has no private IPv4 address (`validation.failed`) or already publishes a server's port (`database.server_port_in_use`), or an attached Instance runs an Operation (`instance.lifecycle_busy`). The destination takes `database` before any server moves. A server that fails before its ownership switch runs on the source again; one that fails after it stays on the destination and never goes back. The Operation then fails as `role.relocate_incomplete`, and its `result` names `moved_server_ids`, `remaining_server_ids`, `failed_server_id`, `failed_server`, `failed_code` (such as `database.server_transfer_incomplete` or `database.server_transfer_cleanup_failed`), `failed_error` and, for a server that switched, `switched`. A new request for the same source and destination continues: it finishes a switched server without exporting it again, moves the remaining servers and retires the source, without adding the role again. While a `database` relocation runs, a new database server or an independent `database:server:transfer` into or out of either node is refused with `409 operation.target_busy`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/NodeName"
@@ -14388,6 +14491,7 @@
                 "websocket",
                 "ingress",
                 "app-dev",
+                "app-prod",
                 "database"
               ]
             }
@@ -14438,7 +14542,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "`{node}` already has the role (`role.exists`) and the request does not continue an `app-dev` or `database` relocation that failed after the destination took the role, another Operation holds either node or changes the Routes, attachments, Instances or database servers involved, an `app-dev` relocation already runs on either node, or an awake task copy runs a task's work (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`). For `app-dev`: a default has a copy on a third node (`instance.default_has_copies`), an Instance has a nested-fleet inner volume (`instance.nested_fleet_transfer_unsupported`), an Instance seeds an enabled replica (`instance.transfer_replica_active`), an Instance is not active (`instance.lifecycle_conflict`), the destination is not opted in to host Linux task Instances for a sleeping task copy (`instance.no_eligible_task_node`), stored environment configuration is missing (`env.configuration_missing`), or an attached WebSocket app has no active listener (`websocket.runtime_unavailable`). For `database`: a server on the source is not active (`database.server_inactive`), a node is offline (`database.node_offline`), the destination already publishes a server's port (`database.server_port_in_use`), or an Instance attached to a server runs an Operation (`instance.lifecycle_busy`).",
+            "description": "`{node}` already has the role (`role.exists`) and the request does not continue an `app-dev`, `app-prod` or `database` relocation that failed after the destination took the role, another Operation holds either node or changes the Routes, attachments, Instances or database servers involved, an `app-dev` or `app-prod` relocation already runs on either node, or an awake task copy runs a task's work (`operation.target_busy`), `Idempotency-Key` belongs to another `node.role_relocate` request (`operation.idempotency_conflict`), or moving ingress would leave source Routes or its Cluster Router without Caddy (`node.has_routes` or `node.has_cluster`). For `app-dev`: a default has a copy on a third node (`instance.default_has_copies`), an Instance has a nested-fleet inner volume (`instance.nested_fleet_transfer_unsupported`), an Instance seeds an enabled replica (`instance.transfer_replica_active`), an Instance is not active (`instance.lifecycle_conflict`), the destination is not opted in to host Linux task Instances for a sleeping task copy (`instance.no_eligible_task_node`), stored environment configuration is missing (`env.configuration_missing`), or an attached WebSocket app has no active listener (`websocket.runtime_unavailable`). For `app-prod`: a split production Instance would run its web and worker on one node (`role.relocate_consolidation`), the source runs the worker of a split production Instance whose web runs elsewhere (`role.relocate_worker_host`), the destination already hosts a production Instance of a moving Instance's Project (`instance.production_exists`), an Instance has no live release or is not active (`instance.lifecycle_conflict`), an Instance runs an Operation or has a queued deploy (`instance.lifecycle_busy`), or a node is not an available app-prod node (`instance.host_unavailable`, `instance.node_inactive`, `deployment.peer_unreachable`). For `database`: a server on the source is not active (`database.server_inactive`), a node is offline (`database.node_offline`), the destination already publishes a server's port (`database.server_port_in_use`), or an Instance attached to a server runs an Operation (`instance.lifecycle_busy`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -27364,6 +27468,7 @@
           "name",
           "tld",
           "state",
+          "mode",
           "router",
           "router_status",
           "retiring_router",
@@ -27393,6 +27498,14 @@
               "active"
             ]
           },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "router",
+              "direct"
+            ],
+            "description": "How clients reach the Cluster's private names. Only `cluster:mode:set` selects `direct`."
+          },
           "router": {
             "type": [
               "string",
@@ -27409,6 +27522,7 @@
               "staging",
               "activating",
               "deactivating",
+              "withdrawing",
               null
             ]
           },

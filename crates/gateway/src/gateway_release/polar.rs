@@ -821,6 +821,33 @@ pub(crate) async fn run_polar_operation<G, GF, R, RF>(
     operation_id: Uuid,
     input: PolarOperationInput,
     backoff: PolarBackoff,
+    gate_open: G,
+    revalidate: R,
+) -> JobResult
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    R: FnMut(String, u64, u32) -> RF + Send,
+    RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
+{
+    run_polar_operation_with_wake(
+        gateway,
+        operation_id,
+        input,
+        backoff,
+        polar_wake(),
+        gate_open,
+        revalidate,
+    )
+    .await
+}
+
+async fn run_polar_operation_with_wake<G, GF, R, RF>(
+    gateway: AppState,
+    operation_id: Uuid,
+    input: PolarOperationInput,
+    backoff: PolarBackoff,
+    wake: &Notify,
     mut gate_open: G,
     mut revalidate: R,
 ) -> JobResult
@@ -843,6 +870,16 @@ where
     }
 
     let mut presence_rx = gateway.presence.changes();
+    let mut ctx = PhaseContext {
+        gateway: &gateway,
+        operation_id,
+        input: &input,
+        backoff,
+        wake,
+        presence_rx: &mut presence_rx,
+        gate_open: &mut gate_open,
+        revalidate: &mut revalidate,
+    };
 
     // Phase 1: Prepare (skipped cleanly on resume if `prepared` step is already recorded).
     let prepared = match operations::load_step(STEP_PREPARED)
@@ -855,33 +892,12 @@ where
                 format!("corrupt stored prepared step: {err}"),
             )
         })?,
-        None => {
-            run_prepare_phase(
-                &gateway,
-                operation_id,
-                &input,
-                backoff,
-                &mut presence_rx,
-                &mut gate_open,
-                &mut revalidate,
-            )
-            .await?
-        }
+        None => run_prepare_phase(&mut ctx).await?,
     };
 
     // Phase 2: Deliver (always revalidates GitHub eligibility, non-supersession, automation gate,
     // and nick readiness before every dispatch).
-    let delivered = run_deliver_phase(
-        &gateway,
-        operation_id,
-        &input,
-        &prepared,
-        backoff,
-        &mut presence_rx,
-        &mut gate_open,
-        &mut revalidate,
-    )
-    .await?;
+    let delivered = run_deliver_phase(&mut ctx, &prepared).await?;
 
     let result_value = serde_json::to_value(&delivered)
         .map_err(|err| JobError::coded(ERROR_BAD_RECEIPT, format!("encode Polar result: {err}")))?;
@@ -896,14 +912,46 @@ where
     Ok(result_value)
 }
 
-async fn run_prepare_phase<G, GF, R, RF>(
-    gateway: &AppState,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockWatch {
+    Ignore,
+    Release,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WakePolicy {
+    /// Waiting because the automation gate is closed (paused/disabled/rollout running):
+    /// a wake rechecks `gate_open()` and returns promptly once the gate opens.
+    GateClosed,
+    /// Waiting out an active retry/readiness backoff deadline: a wake only revalidates
+    /// supersession/ineligibility (settling promptly if superseded) and never bypasses
+    /// the backoff timer to dispatch early.
+    Backoff,
+}
+
+enum RevalidationOutcome {
+    Eligible,
+    TransientGitHubError(GitHubError),
+}
+
+enum NickAcquire {
+    Ready(orbit_gateway_core::locks::Claim),
+    Retry { watch_locks: LockWatch },
+}
+
+struct PhaseContext<'a, G, R> {
+    gateway: &'a AppState,
     operation_id: Uuid,
-    input: &PolarOperationInput,
+    input: &'a PolarOperationInput,
     backoff: PolarBackoff,
-    presence_rx: &mut watch::Receiver<u64>,
-    gate_open: &mut G,
-    revalidate: &mut R,
+    wake: &'a Notify,
+    presence_rx: &'a mut watch::Receiver<u64>,
+    gate_open: &'a mut G,
+    revalidate: &'a mut R,
+}
+
+async fn run_prepare_phase<G, GF, R, RF>(
+    ctx: &mut PhaseContext<'_, G, R>,
 ) -> Result<PreparedStepRecord, JobError>
 where
     G: FnMut() -> GF + Send,
@@ -916,62 +964,53 @@ where
 
     loop {
         let attempt = next_phase_attempt("prepare").await?;
-        if attempt >= backoff.max_transient_attempts {
+        if attempt >= ctx.backoff.max_transient_attempts {
             return Err(fail_and_audit(
-                operation_id,
-                input,
+                ctx.operation_id,
+                ctx.input,
                 error_code::UNAVAILABLE,
                 format!(
                     "Polar prepare exceeded maximum transient attempts ({})",
-                    backoff.max_transient_attempts
+                    ctx.backoff.max_transient_attempts
                 ),
             )
             .await);
         }
 
-        if !check_gate_and_eligibility(
-            gateway,
-            operation_id,
-            input,
-            backoff,
-            &mut wait_index,
-            presence_rx,
-            gate_open,
-            revalidate,
-        )
-        .await?
-        {
+        if !check_gate_and_eligibility(ctx, &mut wait_index).await? {
             continue;
         }
 
-        let Some(claim) = acquire_nick_for_dispatch(
-            gateway,
-            operation_id,
-            input,
-            backoff,
-            &mut wait_index,
-            presence_rx,
-        )
-        .await?
-        else {
-            continue;
-        };
+        let claim =
+            match acquire_nick_for_dispatch(ctx.gateway, ctx.operation_id, ctx.input).await? {
+                NickAcquire::Ready(claim) => claim,
+                NickAcquire::Retry { watch_locks } => {
+                    let delay = ctx.backoff.delay_for(wait_index);
+                    wait_index = wait_index.saturating_add(1);
+                    wait_for_retry_or_return(ctx, delay, watch_locks, WakePolicy::Backoff).await?;
+                    continue;
+                }
+            };
 
         let order = PolarOrder::Prepare {
-            release_id: input.release_id.clone(),
-            source_commit: input.source_commit.clone(),
-            ci_run_id: input.ci_run_id,
-            ci_run_attempt: input.ci_run_attempt,
+            release_id: ctx.input.release_id.clone(),
+            source_commit: ctx.input.source_commit.clone(),
+            ci_run_id: ctx.input.ci_run_id,
+            ci_run_attempt: ctx.input.ci_run_attempt,
         };
         if let Err(msg) = order.validate() {
             drop(claim);
-            return Err(
-                fail_and_audit(operation_id, input, error_code::VALIDATION_FAILED, msg).await,
-            );
+            return Err(fail_and_audit(
+                ctx.operation_id,
+                ctx.input,
+                error_code::VALIDATION_FAILED,
+                msg,
+            )
+            .await);
         }
 
         let step_name = format!("prepare-{attempt}");
-        let reply = send_polar_step(gateway, &step_name, &order).await;
+        let reply = send_polar_step(ctx.gateway, &step_name, &order).await;
         // Release the Polar lock immediately before any backoff, audit, or next phase check.
         drop(claim);
 
@@ -985,7 +1024,13 @@ where
                         )
                     })?;
                 if let Err(msg) = receipt.validate_against(&order) {
-                    return Err(fail_and_audit(operation_id, input, ERROR_BAD_RECEIPT, msg).await);
+                    return Err(fail_and_audit(
+                        ctx.operation_id,
+                        ctx.input,
+                        ERROR_BAD_RECEIPT,
+                        msg,
+                    )
+                    .await);
                 }
                 let PolarReceipt::Prepared {
                     release_id,
@@ -998,8 +1043,8 @@ where
                 } = receipt
                 else {
                     return Err(fail_and_audit(
-                        operation_id,
-                        input,
+                        ctx.operation_id,
+                        ctx.input,
                         ERROR_BAD_RECEIPT,
                         "expected prepared receipt for prepare order".into(),
                     )
@@ -1024,8 +1069,8 @@ where
                     .map_err(|err| JobError::coded("polar.db_error", err))?;
 
                 tracing::info!(
-                    id = %operation_id,
-                    commit = %input.source_commit,
+                    id = %ctx.operation_id,
+                    commit = %ctx.input.source_commit,
                     build = %record.build_number,
                     version = %record.marketing_version,
                     attempt,
@@ -1048,22 +1093,29 @@ where
                 if error_code::is_transient(code) || code == AGENT_INTERRUPTED_CODE {
                     record_settled_transient("prepare", attempt, code).await?;
                     uncertain_replays = 0;
-                    let delay = backoff.delay_for(wait_index);
+                    let delay = ctx.backoff.delay_for(wait_index);
                     wait_index = wait_index.saturating_add(1);
                     tracing::info!(
-                        id = %operation_id,
-                        commit = %input.source_commit,
+                        id = %ctx.operation_id,
+                        commit = %ctx.input.source_commit,
                         attempt,
                         error_code = code,
                         delay_secs = delay.as_secs(),
                         "Polar prepare settled with retryable error; advancing step after backoff"
                     );
-                    let _ = record_operation_transient(operation_id, input, code, msg).await;
-                    wait_for_retry_or_return(gateway, delay, presence_rx, code == error_code::BUSY)
-                        .await?;
+                    let _ =
+                        record_operation_transient(ctx.operation_id, ctx.input, code, msg).await;
+                    let watch_locks = if code == error_code::BUSY {
+                        LockWatch::Release
+                    } else {
+                        LockWatch::Ignore
+                    };
+                    wait_for_retry_or_return(ctx, delay, watch_locks, WakePolicy::Backoff).await?;
                     continue;
                 }
-                return Err(fail_and_audit(operation_id, input, code, msg.to_owned()).await);
+                return Err(
+                    fail_and_audit(ctx.operation_id, ctx.input, code, msg.to_owned()).await,
+                );
             }
             Err(err) => {
                 if err.code() == orbit_proto::rpc::CANCELLED
@@ -1074,51 +1126,47 @@ where
                 // Uncertain outcome (timeout/transport): do NOT advance step number so replay uses
                 // the exact same stable order ID against nick's journal.
                 uncertain_replays = uncertain_replays.saturating_add(1);
-                if uncertain_replays > backoff.max_uncertain_replays {
+                if uncertain_replays > ctx.backoff.max_uncertain_replays {
                     return Err(fail_and_audit(
-                        operation_id,
-                        input,
+                        ctx.operation_id,
+                        ctx.input,
                         err.code(),
                         format!(
                             "Polar prepare uncertain replay limit ({}) exceeded: {}",
-                            backoff.max_uncertain_replays,
+                            ctx.backoff.max_uncertain_replays,
                             err.message()
                         ),
                     )
                     .await);
                 }
-                let delay = backoff.delay_for(wait_index);
+                let delay = ctx.backoff.delay_for(wait_index);
                 wait_index = wait_index.saturating_add(1);
                 tracing::warn!(
-                    id = %operation_id,
-                    commit = %input.source_commit,
+                    id = %ctx.operation_id,
+                    commit = %ctx.input.source_commit,
                     attempt,
                     replay = uncertain_replays,
                     error_code = err.code(),
                     delay_secs = delay.as_secs(),
                     "Polar prepare outcome uncertain; replaying same stable order ID after backoff"
                 );
-                let _ = record_operation_transient(operation_id, input, err.code(), err.message())
-                    .await;
-                wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
+                let _ = record_operation_transient(
+                    ctx.operation_id,
+                    ctx.input,
+                    err.code(),
+                    err.message(),
+                )
+                .await;
+                wait_for_retry_or_return(ctx, delay, LockWatch::Ignore, WakePolicy::Backoff)
+                    .await?;
             }
         }
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal phase runner threading prepared record, gate, revalidation, and presence watcher"
-)]
 async fn run_deliver_phase<G, GF, R, RF>(
-    gateway: &AppState,
-    operation_id: Uuid,
-    input: &PolarOperationInput,
+    ctx: &mut PhaseContext<'_, G, R>,
     prepared: &PreparedStepRecord,
-    backoff: PolarBackoff,
-    presence_rx: &mut watch::Receiver<u64>,
-    gate_open: &mut G,
-    revalidate: &mut R,
 ) -> Result<DeliveredStepRecord, JobError>
 where
     G: FnMut() -> GF + Send,
@@ -1131,66 +1179,57 @@ where
 
     loop {
         let attempt = next_phase_attempt("deliver").await?;
-        if attempt >= backoff.max_transient_attempts {
+        if attempt >= ctx.backoff.max_transient_attempts {
             return Err(fail_and_audit(
-                operation_id,
-                input,
+                ctx.operation_id,
+                ctx.input,
                 error_code::UNAVAILABLE,
                 format!(
                     "Polar deliver exceeded maximum transient attempts ({})",
-                    backoff.max_transient_attempts
+                    ctx.backoff.max_transient_attempts
                 ),
             )
             .await);
         }
 
         // Always revalidate automation gate, GitHub eligibility, and non-supersession before deliver.
-        if !check_gate_and_eligibility(
-            gateway,
-            operation_id,
-            input,
-            backoff,
-            &mut wait_index,
-            presence_rx,
-            gate_open,
-            revalidate,
-        )
-        .await?
-        {
+        if !check_gate_and_eligibility(ctx, &mut wait_index).await? {
             continue;
         }
 
-        let Some(claim) = acquire_nick_for_dispatch(
-            gateway,
-            operation_id,
-            input,
-            backoff,
-            &mut wait_index,
-            presence_rx,
-        )
-        .await?
-        else {
-            continue;
-        };
+        let claim =
+            match acquire_nick_for_dispatch(ctx.gateway, ctx.operation_id, ctx.input).await? {
+                NickAcquire::Ready(claim) => claim,
+                NickAcquire::Retry { watch_locks } => {
+                    let delay = ctx.backoff.delay_for(wait_index);
+                    wait_index = wait_index.saturating_add(1);
+                    wait_for_retry_or_return(ctx, delay, watch_locks, WakePolicy::Backoff).await?;
+                    continue;
+                }
+            };
 
         let order = PolarOrder::Deliver {
-            release_id: input.release_id.clone(),
-            source_commit: input.source_commit.clone(),
-            ci_run_id: input.ci_run_id,
-            ci_run_attempt: input.ci_run_attempt,
+            release_id: ctx.input.release_id.clone(),
+            source_commit: ctx.input.source_commit.clone(),
+            ci_run_id: ctx.input.ci_run_id,
+            ci_run_attempt: ctx.input.ci_run_attempt,
             build_number: prepared.build_number.clone(),
             unsigned_sha256: prepared.unsigned_sha256.clone(),
             evidence_sha256: prepared.evidence_sha256.clone(),
         };
         if let Err(msg) = order.validate() {
             drop(claim);
-            return Err(
-                fail_and_audit(operation_id, input, error_code::VALIDATION_FAILED, msg).await,
-            );
+            return Err(fail_and_audit(
+                ctx.operation_id,
+                ctx.input,
+                error_code::VALIDATION_FAILED,
+                msg,
+            )
+            .await);
         }
 
         let step_name = format!("deliver-{attempt}");
-        let reply = send_polar_step(gateway, &step_name, &order).await;
+        let reply = send_polar_step(ctx.gateway, &step_name, &order).await;
         // Release the Polar lock immediately before any backoff or settlement.
         drop(claim);
 
@@ -1204,7 +1243,13 @@ where
                         )
                     })?;
                 if let Err(msg) = receipt.validate_against(&order) {
-                    return Err(fail_and_audit(operation_id, input, ERROR_BAD_RECEIPT, msg).await);
+                    return Err(fail_and_audit(
+                        ctx.operation_id,
+                        ctx.input,
+                        ERROR_BAD_RECEIPT,
+                        msg,
+                    )
+                    .await);
                 }
                 let PolarReceipt::Delivered {
                     release_id,
@@ -1218,8 +1263,8 @@ where
                 } = receipt
                 else {
                     return Err(fail_and_audit(
-                        operation_id,
-                        input,
+                        ctx.operation_id,
+                        ctx.input,
                         ERROR_BAD_RECEIPT,
                         "expected delivered receipt for deliver order".into(),
                     )
@@ -1231,8 +1276,8 @@ where
                     || app_launched
                 {
                     return Err(fail_and_audit(
-                        operation_id,
-                        input,
+                        ctx.operation_id,
+                        ctx.input,
                         ERROR_BAD_RECEIPT,
                         "deliver receipt metadata disagreed with prepared Polar release".into(),
                     )
@@ -1242,8 +1287,8 @@ where
                 let delivered = DeliveredStepRecord {
                     release_id,
                     source_commit,
-                    ci_run_id: input.ci_run_id,
-                    ci_run_attempt: input.ci_run_attempt,
+                    ci_run_id: ctx.input.ci_run_id,
+                    ci_run_attempt: ctx.input.ci_run_attempt,
                     marketing_version,
                     build_number,
                     unsigned_sha256,
@@ -1255,8 +1300,8 @@ where
                     attempt,
                 };
                 tracing::info!(
-                    id = %operation_id,
-                    commit = %input.source_commit,
+                    id = %ctx.operation_id,
+                    commit = %ctx.input.source_commit,
                     build = %delivered.build_number,
                     version = %delivered.marketing_version,
                     status = %delivered.status,
@@ -1280,19 +1325,24 @@ where
                 if error_code::is_transient(code) {
                     record_settled_transient("deliver", attempt, code).await?;
                     uncertain_replays = 0;
-                    let delay = backoff.delay_for(wait_index);
+                    let delay = ctx.backoff.delay_for(wait_index);
                     wait_index = wait_index.saturating_add(1);
                     tracing::info!(
-                        id = %operation_id,
-                        commit = %input.source_commit,
+                        id = %ctx.operation_id,
+                        commit = %ctx.input.source_commit,
                         attempt,
                         error_code = code,
                         delay_secs = delay.as_secs(),
                         "Polar deliver settled with transient error; advancing step after backoff"
                     );
-                    let _ = record_operation_transient(operation_id, input, code, msg).await;
-                    wait_for_retry_or_return(gateway, delay, presence_rx, code == error_code::BUSY)
-                        .await?;
+                    let _ =
+                        record_operation_transient(ctx.operation_id, ctx.input, code, msg).await;
+                    let watch_locks = if code == error_code::BUSY {
+                        LockWatch::Release
+                    } else {
+                        LockWatch::Ignore
+                    };
+                    wait_for_retry_or_return(ctx, delay, watch_locks, WakePolicy::Backoff).await?;
                     continue;
                 }
                 if code == AGENT_INTERRUPTED_CODE {
@@ -1307,8 +1357,8 @@ where
                             .is_some();
                     if already_recovered {
                         return Err(fail_and_audit(
-                            operation_id,
-                            input,
+                            ctx.operation_id,
+                            ctx.input,
                             error_code::DELIVER_FAILED,
                             "Polar deliver was interrupted again during worker-ledger recovery; refusing further automatic retries".into(),
                         )
@@ -1325,22 +1375,26 @@ where
                     .map_err(|err| JobError::coded("polar.db_error", err))?;
                     record_settled_transient("deliver", attempt, code).await?;
                     uncertain_replays = 0;
-                    let delay = backoff.delay_for(wait_index);
+                    let delay = ctx.backoff.delay_for(wait_index);
                     wait_index = wait_index.saturating_add(1);
                     tracing::warn!(
-                        id = %operation_id,
-                        commit = %input.source_commit,
+                        id = %ctx.operation_id,
+                        commit = %ctx.input.source_commit,
                         attempt,
                         delay_secs = delay.as_secs(),
                         "Polar deliver interrupted on nick; scheduling single worker-ledger recovery step after backoff"
                     );
-                    let _ = record_operation_transient(operation_id, input, code, msg).await;
-                    wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
+                    let _ =
+                        record_operation_transient(ctx.operation_id, ctx.input, code, msg).await;
+                    wait_for_retry_or_return(ctx, delay, LockWatch::Ignore, WakePolicy::Backoff)
+                        .await?;
                     continue;
                 }
                 // Permanent failure (including polar.deliver_failed / policy / evidence): never
                 // silently re-sign or retry.
-                return Err(fail_and_audit(operation_id, input, code, msg.to_owned()).await);
+                return Err(
+                    fail_and_audit(ctx.operation_id, ctx.input, code, msg.to_owned()).await,
+                );
             }
             Err(err) => {
                 if err.code() == orbit_proto::rpc::CANCELLED
@@ -1351,73 +1405,55 @@ where
                 // Uncertain outcome (timeout/transport): NEVER increment step number; replay exact
                 // same stable order ID so nick's journal replays or refuses ambiguous re-signing.
                 uncertain_replays = uncertain_replays.saturating_add(1);
-                if uncertain_replays > backoff.max_uncertain_replays {
+                if uncertain_replays > ctx.backoff.max_uncertain_replays {
                     return Err(fail_and_audit(
-                        operation_id,
-                        input,
+                        ctx.operation_id,
+                        ctx.input,
                         err.code(),
                         format!(
                             "Polar deliver uncertain replay limit ({}) exceeded: {}",
-                            backoff.max_uncertain_replays,
+                            ctx.backoff.max_uncertain_replays,
                             err.message()
                         ),
                     )
                     .await);
                 }
-                let delay = backoff.delay_for(wait_index);
+                let delay = ctx.backoff.delay_for(wait_index);
                 wait_index = wait_index.saturating_add(1);
                 tracing::warn!(
-                    id = %operation_id,
-                    commit = %input.source_commit,
+                    id = %ctx.operation_id,
+                    commit = %ctx.input.source_commit,
                     attempt,
                     replay = uncertain_replays,
                     error_code = err.code(),
                     delay_secs = delay.as_secs(),
                     "Polar deliver outcome uncertain; replaying same stable order ID after backoff"
                 );
-                let _ = record_operation_transient(operation_id, input, err.code(), err.message())
-                    .await;
-                wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
+                let _ = record_operation_transient(
+                    ctx.operation_id,
+                    ctx.input,
+                    err.code(),
+                    err.message(),
+                )
+                .await;
+                wait_for_retry_or_return(ctx, delay, LockWatch::Ignore, WakePolicy::Backoff)
+                    .await?;
             }
         }
     }
 }
 
-/// Checks automation gate and GitHub revalidation before a phase dispatch.
-///
-/// Returns `Ok(true)` when eligible to proceed, `Ok(false)` after sleeping a bounded backoff
-/// interval (when automation is paused/disabled or GitHub is transiently unreachable), or `Err`
-/// when permanently ineligible or superseded.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared pre-dispatch gate and GitHub revalidation helper"
-)]
-async fn check_gate_and_eligibility<G, GF, R, RF>(
-    gateway: &AppState,
+/// Evaluates GitHub revalidation and settles immediately if the commit was superseded,
+/// became ineligible, or has invalid configuration.
+async fn evaluate_revalidation<R, RF>(
     operation_id: Uuid,
     input: &PolarOperationInput,
-    backoff: PolarBackoff,
-    wait_index: &mut u32,
-    presence_rx: &mut watch::Receiver<u64>,
-    gate_open: &mut G,
     revalidate: &mut R,
-) -> Result<bool, JobError>
+) -> Result<RevalidationOutcome, JobError>
 where
-    G: FnMut() -> GF + Send,
-    GF: Future<Output = db::Result<bool>> + Send,
     R: FnMut(String, u64, u32) -> RF + Send,
     RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
 {
-    let open = gate_open()
-        .await
-        .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?;
-    if !open {
-        let delay = backoff.delay_for(*wait_index);
-        *wait_index = wait_index.saturating_add(1);
-        wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
-        return Ok(false);
-    }
-
     match revalidate(
         input.source_commit.clone(),
         input.ci_run_id,
@@ -1437,7 +1473,7 @@ where
                 super::automation::wake().await;
                 return Err(fail_and_audit(operation_id, input, ERROR_SUPERSEDED, msg).await);
             }
-            Ok(true)
+            Ok(RevalidationOutcome::Eligible)
         }
         Ok(PolarRevalidation::Superseded { newer_commit, .. }) => {
             let msg = format!(
@@ -1457,17 +1493,48 @@ where
             format!("invalid Polar revalidation configuration: {what}"),
         )
         .await),
-        Err(err) => {
-            let delay = backoff.delay_for(*wait_index);
+        Err(err) => Ok(RevalidationOutcome::TransientGitHubError(err)),
+    }
+}
+
+/// Checks automation gate and GitHub revalidation before a phase dispatch.
+///
+/// Returns `Ok(true)` when eligible to proceed, `Ok(false)` after sleeping a bounded backoff
+/// interval (when automation is paused/disabled or GitHub is transiently unreachable), or `Err`
+/// when permanently ineligible or superseded.
+async fn check_gate_and_eligibility<G, GF, R, RF>(
+    ctx: &mut PhaseContext<'_, G, R>,
+    wait_index: &mut u32,
+) -> Result<bool, JobError>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    R: FnMut(String, u64, u32) -> RF + Send,
+    RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
+{
+    let open = (ctx.gate_open)()
+        .await
+        .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?;
+    if !open {
+        let delay = ctx.backoff.delay_for(*wait_index);
+        *wait_index = wait_index.saturating_add(1);
+        wait_for_retry_or_return(ctx, delay, LockWatch::Ignore, WakePolicy::GateClosed).await?;
+        return Ok(false);
+    }
+
+    match evaluate_revalidation(ctx.operation_id, ctx.input, ctx.revalidate).await? {
+        RevalidationOutcome::Eligible => Ok(true),
+        RevalidationOutcome::TransientGitHubError(err) => {
+            let delay = ctx.backoff.delay_for(*wait_index);
             *wait_index = wait_index.saturating_add(1);
             tracing::warn!(
-                id = %operation_id,
-                commit = %input.source_commit,
+                id = %ctx.operation_id,
+                commit = %ctx.input.source_commit,
                 %err,
                 delay_secs = delay.as_secs(),
                 "transient GitHub failure revalidating Polar eligibility; backing off"
             );
-            wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
+            wait_for_retry_or_return(ctx, delay, LockWatch::Ignore, WakePolicy::Backoff).await?;
             Ok(false)
         }
     }
@@ -1482,16 +1549,13 @@ where
 /// are never held across backoff intervals or phase transitions (preventing self-deadlock with
 /// [`check_polar_host_ready`]).
 ///
-/// Returns `Ok(Some(claim))` when ready, `Ok(None)` after waiting with locks released when `nick`
+/// Returns `Ok(NickAcquire::Ready(claim))` when ready, `Ok(NickAcquire::Retry { .. })` when `nick`
 /// is offline/busy/outdated, or `Err` on permanent host refusal.
 async fn acquire_nick_for_dispatch(
     gateway: &AppState,
     operation_id: Uuid,
     input: &PolarOperationInput,
-    backoff: PolarBackoff,
-    wait_index: &mut u32,
-    presence_rx: &mut watch::Receiver<u64>,
-) -> Result<Option<orbit_gateway_core::locks::Claim>, JobError> {
+) -> Result<NickAcquire, JobError> {
     let expected_agent = effective_target_agent_sha(input)
         .await
         .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?;
@@ -1514,19 +1578,15 @@ async fn acquire_nick_for_dispatch(
                         })?;
                     if node_op_running {
                         drop(claim);
-                        let delay = backoff.delay_for(*wait_index);
-                        *wait_index = wait_index.saturating_add(1);
-                        wait_for_retry_or_return(gateway, delay, presence_rx, true).await?;
-                        return Ok(None);
+                        return Ok(NickAcquire::Retry {
+                            watch_locks: LockWatch::Release,
+                        });
                     }
-                    Ok(Some(claim))
+                    Ok(NickAcquire::Ready(claim))
                 }
-                Err(_) => {
-                    let delay = backoff.delay_for(*wait_index);
-                    *wait_index = wait_index.saturating_add(1);
-                    wait_for_retry_or_return(gateway, delay, presence_rx, true).await?;
-                    Ok(None)
-                }
+                Err(_) => Ok(NickAcquire::Retry {
+                    watch_locks: LockWatch::Release,
+                }),
             }
         }
         PolarHostReadiness::NotRegistered => Err(fail_and_audit(
@@ -1540,26 +1600,21 @@ async fn acquire_nick_for_dispatch(
             Err(fail_and_audit(operation_id, input, error_code::HOST_REFUSED, msg).await)
         }
         PolarHostReadiness::Offline(msg) => {
-            let delay = backoff.delay_for(*wait_index);
-            *wait_index = wait_index.saturating_add(1);
             let _ = record_operation_transient(operation_id, input, "node.offline", &msg).await;
-            wait_for_retry_or_return(gateway, delay, presence_rx, false).await?;
-            Ok(None)
+            Ok(NickAcquire::Retry {
+                watch_locks: LockWatch::Ignore,
+            })
         }
         PolarHostReadiness::AgentOutdated(msg) => {
-            let delay = backoff.delay_for(*wait_index);
-            *wait_index = wait_index.saturating_add(1);
             let _ =
                 record_operation_transient(operation_id, input, "polar.agent_outdated", &msg).await;
-            wait_for_retry_or_return(gateway, delay, presence_rx, true).await?;
-            Ok(None)
+            Ok(NickAcquire::Retry {
+                watch_locks: LockWatch::Release,
+            })
         }
-        PolarHostReadiness::BusyNode | PolarHostReadiness::BusyPolar => {
-            let delay = backoff.delay_for(*wait_index);
-            *wait_index = wait_index.saturating_add(1);
-            wait_for_retry_or_return(gateway, delay, presence_rx, true).await?;
-            Ok(None)
-        }
+        PolarHostReadiness::BusyNode | PolarHostReadiness::BusyPolar => Ok(NickAcquire::Retry {
+            watch_locks: LockWatch::Release,
+        }),
     }
 }
 
@@ -1623,20 +1678,42 @@ async fn record_settled_transient(phase: &str, attempt: u32, code: &str) -> Resu
 }
 
 /// Waits up to `delay` with NO Polar locks held, waking immediately if `nick` transitions online
-/// or updates its `runtime_version`, if a watched lock releases, if `polar_wake()` fires, or if
-/// the Operation is cancelled.
-async fn wait_for_retry_or_return(
-    gateway: &AppState,
+/// or updates its `runtime_version`, if a watched lock releases, or if the Operation is cancelled.
+///
+/// Under [`WakePolicy::Backoff`], `polar_wake()` notifications only revalidate whether the
+/// operation was superseded/ineligible (settling promptly if so) and never bypass the backoff
+/// deadline to re-dispatch early. Under [`WakePolicy::GateClosed`], `polar_wake()` rechecks the
+/// automation gate and returns promptly once it opens.
+async fn wait_for_retry_or_return<G, GF, R, RF>(
+    ctx: &mut PhaseContext<'_, G, R>,
     delay: Duration,
-    presence_rx: &mut watch::Receiver<u64>,
-    watch_locks: bool,
-) -> Result<(), JobError> {
+    watch_locks: LockWatch,
+    wake_policy: WakePolicy,
+) -> Result<(), JobError>
+where
+    G: FnMut() -> GF + Send,
+    GF: Future<Output = db::Result<bool>> + Send,
+    R: FnMut(String, u64, u32) -> RF + Send,
+    RF: Future<Output = crate::github::Result<PolarRevalidation>> + Send,
+{
+    let PhaseContext {
+        gateway,
+        operation_id,
+        input,
+        wake,
+        presence_rx,
+        gate_open,
+        revalidate,
+        ..
+    } = ctx;
+    let operation_id = *operation_id;
     let was_online = gateway.presence.is_online(POLAR_HOST);
     let prev_runtime = gateway
         .presence
         .online_heartbeat(POLAR_HOST)
         .and_then(|hb| hb.runtime_version);
-    let mut lock_releases = watch_locks.then(|| gateway.locks.releases(Some(delay)));
+    let mut lock_releases =
+        (watch_locks == LockWatch::Release).then(|| gateway.locks.releases(Some(delay)));
 
     operations::cancel::wait(async {
         let timer = tokio::time::sleep(delay);
@@ -1644,9 +1721,14 @@ async fn wait_for_retry_or_return(
 
         loop {
             tokio::select! {
+                biased;
                 () = &mut timer => return Ok(()),
-                () = polar_wake().notified() => return Ok(()),
-                changed = presence_rx.changed() => {
+                changed = async {
+                    match wake_policy {
+                        WakePolicy::Backoff => presence_rx.changed().await,
+                        WakePolicy::GateClosed => std::future::pending().await,
+                    }
+                } => {
                     if changed.is_err() {
                         return Ok(());
                     }
@@ -1672,6 +1754,40 @@ async fn wait_for_retry_or_return(
                         && !gateway.locks.held(&polar_lock_key())
                     {
                         return Ok(());
+                    }
+                }
+                () = wake.notified() => {
+                    let open = gate_open()
+                        .await
+                        .map_err(|err| JobError::coded("polar.db_error", operations::db_err(err)))?;
+                    match wake_policy {
+                        WakePolicy::GateClosed => {
+                            if open {
+                                return Ok(());
+                            }
+                        }
+                        WakePolicy::Backoff => {
+                            if !open {
+                                continue;
+                            }
+                            match evaluate_revalidation(
+                                operation_id,
+                                input,
+                                revalidate,
+                            )
+                            .await?
+                            {
+                                RevalidationOutcome::Eligible => {}
+                                RevalidationOutcome::TransientGitHubError(err) => {
+                                    tracing::debug!(
+                                        id = %operation_id,
+                                        commit = %input.source_commit,
+                                        %err,
+                                        "transient GitHub failure during Polar backoff wake revalidation; continuing backoff"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }

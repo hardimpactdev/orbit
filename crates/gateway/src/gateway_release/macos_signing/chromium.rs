@@ -581,9 +581,7 @@ pub(crate) async fn check_chromium_mini_ready(
             message: format!("signing node {SIGNING_HOST} is offline or has no fresh heartbeat"),
         });
     };
-    if gateway
-        .locks
-        .held(&Key::new(ResourceKind::Node, SIGNING_HOST))
+    if gateway.locks.has_exclusive_node(SIGNING_HOST, None)
         || db::has_running_node_operation(SIGNING_HOST).await?
     {
         return Ok(SigningFleetReadiness::BusyNode);

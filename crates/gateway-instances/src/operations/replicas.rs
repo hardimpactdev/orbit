@@ -249,7 +249,7 @@ async fn copy(
                 part,
                 recipient: recipient.clone(),
                 expected: before.clone(),
-                inner_transfer,
+                inner_transfer: mode,
                 inner_base_snapshot: inner_transfer
                     .and(verified_version)
                     .filter(|v| crate::api::instances::valid_commit(v))

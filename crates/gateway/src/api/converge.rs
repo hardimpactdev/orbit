@@ -15,14 +15,18 @@ use serde_json::json;
 use super::{
     ApiError, ApiResult, accepted,
     nodes::{
-        check_managed_node_eligible, check_role, claim_node_operation,
+        check_managed_node_eligible, check_role, ensure_no_node_claim,
         ensure_no_running_node_operation,
     },
     optional_json,
 };
 use crate::{
     AppState, db,
-    operations::{self, converge::Target, kind},
+    operations::{
+        self,
+        converge::{DeferredAgentPin, Target},
+        kind,
+    },
 };
 
 pub use orbit_gateway_core::operations::kinds::CONVERGE_MANY as MANY;
@@ -110,19 +114,19 @@ async fn admit(
     Ok(target)
 }
 
-/// A recorded converge and its exclusive claim. Start it only after admission commits.
+/// A recorded converge and its exclusive Hub FIFO ownership. Start it only after admission commits.
 #[derive(Debug)]
 pub(crate) struct Admitted {
     pub operation: db::Operation,
     targets: Vec<Target>,
     full: bool,
-    claim: crate::locks::Claim,
+    deferred_agent_pin: Option<DeferredAgentPin>,
 }
 
 impl Admitted {
     pub fn start(self, state: &AppState) {
-        operations::run_held(state, self.operation, self.claim, move |s| {
-            operations::converge::run(s, self.targets, self.full)
+        operations::run(state, self.operation, move |s| {
+            operations::converge::run_with_pin(s, self.targets, self.full, self.deferred_agent_pin)
         });
     }
 }
@@ -140,8 +144,51 @@ pub(crate) async fn admit_many(
         names,
         None,
         full,
+        None,
     )
     .await
+}
+
+/// Shares batch admission with fleet release automation. When all target nodes are immediately
+/// free (`Status::Running`), applies `repin` pins inside the caller's admission transaction; when
+/// earlier shared work holds any target node (`Status::Queued`), defers the pins until exclusive
+/// Hub FIFO ownership of every target node is acquired.
+pub(crate) async fn admit_many_with_pin(
+    state: &AppState,
+    names: &[String],
+    full: bool,
+    repin: &[db::tools::Tool],
+    agent_pin: Option<DeferredAgentPin>,
+) -> ApiResult<Admitted> {
+    let mut input = json!({"nodes": names, "full": full});
+    let mut admitted = admit_operation(state, MANY, input.clone(), names, None, full, None).await?;
+    if let Some(pin) = agent_pin {
+        if admitted.operation.status == db::Status::Running {
+            let now = chrono::Utc::now();
+            for tool in repin {
+                db::tools::set_intent(
+                    tool.id,
+                    Some(&pin.sha),
+                    tool.apt_repository_id,
+                    Some(&pin.release),
+                    &tool.status,
+                    now,
+                )
+                .await?;
+            }
+        } else {
+            // Persist the deferred pin in `operations.params` so a restart while queued preserves it.
+            input["deferred_agent_pin"] = json!(pin);
+            db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")?
+                .bind(admitted.operation.id.to_string())
+                .bind(input.to_string())
+                .update()
+                .await?;
+            admitted.operation.input = input;
+            admitted.deferred_agent_pin = Some(pin);
+        }
+    }
+    Ok(admitted)
 }
 
 /// Shares single-node (optionally role-scoped) admission with automation. The caller owns the
@@ -160,6 +207,7 @@ pub(crate) async fn admit_node(
         &names,
         roles,
         full,
+        None,
     )
     .await
 }
@@ -171,8 +219,9 @@ async fn admit_operation(
     names: &[String],
     scope: Option<&[String]>,
     full: bool,
+    deferred_agent_pin: Option<DeferredAgentPin>,
 ) -> ApiResult<Admitted> {
-    let claim = claim_node_operation(state, names)?;
+    ensure_no_node_claim(state, names)?;
     let mut targets = Vec::with_capacity(names.len());
     let mut batch_singletons = HashMap::new();
     for name in names {
@@ -188,7 +237,7 @@ async fn admit_operation(
         operation,
         targets,
         full,
-        claim,
+        deferred_agent_pin,
     })
 }
 
@@ -217,6 +266,7 @@ async fn node_converge(
             std::slice::from_ref(&node),
             b.roles.as_deref(),
             b.full,
+            None,
         )
         .await
     })
@@ -271,6 +321,20 @@ mod tests {
     use crate::db;
 
     /// A node with `roles` at the given statuses.
+    /// A second node's `nats` row, even a `failed` one, is refused by the database itself.
+    async fn nats_fixture_is_refused() {
+        node("nats-held", &[("nats", "failed")]).await;
+        db::insert_node("nats-other", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            db::set_role("nats-other", "nats", "failed", Utc::now())
+                .await
+                .is_err()
+        );
+        db::delete_role("nats-held", "nats").await.unwrap();
+    }
+
     async fn node(name: &str, roles: &[(&str, &str)]) {
         db::insert_node(name, "h", &[], Utc::now()).await.unwrap();
         for (role, status) in roles {
@@ -1204,7 +1268,13 @@ mod tests {
     #[laravel::test(app = crate::app::testing)]
     async fn converge_refuses_singleton_role_held_by_another_node(app: Application) {
         let state = state(&app).await;
-        for singleton in orbit_proto::SINGLETON_ROLES.iter().copied() {
+        // SQLite keeps one `nats` row at most (`node_roles_single_nats`), so two nodes cannot hold it at all.
+        nats_fixture_is_refused().await;
+        for singleton in orbit_proto::SINGLETON_ROLES
+            .iter()
+            .copied()
+            .filter(|role| *role != "nats")
+        {
             let first = format!("{singleton}-1");
             let second = format!("{singleton}-2");
             // `first` failed without checking in; `second` holds the active singleton.
@@ -1325,7 +1395,8 @@ mod tests {
         let state = state(&app).await;
         // Neither node checked in, so neither blocks the other via `other_role_holder`, yet
         // converging both in one batch must refuse with `node.role_conflict`.
-        for singleton in ["vpn", "nats"] {
+        nats_fixture_is_refused().await;
+        for singleton in ["vpn"] {
             let (a, b) = (format!("{singleton}-a"), format!("{singleton}-b"));
             node(&a, &[(singleton, "failed")]).await;
             node(&b, &[(singleton, "failed")]).await;

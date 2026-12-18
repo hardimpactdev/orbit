@@ -713,10 +713,10 @@ cases:
     batch: service-fleet
     exclusive: true
     pending: "not run: instance:promote needs a staged nested default, so this needs the same host-level app-dev node as nested-default-staged-promoted-two-copies-retry-and-teardown (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all): 2,000,000-id host ranges and shifted mounts, settings.nested_fleet and settings.nested_memory_cap_gib=10 applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair made by the canonical fan-out tooling, GitHub read access to hardimpactdev/orbit for the Project. No implementer provider: AI Router's upstream is a stub that refuses model requests, which holds the task running. The pre-bind restart replay of the restricted create is not reachable through the public API and is proved only by the Gateway regression."
-    covers: [restricted-copy, gated-seed, promotion, record-reuse, retry, conflict, teardown, rollback]
+    covers: [restricted-copy, gated-seed, feature-copy-gated-seed, promotion, record-reuse, retry, conflict, teardown, rollback]
     timeout: 28800
     summary: >-
-      A restricted task copy starts at the plain default's seed commit with a merge check enabled. After promotion of a staged nested default, the copy keeps its
+      A feature copy and a restricted task copy start at the plain default's seed commit with a merge check enabled. After promotion of a staged nested default, the copy keeps its
       ID, name, node, branch, root and source (the replaced default, now default-<id>), no instance.create starts for it,
       an unrestricted request under its reserved name is refused 409 instance.placement_conflict with no Operation, and
       cancelling the task destroys the copy before the plain default is promoted back.
@@ -781,6 +781,31 @@ cases:
                   - {path: data.auto_deploy.enabled, equals: true}
                   - {path: data.auto_deploy.merge_check, equals: "Proof merge check"}
                   - {path: data.seed.commit, not_null: true}
+          # A feature copy on a branch the origin lacks starts at the gated seed too, then goes before the task's copy.
+          - api:
+              method: POST
+              path: instances
+              body: {project: "${proj.slug}", node: app-dev, name: feat-gated-seed}
+              operation_seconds: 5400
+              save: {data.input.instance_id: feature}
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
+          - api:
+              method: GET
+              path: "instances/${feature}"
+              expect:
+                status: 200
+                json:
+                  - {path: data.source_instance_id, equals: "${plain}"}
+                  - {path: data.starting_commit, equals: "${gated_seed}"}
+          - api:
+              method: DELETE
+              path: "instances/${feature}"
+              operation_seconds: 1800
+              expect:
+                status: 202
+                operation: [{path: status, equals: succeeded}]
           - api:
               method: POST
               path: "tasks/${early.id}/start"

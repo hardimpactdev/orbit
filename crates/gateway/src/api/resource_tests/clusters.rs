@@ -219,7 +219,7 @@ async fn cluster_tools_dispatch_through_gateway_access_and_openapi(app: Applicat
             .iter()
             .map(|(_, item)| item.as_object().unwrap().len())
             .sum::<usize>(),
-        11
+        12
     );
     for endpoint in crate::api::idempotency::CLUSTER_ENDPOINTS {
         let operation = cluster_paths
@@ -248,6 +248,7 @@ async fn cluster_tools_dispatch_through_gateway_access_and_openapi(app: Applicat
                         | "cluster-node-remove"
                         | "cluster-router-set"
                         | "cluster-router-unset"
+                        | "cluster-mode-set"
                 )
             )
         );
@@ -263,6 +264,7 @@ async fn cluster_tools_dispatch_through_gateway_access_and_openapi(app: Applicat
     for (name, field) in [
         ("cluster-router-set", "node"),
         ("cluster-router-unset", "force"),
+        ("cluster-mode-set", "mode"),
     ] {
         let tool = tools.iter().find(|tool| tool["name"] == name).unwrap();
         assert!(tool["inputSchema"]["properties"][field].is_object());
@@ -394,8 +396,35 @@ fn probe_listeners(
             format_args!("{domain} at {address}: {why}"),
         )));
     }
-    Some(Ok(json!({})))
+    Some(Ok(probe_report(node, probes)))
 }
+/// Nodes whose Technician predates the direct-client capability: its probe answer omits `direct_client_policy`.
+static LEGACY_TECHNICIANS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+/// The hub refuses the next DNS answer naming one of these domains at its owner's WireGuard address, once each.
+static REFUSE_DIRECT_DNS: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the hub refuses `dns` once: it answers a listed domain with its owner's WireGuard address.
+fn refuses_direct_dns(dns: &Value) -> bool {
+    let mut refused = REFUSE_DIRECT_DNS.lock().unwrap();
+    let Some(at) = refused
+        .iter()
+        .position(|domain| dns["records"][*domain] == "10.44.0.11")
+    else {
+        return false;
+    };
+    refused.remove(at);
+    true
+}
+
+/// A Technician's `route.cluster_probe` answer, with the direct-client capability unless it is a legacy one.
+fn probe_report(node: &str, probes: &[Value]) -> Value {
+    if LEGACY_TECHNICIANS.lock().unwrap().contains(&node) {
+        json!({"probed": probes.len()})
+    } else {
+        json!({"probed": probes.len(), "direct_client_policy": true})
+    }
+}
+
 /// Nodes whose agent never answers again. Only `dead_routers_never_wedge_the_cluster` names its own nodes here.
 static DEAD: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
 
@@ -437,6 +466,9 @@ fn router_agent() -> Application {
                     "test refused DNS",
                 ))
             }
+            action::VPN_CONVERGE if refuses_direct_dns(&params["dns"]) => Err(
+                orbit_proto::ActionError::coded("vpn.apply_failed", "test refused DNS"),
+            ),
             action::VPN_CONVERGE => Ok(json!({
                 "wireguard": {"public_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="},
                 "dns": {"digest": "a".repeat(64)}
@@ -462,7 +494,7 @@ fn router_agent() -> Application {
                         "test refused TLS",
                     ))
                 } else {
-                    Ok(json!({}))
+                    Ok(probe_report(node, probes))
                 }
             }
             action::INSTANCE_CREATE => Ok(json!({
@@ -1817,4 +1849,526 @@ async fn dead_routers_never_wedge_the_cluster(app: Application) {
         assert_eq!(cluster.state, State::Inactive, "{status}");
         assert!(db::vpn::cluster_answers().await.unwrap().is_empty());
     }
+}
+
+const MODE: &str = "/api/v1/clusters/1/mode";
+
+/// An active Cluster without a TLD: `mrouter` routes for `mmember`, which serves the private `direct-shop.orbit`.
+async fn routed_cluster(s: &TestState, domain: &str) {
+    let agent = s.bus.agent().unwrap();
+    let now = Utc::now();
+    for (name, wg, lan) in [
+        ("vpn", "10.44.0.1", None),
+        ("mrouter", "10.44.0.10", Some("192.168.6.10")),
+        ("mmember", "10.44.0.11", Some("192.168.6.11")),
+    ] {
+        node(name, lan).await;
+        db::vpn::set_wireguard_ip(name, Some(wg.parse().unwrap()))
+            .await
+            .unwrap();
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+        crate::presence::test_seen(name, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+    db::set_role("vpn", "vpn", "active", now).await.unwrap();
+    db::set_role("vpn", "dns", "active", now).await.unwrap();
+    db::set_role("mmember", "app-prod", "active", now)
+        .await
+        .unwrap();
+    db::vpn::set_settings(
+        &db::vpn::Settings {
+            address: "10.44.0.1/24".into(),
+            listen_port: 51820,
+            endpoint: None,
+            domain: "orbit".into(),
+            hub_node: Some("vpn".into()),
+            imported_domains: vec![],
+            zone_digest: None,
+            applied_input: None,
+            peer_policy: None,
+            converged_at: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let cert = include_str!("../../../../gateway-core/src/pki_fixtures/throwaway-root.crt");
+    let key = include_str!("../../../../gateway-core/src/pki_fixtures/throwaway-root.key");
+    crate::pki::import(cert, key, false).await.unwrap();
+    let hub = router_operation(
+        s,
+        Method::POST,
+        "/api/v1/vpn/converge",
+        None,
+        "vpn.converge",
+    )
+    .await;
+    assert_eq!(hub["status"], "succeeded", "{hub}");
+    assert_eq!(create(s, json!({"name": "Lab"})).await["id"], 1);
+    for name in ["mrouter", "mmember"] {
+        let path = format!("/api/v1/clusters/1/nodes/{name}");
+        assert_eq!(call(s, Method::PUT, &path, None).await.0, StatusCode::OK);
+    }
+    let op = router_operation(
+        s,
+        Method::PUT,
+        "/api/v1/clusters/1/router/mrouter",
+        None,
+        "cluster.router_set",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    private_route(s, "mmember", domain).await;
+}
+
+async fn activate(s: &TestState) {
+    let op = router_operation(
+        s,
+        Method::POST,
+        "/api/v1/clusters/1/activate",
+        None,
+        "cluster.activate",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+}
+
+async fn mode_set(s: &TestState, body: Value) -> Value {
+    router_operation(s, Method::PUT, MODE, Some(body), "cluster.mode_set").await
+}
+
+async fn zone_answer(s: &TestState) -> Value {
+    let (status, vpn) = call(s, Method::GET, "/api/v1/vpn", None).await;
+    assert_eq!(status, StatusCode::OK, "{vpn}");
+    vpn["data"]["dns"].clone()
+}
+
+/// The last Cluster configuration Hub sent `node`.
+fn last_config(s: &TestState, node: &str) -> Value {
+    s.bus
+        .agent()
+        .unwrap()
+        .runs()
+        .into_iter()
+        .rfind(|run| run.node == node && run.kind == orbit_proto::action::CLUSTER_CADDY_CONFIGURE)
+        .map(|run| run.params["config"].clone())
+        .unwrap()
+}
+
+async fn assert_router_mode(s: &TestState, domain: &str) {
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.mode, clusters::Mode::Router);
+    assert_eq!(cluster.active_router(), Some("mrouter"));
+    assert_eq!(cluster.retiring_router, None);
+    assert_eq!(db::vpn::cluster_answers().await.unwrap()[0].names, [domain]);
+    assert!(db::vpn::direct_answers().await.unwrap().is_empty());
+    assert_eq!(zone_answer(s).await["records"][domain], "10.44.0.10");
+    let member = last_config(s, "mmember");
+    assert_eq!(
+        member["member_sources"],
+        json!(["10.44.0.10", "192.168.6.10"])
+    );
+    assert!(member.get("direct_clients").is_none(), "{member}");
+}
+
+#[laravel::test(app = router_agent)]
+async fn cluster_mode_round_trips_router_direct_router_with_proved_dns(app: Application) {
+    use orbit_proto::action;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    routed_cluster(&s, "direct-shop.orbit").await;
+    // Inactive: there is nothing to route yet.
+    refuse(
+        &s,
+        Method::PUT,
+        MODE,
+        Some(json!({"mode": "direct"})),
+        StatusCode::CONFLICT,
+        "cluster.inactive",
+    )
+    .await;
+    activate(&s).await;
+    assert_router_mode(&s, "direct-shop.orbit").await;
+
+    // router -> direct: capability, deny then allow probes, then the proved owner answers.
+    let before = agent.runs().len();
+    let op = mode_set(&s, json!({"mode": "direct"})).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_eq!(op["result"]["mode"], "direct");
+    let runs = &agent.runs()[before..];
+    let probes: Vec<_> = runs
+        .iter()
+        .filter(|run| run.kind == action::CLUSTER_ROUTER_PROBE)
+        .collect();
+    // Every member answers the capability probe before anything changes.
+    assert!(
+        probes[..2]
+            .iter()
+            .all(|run| run.params["probes"] == json!([]))
+    );
+    let first_config = runs
+        .iter()
+        .position(|run| run.kind == action::CLUSTER_CADDY_CONFIGURE)
+        .unwrap();
+    let first_probe = runs
+        .iter()
+        .position(|run| run.kind == action::CLUSTER_ROUTER_PROBE)
+        .unwrap();
+    assert!(first_probe < first_config);
+    let access: Vec<_> = probes[2..]
+        .iter()
+        .flat_map(|run| run.params["probes"].as_array().unwrap().clone())
+        .map(|probe| {
+            (
+                probe["address"].as_str().unwrap().to_owned(),
+                probe["access"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        access,
+        [
+            ("10.44.0.11:443".to_owned(), "denied".to_owned()),
+            ("192.168.6.11:443".to_owned(), "denied".to_owned()),
+            ("10.44.0.11:443".to_owned(), "allowed".to_owned()),
+            ("192.168.6.11:443".to_owned(), "allowed".to_owned()),
+        ]
+    );
+    // DNS moves only after every probe passed.
+    let dns = runs
+        .iter()
+        .position(|run| run.kind == action::VPN_CONVERGE)
+        .unwrap();
+    assert!(
+        runs[..dns]
+            .iter()
+            .rposition(|run| run.kind == action::CLUSTER_ROUTER_PROBE)
+            .is_some_and(|probe| probe < dns)
+    );
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.mode, clusters::Mode::Direct);
+    assert_eq!(cluster.router, None);
+    assert_eq!(cluster.router_status, None);
+    assert_eq!(cluster.retiring_router, None);
+    assert!(db::vpn::cluster_answers().await.unwrap().is_empty());
+    let direct = db::vpn::direct_answers().await.unwrap();
+    assert_eq!(direct[0].names[0].name, "direct-shop.orbit");
+    let zone = zone_answer(&s).await;
+    assert_eq!(zone["records"]["direct-shop.orbit"], "10.44.0.11");
+    assert_eq!(
+        zone["overrides"]["mrouter"]["direct-shop.orbit"],
+        "192.168.6.11"
+    );
+    let member = last_config(&s, "mmember");
+    assert_eq!(member["member_sources"], json!([]));
+    assert_eq!(member["direct_clients"][0]["domain"], "direct-shop.orbit");
+    assert!(
+        member["direct_clients"][0]["clients"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("192.168.6.11"))
+    );
+    // The former Router withdrew its proxies; public ingress is not part of any Cluster configuration.
+    assert!(last_config(&s, "mrouter").is_null());
+    let (status, skipped) = call(&s, Method::PUT, MODE, Some(json!({"mode": "direct"}))).await;
+    assert_eq!(status, StatusCode::OK, "{skipped}");
+    assert_eq!(skipped["meta"]["skipped"], "cluster.mode_unchanged");
+
+    // direct -> router needs an explicit Router.
+    refuse(
+        &s,
+        Method::PUT,
+        MODE,
+        Some(json!({"mode": "router"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation.failed",
+    )
+    .await;
+    let before = agent.runs().len();
+    let op = mode_set(&s, json!({"mode": "router", "router": "mrouter"})).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    assert_eq!(op["result"]["router"], "mrouter");
+    let runs = &agent.runs()[before..];
+    let probe = runs
+        .iter()
+        .position(|run| run.kind == action::CLUSTER_ROUTER_PROBE)
+        .unwrap();
+    // Members keep direct access while the Router stages.
+    let staged = runs[..probe]
+        .iter()
+        .find(|run| run.node == "mmember" && run.kind == action::CLUSTER_CADDY_CONFIGURE)
+        .unwrap();
+    assert_eq!(
+        staged.params["config"]["member_sources"],
+        json!(["10.44.0.10", "192.168.6.10"])
+    );
+    assert_eq!(
+        staged.params["config"]["direct_clients"][0]["domain"],
+        "direct-shop.orbit"
+    );
+    assert_router_mode(&s, "direct-shop.orbit").await;
+}
+
+#[laravel::test(app = router_agent)]
+async fn cluster_mode_refuses_legacy_technicians_and_rolls_back_refused_dns(app: Application) {
+    use orbit_proto::action;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    routed_cluster(&s, "refused-shop.orbit").await;
+    // A member only this test names, so its legacy Technician never meets another test's probes.
+    node("legacy", None).await;
+    db::vpn::set_wireguard_ip("legacy", Some("10.44.0.12".parse().unwrap()))
+        .await
+        .unwrap();
+    db::record_seal_key("legacy", &agent.seal_key("legacy"))
+        .await
+        .unwrap();
+    crate::presence::test_seen("legacy", "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let (status, added) = call(&s, Method::PUT, "/api/v1/clusters/1/nodes/legacy", None).await;
+    assert_eq!(status, StatusCode::OK, "{added}");
+    activate(&s).await;
+    refuse(
+        &s,
+        Method::PUT,
+        MODE,
+        Some(json!({"mode": "direct", "router": "mrouter"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation.failed",
+    )
+    .await;
+    refuse(
+        &s,
+        Method::PUT,
+        MODE,
+        Some(json!({"mode": "sideways"})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "validation.failed",
+    )
+    .await;
+    let (status, same) = call(
+        &s,
+        Method::PUT,
+        MODE,
+        Some(json!({"mode": "router", "router": "mrouter"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(same["meta"]["skipped"], "cluster.mode_unchanged");
+
+    // A Technician without the capability flag is refused before any member changes.
+    LEGACY_TECHNICIANS.lock().unwrap().push("legacy");
+    let before = agent.runs().len();
+    let refused = mode_set(&s, json!({"mode": "direct"})).await;
+    LEGACY_TECHNICIANS
+        .lock()
+        .unwrap()
+        .retain(|n| *n != "legacy");
+    assert_eq!(refused["status"], "failed", "{refused}");
+    assert_eq!(refused["error_code"], "cluster.direct_capability_missing");
+    assert!(
+        agent.runs()[before..]
+            .iter()
+            .all(|run| run.kind != action::CLUSTER_CADDY_CONFIGURE
+                && run.kind != action::VPN_CONVERGE)
+    );
+    assert_router_mode(&s, "refused-shop.orbit").await;
+
+    // The hub refuses the direct answers: prior DNS, policy and Router selection come back.
+    REFUSE_DIRECT_DNS.lock().unwrap().push("refused-shop.orbit");
+    let refused = mode_set(&s, json!({"mode": "direct"})).await;
+    assert_eq!(refused["status"], "failed", "{refused}");
+    assert_eq!(refused["error_code"], "vpn.apply_failed");
+    assert_router_mode(&s, "refused-shop.orbit").await;
+    assert!(
+        !last_config(&s, "mrouter")["proxies"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[laravel::test(app = router_agent)]
+async fn cluster_mode_never_follows_router_loss(app: Application) {
+    let s = state(&app).await;
+    routed_cluster(&s, "lost-shop.orbit").await;
+    activate(&s).await;
+    let op = mode_set(&s, json!({"mode": "direct"})).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+
+    // Direct mode freezes everything that would change its proved names.
+    for (method, path, body) in [
+        (Method::PUT, "/api/v1/clusters/1/router/mrouter", None),
+        (Method::POST, "/api/v1/clusters/1/deactivate", None),
+        (
+            Method::DELETE,
+            "/api/v1/clusters/1/nodes/mmember",
+            Some(json!({"force": true})),
+        ),
+    ] {
+        refuse(
+            &s,
+            method,
+            path,
+            body,
+            StatusCode::CONFLICT,
+            "cluster.direct_mode_active",
+        )
+        .await;
+    }
+    refuse(
+        &s,
+        Method::POST,
+        "/api/v1/routes",
+        Some(route_body("mmember", "another.orbit")),
+        StatusCode::CONFLICT,
+        "cluster.direct_mode_active",
+    )
+    .await;
+    let (status, unset) = call(
+        &s,
+        Method::DELETE,
+        "/api/v1/clusters/1/router",
+        Some(json!({"force": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{unset}");
+    assert_eq!(unset["meta"]["skipped"], "cluster.router_unchanged");
+    assert_eq!(
+        clusters::get(1).await.unwrap().unwrap().mode,
+        clusters::Mode::Direct
+    );
+
+    // Back in Router mode, a Router stuck in `activating` recovers through a forced unset: never into direct mode.
+    let op = mode_set(&s, json!({"mode": "router", "router": "mrouter"})).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    clusters::set_router(
+        1,
+        Some("mrouter"),
+        Some("activating"),
+        None,
+        clusters::State::Active,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let op = router_operation(
+        &s,
+        Method::DELETE,
+        "/api/v1/clusters/1/router",
+        Some(json!({"force": true})),
+        "cluster.router_unset",
+    )
+    .await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.mode, clusters::Mode::Router);
+    assert_eq!(cluster.router, None);
+    assert_eq!(cluster.state, clusters::State::Inactive);
+    assert!(db::vpn::direct_answers().await.unwrap().is_empty());
+    // A Cluster that lost its Router serves its member's name directly only as a detached, inactive Cluster.
+    assert_eq!(
+        zone_answer(&s).await["records"]["lost-shop.orbit"],
+        "10.44.0.11"
+    );
+}
+
+#[laravel::test(app = router_agent)]
+async fn cluster_mode_retry_proves_and_republishes_before_withdrawing_the_router(app: Application) {
+    use orbit_proto::action;
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    routed_cluster(&s, "retry-shop.orbit").await;
+    activate(&s).await;
+    // A cutover recorded `direct` but stopped before publication, or whose rollback failed: the hub still holds
+    // only the Router's answer and members admit only the Router.
+    clusters::set_routing(
+        1,
+        clusters::Mode::Direct,
+        None,
+        Some("withdrawing"),
+        Some("mrouter"),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(db::vpn::direct_answers().await.unwrap().is_empty());
+    assert_eq!(
+        zone_answer(&s).await["records"]["retry-shop.orbit"],
+        "10.44.0.10"
+    );
+
+    // A retry whose publication fails keeps the Router serving and members admitting it.
+    REFUSE_DIRECT_DNS.lock().unwrap().push("retry-shop.orbit");
+    let refused = mode_set(&s, json!({"mode": "direct"})).await;
+    assert_eq!(refused["status"], "failed", "{refused}");
+    assert_eq!(refused["error_code"], "vpn.apply_failed");
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.router_status.as_deref(), Some("withdrawing"));
+    assert_eq!(cluster.retiring_router.as_deref(), Some("mrouter"));
+    assert!(
+        !last_config(&s, "mrouter")["proxies"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let member = last_config(&s, "mmember");
+    assert_eq!(
+        member["member_sources"],
+        json!(["10.44.0.10", "192.168.6.10"])
+    );
+    assert_eq!(member["direct_clients"][0]["domain"], "retry-shop.orbit");
+    // The stored answers stay what the hub serves: the Router's.
+    assert!(db::vpn::direct_answers().await.unwrap().is_empty());
+    assert_eq!(
+        zone_answer(&s).await["records"]["retry-shop.orbit"],
+        "10.44.0.10"
+    );
+
+    // The retry proves every name again, publishes the direct answers, then withdraws the Router.
+    let before = agent.runs().len();
+    let op = mode_set(&s, json!({"mode": "direct"})).await;
+    assert_eq!(op["status"], "succeeded", "{op}");
+    let runs = &agent.runs()[before..];
+    let accesses: Vec<_> = runs
+        .iter()
+        .filter(|run| run.kind == action::CLUSTER_ROUTER_PROBE)
+        .flat_map(|run| run.params["probes"].as_array().unwrap().clone())
+        .map(|probe| probe["access"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(accesses.contains(&"denied".to_owned()), "{accesses:?}");
+    assert!(accesses.contains(&"allowed".to_owned()), "{accesses:?}");
+    let published = runs
+        .iter()
+        .position(|run| {
+            run.kind == action::VPN_CONVERGE
+                && run.params["dns"]["records"]["retry-shop.orbit"] == "10.44.0.11"
+        })
+        .unwrap();
+    let withdrawn = runs
+        .iter()
+        .position(|run| {
+            run.node == "mrouter"
+                && run.kind == action::CLUSTER_CADDY_CONFIGURE
+                && run.params["config"].is_null()
+        })
+        .unwrap();
+    assert!(published < withdrawn);
+    let cluster = clusters::get(1).await.unwrap().unwrap();
+    assert_eq!(cluster.mode, clusters::Mode::Direct);
+    assert_eq!(cluster.router_status, None);
+    assert_eq!(cluster.retiring_router, None);
+    assert!(db::vpn::cluster_answers().await.unwrap().is_empty());
+    assert_eq!(
+        zone_answer(&s).await["records"]["retry-shop.orbit"],
+        "10.44.0.11"
+    );
+    assert_eq!(last_config(&s, "mmember")["member_sources"], json!([]));
 }

@@ -21,6 +21,7 @@ sequenceDiagram
   %%> - WireGuard peer identity and Gateway access (`403`) and valid `Idempotency-Key` if sent (`422 validation.failed`; `409` on mismatch)
   %%> - Cluster and node exist (`404 not_found`)
   %%> - the node is a managed Linux member of the Cluster with a WireGuard IPv4 address (`409 cluster.router_node_invalid`) and is online (`409 node.unreachable`)
+  %%> - the Cluster is not in `direct` mode (`409 cluster.direct_mode_active`); leave it with `cluster:mode:set` and an explicit Router
   %%> - no unfinished Router change for another node (`409 cluster.router_transition_conflict`), no member Operation or removal (`409`), and no private Route publication in progress (`409 cluster.router_busy`)
   alt refused
     GW--xC: Error reply<br/>403 · 404 · 409 · 422

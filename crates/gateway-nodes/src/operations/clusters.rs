@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
 use chrono::Utc;
 use orbit_proto::{
     action,
-    cluster::{Config, Configure, Probe, Probes, Proxy},
+    cluster::{Access, Config, Configure, DirectClients, Probe, ProbeReport, Probes, Proxy},
 };
 use serde_json::{Value, json};
 
@@ -16,9 +16,12 @@ use crate::{
     access::WireGuardNetwork,
     db::{
         self, Node,
-        clusters::{self, Cluster, State},
+        clusters::{self, Cluster, Mode, State},
     },
-    vpn::{self, zone::ClusterAnswer},
+    vpn::{
+        self,
+        zone::{ClusterAnswer, DirectAnswer, DirectName},
+    },
 };
 
 pub const ROUTER_SET: &str = "cluster.router_set";
@@ -27,6 +30,7 @@ pub const ACTIVATE: &str = "cluster.activate";
 pub const DEACTIVATE: &str = "cluster.deactivate";
 pub const NODE_ADD: &str = "cluster.node_add";
 pub const NODE_REMOVE: &str = "cluster.node_remove";
+pub const MODE_SET: &str = "cluster.mode_set";
 
 #[derive(Clone, Copy)]
 pub enum MembershipChange {
@@ -219,6 +223,98 @@ impl Plan {
             }
         }
         Ok((proxies, probes))
+    }
+
+    /// Every client that may reach a private name directly: the WireGuard network and the members' LAN addresses,
+    /// the same clients a Router admits.
+    fn direct_sources(&self) -> Vec<String> {
+        std::iter::once(WireGuardNetwork::configured().cidr())
+            .chain(self.nodes.values().filter_map(|n| n.lan_ip.clone()))
+            .collect()
+    }
+
+    /// The direct-client policy of each private site `owner` serves.
+    fn direct_policy(&self, owner: &str, clients: &[String]) -> Vec<DirectClients> {
+        self.routes
+            .iter()
+            .filter(|(_, node)| node == owner)
+            .map(|(domain, _)| DirectClients {
+                domain: domain.clone(),
+                clients: clients.to_vec(),
+            })
+            .collect()
+    }
+
+    /// The owner's client-facing addresses: its WireGuard address, and its LAN address when it has one.
+    fn owner_addresses(&self, owner: &str) -> Result<(Ipv4Addr, Option<Ipv4Addr>), JobError> {
+        let node = self.node(owner)?;
+        let wireguard = node
+            .wireguard_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+            .ok_or_else(|| {
+                JobError::coded(
+                    "cluster.direct_owner_invalid",
+                    format_args!(
+                        "Node {owner} needs a WireGuard IPv4 address to serve its names directly."
+                    ),
+                )
+            })?;
+        let lan = node
+            .lan_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+            .filter(|lan| *lan != wireguard);
+        Ok((wireguard, lan))
+    }
+
+    /// The proved direct answers: each private name answers its one owning member.
+    fn direct_answer(&self) -> Result<DirectAnswer, JobError> {
+        let names = self
+            .routes
+            .iter()
+            .map(|(domain, owner)| {
+                let (address, lan) = self.owner_addresses(owner)?;
+                Ok(DirectName {
+                    name: domain.clone(),
+                    address,
+                    lan,
+                })
+            })
+            .collect::<Result<Vec<_>, JobError>>()?;
+        Ok(DirectAnswer {
+            cluster_id: self.cluster.id,
+            names,
+            lan_members: self
+                .nodes
+                .values()
+                .filter(|n| n.lan_ip.is_some())
+                .map(|n| n.name.clone())
+                .collect(),
+        })
+    }
+
+    /// The owner's probes of its own names on client-facing port 443 of every address [`Plan::direct_answer`]
+    /// publishes, expecting `access` from the owner's own address. A wildcard probes a representative name.
+    fn direct_probes(&self, owner: &str, access: Access) -> Result<Vec<Probe>, JobError> {
+        let (wireguard, lan) = self.owner_addresses(owner)?;
+        let mut probes = Vec::new();
+        for (domain, _) in self.routes.iter().filter(|(_, node)| node == owner) {
+            for address in std::iter::once(wireguard).chain(lan) {
+                probes.push(Probe {
+                    access: Some(access),
+                    ..probe(domain, &format!("{address}:{CLIENT_HTTPS_PORT}"), &[])
+                });
+            }
+        }
+        Ok(probes)
+    }
+
+    fn owners(&self) -> Vec<&str> {
+        let mut owners: Vec<_> = self.routes.iter().map(|(_, o)| o.as_str()).collect();
+        owners.sort_unstable();
+        owners.dedup();
+        owners
     }
 }
 
@@ -905,6 +1001,463 @@ pub async fn node_remove_job(
     .await
 }
 
+/// The routing mode `cluster:mode:set` selects. Leaving `direct` always names its Router explicitly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Direct,
+    Router(String),
+}
+
+/// Records a Cluster's routing mode with its Router fields, and announces the change.
+async fn record_routing(
+    cluster: &Cluster,
+    mode: Mode,
+    router: Option<&str>,
+    status: Option<&str>,
+    retiring: Option<&str>,
+) -> Result<(), JobError> {
+    db::transaction(async |_| {
+        clusters::set_routing(cluster.id, mode, router, status, retiring, Utc::now()).await?;
+        let updated = clusters::get(cluster.id).await?.ok_or_else(|| {
+            laravel::Error::msg("Cluster disappeared during a routing mode change")
+        })?;
+        crate::realtime::cluster_changed(&updated, crate::realtime::ClusterChange::Updated).await
+    })
+    .await
+    .map_err(db_error)
+}
+
+/// Sends `probes` to `node` and requires its Technician to report the direct-client capability. An older Technician
+/// omits it: it is refused by capability, never by version.
+async fn probe_capable(state: &AppState, node: &str, probes: &[Probe]) -> Result<(), JobError> {
+    let batches: Vec<&[Probe]> = if probes.is_empty() {
+        vec![&[]]
+    } else {
+        probes.chunks(32).collect()
+    };
+    for batch in batches {
+        let reply = send_action(
+            state,
+            node,
+            action::CLUSTER_ROUTER_PROBE,
+            json!(Probes {
+                probes: batch.to_vec()
+            }),
+        )
+        .await?;
+        require_capability(node, &reply)?;
+    }
+    Ok(())
+}
+
+/// Whether a `route.cluster_probe` reply reports the direct-client capability.
+fn require_capability(node: &str, reply: &Value) -> Result<(), JobError> {
+    let capable = serde_json::from_value::<ProbeReport>(reply.clone())
+        .is_ok_and(|report| report.direct_client_policy);
+    if capable {
+        Ok(())
+    } else {
+        Err(JobError::coded(
+            "cluster.direct_capability_missing",
+            format_args!(
+                "Node {node}'s Technician cannot enforce a direct-client policy. Update it before selecting direct mode."
+            ),
+        ))
+    }
+}
+
+/// A member's Cluster configuration: its own sites admit `member_sources` (Router trust) and, when `direct` is
+/// given, those direct clients. The Router keeps its proxies.
+fn member_config(
+    plan: &Plan,
+    node: &str,
+    router: Option<&Node>,
+    direct: Option<&[String]>,
+) -> Result<Option<Config>, JobError> {
+    let direct_clients = direct.map_or_else(Vec::new, |clients| plan.direct_policy(node, clients));
+    if let Some(router) = router.filter(|r| r.name == node) {
+        let (config, _) = plan.router_config(router)?;
+        return Ok(Some(Config {
+            direct_clients,
+            ..config
+        }));
+    }
+    if !plan.routes_on(node) {
+        return Ok(None);
+    }
+    Ok(Some(Config {
+        member_sources: router.map(|r| sources([r])).unwrap_or_default(),
+        direct_clients,
+        ..Config::default()
+    }))
+}
+
+/// Configures every member that serves private names (and the Router) with [`member_config`].
+async fn configure_owners(
+    state: &AppState,
+    plan: &Plan,
+    router: Option<&Node>,
+    direct: Option<&[String]>,
+) -> Result<(), JobError> {
+    let mut result = Ok(());
+    for node in plan.nodes.keys() {
+        let is_router = router.is_some_and(|r| &r.name == node);
+        if !is_router && !plan.routes_on(node) {
+            continue;
+        }
+        let config = member_config(plan, node, router, direct)?;
+        let changed = configure(state, plan.cluster.id, node, config).await;
+        result = result.and(changed.map(|_| ()));
+    }
+    result
+}
+
+/// Switches the Cluster's routing mode in reversible stages, publishing DNS only for proved names.
+pub async fn mode_job(state: AppState, id: i64, target: Target) -> JobResult {
+    let plan = Plan::load(id).await?;
+    match target {
+        Target::Direct => to_direct(&state, &plan).await,
+        Target::Router(name) => {
+            let router = plan.node(&name)?;
+            to_router(&state, &plan, router).await
+        }
+    }
+}
+
+/// `router -> direct`: stage member direct access while the Router still serves, prove every name, publish the
+/// proved owner answers, wait [`orbit_proto::cluster::DNS_TTL`], then withdraw the Router.
+async fn to_direct(state: &AppState, plan: &Plan) -> JobResult {
+    let c = &plan.cluster;
+    if c.mode == Mode::Direct {
+        return retry_direct(state, plan).await;
+    }
+    if c.tld.is_some() {
+        return Err(JobError::coded(
+            "cluster.direct_tld_ambiguous",
+            "A Cluster TLD is a catch-all no single member owns. Clear it before selecting direct mode.",
+        ));
+    }
+    let router = c.router.as_deref().map(|r| plan.node(r)).transpose()?;
+    if plan.uses_dns() {
+        vpn::cluster_dns_ready().await?;
+    }
+    // Capability first, before any member changes.
+    for node in plan.nodes.keys() {
+        probe_capable(state, node, &[]).await?;
+    }
+    let answer = plan.direct_answer()?;
+    vpn::validate_direct_dns(&answer)?;
+    let Some(router) = router else {
+        // No Router and, while active, no private Route: nothing to stage or publish.
+        record_routing(c, Mode::Direct, None, None, None).await?;
+        return Ok(json!({"mode": "direct", "dns": null, "withdrawn": null}));
+    };
+    record_routing(c, Mode::Router, Some(&router.name), Some("staging"), None).await?;
+    let clients = plan.direct_sources();
+    let staged = async {
+        stage_direct(state, plan, Some(router), &clients, true, true).await?;
+        cancel::wait(std::future::ready(Ok(()))).await
+    }
+    .await;
+    if let Err(error) = staged {
+        let restored = cancel::settling(restore_router_mode(state, plan, router)).await;
+        return Err(restored_with(error, restored));
+    }
+    let previous = vpn::cluster_dns_stored(c.id).await?;
+    record_routing(
+        c,
+        Mode::Direct,
+        None,
+        Some("withdrawing"),
+        Some(&router.name),
+    )
+    .await?;
+    cancel::settling(async {
+        let published = if plan.uses_dns() {
+            vpn::cluster_dns_direct(state, &answer).await
+        } else {
+            Ok(Value::Null)
+        };
+        match published {
+            Ok(dns) => finish_direct(state, plan, Some(router), dns).await,
+            Err(error) => {
+                let dns = if plan.uses_dns() {
+                    vpn::cluster_dns_restore(state, c.id, &previous)
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                };
+                let restored = restore_router_mode(state, plan, router).await;
+                Err(restored_with(error, dns.and(restored)))
+            }
+        }
+    })
+    .await
+}
+
+/// Stages direct access in proved steps while `router` (when there is one) keeps serving. With `prove_deny`, first
+/// an empty (deny-all) policy each owner must enforce against its own direct request; then the real policy each owner
+/// must admit on every published address. A Router that owns no name is reconfigured best-effort when
+/// `router_required` is false, so a dead retiring Router cannot wedge a retry.
+async fn stage_direct(
+    state: &AppState,
+    plan: &Plan,
+    router: Option<&Node>,
+    clients: &[String],
+    prove_deny: bool,
+    router_required: bool,
+) -> Result<(), JobError> {
+    let owners = plan.owners();
+    let is_router = |owner: &str| router.is_some_and(|r| r.name == owner);
+    if prove_deny {
+        // The Router admits the whole WireGuard network on its own sites, so it proves only the allowed decision.
+        for owner in owners.iter().copied().filter(|o| !is_router(o)) {
+            configure(
+                state,
+                plan.cluster.id,
+                owner,
+                member_config(plan, owner, router, Some(&[]))?,
+            )
+            .await?;
+            probe_capable(state, owner, &plan.direct_probes(owner, Access::Denied)?).await?;
+        }
+    }
+    for owner in owners.iter().copied().filter(|o| !is_router(o)) {
+        configure(
+            state,
+            plan.cluster.id,
+            owner,
+            member_config(plan, owner, router, Some(clients))?,
+        )
+        .await?;
+    }
+    if let Some(router) = router {
+        let config = member_config(plan, &router.name, Some(router), Some(clients))?;
+        if router_required || plan.routes_on(&router.name) {
+            configure(state, plan.cluster.id, &router.name, config).await?;
+        } else if let Err(error) = configure(state, plan.cluster.id, &router.name, config).await {
+            tracing::warn!(cluster = plan.cluster.id, node = %router.name, %error,
+                "the retiring Cluster Router kept its configuration");
+        }
+    }
+    for owner in &owners {
+        probe_capable(state, owner, &plan.direct_probes(owner, Access::Allowed)?).await?;
+    }
+    Ok(())
+}
+
+/// Retries a `router -> direct` cutover recorded as `direct` with `router_status: withdrawing`. Nothing about what
+/// the hub serves or what the members admit is trusted: the retry proves capability and every name again (with the
+/// deny check unless the hub already holds exactly these direct answers, which members must keep admitting), keeps
+/// the retiring Router serving, publishes the proved answers, and only then withdraws the Router. A failure before
+/// publication leaves members admitting both the Router and direct clients, so whichever answer the hub serves
+/// works, and the same request retries again.
+async fn retry_direct(state: &AppState, plan: &Plan) -> JobResult {
+    let c = &plan.cluster;
+    let retiring = c
+        .retiring_router
+        .as_deref()
+        .map(|r| plan.node(r))
+        .transpose()?;
+    if plan.uses_dns() {
+        vpn::cluster_dns_ready().await?;
+    }
+    for node in plan.nodes.keys() {
+        probe_capable(state, node, &[]).await?;
+    }
+    let answer = plan.direct_answer()?;
+    vpn::validate_direct_dns(&answer)?;
+    let stored = vpn::cluster_dns_stored(c.id).await?;
+    let serving_direct = stored.0.is_none() && stored.1.as_ref() == Some(&answer);
+    let clients = plan.direct_sources();
+    let staged = async {
+        stage_direct(state, plan, retiring, &clients, !serving_direct, false).await?;
+        cancel::wait(std::future::ready(Ok(()))).await
+    }
+    .await;
+    staged?;
+    cancel::settling(async {
+        let dns = if plan.uses_dns() {
+            match vpn::cluster_dns_direct(state, &answer).await {
+                Ok(dns) => dns,
+                // The hub kept its prior answers: store them again, so a later retry never mistakes the refused
+                // direct answers for served ones.
+                Err(error) => {
+                    let restored = vpn::cluster_dns_restore(state, c.id, &stored)
+                        .await
+                        .map(|_| ());
+                    return Err(restored_with(error, restored));
+                }
+            }
+        } else {
+            Value::Null
+        };
+        finish_direct(state, plan, retiring, dns).await
+    })
+    .await
+}
+
+/// Puts back Router-only access and the Router selection after a rejected `router -> direct` cutover.
+async fn restore_router_mode(state: &AppState, plan: &Plan, router: &Node) -> Result<(), JobError> {
+    configure_owners(state, plan, Some(router), None).await?;
+    record_routing(
+        &plan.cluster,
+        Mode::Router,
+        Some(&router.name),
+        Some("active"),
+        None,
+    )
+    .await
+}
+
+/// After publication: waits out cached Router answers, removes Router trust from every member and withdraws the
+/// Router's proxies. Retryable through `cluster:mode:set`.
+async fn finish_direct(
+    state: &AppState,
+    plan: &Plan,
+    router: Option<&Node>,
+    dns: Value,
+) -> JobResult {
+    let c = &plan.cluster;
+    if plan.uses_dns() {
+        grace().await;
+    }
+    let clients = plan.direct_sources();
+    let members: Vec<_> = plan
+        .owners()
+        .into_iter()
+        .filter(|o| router.is_none_or(|r| r.name != *o))
+        .map(str::to_owned)
+        .collect();
+    for owner in &members {
+        configure(
+            state,
+            c.id,
+            owner,
+            member_config(plan, owner, None, Some(&clients))?,
+        )
+        .await?;
+    }
+    let withdrawn = match router {
+        // The former Router serves its own names directly: that must apply.
+        Some(router) if plan.routes_on(&router.name) => {
+            let config = member_config(plan, &router.name, None, Some(&clients))?;
+            configure(state, c.id, &router.name, config).await?;
+            json!({"node": router.name})
+        }
+        Some(router) => withdraw_router(state, c.id, &router.name, None).await,
+        None => Value::Null,
+    };
+    record_routing(c, Mode::Direct, None, None, None).await?;
+    Ok(json!({"mode": "direct", "dns": dns, "withdrawn": withdrawn}))
+}
+
+/// `direct -> router`: stage the Router's proxies while members keep direct access, prove the Router and its
+/// upstreams, publish the Router's answers, wait [`orbit_proto::cluster::DNS_TTL`], then remove direct access.
+async fn to_router(state: &AppState, plan: &Plan, router: &Node) -> JobResult {
+    let c = &plan.cluster;
+    if c.mode == Mode::Router {
+        // Retry of a published cutover whose cleanup failed.
+        return cancel::settling(async {
+            let dns = publish(state, plan, router).await?;
+            finish_router(state, plan, router, dns).await
+        })
+        .await;
+    }
+    if plan.uses_dns() {
+        vpn::cluster_dns_ready().await?;
+    }
+    apply_pki(state, &router.name, action::CLUSTER_ROUTER_PREPARE).await?;
+    record_routing(c, Mode::Direct, Some(&router.name), Some("staging"), None).await?;
+    let clients = plan.direct_sources();
+    let staged = async {
+        for node in plan.owners().into_iter().filter(|o| *o != router.name) {
+            apply_pki(state, node, action::PKI_RENEW).await?;
+        }
+        configure_owners(state, plan, Some(router), Some(&clients)).await?;
+        let (_, probes) = plan.router_config(router)?;
+        probe_router(state, &router.name, &probes).await?;
+        cancel::wait(std::future::ready(Ok(()))).await
+    }
+    .await;
+    if let Err(error) = staged {
+        let restored = cancel::settling(restore_direct_mode(state, plan, router, &clients)).await;
+        return Err(restored_with(error, restored));
+    }
+    let previous = vpn::cluster_dns_stored(c.id).await?;
+    record_routing(
+        c,
+        Mode::Router,
+        Some(&router.name),
+        Some("activating"),
+        None,
+    )
+    .await?;
+    cancel::settling(async {
+        match publish(state, plan, router).await {
+            Ok(dns) => finish_router(state, plan, router, dns).await,
+            Err(error) => {
+                let dns = if plan.uses_dns() {
+                    vpn::cluster_dns_restore(state, c.id, &previous)
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                };
+                let restored = restore_direct_mode(state, plan, router, &clients).await;
+                Err(restored_with(error, dns.and(restored)))
+            }
+        }
+    })
+    .await
+}
+
+/// Puts back direct-only access after a rejected `direct -> router` cutover and withdraws the candidate's proxies.
+async fn restore_direct_mode(
+    state: &AppState,
+    plan: &Plan,
+    router: &Node,
+    clients: &[String],
+) -> Result<(), JobError> {
+    let c = &plan.cluster;
+    let mut result = Ok(());
+    for owner in plan.owners() {
+        let config = member_config(plan, owner, None, Some(clients))?;
+        result = result.and(configure(state, c.id, owner, config).await.map(|_| ()));
+    }
+    if !plan.routes_on(&router.name) {
+        withdraw_router(state, c.id, &router.name, None).await;
+    }
+    result?;
+    record_routing(c, Mode::Direct, None, None, None).await
+}
+
+async fn finish_router(state: &AppState, plan: &Plan, router: &Node, dns: Value) -> JobResult {
+    if plan.uses_dns() {
+        grace().await;
+    }
+    configure_owners(state, plan, Some(router), None).await?;
+    record_routing(
+        &plan.cluster,
+        Mode::Router,
+        Some(&router.name),
+        Some("active"),
+        None,
+    )
+    .await?;
+    Ok(json!({"mode": "router", "router": router.name, "dns": dns}))
+}
+
+fn restored_with(error: JobError, restored: Result<(), JobError>) -> JobError {
+    match restored {
+        Ok(()) => error,
+        Err(restore) => error.map_message(|message| {
+            format!("{message}; restoring the prior routing mode failed: {restore}")
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -939,6 +1492,7 @@ mod tests {
                 name: "Production".into(),
                 tld: Some("prod".into()),
                 state: State::Active,
+                mode: Mode::Router,
                 router: None,
                 router_status: None,
                 retiring_router: None,

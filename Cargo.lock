@@ -3234,6 +3234,7 @@ dependencies = [
  "orbit-agent-vpn",
  "orbit-ai-forwarder",
  "orbit-atomic-file",
+ "orbit-broker-inspect",
  "orbit-caddy",
  "orbit-command",
  "orbit-core-yaml",
@@ -3374,6 +3375,16 @@ name = "orbit-atomic-file"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "tempfile",
+]
+
+[[package]]
+name = "orbit-broker-inspect"
+version = "0.1.0"
+dependencies = [
+ "orbit-proto",
+ "orbit-redact",
+ "sha2 0.10.9",
  "tempfile",
 ]
 
@@ -3795,6 +3806,7 @@ dependencies = [
  "libc",
  "nkeys",
  "orbit-ai-forwarder",
+ "orbit-broker-inspect",
  "orbit-command",
  "orbit-extension",
  "orbit-gateway-operations",

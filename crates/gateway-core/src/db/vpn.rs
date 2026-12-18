@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::{Result, opt_time, sql, ts};
-use crate::vpn_zone::{ClusterAnswer, Imported};
+use crate::vpn_zone::{ClusterAnswer, DirectAnswer, Imported};
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Settings {
@@ -351,6 +351,48 @@ pub async fn set_cluster_answer(a: &ClusterAnswer, now: DateTime<Utc>) -> Result
 pub async fn delete_cluster_answer(cluster_id: i64) -> Result<bool> {
     Ok(
         sql("DELETE FROM vpn_cluster_answers WHERE cluster_id = ?1")?
+            .bind(cluster_id)
+            .delete()
+            .await?
+            > 0,
+    )
+}
+
+pub async fn direct_answers() -> Result<Vec<DirectAnswer>> {
+    sql(
+        "SELECT cluster_id, names, lan_members FROM vpn_cluster_direct_answers ORDER BY cluster_id",
+    )?
+    .select()
+    .await?
+    .iter()
+    .map(|r| {
+        Ok(DirectAnswer {
+            cluster_id: r.try_get(0)?,
+            names: super::json(r, 1)?,
+            lan_members: super::json(r, 2)?,
+        })
+    })
+    .collect()
+}
+
+pub async fn set_direct_answer(a: &DirectAnswer, now: DateTime<Utc>) -> Result<()> {
+    sql("INSERT INTO vpn_cluster_direct_answers (cluster_id, names, lan_members, updated_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (cluster_id) DO UPDATE SET names = excluded.names, lan_members = excluded.lan_members,
+             updated_at = excluded.updated_at")?
+    .bind(a.cluster_id)
+    .bind(serde_json::to_string(&a.names).expect("direct names serialize"))
+    .bind(serde_json::to_string(&a.lan_members).expect("strings serialize"))
+    .bind(ts(now))
+    .statement()
+    .await?;
+    Ok(())
+}
+
+/// Deletes a Cluster's proved direct answers. Returns false when it had none.
+pub async fn delete_direct_answer(cluster_id: i64) -> Result<bool> {
+    Ok(
+        sql("DELETE FROM vpn_cluster_direct_answers WHERE cluster_id = ?1")?
             .bind(cluster_id)
             .delete()
             .await?

@@ -4,8 +4,9 @@
 //! `instance.create` runs its phases in this order, and a failure in any of them deletes the clone:
 //!
 //! 1. `clone`, `network`, `start`: the clone of the template, `shared` NAT with the Conn Server forward, and a boot.
-//! 2. `home`: the order's `agent_home_files` under the guest account's `~/.orbit`.
-//! 3. `model`: the clone's AI forwarder identity is admitted, and `~/.config/orbit/model.env` and
+//! 2. The AI forwarder admits the clone before one transfer installs both sets of files.
+//!    `home` installs the order's `agent_home_files` under the guest account's `~/.orbit`.
+//! 3. `model`: `~/.config/orbit/model.env` and
 //!    `~/.codex/config.toml` land in the guest. Conn Server is then restarted on an empty state folder, so it starts
 //!    with the model environment and its own environment id.
 //! 4. `conn`: the guest's Conn Server answers on its port inside the guest, which names its environment id, and then
@@ -30,7 +31,9 @@ use zeroize::Zeroizing;
 use super::cli::{GUEST_CONN_PORT, VmpalCommand};
 use super::done;
 use super::git::{FirstCheckout, Origin, apply_guest_bundle, prepare_host_bundle};
-use super::guest::{GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GUEST_WORKSPACE, conn_cli};
+use super::guest::{
+    GUEST_CONN_LAUNCH_AGENT, GUEST_CONN_STATE, GUEST_WORKSPACE, GuestFile, GuestVm, conn_cli,
+};
 use super::names::{clone_name, orbit_clone_instance, validate_template_name};
 use super::parse::{VmEntry, is_vm_limit_error, orphans, parse_list, parse_status};
 use super::ports::MIN_PORT;
@@ -60,16 +63,6 @@ const DELIVERY_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the guest's readiness loop waits for Conn Server, and the `vmpal exec` that runs it.
 const CONN_READY_SECS: u32 = 45;
 const CONN_READY_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// The guest directory that holds the model environment, relative to the guest account's home.
-const GUEST_MODEL_DIR: &str = ".config/orbit";
-/// The guest file Conn Server and the model clients read, relative to the guest account's home.
-const GUEST_MODEL_ENV: &str = ".config/orbit/model.env";
-/// Codex's user configuration folder and file, relative to the guest account's home.
-const GUEST_CODEX_DIR: &str = ".codex";
-const GUEST_CODEX_CONFIG: &str = ".codex/config.toml";
-/// The folder the order's home files live in, relative to the guest account's home.
-const GUEST_ORBIT_DIR: &str = ".orbit";
 
 /// Restarts the guest's Conn Server job on a fresh state folder, so it starts again with the model environment in place
 /// and generates its own environment id and signing keys. `$1` is the job label and `$2` the state folder.
@@ -446,16 +439,7 @@ fn start_guest(
     };
 
     phases["start"] = done(started.elapsed());
-    let started = Instant::now();
-    install_home_files(host, name, &params.agent_home_files).map_err(|e| failed("home", e))?;
-    if !params.agent_home_files.is_empty() {
-        phases["home"] = done(started.elapsed());
-    }
-    let started = Instant::now();
-    (services.model)(params.instance_id)
-        .and_then(|files| deliver_model(host, name, &files))
-        .map_err(|e| failed("model", e))?;
-    phases["model"] = done(started.elapsed());
+    install_guest_files(host, services, params, phases)?;
     let started = Instant::now();
     let environment =
         start_conn(host, name, params.conn.port, services).map_err(|e| failed("conn", e))?;
@@ -473,64 +457,120 @@ fn guest_command(name: &str, timeout: Duration, command: &[&str]) -> VmpalComman
     }
 }
 
-/// Puts `contents` at `guest_path` in the clone with mode `mode`. The bytes travel in a private host file and
-/// `vmpal cp`, never in an argument. The error never holds `contents`.
-fn put_file(
-    host: &dyn Host,
-    name: &str,
-    guest_path: &str,
-    contents: &[u8],
-    mode: &str,
-) -> Result<(), String> {
-    let copied = host.copy_in(name, guest_path, contents)?;
-    if !copied.success {
-        return Err(format!(
-            "vmpal cp {guest_path} failed: {}",
-            describe(&copied)
-        ));
-    }
-    checked(
-        host,
-        &guest_command(name, DELIVERY_TIMEOUT, &["/bin/chmod", mode, guest_path]),
-    )?;
-    Ok(())
-}
+/// Only host-validated paths, modes and byte counts enter argv. Read the concatenated bytes from
+/// the unlinked file, replacing each destination without writing through a symlink or hard link.
+/// Exit 70 identifies a home file failure, 71 a model file failure.
+const INSTALL_FILES: &str = r#"set -eu
+PATH=/usr/bin:/bin
+umask 077
+payload=$1
+shift
+tmp=
+status=1
+trap 'rm -f -- "$payload" ${tmp:+"$tmp"}; exit "$status"' EXIT
+[ -f "$payload" ] && [ ! -L "$payload" ] || exit 1
+exec 3< "$payload"
+rm -f -- "$payload"
+while [ "$#" -gt 0 ]; do
+  case "$1" in .orbit/*) status=70 ;; *) status=71 ;; esac
+  rest=$1
+  dir=.
+  while [ "${rest#*/}" != "$rest" ]; do
+    dir=$dir/${rest%%/*}
+    rest=${rest#*/}
+    [ ! -L "$dir" ]
+    [ -d "$dir" ] || mkdir -m 0700 "$dir"
+    chmod 0700 "$dir"
+  done
+  [ ! -L "$1" ]
+  [ ! -e "$1" ] || [ -f "$1" ]
+  tmp=$(mktemp ./orbit-install.XXXXXXXX)
+  if [ "$3" -gt 0 ]; then
+    dd bs="$3" count=1 <&3 > "$tmp" 2>/dev/null
+    [ "$(wc -c < "$tmp")" -eq "$3" ]
+  fi
+  chmod "$2" "$tmp"
+  mv -f "$tmp" "$1"
+  tmp=
+  shift 3
+done
+status=0
+"#;
 
-/// Installs the order's files under `~/.orbit`, which is closed (`0700`) first. Each path was checked against
-/// [`AgentHomeFile::valid_path`] before the clone was made.
-fn install_home_files(host: &dyn Host, name: &str, files: &[AgentHomeFile]) -> Result<(), String> {
-    if files.is_empty() {
+fn install_guest_files(
+    host: &dyn Host,
+    services: &Services<'_>,
+    params: &CreateParams,
+    phases: &mut Value,
+) -> Result<(), ActionError> {
+    let started = Instant::now();
+    let model = (services.model)(params.instance_id).map_err(|e| failed("model", e))?;
+    let file = GuestFile::new("install");
+    let mut command =
+        Vec::from(["/bin/sh", "-c", INSTALL_FILES, "orbit-guest", file.name()].map(String::from));
+    let home = Instant::now();
+    let bytes = params
+        .agent_home_files
+        .iter()
+        .map(|f| f.content.len())
+        .sum::<usize>();
+    let mut payload = Zeroizing::new(Vec::with_capacity(
+        bytes + model.env.len() + model.codex_config.len(),
+    ));
+    let mut append = |path: &str, mode: &str, content: &str| {
+        command.extend([path.to_owned(), mode.to_owned(), content.len().to_string()]);
+        payload.extend_from_slice(content.as_bytes());
+    };
+    for entry in &params.agent_home_files {
+        append(&entry.path, entry.mode(), &entry.content);
+    }
+    let home = home.elapsed();
+    let has_model = !model.env.is_empty() || !model.codex_config.is_empty();
+    if has_model {
+        append(".config/orbit/model.env", "0600", &model.env);
+        append(".codex/config.toml", "0644", &model.codex_config);
+    } else if params.agent_home_files.is_empty() {
         return Ok(());
     }
-    let run = |command: &[&str]| checked(host, &guest_command(name, DELIVERY_TIMEOUT, command));
-    run(&["/bin/mkdir", "-p", GUEST_ORBIT_DIR])?;
-    run(&["/bin/chmod", "0700", GUEST_ORBIT_DIR])?;
-    for file in files {
-        if let Some((parent, _)) = file.path.rsplit_once('/')
-            && parent != GUEST_ORBIT_DIR
-        {
-            run(&["/bin/mkdir", "-p", parent])?;
+
+    let name = clone_name(params.instance_id);
+    let delivery_failed = |message| {
+        // A partial copy or failed spawn may never reach the trap. Clone rollback follows.
+        let _ = host.run(&guest_command(
+            &name,
+            DELIVERY_TIMEOUT,
+            &["/bin/rm", "-f", "--", file.name()],
+        ));
+        let phase = if params.agent_home_files.is_empty() {
+            "model"
+        } else {
+            "home"
+        };
+        failed(phase, message)
+    };
+    if !host
+        .copy_in(&name, file.name(), &payload)
+        .is_ok_and(|out| out.success)
+    {
+        return Err(delivery_failed("cannot copy guest files"));
+    }
+    drop(payload);
+    match GuestVm::new(host, params.instance_id).exec_in_home(command, DELIVERY_TIMEOUT) {
+        Ok(out) if out.success => {}
+        Ok(out) if out.code == Some(70) => return Err(failed("home", "cannot install home files")),
+        Ok(out) if out.code == Some(71) => {
+            return Err(failed("model", "cannot install model files"));
         }
-        put_file(host, name, &file.path, file.content.as_bytes(), file.mode())?;
+        _ => return Err(delivery_failed("cannot run guest file installer")),
+    }
+    // Count the shared transfer once, with model admission when present.
+    if !params.agent_home_files.is_empty() {
+        phases["home"] = done(if has_model { home } else { started.elapsed() });
+    }
+    if has_model {
+        phases["model"] = done(started.elapsed() - home);
     }
     Ok(())
-}
-
-/// Puts the clone's model files in the guest: `~/.config/orbit/model.env` (`0600`, in a `0700` folder) and
-/// `~/.codex/config.toml` (`0644`).
-fn deliver_model(host: &dyn Host, name: &str, files: &ModelFiles) -> Result<(), String> {
-    let run = |command: &[&str]| checked(host, &guest_command(name, DELIVERY_TIMEOUT, command));
-    run(&["/bin/mkdir", "-p", GUEST_MODEL_DIR])?;
-    run(&["/bin/chmod", "0700", GUEST_MODEL_DIR])?;
-    put_file(host, name, GUEST_MODEL_ENV, files.env.as_bytes(), "0600")?;
-    run(&["/bin/mkdir", "-p", GUEST_CODEX_DIR])?;
-    put_file(
-        host,
-        name,
-        GUEST_CODEX_CONFIG,
-        files.codex_config.as_bytes(),
-        "0644",
-    )
 }
 
 /// Restarts the guest's Conn Server on a fresh state folder so it reads the model environment and generates its own
@@ -714,6 +754,8 @@ pub(crate) mod fake {
     pub(crate) struct FakeHost {
         pub(crate) runs: RefCell<Vec<VmpalCommand>>,
         pub(crate) during_start: Option<Receiver<Sender<()>>>,
+        /// When set, exercise real host staging and the guest file installer in a temporary home.
+        pub(crate) guest_home: Option<std::path::PathBuf>,
         /// The VMs VMPal holds: templates and clones.
         pub(crate) vms: RefCell<BTreeSet<String>>,
         /// Answers by subcommand word; an empty queue falls back to the VM set.
@@ -904,8 +946,8 @@ pub(crate) mod fake {
                 let ack = preparing.recv_timeout(Duration::from_secs(10)).unwrap();
                 ack.send(()).unwrap();
             }
-            if let VmpalCommand::Copy { from, .. } = command
-                && from != "<staged>"
+            if let VmpalCommand::Copy { from, to, .. } = command
+                && !to.contains(":orbit-install-")
             {
                 assert_eq!(std::fs::read(from).unwrap(), b"bundle");
             }
@@ -934,6 +976,25 @@ pub(crate) mod fake {
                     self.vms.borrow_mut().insert(clone.clone());
                 }
                 return answer;
+            }
+            if let Some(home) = &self.guest_home
+                && let VmpalCommand::Exec {
+                    command, cwd: None, ..
+                } = command
+                && (command.get(2).is_some_and(|s| s == INSTALL_FILES) || command[0] == "/bin/rm")
+            {
+                let out = std::process::Command::new(&command[0])
+                    .args(&command[1..])
+                    .current_dir(home)
+                    .env("HOME", home)
+                    .output()
+                    .unwrap();
+                assert!(out.stdout.is_empty() && out.stderr.is_empty());
+                return Ok(CmdOutput {
+                    success: out.status.success(),
+                    code: out.status.code(),
+                    ..Default::default()
+                });
             }
             match command {
                 VmpalCommand::Clone { clone, .. } => {
@@ -995,8 +1056,15 @@ pub(crate) mod fake {
                 guest_path.to_owned(),
                 contents.to_vec(),
             ));
+            let (dir, staged) = super::super::SystemHost::new(None).stage(contents).unwrap();
+            if let Some(home) = &self.guest_home {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(dir.path().metadata().unwrap().mode() & 0o7777, 0o700);
+                assert_eq!(staged.metadata().unwrap().mode() & 0o7777, 0o600);
+                std::fs::copy(&staged, home.join(guest_path)).unwrap();
+            }
             self.run(&VmpalCommand::Copy {
-                from: "<staged>".into(),
+                from: staged.to_str().unwrap().into(),
                 to: format!("{name}:{guest_path}"),
                 timeout: DELIVERY_TIMEOUT,
             })
@@ -1060,9 +1128,9 @@ mod tests {
     }
 
     /// The lifecycle words of a create without a checkout, after `list` and before nothing else.
-    const PLAIN_CREATE: [&str; 14] = [
+    const PLAIN_CREATE: [&str; 9] = [
         "list", "clone", "set", "start", "status", // the VM
-        "exec", "exec", "cp", "exec", "exec", "cp", "exec", // the model files
+        "cp", "exec", // the model files
         "exec", "exec", // Conn Server restart and readiness
     ];
 
@@ -1113,9 +1181,8 @@ mod tests {
 
         let order = [
             "start orbit-task-7",
-            ".orbit/hooks/turn",
-            ".config/orbit/model.env",
-            ".codex/config.toml",
+            "orbit-task-7:orbit-install-",
+            INSTALL_FILES,
             "launchctl kickstart -k",
             "/usr/bin/curl",
             "/bin/mkdir -p /srv/workspace",
@@ -1221,58 +1288,68 @@ mod tests {
         );
     }
 
-    #[test]
-    fn home_files_land_under_orbit_with_their_modes() {
-        let host = FakeHost::with_template("mac-base");
-        run(&host, &task_order()).unwrap();
-        let copies = host.copies.borrow();
-        assert_eq!(copies[0].1, ".orbit/hooks/turn");
-        assert_eq!(copies[0].2, b"#!/bin/sh\n");
-        assert_eq!(copies[1].1, ".orbit/notes");
-        let commands = guest_commands(&host);
-        for expected in [
-            vec!["/bin/mkdir", "-p", ".orbit"],
-            vec!["/bin/chmod", "0700", ".orbit"],
-            vec!["/bin/mkdir", "-p", ".orbit/hooks"],
-            vec!["/bin/chmod", "0700", ".orbit/hooks/turn"],
-            vec!["/bin/chmod", "0600", ".orbit/notes"],
-        ] {
-            assert!(commands.iter().any(|c| *c == expected), "{expected:?}");
+    fn assert_clean(host: &FakeHost) {
+        let home = host.guest_home.as_ref().unwrap();
+        let runs = host.runs.borrow();
+        let VmpalCommand::Copy { from, .. } = &runs[5] else {
+            panic!("missing copy")
+        };
+        assert!(!std::path::Path::new(from).parent().unwrap().exists());
+        assert!(!std::fs::read_dir(home).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_str()
+                .unwrap()
+                .starts_with("orbit-install")
+        }));
+        for run in runs.iter() {
+            for secret in ["placeholder-7", "home-secret"] {
+                assert!(!run.args().join(" ").contains(secret));
+            }
         }
-        // `.orbit` itself needs no second mkdir for a file directly in it.
-        assert_eq!(
-            commands
-                .iter()
-                .filter(|c| c[..] == ["/bin/mkdir", "-p", ".orbit"])
-                .count(),
-            1
-        );
     }
 
     #[test]
-    fn model_files_land_private_and_before_conn_server_restarts() {
-        let host = FakeHost::with_template("mac-base");
-        run(&host, &order(json!({}))).unwrap();
-        let copies = host.copies.borrow();
-        assert_eq!(
-            copies
-                .iter()
-                .map(|(vm, path, _)| (vm.as_str(), path.as_str()))
-                .collect::<Vec<_>>(),
-            [
-                ("orbit-task-7", ".config/orbit/model.env"),
-                ("orbit-task-7", ".codex/config.toml")
-            ]
-        );
-        assert_eq!(copies[0].2, b"ROUTER_TOKEN=placeholder-7\n");
-        let commands = guest_commands(&host);
-        for expected in [
-            vec!["/bin/chmod", "0700", ".config/orbit"],
-            vec!["/bin/chmod", "0600", ".config/orbit/model.env"],
-            vec!["/bin/chmod", "0644", ".codex/config.toml"],
+    fn one_copy_and_one_exec_install_private_home_and_model_files() {
+        use std::os::unix::fs::MetadataExt;
+        let home = tempfile::tempdir().unwrap();
+        let mut host = FakeHost::with_template("mac-base");
+        host.guest_home = Some(home.path().into());
+        let content = "home-secret \x00 $(exit 1) ' 世界\n\n";
+        let mut params = task_order();
+        params["agent_home_files"][1]["content"] = json!(content);
+        run(&host, &params).unwrap();
+        assert_eq!(&host.words()[..PLAIN_CREATE.len()], PLAIN_CREATE);
+        assert_eq!(position(&host, "kickstart"), 7);
+        assert_eq!(host.copies.borrow().len(), 1);
+        assert_clean(&host);
+        let mode = |path| home.path().join(path).metadata().unwrap().mode() & 0o7777;
+        for dir in [
+            ".orbit",
+            ".orbit/hooks",
+            ".config",
+            ".config/orbit",
+            ".codex",
         ] {
-            assert!(commands.iter().any(|c| *c == expected), "{expected:?}");
+            assert_eq!(mode(dir), 0o700, "{dir}");
         }
+        for (path, expected, permissions) in [
+            (".orbit/hooks/turn", "#!/bin/sh\n", 0o700),
+            (".orbit/notes", content, 0o600),
+            (
+                ".config/orbit/model.env",
+                "ROUTER_TOKEN=placeholder-7\n",
+                0o600,
+            ),
+            (".codex/config.toml", "model_provider = \"orbit\"\n", 0o644),
+        ] {
+            assert_eq!(
+                std::fs::read(home.path().join(path)).unwrap(),
+                expected.as_bytes()
+            );
+            assert_eq!(mode(path), permissions, "{path}");
+        }
+        let commands = guest_commands(&host);
         let restart = commands
             .iter()
             .find(|c| c[2].contains("kickstart"))
@@ -1285,6 +1362,74 @@ mod tests {
             ready[4..],
             ["http://127.0.0.1:3773/.well-known/t3/environment", "45"]
         );
+    }
+
+    #[test]
+    fn symlinks_fail_in_their_own_phase_and_leave_no_payload() {
+        for (link, phase) in [
+            (".orbit", "home"),
+            (".orbit/hooks", "home"),
+            (".orbit/notes", "home"),
+            (".config", "model"),
+            (".config/orbit", "model"),
+            (".config/orbit/model.env", "model"),
+            (".codex/config.toml", "model"),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let outside = tempfile::tempdir().unwrap();
+            let path = home.path().join(link);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let target = match link {
+                ".orbit/notes" | ".config/orbit/model.env" | ".codex/config.toml" => {
+                    outside.path().join("missing")
+                }
+                _ => outside.path().to_owned(),
+            };
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            let mut host = FakeHost::with_template("mac-base");
+            host.guest_home = Some(home.path().into());
+            let error = run(&host, &task_order()).unwrap_err();
+            assert_eq!(error.phase(), Some(phase), "{link}");
+            assert!(path.is_symlink());
+            assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+            assert!(!host.has_vm("orbit-task-7"));
+            assert_clean(&host);
+        }
+    }
+
+    #[test]
+    fn failed_copy_or_spawn_removes_even_a_partial_guest_payload() {
+        for word in ["cp", "exec"] {
+            let home = tempfile::tempdir().unwrap();
+            let mut host = FakeHost::with_template("mac-base");
+            host.guest_home = Some(home.path().into());
+            host.answer(word, Err("placeholder-7".into()));
+            let error = run(&host, &order(json!({}))).unwrap_err();
+            assert_eq!(error.phase(), Some("model"));
+            assert!(!error.message().contains("placeholder-7"));
+            assert_clean(&host);
+            assert!(!host.has_vm("orbit-task-7"));
+        }
+    }
+
+    #[test]
+    fn no_files_need_no_transfer() {
+        let host = FakeHost::default();
+        let origin = FakeOrigin::default();
+        let services = Services {
+            model: &|_| {
+                Ok(ModelFiles {
+                    env: Zeroizing::default(),
+                    codex_config: String::new(),
+                })
+            },
+            ..services(&origin)
+        };
+        let params = serde_json::from_value(order(json!({}))).unwrap();
+        let mut phases = json!({});
+        install_guest_files(&host, &services, &params, &mut phases).unwrap();
+        assert_eq!(phases, json!({}));
+        assert!(host.runs.borrow().is_empty());
     }
 
     #[test]
@@ -1312,28 +1457,22 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_model_delivery_removes_the_clone_and_never_echoes_the_placeholder() {
-        // The failing step, by a text its arguments contain, and the phase it fails.
-        for (needle, phase) in [
-            (".config/orbit/model.env", "model"),
-            ("0600 .config/orbit/model.env", "model"),
-            (".codex/config.toml", "model"),
-            ("0644 .codex/config.toml", "model"),
-            ("kickstart", "conn"),
-            ("/usr/bin/curl", "conn"),
-        ] {
+    fn a_failed_conn_restart_or_probe_removes_the_clone() {
+        for needle in ["kickstart", "/usr/bin/curl"] {
             let host = FakeHost::with_template("mac-base");
             host.fail_when
                 .borrow_mut()
                 .push((needle, exit_error("guest refused")));
             let error = run(&host, &order(json!({}))).unwrap_err();
-            assert_eq!(error.phase(), Some(phase), "{needle}");
+            assert_eq!(error.phase(), Some("conn"), "{needle}");
             assert!(error.message().contains("guest refused"), "{needle}");
             assert!(!error.message().contains("placeholder-7"), "{needle}");
             assert!(!host.has_vm("orbit-task-7"), "{needle}");
         }
+    }
 
-        // The forwarder identity cannot be admitted: nothing is copied and the clone goes.
+    #[test]
+    fn refusing_model_admission_prevents_all_guest_writes() {
         let host = FakeHost::with_template("mac-base");
         let origin = FakeOrigin::default();
         let refuse =
@@ -1342,8 +1481,12 @@ mod tests {
             model: &refuse,
             ..services(&origin)
         };
-        let error = create(&host, &services, &order(json!({}))).unwrap_err();
+        let error = create(&host, &services, &task_order()).unwrap_err();
         assert_eq!(error.phase(), Some("model"));
+        assert_eq!(
+            host.words(),
+            ["list", "clone", "set", "start", "status", "delete"]
+        );
         assert!(host.copies.borrow().is_empty());
         assert!(!host.has_vm("orbit-task-7"));
     }
@@ -1547,6 +1690,10 @@ mod tests {
             order(json!({"conn": {"port": 41000, "title": "--all"}})),
             order(home("../.ssh/authorized_keys")),
             order(home(".orbit/../../etc/x")),
+            order(home(".orbit/./x")),
+            order(home(".orbit//x")),
+            order(home(".orbit/$(id)")),
+            order(home(&format!(".orbit/{}", "a".repeat(194)))),
             order(home("/Users/agent/.orbit/x")),
             order(json!({"repository_url": "https://github.com/acme/shop.git"})),
             json!({"instance_id": 7, "vm_template": {"name": "mac-base"}, "host_port": 41000}),

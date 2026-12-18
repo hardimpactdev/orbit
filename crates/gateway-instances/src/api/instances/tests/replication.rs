@@ -69,10 +69,10 @@ fn replica_app() -> Application {
                     "probe" => json!("192.168.42.11"),
                     "inspect" => identity,
                     "offer"
-                        if p["action"]["inner_transfer"] == "zfs_refresh"
+                        if p["action"]["part"] == "inner"
+                            && p["action"]["inner_transfer"] == "zfs_refresh"
                             && p["plan"]["snapshot"] != "seed-0000003" =>
                     {
-                        assert_eq!(p["action"]["part"], "inner");
                         json!({"sealed":"fixture","operation":"fixture","inner_transfer":"zfs_refresh"})
                     }
                     "offer" => json!({"sealed":"fixture","operation":"fixture"}),
@@ -1648,7 +1648,10 @@ async fn replication_negotiates_each_inner_offer_without_remembering_node_capabi
             .map(|r| r.params["action"].clone())
             .collect();
         assert_eq!(actions[0]["inner_transfer"], "zfs_refresh");
-        assert!(actions[2].get("inner_transfer").is_none());
+        assert_eq!(actions[2]["part"], "container");
+        assert_eq!(actions[2]["inner_transfer"] == "zfs_refresh", requested);
+        assert!(actions[2].get("inner_base_snapshot").is_none());
+        assert!(actions[3]["offer"].get("inner_transfer").is_none());
         assert_eq!(
             actions[3]["step"],
             if matches!(commit, "0000004" | "0000005") {

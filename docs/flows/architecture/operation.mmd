@@ -19,16 +19,17 @@ sequenceDiagram
   %%> - Operations start only through the HTTP API, MCP, or the Gateway itself; agents never start Operations
   %%> Before admission:
   %%> - the Gateway checks WireGuard peer identity and node access, validates inputs, and checks guards before recording anything, returning `403`, `404`, `409`, or `422` (`validation.failed` with per-field `details`) on refusal
-  Gateway->>DB: Record Operation<br/>status: running
+  Gateway->>DB: Record Operation<br/>status: running or queued
   %%> What it does:
-  %%> - writes a durable Operation row with a UUID, target node, kind, recorded inputs, and `status: running`
+  %%> - writes a durable Operation row with a UUID, target node, kind, recorded inputs, and registers its per-resource holds and Hub FIFO node ownership in the same transaction
+  %%> - records `status: running` when every required node lock is granted immediately, or `status: queued` when waiting in stable acceptance (`rowid`) order behind earlier node work
   %%> Why before dispatch:
-  %%> - recording the Operation first guarantees a stable ID even if the connection closes or the Gateway recovers after downtime
+  %%> - recording the Operation and its FIFO position atomically guarantees a stable ID and preserves wait order across Gateway restarts before any order is sent or pin is mutated
   Gateway-->>Caller: 202 Accepted<br/>Operation ID · poll hint
   %%> Returns:
-  %%> - HTTP `202 Accepted` with the Operation record, its UUID, and `poll_after_seconds: 2`
+  %%> - HTTP `202 Accepted` with the Operation record (`running` or `queued`), its UUID, and `poll_after_seconds: 2`
   %%> Async contract:
-  %%> - closing the HTTP connection never cancels the Operation; the Gateway finishes the work in the background
+  %%> - closing the HTTP connection never cancels the Operation; a queued Operation waits in Hub FIFO order until every target node lock is granted, transitions to `running`, and only then applies deferred mutations and sends orders
   Gateway->>NATS: Publish Order<br/>orbit.agent.{node}.orders
   %%> What it does:
   %%> - publishes one whole-action `Order` (`id: <operation>.<kind>.<step>`, `kind`, sealed `params`, `expires_at`) to the `ORBIT_ORDERS` work-queue stream with `Nats-Msg-Id` set to `<operation>.<kind>.<step>` plus a per-send nonce
@@ -61,7 +62,7 @@ sequenceDiagram
     Caller->>Gateway: Poll Operation status<br/>GET /api/v1/operations/{id}
     %%> What it does:
     %%> - polls `operation:show` after `poll_after_seconds` (starts at `2` seconds and backs off up to `15` seconds while `running`)
-    Gateway-->>Caller: 200 OK<br/>running · succeeded · failed
+    Gateway-->>Caller: 200 OK<br/>queued · running · succeeded · failed
     %%> Returns:
-    %%> - while `running`, keep polling; once `succeeded` or `failed`, `poll_after_seconds` is `null` and `result` or `error` holds the outcome
+    %%> - while `queued` or `running`, keep polling; once `succeeded`, `failed`, or `cancelled`, `poll_after_seconds` is `null` and `result` or `error` holds the outcome
   end

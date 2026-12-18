@@ -9,8 +9,10 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use conn_client::environments::{EnvironmentSet, EnvironmentTarget};
 use conn_client::{
-    ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig, StartOptions,
+    AUTH_REJECTED_MESSAGE, ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig,
+    StartOptions,
 };
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -75,11 +77,56 @@ async fn handshake_401_stops_only_when_asked() {
             ..StartOptions::default()
         },
     );
-    assert!(
-        matches!(next_status(&mut events).await, ConnectionStatus::Failed(_)),
-        "with the option a 401 ends the connection"
+    assert_eq!(
+        next_status(&mut events).await,
+        ConnectionStatus::Failed(AUTH_REJECTED_MESSAGE.to_owned()),
+        "with the option a 401 ends the connection with AUTH_REJECTED_MESSAGE"
     );
     assert!(stopping.auth_rejected(), "the rejection is recorded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn environment_set_stops_on_auth_rejection_when_requested() {
+    let rt = tokio::runtime::Handle::current();
+    let (mut set, mut events) = EnvironmentSet::new(&rt);
+    let url = refusing_server().await;
+    set.connect_with_options(
+        EnvironmentTarget {
+            environment_id: "env-auth".to_owned(),
+            label: "env-auth".to_owned(),
+            config: ServerConfig {
+                http_base_url: url,
+                credential: Credential::Bearer("revoked".to_owned()),
+            },
+        },
+        StartOptions {
+            stop_on_auth_rejection: true,
+            ..StartOptions::default()
+        },
+    );
+
+    let failed = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(10), events.recv())
+            .await
+            .expect("an event arrives")
+            .expect("events stay open");
+        assert_eq!(ev.environment_id, "env-auth");
+        if let ClientEvent::Status(status) = ev.event
+            && status != ConnectionStatus::Connecting
+        {
+            break status;
+        }
+    };
+    assert_eq!(
+        failed,
+        ConnectionStatus::Failed(AUTH_REJECTED_MESSAGE.to_owned())
+    );
+    assert!(
+        set.connection("env-auth")
+            .expect("connection is held")
+            .auth_rejected(),
+        "the rejection is recorded on the linked connection"
+    );
 }
 
 /// Answers the environment descriptor with `env`, and anything else with 401. Records whether
