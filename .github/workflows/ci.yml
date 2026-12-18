@@ -1613,7 +1613,9 @@ jobs:
           target_dir="${CARGO_TARGET_DIR:-target}"
           # Apple silicon refuses an unsigned binary. The linker signs ad hoc; sign again only if it did not.
           codesign --verify "$target_dir/release/orbit-agent" || codesign --force --sign - "$target_dir/release/orbit-agent"
-          version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          # The self-hosted macOS runner's python3 predates tomllib (3.11), so ask cargo instead.
+          version="$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json, sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "orbit-agent"))')"
+          [[ -n "$version" ]] || { echo "::error::no orbit-agent crate version"; exit 1; }
           rm -rf assets
           mkdir -p assets
           asset="orbit-agent-$GITHUB_SHA-darwin-arm64.zip"
