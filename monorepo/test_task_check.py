@@ -16,7 +16,7 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "monorepo/task-check.sh"
 # The stub runs a nested bare `python3`, as check.py's steps and their tools do, and records what it resolved to.
-STUB = """import os, subprocess, sys
+STUB = """import os, shutil, subprocess, sys
 shim = os.environ["PATH"].split(os.pathsep)[0]
 nested = subprocess.run(["python3", "-c", "import os, sys; print(sys.version_info >= (3, 11), os.path.realpath(sys.executable))"],
                         capture_output=True, text=True).stdout.strip()
@@ -24,7 +24,8 @@ open(__file__ + ".python", "w").write("\\n".join([nested, os.path.realpath(sys.e
                                                   oct(os.stat(shim).st_mode & 0o777)]))
 open(__file__ + ".args", "w").write(" ".join(sys.argv[1:]))
 open(__file__ + ".env", "w").write("\\n".join([os.environ["PATH"], os.environ.get("ORBIT_TEST_NATS_SERVER", "-"),
-                                               os.environ.get("CARGO_BUILD_JOBS", "-")]))
+                                               os.environ.get("CARGO_BUILD_JOBS", "-"),
+                                               shutil.which("vp") or "-"]))
 print("stub", *sys.argv[1:])
 """
 GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
@@ -35,7 +36,7 @@ GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AU
 def launcher(source, name):
     """A launcher's shell, as the agent's source holds it (`const NAME: &str = r#"..."#;`)."""
     text = (ROOT / source).read_text()
-    match = re.search(rf'const {name}: &str = r#"(.*?)"#;', text, re.S)
+    match = re.search(rf'const\s+{name}\s*:\s*&\s*str\s*=\s*r#"(.*?)"#\s*;', text, re.S)
     assert match, f"{name} in {source}"
     return match.group(1)
 
@@ -120,7 +121,7 @@ class TaskCheckTests(unittest.TestCase):
         return code, out, args_seen
 
     def seen_env(self):
-        path, nats, jobs = (self.repo / "monorepo/check.py.env").read_text().split("\n")
+        path, nats, jobs, self.vp = (self.repo / "monorepo/check.py.env").read_text().split("\n")
         return path.split(":"), nats, jobs
 
     def test_both_launchers_keep_their_path_and_environment(self):
@@ -128,11 +129,15 @@ class TaskCheckTests(unittest.TestCase):
         for folder in USER_FOLDERS:
             (self.home / folder).mkdir(parents=True, exist_ok=True)
         user = [str(self.home / folder) for folder in USER_FOLDERS]
+        # The same tool in Orbit's managed runtime and the user's folder: the runtime's wins on Linux.
+        for vp in (self.runtime / "vp", self.home / ".vite-plus/bin/vp"):
+            vp.write_text("#!/bin/sh\nexit 0\n")
+            vp.chmod(0o755)
         launchers = {
             # Orbit's runtime profile ahead of the system, as the Linux launcher leaves PATH.
             "linux": [str(self.runtime), "/opt/orbit-runtime/bin", *LINUX_SYSTEM_PATH.split(":")],
-            # Homebrew ahead of the system, after the user folders, as the Mac's body sets PATH.
-            "mac": ["/opt/homebrew/bin", "/opt/homebrew/sbin", *MAC_SYSTEM_PATH.split(":")],
+            # The user's tool folders, then Homebrew ahead of the system, as the Mac's body sets PATH.
+            "mac": [*user, "/opt/homebrew/bin", "/opt/homebrew/sbin", *MAC_SYSTEM_PATH.split(":")],
         }
         for name, inherited in launchers.items():
             for mode, expected in (((), "run --strict"), (("--plan",), "plan")):
@@ -140,12 +145,14 @@ class TaskCheckTests(unittest.TestCase):
                     code, out, seen = self.run_check(*mode, mac=name == "mac", nats="nats://127.0.0.1:4222")
                     self.assertEqual((code, seen), (0, f"{expected} --diff {self.first}..{self.second}"), out)
                     path, nats, jobs = self.seen_env()
-                    # The private python3 link, the user's tool folders, the launcher's PATH in its order, then
-                    # the fallbacks not already there; each folder once, no relative entry.
-                    fallbacks = [d for d in ("/opt/orbit-runtime/bin", "/usr/local/bin", "/usr/bin", "/bin",
-                                             "/opt/homebrew/bin", "/opt/homebrew/sbin") if d not in inherited]
-                    self.assertEqual(path[1:], [*user, *inherited, *fallbacks])
-                    self.assertTrue(path[0].startswith(tempfile.gettempdir()), path[0])
+                    # The private python3 link, the launcher's PATH in its order, the user's tool folders it
+                    # lacks, then the fallbacks not already there; each folder once, no relative entry.
+                    rest = [d for d in (*user, "/opt/orbit-runtime/bin", "/usr/local/bin", "/usr/bin", "/bin",
+                                        "/opt/homebrew/bin", "/opt/homebrew/sbin") if d not in inherited]
+                    self.assertEqual(path[1:], [*inherited, *rest])
+                    # Both launchers clear TMPDIR, so the link is under /tmp.
+                    self.assertTrue(path[0].startswith("/tmp/task-check."), path[0])
+                    self.assertEqual(self.vp, str((self.runtime if name == "linux" else self.home / ".vite-plus/bin") / "vp"))
                     self.assertEqual(nats, "nats://127.0.0.1:4222")
                     self.assertEqual(jobs, "3" if name == "linux" else "-")
 
@@ -156,7 +163,7 @@ class TaskCheckTests(unittest.TestCase):
                               "/bin/bash", "-e", "-c", command], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         path, _, _ = self.seen_env()
-        self.assertEqual(path[1:6], [str(self.home / folder) for folder in USER_FOLDERS] + ["/usr/bin"])
+        self.assertEqual(path[1:7], ["/usr/bin", "/bin"] + [str(self.home / folder) for folder in USER_FOLDERS])
         self.assertEqual(len(path), len(set(path)))
         self.assertTrue(all(entry.startswith("/") for entry in path), path)
 
@@ -222,13 +229,14 @@ class TaskCheckTests(unittest.TestCase):
             (bin_dir / name).write_text("#!/bin/sh\n[ \"$1\" = --version ] && echo 'Python 3.10.12'\nexit 1\n")
             (bin_dir / name).chmod(0o755)
 
-        # An old python3 first on PATH (a Mac's /usr/bin/python3): a newer python3.1x is selected instead, and
-        # a nested bare `python3` in a step resolves to that one through a private link, removed afterwards.
+        # An old python3 first on PATH (a Mac's /usr/bin/python3; the Mac launcher puts the user's folders first):
+        # a newer python3.1x is selected instead, and a nested bare `python3` in a step resolves to that one
+        # through a private link, removed afterwards.
         old_python("python3")
         newer = [n for n in ("python3.15", "python3.14", "python3.13", "python3.12", "python3.11")
                  if any((Path(d) / n).exists() for d in ("/usr/local/bin", "/usr/bin", "/bin", "/opt/homebrew/bin"))]
         if newer:
-            code, out, seen = self.run_check()
+            code, out, seen = self.run_check(mac=True)
             self.assertEqual((code, seen), (0, f"run --strict --diff {self.first}..{self.second}"), out)
             nested, selected, shim, mode = (self.repo / "monorepo/check.py.python").read_text().splitlines()
             self.assertEqual(nested, f"True {selected}")
@@ -238,7 +246,7 @@ class TaskCheckTests(unittest.TestCase):
         # Every candidate too old: the check fails before running anything.
         for name in ("python3.15", "python3.14", "python3.13", "python3.12", "python3.11"):
             old_python(name)
-        code, out, seen = self.run_check()
+        code, out, seen = self.run_check(mac=True)
         self.assertEqual((code, seen), (1, None), out)
         self.assertIn("needs Python 3.11 or later", out)
         self.assertIn("3.10.12", out)

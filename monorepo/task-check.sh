@@ -9,9 +9,9 @@
 # root override included). On Linux the launcher starts from a fresh environment (HOME, USER, Conn Server's unit
 # variables and the system PATH) and sources Orbit's runtime profile, which puts Orbit's runtime folders first. On a
 # Mac, `vmpal exec` runs it with the guest account's tool folders and Homebrew ahead of the system. This script reads
-# no profile and keeps that environment: PATH is the user's tool folders (`~/.vite-plus/bin`, `~/.local/bin`,
-# rustup's `~/.cargo/bin`, `~/.bun/bin`, the Mac launcher's order), then the launcher's own PATH in its order, then
-# Orbit's runtime, the system and Homebrew, each folder once and only absolute ones. It selects Python 3.11+ explicitly
+# no profile and keeps that environment: PATH is the launcher's own PATH in its order, so Orbit's managed runtime
+# keeps its precedence, then any of the user's tool folders it lacks (`~/.vite-plus/bin`, `~/.local/bin`, rustup's
+# `~/.cargo/bin`, `~/.bun/bin`), then Orbit's runtime, the system and Homebrew, each folder once and only absolute ones. It selects Python 3.11+ explicitly
 # (a Mac's /usr/bin/python3 is older) and puts a private `python3` link to it first on PATH, so every step and nested
 # tool that runs bare python3 uses it. It requires git, cargo, rustup and node, resolves the base with checked
 # assignments, and runs `monorepo/check.py run --strict` on base's merge base..HEAD. The strict run fails a missing
@@ -36,20 +36,20 @@ case "${HOME:-}" in
   /*) ;;
   *) fail "HOME is not an absolute path" ;;
 esac
-# The user's tool folders, the launcher's PATH (Orbit's runtime profile on Linux, Homebrew and the system on a Mac),
-# then the fallbacks: each folder once, in that order. A relative or empty entry (the current folder) is dropped.
+# The launcher's PATH first (Orbit's runtime profile, then the system, on Linux; the user's tool folders, Homebrew
+# and the system on a Mac), then the user's tool folders it lacks, then the fallbacks: each folder once, in that order. A relative or empty entry (the current folder) is dropped.
 path=""
 add_path() {
   case "$1" in
     /*) case ":$path:" in *":$1:"*) ;; *) path=${path:+$path:}$1 ;; esac ;;
   esac
 }
-for dir in "$HOME/.vite-plus/bin" "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.bun/bin"; do add_path "$dir"; done
 rest=${PATH:-}:
 while [ -n "$rest" ]; do
   add_path "${rest%%:*}"
   rest=${rest#*:}
 done
+for dir in "$HOME/.vite-plus/bin" "$HOME/.local/bin" "$HOME/.cargo/bin" "$HOME/.bun/bin"; do add_path "$dir"; done
 for dir in /opt/orbit-runtime/bin /usr/local/bin /usr/bin /bin /opt/homebrew/bin /opt/homebrew/sbin; do add_path "$dir"; done
 export PATH=$path
 
