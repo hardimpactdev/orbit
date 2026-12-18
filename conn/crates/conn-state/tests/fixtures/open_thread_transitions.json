@@ -1,0 +1,1013 @@
+{
+  "description": "Open-thread state replay shared by conn-state (OpenThreadState::project), conn-app (Mac goal strip, question panel and sidebar) and conn-ffi (iPhone, 2E-18). Each step shallow-merges `shell` over `base` (null: the thread has no shell row, as on a cached reopen before the shell arrives); `timeline` is OpenTimelineFacts (null: no timeline loaded; an omitted `goal` is an omitted goal field, null a cleared one); `child` is the pending subagent request; `connected` is whether the thread's environment is reachable. `expect.sidebar` is row_attention for a listed thread (null for no badge or no row); a client puts its own Disconnected badge first while `connected` is false. `expect` lists the four OpenThreadState facts. `expect.staleTimelineRequests` lists the timeline cards stale_timeline_requests drops from the request stack until the timeline catches up.",
+  "phases": [
+    "cold_start",
+    "cached_reopen",
+    "disconnect",
+    "recovery",
+    "shell_only"
+  ],
+  "base": {
+    "createdBy": "user",
+    "creationSource": "web",
+    "id": "t-open",
+    "projectId": "p-open",
+    "title": "Open thread replay",
+    "providerInstanceId": "codex",
+    "modelSelection": {
+      "instanceId": "codex",
+      "model": "gpt-5.5-codex"
+    },
+    "runtimeMode": "full-access",
+    "interactionMode": "default",
+    "branch": null,
+    "worktreePath": null,
+    "lineage": {
+      "rootThreadId": "t-open",
+      "parentThreadId": null,
+      "relationshipToParent": null
+    },
+    "forkedFrom": null,
+    "activeProviderThreadId": null,
+    "latestRunId": "run-1",
+    "activeRunId": null,
+    "status": "idle",
+    "pendingRuntimeRequest": null,
+    "latestVisibleMessage": null,
+    "latestUserMessageAt": null,
+    "hasActionableProposedPlan": false,
+    "itemCount": 0,
+    "visibleItemCount": 0,
+    "createdAt": "2026-11-21T00:00:00.000Z",
+    "updatedAt": "2026-11-21T00:00:00.000Z",
+    "archivedAt": null,
+    "settledOverride": null,
+    "settledAt": null,
+    "deletedAt": null
+  },
+  "steps": [
+    {
+      "name": "cold_start_nothing_loaded",
+      "phase": "cold_start",
+      "connected": true,
+      "shell": null,
+      "child": null,
+      "timeline": null,
+      "expect": {
+        "listed": false,
+        "sidebar": null,
+        "goal": null,
+        "activity": "idle",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "cold_start_timeline_before_shell",
+      "phase": "cold_start",
+      "connected": true,
+      "shell": null,
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": true,
+        "failed": false,
+        "approvals": [],
+        "questions": [],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95,
+          "checks": 1
+        }
+      },
+      "expect": {
+        "listed": false,
+        "sidebar": null,
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "checking"
+        },
+        "activity": "working",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "cold_start_shell_arrives",
+      "phase": "cold_start",
+      "connected": true,
+      "shell": {
+        "status": "running",
+        "activeRunId": "run-1",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95,
+          "checks": 1
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": true,
+        "failed": false,
+        "approvals": [],
+        "questions": [],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95,
+          "checks": 1
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "goal_checking",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "checking"
+        },
+        "activity": "working",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "shell_only_question_before_timeline",
+      "phase": "shell_only",
+      "connected": true,
+      "shell": {
+        "status": "running",
+        "activeRunId": "run-1",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        },
+        "pendingRuntimeRequest": {
+          "id": "req-q1",
+          "kind": "user_input",
+          "createdAt": "2026-12-01T10:01:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": true,
+        "failed": false,
+        "approvals": [],
+        "questions": [],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "question",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active"
+        },
+        "activity": "working",
+        "pendingRequest": {
+          "kind": "question",
+          "child": false,
+          "requestId": "req-q1",
+          "entryId": null
+        },
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "question_reaches_timeline",
+      "phase": "shell_only",
+      "connected": true,
+      "shell": {
+        "status": "running",
+        "activeRunId": "run-1",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        },
+        "pendingRuntimeRequest": {
+          "id": "req-q1",
+          "kind": "user_input",
+          "createdAt": "2026-12-01T10:01:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": true,
+        "failed": false,
+        "approvals": [],
+        "questions": [
+          {
+            "entryId": "item-q1",
+            "requestId": "req-q1"
+          }
+        ],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "question",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active"
+        },
+        "activity": "working",
+        "pendingRequest": {
+          "kind": "question",
+          "child": false,
+          "requestId": "req-q1",
+          "entryId": "item-q1"
+        },
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "disconnect_keeps_cached_facts",
+      "phase": "disconnect",
+      "connected": false,
+      "shell": {
+        "status": "running",
+        "activeRunId": "run-1",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        },
+        "pendingRuntimeRequest": {
+          "id": "req-q1",
+          "kind": "user_input",
+          "createdAt": "2026-12-01T10:01:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": true,
+        "failed": false,
+        "approvals": [],
+        "questions": [
+          {
+            "entryId": "item-q1",
+            "requestId": "req-q1"
+          }
+        ],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "question",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active"
+        },
+        "activity": "disconnected",
+        "pendingRequest": {
+          "kind": "question",
+          "child": false,
+          "requestId": "req-q1",
+          "entryId": "item-q1"
+        },
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "recovery_shell_first_drops_stale_question",
+      "phase": "recovery",
+      "connected": true,
+      "shell": {
+        "status": "running",
+        "activeRunId": "run-1",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": false,
+        "working": true,
+        "failed": false,
+        "approvals": [],
+        "questions": [
+          {
+            "entryId": "item-q1",
+            "requestId": "req-q1"
+          }
+        ],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "goal_checking",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "checking"
+        },
+        "activity": "working",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": [
+          "item-q1"
+        ]
+      }
+    },
+    {
+      "name": "recovery_timeline_synchronized",
+      "phase": "recovery",
+      "connected": true,
+      "shell": {
+        "status": "running",
+        "activeRunId": "run-1",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": true,
+        "failed": false,
+        "approvals": [],
+        "questions": [],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "goal_checking",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "checking"
+        },
+        "activity": "working",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "recovery_timeline_newer_question",
+      "phase": "recovery",
+      "connected": true,
+      "shell": {
+        "status": "running",
+        "activeRunId": "run-1",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": true,
+        "failed": false,
+        "approvals": [],
+        "questions": [
+          {
+            "entryId": "item-q2",
+            "requestId": "req-q2"
+          }
+        ],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "goal_checking",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "checking"
+        },
+        "activity": "working",
+        "pendingRequest": {
+          "kind": "question",
+          "child": false,
+          "requestId": "req-q2",
+          "entryId": "item-q2"
+        },
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "goal_met_unseen",
+      "phase": "shell_only",
+      "connected": true,
+      "shell": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-12-01T10:05:00.000Z",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "complete",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95,
+          "checks": 3
+        },
+        "lastVisitedAt": "2026-12-01T10:00:00.000Z"
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": false,
+        "failed": false,
+        "approvals": [],
+        "questions": [],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "complete",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95,
+          "checks": 3
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "goal_met",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "complete"
+        },
+        "activity": "idle",
+        "pendingRequest": null,
+        "unread": true,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "shell_only_visit_clears_unread_not_goal",
+      "phase": "shell_only",
+      "connected": true,
+      "shell": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-12-01T10:05:00.000Z",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "complete",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95,
+          "checks": 3
+        },
+        "lastVisitedAt": "2026-12-01T10:06:00.000Z"
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": false,
+        "failed": false,
+        "approvals": [],
+        "questions": [],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "complete",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95,
+          "checks": 3
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": null,
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "complete"
+        },
+        "activity": "idle",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "shell_only_goal_replaced",
+      "phase": "shell_only",
+      "connected": true,
+      "shell": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-12-01T10:05:00.000Z",
+        "lastVisitedAt": "2026-12-01T10:06:00.000Z",
+        "goal": {
+          "objective": "Ship the open-thread fixture",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": false,
+        "failed": false,
+        "approvals": [],
+        "questions": [],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "complete",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95,
+          "checks": 3
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "goal_active",
+        "goal": {
+          "objective": "Ship the open-thread fixture",
+          "status": "active"
+        },
+        "activity": "idle",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "shell_only_goal_cleared",
+      "phase": "shell_only",
+      "connected": true,
+      "shell": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-12-01T10:05:00.000Z",
+        "lastVisitedAt": "2026-12-01T10:06:00.000Z",
+        "goal": null
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": false,
+        "failed": false,
+        "approvals": [],
+        "questions": [],
+        "goal": {
+          "objective": "Ship the open-thread fixture",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": null,
+        "goal": null,
+        "activity": "idle",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "cached_reopen_keeps_retained_goal",
+      "phase": "cached_reopen",
+      "connected": true,
+      "shell": null,
+      "child": null,
+      "timeline": {
+        "synchronized": false,
+        "working": false,
+        "failed": false,
+        "approvals": [],
+        "questions": [],
+        "goal": {
+          "objective": "Ship the open-thread fixture",
+          "status": "paused",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": false,
+        "sidebar": null,
+        "goal": {
+          "objective": "Ship the open-thread fixture",
+          "status": "paused"
+        },
+        "activity": "idle",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "cached_reopen_stale_question_is_not_pending",
+      "phase": "cached_reopen",
+      "connected": true,
+      "shell": null,
+      "child": null,
+      "timeline": {
+        "synchronized": false,
+        "working": false,
+        "failed": false,
+        "approvals": [],
+        "questions": [
+          {
+            "entryId": "item-q1",
+            "requestId": "req-q1"
+          }
+        ],
+        "goal": {
+          "objective": "Ship the open-thread fixture",
+          "status": "paused",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": false,
+        "sidebar": null,
+        "goal": {
+          "objective": "Ship the open-thread fixture",
+          "status": "paused"
+        },
+        "activity": "idle",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": [
+          "item-q1"
+        ]
+      }
+    },
+    {
+      "name": "cached_reopen_synchronized_question",
+      "phase": "cached_reopen",
+      "connected": true,
+      "shell": null,
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": false,
+        "failed": false,
+        "approvals": [],
+        "questions": [
+          {
+            "entryId": "item-q1",
+            "requestId": "req-q1"
+          }
+        ],
+        "goal": {
+          "objective": "Ship the open-thread fixture",
+          "status": "paused",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": false,
+        "sidebar": null,
+        "goal": {
+          "objective": "Ship the open-thread fixture",
+          "status": "paused"
+        },
+        "activity": "idle",
+        "pendingRequest": {
+          "kind": "question",
+          "child": false,
+          "requestId": "req-q1",
+          "entryId": "item-q1"
+        },
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "cached_reopen_cleared_goal",
+      "phase": "cached_reopen",
+      "connected": true,
+      "shell": null,
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": false,
+        "failed": false,
+        "approvals": [],
+        "questions": [],
+        "goal": null
+      },
+      "expect": {
+        "listed": false,
+        "sidebar": null,
+        "goal": null,
+        "activity": "idle",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "cached_reopen_disconnected",
+      "phase": "disconnect",
+      "connected": false,
+      "shell": null,
+      "child": null,
+      "timeline": {
+        "synchronized": false,
+        "working": false,
+        "failed": false,
+        "approvals": [],
+        "questions": [],
+        "goal": {
+          "objective": "Ship the open-thread fixture",
+          "status": "paused",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": false,
+        "sidebar": null,
+        "goal": {
+          "objective": "Ship the open-thread fixture",
+          "status": "paused"
+        },
+        "activity": "disconnected",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "child_approval_beats_own_question",
+      "phase": "shell_only",
+      "connected": true,
+      "shell": {
+        "status": "running",
+        "activeRunId": "run-1",
+        "pendingRuntimeRequest": {
+          "id": "req-q2",
+          "kind": "user_input",
+          "createdAt": "2026-12-01T10:01:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": "approval",
+      "timeline": {
+        "synchronized": true,
+        "working": true,
+        "failed": false,
+        "approvals": [],
+        "questions": [
+          {
+            "entryId": "item-q2",
+            "requestId": "req-q2"
+          }
+        ]
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "approval",
+        "goal": null,
+        "activity": "working",
+        "pendingRequest": {
+          "kind": "approval",
+          "child": true,
+          "requestId": null,
+          "entryId": null
+        },
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "own_approval_takes_its_card",
+      "phase": "shell_only",
+      "connected": true,
+      "shell": {
+        "status": "running",
+        "activeRunId": "run-1",
+        "pendingRuntimeRequest": {
+          "id": "req-a1",
+          "kind": "permission",
+          "createdAt": "2026-12-01T10:01:00.000Z",
+          "blocking": true
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": true,
+        "failed": false,
+        "approvals": [
+          {
+            "entryId": "item-a1",
+            "requestId": "req-a1"
+          }
+        ],
+        "questions": []
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "approval",
+        "goal": null,
+        "activity": "working",
+        "pendingRequest": {
+          "kind": "approval",
+          "child": false,
+          "requestId": "req-a1",
+          "entryId": "item-a1"
+        },
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "goal_run_failed",
+      "phase": "shell_only",
+      "connected": true,
+      "shell": {
+        "status": "failed",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": false,
+        "failed": true,
+        "approvals": [],
+        "questions": [],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "goal_run_failed",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "run_failed"
+        },
+        "activity": "failed",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "goal_budget_limited",
+      "phase": "shell_only",
+      "connected": true,
+      "shell": {
+        "status": "completed",
+        "latestRunCompletedAt": "2026-12-01T10:05:00.000Z",
+        "lastVisitedAt": "2026-12-01T10:06:00.000Z",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "budget_limited",
+          "tokensUsed": 12400,
+          "tokenBudget": 12000,
+          "timeUsedSeconds": 95
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": false,
+        "failed": false,
+        "approvals": [],
+        "questions": []
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "goal_limited",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "budget_limited"
+        },
+        "activity": "idle",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    },
+    {
+      "name": "background_work_waits",
+      "phase": "shell_only",
+      "connected": true,
+      "shell": {
+        "status": "completed",
+        "pendingBackgroundTasks": [
+          {
+            "kind": "subagent",
+            "taskId": "s1"
+          }
+        ],
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "active",
+          "tokensUsed": 12400,
+          "tokenBudget": null,
+          "timeUsedSeconds": 95
+        }
+      },
+      "child": null,
+      "timeline": {
+        "synchronized": true,
+        "working": false,
+        "failed": false,
+        "approvals": [],
+        "questions": []
+      },
+      "expect": {
+        "listed": true,
+        "sidebar": "goal_checking",
+        "goal": {
+          "objective": "Make every open-thread test pass",
+          "status": "checking"
+        },
+        "activity": "waiting",
+        "pendingRequest": null,
+        "unread": false,
+        "staleTimelineRequests": []
+      }
+    }
+  ]
+}
