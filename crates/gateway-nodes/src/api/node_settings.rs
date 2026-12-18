@@ -617,7 +617,8 @@ async fn update_node(
     });
     if (lan_ip.is_some() || address.is_some() || caddy_ports_changed)
         && let Some(cluster) = db::clusters::for_member(&current.name).await?
-        && ((cluster.state == db::clusters::State::Active && cluster.has_router())
+        && ((cluster.state == db::clusters::State::Active
+            && (cluster.has_router() || cluster.mode == db::clusters::Mode::Direct))
             || cluster
                 .router_status
                 .as_deref()
