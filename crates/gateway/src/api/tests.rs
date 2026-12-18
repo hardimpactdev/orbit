@@ -2144,6 +2144,35 @@ async fn node_add_co_locates_the_dns_singleton_role_with_vpn(app: Application) {
     assert_eq!(roles, ["dns", "vpn"]);
 }
 
+/// The role `node:add` adds next to `dns` or `vpn` is checked for conflicts like a requested one: `database` cannot
+/// share a node with `vpn`, so asking for `database` and `dns` is refused and records nothing.
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_refuses_a_role_conflicting_with_the_co_located_vpn(app: Application) {
+    let state = state(&app).await;
+    for roles in [json!(["database", "dns"]), json!(["database", "vpn"])] {
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "hub",
+                "host": "10.0.0.51",
+                "wireguard_ip": "10.44.0.51",
+                "ssh_host_fingerprint": FP,
+                "roles": roles,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{roles}: {res}");
+        assert_eq!(res["error"]["code"], "node.role_conflict", "{roles}");
+        assert_eq!(
+            res["error"]["message"], "Role [database] conflicts with requested role [vpn].",
+            "{roles}"
+        );
+        assert!(db::get_node("hub").await.unwrap().is_none(), "{roles}");
+    }
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn role_add_and_remove_refuse_immutable_roles_after_enrollment(app: Application) {
     let state = state(&app).await;

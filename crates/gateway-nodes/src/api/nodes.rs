@@ -459,7 +459,11 @@ async fn add(
     for role in &body.roles {
         check_role(role)?;
     }
-    check_requested_roles_conflict(&body.roles)?;
+    // In request order with the co-located partner added, so a role that conflicts with that partner (`database`
+    // next to `vpn`) is refused.
+    let mut requested = body.roles.clone();
+    co_locate_dns(&mut requested);
+    check_requested_roles_conflict(&requested)?;
     body.roles.sort();
     body.roles.dedup();
     co_locate_dns(&mut body.roles);

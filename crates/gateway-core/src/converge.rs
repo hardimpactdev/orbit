@@ -681,7 +681,16 @@ pub struct Plan {
     /// Owned Tools already at an accepted version, to settle from the observation.
     #[serde(default)]
     pub met_tools: Vec<MetTool>,
+    /// Assigned roles held back because the node's agent has not yet reported it knows them
+    /// ([`AGENT_ANNOUNCED_ROLES`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
 }
+
+/// Roles an agent built before them refuses (`unknown role`), failing the whole `node.converge` and with it the
+/// Tool update that would bring a newer agent. The Gateway sends such a role only once the agent's fresh report
+/// lists it among its roles: an agent that knows `dns` reports the role next to `vpn` before it first applies it.
+pub const AGENT_ANNOUNCED_ROLES: &[&str] = &["dns"];
 
 /// A Tool to load and send in the node's converge order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -724,6 +733,7 @@ pub fn plan(
         .filter(|(expected, actual)| full || expected != actual)
         .and(desired.fleet_root_ca.as_ref())
         .cloned();
+    let reported = observed;
     let observed = observed.filter(|_| !full);
     let heartbeat = heartbeat.filter(|_| !full);
     let firewall = desired.transport_ports.is_some_and(|ports| {
@@ -745,6 +755,12 @@ pub fn plan(
         .iter()
         .filter(|r| desired.roles.iter().any(|d| d == *r))
     {
+        if AGENT_ANNOUNCED_ROLES.contains(role)
+            && !reported.is_some_and(|state| state.roles.contains_key(*role))
+        {
+            out.held.push((*role).to_string());
+            continue;
+        }
         let in_sync = observed
             .filter(|s| desired.role_matches(role, s))
             .and_then(|s| s.roles.get(*role))
@@ -847,6 +863,41 @@ mod tests {
             tools: vec![tool("jq", Some("1.7")), tool("ripgrep", None)],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn dns_waits_until_the_agent_reports_it_knows_the_role() {
+        let desired = Desired {
+            roles: vec!["vpn".into(), "dns".into()],
+            ..Default::default()
+        };
+        // An agent from before `dns` reports only `vpn`: `dns` is held back, `vpn` work still goes out.
+        let mut state = observed();
+        state.roles = BTreeMap::from([("vpn".into(), role(false))]);
+        for full in [false, true] {
+            let p = plan(&desired, Some(&state), None, full);
+            assert_eq!(p.roles, ["vpn"], "full={full}");
+            assert_eq!(p.held, ["dns"], "full={full}");
+        }
+        // Without a report nothing proves the agent knows `dns`.
+        let p = plan(&desired, None, None, false);
+        assert_eq!(p.roles, ["vpn"]);
+        assert_eq!(p.held, ["dns"]);
+        // An agent that reports `dns` gets it like any role, also on a full converge.
+        state.roles.insert("dns".into(), role(false));
+        assert_eq!(
+            plan(&desired, Some(&state), None, false).roles,
+            ["vpn", "dns"]
+        );
+        assert_eq!(
+            plan(&desired, Some(&state), None, true).roles,
+            ["vpn", "dns"]
+        );
+        state.roles.insert("dns".into(), role(true));
+        let p = plan(&desired, Some(&state), None, false);
+        assert_eq!(p.roles, ["vpn"]);
+        assert!(p.held.is_empty());
+        assert!(p.unchanged.contains(&"role:dns".to_owned()));
     }
 
     #[test]
