@@ -9,7 +9,7 @@ use std::rc::Rc;
 use conn_theme::Tokens;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Entity, FontWeight, Window, div, px};
+use gpui_kit::{AnyElement, App, Entity, FontWeight, TestSupportExt as _, Window, div, px};
 
 use crate::a11y::ConnA11yExt as _;
 use crate::chat::ChatView;
@@ -27,6 +27,17 @@ pub(super) struct TaskAgentOverlayState {
     pub(super) title: String,
     pub(super) detail: String,
     pub(super) chat: Option<Entity<ChatView>>,
+    /// The terminal error the page shows in place of the conversation (the Gateway refused the
+    /// agent's machine). No row of the thread draws while it is set.
+    pub(super) error: Option<String>,
+}
+
+impl TaskAgentOverlayState {
+    /// Whether the page draws its read-only conversation: it has one and no terminal error.
+    #[cfg(any(test, feature = "automation"))]
+    pub(super) fn shows_conversation(&self) -> bool {
+        self.chat.is_some() && self.error.is_none()
+    }
 }
 
 impl std::fmt::Debug for TaskAgentOverlayState {
@@ -35,6 +46,7 @@ impl std::fmt::Debug for TaskAgentOverlayState {
             .field("task_id", &self.task_id)
             .field("title", &self.title)
             .field("has_chat", &self.chat.is_some())
+            .field("error", &self.error)
             .finish()
     }
 }
@@ -154,17 +166,53 @@ pub(super) fn render_task_agent_overlay(
             )
         });
 
-    let body = match state.chat.clone() {
-        Some(chat) => div()
+    let body = match (state.error.clone(), state.chat.clone()) {
+        // A refusal is final: the page says why and draws nothing of the thread.
+        (Some(error), _) => {
+            let destructive = to_hsla(tokens.destructive);
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(PAD_X_PX))
+                .child(
+                    h_flex()
+                        .id("tasks-agent-error")
+                        .a11y(
+                            gpui_kit::Role::Alert,
+                            "panel.tasks.agent.error",
+                            error.clone(),
+                        )
+                        .test_support()
+                        .max_w(px(420.0))
+                        .gap(px(8.0))
+                        .items_center()
+                        .text_size(px(UI_TEXT_PX))
+                        .line_height(px(UI_LINE_HEIGHT_PX))
+                        .text_color(destructive)
+                        .child(superhero_icon(
+                            "superhero/error-circle.svg",
+                            16.0,
+                            destructive,
+                        ))
+                        .child(div().min_w_0().child(error)),
+                )
+                .into_any_element()
+        }
+        (None, Some(chat)) => div()
             .id("tasks-agent-conversation")
             .a11y_group("panel.tasks.agent.conversation", "Agent conversation")
+            .test_support()
             .flex_1()
             .min_h_0()
             .w_full()
             .relative()
             .child(chat)
             .into_any_element(),
-        None => div()
+        (None, None) => div()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -184,4 +232,85 @@ pub(super) fn render_task_agent_overlay(
         .child(title_block)
         .child(body)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+    use gpui_kit::{Context, Render, TestAppContext};
+
+    use super::*;
+
+    struct Page {
+        tokens: Tokens,
+        state: TaskAgentOverlayState,
+    }
+
+    impl Render for Page {
+        fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+            render_task_agent_overlay(
+                &self.tokens,
+                &self.state,
+                TaskAgentOverlayCallbacks {
+                    on_board: Rc::new(|_, _| {}),
+                    on_task: Rc::new(|_, _| {}),
+                },
+            )
+        }
+    }
+
+    /// Draws the overlay for `error` over a live read-only chat and returns whether the error
+    /// alert and the conversation are on screen.
+    fn draw(cx: &mut TestAppContext, error: Option<&str>) -> (bool, bool) {
+        let error = error.map(str::to_owned);
+        cx.update(gpui_kit::init);
+        let Some(theme) = conn_theme::theme_by_id("dark-ocean") else {
+            panic!("dark-ocean is built in");
+        };
+        let tokens = Tokens::derive(&theme);
+        cx.update(|cx| crate::theme::apply_kit_theme(&tokens, cx));
+        let label = error.clone();
+        let window = cx.add_window(move |window, cx| {
+            let chat = cx.new(|cx| {
+                let mut chat = ChatView::new(tokens.clone(), None, window, cx);
+                chat.set_read_only(true, cx);
+                chat
+            });
+            Page {
+                tokens,
+                state: TaskAgentOverlayState {
+                    task_id: Some(425),
+                    title: "Fix task-agent routing".to_owned(),
+                    detail: "coder".to_owned(),
+                    chat: Some(chat),
+                    error,
+                },
+            }
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let alert = label
+                .as_deref()
+                .is_some_and(|label| window.try_find_by_label(label).is_some());
+            (
+                alert,
+                window.try_find_by_label("Agent conversation").is_some(),
+            )
+        })
+        .unwrap_or_else(|e| panic!("window: {e}"))
+    }
+
+    /// A refused session ends the page with a visible error and draws no conversation (and so
+    /// no row and no composer) under it.
+    #[gpui_kit::test]
+    fn task_agent_empty_cache_denial_shows_error_in_the_overlay(cx: &mut TestAppContext) {
+        let error = "You don’t have access to this agent’s machine (node_access.required).";
+        assert_eq!(draw(cx, Some(error)), (true, false));
+    }
+
+    /// Without an error the page draws its read-only conversation.
+    #[gpui_kit::test]
+    fn task_agent_overlay_draws_its_conversation_without_an_error(cx: &mut TestAppContext) {
+        assert_eq!(draw(cx, None), (false, true));
+    }
 }

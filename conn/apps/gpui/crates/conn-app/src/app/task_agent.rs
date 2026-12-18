@@ -3,6 +3,11 @@
 //! thread never takes over the main chat or lists in the sidebar. While the page is open the
 //! app holds that thread open and its machine connected (a reason in [`ConnApp::linked_demand`])
 //! and feeds the page's own chat.
+//!
+//! The page is keyed by `(environment, thread)` throughout: it opens, reads and connects its
+//! thread on its own environment, never on the one the thread id alone resolves to, so a thread
+//! with the same id on the primary environment never takes its place. When the Gateway refuses
+//! the machine's session, the page ends with that error and shows nothing of the thread.
 
 use gpui_kit::{AppContext as _, Context, Entity, Window};
 
@@ -17,6 +22,31 @@ pub(super) struct TaskAgentView {
     pub(super) thread: String,
     /// The page's read-only chat.
     chat: Entity<ChatView>,
+    /// Why the page ended: the Gateway refused its machine. The page then holds, opens and
+    /// shows nothing of the thread.
+    error: Option<String>,
+}
+
+/// What the Tasks panel's agent page shows, for the automation hook and tests.
+#[cfg(any(test, feature = "automation"))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct TaskAgentSnapshot {
+    /// The Orbit target it runs on, or the primary environment's id.
+    pub(crate) environment: String,
+    pub(crate) thread: String,
+    /// The thread the page's chat draws now, if any.
+    pub(crate) shown_thread: Option<String>,
+    /// The ids of the user and assistant messages the page's chat draws.
+    pub(crate) message_ids: Vec<String>,
+    /// Whether the page's chat is read-only, so it draws no composer.
+    pub(crate) read_only: bool,
+    /// The terminal error the page ended with.
+    pub(crate) error: Option<String>,
+    /// The terminal error the Tasks panel's overlay draws in place of the conversation.
+    pub(crate) overlay_error: Option<String>,
+    /// Whether the overlay draws the conversation (it has a chat and no terminal error).
+    pub(crate) shows_conversation: bool,
 }
 
 impl ConnApp {
@@ -57,9 +87,12 @@ impl ConnApp {
             environment: environment.clone(),
             thread: thread_id.to_owned(),
             chat: chat.clone(),
+            error: None,
         });
-        self.right_panel
-            .update(cx, |panel, cx| panel.set_task_agent_chat(Some(chat), cx));
+        self.right_panel.update(cx, |panel, cx| {
+            panel.set_task_agent_chat(Some(chat), cx);
+            panel.set_task_agent_error(None, cx);
+        });
         if environment != primary && self.linked_connection(&environment).is_none() {
             self.link_child_environment(&environment, cx);
         } else {
@@ -81,12 +114,12 @@ impl ConnApp {
         self.sync_open_threads(cx);
     }
 
-    /// The thread the agent page shows, when it is `thread_id` on a machine other than the
-    /// primary one (for [`Self::linked_environment_of_thread`]).
+    /// The machine the agent page shows `thread_id` from (for [`Self::linked_demand`] and the
+    /// id-only fallback of [`Self::linked_environment_of_thread`]). `None` once it ended.
     pub(super) fn task_agent_environment(&self, thread_id: &str) -> Option<&str> {
         self.task_agent
             .as_ref()
-            .filter(|view| view.thread == thread_id)
+            .filter(|view| view.thread == thread_id && view.error.is_none())
             .map(|view| view.environment.as_str())
     }
 
@@ -95,26 +128,103 @@ impl ConnApp {
         self.task_agent.as_ref().map(|view| view.thread.as_str())
     }
 
-    /// Draws the agent page's thread as the app holds it now. Cheap when nothing changed.
-    pub(super) fn sync_task_agent_chat(&mut self, cx: &mut Context<'_, Self>) {
-        let Some((chat, thread_id)) = self
+    /// The agent page's thread as the thread stores key it: the primary server's URL or the
+    /// linked environment's Orbit id, and the thread id. `None` when no page is open, it ended,
+    /// or its primary environment has no server.
+    pub(super) fn task_agent_key(&self) -> Option<(String, String)> {
+        let view = self
             .task_agent
             .as_ref()
-            .map(|view| (view.chat.clone(), view.thread.clone()))
+            .filter(|view| view.error.is_none())?;
+        let env = if view.environment == self.primary_environment_id() {
+            self.server_url.clone()?
+        } else {
+            view.environment.clone()
+        };
+        Some((env, view.thread.clone()))
+    }
+
+    /// Ends the agent page with `message` when the Gateway refused the session of the machine
+    /// it runs on (`environment_id`): the page lets its thread and machine go, shows no row of
+    /// the thread and asks no other machine for it. A refusal of another machine, or one that
+    /// may pass on retry, changes nothing.
+    pub(super) fn task_agent_session_refused(
+        &mut self,
+        environment_id: &str,
+        error: &conn_desktop::orbit::ProfileError,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(view) = self
+            .task_agent
+            .as_mut()
+            .filter(|view| view.environment == environment_id && view.error.is_none())
         else {
+            return false;
+        };
+        let Some(message) = session_denial_message(error) else {
+            return false;
+        };
+        view.error = Some(message.clone());
+        let chat = view.chat.clone();
+        chat.update(cx, |chat, cx| {
+            chat.set_thread(None, None, |_| crate::chat::SenderView::default(), cx);
+            chat.set_connection(None, cx);
+        });
+        self.right_panel.update(cx, |panel, cx| {
+            panel.set_task_agent_error(Some(message), cx)
+        });
+        self.sync_linked_environments(cx);
+        self.sync_open_threads(cx);
+        cx.notify();
+        true
+    }
+
+    /// Draws the agent page's thread as its own environment holds it now. Cheap when nothing
+    /// changed.
+    pub(super) fn sync_task_agent_chat(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(chat) = self.task_agent.as_ref().map(|view| view.chat.clone()) else {
             return;
         };
-        let connection = self.connection_for_thread(&thread_id);
+        let Some((env, thread_id)) = self.task_agent_key() else {
+            // Ended (or no primary server): nothing of the thread shows.
+            chat.update(cx, |chat, cx| {
+                chat.set_thread(None, None, |_| crate::chat::SenderView::default(), cx);
+            });
+            return;
+        };
+        let connection = self.connection_for_env(&env);
         chat.update(cx, |chat, cx| {
             chat.set_connection(connection, cx);
             // The page heads it with the task's title and the agent's role, not the thread's.
             chat.set_thread(
-                self.thread(&thread_id),
+                self.thread_in(&env, &thread_id),
                 None,
                 |sender| self.agent_sender_view(sender, None),
                 cx,
             );
         });
+    }
+
+    /// What the agent page shows now, for the automation hook and tests.
+    #[cfg(any(test, feature = "automation"))]
+    pub(crate) fn task_agent_snapshot(&self, cx: &gpui_kit::App) -> Option<TaskAgentSnapshot> {
+        let view = self.task_agent.as_ref()?;
+        let chat = view.chat.read(cx);
+        let (overlay_error, shows_conversation) = self
+            .right_panel
+            .read(cx)
+            .task_agent_overlay_state()
+            .unwrap_or_default();
+        Some(TaskAgentSnapshot {
+            environment: view.environment.clone(),
+            thread: view.thread.clone(),
+            shown_thread: chat.shown_thread_id().map(str::to_owned),
+            message_ids: chat.rendered_message_ids(),
+            read_only: chat.is_read_only(),
+            error: view.error.clone(),
+            overlay_error,
+            shows_conversation,
+        })
     }
 
     /// Test helper: the agent page's machine and thread.
@@ -123,5 +233,21 @@ impl ConnApp {
         self.task_agent
             .as_ref()
             .map(|view| (view.environment.clone(), view.thread.clone()))
+    }
+}
+
+/// The page's words for a refused session, when the refusal is final: the Gateway denied this
+/// device the machine (`401`/`403`) or the machine is gone (`404`). `None` for a failure a later
+/// try may get past (unreachable, timed out, busy).
+fn session_denial_message(error: &conn_desktop::orbit::ProfileError) -> Option<String> {
+    let conn_desktop::orbit::ProfileError::Gateway { code, status, .. } = error else {
+        return None;
+    };
+    match status {
+        401 | 403 => Some(format!(
+            "You don’t have access to this agent’s machine ({code})."
+        )),
+        404 => Some(format!("This agent’s machine is no longer there ({code}).")),
+        _ => None,
     }
 }

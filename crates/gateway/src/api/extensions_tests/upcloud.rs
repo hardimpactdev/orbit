@@ -290,6 +290,7 @@ async fn seed_vpn(s: &TestState) {
         .await
         .unwrap();
     db::set_role("hub", "vpn", "active", now).await.unwrap();
+    db::set_role("hub", "dns", "active", now).await.unwrap();
     for (node, ip, byte) in [("hub", "10.44.0.1", 1), ("edge", "10.44.0.3", 2)] {
         db::vpn::set_wireguard_ip(node, Some(ip.parse().unwrap()))
             .await

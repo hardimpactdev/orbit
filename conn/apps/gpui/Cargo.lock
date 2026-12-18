@@ -1780,7 +1780,6 @@ dependencies = [
  "chrono",
  "conn-api-client",
  "conn-orbit",
- "reqwest",
  "serde",
  "serde_json",
  "tempfile",

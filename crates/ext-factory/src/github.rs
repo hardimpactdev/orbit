@@ -173,6 +173,42 @@ impl RepositoryClient {
         Ok(pull)
     }
 
+    /// Lists the repository's open pull requests, most recently updated first. Requires Pull requests read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the read cannot be completed.
+    pub async fn list_open_pulls(&self) -> Result<Vec<PullRequest>> {
+        let mut url = path(&self.repository, &["pulls"])?;
+        url.query_pairs_mut()
+            .append_pair("state", "open")
+            .append_pair("sort", "updated")
+            .append_pair("direction", "desc");
+        let pulls = self
+            .pages(url, |page: Vec<PullRequest>| Ok((page, None)))
+            .await?;
+        if pulls
+            .iter()
+            .any(|pull| pull.number == 0 || !valid_sha(&pull.head.sha))
+        {
+            return Err(Error::Response);
+        }
+        Ok(pulls)
+    }
+
+    /// Lists a pull request's submitted reviews, oldest first. Requires Pull requests read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the number is invalid or the read cannot be completed.
+    pub async fn pull_reviews(&self, number: u64) -> Result<Vec<Review>> {
+        let url = path(
+            &self.repository,
+            &["pulls", &pull_number(number)?, "reviews"],
+        )?;
+        self.pages(url, |page: Vec<Review>| Ok((page, None))).await
+    }
+
     pub(crate) async fn app_bot(&self, slug: &str) -> Result<Actor> {
         if !valid_repository_part(slug) {
             return Err(Error::Invalid("App slug"));
@@ -400,10 +436,15 @@ pub struct PullRequest {
     pub state: String,
     /// Whether this PR is still a draft.
     pub draft: bool,
-    /// Whether GitHub merged the PR.
+    /// Whether GitHub merged the PR. A list read omits it, and lists only open pull requests.
+    #[serde(default)]
     pub merged: bool,
-    /// Whether GitHub has found the PR mergeable, or absent while it calculates.
+    /// Whether GitHub has found the PR mergeable, or absent while it calculates. A list read never carries it.
+    #[serde(default)]
     pub mergeable: Option<bool>,
+    /// When GitHub merged the PR.
+    #[serde(default)]
+    pub merged_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// A PR's branch and commit as reported by GitHub.
@@ -456,6 +497,57 @@ pub struct CheckRun {
     pub conclusion: Option<String>,
     /// The GitHub App that reported this run, when GitHub includes it.
     pub app: Option<CheckApp>,
+    /// GitHub's check run ID.
+    #[serde(default)]
+    pub id: Option<u64>,
+    /// The page with the run's details: for GitHub Actions, `.../actions/runs/{run_id}/job/{job_id}`.
+    #[serde(default)]
+    pub details_url: Option<String>,
+}
+
+impl CheckRun {
+    /// Whether the run finished red: anything but `success`, `neutral` or `skipped` once completed.
+    pub fn failed(&self) -> bool {
+        self.status == "completed"
+            && !matches!(
+                self.conclusion.as_deref(),
+                Some("success" | "neutral" | "skipped")
+            )
+    }
+
+    /// The GitHub Actions workflow run ID in the details URL, if it names one.
+    pub fn workflow_run(&self) -> Option<u64> {
+        workflow_run(self.details_url.as_deref()?)
+    }
+
+    /// The GitHub Actions job this run reports: its ID, when the details URL names that ID as the job, as in
+    /// `.../actions/runs/{run_id}/job/{job_id}`.
+    pub fn job(&self) -> Option<u64> {
+        let id = self.id?;
+        let (_, rest) = self.details_url.as_deref()?.split_once("/actions/runs/")?;
+        let (_, job) = rest.split_once("/job/")?;
+        let job: u64 = job.split(['/', '?', '#']).next()?.parse().ok()?;
+        (job == id).then_some(id)
+    }
+}
+
+/// The workflow run ID in a GitHub Actions URL such as `https://github.com/o/r/actions/runs/{run_id}/job/{job_id}`.
+pub fn workflow_run(url: &str) -> Option<u64> {
+    let (_, rest) = url.split_once("/actions/runs/")?;
+    let id = rest.split(['/', '?', '#']).next()?;
+    id.parse().ok().filter(|id| *id != 0)
+}
+
+/// A submitted pull request review.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub struct Review {
+    /// The reviewer, absent for a deleted account.
+    pub user: Option<Actor>,
+    /// The review state, such as `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED` or `DISMISSED`.
+    pub state: String,
+    /// The commit the review was submitted on.
+    pub commit_id: Option<String>,
 }
 
 /// The GitHub App that reported a check run.

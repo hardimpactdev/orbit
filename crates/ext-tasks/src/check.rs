@@ -7,7 +7,7 @@ use orbit_proto::{instance_check::Checked, rpc};
 use serde_json::Value;
 
 use crate::{
-    SLUG, publish, store, tasks, wake,
+    SLUG, publish, store, task_checks, tasks, wake,
     workflow::{self, PendingCheck},
 };
 
@@ -91,6 +91,10 @@ pub(crate) fn start(
         let lock = host.try_lock(SLUG, &format!("check:{task}"))?;
         let worker = Arc::clone(host);
         let unchanged = refusal(task, &pending).await?;
+        let run = task_checks::Run {
+            kind: task_checks::Kind::of(command.as_deref()),
+            refusal: unchanged,
+        };
         let PendingCheck {
             handoff_id,
             commit,
@@ -116,7 +120,8 @@ pub(crate) fn start(
                     if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
                         return result.map(|_| OperationOutput::default());
                     }
-                    workflow::check_finished(&worker, task, handoff_id, commit, result).await?;
+                    workflow::check_finished(&worker, task, handoff_id, commit, run, result)
+                        .await?;
                     Ok(OperationOutput::default())
                 }),
             )

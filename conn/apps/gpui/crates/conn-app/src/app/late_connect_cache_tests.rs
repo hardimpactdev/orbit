@@ -10,6 +10,9 @@
 //!    restarts.
 //! 4. Test/demo isolation (never touching live DB) and graceful plain-stream fallback when disk
 //!    storage is unavailable.
+//!
+//! The fake servers and Gateway here are shared with the Tasks panel agent-page tests in
+//! `ui_tests/linked_environments.rs`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -39,25 +42,25 @@ use crate::live::RT;
 use crate::orbit_sync::{OrbitFetchResult, held_session_gateway};
 use crate::ui_tests::{mount_app, mount_app_with_device_db};
 
-const TOKEN: &str = "synthetic-late-connect-bearer";
+pub(crate) const TOKEN: &str = "synthetic-late-connect-bearer";
 
 #[derive(Clone, Debug)]
-struct Seen {
-    session: u8,
-    tag: String,
-    payload: Value,
+pub(crate) struct Seen {
+    pub(crate) session: u8,
+    pub(crate) tag: String,
+    pub(crate) payload: Value,
 }
 
-struct GatedFakeServer {
-    url: url::Url,
-    seen: std::sync::mpsc::Receiver<Seen>,
+pub(crate) struct GatedFakeServer {
+    pub(crate) url: url::Url,
+    pub(crate) seen: std::sync::mpsc::Receiver<Seen>,
     gate_tx: watch::Sender<bool>,
     replies_by_thread: Arc<Mutex<HashMap<String, usize>>>,
     sessions: Arc<AtomicU8>,
 }
 
 impl GatedFakeServer {
-    fn spawn(
+    pub(crate) fn spawn(
         gated_thread: Option<&'static str>,
         responder: impl Fn(&Request, u8) -> Option<FromServer> + Send + Sync + 'static,
     ) -> Self {
@@ -183,11 +186,11 @@ impl GatedFakeServer {
         }
     }
 
-    fn set_thread_gate(&self, open: bool) {
+    pub(crate) fn set_thread_gate(&self, open: bool) {
         self.gate_tx.send_replace(open);
     }
 
-    fn thread_replies_sent(&self, thread_id: &str) -> usize {
+    pub(crate) fn thread_replies_sent(&self, thread_id: &str) -> usize {
         self.replies_by_thread
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -249,10 +252,10 @@ impl GatewayTransport for SyntheticOrbitGateway {
     }
 }
 
-struct GatewayGuard(String);
+pub(crate) struct GatewayGuard(String);
 
 impl GatewayGuard {
-    fn install(environment: &str, target_url: &url::Url) -> Self {
+    pub(crate) fn install(environment: &str, target_url: &url::Url) -> Self {
         let gateway = Arc::new(SyntheticOrbitGateway::new(environment, target_url));
         held_session_gateway::install(environment, gateway);
         Self(environment.to_owned())
@@ -265,7 +268,7 @@ impl Drop for GatewayGuard {
     }
 }
 
-fn orbit_node_target(server_id: &str, url: &url::Url) -> OrbitServerTarget {
+pub(crate) fn orbit_node_target(server_id: &str, url: &url::Url) -> OrbitServerTarget {
     OrbitServerTarget {
         server_id: server_id.to_owned(),
         label: server_id.to_owned(),
@@ -282,7 +285,7 @@ fn orbit_node_target(server_id: &str, url: &url::Url) -> OrbitServerTarget {
     }
 }
 
-fn orbit_fetch(targets: Vec<OrbitServerTarget>, local_node: &str) -> OrbitFetchResult {
+pub(crate) fn orbit_fetch(targets: Vec<OrbitServerTarget>, local_node: &str) -> OrbitFetchResult {
     OrbitFetchResult {
         node: OrbitNode {
             id: 1,
@@ -297,7 +300,12 @@ fn orbit_fetch(targets: Vec<OrbitServerTarget>, local_node: &str) -> OrbitFetchR
     }
 }
 
-fn thread_shell_json(project_id: &str, id: &str, title: &str, updated_at: &str) -> Value {
+pub(crate) fn thread_shell_json(
+    project_id: &str,
+    id: &str,
+    title: &str,
+    updated_at: &str,
+) -> Value {
     json!({
         "createdBy": "user",
         "creationSource": "web",
@@ -334,7 +342,7 @@ fn thread_shell_json(project_id: &str, id: &str, title: &str, updated_at: &str) 
     })
 }
 
-fn shell_snapshot_json(project_id: &str, threads: Vec<Value>) -> Value {
+pub(crate) fn shell_snapshot_json(project_id: &str, threads: Vec<Value>) -> Value {
     json!({
         "kind": "snapshot",
         "snapshot": {
@@ -369,7 +377,7 @@ fn assistant_item_json(thread_id: &str, item_id: &str, ordinal: usize, text: &st
     })
 }
 
-fn single_message_snapshot_json(
+pub(crate) fn single_message_snapshot_json(
     thread_id: &str,
     sequence: i64,
     item_id: &str,
@@ -418,7 +426,7 @@ fn turn_item_event_json(
     })
 }
 
-fn assistant_messages(app: &ConnApp, thread_id: &str) -> Vec<String> {
+pub(crate) fn assistant_messages(app: &ConnApp, thread_id: &str) -> Vec<String> {
     app.thread(thread_id)
         .map(|thread| {
             thread
@@ -445,7 +453,7 @@ fn entry_ids(app: &ConnApp, thread_id: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn pump_until(
+pub(crate) fn pump_until(
     cx: &mut TestAppContext,
     app: &Entity<ConnApp>,
     what: &str,
@@ -467,7 +475,7 @@ fn pump_until(
     panic!("timed out waiting until {what}; requests seen: {seen:#?}");
 }
 
-fn subscribes<'a>(seen: &'a [Seen], session: u8, thread_id: &str) -> Vec<&'a Seen> {
+pub(crate) fn subscribes<'a>(seen: &'a [Seen], session: u8, thread_id: &str) -> Vec<&'a Seen> {
     seen.iter()
         .filter(|item| {
             item.session == session
@@ -477,7 +485,11 @@ fn subscribes<'a>(seen: &'a [Seen], session: u8, thread_id: &str) -> Vec<&'a See
         .collect()
 }
 
-fn flush_and_shutdown(cx: &mut TestAppContext, app: &Entity<ConnApp>, linked_envs: &[&str]) {
+pub(crate) fn flush_and_shutdown(
+    cx: &mut TestAppContext,
+    app: &Entity<ConnApp>,
+    linked_envs: &[&str],
+) {
     let primary_save = cx.update(|cx| app.update(cx, |app, _| app.save_primary_shell(true)));
     if let Some(fut) = primary_save {
         RT.block_on(fut);

@@ -566,6 +566,14 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
         | (Delete, Some(["github", "oauth"]))
         | (Put | Delete, Some(["github", "personal-auth"])) => true,
         (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"])) => is_orbit_id(id),
+        // The Mac web toolbar's Orbit controls, loaded on demand: `conn-web-toolbar/src/orbit.rs`.
+        // `resolve` takes exactly one `domain`, checked by `toolbar_query`. The Instance reads
+        // are `GET` only and stay apart from `POST instances/{id}/wake`.
+        (Get, Some(["instances", "resolve"])) | (Get, Some(["processes"])) => true,
+        (Get, Some(["processes", id, "logs"]))
+        | (Post, Some(["processes", id, "start" | "stop" | "restart"]))
+        | (Get, Some(["instances", id, "dependencies"]))
+        | (Get, Some(["instances", id, "logs"])) => is_orbit_id(id),
         // Read-only Orbit Project documents, for the Files viewer in `documents.rs`.
         (Get, Some(["projects", project, "documents", entry]))
         | (Get, Some(["projects", project, "documents", entry, "content"]))
@@ -601,8 +609,61 @@ pub fn resolve_root_url_with_base(base: &Url, request: &GatewayRequest) -> Optio
     Url::parse(&format!("{origin}/api/v1{}", request.path)).ok()
 }
 
+/// A host name `GET /api/v1/instances/resolve` accepts (`route:create`'s rule): two or more
+/// labels of ASCII letters, digits and `-`, none empty or edged by `-`, at most 253 characters.
+#[must_use]
+pub fn is_resolvable_domain(value: &str) -> bool {
+    let labels: Vec<&str> = value.split('.').collect();
+    (1..=253).contains(&value.len())
+        && labels.len() >= 2
+        && labels.iter().all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
+/// `?lines=` of a log tail: 1 to 1000, digits only.
+fn is_log_lines(value: &str) -> bool {
+    value.bytes().all(|b| b.is_ascii_digit())
+        && value.parse::<u16>().is_ok_and(|n| (1..=1000).contains(&n))
+}
+
+/// The web toolbar's root reads take an exact query, required where the read needs one:
+/// `Some(verdict)` for those paths, `None` for every other path.
+fn toolbar_query(request: &GatewayRequest) -> Option<bool> {
+    if !request.root {
+        return None;
+    }
+    let query = &request.query;
+    let only =
+        |keys: &[&str]| query.len() == keys.len() && keys.iter().all(|k| query.contains_key(*k));
+    let get = request.method == GatewayMethod::Get;
+    match segments(&request.path).as_deref() {
+        Some(["instances", "resolve"]) => Some(
+            get && only(&["domain"])
+                && query.get("domain").is_some_and(|d| is_resolvable_domain(d)),
+        ),
+        Some(["processes"]) => Some(
+            get && only(&["target_type", "target_id"])
+                && query.get("target_type").is_some_and(|t| t == "instance")
+                && query.get("target_id").is_some_and(|id| is_orbit_id(id)),
+        ),
+        Some(["processes", _, "logs"] | ["instances", _, "logs"]) => {
+            Some(get && only(&["lines"]) && query.get("lines").is_some_and(|n| is_log_lines(n)))
+        }
+        _ => None,
+    }
+}
+
 /// Checks the query for this Omega endpoint.
 pub fn is_allowed_conn_query(request: &GatewayRequest) -> bool {
+    if let Some(verdict) = toolbar_query(request) {
+        return verdict;
+    }
     if request.query.is_empty() {
         return true;
     }
@@ -792,6 +853,116 @@ mod tests {
                 "{request:?}"
             );
         }
+    }
+
+    #[test]
+    fn admits_exactly_the_web_toolbars_orbit_calls() {
+        let resolve = |query: &[(&str, &str)]| {
+            query.iter().fold(
+                GatewayRequest::get("/instances/resolve").at_root(),
+                |request, (key, value)| request.with_query(*key, *value),
+            )
+        };
+        for request in [
+            resolve(&[("domain", "dlf.test")]),
+            resolve(&[("domain", "a-b.c.dev")]),
+            GatewayRequest::get("/processes")
+                .at_root()
+                .with_query("target_type", "instance")
+                .with_query("target_id", "27"),
+            GatewayRequest::get("/processes/4/logs")
+                .at_root()
+                .with_query("lines", "200"),
+            GatewayRequest::post("/processes/4/start").at_root(),
+            GatewayRequest::post("/processes/4/stop").at_root(),
+            GatewayRequest::post("/processes/4/restart").at_root(),
+            GatewayRequest::get("/instances/27/dependencies").at_root(),
+            GatewayRequest::get("/instances/27/logs")
+                .at_root()
+                .with_query("lines", "1000"),
+        ] {
+            let url = checked_url(&request).unwrap_or_else(|e| panic!("{request:?}: {e}"));
+            assert_eq!(url.path(), format!("/api/v1{}", request.path));
+        }
+        // The resolve query is exactly one valid `domain`.
+        for request in [
+            resolve(&[]),
+            resolve(&[("domain", "")]),
+            resolve(&[("domain", "localhost")]),
+            resolve(&[("domain", "dlf.test:8080")]),
+            resolve(&[("domain", "*.dlf.test")]),
+            resolve(&[("domain", "-x.test")]),
+            resolve(&[("domain", "a..test")]),
+            resolve(&[("domain", "dlf.test"), ("limit", "1")]),
+            resolve(&[("domain", "dlf.test"), ("wake", "1")]),
+            resolve(&[("host", "dlf.test")]),
+            GatewayRequest::get("/processes").at_root(),
+            GatewayRequest::get("/processes")
+                .at_root()
+                .with_query("target_type", "node")
+                .with_query("target_id", "1"),
+            GatewayRequest::get("/processes")
+                .at_root()
+                .with_query("target_type", "instance")
+                .with_query("target_id", "0"),
+            GatewayRequest::get("/processes/4/logs").at_root(),
+            GatewayRequest::get("/processes/4/logs")
+                .at_root()
+                .with_query("lines", "1001"),
+            GatewayRequest::get("/processes/4/logs")
+                .at_root()
+                .with_query("lines", "200")
+                .with_query("follow", "true"),
+            GatewayRequest::get("/instances/27/logs")
+                .at_root()
+                .with_query("lines", "+5"),
+            GatewayRequest::get("/instances/27/dependencies")
+                .at_root()
+                .with_query("lines", "5"),
+            GatewayRequest::post("/processes/4/stop")
+                .at_root()
+                .with_query("force", "1"),
+            GatewayRequest::post("/instances/42/wake")
+                .at_root()
+                .with_query("domain", "dlf.test"),
+        ] {
+            assert_eq!(
+                checked_url(&request),
+                Err(GatewayError::QueryNotAllowed),
+                "{request:?}"
+            );
+        }
+        // Methods and paths stay exact: the Instance reads are GET only, wake stays POST only,
+        // and nothing else below `processes` or `instances/{id}` opens up.
+        for request in [
+            GatewayRequest::post("/instances/resolve")
+                .at_root()
+                .with_query("domain", "dlf.test"),
+            GatewayRequest::get("/instances/resolve").with_query("domain", "dlf.test"),
+            GatewayRequest::post("/processes").at_root(),
+            GatewayRequest::get("/processes/4").at_root(),
+            GatewayRequest::get("/processes/4/start").at_root(),
+            GatewayRequest::post("/processes/4/kill").at_root(),
+            GatewayRequest::post("/processes/0/stop").at_root(),
+            GatewayRequest::post("/processes/x/stop").at_root(),
+            GatewayRequest::post("/processes/4/logs").at_root(),
+            GatewayRequest::post("/instances/27/dependencies").at_root(),
+            GatewayRequest::post("/instances/27/logs").at_root(),
+            GatewayRequest::get("/instances/27/wake").at_root(),
+            GatewayRequest::get("/instances/27").at_root(),
+            GatewayRequest::get("/instances/27/sleep").at_root(),
+            GatewayRequest::post("/instances/27/sleep").at_root(),
+            GatewayRequest::get("/instances/0/logs").at_root(),
+            GatewayRequest::get("/instances/27/dependencies/x").at_root(),
+            GatewayRequest::get("/processes/4/logs").with_query("lines", "5"),
+        ] {
+            assert_eq!(
+                checked_url(&request),
+                Err(GatewayError::PathNotAllowed),
+                "{request:?}"
+            );
+        }
+        assert!(checked_url(&GatewayRequest::post("/instances/27/wake").at_root()).is_ok());
     }
 
     #[test]

@@ -27,8 +27,6 @@ fi
 APP_PATH="$("$ROOT/scripts/bundle-app.sh" "${BUNDLE_ARGS[@]}" | tail -n 1)"
 rm -f "$DEV/automation-port"
 open -n "$APP_PATH" \
-  --env CONN_GPUI_SERVER="http://127.0.0.1:$PORT" \
-  --env CONN_GPUI_TOKEN_FILE="$DEV/bearer" \
   --env CONN_GPUI_AUTOMATION="$DEV/automation-port" \
   --env CONN_GPUI_CONTROL_STATE_DIR="${CONN_GPUI_CONTROL_STATE_DIR:-$DEV/state}" \
   --env CONN_GPUI_ORBIT_SYNC="${CONN_GPUI_ORBIT_SYNC:-0}" \
@@ -42,4 +40,6 @@ if [[ -n "$AUTO_PORT" ]]; then
 else
   pgrep -x conn-app | tail -1 > "$DEV/app.pid"
 fi
+# The app has no direct-connect env var: connect the window through the automation hook.
+"$ROOT/scripts/connect-dev-server.sh" "$DEV/automation-port" "http://127.0.0.1:$PORT" "$DEV/bearer"
 echo "app pid $(cat "$DEV/app.pid"), automation port $AUTO_PORT"

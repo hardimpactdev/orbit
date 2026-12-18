@@ -60,8 +60,6 @@ case "$cmd" in
     : > "$DEV/app.log"
     open -n "$APP_PATH" \
       --env CONN_GPUI_WINDOW=20,41,1440,900 \
-      --env CONN_GPUI_SERVER="http://127.0.0.1:$PORT" \
-      --env CONN_GPUI_TOKEN_FILE="$DEV/bearer" \
       --env CONN_GPUI_AUTOMATION="$DEV/automation-port" \
       --env CONN_GPUI_CONTROL_STATE_DIR="$DEV/state" \
       --env CONN_GPUI_ORBIT_SYNC=0 \
@@ -82,6 +80,8 @@ case "$cmd" in
     if [[ -n "$AUTO_PORT" ]]; then
       lsof -nP -tiTCP:"$AUTO_PORT" -sTCP:LISTEN | head -1 > "$DEV/gpui.pid"
     fi
+    # The app has no direct-connect env var: connect the window through the automation hook.
+    "$ROOT/scripts/connect-dev-server.sh" "$DEV/automation-port" "http://127.0.0.1:$PORT" "$DEV/bearer"
     echo "Conn GPUI.app started (pid $(cat "$DEV/gpui.pid" 2>/dev/null || echo unknown), automation port $AUTO_PORT)"
     ;;
 

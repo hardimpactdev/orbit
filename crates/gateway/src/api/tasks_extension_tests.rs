@@ -119,6 +119,10 @@ async fn a_backlog_task_shows_its_full_record_and_readiness(app: Application) {
     );
     let mut shown = show(&s, &task["id"]).await;
     assert_eq!(
+        shown.as_object_mut().unwrap().remove("evidence").unwrap(),
+        json!({"checks": [], "deliveries": [], "reviews": [], "findings": [], "conversations": [], "usage": null})
+    );
+    assert_eq!(
         shown.as_object_mut().unwrap().remove("hub").unwrap(),
         json!({
             "power": "unknown", "setup": "unknown", "station": "unknown", "instance_state": "unassigned",
@@ -654,7 +658,10 @@ async fn assert_recovery(s: &TestState, task: &Value) {
     let (status, http) = call(s, Method::GET, T, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(listed, http);
-    assert!(listed["data"].as_array().unwrap().contains(&shown["data"]));
+    // A list row is the read without its show-only `evidence`.
+    let mut row = shown["data"].clone();
+    row.as_object_mut().unwrap().remove("evidence");
+    assert!(listed["data"].as_array().unwrap().contains(&row));
     assert_eq!(shown["data"]["hub"]["station"], "unknown");
     assert_eq!(
         shown["data"]["hub"]["available_actions"],
@@ -743,7 +750,9 @@ async fn the_mcp_tools_answer_the_api_json(app: Application) {
     assert_eq!(shown["data"], show(&s, &id).await);
     assert_eq!(shown["data"]["hub"]["available_actions"], json!(["cancel"]));
     let (listed, _) = tool(&s, "task-list", json!({"project_id": project})).await;
-    assert_eq!(listed["data"][0], shown["data"]);
+    let mut row = shown["data"].clone();
+    assert!(row.as_object_mut().unwrap().remove("evidence").is_some());
+    assert_eq!(listed["data"][0], row);
     assert_eq!(listed["meta"]["next_cursor"], Value::Null);
     let (filtered, error) = tool(&s, "task-list", json!({"needs_attention": true})).await;
     assert!(!error, "{filtered}");
@@ -5684,6 +5693,203 @@ async fn task_wake_reads_of_an_awake_task_with_conversations_never_pull_metrics_
         assert_eq!(agent_orders(&node, None), 0, "{:?}", node.orders.lock().unwrap());
         assert_eq!(agent_orders(&node, Some(orbit_proto::rpc::kind::TASK_METRICS)), 0);
         assert_eq!(agent_orders(&node, Some(orbit_proto::action::CONN_SESSION_ISSUE)), 0);
+        assert_eq!(operations_of("conn.session_hold").await, 0);
+        assert_eq!(task_records().await, records);
+        assert_eq!(workflow_records().await, workflow);
+    })
+    .await;
+}
+
+/// A completed task group whose instance is torn down answers its recorded evidence: the Gateway's checks, the
+/// delivery and review receipts (the implementer's reported checks apart from the Gateway's), every finding, and each
+/// agent's conversations with their usage summed once each. A subtask read keeps to the subtask's own records and its
+/// own agents. Repeated reads over HTTP and MCP reach no node, pull no metrics, open no session and change nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn task_show_evidence_of_an_ended_task_is_read_from_its_records_only() {
+    let node = std::sync::Arc::new(WakeNode::default());
+    let app = wake_app(std::sync::Arc::clone(&node));
+    app.scope(async || {
+        let (s, project) = wake_gateway(&app).await;
+        let (code, body) = create(
+            &s,
+            json!({"project_id": project, "title": "Group", "brief": READY,
+                "subtasks": [
+                    {"title": "Sub", "brief": READY, "deliverables": command()},
+                    {"title": "Other", "brief": READY, "deliverables": command()},
+                ]}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CREATED, "{body}");
+        let task = body["data"]["id"].clone();
+        let subtask = body["data"]["subtasks"][0]["id"].clone();
+        let (group, sub) = (task.as_i64().unwrap(), subtask.as_i64().unwrap());
+        db::sql("UPDATE tasks SET status = 'completed' WHERE id = ?1 OR parent_id = ?1")
+            .unwrap()
+            .bind(group)
+            .statement()
+            .await
+            .unwrap();
+        let agent = async |scope: i64, kind: &str, role: &str, thread: &str| -> i64 {
+            db::sql(
+                "INSERT INTO task_agents (task_id, scope_id, role, scope, provider, model, effort, state,
+                    environment_id, conversation_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'codex', 'test-model', 'high', 'done', 'env-1', ?5,
+                    '2026-01-01 00:00:00+00:00')
+                 RETURNING id",
+            )
+            .unwrap()
+            .bind(group)
+            .bind(scope)
+            .bind(role)
+            .bind(kind)
+            .bind(thread)
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let implementer = agent(sub, "per_subtask", "implementer", "impl-2").await;
+        let reviewer = agent(group, "per_task_group", "reviewer", "rev-1").await;
+        for (agent, thread, usage) in [
+            (implementer, "impl-1", Some(usage_sample("impl-1", 1, Some(1.0)))),
+            (implementer, "impl-2", Some(usage_sample("impl-2", 2, Some(2.0)))),
+            (reviewer, "rev-1", None),
+        ] {
+            db::sql(
+                "INSERT INTO task_agent_conversations
+                    (agent_id, environment_id, conversation_id, provider, model, effort, accepted_at, usage)
+                 VALUES (?1, 'env-1', ?2, 'codex', 'test-model', 'high', '2026-01-01 00:00:00+00:00', ?3)",
+            )
+            .unwrap()
+            .bind(agent)
+            .bind(thread)
+            .bind(usage.map(|usage| usage.to_string()))
+            .statement()
+            .await
+            .unwrap();
+        }
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let handoff = async |agent: i64, run: &str, kind: &str, receipt: Value| -> i64 {
+            db::sql(
+                "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '2026-01-01 00:00:00+00:00') RETURNING id",
+            )
+            .unwrap()
+            .bind(group)
+            .bind(sub)
+            .bind(agent)
+            .bind(run)
+            .bind(kind)
+            .bind(commit)
+            .bind(receipt.to_string())
+            .scalar::<i64>()
+            .await
+            .unwrap()
+            .unwrap()
+        };
+        let delivery = handoff(implementer, "run-1", "delivery", json!({
+            "candidate_commit": commit,
+            "check_results": [{"command": "cargo test", "status": "passed"}],
+            "verification_summary": "The targeted tests passed.",
+        }))
+        .await;
+        let rejected = handoff(reviewer, "run-2", "review", json!({
+            "verdict": "changes_requested", "commit": commit,
+            "blocking_findings": [{"category": "regression", "description": "The total is wrong."}],
+        }))
+        .await;
+        handoff(reviewer, "run-3", "review", json!({
+            "verdict": "approved", "commit": commit, "blocking_findings": [],
+            "title": "Fix checkout", "body": "Fixes the total.",
+        }))
+        .await;
+        db::sql(
+            "INSERT INTO task_checks (task_id, work_id, handoff_id, operation_id, kind, commit_sha, status, exit_code,
+                safe_summary, created_at)
+             VALUES (?1, ?2, ?3, NULL, 'verification', ?4, 'passed', 0, 'The candidate commit verified.',
+                '2026-01-01 00:00:00+00:00')",
+        )
+        .unwrap()
+        .bind(group)
+        .bind(sub)
+        .bind(delivery)
+        .bind(commit)
+        .statement()
+        .await
+        .unwrap();
+        let records = task_records().await;
+        let workflow = workflow_records().await;
+
+        let shown = show(&s, &task).await;
+        let evidence = &shown["evidence"];
+        assert_eq!(
+            evidence["checks"],
+            json!([{
+                "id": evidence["checks"][0]["id"], "subtask_id": sub, "handoff_id": delivery,
+                "operation_id": null, "kind": "verification", "commit": commit, "status": "passed",
+                "exit_code": 0, "summary": "The candidate commit verified.",
+                "created_at": "2026-01-01 00:00:00+00:00",
+            }]),
+            "{evidence}"
+        );
+        assert_eq!(
+            evidence["deliveries"][0]["reported_checks"],
+            json!([{"command": "cargo test", "status": "passed"}])
+        );
+        assert_eq!(evidence["deliveries"][0]["verification_summary"], "The targeted tests passed.");
+        let verdicts: Vec<_> = evidence["reviews"].as_array().unwrap().iter().map(|r| r["verdict"].clone()).collect();
+        assert_eq!(verdicts, [json!("changes_requested"), json!("approved")]);
+        assert_eq!(
+            evidence["findings"],
+            json!([{
+                "handoff_id": rejected, "subtask_id": sub, "commit": commit, "category": "regression",
+                "description": "The total is wrong.", "created_at": "2026-01-01 00:00:00+00:00",
+            }])
+        );
+        assert_eq!(evidence["conversations"].as_array().unwrap().len(), 3, "{evidence}");
+        assert_eq!(evidence["usage"]["conversations"], 3);
+        assert_eq!(evidence["usage"]["conversationsWithoutUsage"], 1);
+        assert_eq!(evidence["usage"]["totals"]["inputTokens"], 3000);
+        assert_eq!(evidence["usage"]["costUsd"], 3.0);
+        assert_eq!(evidence["usage"]["costSource"], "provider_reported");
+
+        // The subtask's own records, and only its own agent's conversations.
+        let sub_shown = show(&s, &subtask).await;
+        let sub_evidence = &sub_shown["evidence"];
+        assert_eq!(sub_evidence["checks"], evidence["checks"]);
+        assert_eq!(sub_evidence["findings"], evidence["findings"]);
+        let threads: Vec<_> = sub_evidence["conversations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["conn"]["thread_id"].clone())
+            .collect();
+        assert_eq!(threads, [json!("impl-1"), json!("impl-2")]);
+        assert_eq!(sub_evidence["usage"]["totals"]["inputTokens"], 3000);
+        let other = show(&s, &body["data"]["subtasks"][1]["id"]).await;
+        assert_eq!(other["evidence"]["checks"], json!([]), "{other}");
+        assert_eq!(other["evidence"]["usage"], Value::Null);
+
+        let (_, agents) = call(&s, Method::GET, &format!("{T}/{task}/agents"), None).await;
+        let listed = &agents["data"][0];
+        assert_eq!(listed["conn"]["thread_id"], "impl-2", "current conn identity unchanged");
+        assert_eq!(listed["conversations"].as_array().unwrap().len(), 2, "{listed}");
+        assert_eq!(listed["usage_total"]["totals"]["inputTokens"], 3000);
+        assert_eq!(agents["data"][1]["usage_total"], Value::Null);
+
+        for _ in 0..3 {
+            for read in [&task, &subtask] {
+                let again = show(&s, read).await;
+                let (tool_shown, error) = tool(&s, "task-show", json!({"task": read})).await;
+                assert!(!error, "{tool_shown}");
+                assert_eq!(tool_shown["data"], again);
+                assert_eq!(&again, if read == &task { &shown } else { &sub_shown });
+                let (tool_agents, error) = tool(&s, "task-agent-list", json!({"task": read})).await;
+                assert!(!error, "{tool_agents}");
+            }
+        }
+        assert!(wake_updates(&app).await.is_empty(), "reads publish no update");
+        assert_eq!(agent_orders(&node, None), 0, "{:?}", node.orders.lock().unwrap());
         assert_eq!(operations_of("conn.session_hold").await, 0);
         assert_eq!(task_records().await, records);
         assert_eq!(workflow_records().await, workflow);

@@ -39,6 +39,12 @@ async fn node(name: &str, address: &str, role: Option<&str>) {
             .await
             .unwrap();
     }
+    // Enrollment gives the hub `dns` with `vpn`: its WireGuard address is every peer's private resolver.
+    if role == Some("vpn") {
+        db::set_role(name, "dns", "active", Utc::now())
+            .await
+            .unwrap();
+    }
 }
 
 async fn private_route(domain: &str, node: &str) {

@@ -1475,6 +1475,7 @@ mod tests {
             wireguard_public_key: None,
             wireguard_ip: wireguard.map(Into::into),
             lan_ip: lan.map(Into::into),
+            dns_server_override: None,
             agent: true,
             settings: orbit_proto::RoleSettings {
                 caddy_https_port: https,

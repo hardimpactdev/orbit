@@ -70,7 +70,8 @@ sequenceDiagram
       %% path: scheduled
       Note over GW: Match the event to Orbit work<br/>task PRs · automatic deploys · Gateway release
       %%> Task pull requests:
-      %%> - `check_suite` and `check_run` (`completed` with `success`, `neutral`, or `skipped`), `status` (`success`), `pull_request` (`opened`, `reopened`, `ready_for_review`, `synchronize`, or `closed` when merged), and `merge_group` (`checks_requested`) go to the task merge queue of each Project that uses the App for that repository
+      %%> - `check_suite` and `check_run` (`completed`), `status` (`success`, `failure`, or `error`), `pull_request` (`opened`, `reopened`, `ready_for_review`, `synchronize`, `dequeued` with its reason, or `closed` when merged), and `merge_group` (`checks_requested`, or `destroyed` with its reason) go to the merge queue of each Project that uses the App for that repository; each only starts the reconciliation of the pull requests it concerns, which reads them live (see `task/publish-and-merge`)
+      %%> - a red `check_run` or `status` names its check, which is recorded at once as its head's first failure, so a rerun turned green before the read cannot hide it
       %%> - `pull_request_review` (`submitted` with `changes_requested`) and a `pull_request_review_comment` or `issue_comment` that starts with `/fix` followed by a request can start a fix-up
       %%> Conflict rounds:
       %%> - a `push` to a Project's default branch, and a `pull_request` or check event on a task pull request (a red check included), read each eligible task pull request it concerns; only GitHub's explicit `mergeable: false` on the published, approved head starts one conflict round, with or without `auto_merge` (see `task/resolve-conflicts`)

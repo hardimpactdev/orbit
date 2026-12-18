@@ -174,6 +174,7 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "pr_mode": publish::mode(r).await?,
         "runner": runner::view(runner.as_ref()),
         "pull_request": publish::pull_request(r.id).await?,
+        "last_admission_refusal": r.admission_refusal,
         "needs_attention": r.attention.is_some(),
         "attention": r.attention.as_ref().map(|a| json!({
             "reason": a.reason,
@@ -332,12 +333,18 @@ pub(crate) fn task_id(value: &Value) -> Result<i64, Refusal> {
 // ---- show ----
 
 /// The authorized GET adds Hub state only to task groups.
+/// It also adds the task's recorded evidence, from stored records only.
 pub(crate) async fn read(reader: Reader<'_>, id: i64) -> Result<Value, Refusal> {
     let row = find(id).await?;
-    if row.parent_id.is_some() {
-        return view(&row).await;
-    }
-    task_view(&row, Some(reader)).await
+    let (mut shown, evidence) = match row.parent_id {
+        Some(group) => (view(&row).await?, crate::evidence::of(group, Some(row.id))),
+        None => (
+            task_view(&row, Some(reader)).await?,
+            crate::evidence::of(row.id, None),
+        ),
+    };
+    shown["evidence"] = evidence.await?;
+    Ok(shown)
 }
 
 /// `task:show`.

@@ -15,8 +15,10 @@
 mod brief;
 mod check;
 mod conflict;
+mod conversations;
 mod correction;
 mod deliverable;
+mod evidence;
 mod feedback;
 mod groups;
 mod lifecycle;
@@ -33,6 +35,7 @@ mod relay;
 mod roles;
 mod runner;
 mod store;
+mod task_checks;
 mod tasks;
 mod wake;
 mod workflow;

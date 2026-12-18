@@ -270,7 +270,6 @@ fn main() {
             badge_bench::run(turning, theme.id, tokens, cx);
             return;
         }
-        let server = live::startup_server();
         let session = session_state::SessionState::load();
         app::register_keybindings(cx);
         terminal_settings::init(cx);
@@ -322,7 +321,8 @@ fn main() {
                         boot,
                         session,
                         running_bundle,
-                        server,
+                        // Launch never connects on its own: Orbit targets wait for the Hub.
+                        None,
                         window,
                         cx,
                     )

@@ -145,6 +145,28 @@ fn wait_for_rows(cx: &mut TestAppContext, app: &Entity<ConnApp>, rows: &[&str]) 
     panic!("the tree never listed {rows:?}: {:?}", tree(cx, app));
 }
 
+/// Runs the app until `done` holds. A server's reply reaches the app after the server records
+/// the request, so a state the reply sets is polled for, not read once.
+fn wait_until(
+    cx: &mut TestAppContext,
+    what: &str,
+    mut done: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    for _ in 0..300 {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{what} never happened");
+}
+
+/// The right panel's active surface.
+fn active_surface(cx: &mut TestAppContext, app: &Entity<ConnApp>) -> Option<PanelSurface> {
+    cx.read(|cx| app.read(cx).right_panel_tabs().active().cloned())
+}
+
 /// Runs the app a while longer, so a request that should not be sent would have arrived.
 fn settle(cx: &mut TestAppContext) {
     for _ in 0..25 {
@@ -297,12 +319,11 @@ fn a_no_project_thread_on_another_server_browses_the_agents_folder_there(cx: &mu
             && payload["relativePath"] == "AGENTS.md"),
         "agent reads the file: {read:?}"
     );
-    cx.read(|cx| {
-        assert_eq!(
-            app.read(cx).right_panel_tabs().active(),
-            Some(&PanelSurface::File("AGENTS.md".to_owned()))
-        );
+    let opened = Some(PanelSurface::File("AGENTS.md".to_owned()));
+    wait_until(cx, "AGENTS.md opening", |cx| {
+        active_surface(cx, &app) == opened
     });
+    assert_eq!(active_surface(cx, &app), opened);
     let primary = heard(&primary_requests);
     assert!(
         primary
@@ -600,12 +621,11 @@ fn a_bound_thread_browses_and_links_into_its_folder_alone(cx: &mut TestAppContex
         "{seen:?}"
     );
     assert!(!seen.iter().any(|(tag, _)| tag == "projects.searchEntries"));
-    cx.read(|cx| {
-        assert_eq!(
-            app.read(cx).right_panel_tabs().active(),
-            Some(&PanelSurface::File("README.md".to_owned()))
-        );
+    let opened = Some(PanelSurface::File("README.md".to_owned()));
+    wait_until(cx, "README.md opening", |cx| {
+        active_surface(cx, &app) == opened
     });
+    assert_eq!(active_surface(cx, &app), opened);
 
     // A missing file: one check in the bound folder, no search, and a note.
     click_chat_link(cx, &app, "docs/missing.md");
@@ -620,6 +640,10 @@ fn a_bound_thread_browses_and_links_into_its_folder_alone(cx: &mut TestAppContex
         )],
         "no project root, no search: {seen:?}"
     );
+    let missing = Some("File not found: docs/missing.md");
+    wait_until(cx, "the missing-file note", |cx| {
+        chat_error(cx, &app).as_deref() == missing
+    });
     assert_eq!(
         chat_error(cx, &app).as_deref(),
         Some("File not found: docs/missing.md")
@@ -642,15 +666,31 @@ fn a_bound_thread_browses_and_links_into_its_folder_alone(cx: &mut TestAppContex
 
     // Reopen: away to another thread and back, then the same shell again (a restart restores
     // it): the bound folder each time.
+    // `thread-pinned` lists its own folder; that listing lands before the bound thread shows
+    // again, so it is never counted as the reopened thread's.
     cx.update(|cx| app.update(cx, |app, cx| app.select_thread("thread-pinned", cx)));
     render_frames(cx, window);
+    let mut away = Vec::new();
+    wait_until(cx, "thread-pinned's folder listing", |cx| {
+        away.extend(listed(&primary_requests));
+        let (root, rows, _) = tree(cx, &app);
+        root.is_some_and(|root| root != BOUND && away.contains(&root)) && rows == PRIMARY_FILES
+    });
     settle(cx);
     let _ = heard(&primary_requests);
     show_bound_local_thread(cx, window, &app, Some(BOUND));
-    wait_for_rows(cx, &app, PRIMARY_FILES);
+    let mut reopened = Vec::new();
+    wait_until(cx, "the reopened thread's folder listing", |cx| {
+        reopened.extend(listed(&primary_requests));
+        tree(cx, &app).1 == PRIMARY_FILES && reopened.iter().any(|cwd| cwd == BOUND)
+    });
     settle(cx);
+    reopened.extend(listed(&primary_requests));
     assert_eq!(tree(cx, &app).0.as_deref(), Some(BOUND));
-    assert!(listed(&primary_requests).iter().all(|cwd| cwd == BOUND));
+    assert!(
+        !reopened.is_empty() && reopened.iter().all(|cwd| cwd == BOUND),
+        "the reopened thread lists only its folder: {reopened:?}"
+    );
 }
 
 /// An agent's `files_reveal` on a bound thread reads the file in the bound folder, with its

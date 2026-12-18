@@ -8,6 +8,7 @@ pub mod github;
 mod insights;
 mod merge;
 mod observe;
+mod repairs;
 mod routine;
 mod runners;
 mod settings;
@@ -72,7 +73,7 @@ impl Extension for Factory {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 2] = [
+        static WORK: [ScheduledWork; 3] = [
             ScheduledWork {
                 period: Duration::from_hours(1),
                 tick: || Box::pin(observe::tick()),
@@ -81,6 +82,12 @@ impl Extension for Factory {
                 // Check the durable week slot on the same cadence as observation.
                 period: Duration::from_hours(1),
                 tick: || Box::pin(routine::tick()),
+            },
+            ScheduledWork {
+                // Read every open task pull request, and with `auto_merge` every open pull request, again: a dropped
+                // webhook or a mergeability GitHub computed later is picked up within two minutes.
+                period: Duration::from_secs(120),
+                tick: || Box::pin(merge::reconcile_tick()),
             },
         ];
         &WORK
@@ -93,7 +100,9 @@ impl Extension for Factory {
                     tracing::warn!(%error, "factory runner reconciliation failed");
                 }
             });
-            routine::reconcile().await
+            let rounds = routine::reconcile().await;
+            repairs::reconcile().await?;
+            rounds
         })
     }
 
@@ -101,7 +110,7 @@ impl Extension for Factory {
         services.instance_as::<dyn CiPlaces>(Arc::new(runners::Pool));
         services.instance_as::<dyn TaskInsights>(Arc::new(insights::Summarizer));
         services.instance_as::<dyn TaskMergeQueue>(Arc::new(merge::Queue));
-        services.instance_as::<dyn TaskGroupFinished>(Arc::new(routine::Rounds));
+        services.instance_as::<dyn TaskGroupFinished>(Arc::new(GroupFinished));
     }
 
     fn project_settings(&self) -> &'static [&'static str] {
@@ -132,6 +141,23 @@ impl Extension for Factory {
                 ));
             }
             settings::remove(project).await
+        })
+    }
+}
+
+/// Closes what a finished task group ends: a maintenance round and the shared repairs of a red base branch.
+struct GroupFinished;
+
+impl TaskGroupFinished for GroupFinished {
+    fn task_group_finished<'a>(
+        &'a self,
+        host: &'a dyn Host,
+        project: i64,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let rounds = routine::finish(host, project).await;
+            repairs::finish(host, project).await?;
+            rounds
         })
     }
 }

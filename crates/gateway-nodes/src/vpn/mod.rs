@@ -116,7 +116,22 @@ struct PeerHub {
 struct PeerDns {
     server: Ipv4Addr,
     domains: Vec<String>,
+    /// Only for a node whose resolver is the `dns` holder's `lan_ip`: the proof that it answers there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check: Option<PeerDnsCheck>,
 }
+
+/// The names the peer resolves after applying its policy (`peer_dns::check` on the agent).
+#[derive(Serialize)]
+struct PeerDnsCheck {
+    /// Must resolve through the WireGuard link's resolver: the `dns` holder's own name.
+    private: String,
+    /// Must resolve outside the link: private resolution never becomes the peer's default route.
+    public: String,
+}
+
+/// A public name the peer resolves outside the tunnel after a `lan_ip` resolver is applied.
+const PUBLIC_CHECK_NAME: &str = "example.com";
 
 #[derive(Deserialize)]
 struct HubReply {
@@ -248,7 +263,29 @@ fn cluster_members(clusters: &[db::clusters::Cluster]) -> BTreeSet<&String> {
         .collect()
 }
 
-async fn peer_policy(hub: &Hub) -> Result<PeerPolicy, JobError> {
+/// The active `dns` holder. Zero or several holders are refused, never replaced by the hub's address.
+async fn dns_owner() -> Result<store::DnsOwner, JobError> {
+    store::active_dns_owner()
+        .await
+        .map_err(db_err)?
+        .map_err(|error| JobError::coded(error.code(), error.message()))
+}
+
+/// The fleet's shared policy. Its resolver is the default one, the `dns` holder's WireGuard address; a node's override
+/// is applied in [`peer_input`] only.
+async fn peer_policy(hub: &Hub, owner: &store::DnsOwner) -> Result<PeerPolicy, JobError> {
+    let Some(server) = owner
+        .wireguard_ip
+        .filter(|address| hub.address.subnet.contains(address))
+    else {
+        return Err(JobError::coded(
+            "dns.owner_address_missing",
+            format_args!(
+                "The dns node {} has no WireGuard address in the VPN network.",
+                owner.node
+            ),
+        ));
+    };
     let Some(public_key) = hub.node.wireguard_public_key.clone() else {
         return Err(JobError::coded(
             "vpn.hub_key_unknown",
@@ -267,20 +304,11 @@ async fn peer_policy(hub: &Hub) -> Result<PeerPolicy, JobError> {
             allowed_ips: hub.address.subnet.to_string(),
         },
         dns: PeerDns {
-            server: dns_server(hub).await.map_err(db_err)?,
+            server,
             domains,
+            check: None,
         },
     })
-}
-
-/// Where peers resolve private names: the `dns` owner's WireGuard address, which stays when the hub relocates, or the
-/// hub's own address without one.
-async fn dns_server(hub: &Hub) -> db::Result<Ipv4Addr> {
-    Ok(store::dns_owner_address()
-        .await?
-        .and_then(|address| address.parse::<Ipv4Addr>().ok())
-        .filter(|address| hub.address.subnet.contains(address))
-        .unwrap_or(hub.address.address))
 }
 
 async fn peer_input(hub: &Hub, node: &db::Node) -> Result<Option<Value>, JobError> {
@@ -297,11 +325,50 @@ async fn peer_input(hub: &Hub, node: &db::Node) -> Result<Option<Value>, JobErro
             "The Node address is outside the VPN peer network.",
         ));
     }
+    let owner = dns_owner().await?;
+    let mut policy = peer_policy(hub, &owner).await?;
+    if let Some(server) = resolver_override(node, &owner)? {
+        policy.dns.check = (Some(server) != owner.wireguard_ip).then(|| PeerDnsCheck {
+            private: zone::normalize(&format!("{}.{}", owner.node, hub.settings.domain)),
+            public: PUBLIC_CHECK_NAME.into(),
+        });
+        policy.dns.server = server;
+    }
     params(PeerInput {
         address: format!("{address}/{}", hub.address.subnet.prefix_len()),
-        policy: peer_policy(hub).await?,
+        policy,
     })
     .map(Some)
+}
+
+/// The node's stored resolver override, refused unless the active `dns` holder still serves at it: split DNS for
+/// Orbit names never goes to an unrelated resolver.
+fn resolver_override(
+    node: &db::Node,
+    owner: &store::DnsOwner,
+) -> Result<Option<Ipv4Addr>, JobError> {
+    let Some(raw) = node.dns_server_override.as_deref() else {
+        return Ok(None);
+    };
+    match raw.parse::<Ipv4Addr>() {
+        Ok(server) if owner.serves(server) => Ok(Some(server)),
+        _ => Err(JobError::coded(
+            "node.dns_server_override_invalid",
+            format_args!(
+                "The resolver override {raw} of node {} is not an address of the dns node {}.",
+                node.name, owner.node
+            ),
+        )),
+    }
+}
+
+/// The resolver of a node without an override: the active `dns` holder's WireGuard address. `None` when no single node
+/// holds `dns`.
+pub async fn default_resolver() -> db::Result<Option<Ipv4Addr>> {
+    Ok(store::active_dns_owner()
+        .await?
+        .ok()
+        .and_then(|owner| owner.wireguard_ip))
 }
 
 /// The initial peer configuration for a managed Linux node joining a converged VPN.
@@ -394,6 +461,18 @@ enum Push {
     Changed,
     Repair,
     Explicit,
+}
+
+impl Push {
+    /// How a push converges each peer: an explicit one resends the full input, an automatic one skips a peer whose
+    /// fresh report already shows it.
+    fn peer_mode(self) -> PeerConverge {
+        if self == Push::Explicit {
+            PeerConverge::Full
+        } else {
+            PeerConverge::IfChanged
+        }
+    }
 }
 
 /// Automatic pushes are gated by the first acknowledged explicit VPN converge.
@@ -632,7 +711,7 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
     let Some(hub) = hub().await.map_err(db_err)? else {
         return Ok(out);
     };
-    let policy = digest(&params(peer_policy(&hub).await?)?)?;
+    let policy = digest(&params(peer_policy(&hub, &dns_owner().await?).await?)?)?;
     if push != Push::Explicit && hub.settings.peer_policy.as_deref() == Some(&policy) {
         return Ok(out);
     }
@@ -650,11 +729,7 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
         })
         .map(|n| n.name.as_str())
         .collect();
-    let mode = if push == Push::Explicit {
-        PeerConverge::Full
-    } else {
-        PeerConverge::IfChanged
-    };
+    let mode = push.peer_mode();
     let results = join_all(targets.iter().map(|n| converge_peer(state, n, mode))).await;
     if results
         .iter()
@@ -678,6 +753,24 @@ async fn publish(state: &AppState, push: Push) -> JobResult {
             })
             .collect(),
     );
+    Ok(out)
+}
+
+/// Re-converges one node after its resolver override changed. Only that node gets an order, sent in full as an explicit
+/// push sends it; the fleet's shared peer policy, its digest and every other peer stay as they are. The hub hears only
+/// of a key the node reported anew.
+pub async fn converge_resolver(state: &AppState, node: &str) -> JobResult {
+    if hub()
+        .await
+        .map_err(db_err)?
+        .is_none_or(|hub| hub.settings.converged_at.is_none())
+    {
+        return Ok(json!({"skipped": "vpn.inactive"}));
+    }
+    let mut out = converge_peer(state, node, Push::Explicit.peer_mode()).await?;
+    if out.get("skipped").is_none() {
+        out["hub_update"] = publish_hub(state, Push::Changed).await?;
+    }
     Ok(out)
 }
 

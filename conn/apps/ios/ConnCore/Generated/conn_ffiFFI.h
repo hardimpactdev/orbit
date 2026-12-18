@@ -1190,11 +1190,6 @@ void uniffi_conn_ffi_fn_method_connsession_close_thread(uint64_t ptr, RustBuffer
 void uniffi_conn_ffi_fn_method_connsession_connect_environment(uint64_t ptr, RustBuffer environment_id, RustCallStatus *_Nonnull out_status
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_MANUALLY
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_MANUALLY
-void uniffi_conn_ffi_fn_method_connsession_connect_manually(uint64_t ptr, RustCallStatus *_Nonnull out_status
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_PRIMARY_AGENT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_CONNECT_PRIMARY_AGENT
 void uniffi_conn_ffi_fn_method_connsession_connect_primary_agent(uint64_t ptr, RustCallStatus *_Nonnull out_status
@@ -1248,11 +1243,6 @@ void uniffi_conn_ffi_fn_method_connsession_open_thread(uint64_t ptr, RustBuffer 
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_ORBIT_NODE_NAME
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_ORBIT_NODE_NAME
 uint64_t uniffi_conn_ffi_fn_method_connsession_orbit_node_name(uint64_t ptr
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_PAIR_MANUAL
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_PAIR_MANUAL
-void uniffi_conn_ffi_fn_method_connsession_pair_manual(uint64_t ptr, RustBuffer server_url, RustBuffer pairing_code, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_CONNSESSION_PUBLISHED_SHELL
@@ -2516,12 +2506,6 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_connect_environment(void
     
 );
 #endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONNECT_MANUALLY
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONNECT_MANUALLY
-uint16_t uniffi_conn_ffi_checksum_method_connsession_connect_manually(void
-    
-);
-#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONNECT_PRIMARY_AGENT
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_CONNECT_PRIMARY_AGENT
 uint16_t uniffi_conn_ffi_checksum_method_connsession_connect_primary_agent(void
@@ -2585,12 +2569,6 @@ uint16_t uniffi_conn_ffi_checksum_method_connsession_open_thread(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_ORBIT_NODE_NAME
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_ORBIT_NODE_NAME
 uint16_t uniffi_conn_ffi_checksum_method_connsession_orbit_node_name(void
-    
-);
-#endif
-#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_PAIR_MANUAL
-#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_CONNSESSION_PAIR_MANUAL
-uint16_t uniffi_conn_ffi_checksum_method_connsession_pair_manual(void
     
 );
 #endif
