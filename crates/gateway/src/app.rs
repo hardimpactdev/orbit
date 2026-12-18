@@ -203,6 +203,10 @@ pub fn serve(
             services.singleton(move |_| {
                 let config = Arc::clone(&config);
                 async move {
+                    // A broker handoff whose source is this Hub serves the store the broker it dials needs.
+                    crate::operations::relocate::nats::resume_local_source(std::path::Path::new(
+                        &config.db_path,
+                    ));
                     let state = AppState::connect(&config)
                         .await
                         .map_err(|err| laravel::Error::msg(format!("{err:#}")))?;
@@ -437,6 +441,7 @@ fn with_access_hooks(mut state: AppState) -> AppState {
         }),
         rebind_bridge: Some(|state, node| Box::pin(operations::rebind_bridge(state, node))),
         converge_runtimes: Some(operations::converge::converge_runtimes),
+        dns_pin: Some(|state, node| Box::pin(operations::converge::dns_pin_params(state, node))),
         publish_mailpit: Some(|state, node| {
             Box::pin(async move {
                 crate::api::routes::mailpit::Desired::new(state, node)?
@@ -1009,6 +1014,7 @@ mod tests {
             "DROP TABLE release_publications".to_owned(),
             "DROP TABLE release_artifact_storage".to_owned(),
             "DROP TABLE hub_backup_status".to_owned(),
+            "DROP TABLE hub_broker_handoff".to_owned(),
             "DROP TABLE hub_broker_settings".to_owned(),
             "DROP INDEX node_roles_single_nats".to_owned(),
             "DROP TABLE project_previous_defaults".to_owned(),
@@ -1026,6 +1032,7 @@ mod tests {
             "ALTER TABLE projects DROP COLUMN icon_revision".to_owned(),
             "ALTER TABLE projects DROP COLUMN icon".to_owned(),
             "ALTER TABLE nodes DROP COLUMN dns_server_override".to_owned(),
+            "ALTER TABLE vpn DROP COLUMN dns_applied".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_domain".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_route_id".to_owned(),
             "ALTER TABLE github_app DROP COLUMN webhook_configured_at".to_owned(),
@@ -1087,6 +1094,8 @@ mod tests {
             "DROP TABLE ai_router_instance_credentials".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
             "DROP TABLE task_checks".to_owned(),
+            "DROP TABLE task_conversation_child_exports".to_owned(),
+            "DROP TABLE task_conversation_exports".to_owned(),
             "DROP TABLE task_agent_conversations".to_owned(),
             "DROP TABLE task_agent_turns".to_owned(),
             "DROP TABLE task_role_models".to_owned(),

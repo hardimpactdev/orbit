@@ -12,7 +12,29 @@ use serde::Serialize;
 
 use orbit_vpn_zone::suffix_of;
 /// The zone's shape, names and lookup, shared with the hub's agent (`orbit-agent-vpn`).
-pub use orbit_vpn_zone::{Zone, normalize, valid_name};
+pub use orbit_vpn_zone::{Published, Zone, normalize, valid_name};
+
+/// The zone digest an agent answers for a `vpn.converge` (`{"address", "dns"}`) or `dns.converge` ([`Published`])
+/// order: SHA-256 of the envelope it saves. `None` when the order carries no zone. The Hub compares the reply with it,
+/// and test agents answer it.
+#[must_use]
+pub fn expected_digest(kind: &str, params: &serde_json::Value) -> Option<String> {
+    let published = match kind {
+        orbit_proto::action::DNS_CONVERGE => serde_json::from_value(params.clone()).ok()?,
+        orbit_proto::action::VPN_CONVERGE => Published {
+            listen: params["address"]
+                .as_str()?
+                .split('/')
+                .next()?
+                .parse()
+                .ok()?,
+            lan: None,
+            zone: serde_json::from_value(params.get("dns")?.clone()).ok()?,
+        },
+        _ => return None,
+    };
+    Some(published.digest())
+}
 
 /// A role of a node with its status.
 pub type RoleStatus = (String, String);
@@ -353,6 +375,41 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn vpn_zone_expected_digest_matches_what_the_agent_saves_for_both_orders() {
+        let zone = serde_json::json!({"records": {"gateway.orbit": "10.44.0.2"}});
+        let published = Published {
+            listen: "10.44.0.1".parse().unwrap(),
+            lan: None,
+            zone: serde_json::from_value(zone.clone()).unwrap(),
+        };
+        // `vpn.converge` from an older agent's path: the hub address without its prefix, no LAN.
+        let hub = serde_json::json!({"address": "10.44.0.1/24", "listen_port": 51820, "peers": [], "dns": zone});
+        assert_eq!(
+            expected_digest(orbit_proto::action::VPN_CONVERGE, &hub),
+            Some(published.digest())
+        );
+        // A `vpn.converge` without the zone expects none.
+        let bare =
+            serde_json::json!({"address": "10.44.0.1/24", "listen_port": 51820, "peers": []});
+        assert_eq!(
+            expected_digest(orbit_proto::action::VPN_CONVERGE, &bare),
+            None
+        );
+        // `dns.converge` is the envelope itself, and the LAN address changes the digest.
+        let dual = Published {
+            lan: Some("192.168.6.9".parse().unwrap()),
+            ..published.clone()
+        };
+        let order = serde_json::to_value(&dual).unwrap();
+        assert_eq!(
+            expected_digest(orbit_proto::action::DNS_CONVERGE, &order),
+            Some(dual.digest())
+        );
+        assert_ne!(dual.digest(), published.digest());
+        assert_eq!(expected_digest("ping", &order), None);
+    }
 
     fn ip(s: &str) -> Ipv4Addr {
         s.parse().unwrap()

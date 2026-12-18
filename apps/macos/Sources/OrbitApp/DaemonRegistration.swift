@@ -103,8 +103,8 @@ enum RegistrationEligibility: Equatable, Sendable {
 
     private static func refuse(_ reason: String) -> RegistrationEligibility {
         .refused(
-            "\(reason) Only Orbit installed at \(AppBundleIdentity.canonicalPath) with a Developer ID signed orbit-agent can set up the Orbit background service, so this copy did not register it. "
-                + "If an Orbit agent is already installed on this Mac, make sure it is running, then try again."
+            "\(reason) Only Orbit installed at \(AppBundleIdentity.canonicalPath) with a Developer ID signed orbit-agent can set up the Technician, so this copy did not register it. "
+                + "If a Technician is already installed on this Mac, make sure it is running, then try again."
         )
     }
 }

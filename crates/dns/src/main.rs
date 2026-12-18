@@ -4,6 +4,8 @@
 //!
 //! - Zone names: A records with TTL [`orbit_vpn_zone::DNS_TTL`] and the AA flag, NODATA for other types.
 //! - Other names: the raw query to the upstreams, UDP then TCP, SERVFAIL when none answers ([`server`]).
+//! - It answers on every address of the file: the `WireGuard` `listen` (or `--listen` in its place) and the optional
+//!   `lan` address, UDP and TCP on `--port` each. None of those addresses is ever an upstream.
 //! - The zone file is watched by polling its `(dev, ino, mtime, len)`; a changed file is read and validated before it
 //!   replaces the zone being served, and an unreadable or invalid one leaves that zone in place ([`reload`]).
 //!
@@ -38,9 +40,9 @@ const USAGE: &str = "usage: orbit-dns --zone <file> [--listen <ip>] [--port <por
 pub(crate) struct Options {
     /// The zone file, in the `vpn/dns.json` envelope.
     pub(crate) zone: PathBuf,
-    /// The address to listen on instead of the file's `listen`.
+    /// The address to listen on instead of the file's `listen`; the file's `lan` is served as it is.
     pub(crate) listen: Option<IpAddr>,
-    /// The UDP and TCP port; 0 takes one the kernel picks.
+    /// The UDP and TCP port of every address; 0 takes one the kernel picks for each.
     pub(crate) port: u16,
     /// How often the zone file's metadata is checked.
     pub(crate) poll: Duration,

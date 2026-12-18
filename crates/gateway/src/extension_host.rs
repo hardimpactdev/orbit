@@ -51,7 +51,11 @@ fn project_facts(project: projects::Project) -> ProjectFacts {
     let github_repository = crate::github::token::project_repository(&project)
         .map(|repository| format!("{}/{}", repository.owner, repository.name));
     ProjectFacts {
-        serves_web: orbit_gateway_core::validation::instance::serves_web(&project),
+        // A task copy inherits the Project's root: at the checkout root `.` it runs no FrankenPHP and has no preview.
+        serves_web: orbit_gateway_core::validation::instance::serves_web_at(
+            &project.kind,
+            project.root.as_deref(),
+        ),
         github_repository,
         id: project.id,
         slug: project.slug,
@@ -168,6 +172,62 @@ impl Resources for GatewayResources {
             )
             .await
             .map_err(|error| unavailable(&error))
+        })
+    }
+
+    fn commit_is_ancestor<'a>(
+        &'a self,
+        project: i64,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<bool>>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            let Some(project) = projects::get_project_by_id(project)
+                .await
+                .map_err(db_error)?
+            else {
+                return Ok(None);
+            };
+            // A lookup that hangs answers "cannot tell", as one GitHub refused.
+            Ok(tokio::time::timeout(
+                crate::github::release::CHECK_TIMEOUT,
+                orbit_gateway_projects::source::is_ancestor(
+                    &self.state,
+                    &project,
+                    ancestor,
+                    descendant,
+                ),
+            )
+            .await
+            .ok()
+            .flatten())
+        })
+    }
+
+    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+        Box::pin(async move {
+            let release = crate::gateway_release::service().await.map_err(db_error)?;
+            let rows = orbit_gateway_core::db::sql(
+                "SELECT id, repository_identity FROM projects
+                 WHERE source_access = 'github_app' AND repository_identity LIKE 'github.com/%'
+                 ORDER BY id",
+            )
+            .map_err(db_error)?
+            .select()
+            .await
+            .map_err(db_error)?;
+            let mut matching = Vec::new();
+            for row in rows {
+                let identity: String = row.try_get(1).map_err(db_error)?;
+                if identity
+                    .strip_prefix("github.com/")
+                    .is_some_and(|repository| release.source.matches_repository(repository))
+                {
+                    matching.push(row.try_get(0).map_err(db_error)?);
+                }
+            }
+            Ok(matching)
         })
     }
 

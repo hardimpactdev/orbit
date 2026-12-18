@@ -73,9 +73,9 @@ pub struct Context {
     pub schedule_runs_queued: std::sync::Arc<tokio::sync::Notify>,
     /// The node's live log streams.
     pub logs: logs::Hub,
-    /// The private DNS server the `vpn` node runs in-process, or hands port 53 to `<prefix>-dns.service`
-    /// ([`roles::dns`]): started by [`roles::dns::start_in_process`], which skips the listener when the service owns
-    /// the port.
+    /// The private DNS server the `dns` role holder runs in-process until `<prefix>-dns.service` owns port 53
+    /// ([`roles::dns`]): the fallback that keeps a node answering through an upgrade. Started by
+    /// [`roles::dns::start_in_process`], which skips the listener when the service owns the port.
     pub dns: orbit_agent_vpn::dns::Dns,
     /// The orders running now; background host changes hold it so the agent's own restart waits
     /// for them ([`bus::Running::hold`]).
@@ -266,6 +266,7 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
             crate::observer::tool_manager_list(ctx, &req.params).map_err(ActionError::from)
         }
         action::VPN_CONVERGE => vpn::converge(ctx, &req.params).map_err(ActionError::from),
+        action::DNS_CONVERGE => roles::dns::converge(ctx, &req.params).map_err(ActionError::from),
         action::NODE_WIREGUARD_CONVERGE => {
             vpn::node_converge(ctx, &req.params).map_err(ActionError::from)
         }
@@ -597,6 +598,51 @@ pub(crate) mod tests {
                 .starts_with("wireguard.node_is_hub"),
             "{res:?}"
         );
+        let _ = std::fs::remove_dir_all(&ctx.roles.state);
+    }
+
+    #[test]
+    fn dns_converge_needs_the_dns_role_and_never_the_vpn_role() {
+        let ctx = ctx();
+        let res = dispatch(&ctx, &req(action::DNS_CONVERGE));
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap()
+                .starts_with("dns.input_invalid: "),
+            "{res:?}"
+        );
+        let zone = json!({
+            "listen": "10.6.0.9", "lan": "192.168.6.10",
+            "zone": {"records": {"gateway.orbit": "10.6.0.2"}},
+        });
+        let res = dispatch(&ctx, &req_with(action::DNS_CONVERGE, zone.clone()));
+        assert_eq!(
+            res.error.as_deref(),
+            Some("dns.role_missing: add the dns role first")
+        );
+        let invalid = json!({"listen": "10.6.0.9", "zone": {"records": {"Bad Name": "10.6.0.2"}}});
+        let res = dispatch(&ctx, &req_with(action::DNS_CONVERGE, invalid));
+        assert!(
+            res.error
+                .as_deref()
+                .unwrap()
+                .starts_with("vpn.dns_zone_invalid"),
+            "{res:?}"
+        );
+
+        // A DNS-only node: the dns role, no vpn role.
+        let marks = ctx.roles.role_marks();
+        std::fs::create_dir_all(&marks).unwrap();
+        std::fs::write(format!("{marks}/dns"), b"").unwrap();
+        let res = dispatch(&ctx, &req_with(action::DNS_CONVERGE, zone.clone()));
+        assert!(res.ok, "{res:?}");
+        let expected: orbit_vpn_zone::Published = serde_json::from_value(zone).unwrap();
+        assert_eq!(res.output["digest"], expected.digest());
+        assert_eq!(res.output["lan"], "192.168.6.10");
+        assert_eq!(res.output["served_by"], "agent");
+        assert_eq!(ctx.dns.saved_zone().unwrap(), Some(expected));
+        assert!(!std::path::Path::new(&format!("{marks}/vpn")).exists());
         let _ = std::fs::remove_dir_all(&ctx.roles.state);
     }
 

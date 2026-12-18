@@ -42,7 +42,9 @@ tokio-util = { version = "0.7", features = ["codec", "io"] }
 orbit-agent-database = { path = "../agent-database" }
 orbit-agent-tools = { path = "../agent-tools" }
 orbit-broker-inspect = { path = "../broker-inspect" }
+orbit-broker-handoff = { path = "../broker-handoff" }
 orbit-agent-vpn = { path = "../agent-vpn" }
+orbit-vpn-zone = { path = "../vpn-zone" }
 orbit-caddy = { path = "../caddy" }
 orbit-docker = { path = "../docker" }
 orbit-firewall = { path = "../firewall" }
@@ -79,6 +81,7 @@ regex.workspace = true
 uuid.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+orbit-broker-handoff = { path = "../broker-handoff", features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 tokio-websockets = { version = "0.13.3", features = ["server"] }
 orbit-agent-vpn = { path = "../agent-vpn", features = ["test-util"] }
