@@ -1588,6 +1588,7 @@ mod tests {
                 pki: None,
                 runtimes: None,
                 station: station_digest,
+                station_observation: None,
                 bridge_address: None,
                 apt_repositories: Default::default(),
                 firewall: Some(orbit_proto::firewall::FirewallState {

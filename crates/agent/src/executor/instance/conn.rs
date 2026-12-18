@@ -33,6 +33,7 @@ use orbit_agent::conn_guest::{
 };
 use orbit_command::BoundedCommand;
 use orbit_incus::{DeviceRequest, FileKind, FileOwner, FilePath, Local, LocalCommand};
+use orbit_proto::station::{InstanceStation, InstanceStationState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -1055,16 +1056,83 @@ fn probe_active_turns(
 }
 
 /// Outcome of reconciling a running container's Conn Server against the host's active Station.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StationReconcileOutcome {
-    /// No active host Station or `conn-server.service` is not running.
+    /// The host has no complete active Station to compare against (missing, corrupt or unreadable install).
+    NoHostStation,
+    /// `conn-server.service` is not running.
     NotRunning,
-    /// Already running the host's active Station binary with converged socket activation.
-    UpToDate,
-    /// Confirmed idle and restarted onto the host's active Station binary.
-    Restarted,
-    /// Active turns in progress or active-turn probe failed (fail-closed); restart deferred.
-    Deferred,
+    /// Already running the host's active Station `target` with converged socket activation.
+    UpToDate { target: String },
+    /// Confirmed idle and restarted onto the host's active Station `target`.
+    Restarted { target: String },
+    /// Runs an older Station than `target`; the restart waits (never forced on a busy Conn Server).
+    Deferred { target: String, reason: DeferReason },
+}
+
+/// Why a Conn Server's restart onto the host's active Station waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeferReason {
+    /// Active turns are running.
+    Busy,
+    /// The active-turn probe failed, so the Conn Server is treated as busy (fail-closed).
+    ProbeFailed,
+}
+
+impl StationReconcileOutcome {
+    /// What the Technician reports for the Instance: `None` when there is nothing to compare
+    /// (no host Station, or the Conn Server is not running).
+    pub(crate) fn observation(&self) -> Option<InstanceStation> {
+        let (state, target) = match self {
+            Self::NoHostStation | Self::NotRunning => return None,
+            Self::UpToDate { target } | Self::Restarted { target } => {
+                (InstanceStationState::Current, target)
+            }
+            Self::Deferred {
+                target,
+                reason: DeferReason::Busy,
+            } => (InstanceStationState::DeferredBusy, target),
+            Self::Deferred {
+                target,
+                reason: DeferReason::ProbeFailed,
+            } => (InstanceStationState::DeferredProbeFailed, target),
+        };
+        Some(InstanceStation {
+            state,
+            target: Some(target.clone()),
+        })
+    }
+}
+
+/// What the Technician reports for an Instance whose Station reconciliation failed. The error itself
+/// stays in the log: it may name paths or units, and the report carries states only.
+pub(crate) fn failed_station_observation() -> InstanceStation {
+    InstanceStation {
+        state: InstanceStationState::Failed,
+        target: None,
+    }
+}
+
+/// Records the outcome of one Station reconciliation of the running container `(project, name)` in
+/// `stations`: a deferred Conn Server joins the background sweep, and every other outcome leaves it.
+/// A failed reconciliation is reported as failed and keeps the sweep membership it had.
+pub(crate) fn record_station_outcome(
+    stations: &conn_guest::DeferredStationSet,
+    project: &str,
+    name: &str,
+    outcome: Result<&StationReconcileOutcome, &str>,
+) {
+    match outcome {
+        Ok(outcome) => {
+            if matches!(outcome, StationReconcileOutcome::Deferred { .. }) {
+                stations.insert(project, name);
+            } else {
+                stations.remove(project, name);
+            }
+            stations.observe(project, name, outcome.observation());
+        }
+        Err(_) => stations.observe(project, name, Some(failed_station_observation())),
+    }
 }
 
 /// Reconciles a running container's `conn-server.service` against the host's active Station:
@@ -1086,7 +1154,7 @@ pub(super) fn reconcile_running_station(
     let runtime_root = roles::runtime::root(s);
     let Some((active_id, expected_path)) = roles::runtime::active_station(Path::new(&runtime_root))
     else {
-        return Ok(StationReconcileOutcome::NotRunning);
+        return Ok(StationReconcileOutcome::NoHostStation);
     };
     let expected_exe = expected_path.to_string_lossy();
     let socket_supported = binary_supports_socket_activation(&expected_path);
@@ -1116,7 +1184,7 @@ pub(super) fn reconcile_running_station(
         ReconcileDecision::NotRunning => Ok(StationReconcileOutcome::NotRunning),
         ReconcileDecision::UpToDate => {
             cleanup_legacy_guest_install(&client, project, name, &runtime_root);
-            Ok(StationReconcileOutcome::UpToDate)
+            Ok(StationReconcileOutcome::UpToDate { target: active_id })
         }
         ReconcileDecision::RestartNow => {
             if socket_supported {
@@ -1189,7 +1257,7 @@ pub(super) fn reconcile_running_station(
                 socket_activation = socket_supported,
                 "restarted idle Conn Server onto host runtime Station"
             );
-            Ok(StationReconcileOutcome::Restarted)
+            Ok(StationReconcileOutcome::Restarted { target: active_id })
         }
         ReconcileDecision::DeferBusy(count) => {
             tracing::info!(
@@ -1198,7 +1266,10 @@ pub(super) fn reconcile_running_station(
                 target = %active_id,
                 "deferring Conn Server restart: active turns in progress"
             );
-            Ok(StationReconcileOutcome::Deferred)
+            Ok(StationReconcileOutcome::Deferred {
+                target: active_id,
+                reason: DeferReason::Busy,
+            })
         }
         ReconcileDecision::DeferProbeFailed => {
             tracing::warn!(
@@ -1207,7 +1278,10 @@ pub(super) fn reconcile_running_station(
                 target = %active_id,
                 "deferring Conn Server restart: active-turn probe failed (fail-closed)"
             );
-            Ok(StationReconcileOutcome::Deferred)
+            Ok(StationReconcileOutcome::Deferred {
+                target: active_id,
+                reason: DeferReason::ProbeFailed,
+            })
         }
     }
 }
@@ -1245,24 +1319,22 @@ fn sweep_one_deferred_container(
     };
     with_deferred_instance_lock(id, || match incus::instance(project, name) {
         Ok(Some(found)) if found.status == "Running" => {
-            match reconcile_running_station(s, project, name, id, false) {
-                Ok(StationReconcileOutcome::Restarted) => DeferredSweepStep::Restarted,
-                Ok(StationReconcileOutcome::UpToDate) => DeferredSweepStep::UpToDate,
-                Ok(StationReconcileOutcome::NotRunning) => DeferredSweepStep::NotRunning,
-                Ok(StationReconcileOutcome::Deferred) => DeferredSweepStep::KeepDeferred,
-                Err(error) => {
-                    tracing::warn!(
-                        instance = id,
-                        %project,
-                        container = %name,
-                        %error,
-                        "deferred Station reconciliation failed; will retry on next sweep"
-                    );
-                    DeferredSweepStep::KeepDeferred
-                }
+            let outcome = reconcile_running_station(s, project, name, id, false);
+            if let Err(error) = &outcome {
+                tracing::warn!(
+                    instance = id,
+                    %project,
+                    container = %name,
+                    %error,
+                    "deferred Station reconciliation failed; will retry on next sweep"
+                );
             }
+            deferred_sweep_step(&ctx.deferred_stations, project, name, outcome)
         }
-        Ok(_) => DeferredSweepStep::NotRunning,
+        Ok(_) => {
+            ctx.deferred_stations.observe(project, name, None);
+            DeferredSweepStep::NotRunning
+        }
         Err(error) => {
             tracing::warn!(
                 instance = id,
@@ -1274,6 +1346,33 @@ fn sweep_one_deferred_container(
             DeferredSweepStep::KeepDeferred
         }
     })
+}
+
+/// Reports the sweep's reconciliation `outcome` for `(project, name)` and tells the sweep what to do
+/// with the container: a failed reconciliation is reported failed and retried on the next sweep, so
+/// it stays deferred.
+fn deferred_sweep_step(
+    stations: &conn_guest::DeferredStationSet,
+    project: &str,
+    name: &str,
+    outcome: Result<StationReconcileOutcome, String>,
+) -> DeferredSweepStep {
+    stations.observe(
+        project,
+        name,
+        match &outcome {
+            Ok(outcome) => outcome.observation(),
+            Err(_) => Some(failed_station_observation()),
+        },
+    );
+    match outcome {
+        Ok(StationReconcileOutcome::Restarted { .. }) => DeferredSweepStep::Restarted,
+        Ok(StationReconcileOutcome::UpToDate { .. }) => DeferredSweepStep::UpToDate,
+        Ok(StationReconcileOutcome::NotRunning | StationReconcileOutcome::NoHostStation) => {
+            DeferredSweepStep::NotRunning
+        }
+        Ok(StationReconcileOutcome::Deferred { .. }) | Err(_) => DeferredSweepStep::KeepDeferred,
+    }
 }
 
 /// Runs one blocking sweep pass over `ctx.deferred_stations`.
@@ -2165,6 +2264,156 @@ mod tests {
             decide_station_reconcile(Some(old), expected, || Err("connection refused".into()));
         assert_eq!(decision, ReconcileDecision::DeferProbeFailed);
         assert_eq!(err.as_deref(), Some("connection refused"));
+    }
+
+    #[test]
+    fn station_reconcile_reports_missing_host_install_apart_from_a_stopped_service() {
+        let mut s = crate::executor::tests::ctx().roles;
+        // `/opt/<prefix>-runtime` does not exist for this prefix: the host has no Station at all.
+        s.prefix = format!("orbit-test-{}", uuid::Uuid::new_v4().simple());
+        assert!(!Path::new(&roles::runtime::root(&s)).exists());
+        assert_eq!(
+            reconcile_running_station(&s, "no-such-project", "instance-1", 1, false),
+            Ok(StationReconcileOutcome::NoHostStation)
+        );
+        // Neither a missing host install nor a stopped service has a Conn Server to report.
+        assert_eq!(StationReconcileOutcome::NoHostStation.observation(), None);
+        assert_eq!(StationReconcileOutcome::NotRunning.observation(), None);
+    }
+
+    #[test]
+    fn station_reconcile_outcomes_report_current_deferred_and_failed_states() {
+        let stations = conn_guest::DeferredStationSet::default();
+        let target = "b".repeat(64);
+        let record = |name: &str, outcome: Result<StationReconcileOutcome, String>| {
+            record_station_outcome(
+                &stations,
+                "p",
+                name,
+                outcome.as_ref().map_err(String::as_str),
+            );
+        };
+        record(
+            "instance-1",
+            Ok(StationReconcileOutcome::Deferred {
+                target: target.clone(),
+                reason: DeferReason::Busy,
+            }),
+        );
+        record(
+            "instance-2",
+            Ok(StationReconcileOutcome::Deferred {
+                target: target.clone(),
+                reason: DeferReason::ProbeFailed,
+            }),
+        );
+        record(
+            "instance-3",
+            Ok(StationReconcileOutcome::Restarted {
+                target: target.clone(),
+            }),
+        );
+        record(
+            "instance-4",
+            Ok(StationReconcileOutcome::UpToDate {
+                target: target.clone(),
+            }),
+        );
+        record("instance-5", Err("systemctl restart failed".into()));
+        record("instance-6", Ok(StationReconcileOutcome::NotRunning));
+
+        let state = |id: u64| stations.observations().get(&id).map(|o| o.state);
+        assert_eq!(state(1), Some(InstanceStationState::DeferredBusy));
+        assert_eq!(state(2), Some(InstanceStationState::DeferredProbeFailed));
+        assert_eq!(state(3), Some(InstanceStationState::Current));
+        assert_eq!(state(4), Some(InstanceStationState::Current));
+        assert_eq!(state(5), Some(InstanceStationState::Failed));
+        assert_eq!(state(6), None);
+        assert_eq!(
+            stations.observations()[&1].target.as_deref(),
+            Some(target.as_str())
+        );
+        // The failure is reported as a state: its message stays out of the report.
+        assert_eq!(stations.observations()[&5], failed_station_observation());
+        // Only deferred Conn Servers wait for the idle sweep; nothing else is restarted by it.
+        assert_eq!(
+            stations.snapshot(),
+            [
+                ("p".to_owned(), "instance-1".to_owned()),
+                ("p".to_owned(), "instance-2".to_owned())
+            ]
+        );
+
+        // Once idle and restarted, the Instance leaves the sweep and reports current.
+        record(
+            "instance-1",
+            Ok(StationReconcileOutcome::Restarted {
+                target: target.clone(),
+            }),
+        );
+        assert_eq!(state(1), Some(InstanceStationState::Current));
+        assert_eq!(
+            stations.snapshot(),
+            [("p".to_owned(), "instance-2".to_owned())]
+        );
+        // A stopped or destroyed Instance reports nothing.
+        stations.forget("p", "instance-2");
+        assert_eq!(state(2), None);
+        assert!(stations.is_empty());
+    }
+
+    #[test]
+    fn deferred_station_sweep_reports_failed_reconcile_and_keeps_it_deferred() {
+        let stations = conn_guest::DeferredStationSet::default();
+        let target = "b".repeat(64);
+        stations.insert("p", "instance-7");
+
+        let step = deferred_sweep_step(
+            &stations,
+            "p",
+            "instance-7",
+            Ok(StationReconcileOutcome::Deferred {
+                target: target.clone(),
+                reason: DeferReason::Busy,
+            }),
+        );
+        assert_eq!(step, DeferredSweepStep::KeepDeferred);
+        assert_eq!(
+            stations.observations()[&7].state,
+            InstanceStationState::DeferredBusy
+        );
+
+        // A failed idle restart is reported failed and retried on the next sweep.
+        let step = deferred_sweep_step(&stations, "p", "instance-7", Err("health failed".into()));
+        assert_eq!(step, DeferredSweepStep::KeepDeferred);
+        assert_eq!(
+            stations.observations()[&7].state,
+            InstanceStationState::Failed
+        );
+
+        let step = deferred_sweep_step(
+            &stations,
+            "p",
+            "instance-7",
+            Ok(StationReconcileOutcome::Restarted {
+                target: target.clone(),
+            }),
+        );
+        assert_eq!(step, DeferredSweepStep::Restarted);
+        assert_eq!(
+            stations.observations()[&7].state,
+            InstanceStationState::Current
+        );
+
+        // The host Station vanished: nothing to compare, so nothing to report or sweep.
+        let step = deferred_sweep_step(
+            &stations,
+            "p",
+            "instance-7",
+            Ok(StationReconcileOutcome::NoHostStation),
+        );
+        assert_eq!(step, DeferredSweepStep::NotRunning);
+        assert!(stations.observations().is_empty());
     }
 
     #[test]
