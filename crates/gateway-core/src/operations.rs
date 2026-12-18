@@ -771,7 +771,7 @@ pub fn run_held<G, Fut>(
 /// ([`run_held`]).
 pub struct Resumed {
     job: Job,
-    guard: Box<dyn Send>,
+    guard: Box<dyn std::any::Any + Send>,
 }
 
 impl Resumed {
@@ -816,6 +816,57 @@ where
     spawn(state, op, job(state.clone()), guard).await
 }
 
+/// Transfers a [`crate::locks::Claim`] (or [`orbit_extension::HostLock`] wrapping one) into
+/// Operation `op_id`'s hold set so `db::finish_operation`'s `after_commit` hook releases it
+/// atomically alongside the terminal Operation status. Any non-claim guard stays alive on the
+/// spawned task until `finish` returns.
+fn adopt_operation_guard<G: std::any::Any + Send + 'static>(
+    locks: &crate::locks::Locks,
+    op_id: Uuid,
+    guard: G,
+) -> Box<dyn Send> {
+    let mut boxed: Box<dyn std::any::Any + Send> = Box::new(guard);
+    boxed = match boxed.downcast::<Box<dyn std::any::Any + Send>>() {
+        Ok(inner) => *inner,
+        Err(other) => other,
+    };
+    boxed = match boxed.downcast::<crate::locks::Claim>() {
+        Ok(claim) => {
+            locks.attach_claim_to_operation(op_id, *claim);
+            return Box::new(());
+        }
+        Err(other) => other,
+    };
+    boxed = match boxed.downcast::<Option<crate::locks::Claim>>() {
+        Ok(claim) => {
+            if let Some(claim) = *claim {
+                locks.attach_claim_to_operation(op_id, claim);
+            }
+            return Box::new(());
+        }
+        Err(other) => other,
+    };
+    boxed = match boxed.downcast::<(crate::locks::Claim, crate::locks::Claim)>() {
+        Ok(claims) => {
+            let (first, second) = *claims;
+            locks.attach_claim_to_operation(op_id, first);
+            locks.attach_claim_to_operation(op_id, second);
+            return Box::new(());
+        }
+        Err(other) => other,
+    };
+    match boxed.downcast::<orbit_extension::HostLock>() {
+        Ok(host_lock) => match host_lock.into_inner::<crate::locks::Claim>() {
+            Ok(claim) => {
+                locks.attach_claim_to_operation(op_id, claim);
+                Box::new(())
+            }
+            Err(other_host_lock) => Box::new(other_host_lock),
+        },
+        Err(other) => other,
+    }
+}
+
 /// Runs a local job whose external effects must finish before the lock can be released.
 /// It has no cancellable agent orders or steps to resume.
 pub fn run_local(
@@ -824,9 +875,13 @@ pub fn run_local(
     job: impl Future<Output = JobResult> + Send + 'static,
     lock: orbit_extension::HostLock,
 ) {
+    let id = op.id;
+    let locks = state.locks.clone();
+    let guard = adopt_operation_guard(&locks, id, lock);
     let settle_release = state.hooks.settle_release;
     laravel::task::spawn(async move {
-        let _lock = lock;
+        let _op_lock = OperationLockGuard { locks, id };
+        let _guard = guard;
         finish(&mut op, job.await, settle_release).await;
     });
 }
@@ -838,9 +893,13 @@ pub fn run_internal(
     job: impl Future<Output = JobResult> + Send + 'static,
     lock: orbit_extension::HostLock,
 ) {
+    let id = op.id;
+    let locks = state.locks.clone();
+    let guard = adopt_operation_guard(&locks, id, lock);
     let settle_release = state.hooks.settle_release;
-    spawn_job(state, op.id, async move {
-        let _lock = lock;
+    spawn_job(state, id, async move {
+        let _op_lock = OperationLockGuard { locks, id };
+        let _guard = guard;
         finish(&mut op, job.await, settle_release).await;
     });
 }
@@ -867,6 +926,7 @@ fn spawn(
 ) -> tokio::task::JoinHandle<Operation> {
     let id = op.id;
     let locks = state.locks.clone();
+    let guard = adopt_operation_guard(&locks, id, guard);
     let settle_release = state.hooks.settle_release;
     spawn_job(state, id, async move {
         // Dropped when this block ends, after `finish` stored the outcome.
@@ -1160,7 +1220,8 @@ pub async fn node_action(state: AppState, node: String, kind: String, params: Va
     send_action(&state, &node, &kind, params).await
 }
 
-/// Waits for an Operation's outcome, waking on Operation hold releases.
+/// Waits for an Operation's outcome and for all of its locks (including attached extension claims)
+/// to be released, waking on Operation hold releases.
 pub async fn wait_settled(
     state: &AppState,
     id: Uuid,
@@ -1171,7 +1232,7 @@ pub async fn wait_settled(
         let operation = db::get_operation(id)
             .await?
             .ok_or_else(|| crate::api::ApiError::not_found(format!("Operation {id} not found.")))?;
-        if !operation.status.is_open() {
+        if !operation.status.is_open() && !state.locks.has_operation(id) {
             return Ok(operation);
         }
         if !releases.next().await {
@@ -1981,6 +2042,52 @@ mod run_held_tests {
         let stored = crate::db::get_operation(op.id).await.unwrap().unwrap();
         assert_eq!(stored.status, Status::Succeeded, "{stored:?}");
         drop(next);
+    }
+
+    /// `wait_settled` on a `run_local` Operation holding an extension `HostLock(Claim)` never
+    /// returns while the extension key is still held, and genuinely concurrent callers still see
+    /// the key busy while the job is running.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn run_local_host_lock_is_free_the_instant_wait_settled_returns(
+        app: laravel::Application,
+    ) {
+        let s = crate::api::tests::state(&app).await;
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        let key = Key::new(ResourceKind::Extension("tasks"), "task-settle-race");
+        for _ in 0..50 {
+            let op = record("n1", kind::ACTION, json!({})).await.unwrap();
+            let claim = s.locks.try_claim([key.clone()]).unwrap();
+            let host_lock = orbit_extension::HostLock::new(claim);
+            let (go, wait) = tokio::sync::oneshot::channel::<()>();
+            run_local(
+                &s,
+                op.clone(),
+                async move {
+                    wait.await.unwrap();
+                    Ok(json!({"ok": true}))
+                },
+                host_lock,
+            );
+            // While the job is running, a competing request must still be refused immediately.
+            assert!(
+                s.locks.try_claim([key.clone()]).is_err(),
+                "concurrent caller must see the extension key busy while the job runs"
+            );
+            go.send(()).unwrap();
+            let settled = wait_settled(&s, op.id, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(settled.status, Status::Succeeded);
+            // Immediately after `wait_settled` returns, a follow-up `try_claim` must succeed
+            // with zero `extension.busy` window.
+            let next = s
+                .locks
+                .try_claim([key.clone()])
+                .expect("extension key must already be released when wait_settled returns");
+            drop(next);
+        }
     }
 }
 
