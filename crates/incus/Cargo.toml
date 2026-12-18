@@ -10,6 +10,9 @@ description = "Incus primitives through the Incus REST API over its unix socket:
 test-util = ["dep:tempfile"]
 
 [dependencies]
+futures.workspace = true
+tokio = { workspace = true, features = ["io-util", "sync"] }
+tokio-websockets = { version = "0.13.3", features = ["client", "rand", "sha1_smol"] }
 regex.workspace = true
 rustix = { version = "1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

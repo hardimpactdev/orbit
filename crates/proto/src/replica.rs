@@ -78,25 +78,56 @@ impl Verified {
     }
 }
 
+/// Absence on the wire always selects the single-snapshot protocol.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InnerTransfer {
+    ZfsRefresh,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Probe {
+    Address(Ipv4Addr),
+    Extended {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<Ipv4Addr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inner_transfer: Option<InnerTransfer>,
+    },
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct Offer {
     pub operation: String,
     pub sealed: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inner_transfer: Option<InnerTransfer>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
 pub enum Step {
-    Probe,
+    Probe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inner_transfer: Option<InnerTransfer>,
+    },
     Inspect,
     Offer {
         part: Part,
         recipient: String,
         expected: Identity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inner_transfer: Option<InnerTransfer>,
     },
     Pull {
         part: Part,
         offer: Offer,
+    },
+    // A downgraded receiver must reject the entire order.
+    PullInnerRefresh {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offer: Option<Offer>,
     },
     Finish {
         part: Part,
@@ -104,6 +135,8 @@ pub enum Step {
     },
 
     Verify,
+    CleanupSourceStage,
+    CleanupDestinationStage,
     Cleanup {
         staging: bool,
         expected: Option<Identity>,
@@ -120,11 +153,56 @@ impl Order {
     #[must_use]
     pub fn node(&self) -> &str {
         match self.action {
-            Step::Probe
+            Step::Probe { .. }
+            | Step::PullInnerRefresh { .. }
+            | Step::CleanupDestinationStage
             | Step::Pull { .. }
             | Step::Verify
             | Step::Cleanup { staging: false, .. } => &self.plan.destination,
             _ => &self.plan.source,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn old_peers_ignore_requests_but_cannot_accept_a_refresh_or_stage_removal() {
+        #[derive(Deserialize)]
+        #[serde(tag = "step", rename_all = "snake_case")]
+        enum OldStep {
+            Probe,
+            Offer,
+            Pull,
+            Cleanup,
+        }
+
+        let old = json!({"step":"probe"});
+        let decoded: Step = serde_json::from_value(old.clone()).unwrap();
+        assert!(matches!(
+            decoded,
+            Step::Probe {
+                inner_transfer: None
+            }
+        ));
+        assert_eq!(json!(decoded), old);
+        for step in ["probe", "offer"] {
+            let extended = json!({"step":step,"inner_transfer":"zfs_refresh"});
+            assert!(serde_json::from_value::<OldStep>(extended).is_ok());
+        }
+        let offer: Offer =
+            serde_json::from_value(json!({"operation":"op","sealed":"ticket"})).unwrap();
+        assert!(offer.inner_transfer.is_none());
+        assert_eq!(json!(offer), json!({"operation":"op","sealed":"ticket"}));
+        for step in [
+            Step::CleanupSourceStage,
+            Step::CleanupDestinationStage,
+            Step::PullInnerRefresh { offer: Some(offer) },
+        ] {
+            assert!(serde_json::from_value::<OldStep>(json!(step)).is_err());
         }
     }
 }

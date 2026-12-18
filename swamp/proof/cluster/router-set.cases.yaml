@@ -10,6 +10,14 @@ batches:
     budget_seconds: 900
     setup:
       - node_enroll: {nodes: [app-dev, app-prod]}
+  router-443:
+    summary: Clean clone where `app-prod` holds the `app-prod` role, so it serves a private marker Route for a Cluster with a private DNS suffix.
+    budget_seconds: 1500
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-prod: [app-prod]
 
 cases:
   - id: managed-router-assignment-provisions-fleet-tls
@@ -138,3 +146,244 @@ cases:
           path: 'clusters/${cluster}/router'
           body: {force: true}
           expect: {status: 409, code: cluster.active_router_required, request: none}
+
+  - id: router-loopback-only-8444-refused-then-443-cutover-reverses
+    batch: router-443
+    exclusive: true
+    covers: [client-facing-443, router-loopback-only-8444, probe-refusal, old-route-continuity, dns-kept, cutover, reversal]
+    timeout: 1200
+    summary: >-
+      A candidate Router whose Caddy uses caddy_https_port 8444 fails the WireGuard:443 probe with route.probe_failed,
+      and the prior Router keeps serving the marker Route with unchanged private DNS. With port 443 restored, the
+      candidate takes over and serves GET / -> 200 with the marker, then the cutover reverses cleanly.
+    setup:
+      - clone_vpn_enroll: {}
+      - api:
+          method: PATCH
+          path: vpn
+          body: {address: 10.232.2.12/24}
+          expect: {status: 200}
+      - api:
+          method: POST
+          path: vpn/converge
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: GET
+          path: nodes/app-dev
+          save: {data.wireguard_ip: dev_wg}
+          expect: {status: 200}
+      - api:
+          method: GET
+          path: nodes/app-prod
+          save: {data.wireguard_ip: prod_wg}
+          expect: {status: 200}
+      # The synthetic upstream behind the marker Route: GET / -> 200 with a body only this case serves.
+      - http_stub:
+          as: marker
+          on: app-prod
+          routes:
+            "GET /": {status: 200, body: router-set-marker-443}
+      - api:
+          method: POST
+          path: clusters
+          body: {name: proof-router-443, tld: s5-proof}
+          save: {data.id: cluster}
+          expect: {status: 201}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/nodes/app-prod'
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/nodes/app-dev'
+          expect: {status: 200}
+      # router-loopback-only-8444: the candidate's own Caddy serves HTTPS on 8444 only, never on client-facing 443.
+      - api:
+          method: PATCH
+          path: nodes/app-dev/settings
+          body: {caddy_https_port: 8444}
+          expect: {status: 200, json: [{path: data.settings.caddy_https_port, equals: 8444}]}
+      - api:
+          method: POST
+          path: nodes/app-dev/converge
+          body: {}
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/router/app-prod'
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: routes
+          body:
+            domain: marker.s5-proof
+            publication: private
+            node: app-prod
+            upstream: 'http://127.0.0.1:${marker.port}'
+          operation_seconds: 180
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: 'clusters/${cluster}/activate'
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      # Keep a client copy of the Fleet Root CA while app-prod certainly holds it as the active Router.
+      - node_sh:
+          on: app-prod
+          cmd: install -m 0644 /var/lib/orbit/caddy/orbit-ca/root.crt /tmp/proof-router-443-ca.crt
+      - node_sh:
+          on: app-prod
+          cmd: >-
+            curl --fail --silent --show-error --noproxy '*' --max-time 20
+            --cacert /tmp/proof-router-443-ca.crt
+            --resolve marker.s5-proof:443:${prod_wg} https://marker.s5-proof/
+          contains: [router-set-marker-443]
+      - api:
+          method: GET
+          path: vpn
+          save: {data.zone_digest: zone_before}
+          expect: {status: 200}
+    stages:
+      # 1. The overridden-port candidate is refused before Hub switches ownership or publishes DNS.
+      - act:
+          - api:
+              method: PUT
+              path: 'clusters/${cluster}/router/app-dev'
+              operation_seconds: 300
+              expect:
+                status: 202
+                json: [{path: data.kind, equals: cluster.router_set}]
+                operation:
+                  - {path: status, equals: failed}
+                  - {path: error_code, equals: route.probe_failed}
+        expect:
+          - api:
+              method: GET
+              path: 'clusters/${cluster}'
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.state, equals: active}
+                  - {path: data.router, equals: app-prod}
+                  - {path: data.router_status, equals: active}
+                  - {path: data.retiring_router, is_null: true}
+          - api:
+              method: GET
+              path: vpn
+              expect:
+                status: 200
+                request: none
+                json: [{path: data.zone_digest, equals: '${zone_before}'}]
+          # The old Router still serves the marker on its client-facing WireGuard:443.
+          - node_sh:
+              on: app-prod
+              cmd: >-
+                curl --fail --silent --show-error --noproxy '*' --max-time 20
+                --cacert /tmp/proof-router-443-ca.crt
+                --resolve marker.s5-proof:443:${prod_wg} https://marker.s5-proof/
+              contains: [router-set-marker-443]
+          # The refused candidate serves no trusted Cluster site on client-facing 443.
+          - node_sh:
+              on: app-prod
+              cmd: >-
+                ! curl --fail --silent --noproxy '*' --max-time 20
+                --cacert /tmp/proof-router-443-ca.crt
+                --resolve marker.s5-proof:443:${dev_wg} https://marker.s5-proof/
+      # 2. Restore port 443 on the candidate (Caddy ports change only while the Cluster is inactive).
+      - act:
+          - api:
+              method: POST
+              path: 'clusters/${cluster}/deactivate'
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+          - api:
+              method: PATCH
+              path: nodes/app-dev/settings
+              body: {caddy_https_port: null}
+              expect: {status: 200}
+          - api:
+              method: POST
+              path: nodes/app-dev/converge
+              body: {}
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+          - api:
+              method: POST
+              path: 'clusters/${cluster}/activate'
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+        expect:
+          - api:
+              method: GET
+              path: nodes/app-dev
+              expect:
+                status: 200
+                request: none
+                json: [{path: data.settings.caddy_https_port, is_null: true}]
+          - node_sh:
+              on: app-prod
+              cmd: >-
+                curl --fail --silent --show-error --noproxy '*' --max-time 20
+                --cacert /tmp/proof-router-443-ca.crt
+                --resolve marker.s5-proof:443:${prod_wg} https://marker.s5-proof/
+              contains: [router-set-marker-443]
+      # 3. The port-443 candidate takes over and serves the synthetic marker.
+      - act:
+          - api:
+              method: PUT
+              path: 'clusters/${cluster}/router/app-dev'
+              operation_seconds: 300
+              expect:
+                status: 202
+                json: [{path: data.kind, equals: cluster.router_set}]
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.router, equals: app-dev}
+        expect:
+          - api:
+              method: GET
+              path: 'clusters/${cluster}'
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.router, equals: app-dev}
+                  - {path: data.router_status, equals: active}
+                  - {path: data.retiring_router, is_null: true}
+          - node_sh:
+              on: app-prod
+              cmd: >-
+                curl --fail --silent --show-error --noproxy '*' --max-time 20
+                --cacert /tmp/proof-router-443-ca.crt
+                --resolve marker.s5-proof:443:${dev_wg} https://marker.s5-proof/
+              contains: [router-set-marker-443]
+      # 4. The cutover reverses cleanly to the original Router.
+      - act:
+          - api:
+              method: PUT
+              path: 'clusters/${cluster}/router/app-prod'
+              operation_seconds: 300
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.router, equals: app-prod}
+        expect:
+          - api:
+              method: GET
+              path: 'clusters/${cluster}'
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.state, equals: active}
+                  - {path: data.router, equals: app-prod}
+                  - {path: data.router_status, equals: active}
+                  - {path: data.retiring_router, is_null: true}
+          - node_sh:
+              on: app-prod
+              cmd: >-
+                curl --fail --silent --show-error --noproxy '*' --max-time 20
+                --cacert /tmp/proof-router-443-ca.crt
+                --resolve marker.s5-proof:443:${prod_wg} https://marker.s5-proof/
+              contains: [router-set-marker-443]
+          - node_sh:
+              on: app-prod
+              cmd: rm -f /tmp/proof-router-443-ca.crt

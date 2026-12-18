@@ -471,6 +471,49 @@ revision (hook not wired), 7 of the 11 tests fail with "expected a refusal". The
 controls pass both ways: the bound, the removed instance, the admitted control and the
 unlisted case. Installed checks stay in 2Z and 2Z-2.
 
+## Claude in the provider admission check (Phase 2E-21, 2026-12-18)
+
+Claude's selection rules now run in the engine's provider admission hook from 2E-4, on the
+same paths as Codex: thread create and its first message, a worktree launch before its
+worktree, `provider.switch`, `thread.model-selection.set` with or without a session, a
+message with a selection, and an idle thread's first run. They live in
+`conn-engine/src/claude_admission.rs`. One line in `commands::check_selection` hands it every
+selection on an enabled `claudeAgent` instance, whatever the instance's ID.
+
+The rules read the instance's current listing entry, as the Claude provider's own model switch
+does (`update_required_refusal`, `capped_effort_refusal`):
+
+- A model the entry says needs a newer Claude Code is refused whatever the effort. The
+  evidence must be exact: no `models` entry with the slug, and `updateRequiredModels` entries
+  that all name the same nonblank `minVersion`.
+- An explicit ranked effort (`low` to `max`) must be one the model's `effort` select lists
+  now. The listing already drops choices above the instance's `maxEffortLevel` caps
+  (`cap_effort`), so a capped effort is refused too.
+- Left to the provider, as before: an omitted or blank effort, custom and prompt efforts
+  (`ultrathink`, the legacy `ultracode`), other options, an unlisted model, a model without a
+  populated `effort` select, weak newer-CLI evidence and a disabled entry.
+
+A refusal has 2E-4's shape: a rejected command, one line within 512 bytes, not recorded, no
+prompt text. It names the instance, the model, and the refused effort with the allowed
+choices, or the required and installed Claude Code versions. Its text is the first sentence
+of MCP's matching refusal (`claude_effort_refusal`, `update_required_refusal`), without MCP's
+tool hints. A refusal leaves no thread, worktree, session, message or run, and nothing reaches
+the provider. Accepted receipts still replay after the listing changes. A fork and a restart
+continuation reuse the source run's accepted selection, so the hook does not check them.
+MCP's own Claude checks still run first and go in 2E-23. MCP's `conn_thread_configure`
+does not check newer-CLI models, but the engine does. The `conn-mcp` fixtures give the engine
+no Claude listing, so their tests do not see this difference. `folder_launch` stays off.
+
+Proof (synthetic, no model): `engine_tests::claude_selection` (10 tests). They cover the six
+paths, explicit and object-form efforts, a capped effort on the custom instance `claude-work`,
+a model needing a newer Claude Code, omitted efforts and the other controls, a capability
+change after the selection, replay of accepted receipts after the change, a fork after it,
+no provider work and no leftover records on refusal, the bound on the refusal text, and parity
+with MCP's refusal text and with the Codex refusal's public error fields. With the
+registration line removed, 9 of the 10 fail. The controls test passes both ways. The
+`conn-mcp` `idle_configure` (12) and `thread_send` (15) tests pass unchanged. Installed checks
+stay in 2Z and 2Z-2.
+
 ## Launch in an existing folder (Phase 2G-3, 2026-12-17)
 
 A thread can now start in a folder that already exists. `orchestration.launchThread` and the

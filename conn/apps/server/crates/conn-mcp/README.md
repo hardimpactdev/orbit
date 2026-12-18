@@ -16,7 +16,7 @@ the reference; this crate is our own implementation on the `Engine` trait.
 | `tools.implemented`               | The tools we serve, one per line                                  |
 | `src/outside-hidden.txt`          | Tools that act as the calling thread, hidden from outside clients |
 | `src/peers.rs`                    | Linked environments: forwarding, the fence, the link tools        |
-| `src/linked-targets.txt`, `src/links-hidden.txt`, `src/preference-defaults.json` | Tools that run in a linked environment, tools hidden while links are off, T3's preference defaults |
+| `src/linked-targets.txt`, `src/links-hidden.txt`, `src/preference-defaults.json` | Tools that run in a linked environment, tools hidden without peer links, T3's preference defaults |
 | `src/subagent-hidden.txt`         | Tools hidden from delegated children (the PR watch tools)         |
 | `fixtures/ts-tools-list.json`     | A live T3 server's `tools/list` (42 tools, outside caller)        |
 | `fixtures/t3-tool-names.txt`      | Every tool `apps/server` registers                                |
@@ -276,8 +276,9 @@ port). Reference: `PeerForwarding.ts`, `McpToolAccess.routed`, the link handlers
   below full access it may change only threads with that origin, and may not change the
   environment's links, settings or scheduled tasks. Work a link started never uses this
   environment's links.
-- `conn_environment_links` is hidden while links are off (`src/links-hidden.txt`). Orbit
-  handles node grants and sessions; agents cannot create or forget links, so
+- `conn_environment_links` is hidden only where the server has no peer links, an inert copy
+  (`src/links-hidden.txt`). There is no Labs setting for it. Orbit handles node grants and
+  sessions; agents cannot create or forget links, so
   `conn_environment_unlink` is not served (it stays in `fixtures/t3-tool-names.txt` and
   `tools/upkeep/mcp-tools.json`, which follow T3).
   `conn_environment_preferences_update` patches the settings; `conn_environment_read` reports them

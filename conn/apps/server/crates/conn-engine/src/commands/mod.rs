@@ -559,6 +559,7 @@ pub(crate) fn check_selection(listing: &[Value], selection: &Value) -> Result<()
     };
     match entry["driver"].as_str() {
         Some("codex") => check_codex_selection(entry, instance, model, selection),
+        Some("claudeAgent") => crate::claude_admission::check(entry, instance, model, selection),
         // Claude moves here in 2E-21, ACP providers in 2E-22.
         _ => Ok(()),
     }

@@ -152,26 +152,30 @@ async fn relocate_follows_orbits_rules(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn relocate_keeps_the_role_on_the_source_until_the_target_has_it(app: Application) {
     let state = state(&app).await;
-    node("a", &["gateway"]).await;
+    node("a", &["websocket"]).await;
     node("b", &[]).await;
-    let (status, res) = relocate(&state, "b", "gateway", json!({"force": true})).await;
+    let (status, res) = relocate(&state, "b", "websocket", json!({"force": true})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     assert_eq!(res["data"]["kind"], "node.role_relocate");
     assert_eq!(
         res["data"]["input"],
-        json!({"role": "gateway", "from": "a"})
+        json!({"role": "websocket", "from": "a"})
     );
     let op = finished(&state, res["data"]["id"].as_str().unwrap()).await;
     // b is offline, so it never took the role: a still holds it, active, and b keeps no row that would block a retry.
     assert_eq!(op["status"], "failed");
     assert_eq!(
-        db::get_role("a", "gateway").await.unwrap().unwrap().status,
+        db::get_role("a", "websocket")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
         "active"
     );
-    assert!(db::get_role("b", "gateway").await.unwrap().is_none());
+    assert!(db::get_role("b", "websocket").await.unwrap().is_none());
 
     // The clean rollback leaves the target free: a retry is admitted, not refused as `role.exists`.
-    let (status, res) = relocate(&state, "b", "gateway", json!({"force": true})).await;
+    let (status, res) = relocate(&state, "b", "websocket", json!({"force": true})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     finished(&state, res["data"]["id"].as_str().unwrap()).await;
 }
@@ -230,12 +234,11 @@ async fn relocate_marks_the_target_role_failed_only_when_its_rollback_fails(app:
 #[laravel::test(app = crate::app::testing)]
 async fn relocate_refuses_conflicting_target_roles_with_node_role_conflict(app: Application) {
     let state = state(&app).await;
-    node("gw-src", &["gateway"]).await;
+    node("in-src", &["ingress"]).await;
     for (idx, (role, from, held, held_status)) in [
-        ("gateway", "gw-src", "app-dev", "active"),
-        ("gateway", "gw-src", "app-prod", "active"),
-        ("gateway", "gw-src", "database", "active"),
-        ("gateway", "gw-src", "ingress", "pending"),
+        ("ingress", "in-src", "app-dev", "active"),
+        ("ingress", "in-src", "database", "active"),
+        ("ingress", "in-src", "gateway", "pending"),
     ]
     .into_iter()
     .enumerate()
@@ -304,15 +307,15 @@ async fn relocate_refuses_immutable_vpn_role(app: Application) {
 #[laravel::test(app = crate::app::testing)]
 async fn relocate_enforces_convergence_claim_and_source_active_status(app: Application) {
     let state = state(&app).await;
-    node("src", &["gateway"]).await;
+    node("src", &["websocket"]).await;
     node("dst", &[]).await;
 
     // Non-active source role refuses with Orbit's 422 validation.failed.
     for bad_status in ["pending", "removing", "failed"] {
-        db::set_role("src", "gateway", bad_status, Utc::now())
+        db::set_role("src", "websocket", bad_status, Utc::now())
             .await
             .unwrap();
-        let (status, res) = relocate(&state, "dst", "gateway", json!({"force": true})).await;
+        let (status, res) = relocate(&state, "dst", "websocket", json!({"force": true})).await;
         assert_eq!(
             status,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -322,11 +325,11 @@ async fn relocate_enforces_convergence_claim_and_source_active_status(app: Appli
         assert_eq!(
             res["error"]["details"]["role"],
             json!([format!(
-                "Role [gateway] cannot relocate from status [{bad_status}]."
+                "Role [websocket] cannot relocate from status [{bad_status}]."
             )])
         );
     }
-    db::set_role("src", "gateway", "active", Utc::now())
+    db::set_role("src", "websocket", "active", Utc::now())
         .await
         .unwrap();
 
@@ -336,7 +339,7 @@ async fn relocate_enforces_convergence_claim_and_source_active_status(app: Appli
             .locks
             .try_claim_all(crate::locks::ResourceKind::Node, &[held_node.to_owned()])
             .unwrap();
-        let (status, res) = relocate(&state, "dst", "gateway", json!({"force": true})).await;
+        let (status, res) = relocate(&state, "dst", "websocket", json!({"force": true})).await;
         assert_eq!(status, StatusCode::CONFLICT, "{held_node}: {res}");
         assert_eq!(res["error"]["code"], "operation.target_busy");
         assert_eq!(
@@ -357,7 +360,7 @@ async fn relocate_enforces_convergence_claim_and_source_active_status(app: Appli
         )
         .await
         .unwrap();
-        let (status, res) = relocate(&state, "dst", "gateway", json!({"force": true})).await;
+        let (status, res) = relocate(&state, "dst", "websocket", json!({"force": true})).await;
         assert_eq!(status, StatusCode::CONFLICT, "db {busy_node}: {res}");
         assert_eq!(res["error"]["code"], "operation.target_busy");
         assert!(db::list_roles("dst").await.unwrap().is_empty());
@@ -368,7 +371,7 @@ async fn relocate_enforces_convergence_claim_and_source_active_status(app: Appli
     }
 
     // Once clear, relocation is admitted.
-    let (status, res) = relocate(&state, "dst", "gateway", json!({"force": true})).await;
+    let (status, res) = relocate(&state, "dst", "websocket", json!({"force": true})).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{res}");
     finished(&state, res["data"]["id"].as_str().unwrap()).await;
 }
@@ -376,7 +379,7 @@ async fn relocate_enforces_convergence_claim_and_source_active_status(app: Appli
 #[laravel::test(app = crate::app::testing)]
 async fn relocate_refuses_non_linux_source_or_target_with_kind_unavailable(app: Application) {
     let state = state(&app).await;
-    node("linux-src", &["gateway"]).await;
+    node("linux-src", &["websocket"]).await;
     node("linux-dst", &[]).await;
 
     for platform in ["macos", "ipados"] {
@@ -386,7 +389,7 @@ async fn relocate_refuses_non_linux_source_or_target_with_kind_unavailable(app: 
             .await
             .unwrap();
 
-        let (status, res) = relocate(&state, &target, "gateway", json!({"force": true})).await;
+        let (status, res) = relocate(&state, &target, "websocket", json!({"force": true})).await;
         assert_eq!(
             status,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -400,7 +403,8 @@ async fn relocate_refuses_non_linux_source_or_target_with_kind_unavailable(app: 
         db::node_settings::set_platform("linux-src", platform)
             .await
             .unwrap();
-        let (status, res) = relocate(&state, "linux-dst", "gateway", json!({"force": true})).await;
+        let (status, res) =
+            relocate(&state, "linux-dst", "websocket", json!({"force": true})).await;
         assert_eq!(
             status,
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1124,18 +1128,81 @@ async fn ingress_relocate_refuses_a_destination_serving_a_public_route(app: Appl
     assert!(db::get_role("target", "ingress").await.unwrap().is_none());
 }
 
+async fn operation_count() -> usize {
+    db::list_operations(&db::OperationFilter::default(), 100)
+        .await
+        .unwrap()
+        .len()
+}
+
 #[laravel::test(app = relocation_app::<false, false>)]
-async fn gateway_role_relocate_activates_destination_before_retiring_source(app: Application) {
+async fn hub_gateway_relocate_is_refused_with_or_without_force_before_any_operation(
+    app: Application,
+) {
+    let state = state(&app).await;
+    let agent = state.bus.agent().unwrap();
+    relocation_node(agent, "source", "10.0.0.10", "gateway").await;
+    relocation_node(agent, "target", "10.0.0.11", "").await;
+    for body in [
+        json!({"force": false}),
+        json!({"force": true}),
+        json!({"force": true, "from": "source"}),
+    ] {
+        let operations = operation_count().await;
+        let runs = agent.runs().len();
+        let (status, reply) = relocate(&state, "target", "gateway", body.clone()).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}: {reply}");
+        assert_eq!(reply["error"]["code"], "validation.failed", "{body}");
+        assert_eq!(
+            reply["error"]["details"]["role"],
+            json!([
+                "Role [gateway] cannot be relocated; relocatable roles are websocket, ingress."
+            ]),
+            "{body}"
+        );
+        assert_eq!(operation_count().await, operations, "{body}");
+        assert_eq!(agent.runs().len(), runs, "{body}");
+    }
+    assert_eq!(
+        db::get_role("source", "gateway")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    assert!(db::list_roles("target").await.unwrap().is_empty());
+}
+
+#[laravel::test(app = relocation_app::<false, false>)]
+async fn an_admitted_gateway_relocate_resumes_after_restart(app: Application) {
+    use crate::locks::{Key, ResourceKind};
     use orbit_proto::action;
 
     let state = state(&app).await;
     let agent = state.bus.agent().unwrap();
     relocation_node(agent, "source", "10.0.0.10", "gateway").await;
     relocation_node(agent, "target", "10.0.0.11", "").await;
+    // Admitted before Hub moves were refused, and left running by the Gateway that stopped.
+    let op = crate::operations::record(
+        "target",
+        crate::operations::relocate::KIND,
+        json!({"role": "gateway", "from": "source"}),
+    )
+    .await
+    .unwrap();
+
     agent.hold_kind(action::ROLE_REMOVE);
-    let (status, reply) = relocate(&state, "target", "gateway", json!({"force": true})).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
-    agent.wait_for_held_receipt().await;
+    crate::operations::resume(&state).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        agent.wait_for_held_receipt(),
+    )
+    .await
+    .expect("the restarted Gateway resumes the admitted gateway relocation");
+    for node in ["source", "target"] {
+        assert!(state.locks.held(&Key::new(ResourceKind::Node, node)));
+    }
     assert_eq!(
         db::get_role("target", "gateway")
             .await
@@ -1150,7 +1217,7 @@ async fn gateway_role_relocate_activates_destination_before_retiring_source(app:
     assert_eq!(runs[1].node, "source");
     assert_eq!(runs[1].params["purge"], false);
     state.bus.release_held();
-    let done = finished(&state, reply["data"]["id"].as_str().unwrap()).await;
+    let done = finished(&state, &op.id.to_string()).await;
     assert_eq!(done["status"], "succeeded", "{done}");
     assert!(db::get_role("source", "gateway").await.unwrap().is_none());
 }

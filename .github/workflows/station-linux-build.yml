@@ -473,6 +473,15 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Restore Cargo registry for planner metadata
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: plan-cargo-registry-v1-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'conn/Cargo.lock', 'conn/apps/gpui/Cargo.lock', 'conn/apps/server/Cargo.lock', 'conn/apps/server/crates/conn-gateway-api/Cargo.lock', 'conn/apps/server/fixtures/decode-check/Cargo.lock', 'contracts/Cargo.lock') }}
+          restore-keys: plan-cargo-registry-v1-${{ runner.os }}-
       - name: Ensure PyYAML is available
         run: |
           python3 -c 'import sys; assert sys.version_info >= (3, 11), sys.version'

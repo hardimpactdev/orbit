@@ -411,6 +411,9 @@ pub struct TaskMetrics {
 pub struct TaskMetricsReply {
     pub usage: Result<crate::conn::Usage, String>,
     pub line_diff: Result<crate::conn::LineDiff, String>,
+    /// Live thread activity. `None` from an older agent, or when Conn did not answer it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<crate::conn::ThreadActivity>,
 }
 
 impl Call for TaskMetrics {
@@ -877,5 +880,56 @@ mod tests {
             crate::conn::ReceiptFile::Present("\u{1}".repeat(crate::conn::MAX_RECEIPT_BYTES));
         let answer = serde_json::to_vec(&Answer::Ok(worst)).unwrap();
         assert!(answer.len() < 1024 * 1024, "{}", answer.len());
+    }
+
+    #[test]
+    fn a_task_metrics_reply_without_activity_still_decodes() {
+        // An older agent sends no `activity`; a newer Gateway reads it as absent.
+        let old = json!({
+            "usage": {"Err": "conn.request_failed: Conn returned HTTP 503"},
+            "line_diff": {"Ok": {"threadId": "t1", "turns": 1, "files": 2, "additions": 3, "deletions": 4}}
+        });
+        let reply: TaskMetricsReply = serde_json::from_value(old).unwrap();
+        assert!(reply.activity.is_none());
+        assert_eq!(reply.line_diff.unwrap().additions, 3);
+
+        // A partial activity from a newer agent fills the missing fields with defaults.
+        let partial = json!({
+            "usage": {"Err": "x"},
+            "line_diff": {"Err": "x"},
+            "activity": {"itemCount": 193}
+        });
+        let reply: TaskMetricsReply = serde_json::from_value(partial).unwrap();
+        let activity = reply.activity.unwrap();
+        assert_eq!(activity.item_count, 193);
+        assert_eq!(activity.run_count, 0);
+        assert_eq!(activity.work_settled, None);
+        assert!(!activity.busy());
+    }
+
+    #[test]
+    fn thread_activity_is_busy_on_a_live_run_or_unsettled_work() {
+        let idle = crate::conn::ThreadActivity {
+            status: Some("completed".into()),
+            work_settled: Some(true),
+            ..Default::default()
+        };
+        assert!(!idle.busy());
+        for busy in [
+            crate::conn::ThreadActivity {
+                active_run_id: Some("r2".into()),
+                ..idle.clone()
+            },
+            crate::conn::ThreadActivity {
+                status: Some("running".into()),
+                ..idle.clone()
+            },
+            crate::conn::ThreadActivity {
+                work_settled: Some(false),
+                ..idle.clone()
+            },
+        ] {
+            assert!(busy.busy(), "{busy:?}");
+        }
     }
 }
