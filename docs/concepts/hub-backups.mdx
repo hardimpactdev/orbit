@@ -61,15 +61,16 @@ A backup is useless without the keys that decrypt it and the secrets the restore
 | --- | --- |
 | `ORBIT_HUB_BACKUP_KEY` | Decrypts the backup. Without it, no backup can be restored. |
 | Read-only S3 recovery credentials | Read the backup objects. Create an access key that can only read `hub-backups/`, separate from the read-write key the Gateway uses. |
-| `APP_KEY` | Decrypts every secret stored in the database, such as database passwords and Instance `.env` values. The Gateway refuses to start without the key the database was written with. |
+| `APP_KEY` | Decrypts every secret stored in the database, such as database passwords and Instance `.env` values. Secrets in a restored database are readable only with the original `APP_KEY`. The Gateway checks only that `APP_KEY` is a valid key when it starts, so a wrong but valid key goes unnoticed: stored secrets fail to decrypt, and new secrets are written under the wrong key. |
 | `ORBIT_NATS_SEED` | Derives the Hub's NATS keys, which the broker's authorization names. A different seed gives the Hub keys the broker does not accept. |
 
 ## After a restore
 
 A restored Hub needs a few checks before it serves normal traffic. The [restore guide](/guides/restore-a-hub#check-the-restored-hub) walks through them:
 
-1. **Serving identity.** The Gateway refuses to start when its `ORBIT_SERVING_NODE` or `ORBIT_SERVING_ADDRESS` does not match the serving node in the database. `orbit-gateway hub-restore` rewrites the restored record only when you pass `--serving-node` and `--serving-address`.
-2. **`gateway.orbit`.** The [VPN hub](/concepts/vpn#private-dns-answers) answers `gateway.orbit` with the serving host's address. Check that it points at the new host.
-3. **NATS.** Check that nodes reconnect and report online.
-4. **Access changes.** Reapply [changes made after the backup](#changes-after-the-backup).
-5. **Backups.** Wait for `hub backup promoted` on the new host, so the next failure has a fresh backup to restore.
+1. **Serving identity.** The Gateway takes its serving node from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`. At start it refuses only when that address belongs to a different node in the database, or when that node exists with a different WireGuard address. A new node name with a new address is not refused: the Gateway adds the new node and leaves the old Hub's node at its old address with its grants. `orbit-gateway hub-restore` rewrites the restored record only when you pass `--serving-node` and `--serving-address`.
+2. **`APP_KEY`.** Confirm the Gateway runs with the original `APP_KEY`. It does not detect a wrong but valid key.
+3. **`gateway.orbit`.** The [VPN hub](/concepts/vpn#private-dns-answers) answers `gateway.orbit` with the serving host's address. Check that it points at the new host.
+4. **NATS.** Check that nodes reconnect and report online.
+5. **Access changes.** Reapply [changes made after the backup](#changes-after-the-backup).
+6. **Backups.** Wait for `hub backup promoted` on the new host, so the next failure has a fresh backup to restore.

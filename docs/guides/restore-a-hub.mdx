@@ -54,7 +54,14 @@ When the Hub host is lost, `orbit-gateway hub-restore` recreates the Hub's SQLit
   </Step>
 
   <Step title="Set the serving identity" titleSize="h2">
-    The database records which node serves the Gateway and at what WireGuard address. The Gateway refuses to start when its `ORBIT_SERVING_NODE` or `ORBIT_SERVING_ADDRESS` does not match that record. When the new host uses a different node name or address, `hub-restore` refuses to install the backup until you name the new identity:
+    The Gateway takes its serving node from `ORBIT_SERVING_NODE` and `ORBIT_SERVING_ADDRESS`. The database holds the old Hub's node with its WireGuard address and grants. When the Gateway starts, it refuses in only two cases:
+
+    - `ORBIT_SERVING_ADDRESS` belongs to a different node in the database.
+    - The node named by `ORBIT_SERVING_NODE` exists with a different WireGuard address.
+
+    A new node name with a new address is not refused. The Gateway adds the new node and starts, while the old Hub's node keeps its old address and its grants. A clean start therefore does not prove the identity is right.
+
+    When the new host uses a different node name or address, name the new identity. `hub-restore` refuses to install the backup without it:
 
     ```bash
     orbit-gateway hub-restore --generation latest --database /var/lib/orbit/orbit.db \
@@ -65,7 +72,7 @@ When the Hub host is lost, `orbit-gateway hub-restore` recreates the Hub's SQLit
   </Step>
 
   <Step title="Start the Gateway" titleSize="h2">
-    Give the Gateway its usual environment, with `ORBIT_DB` pointing at the restored file and the `APP_KEY`, `ORBIT_NATS_SEED` and `ORBIT_HUB_BACKUP_KEY` from escrow. Start the Gateway but keep normal access closed until you finish the checks below.
+    Give the Gateway its usual environment, with `ORBIT_DB` pointing at the restored file and the `APP_KEY`, `ORBIT_NATS_SEED` and `ORBIT_HUB_BACKUP_KEY` from escrow. Use the original `APP_KEY`: the Gateway checks only that the key is valid, so a different valid key starts normally but cannot read the restored secrets and writes new ones under the wrong key. Start the Gateway but keep normal access closed until you finish the checks below.
   </Step>
 </Steps>
 
@@ -73,8 +80,9 @@ When the Hub host is lost, `orbit-gateway hub-restore` recreates the Hub's SQLit
 
 Run these checks before you reopen normal access:
 
-1. **The Gateway starts.** A start that fails on `ORBIT_SERVING_ADDRESS` or the node's WireGuard address means the serving identity still does not match. Restore again with `--serving-node` and `--serving-address`.
-2. **`gateway.orbit` resolves to the new host.** From a WireGuard node, run `dig +short gateway.orbit` and expect the new serving address. The [VPN hub](/concepts/vpn#private-dns-answers) answers it from the serving host's record.
-3. **Nodes reconnect over NATS.** Nodes report `online` again within seconds of reaching the broker. Orders and receipts that only the old broker's JetStream store held do not come back. See [What a backup leaves out](/concepts/hub-backups#what-a-backup-leaves-out).
-4. **Access matches today.** Reapply every revocation, grant change and credential rotation made after the restored backup's time.
-5. **Backups run again.** Within a few minutes of start, the Gateway logs `hub backup promoted` with a new backup ID. Until it does, the new Hub has no backup of its own.
+1. **The Gateway starts with the right identity.** A start that fails on `ORBIT_SERVING_ADDRESS` or the node's WireGuard address means the serving identity does not match. Stop the Gateway, delete the restored database and its `-wal` and `-shm` files, and restore again with `--serving-node` and `--serving-address`. A start without that error is not proof on its own: check that the database holds no second Hub node, such as the old Hub's node still at its old address with its grants.
+2. **`APP_KEY` is the original key.** The Gateway does not detect a wrong but valid `APP_KEY`, so this check is yours. Compare the key in the Gateway's environment with the escrowed copy the old Hub used. If they differ, stop the Gateway before it writes more secrets under the wrong key.
+3. **`gateway.orbit` resolves to the new host.** From a WireGuard node, run `dig +short gateway.orbit` and expect the new serving address. The [VPN hub](/concepts/vpn#private-dns-answers) answers it from the serving host's record.
+4. **Nodes reconnect over NATS.** Nodes report `online` again within seconds of reaching the broker. Orders and receipts that only the old broker's JetStream store held do not come back. See [What a backup leaves out](/concepts/hub-backups#what-a-backup-leaves-out).
+5. **Access matches today.** Reapply every revocation, grant change and credential rotation made after the restored backup's time.
+6. **Backups run again.** Within a few minutes of start, the Gateway logs `hub backup promoted` with a new backup ID. Until it does, the new Hub has no backup of its own.
