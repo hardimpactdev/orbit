@@ -129,6 +129,9 @@ pub enum Step {
         expected: Identity,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inner_transfer: Option<InnerTransfer>,
+        /// Prefer this earlier seed on the source's inner ZFS stage, if present.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inner_base_snapshot: Option<String>,
     },
     Pull {
         part: Part,
@@ -184,6 +187,32 @@ impl Order {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn replica_offer_hint_is_optional_in_both_upgrade_directions() {
+        #[derive(Deserialize, Serialize)]
+        #[serde(tag = "step", rename_all = "snake_case")]
+        enum PreviousStep {
+            Offer {
+                part: Part,
+                recipient: String,
+                expected: Identity,
+                inner_transfer: Option<InnerTransfer>,
+            },
+        }
+
+        let old = json!({"step":"offer","part":"inner","recipient":"key",
+            "expected":{"container":"c","inner":"i"},"inner_transfer":"zfs_refresh"});
+        let decoded: Step = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(json!(decoded), old);
+
+        let mut extended = old.clone();
+        extended["inner_base_snapshot"] = json!(format!("seed-{}", "a".repeat(40)));
+        let decoded: Step = serde_json::from_value(extended.clone()).unwrap();
+        assert_eq!(json!(decoded), extended);
+        let previous: PreviousStep = serde_json::from_value(extended).unwrap();
+        assert_eq!(json!(previous), old);
+    }
 
     #[test]
     fn old_peers_ignore_requests_but_cannot_accept_a_refresh_or_stage_removal() {

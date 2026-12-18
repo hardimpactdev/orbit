@@ -974,6 +974,9 @@ async fn move_affects_linux_task_capacity(id: i64, destination: &str) -> Result<
 
 /// Records a transfer's move: the Instance, its Processes and its Routes now live on `node` in `container` at `address`,
 /// awake. A default's seed snapshot stays behind on the source, so it is no longer recorded.
+///
+/// Only the Processes on the Instance's current node move. A split production Instance's `worker_node` stays as it
+/// is, and with it its worker Processes and its Schedules (which run on `worker_node`): only the web half moves.
 pub async fn move_to(
     id: i64,
     node: &str,
@@ -984,6 +987,14 @@ pub async fn move_to(
     let now = ts(now);
     crate::db::transaction(async |_| {
         let capacity_changed = move_affects_linux_task_capacity(id, node).await?;
+        // Before the Instance's node changes: the Processes on its current (web) node move, a worker's stay.
+        let processes = sql("UPDATE processes SET node = ?2, updated_at = ?3
+             WHERE instance_id = ?1 AND node = (SELECT node FROM instances WHERE id = ?1) RETURNING id")?
+        .bind(id)
+        .bind(node)
+        .bind(&now)
+        .select()
+        .await?;
         sql("UPDATE instances SET node = ?2, container = ?3, address = ?4, power = 'awake', seed_snapshot = NULL,
              seed_commit = NULL, updated_at = ?5 WHERE id = ?1")?
         .bind(id)
@@ -997,12 +1008,6 @@ pub async fn move_to(
             crate::extensions::linux_task_capacity_changed().await?;
         }
         realtime::updated(Record::Instance(id)).await?;
-        let processes = sql("UPDATE processes SET node = ?2, updated_at = ?3 WHERE instance_id = ?1 RETURNING id")?
-            .bind(id)
-            .bind(node)
-            .bind(&now)
-            .select()
-            .await?;
         for p in &processes {
             realtime::updated(Record::Process(p.try_get(0)?)).await?;
         }
@@ -1666,6 +1671,99 @@ mod unit_tests {
             .await
             .eligible
         );
+    }
+
+    /// A split production Instance's transfer moves only its web half: the web Processes and Routes go to the
+    /// destination, while `worker_node`, the worker's Processes and its Schedules stay on the worker.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn move_to_keeps_a_split_instances_worker_processes_and_schedules() {
+        let now = Utc::now();
+        for (name, host) in [
+            ("n1", "10.44.0.5"),
+            ("n2", "10.44.0.6"),
+            ("w1", "10.44.0.7"),
+        ] {
+            db::insert_node(name, host, &[], now).await.unwrap();
+        }
+        let pid = project("split").await;
+        let i = insert(
+            &NewInstance {
+                worker_node: Some("w1".into()),
+                ..new(pid, "production", None)
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let process = |node: &str, name: &str| db::processes::NewProcess {
+            node: node.into(),
+            instance_id: Some(i.id),
+            project_process_id: None,
+            name: name.into(),
+            runtime: "systemd".into(),
+            spec: Map::new(),
+            desired_state: "running".into(),
+        };
+        let worker = db::processes::insert_process(&process("w1", "horizon"), now)
+            .await
+            .unwrap();
+        let web = db::processes::insert_process(&process("n1", "web-helper"), now)
+            .await
+            .unwrap();
+        sql("INSERT INTO schedules (id, instance_id, name, calendar, command, timeout_seconds, desired_timer_state,
+                 status, created_at, updated_at)
+             VALUES ('s1', ?1, 'nightly', 'daily', 'php artisan x', 60, 'enabled', 'active', ?2, ?2)")
+        .unwrap()
+        .bind(i.id)
+        .bind(ts(now))
+        .statement()
+        .await
+        .unwrap();
+        let route = db::routes::insert(
+            &db::routes::NewRoute {
+                domain: "split.test".into(),
+                publication: "public".into(),
+                node: "n1".into(),
+                instance_id: Some(i.id),
+                web_root: None,
+                upstream: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        move_to(i.id, "n2", "instance-1-abc", "10.253.1.9", now)
+            .await
+            .unwrap();
+
+        let moved = get(i.id).await.unwrap().unwrap();
+        assert_eq!(moved.node, "n2");
+        assert_eq!(moved.worker_node.as_deref(), Some("w1"));
+        assert_eq!(moved.effective_worker_node(), "w1");
+        assert_eq!(moved.container.as_deref(), Some("instance-1-abc"));
+        assert_eq!(moved.address.as_deref(), Some("10.253.1.9"));
+        let node_of = async |id| db::processes::get_process(id).await.unwrap().unwrap().node;
+        assert_eq!(node_of(worker.id).await, "w1");
+        assert_eq!(node_of(web.id).await, "n2");
+        let schedule_node = sql("SELECT node FROM schedules WHERE id = 's1'")
+            .unwrap()
+            .scalar::<Option<String>>()
+            .await
+            .unwrap()
+            .flatten();
+        assert_eq!(
+            schedule_node, None,
+            "the Schedule keeps following worker_node"
+        );
+        let route_node = sql("SELECT node FROM routes WHERE id = ?1")
+            .unwrap()
+            .bind(route)
+            .scalar::<String>()
+            .await
+            .unwrap();
+        assert_eq!(route_node.as_deref(), Some("n2"));
     }
 
     #[laravel::test(app = crate::testing::testing)]

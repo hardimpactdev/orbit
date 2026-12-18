@@ -307,3 +307,102 @@ fn an_invalid_apply_leaves_the_saved_file_and_the_served_zone_unchanged() {
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stop_for_handover_releases_the_port_and_keeps_the_saved_zone() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    let dns = Dns::new(Some(runtime.handle().clone()), &dir, 0);
+    let published = Published {
+        listen: "127.0.0.1".parse().unwrap(),
+        zone: zone(),
+    };
+    dns.apply(published.clone()).unwrap();
+    let port = dns.port().expect("listening");
+    let address = SocketAddr::new(published.listen, port);
+    probe(address, &published.zone, Duration::from_secs(5)).unwrap();
+    let saved = fs::read(&dns.file).unwrap();
+
+    dns.stop_for_handover().unwrap();
+    assert!(dns.is_handed_over());
+    assert!(!dns.is_listening());
+    assert_eq!(
+        fs::read(&dns.file).unwrap(),
+        saved,
+        "vpn/dns.json stays for orbit-dns"
+    );
+    // Both sockets are closed: another server binds UDP and TCP on the same port at once.
+    released(address).unwrap();
+    let (udp, tcp) = bind(address).unwrap();
+    drop((udp, tcp));
+    assert!(probe(address, &published.zone, Duration::from_millis(300)).is_err());
+
+    // While handed over a new zone is saved for the service and nothing binds.
+    let mut next = zone();
+    next.records
+        .insert("db.orbit".into(), "10.6.0.9".parse().unwrap());
+    let out = dns
+        .apply(Published {
+            listen: published.listen,
+            zone: next.clone(),
+        })
+        .unwrap();
+    assert_eq!(out["changed"], true);
+    assert!(!dns.is_listening());
+    assert_eq!(dns.saved_zone().unwrap().unwrap().zone, next);
+
+    // A rollback serves the saved zone in-process again.
+    dns.resume_after_handover().unwrap();
+    assert!(!dns.is_handed_over());
+    let port = dns.port().expect("listening again");
+    assert_eq!(
+        addresses(&ask(port, "db.orbit.", RecordType::A)),
+        vec![("10.6.0.9".to_string(), 30)]
+    );
+    probe(
+        SocketAddr::new(published.listen, port),
+        &next,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_handed_over_start_loads_nothing_onto_the_port() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    Dns::detached(&dir)
+        .apply(Published {
+            listen: "127.0.0.1".parse().unwrap(),
+            zone: zone(),
+        })
+        .unwrap();
+    let dns = Dns::start_with(runtime.handle().clone(), &dir, 0, true);
+    assert!(dns.is_handed_over());
+    assert!(!dns.is_listening());
+    assert!(dns.saved_zone().unwrap().is_some());
+    // Stopping a server that never listened is a no-op that still hands over.
+    dns.stop_for_handover().unwrap();
+    let served = Dns::start_with(runtime.handle().clone(), &dir, 0, false);
+    assert!(served.is_listening());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_probe_wants_an_authoritative_answer_on_udp_and_tcp() {
+    // A UDP-only responder that is not authoritative fails the probe.
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let echo = std::thread::spawn(move || {
+        let mut buffer = [0u8; 512];
+        let (read, from) = socket.recv_from(&mut buffer).unwrap();
+        let query = Message::from_vec(&buffer[..read]).unwrap();
+        let mut reply = Message::new(query.metadata.id, MessageType::Response, OpCode::Query);
+        reply.metadata.response_code = ResponseCode::ServFail;
+        socket.send_to(&reply.to_vec().unwrap(), from).unwrap();
+    });
+    let err = probe(address, &zone(), Duration::from_secs(2)).unwrap_err();
+    assert!(err.starts_with("dns.probe_udp"), "{err}");
+    echo.join().unwrap();
+}

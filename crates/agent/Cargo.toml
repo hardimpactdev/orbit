@@ -53,7 +53,9 @@ orbit-power = { path = "../power" }
 orbit-proxy = { path = "../proxy" }
 hmac.workspace = true
 tokio = { workspace = true, features = ["process", "fs"] }
-rustix = { version = "1", features = ["fs", "net"] }
+rustix = { version = "1", features = ["event", "fs", "net", "process"] }
+# The broker handoff's archive encryption (ChaCha20-Poly1305); the same ring rustls uses.
+ring = "0.17"
 regex.workspace = true
 # The agent's wake.sock.
 http-body-util = "0.1"

@@ -21,6 +21,7 @@ use serde_json::Value;
 mod catalog;
 mod credentials;
 mod exposure;
+mod filings;
 mod input;
 mod http_limits {
     include!("http-limits.rs");
@@ -39,6 +40,7 @@ mod view;
 mod worktrees;
 
 pub use credentials::ThreadCredentialRequest;
+pub use filings::{FilingError, OrbitProject, ThreadFiling, ThreadFilings};
 pub use peers::{LinkInfo, PeerCall, PeerFailure, PeerLimits, PeerSender, Peers};
 pub use ports::{
     AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort, ScheduledTaskRunOutcome,
@@ -115,6 +117,9 @@ pub struct McpConfig {
     /// `sourceControl.cloneRepository` (`SourceControlRepositoryService`), for
     /// `conn_project_clone`; without it the tool answers that the operation could not run.
     pub clone_repository: Option<MethodHost>,
+    /// The Orbit Hub's thread filings (`crate::filings`); without it `file_project` and
+    /// `unfile_project` answer that filings are unavailable, and reads omit `orbitProject`.
+    pub thread_filings: Option<Arc<dyn ThreadFilings>>,
 }
 
 /// Reads and patches the server settings (`ServerSettingsService`).

@@ -47,6 +47,7 @@ Some calls are built at runtime behind one guard. `boundaries` pins each guard w
 - the allowlist functions may call only the helpers in `allowlist_helpers`, which narrow id segments. They may name a method only inside a `(Method, Some([…]))` arm. A new helper such as `is_push_call(request)`, or a condition such as `request.method == Post && …`, fails;
 - the tasks panel's `bridge.ts` has one send (`/api/send`), and it sends `GET`;
 - orbit_link's `list()` pages with `GET`.
+- thread_filings builds its one path in `filings_url()` and sends `GET`, `PUT` and `DELETE` from it through one `call()`.
 
 ## Rows
 
@@ -88,6 +89,7 @@ Of the 99 rows, 70 give 74 call records and 29 make no call. Ten of those 29 tra
 - **Allowlist arms (18)** are permissions, not calls. Each one is a call that conn-orbit may send.
 - **Uses (55)** are the calls that code makes, all in shipped code. 3L removed the only use that just tests ran, conn-orbit's `GET /api/v1/conn/panels`.
 - **Supported uses (48)** reach 31 distinct served operationIds. Conn reaches 27 of them, the Desktop toolbar's `GET /api/v1/instances/resolve?domain=` (`instance-resolve`) among them. Orbit's own clients reach 4: the macOS app's `node-whoami` and `node-self-enroll`, and the agent's `gateway-status` and `node-show`. The agent's two go to a nested fleet's inner Gateway (`local`).
+- **Station thread filings (3H-5a):** `conn-server thread_filings` sends `GET`, `PUT` and `DELETE` under `/api/v1/conn/environments/{env}/thread-filings` (`conn-thread-filing-list`, `-put`, `-delete`), all served. With them Station's shipped calls reach 54 served ids, 50 of them Conn's.
 - **Retirement candidates (0):** 2D-3 removed managed mode and its five POSTs under `/api/v1/conn/managed`, and 2D-7 removed the thread title upload's POST `/api/v1/conn/environments/{env}/threads` (`conn-thread-record`).
 - **Deferred (2):** the iPhone's PUT `me/push-device` and DELETE `me/push-device/{device_id}`. The DELETE runs only from PushRegistration's sign-out path. No root disconnect UI calls it.
 - **Test-only (0):** 3L removed `GET /api/v1/conn/panels` (`OrbitProfileClient::list_panels`). Panels come from the profile settings `panels` section.

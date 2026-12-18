@@ -129,8 +129,22 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Serves a SHA-256 verified orbit-agent tarball to a registered WireGuard peer. Use the signed URL from the Tool order over HTTPS.",
+        "description": "Serves a SHA-256 verified orbit-agent tarball to a registered WireGuard peer. Use the signed URL from the Tool order over HTTPS. With binary=orbit-dns it serves the verified orbit-dns Linux binary to the one node holding the dns role that the grant names; node.converge hands that node the signed URL.",
         "parameters": [
+          {
+            "name": "binary",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "orbit-agent",
+                "orbit-dns"
+              ],
+              "default": "orbit-agent"
+            },
+            "description": "Build the grant was signed for. Agent URLs omit it; orbit-dns URLs carry it and name the node."
+          },
           {
             "name": "platform",
             "in": "query",
@@ -176,9 +190,15 @@
         ],
         "responses": {
           "200": {
-            "description": "The verified orbit-agent tarball.",
+            "description": "The verified orbit-agent tarball, or the verified orbit-dns binary.",
             "content": {
               "application/gzip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/octet-stream": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
@@ -3350,6 +3370,86 @@
           }
         },
         "x-orbit-http-only": false
+      }
+    },
+    "/api/v1/project-sync": {
+      "get": {
+        "operationId": "project-sync",
+        "summary": "Read the bulk Project, icon and filing sync snapshot",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Returns one consistent snapshot, read in a single SQLite transaction, of everything the caller reaches: the Conn environments whose serving node is the caller or a node it holds a direct grant to (Gateway authority alone does not reach them); the Projects the caller reaches (Gateway authority, being or holding a grant to the Project's own node or a node hosting one of its Instances) plus every Project filed in a listed environment, each with its shared `icon` and `icon_revision`; and every General-thread filing in a listed environment. Every filing names a Project in the same snapshot, so a thread in a listed environment without a filing is unfiled, a filing whose `project_id` changed was moved, and an explicit `null` icon was cleared. WireGuard peers and the in-process MCP caller pass the same filter; no caller-supplied profile or environment identity counts as access. A snapshot over its row cap (5,000 Projects or 50,000 filings) is refused whole with `422 project_sync.too_large`, never truncated. Reads only: no Operation, no node contact. The path sits outside `/projects/{project}`, so no Project slug collides with it.",
+        "responses": {
+          "200": {
+            "description": "The caller's snapshot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectSyncSnapshot"
+                    }
+                  }
+                },
+                "examples": {
+                  "filed": {
+                    "summary": "One environment, one filed thread",
+                    "value": {
+                      "data": {
+                        "environments": [
+                          "env-acme-dev"
+                        ],
+                        "projects": [
+                          {
+                            "id": 1,
+                            "slug": "acme",
+                            "name": "Acme",
+                            "icon": {
+                              "kind": "lucide",
+                              "name": "rocket",
+                              "color": "sky"
+                            },
+                            "icon_revision": 1
+                          }
+                        ],
+                        "filings": [
+                          {
+                            "environment_id": "env-acme-dev",
+                            "thread_id": "thread-1",
+                            "project_id": 1,
+                            "updated_at": "2026-01-01T00:00:00Z"
+                          }
+                        ],
+                        "limits": {
+                          "projects": 5000,
+                          "filings": 50000
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "description": "The snapshot exceeds its row cap (`project_sync.too_large`); `details.kind` is `projects` or `filings` and `details.limit` the cap. Nothing is returned rather than a partial snapshot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/api/v1/projects": {
@@ -19438,11 +19538,11 @@
     "/api/v1/instances/{instance}/transfer": {
       "post": {
         "operationId": "instance-transfer",
-        "summary": "Move a development Instance to another app-dev node",
+        "summary": "Move an Instance to another node",
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.transfer` Operation: export on the source, import on the destination, wait until it serves, move the Routes, then delete the source container. A failure before the move finished restores the Instance on the source.",
+        "description": "Starts an `instance.transfer` Operation. A development Instance moves its container to another app-dev node. A production Instance moves its live release to another app-prod node: a single-node one with its Processes and Schedules, a split one (with a `worker_node`) only its web release, while its worker release, worker Processes and Schedules stay on `worker_node`. The source exports, the destination imports and serves, the Routes move, then the source is deleted. A failure before the move finished restores the Instance on the source.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -19464,7 +19564,7 @@
                 "properties": {
                   "node": {
                     "type": "string",
-                    "description": "The destination node's name: an online node with an active app-dev role, not the Instance's own."
+                    "description": "The destination node's name: an online node with an active app-dev role for a development Instance or an active app-prod role for a production Instance, not the Instance's own and, for a split production Instance, not its `worker_node`."
                   }
                 }
               }
@@ -19489,7 +19589,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), the destination is not opted in to host Linux task Instances for a restricted task copy (`instance.no_eligible_task_node`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), an attached database server is transferring (`database.server_busy`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`), a production Instance's source, destination or worker node has no active app-prod role (`instance.host_unavailable`) or a node is offline (`instance.node_inactive`), a node is being removed (`node.removing`), the destination hosts a production Instance of the same Project (`instance.production_exists`), the destination is a split production Instance's `worker_node` (`instance.transfer_split_unsupported`), the destination and the retained worker node have no LAN or WireGuard route to each other (`deployment.peer_unreachable`), the destination is not opted in to host Linux task Instances for a restricted task copy (`instance.no_eligible_task_node`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), an attached database server is transferring (`database.server_busy`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -27213,6 +27313,7 @@
           "database",
           "websocket",
           "vpn",
+          "dns",
           "ingress",
           "nats"
         ],
@@ -32691,7 +32792,7 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "What keeps the port open: `ssh`, `wireguard`, `nats`, `wireguard-hub`, `private-dns`, `http`, `https`, or `database-server`."
+            "description": "What keeps the port open: `ssh`, `wireguard`, `nats`, `wireguard-hub` (`vpn`), `private-dns` (`dns`), `http`, `https`, or `database-server`."
           },
           "role": {
             "type": [
@@ -35528,6 +35629,129 @@
             }
           }
         ]
+      },
+      "ProjectSyncSnapshot": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "environments",
+          "projects",
+          "filings",
+          "limits"
+        ],
+        "description": "One consistent sync snapshot of what the caller reaches.",
+        "properties": {
+          "environments": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Every Conn environment whose filings the snapshot holds in full, ordered. A thread in one of them without a filing is unfiled; an environment not listed says nothing about its threads."
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectSyncProject"
+            },
+            "description": "Projects ordered by id."
+          },
+          "filings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectSyncFiling"
+            },
+            "description": "Filings ordered by environment, then thread id."
+          },
+          "limits": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "projects",
+              "filings"
+            ],
+            "description": "The row caps the snapshot was read under.",
+            "properties": {
+              "projects": {
+                "type": "integer",
+                "const": 5000
+              },
+              "filings": {
+                "type": "integer",
+                "const": 50000
+              }
+            }
+          }
+        }
+      },
+      "ProjectSyncProject": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "slug",
+          "name",
+          "icon",
+          "icon_revision"
+        ],
+        "description": "A Project's identity and shared icon in a sync snapshot.",
+        "properties": {
+          "id": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "slug": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "icon": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectIcon"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The shared icon, or `null` when the Project has none or it was cleared."
+          },
+          "icon_revision": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "description": "How many icon changes the Project has accepted, clears included; an icon write names it as `expected_icon_revision`."
+          }
+        }
+      },
+      "ProjectSyncFiling": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "environment_id",
+          "thread_id",
+          "project_id",
+          "updated_at"
+        ],
+        "description": "A General-thread filing in a sync snapshot: the thread is filed under `project_id` in `environment_id`.",
+        "properties": {
+          "environment_id": {
+            "type": "string"
+          },
+          "thread_id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "A Project listed in the same snapshot."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the thread was last filed or moved."
+          }
+        }
       },
       "ConnThreadFiling": {
         "type": "object",

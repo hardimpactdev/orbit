@@ -370,8 +370,36 @@ impl Store {
     }
 
     fn finish(&self, ctx: &Context, p: &Plan, operation: &str) -> Result<(), ActionError> {
-        let result = self.local.finish_migration(operation, deadline(60));
+        self.finish_within(ctx, p, operation, Duration::from_secs(60))
+    }
+
+    fn finish_within(
+        &self,
+        ctx: &Context,
+        p: &Plan,
+        operation: &str,
+        wait: Duration,
+    ) -> Result<(), ActionError> {
+        let (result, receipt) = match relay::settled(p.generation, operation, wait)? {
+            // Never read a 404 here as success: the outcome is unknown.
+            relay::Source::Unwatched => (
+                self.local
+                    .finish_migration(operation, Instant::now() + wait),
+                None,
+            ),
+            relay::Source::Running => (
+                Err(orbit_incus::Failure {
+                    code: "incus.operation_timeout",
+                    detail: "snapshot migration failed (timeout)".into(),
+                }),
+                None,
+            ),
+            relay::Source::Finished(result, receipt) => (result, Some(receipt)),
+        };
         let relay_was_active = relay::close(&ctx.roles, p.generation, Some(operation))?;
+        if let Some(receipt) = receipt {
+            receipt.consume();
+        }
         result.map_err(|e| {
             tracing::warn!(
                 code = e.code,
@@ -856,7 +884,7 @@ fn offer(
     part: Part,
     expected: &Identity,
     recipient: &str,
-    requested: Option<InnerTransfer>,
+    refresh: Option<(InnerTransfer, Option<&str>)>,
 ) -> Result<Value, ActionError> {
     let peer = p.destination_ip.ok_or_else(lan_error)?;
     route(peer, Some(p.source_ip))?;
@@ -868,10 +896,13 @@ fn offer(
         }
         Part::Inner if p.nested.is_some() => {
             let stage = Stage::new(store, p, Side::Source)?;
-            if requested == Some(InnerTransfer::ZfsRefresh)
-                && stage.source(expected.inner.as_deref().ok_or_else(invalid)?)?
+            if let Some((InnerTransfer::ZfsRefresh, base_snapshot)) = refresh
+                && stage.source(
+                    expected.inner.as_deref().ok_or_else(invalid)?,
+                    base_snapshot,
+                )?
             {
-                inner_transfer = requested;
+                inner_transfer = Some(InnerTransfer::ZfsRefresh);
                 stage.name
             } else {
                 let name = replica::volume(p.generation);
@@ -921,6 +952,14 @@ fn offer(
         Some(&ctx.roles),
         &ctx.running,
     )?;
+    let (local, watched, until) = (
+        store.local.clone(),
+        operation.clone(),
+        Instant::now() + relay::TRANSFER,
+    );
+    relay::watch(p.generation, &operation, move || {
+        local.finish_migration(&watched, until)
+    });
     let ticket = Ticket {
         inner_transfer,
         port,
@@ -1017,7 +1056,11 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
             recipient,
             expected,
             inner_transfer,
-        } => return offer(ctx, &store, &p, part, &expected, &recipient, inner_transfer),
+            inner_base_snapshot,
+        } => {
+            let refresh = inner_transfer.map(|mode| (mode, inner_base_snapshot.as_deref()));
+            return offer(ctx, &store, &p, part, &expected, &recipient, refresh);
+        }
         Step::PullInnerRefresh { offer } => {
             let offer = offer.ok_or_else(invalid)?;
             let ticket = Ticket::open_refresh(ctx, &offer)?;

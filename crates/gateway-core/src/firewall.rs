@@ -333,10 +333,14 @@ pub fn protected(
                     }
                 }
             }
-            "vpn" => out.extend([
-                entry("wireguard-hub", Some(role), gateway.wireguard.get(), "udp"),
-                entry("private-dns", Some(role), 53, "any"),
-            ]),
+            "vpn" => out.push(entry(
+                "wireguard-hub",
+                Some(role),
+                gateway.wireguard.get(),
+                "udp",
+            )),
+            // `orbit-dns` answers on port 53 over UDP and TCP, for WireGuard peers only.
+            "dns" => out.push(entry("private-dns", Some(role), 53, "any")),
             "ingress" => {
                 for (name, port) in [
                     ("http", DEFAULT_CADDY_HTTP_PORT),
@@ -626,6 +630,76 @@ mod tests {
             .configure_order(action::FIREWALL_DENY, &mut params)
             .unwrap();
         assert_eq!(params, json!({"rule": {}}));
+    }
+
+    #[test]
+    fn private_dns_belongs_to_the_dns_role_and_wireguard_to_vpn() {
+        let roles = |names: &[&str]| -> Vec<(&'static str, Option<String>, String, &'static str)> {
+            let roles: Vec<String> = names.iter().map(|&r| r.to_owned()).collect();
+            protected(&roles, GatewayPorts::default(), NodePorts::default(), &[])
+                .into_iter()
+                .filter(|e| e.role.is_some())
+                .map(|e| (e.name, e.role, e.port, e.protocol))
+                .collect()
+        };
+        let hub = || {
+            (
+                "wireguard-hub",
+                Some("vpn".to_owned()),
+                GatewayPorts::default().wireguard.to_string(),
+                "udp",
+            )
+        };
+        let dns = || {
+            (
+                "private-dns",
+                Some("dns".to_owned()),
+                "53".to_owned(),
+                "any",
+            )
+        };
+        assert_eq!(roles(&["vpn"]), [hub()]);
+        assert_eq!(roles(&["dns"]), [dns()]);
+        assert_eq!(roles(&["vpn", "dns"]), [hub(), dns()]);
+        // A deny on 53 is refused only where `dns` runs.
+        for (names, guarded) in [
+            (&["vpn"][..], false),
+            (&["dns"][..], true),
+            (&["vpn", "dns"][..], true),
+        ] {
+            let roles: Vec<String> = names.iter().map(|&r| r.to_owned()).collect();
+            let p = protected(&roles, GatewayPorts::default(), NodePorts::default(), &[]);
+            assert_eq!(
+                guard(&p, "53").map(|e| e.name),
+                guarded.then_some("private-dns"),
+                "{names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn port_53_is_never_a_node_wide_or_other_role_port() {
+        let all: Vec<String> = orbit_proto::ROLES.iter().map(|&r| r.to_owned()).collect();
+        let p = protected(
+            &all,
+            GatewayPorts::default(),
+            NodePorts::default(),
+            &[15432],
+        );
+        let on_53: Vec<_> = p
+            .iter()
+            .filter(|e| overlaps(&e.port, "53"))
+            .map(|e| (e.name, e.role.as_deref()))
+            .collect();
+        assert_eq!(on_53, [("private-dns", Some("dns"))]);
+        let without_dns: Vec<String> = all.into_iter().filter(|r| r != "dns").collect();
+        let p = protected(
+            &without_dns,
+            GatewayPorts::default(),
+            NodePorts::default(),
+            &[15432],
+        );
+        assert_eq!(guard(&p, "53"), None);
     }
 
     #[test]

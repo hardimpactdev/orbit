@@ -20,7 +20,7 @@ use orbit_proto::firewall::{FirewallState, TransportPorts};
 use orbit_proto::{
     Heartbeat, InstallOutcome, ROLES,
     state::{
-        DesiredTool, DnsObservation, KernelObservation, NodeState, STATE_FRESH_SECS,
+        DesiredTool, DnsObservation, KernelObservation, KnownRoles, NodeState, STATE_FRESH_SECS,
         TimeObservation,
     },
 };
@@ -52,6 +52,8 @@ pub struct NodeStates {
     reports: Arc<RwLock<HashMap<String, Received>>>,
     /// The last report from the node state bucket alone: a converge receipt never replaces it.
     reported: Arc<RwLock<HashMap<String, Received>>>,
+    /// The roles each node's agent said it accepts in its last report ([`KnownRoles`]).
+    known_roles: Arc<RwLock<HashMap<String, KnownRoles>>>,
     transport_ports: Option<TransportPorts>,
 }
 
@@ -112,7 +114,29 @@ impl NodeStates {
         }
     }
 
+    /// Keeps the roles `node`'s agent said it accepts in its last report, read beside its [`NodeState`].
+    pub fn record_known_roles(&self, node: &str, known: KnownRoles) {
+        self.known_roles
+            .write()
+            .expect("node state write lock is not poisoned")
+            .insert(node.to_owned(), known);
+    }
+
+    /// The roles `node`'s agent last said it accepts; none when it never said.
+    pub fn known_roles(&self, node: &str) -> KnownRoles {
+        self.known_roles
+            .read()
+            .expect("node state read lock is not poisoned")
+            .get(node)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn forget(&self, node: &str) {
+        self.known_roles
+            .write()
+            .expect("node state write lock is not poisoned")
+            .remove(node);
         self.reports
             .write()
             .expect("node state write lock is not poisoned")
@@ -334,6 +358,8 @@ pub struct Desired {
     pub fleet_root_ca: Option<String>,
     /// Gateway transport configuration, when planning a converge.
     pub transport_ports: Option<TransportPorts>,
+    /// The roles the node's agent said it accepts ([`NodeStates::known_roles`]).
+    pub agent_roles: KnownRoles,
 }
 
 impl Default for Desired {
@@ -347,6 +373,7 @@ impl Default for Desired {
             station: None,
             fleet_root_ca: None,
             transport_ports: None,
+            agent_roles: KnownRoles::default(),
         }
     }
 }
@@ -450,6 +477,7 @@ pub fn desired(node: &db::Node, tools: &[db::tools::Tool], fleet_root_ca: Option
         station: None,
         fleet_root_ca: fleet_root_ca.map(str::to_owned),
         transport_ports: None,
+        agent_roles: KnownRoles::default(),
     }
 }
 
@@ -681,7 +709,16 @@ pub struct Plan {
     /// Owned Tools already at an accepted version, to settle from the observation.
     #[serde(default)]
     pub met_tools: Vec<MetTool>,
+    /// Assigned roles held back because the node's agent has not said it accepts them ([`AGENT_ANNOUNCED_ROLES`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held: Vec<String>,
 }
+
+/// Roles an agent built before them refuses (`unknown role`), failing the whole `node.converge` and with it the
+/// Tool update that would bring a newer agent. The Gateway sends such a role only to an agent whose report lists it
+/// in `known_roles` (every agent built with `dns` in [`orbit_proto::ROLES`] does), or that already reports it
+/// installed.
+pub const AGENT_ANNOUNCED_ROLES: &[&str] = &["dns"];
 
 /// A Tool to load and send in the node's converge order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -724,6 +761,7 @@ pub fn plan(
         .filter(|(expected, actual)| full || expected != actual)
         .and(desired.fleet_root_ca.as_ref())
         .cloned();
+    let reported = observed;
     let observed = observed.filter(|_| !full);
     let heartbeat = heartbeat.filter(|_| !full);
     let firewall = desired.transport_ports.is_some_and(|ports| {
@@ -745,6 +783,13 @@ pub fn plan(
         .iter()
         .filter(|r| desired.roles.iter().any(|d| d == *r))
     {
+        if AGENT_ANNOUNCED_ROLES.contains(role)
+            && !desired.agent_roles.knows(role)
+            && !reported.is_some_and(|state| state.roles.contains_key(*role))
+        {
+            out.held.push((*role).to_string());
+            continue;
+        }
         let in_sync = observed
             .filter(|s| desired.role_matches(role, s))
             .and_then(|s| s.roles.get(*role))
@@ -847,6 +892,54 @@ mod tests {
             tools: vec![tool("jq", Some("1.7")), tool("ripgrep", None)],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn dns_waits_until_the_agent_says_it_knows_the_role() {
+        let desired = Desired {
+            roles: vec!["vpn".into(), "dns".into()],
+            ..Default::default()
+        };
+        // An agent from before `dns` announces no `known_roles` and reports only `vpn`: `dns` is held back, `vpn`
+        // work still goes out.
+        let mut state = observed();
+        state.roles = BTreeMap::from([("vpn".into(), role(false))]);
+        for full in [false, true] {
+            let p = plan(&desired, Some(&state), None, full);
+            assert_eq!(p.roles, ["vpn"], "full={full}");
+            assert_eq!(p.held, ["dns"], "full={full}");
+        }
+        // Without a report nothing proves the agent knows `dns`.
+        let p = plan(&desired, None, None, false);
+        assert_eq!(p.roles, ["vpn"]);
+        assert_eq!(p.held, ["dns"]);
+        // An agent that says it knows `dns` gets it though only `vpn` is installed: the adopted hub.
+        let knowing = Desired {
+            agent_roles: KnownRoles {
+                known_roles: Some(vec!["vpn".into(), "dns".into()]),
+            },
+            ..desired.clone()
+        };
+        for full in [false, true] {
+            let p = plan(&knowing, Some(&state), None, full);
+            assert_eq!(p.roles, ["vpn", "dns"], "full={full}");
+            assert!(p.held.is_empty(), "full={full}");
+        }
+        // An agent that reports `dns` installed gets it like any role, also on a full converge.
+        state.roles.insert("dns".into(), role(false));
+        assert_eq!(
+            plan(&desired, Some(&state), None, false).roles,
+            ["vpn", "dns"]
+        );
+        assert_eq!(
+            plan(&desired, Some(&state), None, true).roles,
+            ["vpn", "dns"]
+        );
+        state.roles.insert("dns".into(), role(true));
+        let p = plan(&desired, Some(&state), None, false);
+        assert_eq!(p.roles, ["vpn"]);
+        assert!(p.held.is_empty());
+        assert!(p.unchanged.contains(&"role:dns".to_owned()));
     }
 
     #[test]

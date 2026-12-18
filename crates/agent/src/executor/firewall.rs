@@ -1490,4 +1490,25 @@ Port invalid
             ]
         );
     }
+
+    #[test]
+    fn the_dns_role_never_opens_port_53_to_wan() {
+        // Private DNS answers only on the WireGuard interface, which the floor admits whole: `dns` alone, `vpn` alone
+        // and both together add no WAN role port, and `vpn` keeps WireGuard on its transport port.
+        for held in [&["dns"][..], &["vpn"], &["vpn", "dns"]] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = roles::tests::settings("orbit");
+            s.state = dir.path().to_string_lossy().into_owned();
+            let marks = s.role_marks();
+            fs::create_dir_all(&marks).unwrap();
+            for r in held {
+                fs::write(format!("{marks}/{r}"), "digest").unwrap();
+            }
+            let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports());
+            assert_eq!(policy.role_ports, Vec::new(), "{held:?}");
+            assert!(!policy.role_ports.iter().any(|p| p.port == 53), "{held:?}");
+            assert_eq!(policy.wireguard_interface.as_deref(), Some("orbit"));
+            assert_eq!(policy.wireguard_ports, vec![51821]);
+        }
+    }
 }

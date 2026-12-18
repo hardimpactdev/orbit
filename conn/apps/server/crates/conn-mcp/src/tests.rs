@@ -17,8 +17,8 @@ use crate::{
 
 const ROOT: &str = "/tmp/conn-mcp-test-project";
 
-struct Fixture {
-    service: Arc<McpService>,
+pub(crate) struct Fixture {
+    pub(crate) service: Arc<McpService>,
     dir: PathBuf,
     /// Set by [`reopen`]: the next fixture opens the same folder.
     keep_dir: bool,
@@ -28,6 +28,8 @@ struct Fixture {
     annotations: Option<feature_ports::FakeAnnotationsPort>,
     /// The engine itself, for test-only seeding of stored rows.
     sqlite: Arc<SqliteEngine>,
+    /// The Hub's thread filings this service writes and reads.
+    pub(crate) filings: crate::filings::fake::FakeFilings,
 }
 
 impl Drop for Fixture {
@@ -38,7 +40,7 @@ impl Drop for Fixture {
     }
 }
 
-fn fixture(name: &str) -> Fixture {
+pub(crate) fn fixture(name: &str) -> Fixture {
     fixture_with_host(name, None)
 }
 
@@ -142,6 +144,7 @@ fn build_fixture(
     let panels = feature_ports::FakePanelsPort::default();
     let test_logins = feature_ports::FakeTestLoginsPort::default();
     let secrets = feature_ports::FakeSecretsPort::new(&dir, engine.clone());
+    let filings = crate::filings::fake::FakeFilings::with_projects(&[(84, "nick"), (85, "mini")]);
     let service = McpService::new(McpConfig {
         listen_address: "0.0.0.0:4711".parse().unwrap(),
         refresh_provider,
@@ -159,6 +162,7 @@ fn build_fixture(
         settings: None,
         pull_requests: None,
         clone_repository: None,
+        thread_filings: Some(Arc::new(filings.clone())),
         features: crate::Features {
             preview: Some(conn_preview::tabs::Preview::new(dir.clone())),
             panels: Some(Arc::new(panels.clone())),
@@ -183,6 +187,7 @@ fn build_fixture(
         test_logins: Some(test_logins),
         annotations: None,
         sqlite: engine,
+        filings,
     }
 }
 
@@ -346,7 +351,7 @@ async fn reopen(f: Fixture, provider: FakeProvider) -> Fixture {
     )
 }
 
-fn client(write: bool) -> Caller {
+pub(crate) fn client(write: bool) -> Caller {
     Caller::Client(ClientCaller {
         session_id: if write { "swamp" } else { "reader" }.into(),
         max_runtime_mode: write.then_some("full-access"),
@@ -359,7 +364,7 @@ fn project_id() -> String {
 }
 
 /// One MCP client: a session, and a helper per request.
-struct Client<'a> {
+pub(crate) struct Client<'a> {
     service: &'a Arc<McpService>,
     caller: Caller,
     session: Option<String>,
@@ -380,7 +385,7 @@ const POST: [(&str, &str); 2] = [
 ];
 
 impl<'a> Client<'a> {
-    async fn open(service: &'a Arc<McpService>, caller: Caller) -> Self {
+    pub(crate) async fn open(service: &'a Arc<McpService>, caller: Caller) -> Self {
         let mut client = Self {
             service,
             caller,
@@ -444,7 +449,7 @@ impl<'a> Client<'a> {
     }
 
     /// A successful call's structured result, checked against the tool's output schema.
-    async fn ok(&mut self, tool: &str, args: Value) -> Value {
+    pub(crate) async fn ok(&mut self, tool: &str, args: Value) -> Value {
         let reply = self
             .request("tools/call", json!({"name": tool, "arguments": args}))
             .await;
@@ -462,7 +467,7 @@ impl<'a> Client<'a> {
     }
 
     /// A refused call's failure code and message.
-    async fn failure(&mut self, tool: &str, args: Value) -> (String, String) {
+    pub(crate) async fn failure(&mut self, tool: &str, args: Value) -> (String, String) {
         let reply = self
             .request("tools/call", json!({"name": tool, "arguments": args}))
             .await;
@@ -1217,7 +1222,7 @@ async fn object_model_options_survive_launch_configure_and_the_next_turn() {
 }
 
 /// Launches a thread from Swamp in the given modes with a first message; returns its id.
-async fn launch_as_swamp(
+pub(crate) async fn launch_as_swamp(
     swamp: &mut Client<'_>,
     title: &str,
     message: &str,
@@ -1237,7 +1242,7 @@ async fn launch_as_swamp(
     launched["threadId"].as_str().unwrap().to_owned()
 }
 
-fn agent_of(f: &Fixture, thread_id: &str) -> Caller {
+pub(crate) fn agent_of(f: &Fixture, thread_id: &str) -> Caller {
     agent_with_preview(f, thread_id, true)
 }
 
@@ -1700,7 +1705,7 @@ async fn background_wait_on_a_provider_without_a_roster() {
     );
 }
 
-async fn thread_field(f: &Fixture, thread_id: &str, field: &str) -> Value {
+pub(crate) async fn thread_field(f: &Fixture, thread_id: &str, field: &str) -> Value {
     f.service
         .config
         .engine
@@ -1859,11 +1864,16 @@ async fn organize_writes_as_the_typescript_server() {
         json!({"id":85,"slug":"mini"}),
         json!({"id":84,"slug":"nick"}),
     ] {
-        own.ok(
-            "conn_thread_organize",
-            json!({"action":"file_project","orbitProject":project}),
-        )
-        .await;
+        let filed = own
+            .ok(
+                "conn_thread_organize",
+                json!({"action":"file_project","orbitProject":project}),
+            )
+            .await;
+        assert_eq!(
+            filed,
+            json!({"filing": {"threadId": narrow, "orbitProject": project}})
+        );
         let read = own.ok("conn_thread_read", json!({"threadId":narrow})).await;
         assert_eq!(read["thread"]["orbitProject"], project);
         assert_eq!(read["thread"]["projectId"], physical);
@@ -1878,6 +1888,8 @@ async fn organize_writes_as_the_typescript_server() {
             .find(|t| t["threadId"] == narrow)
             .unwrap();
         assert_eq!(row["orbitProject"], project);
+        // The filing is the Hub's: the thread's local metadata never holds it.
+        assert!(thread_field(&f, &narrow, "orbitProject").await.is_null());
     }
     for invalid in [
         json!({}),
@@ -1893,9 +1905,13 @@ async fn organize_writes_as_the_typescript_server() {
     }
     own.failure("conn_thread_organize", json!({"action":"file_project"}))
         .await;
-    assert_eq!(thread_field(&f, &narrow, "orbitProject").await["id"], 84);
-    own.ok("conn_thread_organize", json!({"action":"unfile_project"}))
+    let unfiled = own
+        .ok("conn_thread_organize", json!({"action":"unfile_project"}))
         .await;
+    assert_eq!(
+        unfiled,
+        json!({"filing": {"threadId": narrow, "orbitProject": null}})
+    );
     assert!(
         own.ok("conn_thread_read", json!({"threadId":narrow})).await["thread"]
             .get("orbitProject")
@@ -2293,6 +2309,7 @@ async fn fixture_with_tasks(name: &str) -> Fixture {
         settings: None,
         pull_requests: None,
         clone_repository: None,
+        thread_filings: config.thread_filings.clone(),
         engine,
         environment_id: config.environment_id.clone(),
         label: config.label.clone(),
@@ -2311,6 +2328,7 @@ async fn fixture_with_tasks(name: &str) -> Fixture {
     let secrets = base.secrets.clone();
     let test_logins = base.test_logins.clone();
     let sqlite = base.sqlite.clone();
+    let filings = base.filings.clone();
     std::mem::forget(base);
     Fixture {
         service,
@@ -2321,6 +2339,7 @@ async fn fixture_with_tasks(name: &str) -> Fixture {
         test_logins,
         annotations: Some(annotations),
         sqlite,
+        filings,
     }
 }
 
@@ -7046,6 +7065,7 @@ async fn thread_send_refuses_an_archive_between_its_read_and_dispatch() {
         settings: None,
         pull_requests: None,
         clone_repository: None,
+        thread_filings: None,
         engine: Arc::new(ArchiveBeforeDispatch {
             inner: config.engine.clone(),
             thread: thread.clone(),
