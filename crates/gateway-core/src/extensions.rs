@@ -1,7 +1,9 @@
 //! Typed calls to extensions registered by the Gateway binary.
 
 use orbit_extension::{DatabaseCredentialTarget, Registry};
+use std::future::Future;
 use std::sync::{LazyLock, OnceLock};
+use tokio::sync::watch;
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
 static EMPTY: LazyLock<Registry> = LazyLock::new(Registry::new);
@@ -96,8 +98,48 @@ pub async fn node_converged(node: &str) {
 }
 
 /// Copy-admission signals spawned and not yet handled by every enabled extension.
-static ADMISSION_SIGNALS: LazyLock<tokio::sync::watch::Sender<usize>> =
-    LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+static ADMISSION_SIGNALS: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// One signal counted in a pending-signal channel. Dropping it uncounts the signal exactly once, so a signal whose task
+/// panics, or whose runtime shuts down before the task is polled or finishes, cannot keep the count above zero.
+struct PendingSignal(&'static watch::Sender<usize>);
+
+impl PendingSignal {
+    fn start(signals: &'static watch::Sender<usize>) -> Self {
+        signals.send_modify(|pending| *pending += 1);
+        Self(signals)
+    }
+}
+
+impl Drop for PendingSignal {
+    fn drop(&mut self) {
+        self.0.send_modify(|pending| *pending -= 1);
+    }
+}
+
+/// Counts `signal` in `signals` from now until the returned future finishes or is dropped.
+fn counted(
+    signals: &'static watch::Sender<usize>,
+    signal: impl Future<Output = ()>,
+) -> impl Future<Output = ()> {
+    let pending = PendingSignal::start(signals);
+    async move {
+        let _pending = pending;
+        signal.await;
+    }
+}
+
+/// Spawns `signal`, counted with the copy-admission signals until it ends.
+fn spawn_admission_signal(signal: impl Future<Output = ()> + Send + 'static) {
+    laravel::task::spawn(counted(&ADMISSION_SIGNALS, signal));
+}
+
+/// Waits until `signals` counts nothing pending.
+async fn signals_settled(signals: &watch::Sender<usize>) {
+    // `wait_for` checks the current count before it waits, so a decrement cannot be missed. The sender lives in a
+    // static, so the channel never closes.
+    let _ = signals.subscribe().wait_for(|pending| *pending == 0).await;
+}
 
 /// Sends the typed copy-admission signal for Instance `instance` once the caller's transaction commits (now, outside
 /// one). Call it wherever a change to a Project's default may reopen copy admission: its create or deploy ended, its
@@ -113,8 +155,7 @@ pub async fn copy_admission_may_reopen(instance: i64) -> crate::db::Result<()> {
 
 /// Spawns the copy-admission signal for Instance `instance` now. Use it only where the change has already committed.
 pub fn spawn_copy_admission_signal(instance: i64) {
-    ADMISSION_SIGNALS.send_modify(|pending| *pending += 1);
-    laravel::task::spawn(async move {
+    spawn_admission_signal(async move {
         match crate::db::instances::get(instance).await {
             Ok(Some(i)) if i.is_default() => copy_admission_may_have_reopened(i.project_id).await,
             Ok(_) => {}
@@ -123,16 +164,13 @@ pub fn spawn_copy_admission_signal(instance: i64) {
                 "could not read an Instance for its copy-admission signal"
             ),
         }
-        ADMISSION_SIGNALS.send_modify(|pending| *pending -= 1);
     });
 }
 
 /// Waits until every copy-admission signal sent so far has been handled by every enabled extension, including the
 /// work an extension awaits in its hook.
 pub async fn copy_admission_signals_settled() {
-    let mut pending = ADMISSION_SIGNALS.subscribe();
-    // The sender lives in a static, so the channel never closes.
-    let _ = pending.wait_for(|pending| *pending == 0).await;
+    signals_settled(&ADMISSION_SIGNALS).await;
 }
 
 /// Tells enabled extensions that copy admission for `project`'s default may have reopened. A hook failure is logged
@@ -165,11 +203,7 @@ async fn copy_admission_may_have_reopened(project: i64) {
 pub async fn vm_capacity_raised(node: &str) -> crate::db::Result<()> {
     let node = node.to_owned();
     laravel::db::after_commit(move || async move {
-        ADMISSION_SIGNALS.send_modify(|pending| *pending += 1);
-        laravel::task::spawn(async move {
-            tell_vm_capacity_raised(&node).await;
-            ADMISSION_SIGNALS.send_modify(|pending| *pending -= 1);
-        });
+        spawn_admission_signal(async move { tell_vm_capacity_raised(&node).await });
         Ok(())
     })
     .await
@@ -232,21 +266,13 @@ pub async fn linux_task_capacity_changed() -> crate::db::Result<()> {
 /// Spawns the Linux task-capacity signal now. Use only where the change has already committed or has no SQLite
 /// transaction (such as presence coming online).
 pub fn spawn_linux_task_capacity_signal() {
-    ADMISSION_SIGNALS.send_modify(|pending| *pending += 1);
-    laravel::task::spawn(async move {
-        tell_linux_task_capacity_changed().await;
-        ADMISSION_SIGNALS.send_modify(|pending| *pending -= 1);
-    });
+    spawn_admission_signal(tell_linux_task_capacity_changed());
 }
 
 /// Spawns the signal that `node`'s agent is back ([`orbit_extension::Extension::node_agent_returned`]). Counted with
 /// the copy-admission signals, so a test that settles those settles this one too.
 pub fn spawn_node_agent_returned(node: String) {
-    ADMISSION_SIGNALS.send_modify(|pending| *pending += 1);
-    laravel::task::spawn(async move {
-        tell_node_agent_returned(&node).await;
-        ADMISSION_SIGNALS.send_modify(|pending| *pending -= 1);
-    });
+    spawn_admission_signal(async move { tell_node_agent_returned(&node).await });
 }
 
 async fn tell_node_agent_returned(node: &str) {
@@ -313,4 +339,85 @@ pub fn disabled(slug: &str) -> crate::api::ApiError {
         "extension.disabled",
         format!("The {slug} extension is disabled."),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PendingSignal, counted, signals_settled};
+    use std::time::Duration;
+    use tokio::sync::watch;
+
+    /// Each test owns its channel, so signals spawned by parallel tests cannot change its count.
+    fn signals() -> &'static watch::Sender<usize> {
+        Box::leak(Box::new(watch::Sender::new(0)))
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+    }
+
+    async fn settles(signals: &watch::Sender<usize>) {
+        tokio::time::timeout(Duration::from_secs(5), signals_settled(signals))
+            .await
+            .expect("signals never settled");
+    }
+
+    #[test]
+    fn a_signal_dropped_before_its_first_poll_is_uncounted() {
+        let signals = signals();
+        let rt = runtime();
+        rt.spawn(counted(signals, std::future::pending()));
+        assert_eq!(*signals.borrow(), 1);
+        drop(rt);
+        assert_eq!(*signals.borrow(), 0);
+        runtime().block_on(settles(signals));
+    }
+
+    #[test]
+    fn a_signal_still_running_when_its_runtime_shuts_down_is_uncounted() {
+        let signals = signals();
+        let rt = runtime();
+        let (polled, started) = tokio::sync::oneshot::channel();
+        rt.block_on(async {
+            tokio::spawn(counted(signals, async move {
+                let _ = polled.send(());
+                std::future::pending::<()>().await;
+            }));
+            started.await.unwrap();
+        });
+        assert_eq!(*signals.borrow(), 1);
+        drop(rt);
+        runtime().block_on(settles(signals));
+    }
+
+    #[test]
+    fn a_panicking_signal_is_uncounted() {
+        let signals = signals();
+        runtime().block_on(async {
+            let task = tokio::spawn(counted(signals, async { panic!("signal hook panicked") }));
+            assert!(task.await.unwrap_err().is_panic());
+            settles(signals).await;
+        });
+    }
+
+    #[test]
+    fn settling_waits_for_every_pending_signal() {
+        let signals = signals();
+        runtime().block_on(async {
+            let first = PendingSignal::start(signals);
+            let second = PendingSignal::start(signals);
+            let settled = tokio::spawn(signals_settled(signals));
+            drop(first);
+            tokio::task::yield_now().await;
+            assert!(!settled.is_finished());
+            drop(second);
+            tokio::time::timeout(Duration::from_secs(5), settled)
+                .await
+                .expect("signals never settled")
+                .unwrap();
+        });
+    }
 }
