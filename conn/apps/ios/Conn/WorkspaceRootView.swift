@@ -214,7 +214,6 @@ struct WorkspaceRootView: View {
         }
         .onAppear {
             showPendingLink()
-            store.isInboxVisible = inboxOnScreen
         }
         .task(id: scenePhase == .active && store.status == .connected ? store.environmentId : nil) {
             guard scenePhase == .active, store.status == .connected else { return }
@@ -255,10 +254,8 @@ struct WorkspaceRootView: View {
             await pullRequests.load(store: store)
         }
         .onDisappear {
-            store.isInboxVisible = false
             tasks.disappear()
         }
-        .onChange(of: inboxOnScreen) { _, visible in store.isInboxVisible = visible }
         .onChange(of: store.pendingLink) { _, _ in showPendingLink() }
     }
 
@@ -326,12 +323,7 @@ struct WorkspaceRootView: View {
         }
     }
 
-    /// The thread list is what the user sees: no thread pushed, no sheet, not searching.
-    private var inboxOnScreen: Bool {
-        navigationPath.isEmpty && selectedTab == .threads && !showingSettings && !isSearching
-    }
-
-    /// Shows a thread from a `conn://thread/...` URL or a push tap.
+    /// Shows a thread from a `conn://thread/...` URL.
     /// A thread of the main store (`scope` empty) or of a linked one.
     @ViewBuilder
     private func threadDestination(threadId: String, scope: String) -> some View {
