@@ -578,6 +578,7 @@ dependencies = [
  "conn-ws",
  "futures",
  "indexmap",
+ "log",
  "orbit-github-pr",
  "reqwest",
  "rustls",
@@ -585,9 +586,11 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-tungstenite",
+ "unicode-normalization",
  "url",
 ]
 

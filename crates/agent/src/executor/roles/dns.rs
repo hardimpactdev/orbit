@@ -1,5 +1,16 @@
 //! The `dns` role: the fleet's private DNS as its own service, `<prefix>-dns.service` running the standalone
-//! `orbit-dns` build the Gateway pins, on the node that holds `vpn`.
+//! `orbit-dns` build the Gateway pins, on the node that holds `dns`, with or without `vpn`.
+//!
+//! The role has four parts, each serialized by the role lock:
+//!
+//! - **Install** ([`apply`], from `node.converge` or `role.add` with an `orbit-dns` pin): the port 53 [`handover`].
+//! - **Publish** ([`converge`], the `dns.converge` order): saves the zone in `<state>/vpn/dns.json` for the WireGuard
+//!   address and the optional LAN address, then verifies over UDP and TCP on every address that the server answers the
+//!   newly published zone ([`publish`]). A zone that does not verify is replaced by the previous one again.
+//! - **Verify**: the answers, never only a running unit; a stale answer of the previous zone fails.
+//! - **Retire** ([`retire`], `role.remove dns`): stops and disables the service, checks its process is gone, and only
+//!   then deletes `vpn/dns.json` and the builds. `orbit-dns` keeps serving its last zone when only the file goes, so
+//!   the order matters; every step is idempotent, so a crash between any two is finished by the next removal.
 //!
 //! Until this role took it, the agent served port 53 itself (`orbit_agent_vpn::dns`). The move is one state machine,
 //! [`handover`], run when `node.converge` applies the role with an `orbit-dns` pin:
@@ -13,7 +24,8 @@
 //!    again ([`Dns::resume_after_handover`]); the role fails with the cause.
 //!
 //! Without a pin (the Gateway holds no verified build yet) or before the first zone, the role changes nothing and the
-//! agent keeps serving; the unit's drift keeps the role out of sync, so the next converge tries again.
+//! agent keeps serving; the role is recorded installed but never applied (an empty mark), so it stays out of sync and
+//! the next converge tries again. Neither outcome counts as verified.
 //!
 //! At startup the agent leaves port 53 alone when the service is active and owns it ([`start_in_process`]); in every
 //! other case it serves in-process as before, so an upgrade in any order never leaves the hub without DNS.
@@ -21,13 +33,15 @@
 use std::{
     collections::BTreeSet,
     fs,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
 use orbit_agent_vpn::dns::{Dns, PORT, Published};
 use orbit_proto::{ActionError, dns_binary::DnsBinaryPin};
+use orbit_vpn_zone::Zone;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{Owned, Settings, Step, check, render};
@@ -37,8 +51,14 @@ const UNIT: &str = include_str!(concat!(
     "/assets/systemd/orbit-dns.service"
 ));
 
-/// How long a started service has to own port 53 and answer.
+/// How long a started service has to own port 53 and answer, and a reloading one to answer a new zone.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a stopped service has to let its process exit.
+const EXIT_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(10)
+};
 /// How long the agent waits at startup for an enabled service to own port 53.
 const STARTUP_WAIT: Duration = Duration::from_secs(5);
 /// The largest `orbit-dns` build accepted.
@@ -102,7 +122,17 @@ pub fn install(s: &Settings) -> Vec<Step> {
     ]
 }
 
-/// Removes the service and its builds (node removal; the Gateway never removes `dns` alone).
+/// The LAN address the published zone serves on, when it names a private IPv4 one: the firewall opens port 53 there
+/// for that address's subnet only.
+pub fn published_lan(s: &Settings) -> Option<Ipv4Addr> {
+    let bytes = fs::read(zone(s)).ok()?;
+    match serde_json::from_slice::<Published>(&bytes).ok()?.lan? {
+        IpAddr::V4(lan) if lan.is_private() => Some(lan),
+        _ => None,
+    }
+}
+
+/// Removes the unit file and the builds: the last step of [`retire`], after the service stopped and the zone went.
 pub fn uninstall(s: &Settings) -> Vec<Step> {
     vec![
         Step::RemoveUnit { unit: unit(s) },
@@ -158,8 +188,13 @@ pub trait Service {
     fn stop(&mut self) -> Result<(), String>;
     /// Whether the unit is active and its process holds port 53 over UDP and TCP.
     fn serving(&mut self) -> bool;
-    /// Waits until the unit owns port 53 and answers `published` over UDP and TCP.
-    fn verify(&mut self, published: &Published) -> Result<(), String>;
+    /// Waits until the unit owns port 53 and answers `published` over UDP and TCP on every address of it. With
+    /// `previous`, the names whose answer changed are asked first, so a stale answer never verifies.
+    fn verify(&mut self, published: &Published, previous: Option<&Zone>) -> Result<(), String>;
+    /// Stops and disables the unit for good (retirement); the build link stays as it is.
+    fn retire(&mut self) -> Result<(), String>;
+    /// Whether the unit's process is gone: inactive, with no main process.
+    fn exited(&mut self) -> bool;
 }
 
 /// The agent's own listener ([`Dns`]).
@@ -168,6 +203,8 @@ pub trait InProcess {
     fn saved(&self) -> Result<Option<Published>, String>;
     fn stop_for_handover(&self) -> Result<(), String>;
     fn resume(&self) -> Result<(), String>;
+    /// Stops the in-process listener and deletes `vpn/dns.json`; answers whether a zone was saved.
+    fn withdraw(&self) -> Result<bool, String>;
 }
 
 impl InProcess for Dns {
@@ -185,6 +222,10 @@ impl InProcess for Dns {
 
     fn resume(&self) -> Result<(), String> {
         self.resume_after_handover()
+    }
+
+    fn withdraw(&self) -> Result<bool, String> {
+        Dns::withdraw(self)
     }
 }
 
@@ -225,7 +266,7 @@ pub fn handover(
         });
     };
     if !staged && dns.handed_over() && service.serving() {
-        return match service.verify(&published) {
+        return match service.verify(&published, None) {
             Ok(()) => Ok(Outcome::Serving),
             Err(cause) => Err(rollback(service, dns, &cause)),
         };
@@ -233,7 +274,10 @@ pub fn handover(
     if let Err(cause) = dns.stop_for_handover() {
         return Err(rollback(service, dns, &cause));
     }
-    if let Err(cause) = service.start().and_then(|()| service.verify(&published)) {
+    if let Err(cause) = service
+        .start()
+        .and_then(|()| service.verify(&published, None))
+    {
         return Err(rollback(service, dns, &cause));
     }
     Ok(Outcome::HandedOver)
@@ -269,8 +313,13 @@ pub fn apply(
     steps: &[Step],
 ) -> Result<(Vec<Value>, Vec<String>), ActionError> {
     let outcome = handover(&mut SystemService::new(s), dns, pin).map_err(ActionError::from)?;
-    crate::executor::role::record_applied(s, "dns", &check::plan_digest(steps))
-        .map_err(ActionError::from)?;
+    // Deferred (no pin, no zone) is installed but never verified: an empty mark keeps the role out of sync.
+    let digest = if outcome.problem().is_some() {
+        String::new()
+    } else {
+        check::plan_digest(steps)
+    };
+    crate::executor::role::record_applied(s, "dns", &digest).map_err(ActionError::from)?;
     let report = vec![json!({
         "step": format!("{} handover", unit(s)),
         "changed": outcome == Outcome::HandedOver,
@@ -280,6 +329,129 @@ pub fn apply(
         report,
         outcome.problem().map(str::to_owned).into_iter().collect(),
     ))
+}
+
+/// `dns.converge`: params [`Published`] `{"listen", "lan"?, "zone"}`. On the `dns` role holder, under the role lock:
+/// publishes and verifies the zone ([`publish`]), then lets the firewall follow the LAN address.
+///
+/// # Errors
+///
+/// `dns.input_invalid`, `vpn.dns_zone_invalid` and `dns.role_missing` change nothing; `dns.verify_failed` follows a
+/// restore of the previous zone.
+pub fn converge(ctx: &crate::executor::Context, params: &Value) -> Result<Value, String> {
+    let published =
+        Published::deserialize(params).map_err(|e| format!("dns.input_invalid: {e}"))?;
+    published.zone.validate()?;
+    let _lock = crate::executor::role::lock(&ctx.roles)?;
+    let s = ctx.roles.effective();
+    if !Path::new(&format!("{}/dns", s.role_marks())).exists() {
+        return Err("dns.role_missing: add the dns role first".into());
+    }
+    let out = publish(&mut SystemService::new(&s), &ctx.dns, published)?;
+    crate::executor::firewall::sync(&ctx.roles, None)?;
+    Ok(out)
+}
+
+/// Saves `published` and proves it is answered on every address: by `<prefix>-dns.service` when it owns port 53, else
+/// by the agent's in-process fallback. A service that was handed the port but no longer serves gives it back to the
+/// fallback first, so the node keeps answering. When the answers do not verify, the previous zone is saved and served
+/// again and the error says so.
+///
+/// # Errors
+///
+/// The zone could not be saved or bound, or did not verify.
+pub fn publish(
+    service: &mut impl Service,
+    dns: &Dns,
+    published: Published,
+) -> Result<Value, String> {
+    let previous = dns.saved_zone().ok().flatten();
+    if dns.is_handed_over() && !service.serving() {
+        tracing::warn!("orbit-dns.service no longer owns port 53: the agent serves private DNS");
+        dns.resume_after_handover()
+            .map_err(|e| format!("dns.resume_failed: {e}"))?;
+    }
+    let mut out = dns.apply(published.clone())?;
+    let served_by = if dns.is_handed_over() {
+        service.verify(&published, previous.as_ref().map(|p| &p.zone))
+    } else {
+        verify_in_process(dns, &published, previous.as_ref().map(|p| &p.zone))
+    };
+    if let Err(cause) = served_by {
+        let restored = dns.restore(previous);
+        let mut message = format!("dns.verify_failed: {cause}");
+        match restored {
+            Ok(()) => message.push_str("; the previous zone is served again"),
+            Err(err) => {
+                message.push_str(&format!("; the previous zone could not be restored: {err}"))
+            }
+        }
+        tracing::error!(error = %message, "private DNS publication rolled back");
+        return Err(message);
+    }
+    out["served_by"] = json!(if dns.is_handed_over() {
+        "orbit-dns"
+    } else {
+        "agent"
+    });
+    Ok(out)
+}
+
+/// The fallback's answers on every address it listens on. A server that does not listen (no runtime, in tests of
+/// other actions) has nothing to ask.
+fn verify_in_process(
+    dns: &Dns,
+    published: &Published,
+    previous: Option<&Zone>,
+) -> Result<(), String> {
+    if !dns.is_listening() {
+        return Ok(());
+    }
+    for address in published.listeners() {
+        let port = dns
+            .port_of(address)
+            .ok_or_else(|| format!("the agent does not listen on {address}"))?;
+        orbit_agent_vpn::dns::verify_answers(
+            SocketAddr::new(address, port),
+            &published.zone,
+            previous,
+            Duration::from_secs(2),
+        )?;
+    }
+    Ok(())
+}
+
+/// Retires the role's private DNS: stops and disables the service, waits until its process has exited, then deletes
+/// `vpn/dns.json` (stopping the in-process fallback too) and finally runs `remove` (the unit file and builds). Each
+/// step does nothing when already done, so a crash anywhere is finished by running it again; the zone file is never
+/// deleted while the service may still serve it.
+///
+/// # Errors
+///
+/// `dns.retire_failed` naming the step; the steps after it did not run.
+pub fn retire(
+    service: &mut impl Service,
+    dns: &impl InProcess,
+    remove: impl FnOnce() -> Result<Vec<Value>, String>,
+) -> Result<Value, String> {
+    service
+        .retire()
+        .map_err(|e| format!("dns.retire_failed: stopping orbit-dns: {e}"))?;
+    let deadline = Instant::now() + EXIT_TIMEOUT;
+    while !service.exited() {
+        if Instant::now() >= deadline {
+            return Err(
+                "dns.retire_failed: orbit-dns still runs after its stop; vpn/dns.json is kept"
+                    .into(),
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let withdrawn = dns
+        .withdraw()
+        .map_err(|e| format!("dns.retire_failed: {e}"))?;
+    let steps = remove().map_err(|e| format!("dns.retire_failed: {e}"))?;
+    Ok(json!({"service_stopped": true, "zone_withdrawn": withdrawn, "steps": steps}))
 }
 
 /// The agent's listener at startup: it leaves port 53 alone when `owned_by_service` says `<prefix>-dns.service` holds
@@ -403,12 +575,18 @@ impl Service for SystemService {
             && unit_owns_port(&self.unit, PORT)
     }
 
-    fn verify(&mut self, published: &Published) -> Result<(), String> {
-        let address = SocketAddr::new(published.listen, PORT);
+    fn verify(&mut self, published: &Published, previous: Option<&Zone>) -> Result<(), String> {
         let deadline = Instant::now() + VERIFY_TIMEOUT;
         loop {
             let attempt = if unit_owns_port(&self.unit, PORT) {
-                orbit_agent_vpn::dns::probe(address, &published.zone, Duration::from_secs(2))
+                published.listeners().into_iter().try_for_each(|address| {
+                    orbit_agent_vpn::dns::verify_answers(
+                        SocketAddr::new(address, PORT),
+                        &published.zone,
+                        previous,
+                        Duration::from_secs(2),
+                    )
+                })
             } else {
                 Err(format!("{} does not own port {PORT}", self.unit))
             };
@@ -418,6 +596,30 @@ impl Service for SystemService {
                 Err(_) => std::thread::sleep(Duration::from_millis(250)),
             }
         }
+    }
+
+    fn retire(&mut self) -> Result<(), String> {
+        if !Path::new(&self.unit_file).exists() {
+            // Never installed, or already removed by an earlier retirement.
+            return Ok(());
+        }
+        systemctl(&["disable", "--now", "--", &self.unit])
+    }
+
+    fn exited(&mut self) -> bool {
+        let pid = super::runner::command(&[
+            "systemctl",
+            "show",
+            "-p",
+            "MainPID",
+            "--value",
+            "--",
+            &self.unit,
+        ]);
+        let no_process = pid.map_or(true, |pid| {
+            pid.trim().parse::<u32>().is_ok_and(|pid| pid == 0)
+        });
+        no_process && systemctl(&["is-active", "--quiet", "--", &self.unit]).is_err()
     }
 }
 

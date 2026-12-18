@@ -487,6 +487,22 @@ fileprivate struct FfiConverterUInt8: FfiConverterPrimitive {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt16: FfiConverterPrimitive {
+    typealias FfiType = UInt16
+    typealias SwiftType = UInt16
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt16 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     typealias FfiType = UInt32
     typealias SwiftType = UInt32
@@ -4025,6 +4041,22 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func me() async throws  -> FfiOrbitMe
     
     /**
+     * Sends one request for an Orbit panel page through the panel bridge.
+     *
+     * The request is bound to the panel's registration ID, the profile bound to this device now,
+     * the route that registration selects and the page's committed origin, then screened by the
+     * shared `2P-2` guard (`conn_orbit::panels::bridge_guard`) before it is sent with no
+     * redirects, cookies or proxy. Only the status, allowlisted response headers and the body
+     * come back; credentials and transport errors stay in Rust.
+     *
+     * # Errors
+     *
+     * Returns the [`FfiPanelBridgeError`] for a request outside the bridge's bounds, a page the
+     * guard refuses, or a request that got no answer.
+     */
+    func panelBridgeSend(request: FfiPanelBridgeRequest) async throws  -> FfiPanelBridgeResponse
+    
+    /**
      * Executes a pull request write mutation (`actions`, `comment`, `review`, `reply`,
      * `resolution`, `reaction`, `edit`) via Orbit Hub (`POST /api/v1/pull-requests/{project}/{number}/{endpoint}`).
      *
@@ -4186,6 +4218,11 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
      *
      * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`]. The last valid
      * snapshot stays applied, readable with [`Self::last_project_sync`].
+     *
+     * Once [`Self::confirm_project_cache_identity`] confirmed the Hub and account, the applied
+     * snapshot is also written to the confirmed Project identity cache (`persisted`). An answer
+     * read before an identity switch or sign-out is dropped with
+     * [`FfiOrbitErrorReason::Unreachable`], and a `401` or `403` removes the cached entry.
      */
     func syncProjects() async throws  -> FfiOrbitProjectSync
     
@@ -4228,6 +4265,47 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
      * cannot be read only loses its timer.
      */
     func phoneTasks() async throws  -> FfiPhoneTasks
+    
+    /**
+     * The confirmed scope's active cached identity: hydrated from disk or recorded from a live
+     * read. `None` until the Hub and account are confirmed.
+     */
+    func cachedProjectIdentity()  -> FfiCachedProjectIdentity?
+    
+    /**
+     * Confirms the Hub (`hub_identity`) and account (`account_identity`, the subject of the held
+     * session that Hub confirmed) the cache serves, and returns that scope's cached identity, if
+     * any. Call it only after the Hub confirmed both; a different Hub or account than before
+     * drops the active entry and any answer in flight.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::InvalidInput`] when either identity is empty.
+     */
+    func confirmProjectCacheIdentity(hubIdentity: String, accountIdentity: String) throws  -> FfiCachedProjectIdentity?
+    
+    /**
+     * Forgets the Hub and the account, as when the host disconnects from the Hub.
+     */
+    func resetProjectCache() 
+    
+    /**
+     * Persists the confirmed Project identity cache in `directory`, an absolute path in the
+     * host's application-support folder. A different directory than before drops the active
+     * entry and any answer in flight.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::InvalidInput`] when `directory` is empty or not absolute.
+     */
+    func setProjectCacheDirectory(directory: String) throws 
+    
+    /**
+     * Signs the account out of the cache: nothing is read or written until an account is
+     * confirmed again, and answers in flight are dropped. Call it on logout and before
+     * confirming another account.
+     */
+    func signOutProjectCache() 
     
 }
 /**
@@ -4546,6 +4624,36 @@ open func me()async throws  -> FfiOrbitMe  {
             freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeFfiOrbitMe_lift,
             errorHandler: FfiConverterTypeFfiError_lift
+        )
+}
+    
+    /**
+     * Sends one request for an Orbit panel page through the panel bridge.
+     *
+     * The request is bound to the panel's registration ID, the profile bound to this device now,
+     * the route that registration selects and the page's committed origin, then screened by the
+     * shared `2P-2` guard (`conn_orbit::panels::bridge_guard`) before it is sent with no
+     * redirects, cookies or proxy. Only the status, allowlisted response headers and the body
+     * come back; credentials and transport errors stay in Rust.
+     *
+     * # Errors
+     *
+     * Returns the [`FfiPanelBridgeError`] for a request outside the bridge's bounds, a page the
+     * guard refuses, or a request that got no answer.
+     */
+open func panelBridgeSend(request: FfiPanelBridgeRequest)async throws  -> FfiPanelBridgeResponse  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_panel_bridge_send(
+                        self.uniffiCloneHandle(),FfiConverterTypeFfiPanelBridgeRequest_lower(request)
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiPanelBridgeResponse_lift,
+            errorHandler: FfiConverterTypeFfiPanelBridgeError_lift
         )
 }
     
@@ -4920,6 +5028,11 @@ open func stopRealtime()  {try! rustCall() {
      *
      * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`]. The last valid
      * snapshot stays applied, readable with [`Self::last_project_sync`].
+     *
+     * Once [`Self::confirm_project_cache_identity`] confirmed the Hub and account, the applied
+     * snapshot is also written to the confirmed Project identity cache (`persisted`). An answer
+     * read before an identity switch or sign-out is dropped with
+     * [`FfiOrbitErrorReason::Unreachable`], and a `401` or `403` removes the cached entry.
      */
 open func syncProjects()async throws  -> FfiOrbitProjectSync  {
     return
@@ -5031,6 +5144,82 @@ open func phoneTasks()async throws  -> FfiPhoneTasks  {
             liftFunc: FfiConverterTypeFfiPhoneTasks_lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
+}
+    
+    /**
+     * The confirmed scope's active cached identity: hydrated from disk or recorded from a live
+     * read. `None` until the Hub and account are confirmed.
+     */
+open func cachedProjectIdentity() -> FfiCachedProjectIdentity?  {
+    return try!  FfiConverterOptionTypeFfiCachedProjectIdentity.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_orbitcore_cached_project_identity(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Confirms the Hub (`hub_identity`) and account (`account_identity`, the subject of the held
+     * session that Hub confirmed) the cache serves, and returns that scope's cached identity, if
+     * any. Call it only after the Hub confirmed both; a different Hub or account than before
+     * drops the active entry and any answer in flight.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::InvalidInput`] when either identity is empty.
+     */
+open func confirmProjectCacheIdentity(hubIdentity: String, accountIdentity: String)throws  -> FfiCachedProjectIdentity?  {
+    return try  FfiConverterOptionTypeFfiCachedProjectIdentity.lift(try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_orbitcore_confirm_project_cache_identity(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(hubIdentity),
+        FfiConverterString.lower(accountIdentity),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Forgets the Hub and the account, as when the host disconnects from the Hub.
+     */
+open func resetProjectCache()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_orbitcore_reset_project_cache(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Persists the confirmed Project identity cache in `directory`, an absolute path in the
+     * host's application-support folder. A different directory than before drops the active
+     * entry and any answer in flight.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::InvalidInput`] when `directory` is empty or not absolute.
+     */
+open func setProjectCacheDirectory(directory: String)throws   {try rustCallWithError(FfiConverterTypeFfiError_lift) {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_orbitcore_set_project_cache_directory(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(directory),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Signs the account out of the cache: nothing is read or written until an account is
+     * confirmed again, and answers in flight are dropped. Call it on logout and before
+     * confirming another account.
+     */
+open func signOutProjectCache()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_orbitcore_sign_out_project_cache(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
 }
     
 
@@ -6414,6 +6603,77 @@ public func FfiConverterTypeFfiAttachment_lift(_ buf: RustBuffer) throws -> FfiA
 #endif
 public func FfiConverterTypeFfiAttachment_lower(_ value: FfiAttachment) -> RustBuffer {
     return FfiConverterTypeFfiAttachment.lower(value)
+}
+
+
+/**
+ * The confirmed Project identity of one Hub and account, as cached.
+ */
+public struct FfiCachedProjectIdentity: Equatable, Hashable {
+    public var hubIdentity: String
+    public var accountIdentity: String
+    public var snapshot: FfiOrbitProjectSyncSnapshot
+    /**
+     * Read back from disk, not yet replaced by a live read in this session.
+     */
+    public var fromDisk: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(hubIdentity: String, accountIdentity: String, snapshot: FfiOrbitProjectSyncSnapshot, 
+        /**
+         * Read back from disk, not yet replaced by a live read in this session.
+         */fromDisk: Bool) {
+        self.hubIdentity = hubIdentity
+        self.accountIdentity = accountIdentity
+        self.snapshot = snapshot
+        self.fromDisk = fromDisk
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiCachedProjectIdentity: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiCachedProjectIdentity: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiCachedProjectIdentity {
+        return
+            try FfiCachedProjectIdentity(
+                hubIdentity: FfiConverterString.read(from: &buf), 
+                accountIdentity: FfiConverterString.read(from: &buf), 
+                snapshot: FfiConverterTypeFfiOrbitProjectSyncSnapshot.read(from: &buf), 
+                fromDisk: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiCachedProjectIdentity, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.hubIdentity, into: &buf)
+        FfiConverterString.write(value.accountIdentity, into: &buf)
+        FfiConverterTypeFfiOrbitProjectSyncSnapshot.write(value.snapshot, into: &buf)
+        FfiConverterBool.write(value.fromDisk, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCachedProjectIdentity_lift(_ buf: RustBuffer) throws -> FfiCachedProjectIdentity {
+    return try FfiConverterTypeFfiCachedProjectIdentity.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiCachedProjectIdentity_lower(_ value: FfiCachedProjectIdentity) -> RustBuffer {
+    return FfiConverterTypeFfiCachedProjectIdentity.lower(value)
 }
 
 
@@ -9336,12 +9596,20 @@ public func FfiConverterTypeFfiOrbitProjectIconChange_lower(_ value: FfiOrbitPro
 public struct FfiOrbitProjectSync: Equatable, Hashable {
     public var snapshot: FfiOrbitProjectSyncSnapshot
     public var changes: FfiOrbitProjectSyncChanges
+    /**
+     * The snapshot was written to the confirmed Project identity cache.
+     */
+    public var persisted: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(snapshot: FfiOrbitProjectSyncSnapshot, changes: FfiOrbitProjectSyncChanges) {
+    public init(snapshot: FfiOrbitProjectSyncSnapshot, changes: FfiOrbitProjectSyncChanges, 
+        /**
+         * The snapshot was written to the confirmed Project identity cache.
+         */persisted: Bool) {
         self.snapshot = snapshot
         self.changes = changes
+        self.persisted = persisted
     }
 
     
@@ -9361,13 +9629,15 @@ public struct FfiConverterTypeFfiOrbitProjectSync: FfiConverterRustBuffer {
         return
             try FfiOrbitProjectSync(
                 snapshot: FfiConverterTypeFfiOrbitProjectSyncSnapshot.read(from: &buf), 
-                changes: FfiConverterTypeFfiOrbitProjectSyncChanges.read(from: &buf)
+                changes: FfiConverterTypeFfiOrbitProjectSyncChanges.read(from: &buf), 
+                persisted: FfiConverterBool.read(from: &buf)
         )
     }
 
     public static func write(_ value: FfiOrbitProjectSync, into buf: inout [UInt8]) {
         FfiConverterTypeFfiOrbitProjectSyncSnapshot.write(value.snapshot, into: &buf)
         FfiConverterTypeFfiOrbitProjectSyncChanges.write(value.changes, into: &buf)
+        FfiConverterBool.write(value.persisted, into: &buf)
     }
 }
 
@@ -10224,6 +10494,277 @@ public func FfiConverterTypeFfiOutboxRow_lift(_ buf: RustBuffer) throws -> FfiOu
 #endif
 public func FfiConverterTypeFfiOutboxRow_lower(_ value: FfiOutboxRow) -> RustBuffer {
     return FfiConverterTypeFfiOutboxRow.lower(value)
+}
+
+
+/**
+ * One request or response header.
+ */
+public struct FfiPanelBridgeHeader: Equatable, Hashable {
+    public var name: String
+    public var value: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, value: String) {
+        self.name = name
+        self.value = value
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPanelBridgeHeader: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPanelBridgeHeader: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPanelBridgeHeader {
+        return
+            try FfiPanelBridgeHeader(
+                name: FfiConverterString.read(from: &buf), 
+                value: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPanelBridgeHeader, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.value, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeHeader_lift(_ buf: RustBuffer) throws -> FfiPanelBridgeHeader {
+    return try FfiConverterTypeFfiPanelBridgeHeader.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeHeader_lower(_ value: FfiPanelBridgeHeader) -> RustBuffer {
+    return FfiConverterTypeFfiPanelBridgeHeader.lower(value)
+}
+
+
+/**
+ * One request a panel page asks the bridge to send.
+ */
+public struct FfiPanelBridgeRequest: Equatable, Hashable {
+    /**
+     * The panel's registration ID (`FfiOrbitPanel::id`).
+     */
+    public var registrationId: String
+    /**
+     * The profile the panel list came from; the bridge refuses once another profile is bound.
+     */
+    public var profileId: Int64
+    /**
+     * The route the page was loaded at (`FfiOrbitPanel::url`).
+     */
+    public var route: String
+    /**
+     * The origin the web view committed for the page (`scheme://host[:port]`).
+     */
+    public var committedOrigin: String
+    /**
+     * 1 to 16 ASCII letters; sent upper-cased.
+     */
+    public var method: String
+    /**
+     * An absolute `http` or `https` URL.
+     */
+    public var url: String
+    public var headers: [FfiPanelBridgeHeader]
+    /**
+     * Ignored for GET and HEAD.
+     */
+    public var body: Data?
+    /**
+     * 1 to [`MAX_BRIDGE_TIMEOUT_MS`]; [`DEFAULT_BRIDGE_TIMEOUT_MS`] when unset.
+     */
+    public var timeoutMs: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The panel's registration ID (`FfiOrbitPanel::id`).
+         */registrationId: String, 
+        /**
+         * The profile the panel list came from; the bridge refuses once another profile is bound.
+         */profileId: Int64, 
+        /**
+         * The route the page was loaded at (`FfiOrbitPanel::url`).
+         */route: String, 
+        /**
+         * The origin the web view committed for the page (`scheme://host[:port]`).
+         */committedOrigin: String, 
+        /**
+         * 1 to 16 ASCII letters; sent upper-cased.
+         */method: String, 
+        /**
+         * An absolute `http` or `https` URL.
+         */url: String, headers: [FfiPanelBridgeHeader], 
+        /**
+         * Ignored for GET and HEAD.
+         */body: Data?, 
+        /**
+         * 1 to [`MAX_BRIDGE_TIMEOUT_MS`]; [`DEFAULT_BRIDGE_TIMEOUT_MS`] when unset.
+         */timeoutMs: UInt64?) {
+        self.registrationId = registrationId
+        self.profileId = profileId
+        self.route = route
+        self.committedOrigin = committedOrigin
+        self.method = method
+        self.url = url
+        self.headers = headers
+        self.body = body
+        self.timeoutMs = timeoutMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPanelBridgeRequest: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPanelBridgeRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPanelBridgeRequest {
+        return
+            try FfiPanelBridgeRequest(
+                registrationId: FfiConverterString.read(from: &buf), 
+                profileId: FfiConverterInt64.read(from: &buf), 
+                route: FfiConverterString.read(from: &buf), 
+                committedOrigin: FfiConverterString.read(from: &buf), 
+                method: FfiConverterString.read(from: &buf), 
+                url: FfiConverterString.read(from: &buf), 
+                headers: FfiConverterSequenceTypeFfiPanelBridgeHeader.read(from: &buf), 
+                body: FfiConverterOptionData.read(from: &buf), 
+                timeoutMs: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPanelBridgeRequest, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.registrationId, into: &buf)
+        FfiConverterInt64.write(value.profileId, into: &buf)
+        FfiConverterString.write(value.route, into: &buf)
+        FfiConverterString.write(value.committedOrigin, into: &buf)
+        FfiConverterString.write(value.method, into: &buf)
+        FfiConverterString.write(value.url, into: &buf)
+        FfiConverterSequenceTypeFfiPanelBridgeHeader.write(value.headers, into: &buf)
+        FfiConverterOptionData.write(value.body, into: &buf)
+        FfiConverterOptionUInt64.write(value.timeoutMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeRequest_lift(_ buf: RustBuffer) throws -> FfiPanelBridgeRequest {
+    return try FfiConverterTypeFfiPanelBridgeRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeRequest_lower(_ value: FfiPanelBridgeRequest) -> RustBuffer {
+    return FfiConverterTypeFfiPanelBridgeRequest.lower(value)
+}
+
+
+/**
+ * What a page gets back: no cookies, credentials or transport details.
+ */
+public struct FfiPanelBridgeResponse: Equatable, Hashable {
+    public var status: UInt16
+    public var statusText: String
+    /**
+     * Lower-case names from the returned-header allowlist, sorted.
+     */
+    public var headers: [FfiPanelBridgeHeader]
+    public var body: Data
+    /**
+     * True when the server sent more than [`MAX_BRIDGE_RESPONSE_BODY`] bytes.
+     */
+    public var truncated: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(status: UInt16, statusText: String, 
+        /**
+         * Lower-case names from the returned-header allowlist, sorted.
+         */headers: [FfiPanelBridgeHeader], body: Data, 
+        /**
+         * True when the server sent more than [`MAX_BRIDGE_RESPONSE_BODY`] bytes.
+         */truncated: Bool) {
+        self.status = status
+        self.statusText = statusText
+        self.headers = headers
+        self.body = body
+        self.truncated = truncated
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiPanelBridgeResponse: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPanelBridgeResponse: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPanelBridgeResponse {
+        return
+            try FfiPanelBridgeResponse(
+                status: FfiConverterUInt16.read(from: &buf), 
+                statusText: FfiConverterString.read(from: &buf), 
+                headers: FfiConverterSequenceTypeFfiPanelBridgeHeader.read(from: &buf), 
+                body: FfiConverterData.read(from: &buf), 
+                truncated: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPanelBridgeResponse, into buf: inout [UInt8]) {
+        FfiConverterUInt16.write(value.status, into: &buf)
+        FfiConverterString.write(value.statusText, into: &buf)
+        FfiConverterSequenceTypeFfiPanelBridgeHeader.write(value.headers, into: &buf)
+        FfiConverterData.write(value.body, into: &buf)
+        FfiConverterBool.write(value.truncated, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeResponse_lift(_ buf: RustBuffer) throws -> FfiPanelBridgeResponse {
+    return try FfiConverterTypeFfiPanelBridgeResponse.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeResponse_lower(_ value: FfiPanelBridgeResponse) -> RustBuffer {
+    return FfiConverterTypeFfiPanelBridgeResponse.lower(value)
 }
 
 
@@ -18354,6 +18895,96 @@ public func FfiConverterTypeFfiOrbitProjectIconColor_lower(_ value: FfiOrbitProj
 
 
 /**
+ * What a Project's icon slot shows (mirrors [`ProjectIconFace`]).
+ */
+
+public enum FfiOrbitProjectIconFace: Equatable, Hashable {
+    
+    case lucide(name: String, color: FfiOrbitProjectIconColor
+    )
+    case emoji(emoji: String
+    )
+    /**
+     * The Project's own monogram icon, or the fallback derived from its label.
+     */
+    case monogram(text: String, color: FfiOrbitProjectIconColor
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiOrbitProjectIconFace: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitProjectIconFace: FfiConverterRustBuffer {
+    typealias SwiftType = FfiOrbitProjectIconFace
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitProjectIconFace {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .lucide(name: try FfiConverterString.read(from: &buf), color: try FfiConverterTypeFfiOrbitProjectIconColor.read(from: &buf)
+        )
+        
+        case 2: return .emoji(emoji: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 3: return .monogram(text: try FfiConverterString.read(from: &buf), color: try FfiConverterTypeFfiOrbitProjectIconColor.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiOrbitProjectIconFace, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .lucide(name,color):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(name, into: &buf)
+            FfiConverterTypeFfiOrbitProjectIconColor.write(color, into: &buf)
+            
+        
+        case let .emoji(emoji):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(emoji, into: &buf)
+            
+        
+        case let .monogram(text,color):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(text, into: &buf)
+            FfiConverterTypeFfiOrbitProjectIconColor.write(color, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectIconFace_lift(_ buf: RustBuffer) throws -> FfiOrbitProjectIconFace {
+    return try FfiConverterTypeFfiOrbitProjectIconFace.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectIconFace_lower(_ value: FfiOrbitProjectIconFace) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitProjectIconFace.lower(value)
+}
+
+
+
+/**
  * Target for [`OrbitCore::start_project_thread`]: either a new clone Instance (optionally
  * finalizing a pre-warmed reservation) or an existing Orbit Instance environment.
  */
@@ -18811,6 +19442,172 @@ public func FfiConverterTypeFfiOutboxState_lower(_ value: FfiOutboxState) -> Rus
     return FfiConverterTypeFfiOutboxState.lower(value)
 }
 
+
+
+/**
+ * Why the bridge sent nothing or got no answer. Messages are written here, never copied from a
+ * transport error.
+ */
+public 
+enum FfiPanelBridgeError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
+
+    
+    
+    /**
+     * The request is outside the bridge's bounds.
+     */
+    case InvalidRequest(message: String
+    )
+    /**
+     * The bound profile lists no mobile panel with this registration ID.
+     */
+    case NotRegistered
+    /**
+     * Another profile (or none) is bound to this device now.
+     */
+    case ProfileChanged
+    /**
+     * The grant, numeric source, selected route or origin check refused the page.
+     */
+    case BindingRefused(message: String
+    )
+    /**
+     * The request names a Hub endpoint whose answer can carry a credential.
+     */
+    case HubCredentialRefused(operation: String
+    )
+    /**
+     * A host name other than the Hub's own resolves to a Hub address.
+     */
+    case HubAliasRefused(message: String
+    )
+    case Timeout
+    case Unreachable
+    /**
+     * Orbit could not be asked which panels this profile registers.
+     */
+    case Unavailable
+    case Closed
+
+    
+
+    
+
+    
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+    
+}
+
+#if compiler(>=6)
+extension FfiPanelBridgeError: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPanelBridgeError: FfiConverterRustBuffer {
+    typealias SwiftType = FfiPanelBridgeError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPanelBridgeError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .InvalidRequest(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 2: return .NotRegistered
+        case 3: return .ProfileChanged
+        case 4: return .BindingRefused(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 5: return .HubCredentialRefused(
+            operation: try FfiConverterString.read(from: &buf)
+            )
+        case 6: return .HubAliasRefused(
+            message: try FfiConverterString.read(from: &buf)
+            )
+        case 7: return .Timeout
+        case 8: return .Unreachable
+        case 9: return .Unavailable
+        case 10: return .Closed
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiPanelBridgeError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case let .InvalidRequest(message):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case .NotRegistered:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .ProfileChanged:
+            writeInt(&buf, Int32(3))
+        
+        
+        case let .BindingRefused(message):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case let .HubCredentialRefused(operation):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(operation, into: &buf)
+            
+        
+        case let .HubAliasRefused(message):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(message, into: &buf)
+            
+        
+        case .Timeout:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .Unreachable:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .Unavailable:
+            writeInt(&buf, Int32(9))
+        
+        
+        case .Closed:
+            writeInt(&buf, Int32(10))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeError_lift(_ buf: RustBuffer) throws -> FfiPanelBridgeError {
+    return try FfiConverterTypeFfiPanelBridgeError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPanelBridgeError_lower(_ value: FfiPanelBridgeError) -> RustBuffer {
+    return FfiConverterTypeFfiPanelBridgeError.lower(value)
+}
 
 
 
@@ -21618,6 +22415,30 @@ fileprivate struct FfiConverterOptionTypeOfflineReader: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiCachedProjectIdentity: FfiConverterRustBuffer {
+    typealias SwiftType = FfiCachedProjectIdentity?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiCachedProjectIdentity.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiCachedProjectIdentity.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiConnToolLabel: FfiConverterRustBuffer {
     typealias SwiftType = FfiConnToolLabel?
 
@@ -23449,6 +24270,31 @@ fileprivate struct FfiConverterSequenceTypeFfiOutboxRow: FfiConverterRustBuffer 
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeFfiPanelBridgeHeader: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiPanelBridgeHeader]
+
+    public static func write(_ value: [FfiPanelBridgeHeader], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiPanelBridgeHeader.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiPanelBridgeHeader] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiPanelBridgeHeader]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiPanelBridgeHeader.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeFfiPatchLine: FfiConverterRustBuffer {
     typealias SwiftType = [FfiPatchLine]
 
@@ -24596,6 +25442,44 @@ public func taskReceiptRow(task: FfiTaskSummary, nowMs: Int64) -> FfiPhoneTaskRo
 })
 }
 /**
+ * What a Project's icon slot shows: its own `icon`, else the monogram of its name (or slug when
+ * the name is blank) in that label's color (wrapping [`conn_orbit::project_icon_face`]).
+ */
+public func orbitProjectIconFace(name: String, slug: String, icon: FfiOrbitProjectIcon?) -> FfiOrbitProjectIconFace  {
+    return try!  FfiConverterTypeFfiOrbitProjectIconFace_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_orbit_project_icon_face(
+        FfiConverterString.lower(name),
+        FfiConverterString.lower(slug),
+        FfiConverterOptionTypeFfiOrbitProjectIcon.lower(icon),uniffiCallStatus
+    )
+})
+}
+/**
+ * The color `project_name`'s monogram is drawn in (wrapping
+ * [`conn_orbit::project_identity_color`]).
+ */
+public func orbitProjectIdentityColor(projectName: String) -> FfiOrbitProjectIconColor  {
+    return try!  FfiConverterTypeFfiOrbitProjectIconColor_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_orbit_project_identity_color(
+        FfiConverterString.lower(projectName),uniffiCallStatus
+    )
+})
+}
+/**
+ * The two-character uppercase monogram of `project_name`, shared by Desktop and iPhone
+ * (wrapping [`conn_orbit::project_monogram`]).
+ */
+public func orbitProjectMonogram(projectName: String) -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_func_orbit_project_monogram(
+        FfiConverterString.lower(projectName),uniffiCallStatus
+    )
+})
+}
+/**
  * Every question's answer, or `None` while one is unanswered (`buildPendingUserInputAnswers`).
  */
 public func questionAnswers(pending: FfiPendingQuestion, drafts: [String: FfiQuestionDraft]) -> [FfiUserInputSubmission]?  {
@@ -24758,6 +25642,15 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_task_receipt_row() != 20018) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_orbit_project_icon_face() != 37897) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_orbit_project_identity_color() != 2699) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_func_orbit_project_monogram() != 8780) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_func_question_answers() != 65062) {
@@ -25030,6 +25923,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_me() != 57472) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_panel_bridge_send() != 54904) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_orbitcore_post_pull_request_write_json() != 43306) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -25078,7 +25974,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime() != 47588) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_conn_ffi_checksum_method_orbitcore_sync_projects() != 52374) {
+    if (uniffi_conn_ffi_checksum_method_orbitcore_sync_projects() != 5549) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_task_detail() != 49359) {
@@ -25091,6 +25987,21 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_phone_tasks() != 13244) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_cached_project_identity() != 38326) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_confirm_project_cache_identity() != 8864) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_reset_project_cache() != 13873) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_set_project_cache_directory() != 29345) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_sign_out_project_cache() != 45186) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitlistener_on_tasks_changed() != 39529) {

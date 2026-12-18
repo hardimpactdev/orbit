@@ -1,9 +1,10 @@
 //! A short-lived endpoint for exactly one Incus migration. Never bind or reconfigure
 //! core.https_address. An established stream reaches only an upgraded migration websocket.
-use super::{ActionError, Ticket, invalid, lan_error};
+use super::{ActionError, Part, Ticket, invalid, lan_error};
+#[cfg(not(test))]
+use crate::executor::firewall;
 use crate::executor::{
     bus::{RelayHold, Running},
-    firewall,
     roles::Settings,
 };
 use futures::{Sink, SinkExt, Stream, StreamExt};
@@ -33,7 +34,9 @@ struct Session {
     thread: std::thread::JoinHandle<()>,
 }
 
-static ACTIVE: Mutex<BTreeMap<Uuid, Session>> = Mutex::new(BTreeMap::new());
+type Key = (Uuid, Part);
+
+static ACTIVE: Mutex<BTreeMap<Key, Session>> = Mutex::new(BTreeMap::new());
 
 /// The longest a source relay, and the wait on its Incus operation, may last.
 pub(super) const TRANSFER: Duration = Duration::from_secs(7200);
@@ -88,7 +91,7 @@ impl WaitEntry {
 }
 
 // Lock order: `WAITERS`, then an entry's state. Never held together with `ACTIVE`.
-static WAITERS: Mutex<BTreeMap<Uuid, WaitEntry>> = Mutex::new(BTreeMap::new());
+static WAITERS: Mutex<BTreeMap<Key, WaitEntry>> = Mutex::new(BTreeMap::new());
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -98,7 +101,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Drops results older than [`RETAIN`], then the oldest entries beyond [`MAX_WAITERS`] to make
 /// room for one more: finished ones first.
-pub(super) fn prune(waiters: &mut BTreeMap<Uuid, WaitEntry>, now: Instant) {
+pub(super) fn prune(waiters: &mut BTreeMap<Key, WaitEntry>, now: Instant) {
     waiters.retain(|_, e| {
         e.finished_at()
             .is_none_or(|at| now.saturating_duration_since(at) < RETAIN)
@@ -111,7 +114,7 @@ pub(super) fn prune(waiters: &mut BTreeMap<Uuid, WaitEntry>, now: Instant) {
         let Some((_, id)) = done.or_else(|| {
             let oldest = waiters.iter().map(|(id, e)| (e.started, *id)).min();
             if let Some((_, id)) = oldest {
-                tracing::warn!(generation=%id, "evicting a pending replica source wait");
+                tracing::warn!(generation=%id.0, part=?id.1, "evicting a pending replica source wait");
             }
             oldest
         }) else {
@@ -123,7 +126,7 @@ pub(super) fn prune(waiters: &mut BTreeMap<Uuid, WaitEntry>, now: Instant) {
 
 /// Starts waiting on the source operation an open relay serves. `wait` runs on its own thread
 /// and must end by the transfer deadline.
-pub(super) fn watch(id: Uuid, operation: &str, wait: impl FnOnce() -> Outcome + Send + 'static) {
+pub(super) fn watch(id: Key, operation: &str, wait: impl FnOnce() -> Outcome + Send + 'static) {
     let state: Shared = Arc::new((Mutex::new(WaitState::Pending), Condvar::new()));
     {
         let mut waiters = lock(&WAITERS);
@@ -167,7 +170,7 @@ pub(super) enum Source {
 }
 
 pub(super) struct Receipt {
-    id: Uuid,
+    id: Key,
     state: Shared,
 }
 
@@ -185,7 +188,7 @@ impl Receipt {
 
 /// Waits up to `wait` for the source operation of `id`. A different operation is refused, as
 /// [`close`] refuses it, and its wait stays.
-pub(super) fn settled(id: Uuid, operation: &str, wait: Duration) -> Result<Source, ActionError> {
+pub(super) fn settled(id: Key, operation: &str, wait: Duration) -> Result<Source, ActionError> {
     let state = match lock(&WAITERS).get(&id) {
         None => return Ok(Source::Unwatched),
         Some(e) if e.operation != operation => return Err(invalid()),
@@ -207,12 +210,12 @@ pub(super) fn settled(id: Uuid, operation: &str, wait: Duration) -> Result<Sourc
 /// cancellation, timeout or panic removes this thread's session (never a later one for the same
 /// generation) and then releases the agent's swap protection.
 pub(super) struct Live {
-    id: Uuid,
+    id: Key,
     _hold: RelayHold,
 }
 
 impl Live {
-    pub(super) fn new(id: Uuid, hold: RelayHold) -> Self {
+    pub(super) fn new(id: Key, hold: RelayHold) -> Self {
         Self { id, _hold: hold }
     }
 }
@@ -264,17 +267,20 @@ pub(super) fn bind(ip: Ipv4Addr, first: u16, reserved: &[u16]) -> Result<TcpList
         .ok_or_else(|| ActionError::coded("instance.replica_lan", "No free LAN migration port."))
 }
 
-fn grant(id: Uuid) -> String {
-    format!("replica:{id}")
+fn grant((id, part): Key) -> String {
+    match part {
+        Part::Container => format!("replica:{id}"),
+        Part::Inner => format!("replica:{id}:inner"),
+    }
 }
 
-struct Permit(Option<Settings>, Uuid);
+struct Permit(Option<Settings>, Key);
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(roles) = &self.0
             && firewall::remove_lan_peer(roles, &grant(self.1)).is_err()
         {
-            tracing::warn!(generation=%self.1, "retry removing the replica LAN grant during cleanup");
+            tracing::warn!(generation=%self.1.0, part=?self.1.1, "retry removing the replica LAN grant during cleanup");
         }
     }
 }
@@ -285,8 +291,18 @@ impl Drop for Permit {
 pub(super) fn close(
     roles: &Settings,
     id: Uuid,
-    operation: Option<&str>,
+    operation: Option<(Part, &str)>,
 ) -> Result<bool, ActionError> {
+    if let Some((part, op)) = operation {
+        return close_part(roles, (id, part), Some(op));
+    }
+    // Attempt both removals even if the first firewall update fails.
+    let root = close_part(roles, (id, Part::Container), None);
+    let inner = close_part(roles, (id, Part::Inner), None);
+    Ok(root? | inner?)
+}
+
+fn close_part(roles: &Settings, id: Key, operation: Option<&str>) -> Result<bool, ActionError> {
     let mut active = ACTIVE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -302,12 +318,8 @@ pub(super) fn close(
         let _ = session.stop.send(());
         let _ = session.thread.join();
     }
-    {
-        let mut waiters = lock(&WAITERS);
-        if operation.is_none() {
-            waiters.remove(&id);
-        }
-        prune(&mut waiters, Instant::now());
+    if operation.is_none() {
+        lock(&WAITERS).remove(&id);
     }
     firewall::remove_lan_peer(roles, &grant(id))?;
     Ok(was_active)
@@ -316,7 +328,7 @@ pub(super) fn close(
 pub(super) fn open(
     listener: TcpListener,
     peer: Ipv4Addr,
-    id: Uuid,
+    id: Key,
     operation: &str,
     secrets: &BTreeMap<String, String>,
     roles: Option<&Settings>,
@@ -654,10 +666,88 @@ async fn forward(
 }
 
 #[cfg(test)]
+mod firewall {
+    use super::*;
+    use crate::executor::firewall::tests::TestKernel;
+
+    pub(super) fn set_lan_peer(
+        roles: &Settings,
+        key: &str,
+        peer: LanPeerPort,
+    ) -> Result<(), String> {
+        TestKernel::default()
+            .set_lan_peer(roles, key, Some(peer))
+            .map(drop)
+    }
+
+    pub(super) fn remove_lan_peer(roles: &Settings, key: &str) -> Result<(), String> {
+        TestKernel::default()
+            .set_lan_peer(roles, key, None)
+            .map(drop)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::DuplexStream;
     use tokio_websockets::ServerBuilder;
+
+    #[test]
+    fn finish_is_part_scoped_and_cleanup_releases_both_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut roles = crate::executor::tests::ctx().roles;
+        roles.state = dir.path().to_string_lossy().into_owned();
+        crate::executor::firewall::tests::TestKernel::default()
+            .restore(&roles, || Ok(orbit_firewall::policy::PolicyMode::Enforce))
+            .unwrap();
+        let grants = || {
+            serde_json::from_slice::<BTreeMap<String, LanPeerPort>>(
+                &std::fs::read(dir.path().join("lan_peers.json")).unwrap(),
+            )
+            .unwrap()
+        };
+        let running = Running::default();
+        let id = Uuid::new_v4();
+        let secrets = BTreeMap::from([("control".into(), "c".into()), ("fs".into(), "f".into())]);
+        let start = |part, op| {
+            let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let (_, port) = open(
+                socket,
+                Ipv4Addr::LOCALHOST,
+                (id, part),
+                op,
+                &secrets,
+                Some(&roles),
+                &running,
+            )
+            .unwrap();
+            watch((id, part), op, || Ok(()));
+            port
+        };
+        let root = start(Part::Container, "root");
+        let inner = start(Part::Inner, "inner");
+        assert_eq!(grants()[&format!("replica:{id}")].port.get(), root);
+        let Source::Finished(Ok(()), receipt) =
+            settled((id, Part::Container), "root", TRANSFER).unwrap()
+        else {
+            panic!()
+        };
+        assert!(close(&roles, id, Some((Part::Container, "root"))).unwrap());
+        receipt.consume();
+        assert_eq!(grants().len(), 1);
+        assert_eq!(grants()[&format!("replica:{id}:inner")].port.get(), inner);
+        assert!(lock(&ACTIVE).contains_key(&(id, Part::Inner)));
+        assert!(matches!(
+            settled((id, Part::Inner), "inner", TRANSFER).unwrap(),
+            Source::Finished(Ok(()), _)
+        ));
+        start(Part::Container, "again");
+        close(&roles, id, None).unwrap();
+        assert!(grants().is_empty());
+        assert_eq!(running.relays_now(), 0);
+        assert!(!lock(&WAITERS).keys().any(|key| key.0 == id));
+    }
 
     type Socket = WebSocketStream<DuplexStream>;
 

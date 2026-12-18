@@ -9,10 +9,10 @@
 //! 3. `model`: `~/.config/orbit/model.env` and
 //!    `~/.codex/config.toml` land in the guest. Conn Server is then restarted on an empty state folder, so it starts
 //!    with the model environment and its own environment id.
-//! 4. `conn`: the guest's Conn Server answers on its port inside the guest, which names its environment id, and then
-//!    once through the host forward, which must name the same id: the forward reaches this clone and no other service.
-//! 5. `checkout`: join the host bundle preparation started after `network`, then check out the base branch in
+//! 4. `checkout`: join the host bundle preparation started after `network`, then check out the base branch in
 //!    `/srv/workspace` as the task branch. Skipped without a repository.
+//! 5. `conn`: the guest's Conn Server answers on its port inside the guest, which names its environment id, and then
+//!    once through the host forward, which must name the same id: the forward reaches this clone and no other service.
 //! 6. `project`: the workspace becomes Conn Server's project.
 //!
 //! All decisions live here against the [`Host`] trait, so Linux CI runs them with a fake host. VMPal addresses VMs by
@@ -338,7 +338,7 @@ pub(crate) fn create(
                 .join()
                 .unwrap_or_else(|_| Err("host Git preparation panicked".into()))
         });
-        let (address, environment) = guest?;
+        let (address, restart) = guest?;
         let commit = match prepared {
             Some(bundle) => {
                 let commit = bundle
@@ -349,6 +349,10 @@ pub(crate) fn create(
             }
             None => None,
         };
+        let started = Instant::now();
+        let environment =
+            verify_conn_ready(host, &name, host_port, services).map_err(|e| failed("conn", e))?;
+        phases["conn"] = conn_phase(&name, restart, started.elapsed());
         Ok((address, environment, commit))
     })
     .map_err(rollback)?;
@@ -395,7 +399,7 @@ fn start_guest(
     params: &CreateParams,
     name: &str,
     phases: &mut Value,
-) -> Result<(Option<String>, conn_guest::Environment), ActionError> {
+) -> Result<(Option<String>, Duration), ActionError> {
     let started = Instant::now();
     let start = VmpalCommand::Start {
         name: name.to_owned(),
@@ -441,10 +445,18 @@ fn start_guest(
     phases["start"] = done(started.elapsed());
     install_guest_files(host, services, params, phases)?;
     let started = Instant::now();
-    let environment =
-        start_conn(host, name, params.conn.port, services).map_err(|e| failed("conn", e))?;
-    phases["conn"] = done(started.elapsed());
-    Ok((address, environment))
+    restart_conn(host, name).map_err(|e| failed("conn", e))?;
+    Ok((address, started.elapsed()))
+}
+
+fn conn_phase(name: &str, restart: Duration, ready: Duration) -> Value {
+    tracing::debug!(
+        vm = name,
+        restart_ms = restart.as_millis(),
+        ready_ms = ready.as_millis(),
+        "Conn Server ready"
+    );
+    done(restart + ready)
 }
 
 /// One guest command, without a shell, in the guest account's home.
@@ -573,15 +585,8 @@ fn install_guest_files(
     Ok(())
 }
 
-/// Restarts the guest's Conn Server on a fresh state folder so it reads the model environment and generates its own
-/// environment id, waits in the guest until it answers, and then reads its environment document once through the host
-/// forward, which must name the id the guest named.
-fn start_conn(
-    host: &dyn Host,
-    name: &str,
-    host_port: u16,
-    services: &Services<'_>,
-) -> Result<conn_guest::Environment, String> {
+/// Start Conn Server on fresh state so it reads the model environment and generates its own ID.
+fn restart_conn(host: &dyn Host, name: &str) -> Result<(), String> {
     checked(
         host,
         &guest_command(
@@ -598,6 +603,16 @@ fn start_conn(
         ),
     )
     .map_err(|e| format!("cannot restart Conn Server: {e}"))?;
+    Ok(())
+}
+
+/// Verify that the host forward reaches the server that answered inside the clone.
+fn verify_conn_ready(
+    host: &dyn Host,
+    name: &str,
+    host_port: u16,
+    services: &Services<'_>,
+) -> Result<conn_guest::Environment, String> {
     let inside = guest_environment(host, name, CONN_READY_SECS)?;
     let forward = (services.environment)(host_port)?;
     if forward.id != inside.id {
@@ -1118,6 +1133,26 @@ mod tests {
             .collect()
     }
 
+    fn assert_skipped(host: &FakeHost, steps: &[&str]) {
+        for step in steps {
+            assert!(
+                !host
+                    .runs
+                    .borrow()
+                    .iter()
+                    .any(|run| run.args().join(" ").contains(step)),
+                "unexpected {step}"
+            );
+        }
+    }
+
+    #[test]
+    fn conn_phase_sums_only_restart_and_readiness_before_rounding() {
+        let restart = Duration::from_millis(140);
+        let ready = Duration::from_millis(240);
+        assert_eq!(conn_phase("vm", restart, ready)["seconds"], 0.4);
+    }
+
     /// Where a phase's first guest command or copy falls in the run, by a text its arguments contain.
     fn position(host: &FakeHost, needle: &str) -> usize {
         host.runs
@@ -1155,6 +1190,8 @@ mod tests {
         assert_eq!(out["commit"], Value::Null);
         // One list finds the template and no earlier clone, so nothing is deleted first.
         assert_eq!(host.words(), PLAIN_CREATE);
+        assert!(position(&host, "kickstart") < position(&host, "/usr/bin/curl"));
+        assert_skipped(&host, &["checkout --quiet", "project add"]);
         assert!(host.has_vm("orbit-task-7"));
         assert!(host.has_vm("mac-base"));
         let forward = host.runs.borrow()[2].args();
@@ -1184,9 +1221,9 @@ mod tests {
             "orbit-task-7:orbit-install-",
             INSTALL_FILES,
             "launchctl kickstart -k",
-            "/usr/bin/curl",
             "/bin/mkdir -p /srv/workspace",
             "checkout --quiet -B",
+            "/usr/bin/curl",
             "project add /srv/workspace --title Shop --base-dir /opt/conn-server/state",
         ];
         let at: Vec<usize> = order.iter().map(|needle| position(&host, needle)).collect();
@@ -1279,7 +1316,7 @@ mod tests {
         assert!(!host.has_vm("orbit-task-7"));
         assert!(!FakeOrigin::mirror_dir(state.path(), 7).exists());
         assert!(!origin.bundle_path.get().unwrap().parent().unwrap().exists());
-        assert!(position(&host, "/usr/bin/curl") < position(&host, "delete"));
+        assert_skipped(&host, &["/usr/bin/curl", "project add"]);
         assert!(
             !guest_commands(&host)
                 .iter()
@@ -1492,10 +1529,41 @@ mod tests {
     }
 
     #[test]
-    fn an_unreachable_host_forward_fails_the_conn_phase_and_removes_the_clone() {
-        let host = FakeHost::with_template("mac-base");
+    fn restart_failure_beats_git_failure_and_joins_before_rollback() {
+        let state = tempfile::tempdir().unwrap();
+        let (during_start, preparing) = std::sync::mpsc::channel();
+        let mut host = FakeHost::with_template("mac-base");
+        host.during_start = Some(preparing);
+        host.fail_when
+            .borrow_mut()
+            .push(("kickstart", exit_error("restart failed")));
         let origin = FakeOrigin {
+            during_start: Some(during_start),
+            state: Some(state.path().to_owned()),
             bundle_error: Some("secondary Git failure"),
+            ..FakeOrigin::default()
+        };
+        let error = create(&host, &services(&origin), &task_order()).unwrap_err();
+        assert_eq!(error.phase(), Some("conn"));
+        assert!(error.message().contains("restart failed"));
+        assert_skipped(
+            &host,
+            &[
+                "/bin/mkdir -p /srv/workspace",
+                "/usr/bin/curl",
+                "project add",
+            ],
+        );
+        assert!(!host.has_vm("orbit-task-7"));
+        assert!(!FakeOrigin::mirror_dir(state.path(), 7).exists());
+    }
+
+    #[test]
+    fn an_unreachable_host_forward_rolls_back_after_checkout() {
+        let host = FakeHost::with_template("mac-base");
+        let state = tempfile::tempdir().unwrap();
+        let origin = FakeOrigin {
+            state: Some(state.path().to_owned()),
             ..FakeOrigin::default()
         };
         let unready = |_: u16| -> Result<conn_guest::Environment, String> {
@@ -1510,13 +1578,9 @@ mod tests {
         assert!(error.message().contains("conn.unready"));
         assert!(!host.has_vm("orbit-task-7"));
         assert!(!origin.bundle_path.get().unwrap().parent().unwrap().exists());
-        assert!(
-            !guest_commands(&host)
-                .iter()
-                .flatten()
-                .any(|arg| arg == GUEST_WORKSPACE),
-            "no guest checkout after a failed conn phase"
-        );
+        assert!(position(&host, "checkout --quiet") < position(&host, "/usr/bin/curl"));
+        assert_skipped(&host, &["project add"]);
+        assert!(!FakeOrigin::mirror_dir(state.path(), 7).exists());
     }
 
     #[test]
@@ -1535,8 +1599,16 @@ mod tests {
         host.fail_when
             .borrow_mut()
             .push(("checkout --quiet -B", exit_error("bundle verify failed")));
-        let error = run(&host, &task_order()).unwrap_err();
+        let state = tempfile::tempdir().unwrap();
+        let origin = FakeOrigin {
+            state: Some(state.path().to_owned()),
+            ..FakeOrigin::default()
+        };
+        let error = create(&host, &services(&origin), &task_order()).unwrap_err();
         assert_eq!(error.phase(), Some("checkout"));
+        assert_skipped(&host, &["/usr/bin/curl", "project add"]);
+        assert!(!FakeOrigin::mirror_dir(state.path(), 7).exists());
+        assert!(!origin.bundle_path.get().unwrap().parent().unwrap().exists());
         assert!(!host.has_vm("orbit-task-7"));
 
         let host = FakeHost::with_template("mac-base");

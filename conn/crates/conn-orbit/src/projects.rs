@@ -5,6 +5,8 @@
 //! SwiftUI iOS targets can discover and resolve Orbit Projects without maintaining a separate
 //! Conn-only project registry.
 
+pub mod cache;
+
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};

@@ -12,7 +12,7 @@
 )]
 
 #[cfg(target_os = "linux")]
-pub mod broker_handoff;
+pub use orbit_broker_handoff as broker_handoff;
 pub mod conn_guest;
 pub mod conn_relay;
 

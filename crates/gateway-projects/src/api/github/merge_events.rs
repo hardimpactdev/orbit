@@ -105,6 +105,9 @@ struct Pull {
     #[serde(default)]
     merged: bool,
     merged_at: Option<DateTime<Utc>>,
+    /// The commit GitHub's merge created on the base branch; GitHub also fills it with a test merge while open.
+    #[serde(default)]
+    merge_commit_sha: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -324,6 +327,7 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                 number: pull.number,
                 head: pull.head.sha,
                 merged_at: pull.merged_at,
+                merge_commit_sha: pull.merge_commit_sha,
             })
         }
         ("merge_group", Some("checks_requested")) => Some(MergeEvent::MergeGroup {
@@ -383,6 +387,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
         number,
         head,
         merged_at,
+        merge_commit_sha,
     } = &event
         && let Ok(tasks) = laravel::resolve::<dyn TaskPullRequests>().await
     {
@@ -396,6 +401,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
                     *number,
                     base.clone(),
                     Some(head.clone()),
+                    merge_commit_sha.clone(),
                     merged_at.unwrap_or_else(Utc::now),
                 )
                 .await
@@ -448,6 +454,43 @@ mod tests {
     fn parse(kind: &str, mut body: Value) -> Option<MergeEvent> {
         body["repository"] = json!({"full_name": "acme/shop"});
         signal(kind, serde_json::from_value(body).unwrap())
+    }
+
+    #[test]
+    fn a_merged_pull_request_carries_its_merge_commit() {
+        let merge = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let closed = |pull: Value| {
+            parse(
+                "pull_request",
+                json!({"action": "closed", "pull_request": pull}),
+            )
+        };
+        let merged = closed(json!({
+            "number": 7, "head": {"sha": SHA}, "merged": true, "merged_at": "2026-12-18T10:00:00Z",
+            "merge_commit_sha": merge,
+        }));
+        assert!(
+            matches!(&merged, Some(MergeEvent::Merged { number: 7, head, merge_commit_sha: Some(commit), .. })
+                if head.as_str() == SHA && commit == merge),
+            "{merged:?}"
+        );
+        // GitHub may leave it out; the merge still counts, without it.
+        let without =
+            closed(json!({"number": 7, "head": {"sha": SHA}, "merged": true, "merged_at": null}));
+        assert!(
+            matches!(
+                &without,
+                Some(MergeEvent::Merged {
+                    merge_commit_sha: None,
+                    ..
+                })
+            ),
+            "{without:?}"
+        );
+        // Closed unmerged: no merge, whatever test merge commit GitHub kept.
+        assert!(
+            closed(json!({"number": 7, "head": {"sha": SHA}, "merge_commit_sha": merge})).is_none()
+        );
     }
 
     #[test]

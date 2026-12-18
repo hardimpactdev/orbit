@@ -445,6 +445,9 @@ pub struct PullRequest {
     /// When GitHub merged the PR.
     #[serde(default)]
     pub merged_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// The commit GitHub's merge created on the base branch, once merged.
+    #[serde(default)]
+    pub merge_commit_sha: Option<String>,
 }
 
 /// A PR's branch and commit as reported by GitHub.

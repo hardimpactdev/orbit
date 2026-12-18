@@ -13,7 +13,7 @@ use chrono::Utc;
 use futures::future::BoxFuture;
 use laravel::Application;
 use laravel::crypt::{Cipher, Encrypter};
-use orbit_agent::broker_handoff::{self as h, SourceRestart, marker};
+use orbit_broker_handoff::{self as h, SourceRestart, marker};
 use orbit_proto::hub_switch::{BrokerHandoffStage, BrokerHandoffStep};
 use orbit_proto::{ActionError, action};
 use serde_json::{Value, json};

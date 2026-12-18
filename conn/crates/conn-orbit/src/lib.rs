@@ -34,6 +34,7 @@ pub mod gateway;
 pub mod held_session;
 pub mod insights;
 pub mod linked;
+pub mod monogram;
 pub mod panels;
 pub mod profile;
 pub mod projects;
@@ -59,6 +60,10 @@ pub use gateway::{
     OrbitGateway,
 };
 pub use held_session::{HeldSessionError, HeldSessionRequest};
+pub use monogram::{
+    FALLBACK_MONOGRAM, PROJECT_COLOR_ORDER, ProjectIconFace, project_icon_face,
+    project_identity_color, project_label, project_monogram,
+};
 pub use panels::{
     OrbitPanelDescriptor, OrbitPanelPlatform, OrbitPanelTool, decode_panels, panel_to_wire,
 };
@@ -72,6 +77,11 @@ pub use profile::{
     merge_appearance, merge_device_section, merge_workspaces, parse_profile_appearance,
     parse_profile_device_section, parse_profile_panels, profile_panels_to_wire, same_workspaces,
     to_gateway_form, workspace_matches_project,
+};
+pub use projects::cache::{
+    CacheScope, CacheTicket, CachedOrigin, CachedProjectIdentity, CachedProjectSync,
+    CachedSyncError, CachedSyncOutcome, PROJECT_CACHE_SCHEMA_VERSION, ProjectCacheError,
+    ProjectIdentityCache,
 };
 pub use projects::{
     OrbitInstanceRoute, OrbitProject, OrbitProjectIcon, OrbitProjectSync, OrbitProjectsClient,

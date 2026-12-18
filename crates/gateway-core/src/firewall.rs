@@ -357,7 +357,9 @@ pub fn protected(
                 gateway.wireguard.get(),
                 "udp",
             )),
-            // `orbit-dns` answers on port 53 over UDP and TCP, for WireGuard peers only.
+            // `orbit-dns` answers on port 53 over UDP and TCP: on the WireGuard interface, and on the holder's `lan_ip`
+            // only from that address's /24 (the agent's `lan_dns` floor). WAN never reaches it, so an operator rule
+            // on port 53 collides with the role.
             "dns" => out.push(entry("private-dns", Some(role), 53, "any")),
             "ingress" => {
                 for (name, port) in [

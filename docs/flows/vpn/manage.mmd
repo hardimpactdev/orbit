@@ -6,6 +6,7 @@ sequenceDiagram
   participant E as Enabled extensions
   participant H as VPN hub
   participant N as Peers
+  participant D as dns holder
   alt No Gateway authority
     G--xC: 403
   else Show
@@ -38,8 +39,17 @@ sequenceDiagram
     end
   end
   opt Convergence or refresh
-    G->>H: Send verified hub policy
-    H-->>G: Public key and zone digest or Operation error
+    G->>H: Send verified hub policy, with the zone only when the hub holds dns and has not reported dns.converge
+    H-->>G: Public key, the zone digest when the zone was sent, or Operation error
+    alt dns holder reports dns.converge
+      G->>D: dns.converge with the canonical zone for its WireGuard address and lan_ip
+      D-->>G: Digest of the saved zone, answered on every address over UDP and TCP, or Operation error
+      G->>G: Refuse dns.digest_mismatch or record the applied key apart from the hub
+    else Older dns holder that is the hub
+      G->>G: The hub policy carried the zone
+    else Older dns holder that is not the hub
+      G->>G: Fail with dns.agent_unsupported
+    end
     G->>N: Apply peer policy to online peers
     N-->>G: Peer keys and applied input digests or peer errors
   end

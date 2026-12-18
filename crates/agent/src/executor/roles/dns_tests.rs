@@ -31,6 +31,8 @@ struct FakeService {
     fail_start: bool,
     fail_verify: bool,
     serving: bool,
+    /// The process outlives its stop (retirement never sees it exit).
+    lingers: bool,
 }
 
 impl Service for FakeService {
@@ -61,19 +63,29 @@ impl Service for FakeService {
         self.serving
     }
 
-    fn verify(&mut self, _: &Published) -> Result<(), String> {
+    fn verify(&mut self, _: &Published, _: Option<&Zone>) -> Result<(), String> {
         self.log.borrow_mut().push("verify");
         if self.fail_verify {
             return Err("no TCP answer".into());
         }
         Ok(())
     }
+
+    fn retire(&mut self) -> Result<(), String> {
+        self.log.borrow_mut().push("retire");
+        self.serving = false;
+        Ok(())
+    }
+
+    fn exited(&mut self) -> bool {
+        !self.lingers
+    }
 }
 
 /// The agent's listener as a few flags.
 struct FakeDns {
     log: Log,
-    zone: Option<Published>,
+    zone: RefCell<Option<Published>>,
     handed_over: RefCell<bool>,
     listening: RefCell<bool>,
     fail_release: bool,
@@ -83,7 +95,7 @@ impl FakeDns {
     fn serving(log: &Log) -> Self {
         Self {
             log: log.clone(),
-            zone: Some(published("10.6.0.1")),
+            zone: RefCell::new(Some(published("10.6.0.1"))),
             handed_over: RefCell::new(false),
             listening: RefCell::new(true),
             fail_release: false,
@@ -97,7 +109,7 @@ impl InProcess for FakeDns {
     }
 
     fn saved(&self) -> Result<Option<Published>, String> {
-        Ok(self.zone.clone())
+        Ok(self.zone.borrow().clone())
     }
 
     fn stop_for_handover(&self) -> Result<(), String> {
@@ -115,6 +127,12 @@ impl InProcess for FakeDns {
         *self.handed_over.borrow_mut() = false;
         *self.listening.borrow_mut() = true;
         Ok(())
+    }
+
+    fn withdraw(&self) -> Result<bool, String> {
+        self.log.borrow_mut().push("withdraw");
+        *self.listening.borrow_mut() = false;
+        Ok(self.zone.borrow_mut().take().is_some())
     }
 }
 
@@ -225,7 +243,7 @@ fn without_a_pin_or_a_zone_the_agent_keeps_serving() {
     assert!(log.borrow().is_empty());
 
     let dns = FakeDns {
-        zone: None,
+        zone: RefCell::new(None),
         ..FakeDns::serving(&log)
     };
     assert_eq!(
@@ -306,6 +324,8 @@ struct StandIn {
     port: u16,
     server: Option<Dns>,
     answer: bool,
+    /// Serves each zone the agent saves, as `orbit-dns` does.
+    reloads: bool,
 }
 
 impl Service for StandIn {
@@ -333,15 +353,34 @@ impl Service for StandIn {
         self.server.as_ref().is_some_and(Dns::is_listening)
     }
 
-    fn verify(&mut self, published: &Published) -> Result<(), String> {
+    fn verify(&mut self, published: &Published, previous: Option<&Zone>) -> Result<(), String> {
         if !self.answer {
             return Err("stand-in answers nothing".into());
         }
-        orbit_agent_vpn::dns::probe(
-            SocketAddr::new(published.listen, self.port),
-            &published.zone,
-            Duration::from_secs(5),
-        )
+        // `orbit-dns` reloads the file it watches; a stand-in that does not stays on its stale zone.
+        if self.reloads
+            && let (Some(server), Some(saved)) =
+                (&self.server, Dns::detached(&self.state).saved_zone()?)
+        {
+            server.resume_after_handover()?;
+            server.apply(saved)?;
+        }
+        published.listeners().into_iter().try_for_each(|address| {
+            orbit_agent_vpn::dns::verify_answers(
+                SocketAddr::new(address, self.port),
+                &published.zone,
+                previous,
+                Duration::from_secs(5),
+            )
+        })
+    }
+
+    fn retire(&mut self) -> Result<(), String> {
+        self.stop()
+    }
+
+    fn exited(&mut self) -> bool {
+        self.server.is_none()
     }
 }
 
@@ -371,6 +410,7 @@ fn the_port_moves_to_the_service_and_the_zone_file_stays() {
         port,
         server: None,
         answer: true,
+        reloads: false,
     };
     assert_eq!(
         handover(&mut service, &dns, Some(&pin())),
@@ -399,6 +439,7 @@ fn a_failed_handover_restores_in_process_serving_on_the_port() {
         port,
         server: None,
         answer: false,
+        reloads: false,
     };
     let err = handover(&mut service, &dns, Some(&pin())).unwrap_err();
     assert!(err.ends_with("the agent serves private DNS again"), "{err}");
@@ -508,4 +549,236 @@ fn the_unit_runs_on_its_own_with_only_the_bind_capability() {
     assert!(super::super::packages("dns", &s).is_empty());
     let addr: IpAddr = "10.6.0.1".parse().unwrap();
     assert_eq!(published("10.6.0.1").listen, addr);
+}
+
+// `dns.converge`, verification and retirement.
+
+fn dual(listen: &str, lan: &str, gateway: &str) -> Published {
+    serde_json::from_value(json!({
+        "listen": listen,
+        "lan": lan,
+        "zone": {"records": {"gateway.orbit": gateway}, "suffixes": {"test": "10.6.0.7"}}
+    }))
+    .unwrap()
+}
+
+#[test]
+fn an_upgraded_node_without_orbit_dns_answers_every_address_through_the_fallback() {
+    // A node on this agent whose orbit-dns.service does not own port 53 (no pin yet): `dns.converge` is served
+    // in-process, on the WireGuard and the LAN address, over UDP and TCP, and verified there.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    let dir = dir.path().to_string_lossy().into_owned();
+    let dns = start_in_process(runtime.handle().clone(), &dir, 0, || false);
+    let log = Log::default();
+    let mut service = FakeService {
+        log: log.clone(),
+        ..FakeService::default()
+    };
+    let zone = dual("127.0.0.1", "127.0.0.2", "10.6.0.2");
+    let out = publish(&mut service, &dns, zone.clone()).unwrap();
+    assert_eq!(out["served_by"], "agent");
+    assert_eq!(out["digest"], zone.digest());
+    assert!(
+        log.borrow().is_empty(),
+        "the absent service is never asked to verify"
+    );
+    for address in zone.listeners() {
+        let port = dns.port_of(address).expect("listening");
+        orbit_agent_vpn::dns::probe(
+            SocketAddr::new(address, port),
+            &zone.zone,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    }
+    // LAN removal: the next zone has no `lan`, its listener goes and the WireGuard one keeps answering.
+    let wireguard_only = published("127.0.0.1");
+    publish(&mut service, &dns, wireguard_only.clone()).unwrap();
+    assert_eq!(dns.port_of("127.0.0.2".parse().unwrap()), None);
+    assert_eq!(dns.saved_zone().unwrap().unwrap().lan, None);
+}
+
+#[test]
+fn a_stale_service_answer_fails_publication_and_restores_the_previous_zone() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    let dir = dir.path().to_string_lossy().into_owned();
+    let port = free_port();
+    let (dns, before) = serving_agent(&runtime, &dir, port);
+    // A service that took the port and never reloads its zone file.
+    let mut service = StandIn {
+        runtime: runtime.handle().clone(),
+        state: dir.clone(),
+        port,
+        server: None,
+        answer: true,
+        reloads: false,
+    };
+    assert_eq!(
+        handover(&mut service, &dns, Some(&pin())),
+        Ok(Outcome::HandedOver)
+    );
+    let mut next = before.clone();
+    next.zone
+        .records
+        .insert("gateway.orbit".into(), "10.6.0.20".parse().unwrap());
+    let err = publish(&mut service, &dns, next.clone()).unwrap_err();
+    assert!(err.starts_with("dns.verify_failed"), "{err}");
+    assert!(err.ends_with("the previous zone is served again"), "{err}");
+    assert_eq!(
+        dns.saved_zone().unwrap(),
+        Some(before.clone()),
+        "the last working zone"
+    );
+
+    // The same zone verifies once the service serves what was saved.
+    service.reloads = true;
+    let out = publish(&mut service, &dns, next.clone()).unwrap();
+    assert_eq!(out["served_by"], "orbit-dns");
+    assert_eq!(dns.saved_zone().unwrap(), Some(next));
+}
+
+#[test]
+fn a_service_that_stopped_serving_gives_publication_back_to_the_fallback() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    let dir = dir.path().to_string_lossy().into_owned();
+    let dns = Dns::start_with(runtime.handle().clone(), &dir, 0, true);
+    assert!(dns.is_handed_over());
+    let mut gone = FakeService::default();
+    let out = publish(&mut gone, &dns, published("127.0.0.1")).unwrap();
+    assert_eq!(out["served_by"], "agent");
+    assert!(!dns.is_handed_over() && dns.is_listening());
+}
+
+#[test]
+fn deferred_outcomes_record_the_role_installed_but_never_applied() {
+    assert!(Outcome::NoPin.problem().is_some());
+    assert!(Outcome::NoZone.problem().is_some());
+    assert!(Outcome::Serving.problem().is_none());
+    assert!(Outcome::HandedOver.problem().is_none());
+}
+
+#[test]
+fn retirement_stops_the_service_before_the_zone_and_is_idempotent_across_a_crash() {
+    let log = Log::default();
+    let dns = FakeDns::serving(&log);
+    let mut service = FakeService {
+        log: log.clone(),
+        serving: true,
+        ..FakeService::default()
+    };
+    let removed = RefCell::new(0);
+    let remove = || {
+        *removed.borrow_mut() += 1;
+        log.borrow_mut().push("remove");
+        Ok(vec![json!({"step": "remove unit"})])
+    };
+    let out = retire(&mut service, &dns, remove).unwrap();
+    assert_eq!(*log.borrow(), ["retire", "withdraw", "remove"]);
+    assert_eq!(out["zone_withdrawn"], true);
+
+    // A crash after the stop and before the file went: the service is already gone, the file is still there.
+    *dns.zone.borrow_mut() = Some(published("10.6.0.1"));
+    log.borrow_mut().clear();
+    let out = retire(&mut service, &dns, || Ok(Vec::new())).unwrap();
+    assert_eq!(*log.borrow(), ["retire", "withdraw"]);
+    assert_eq!(out["zone_withdrawn"], true);
+    // Everything done: again is a no-op that succeeds.
+    let out = retire(&mut service, &dns, || Ok(Vec::new())).unwrap();
+    assert_eq!(out["zone_withdrawn"], false);
+    assert_eq!(*removed.borrow(), 1);
+}
+
+#[test]
+fn retirement_keeps_the_zone_while_the_service_process_lives() {
+    let log = Log::default();
+    let dns = FakeDns::serving(&log);
+    let mut service = FakeService {
+        log: log.clone(),
+        lingers: true,
+        ..FakeService::default()
+    };
+    let err = retire(&mut service, &dns, || unreachable!()).unwrap_err();
+    assert!(err.starts_with("dns.retire_failed"), "{err}");
+    assert_eq!(*log.borrow(), ["retire"]);
+    assert!(dns.zone.borrow().is_some(), "vpn/dns.json is kept");
+}
+
+#[test]
+fn retirement_with_the_real_server_frees_the_port_and_deletes_the_zone() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    let dir = dir.path().to_string_lossy().into_owned();
+    let port = free_port();
+    let (dns, _) = serving_agent(&runtime, &dir, port);
+    let mut service = StandIn {
+        runtime: runtime.handle().clone(),
+        state: dir.clone(),
+        port,
+        server: None,
+        answer: true,
+        reloads: false,
+    };
+    handover(&mut service, &dns, Some(&pin())).unwrap();
+    retire(&mut service, &dns, || Ok(Vec::new())).unwrap();
+    assert!(!service.serving() && !dns.is_listening());
+    assert!(fs::metadata(format!("{dir}/vpn/dns.json")).is_err());
+    std::net::TcpListener::bind(("127.0.0.1", port)).expect("port 53 stand-in is free");
+}
+
+#[test]
+fn a_cold_dns_only_install_defers_then_serves_the_first_zone_and_hands_it_over() {
+    // A node that holds `dns` and not `vpn`, with no zone yet: the pinned install is deferred (never verified), the
+    // first `dns.converge` is served by the fallback, and the next install moves port 53 to the service.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    let dir = dir.path().to_string_lossy().into_owned();
+    let port = free_port();
+    let dns = start_in_process(runtime.handle().clone(), &dir, port, || false);
+    assert!(
+        !dns.is_listening(),
+        "nothing to serve before the first zone"
+    );
+    let mut service = StandIn {
+        runtime: runtime.handle().clone(),
+        state: dir.clone(),
+        port,
+        server: None,
+        answer: true,
+        reloads: true,
+    };
+    assert_eq!(
+        handover(&mut service, &dns, Some(&pin())),
+        Ok(Outcome::NoZone)
+    );
+    assert!(!service.serving(), "a deferred install starts nothing");
+
+    let zone = published("127.0.0.1");
+    let out = publish(&mut service, &dns, zone.clone()).unwrap();
+    assert_eq!(out["served_by"], "agent");
+    orbit_agent_vpn::dns::probe(
+        SocketAddr::new(zone.listen, port),
+        &zone.zone,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    assert_eq!(
+        handover(&mut service, &dns, Some(&pin())),
+        Ok(Outcome::HandedOver)
+    );
+    let mut next = zone.clone();
+    next.zone
+        .records
+        .insert("gateway.orbit".into(), "10.6.0.30".parse().unwrap());
+    let out = publish(&mut service, &dns, next.clone()).unwrap();
+    assert_eq!(out["served_by"], "orbit-dns");
+    orbit_agent_vpn::dns::probe(
+        SocketAddr::new(next.listen, port),
+        &next.zone,
+        Duration::from_secs(5),
+    )
+    .unwrap();
 }

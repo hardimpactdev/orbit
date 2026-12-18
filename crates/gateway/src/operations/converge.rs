@@ -101,7 +101,15 @@ pub fn converge_runtimes<'a>(
             .collect();
         let scope = roles.clone();
         let target = Target::of(&n, Some(&scope));
-        let mut params = role_params(&target, &roles, false, &state.domain_suffix, None).await?;
+        let mut params = role_params(
+            &target,
+            &roles,
+            false,
+            &state.domain_suffix,
+            None,
+            &state.github_api,
+        )
+        .await?;
         params["runtimes"] = json!(runtimes);
         let res = super::send_action(state, node, action::NODE_CONVERGE, params).await?;
         if let Ok(fresh) = serde_json::from_value::<NodeState>(res["state"].clone())
@@ -579,6 +587,7 @@ async fn apply(
             full,
             &state.domain_suffix,
             work.fleet_root_ca.as_deref(),
+            &state.github_api,
         )
         .await?;
         attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
@@ -675,6 +684,7 @@ pub(crate) async fn role_params(
     full: bool,
     domain: &str,
     fleet_root_ca: Option<&str>,
+    github_api: &str,
 ) -> Result<Value, String> {
     let Some(node) = db::get_node(&target.node).await.map_err(db_err)? else {
         return Err("node was removed".into());
@@ -720,10 +730,12 @@ pub(crate) async fn role_params(
         );
         // Mint the ephemeral 35-minute presigned S3 GET URL ONLY at dispatch time inside the
         // sealed `node.converge` payload (never persisted to `operations`, `operation_steps`, or logs).
-        // Without an active release the payload carries no `station`: the agent keeps running
-        // existing Instances on their installed Station and refuses to create new ones.
+        // Without an active release at or above the reader-capable floor
+        // (`station::STATION_FLOOR_COMMIT`, by commit ancestry) the payload carries no `station`:
+        // the agent keeps running existing Instances on their installed Station and refuses to
+        // create new ones.
         if node.agent && node.platform == "linux" {
-            match crate::gateway_release::station::mint_active_station_pin().await {
+            match crate::gateway_release::station::mint_active_station_pin(github_api).await {
                 Ok(station) => params["station"] = json!(station),
                 Err(err) if err.is_unavailable() => {
                     tracing::warn!(
@@ -746,15 +758,30 @@ async fn attach_dns_pin(params: &mut Value, roles: &[String], node: &str, github
     if !roles.iter().any(|r| r == "dns") {
         return;
     }
+    if let Some(pin) = dns_pin_for(node, github_api).await {
+        params["dns"] = pin;
+    }
+}
+
+/// The `orbit-dns` pin for the managed Linux `node`, signed for it alone; `None` without a verified build. Only an
+/// order that installs or converges the `dns` role carries it: `dns.converge` zone updates never mint a download grant.
+async fn dns_pin_for(node: &str, github_api: &str) -> Option<Value> {
     match db::get_node(node).await {
         Ok(Some(n)) if n.agent && n.platform == "linux" => {}
-        _ => return,
+        _ => return None,
     }
     match crate::gateway_release::agent_assets::dns_pin(github_api, node).await {
-        Ok(Some(pin)) => params["dns"] = json!(pin),
-        Ok(None) => {}
-        Err(err) => tracing::warn!(%node, "dns converge carries no orbit-dns pin: {err}"),
+        Ok(pin) => pin.map(|pin| json!(pin)),
+        Err(err) => {
+            tracing::warn!(%node, "dns order carries no orbit-dns pin: {err}");
+            None
+        }
     }
+}
+
+/// The `dns` role install's pin (`role.add dns`, [`orbit_gateway_core::state::Hooks::dns_pin`]).
+pub(crate) async fn dns_pin_params(state: &AppState, node: &str) -> Option<Value> {
+    dns_pin_for(node, &state.github_api).await
 }
 
 /// The broker config ([`orbit_proto::nats::BrokerConfig`]) for a converge of `roles` on `node` that includes `nats`,
