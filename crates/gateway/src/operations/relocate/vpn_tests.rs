@@ -550,3 +550,123 @@ async fn generic_role_add_and_remove_still_refuse_vpn(app: Application) {
     assert!(agent.runs().is_empty());
     assert_eq!(role("src", "vpn").await.as_deref(), Some("active"));
 }
+
+/// Holds `node` as a shared Hub FIFO owner, as a running Instance deploy does, until [`release`] finishes it.
+async fn shared_owner(node: &str) -> db::Operation {
+    let op = crate::operations::record(
+        node,
+        crate::operations::kinds::instances::DEPLOY,
+        json!({"instance_id": 999, "commit": "0123456789abcdef0123456789abcdef01234567"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(op.status, db::Status::Running);
+    op
+}
+
+async fn release(mut op: db::Operation) {
+    op.status = db::Status::Succeeded;
+    op.finished_at = Some(Utc::now());
+    db::finish_operation(&op).await.unwrap();
+}
+
+/// A relocation admitted while another Operation owns the target waits `queued`. The VPN may change meanwhile: once
+/// the relocation owns both nodes it checks its plan again and refuses before any switch is staged, so no peer is left
+/// on the retired hub. An unchanged VPN moves as admitted.
+#[laravel::test(app = app::<OK>)]
+async fn a_queued_relocation_rechecks_its_plan_before_staging(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    fleet(&agent).await;
+
+    let queued = async |change: &str| {
+        let owner = shared_owner("dst").await;
+        let (status, reply) = relocate(&s, "dst").await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{change}: {reply}");
+        assert_eq!(reply["data"]["status"], "queued", "{change}: {reply}");
+        (owner, reply["data"]["id"].as_str().unwrap().to_owned())
+    };
+    let refused_without_disruption = async |id: &str, code: &str| {
+        let done = finished(&s, id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["error_code"], code, "{done}");
+        assert!(agent.runs().is_empty(), "{:?}", orders(&agent.runs()));
+        assert_eq!(role("src", "vpn").await.as_deref(), Some("active"));
+        assert_eq!(role("src", "dns").await.as_deref(), Some("active"));
+        assert_eq!(role("dst", "vpn").await, None);
+        let settings = store::settings().await.unwrap().unwrap();
+        assert_eq!(settings.hub_node.as_deref(), Some("src"));
+        assert_eq!(settings.address, "10.44.0.1/24");
+    };
+
+    // A managed Node joins the hub while the relocation waits.
+    let (owner, id) = queued("a new peer").await;
+    online(
+        &agent,
+        "late",
+        "10.0.0.14",
+        "10.44.0.8",
+        "QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQA=",
+        &[],
+    )
+    .await;
+    release(owner).await;
+    refused_without_disruption(&id, "vpn.plan_stale").await;
+    let done = finished(&s, &id).await;
+    assert!(
+        done["error"].as_str().unwrap().contains("joined: [late]"),
+        "{done}"
+    );
+    db::sql("DELETE FROM nodes WHERE name = 'late'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+
+    // An imported peer joins the hub while the relocation waits.
+    let (owner, id) = queued("an imported peer").await;
+    store::insert_peer(
+        &store::Peer {
+            name: "laptop".into(),
+            address: "10.44.0.9".parse().unwrap(),
+            public_key: "LLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLLA=".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    release(owner).await;
+    refused_without_disruption(&id, "vpn.imported_peers_present").await;
+    store::delete_peer("laptop").await.unwrap();
+
+    // An operator device takes a WireGuard key while the relocation waits.
+    let (owner, id) = queued("an unmanaged peer").await;
+    online(
+        &agent,
+        "mac",
+        "10.0.0.13",
+        "10.44.0.77",
+        "MMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMMA=",
+        &[],
+    )
+    .await;
+    db::node_settings::set_platform("mac", "macos")
+        .await
+        .unwrap();
+    release(owner).await;
+    refused_without_disruption(&id, "vpn.unmanaged_peers_present").await;
+    db::sql("DELETE FROM nodes WHERE name = 'mac'")
+        .unwrap()
+        .statement()
+        .await
+        .unwrap();
+
+    // Nothing changed while it waited: the relocation moves the hub as admitted.
+    let (owner, id) = queued("nothing").await;
+    release(owner).await;
+    let done = finished(&s, &id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(role("dst", "vpn").await.as_deref(), Some("active"));
+    assert_eq!(role("src", "vpn").await, None);
+    assert_eq!(store::active_hubs().await.unwrap(), 1);
+}

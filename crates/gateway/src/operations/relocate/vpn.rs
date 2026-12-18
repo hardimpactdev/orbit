@@ -291,7 +291,7 @@ async fn admit(a: Admission<'_>) -> ApiResult<Map<String, Value>> {
     let plan = if continuing {
         continued_plan(&a).await?
     } else {
-        new_plan(&a).await?
+        new_plan(&a, Check::Admission).await?
     };
     Ok(Map::from_iter([(
         "vpn".to_owned(),
@@ -323,7 +323,15 @@ async fn continued_plan(a: &Admission<'_>) -> ApiResult<Plan> {
     Ok(plan)
 }
 
-async fn new_plan(a: &Admission<'_>) -> ApiResult<Plan> {
+/// Where the plan is checked: at the request, or again by the job once it owns both nodes and every VPN send.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Check {
+    Admission,
+    /// The job holds the VPN send claim itself, so only a running `vpn.converge` counts as another VPN change.
+    Job,
+}
+
+async fn new_plan(a: &Admission<'_>, check: Check) -> ApiResult<Plan> {
     let (source, target) = (a.source, a.target);
     let Some(settings) = store::settings().await? else {
         return Err(refused(
@@ -357,9 +365,10 @@ async fn new_plan(a: &Admission<'_>) -> ApiResult<Plan> {
         ));
     }
     let locks = &a.state.locks;
-    if ["hub", "policy"]
-        .iter()
-        .any(|name| locks.held(&Key::new(ResourceKind::VpnSend, *name)))
+    if (check == Check::Admission
+        && ["hub", "policy"]
+            .iter()
+            .any(|name| locks.held(&Key::new(ResourceKind::VpnSend, *name))))
         || vpn_converge_running().await?
     {
         return Err(refused(
@@ -512,11 +521,57 @@ fn step_for(prefix: &str, node: &str) -> String {
     format!("{prefix}-{node}")
 }
 
+/// Checks the admitted plan again before anything is staged. A relocation may wait `queued` behind another owner of
+/// either node, and VPN changes go on meanwhile: a Node or an imported peer may join the hub, another node may take
+/// `vpn`, or a converge may start. Every admission check runs again, now that the job owns both nodes and every VPN
+/// send, and the managed peers must be the ones the plan stages: a stale plan would leave a peer on the retired hub.
+async fn recheck(m: &Movement, plan: &Plan) -> Result<(), JobError> {
+    let node = async |name: &str| {
+        db::get_node(name)
+            .await
+            .map_err(db_err)?
+            .ok_or_else(|| JobError::coded("node.not_found", format_args!("node {name} not found")))
+    };
+    let (source, target) = (node(&m.from).await?, node(&m.to).await?);
+    let admission = Admission {
+        state: &m.state,
+        source: &source,
+        target: &target,
+    };
+    let fresh = new_plan(&admission, Check::Job)
+        .await
+        .map_err(|refusal| JobError::coded(refusal.code, refusal.message))?;
+    let admitted = Plan {
+        switch_operation: None,
+        ..plan.clone()
+    };
+    if fresh == admitted {
+        return Ok(());
+    }
+    let names = |p: &Plan| -> std::collections::BTreeSet<String> {
+        p.movers().map(|p| p.name.clone()).collect()
+    };
+    let (now, then) = (names(&fresh), names(&admitted));
+    let joined: Vec<_> = now.difference(&then).cloned().collect();
+    let left: Vec<_> = then.difference(&now).cloned().collect();
+    Err(JobError::coded(
+        "vpn.plan_stale",
+        format_args!(
+            "the VPN changed while the relocation waited (joined: [{}], left: [{}]); send the request again",
+            joined.join(", "),
+            left.join(", ")
+        ),
+    ))
+}
+
 /// Stages every participant: the target passively first, then the source and each peer. Nothing changes on any node.
 async fn stage(m: &Movement) -> JobResult {
     let plan = Plan::of(m)?;
     if let Some(done) = load_step(STAGED).await? {
         return Ok(done);
+    }
+    if load_step(DEADLINE).await?.is_none() {
+        recheck(m, &plan).await?;
     }
     let deadline = match load_step(DEADLINE).await? {
         Some(done) => serde_json::from_value(done["deadline"].clone())

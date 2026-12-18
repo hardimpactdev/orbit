@@ -84,6 +84,8 @@ If a server fails to move, the relocation stops there. A server that failed befo
 - Another VPN change is running (`operation.target_busy`).
 - The destination has no WireGuard address in the VPN subnet or no key (`validation.failed`).
 
+A request admitted while another Operation holds either Node waits `queued`. When it starts, Orbit runs these checks again before it stages anything. If a Node or an imported peer joined the hub while it waited, the Operation fails with that refusal's code or `vpn.plan_stale`, and nothing changes. Send the request again.
+
 Two hubs are never active at the same time:
 
 1. The destination stages the new hub passively. The source and every managed peer then stage a switch to it under one deadline, each keeping its NATS broker. If any Node can't stage, the Operation fails before anything changes.

@@ -30,6 +30,7 @@ sequenceDiagram
     end
     alt vpn
       Note over G,T: The target takes no role.add and no rollback sends role.remove
+      G->>G: Once both Nodes are owned, check the plan again (vpn.plan_stale when the VPN changed while queued)
       G->>T: Stage the new hub passively (hub_switch.prepare)
       G->>S: Stage the source as a peer of the new hub
       loop each managed peer
