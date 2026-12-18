@@ -1,4 +1,4 @@
-//! What `node:update` writes: a node's name, platform and WireGuard public key.
+//! What `node:update` writes: a node's name, platform, WireGuard public key, LAN address and private resolver override.
 
 use laravel::db::AssertSqlSafe;
 
@@ -45,6 +45,30 @@ pub async fn set_lan_ip(node: &str, address: Option<std::net::Ipv4Addr>) -> Resu
         .statement()
         .await?;
     realtime::updated(Record::Node(node)).await
+}
+
+/// Sets or clears the node's private resolver override. Null gives the active `dns` holder's WireGuard address.
+pub async fn set_dns_server_override(
+    node: &str,
+    address: Option<std::net::Ipv4Addr>,
+) -> Result<()> {
+    sql("UPDATE nodes SET dns_server_override = ?2 WHERE name = ?1")?
+        .bind(node)
+        .bind(address.map(|ip| ip.to_string()))
+        .statement()
+        .await?;
+    realtime::updated(Record::Node(node)).await
+}
+
+/// The nodes whose resolver override is `address`, by name.
+pub async fn nodes_resolving_at(address: std::net::Ipv4Addr) -> Result<Vec<String>> {
+    sql("SELECT name FROM nodes WHERE dns_server_override = ?1 ORDER BY name")?
+        .bind(address.to_string())
+        .select()
+        .await?
+        .iter()
+        .map(|r| r.try_get(0))
+        .collect()
 }
 
 pub async fn set_settings(node: &str, settings: &orbit_proto::RoleSettings) -> Result<()> {

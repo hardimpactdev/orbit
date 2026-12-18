@@ -137,6 +137,9 @@ pub struct Node {
     /// The socket address that identifies this node on the API.
     pub wireguard_ip: Option<String>,
     pub lan_ip: Option<String>,
+    /// The node's private resolver when it is not the active `dns` holder's WireGuard address: that holder's
+    /// WireGuard address or `lan_ip`. Null gives the default.
+    pub dns_server_override: Option<String>,
     /// Whether this node runs a managed agent.
     pub agent: bool,
     /// Per-node role settings (Caddy ports, Incus project/pool, ZFS dataset/ARC cap, Mailpit ports).
@@ -345,11 +348,12 @@ fn node_row(r: &Row) -> Result<Node> {
         wireguard_ip: r.try_get(9)?,
         agent: r.try_get::<i64>(10)? != 0,
         lan_ip: r.try_get(11)?,
+        dns_server_override: r.try_get(12)?,
     })
 }
 
 pub async fn get_node(name: &str) -> Result<Option<Node>> {
-    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip FROM nodes WHERE name = ?1")?
+    let row = sql("SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override FROM nodes WHERE name = ?1")?
         .bind(name)
         .select_one()
         .await?;
@@ -366,7 +370,7 @@ pub async fn get_node(name: &str) -> Result<Option<Node>> {
 /// Nodes ordered by name, starting after `after`.
 pub async fn list_nodes(after: Option<&str>, limit: usize) -> Result<Vec<Node>> {
     let rows = sql(
-        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip FROM nodes
+        "SELECT name, host, version, created_at, nats_key, seal_key, platform, wireguard_public_key, settings, wireguard_ip, agent, lan_ip, dns_server_override FROM nodes
          WHERE ?1 IS NULL OR name > ?1 ORDER BY name LIMIT ?2",
     )?
     .bind(after)

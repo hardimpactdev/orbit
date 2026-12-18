@@ -31,6 +31,12 @@ async fn node(name: &str, address: &str, role: Option<&str>) {
             .await
             .unwrap();
     }
+    // Enrollment gives the hub `dns` with `vpn`: its WireGuard address is every peer's private resolver.
+    if role == Some("vpn") {
+        db::set_role(name, "dns", "active", Utc::now())
+            .await
+            .unwrap();
+    }
 }
 
 async fn seed_existing_vpn() {
@@ -272,4 +278,284 @@ async fn removing_a_managed_private_route_does_not_restore_its_imported_answer(a
     assert_eq!(dns["records"]["shop.example.com"], Value::Null);
     assert_eq!(dns["overrides"]["beast"]["shop.example.com"], Value::Null);
     assert_eq!(dns["overrides"]["beast"]["test"], "192.168.6.20");
+}
+
+/// Peers answer with their own key. The `dns` node's LAN listener answers `beast` but not `shark`.
+fn resolver_agent() -> Application {
+    crate::app::testing_with(|state| {
+        let agent = Agent::new_with_node(|node, kind, params| match kind {
+            action::VPN_CONVERGE => Ok(json!({
+                "wireguard": {"public_key": key(1)},
+                "dns": {"digest": "a".repeat(64)}
+            })),
+            action::NODE_WIREGUARD_CONVERGE => {
+                let checked = !params["dns"]["check"].is_null();
+                if checked && node == "shark" {
+                    return Err(orbit_proto::ActionError::from(
+                        "dns.private_unresolved: vpn.orbit",
+                    ));
+                }
+                let byte = match node {
+                    "beast" => 33,
+                    "shark" => 34,
+                    _ => 35,
+                };
+                Ok(json!({
+                    "public_key": key(byte),
+                    "dns": {"server": params["dns"]["server"], "checked": checked}
+                }))
+            }
+            _ => Ok(json!({})),
+        });
+        state.bus = std::sync::Arc::new(
+            Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+        );
+    })
+}
+
+/// A converged VPN whose hub `vpn` also serves `dns` at `10.44.0.1` and on its LAN at `192.168.6.1`, with the online
+/// peers `beast` (`10.44.0.5`) and `shark` (`10.44.0.17`).
+async fn resolver_fleet(s: &crate::api::tests::TestState) {
+    let agent = s.bus.agent().unwrap();
+    node("vpn", "10.44.0.1", Some("vpn")).await;
+    db::node_settings::set_lan_ip("vpn", Some("192.168.6.1".parse().unwrap()))
+        .await
+        .unwrap();
+    node("beast", "10.44.0.5", None).await;
+    node("shark", "10.44.0.17", None).await;
+    for name in ["vpn", "beast", "shark"] {
+        db::record_seal_key(name, &agent.seal_key(name))
+            .await
+            .unwrap();
+    }
+    for name in ["beast", "shark"] {
+        crate::presence::test_seen(name, "0.1.0", Utc::now())
+            .await
+            .unwrap();
+    }
+    seed_existing_vpn().await;
+    let (status, reply) = call(s, Method::POST, CONVERGE, None).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{reply}");
+    let outcome = finished(s, reply["data"]["id"].as_str().unwrap()).await;
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+}
+
+async fn patch_node(
+    s: &crate::api::tests::TestState,
+    node: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    call(
+        s,
+        Method::PATCH,
+        &format!("/api/v1/nodes/{node}"),
+        Some(body),
+    )
+    .await
+}
+
+fn stored_override(node: &db::Node) -> Option<&str> {
+    node.dns_server_override.as_deref()
+}
+
+#[laravel::test(app = resolver_agent)]
+async fn each_peer_gets_its_own_resolver_and_an_override_converges_only_its_node(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    resolver_fleet(&s).await;
+    let peers: Vec<_> = agent
+        .runs()
+        .into_iter()
+        .filter(|r| r.kind == action::NODE_WIREGUARD_CONVERGE)
+        .collect();
+    assert_eq!(peers.len(), 2);
+    for run in &peers {
+        assert_eq!(run.params["dns"]["server"], "10.44.0.1", "{}", run.node);
+        assert!(run.params["dns"].get("check").is_none(), "{}", run.node);
+    }
+    let policy = store::settings().await.unwrap().unwrap().peer_policy;
+    assert!(policy.is_some());
+
+    // An override sends one order, to that node only: the shared policy and the other peer stay as they are.
+    let before = agent.runs().len();
+    let (status, reply) =
+        patch_node(&s, "beast", json!({"dns_server_override": "192.168.6.1"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["dns_server_override"], "192.168.6.1");
+    assert_eq!(reply["data"]["dns_server"], "192.168.6.1");
+    assert_eq!(reply["meta"]["dns_server_converge"]["dns"]["checked"], true);
+    let sent = agent.runs()[before..].to_vec();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].node, "beast");
+    assert_eq!(sent[0].kind, action::NODE_WIREGUARD_CONVERGE);
+    assert_eq!(sent[0].params["dns"]["server"], "192.168.6.1");
+    assert_eq!(sent[0].params["dns"]["check"]["private"], "vpn.orbit");
+    assert_eq!(sent[0].params["dns"]["check"]["public"], "example.com");
+    assert_eq!(
+        store::settings().await.unwrap().unwrap().peer_policy,
+        policy
+    );
+    // The `dns` node keeps the LAN address a node resolves at.
+    let (status, reply) = patch_node(&s, "vpn", json!({"lan_ip": "192.168.6.2"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.dns_server_override_in_use");
+    let (_, shark) = call(&s, Method::GET, "/api/v1/nodes/shark", None).await;
+    assert_eq!(shark["data"]["dns_server"], "10.44.0.1");
+    assert_eq!(shark["data"]["dns_server_override"], Value::Null);
+
+    // A fleet-wide push keeps each peer's own resolver.
+    let (_, reply) = call(&s, Method::POST, CONVERGE, None).await;
+    finished(&s, reply["data"]["id"].as_str().unwrap()).await;
+    let pushed = agent.runs();
+    let last = |node: &str| {
+        pushed
+            .iter()
+            .rfind(|r| r.node == node && r.kind == action::NODE_WIREGUARD_CONVERGE)
+            .unwrap()
+            .params["dns"]["server"]
+            .clone()
+    };
+    assert_eq!(last("beast"), "192.168.6.1");
+    assert_eq!(last("shark"), "10.44.0.1");
+
+    // Omitted preserves the override.
+    let (status, reply) = patch_node(&s, "beast", json!({"lan_ip": "192.168.6.40"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["dns_server_override"], "192.168.6.1");
+
+    // `null` clears it back to the `dns` node's WireGuard address.
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "beast", json!({"dns_server_override": null})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["data"]["dns_server_override"], Value::Null);
+    assert_eq!(reply["data"]["dns_server"], "10.44.0.1");
+    let sent = agent.runs()[before..].to_vec();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].node, "beast");
+    assert_eq!(sent[0].params["dns"]["server"], "10.44.0.1");
+    assert!(sent[0].params["dns"].get("check").is_none());
+
+    let before = agent.runs().len();
+    let (status, reply) = patch_node(&s, "beast", json!({"dns_server_override": null})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["meta"]["skipped"], "node.unchanged");
+    assert_eq!(agent.runs().len(), before);
+}
+
+#[laravel::test(app = resolver_agent)]
+async fn a_resolver_override_must_be_an_address_the_dns_node_proves_it_serves(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    resolver_fleet(&s).await;
+    let before = agent.runs().len();
+    for (body, status, code) in [
+        (
+            "10.44.0.17",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        ),
+        (
+            "192.168.6.2",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        ),
+        (
+            "8.8.8.8",
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "validation.failed",
+        ),
+    ] {
+        let (got, reply) = patch_node(&s, "beast", json!({"dns_server_override": body})).await;
+        assert_eq!(got, status, "{body}: {reply}");
+        assert_eq!(reply["error"]["code"], code, "{body}");
+    }
+    let (status, reply) = patch_node(&s, "vpn", json!({"dns_server_override": "10.44.0.1"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.dns_server_override_unmanaged");
+    assert_eq!(agent.runs().len(), before, "a refusal sends nothing");
+    assert_eq!(
+        stored_override(&db::get_node("beast").await.unwrap().unwrap()),
+        None
+    );
+
+    // `shark` cannot reach the LAN listener: the change is undone and `shark` gets its previous resolver back.
+    let (status, reply) =
+        patch_node(&s, "shark", json!({"dns_server_override": "192.168.6.1"})).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{reply}");
+    assert_eq!(
+        reply["error"]["code"],
+        "node.dns_server_override_unreachable"
+    );
+    assert_eq!(
+        stored_override(&db::get_node("shark").await.unwrap().unwrap()),
+        None
+    );
+    let sent = agent.runs()[before..].to_vec();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent.iter().all(|r| r.node == "shark"));
+    assert_eq!(sent[0].params["dns"]["server"], "192.168.6.1");
+    assert_eq!(sent[1].params["dns"]["server"], "10.44.0.1");
+
+    // A LAN resolver is proven from the node, so an offline node cannot take one. Its WireGuard address needs no
+    // proof: the node gets it when it comes back.
+    node("cold", "10.44.0.19", None).await;
+    let (status, reply) =
+        patch_node(&s, "cold", json!({"dns_server_override": "192.168.6.1"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "node.offline");
+    let (status, reply) = patch_node(&s, "cold", json!({"dns_server_override": "10.44.0.1"})).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert!(
+        reply["meta"]["dns_server_converge"]["error"].is_string(),
+        "{reply}"
+    );
+    assert_eq!(
+        stored_override(&db::get_node("cold").await.unwrap().unwrap()),
+        Some("10.44.0.1")
+    );
+    db::record_seal_key("cold", &agent.seal_key("cold"))
+        .await
+        .unwrap();
+    vpn::converge_node(&s, "cold", vpn::PeerConverge::IfChanged)
+        .await
+        .unwrap();
+    let recovered = agent
+        .runs()
+        .into_iter()
+        .rfind(|r| r.node == "cold")
+        .unwrap();
+    assert_eq!(recovered.params["dns"]["server"], "10.44.0.1");
+}
+
+#[laravel::test(app = resolver_agent)]
+async fn no_or_several_dns_nodes_refuse_a_resolver_instead_of_using_the_hub(app: Application) {
+    let s = state(&app).await;
+    resolver_fleet(&s).await;
+    db::delete_role("vpn", "dns").await.unwrap();
+    let (status, reply) =
+        patch_node(&s, "beast", json!({"dns_server_override": "10.44.0.1"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "dns.owner_missing");
+    let error = vpn::converge_node(&s, "beast", vpn::PeerConverge::Full)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "dns.owner_missing");
+    let (_, beast) = call(&s, Method::GET, "/api/v1/nodes/beast", None).await;
+    assert_eq!(beast["data"]["dns_server"], Value::Null);
+
+    for holder in ["vpn", "shark"] {
+        db::set_role(holder, "dns", "active", Utc::now())
+            .await
+            .unwrap();
+    }
+    let (status, reply) = patch_node(&s, "beast", json!({"dns_server_override": null})).await;
+    assert_eq!(status, StatusCode::OK, "null is no change: {reply}");
+    let (status, reply) =
+        patch_node(&s, "beast", json!({"dns_server_override": "10.44.0.1"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(reply["error"]["code"], "dns.owner_ambiguous");
+    let error = vpn::converge_node(&s, "beast", vpn::PeerConverge::Full)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "dns.owner_ambiguous");
 }

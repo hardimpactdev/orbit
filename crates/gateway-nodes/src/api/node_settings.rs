@@ -4,6 +4,10 @@
 //!   (subjects, consumer, permissions), so only a node whose agent never connected (an operator device) is renamed. The
 //!   WireGuard key is set only for an operator device: a Linux node's agent makes its own key. Setting
 //!   `wireguard_ip` or `wireguard_public_key` needs Gateway authority; a grant to the node is not enough.
+//! - `dns_server_override` names the node's private resolver: the active `dns` holder's WireGuard address or its
+//!   recorded `lan_ip`, never another address. `null` clears it back to the holder's WireGuard address. A change
+//!   re-converges only that node's WireGuard peer; a `lan_ip` resolver must answer the node's check there, or the change
+//!   is undone.
 //! - `POST /nodes/{node}/roles/{role}/relocate` with `force: true` and an optional `from`: moves `websocket`
 //!   or `ingress` to `{node}` (Operation `node.role_relocate`, [`crate::operations::relocate`]). Hub (`gateway`) stays
 //!   on its serving host: a request to move it is refused with `422 validation.failed`.
@@ -12,7 +16,9 @@
 //! `SetNodeWireGuardKeyAction`, `RelocateNodeRoleRequest` and `NodeRoleRelocateInput::prepare`. Left out with their
 //! features: `reboot_hold`, `primary_agent`, `apps`, `nested_fleet`, `instance_host` and `ci`.
 
-use axum::{Extension, Json, body::Bytes, extract::Path};
+use std::net::Ipv4Addr;
+
+use axum::{Extension, Json, body::Bytes, extract::Path, http::StatusCode};
 use laravel::{container::Inject, http::middleware::Timeout};
 use serde_json::{Map, Value, json};
 
@@ -414,6 +420,7 @@ async fn update(
             "lan_ip",
             "wireguard_public_key",
             "settings",
+            "dns_server_override",
         ],
     )?;
     update_node(&state, &caller, &node, body).await
@@ -444,7 +451,7 @@ async fn update_node(
     if body.is_empty() {
         return Err(ApiError::validation(
             "body",
-            "The request body must contain at least one of name, platform, lan_ip, wireguard_ip, wireguard_public_key, or settings.",
+            "The request body must contain at least one of name, platform, lan_ip, wireguard_ip, wireguard_public_key, settings, or dns_server_override.",
         ));
     }
     let requested_name = string(&body, "name")?;
@@ -519,6 +526,18 @@ async fn update_node(
         .filter(|raw| raw != &current.lan_ip)
         .map(|raw| crate::lan::validate(raw.as_deref()))
         .transpose()?;
+    let resolver = match opt_string(&body, "dns_server_override")? {
+        None => None,
+        Some(raw) => {
+            let next = raw.as_deref().map(parse_resolver).transpose()?;
+            if next.map(|ip| ip.to_string()) != current.dns_server_override {
+                super::require_access(state, caller, &access::Scope::Gateway).await?;
+                Some((next, check_resolver(state, &current, next).await?))
+            } else {
+                None
+            }
+        }
+    };
     let settings = match body.get("settings") {
         None => None,
         Some(raw) => {
@@ -628,6 +647,22 @@ async fn update_node(
             "Deactivate the Cluster and finish its Router changes before changing a member's addresses or Caddy ports.",
         ));
     }
+    if let Some(lan_ip) = lan_ip
+        && let Some(previous) = current
+            .lan_ip
+            .as_deref()
+            .and_then(|ip| ip.parse::<Ipv4Addr>().ok())
+        && lan_ip != Some(previous)
+        && current.roles.iter().any(|r| r.role == "dns")
+        && let Some(user) = sdb::nodes_resolving_at(previous).await?.first()
+    {
+        return Err(ApiError::conflict(
+            "node.dns_server_override_in_use",
+            format!(
+                "Node {user} resolves private names at {previous}: clear its dns_server_override first."
+            ),
+        ));
+    }
     if name.is_some() || address.is_some() || key.is_some() {
         if db::node_removal::claimed(&current.name).await? {
             return Err(ApiError::conflict(
@@ -645,7 +680,8 @@ async fn update_node(
         && key.is_none()
         && settings.is_none()
         && address.is_none()
-        && lan_ip.is_none();
+        && lan_ip.is_none()
+        && resolver.is_none();
     let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
         if name.is_some() || platform.is_some() {
@@ -699,6 +735,9 @@ async fn update_node(
             }
             sdb::set_lan_ip(&current.name, lan_ip).await?;
         }
+        if let Some((next, _)) = resolver {
+            sdb::set_dns_server_override(&current.name, next).await?;
+        }
         if let Some(new) = name {
             sdb::rename(&current.name, new).await?;
         }
@@ -720,6 +759,10 @@ async fn update_node(
     if key.is_some() || address.is_some() || name.is_some() {
         crate::vpn::refresh(state).await;
     }
+    let resolver_converge = match resolver {
+        Some((_, proof)) => Some(converge_resolver(state, &current, &renamed, proof).await?),
+        None => None,
+    };
     let n = find_node(&renamed).await?;
     let tools = db::tools::list(&n.name).await?;
     let runtimes = orbit_gateway_core::converge::runtimes_digest(&n).await?;
@@ -737,6 +780,7 @@ async fn update_node(
                 detail: false,
                 fleet_root_ca: fleet_root_ca.as_deref(),
                 task_slots_used,
+                default_resolver: crate::vpn::default_resolver().await?,
             },
         )
     });
@@ -744,7 +788,118 @@ async fn update_node(
         // Orbit's `UpdateNodeResult::Unchanged`: nothing was written.
         reply["meta"] = json!({"skipped": "node.unchanged"});
     }
+    if let Some(outcome) = resolver_converge {
+        reply["meta"] = json!({"dns_server_converge": outcome});
+    }
     Ok(Json(reply))
+}
+
+fn parse_resolver(raw: &str) -> ApiResult<Ipv4Addr> {
+    let ip = raw.parse::<Ipv4Addr>().map_err(|_| {
+        ApiError::validation("dns_server_override", "Enter an IPv4 address or null.")
+    })?;
+    if !(ip.is_private()
+        || access::WireGuardNetwork::configured()
+            .address(raw)
+            .is_some())
+    {
+        return Err(ApiError::validation(
+            "dns_server_override",
+            "Enter a private address: the dns node's WireGuard address or LAN address.",
+        ));
+    }
+    Ok(ip)
+}
+
+/// Refuses a resolver change before anything is written: the `dns` holder must be one node, a set resolver must be
+/// one of its addresses, and only a managed Linux peer, the node the Gateway converges, takes one. A `lan_ip` resolver
+/// is proven from the node itself, so that node must be online. Answers whether the change needs that proof.
+async fn check_resolver(
+    state: &AppState,
+    node: &db::Node,
+    next: Option<Ipv4Addr>,
+) -> ApiResult<bool> {
+    let owner = db::vpn::active_dns_owner()
+        .await?
+        .map_err(|error| ApiError::conflict(error.code(), error.message()))?;
+    let Some(ip) = next else {
+        return Ok(false);
+    };
+    if !owner.serves(ip) {
+        return Err(ApiError::validation(
+            "dns_server_override",
+            format!(
+                "Enter the WireGuard address or LAN address of the dns node {}.",
+                owner.node
+            ),
+        ));
+    }
+    if !node.agent
+        || node.platform != "linux"
+        || node
+            .roles
+            .iter()
+            .any(|r| r.role == "vpn" || r.role == "dns")
+    {
+        return Err(ApiError::conflict(
+            "node.dns_server_override_unmanaged",
+            format!(
+                "Node {} is not a managed Linux VPN peer: the Gateway does not set its resolver.",
+                node.name
+            ),
+        ));
+    }
+    let proof = Some(ip) != owner.wireguard_ip;
+    if proof && !state.presence.is_online(&node.name) {
+        return Err(ApiError::conflict(
+            "node.offline",
+            format!(
+                "Node {} must be online to prove it reaches the dns node at {ip}.",
+                node.name
+            ),
+        ));
+    }
+    Ok(proof)
+}
+
+/// Sends the node its new resolver. A `lan_ip` resolver (`proof`) counts only when the node applied it and its check
+/// resolved the `dns` node's name there; otherwise the previous resolver is written back, the node re-converged to it and
+/// the change refused. Any other change stays written: a node that missed it gets it at its next converge.
+async fn converge_resolver(
+    state: &AppState,
+    current: &db::Node,
+    node: &str,
+    proof: bool,
+) -> ApiResult<Value> {
+    let outcome = crate::vpn::converge_resolver(state, node).await;
+    if !proof {
+        return Ok(outcome.unwrap_or_else(|e| json!({"error": e.message()})));
+    }
+    let failure = match &outcome {
+        Ok(out) if out.get("skipped").is_none() && out["dns"]["checked"] == true => {
+            return Ok(outcome.expect("matched Ok"));
+        }
+        Ok(out) => format!(
+            "the node did not apply it ({})",
+            out.get("skipped").unwrap_or(&Value::Null)
+        ),
+        Err(e) => e.message().to_owned(),
+    };
+    let previous = current
+        .dns_server_override
+        .as_deref()
+        .and_then(|ip| ip.parse::<Ipv4Addr>().ok());
+    sdb::set_dns_server_override(node, previous).await?;
+    if let Err(error) = crate::vpn::converge_resolver(state, node).await {
+        tracing::warn!(%node, error = %error.message(), "restoring the node's previous resolver failed");
+    }
+    Err(ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        "node.dns_server_override_unreachable",
+        format!(
+            "Node {node} could not resolve private names at its new resolver, which was undone: {failure}"
+        ),
+    ))
 }
 
 fn check_platform_change(node: &db::Node) -> ApiResult<()> {

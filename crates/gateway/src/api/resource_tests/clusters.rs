@@ -509,6 +509,9 @@ async fn an_active_router_tracks_private_routes_through_the_dev_instance_lifecyc
     ] {
         node(name, None).await;
         db::set_role(name, role, "active", now).await.unwrap();
+        if role == "vpn" {
+            db::set_role(name, "dns", "active", now).await.unwrap();
+        }
         db::vpn::set_wireguard_ip(name, Some(wg.parse().unwrap()))
             .await
             .unwrap();
@@ -673,6 +676,9 @@ async fn live_cluster(s: &TestState) {
             .await
             .unwrap();
         db::set_role(name, role, "active", now).await.unwrap();
+        if role == "vpn" {
+            db::set_role(name, "dns", "active", now).await.unwrap();
+        }
         db::record_seal_key(name, &s.bus.agent().unwrap().seal_key(name))
             .await
             .unwrap();
@@ -1149,6 +1155,7 @@ async fn router_moves_only_after_the_candidate_probes_and_the_hub_accepts_dns(ap
             .unwrap();
     }
     db::set_role("vpn", "vpn", "active", now).await.unwrap();
+    db::set_role("vpn", "dns", "active", now).await.unwrap();
     db::vpn::set_settings(
         &db::vpn::Settings {
             address: "10.44.0.1/24".into(),
@@ -1451,6 +1458,7 @@ async fn router_set_requires_the_candidate_on_client_facing_port_443(app: Applic
             .unwrap();
     }
     db::set_role("vpn", "vpn", "active", now).await.unwrap();
+    db::set_role("vpn", "dns", "active", now).await.unwrap();
     db::vpn::set_settings(
         &db::vpn::Settings {
             address: "10.44.0.1/24".into(),
@@ -1678,6 +1686,7 @@ async fn dead_routers_never_wedge_the_cluster(app: Application) {
             .unwrap();
     }
     db::set_role("vpn", "vpn", "active", now).await.unwrap();
+    db::set_role("vpn", "dns", "active", now).await.unwrap();
     db::vpn::set_settings(
         &db::vpn::Settings {
             address: "10.44.0.1/24".into(),

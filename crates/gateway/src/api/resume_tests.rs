@@ -857,6 +857,7 @@ fn node_add_across_a_restart(
             db::insert_node("vpn", "192.0.2.1", &[], now).await.unwrap();
             db::vpn::set_wireguard_ip("vpn", Some("10.44.0.1".parse().unwrap())).await.unwrap();
             db::set_role("vpn", "vpn", "active", now).await.unwrap();
+            db::set_role("vpn", "dns", "active", now).await.unwrap();
             db::record_seal_key("vpn", &agent.seal_key("vpn")).await.unwrap();
             db::node_settings::set_wireguard_key("vpn", HUB_KEY).await.unwrap();
             let (status, reply) = call(&state, Method::PATCH, "/api/v1/vpn",

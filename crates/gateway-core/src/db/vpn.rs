@@ -77,6 +77,81 @@ pub async fn active_hub() -> Result<Option<String>> {
         .await
 }
 
+/// The node that serves private DNS: the only `active` holder of the singleton `dns` role.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsOwner {
+    pub node: String,
+    pub wireguard_ip: Option<Ipv4Addr>,
+    pub lan_ip: Option<Ipv4Addr>,
+}
+
+impl DnsOwner {
+    /// Whether `address` is one this owner serves private DNS at: its WireGuard address or its recorded `lan_ip`.
+    pub fn serves(&self, address: Ipv4Addr) -> bool {
+        self.wireguard_ip == Some(address) || self.lan_ip == Some(address)
+    }
+}
+
+/// Why no single node serves private DNS. Neither falls back to the VPN hub's address.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DnsOwnerError {
+    /// No node holds an `active` `dns` role.
+    Missing,
+    /// More than one node holds an `active` `dns` role.
+    Ambiguous(Vec<String>),
+}
+
+impl DnsOwnerError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Missing => "dns.owner_missing",
+            Self::Ambiguous(_) => "dns.owner_ambiguous",
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Missing => "No node holds an active dns role.".into(),
+            Self::Ambiguous(nodes) => format!(
+                "More than one node holds an active dns role: {}.",
+                nodes.join(", ")
+            ),
+        }
+    }
+}
+
+/// The active `dns` role holder, from [`super::node_settings::role_holders`]. Zero or several active holders are refused.
+pub async fn active_dns_owner() -> Result<std::result::Result<DnsOwner, DnsOwnerError>> {
+    let active: Vec<String> = super::node_settings::role_holders("dns")
+        .await?
+        .into_iter()
+        .filter(|(_, status)| status == "active")
+        .map(|(node, _)| node)
+        .collect();
+    let node = match <[String; 1]>::try_from(active) {
+        Ok([node]) => node,
+        Err(active) if active.is_empty() => return Ok(Err(DnsOwnerError::Missing)),
+        Err(active) => return Ok(Err(DnsOwnerError::Ambiguous(active))),
+    };
+    let Some(row) = sql("SELECT wireguard_ip, lan_ip FROM nodes WHERE name = ?1")?
+        .bind(&node)
+        .select_one()
+        .await?
+    else {
+        return Ok(Err(DnsOwnerError::Missing));
+    };
+    let ip = |i: usize| -> Result<Option<Ipv4Addr>> {
+        Ok(row
+            .try_get::<Option<String>>(i)?
+            .and_then(|raw| raw.parse().ok()))
+    };
+    Ok(Ok(DnsOwner {
+        wireguard_ip: ip(0)?,
+        lan_ip: ip(1)?,
+        node,
+    }))
+}
+
 /// Records what the hub answered to `vpn.converge`.
 pub async fn set_converged(digest: &str, input: &str, now: DateTime<Utc>) -> Result<()> {
     sql("UPDATE vpn SET zone_digest = ?1, applied_input = ?2, converged_at = ?3 WHERE id = 1")?
