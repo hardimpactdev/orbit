@@ -116,24 +116,20 @@ pub(crate) async fn ensure_bootstrap_agent(
 /// `node` can use. The Gateway fetches and verifies the binary from GitHub itself when the node downloads it, so the
 /// node never holds GitHub credentials. `None` when no release origin, GitHub App or build is there: the node keeps
 /// the DNS it serves.
-pub(crate) async fn dns_pin(node: &str) -> Result<Option<DnsBinaryPin>, String> {
+pub(crate) async fn dns_pin(github_api: &str, node: &str) -> Result<Option<DnsBinaryPin>, String> {
     let Some(origin) = AssetOrigin::configured() else {
         return Ok(None);
     };
-    let (Ok(state), Ok(service)) = (
-        laravel::container::resolve::<AppState>().await,
-        super::service().await,
-    ) else {
+    let Ok(service) = super::service().await else {
         return Ok(None);
     };
-    let Some(commit) = release_or_local(service.source.latest_green_dns(&state.github_api).await)?
-    else {
+    let Some(commit) = release_or_local(service.source.latest_green_dns(github_api).await)? else {
         return Ok(None);
     };
     let Some(sha256) = release_or_local(
         service
             .source
-            .checksum(&state.github_api, Binary::Dns, &commit)
+            .checksum(github_api, Binary::Dns, &commit)
             .await,
     )?
     else {

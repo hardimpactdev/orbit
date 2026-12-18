@@ -62,7 +62,8 @@ sequenceDiagram
     %%> What it does:
     %%> - records each node's work as the Operation's `plan` step before it sends anything, and takes each node's order IDs up front; after a Gateway restart the job sends the recorded work under the same IDs, and the agent answers an order it already ran from its journal
     %%> - a role matches when its last apply used its current steps and nothing has drifted
-    %%> - `dns` is held back (the plan's `held`) until the node's agent reports the role, so an agent from before `dns` keeps converging its other roles, Tools and VPN peers and can take the agent update that brings `dns`
+    %%> - `dns` is held back (the plan's `held`) until the node's agent says it accepts the role: every node state report from an agent built with `dns` lists it in `known_roles`; an agent from before `dns` lists nothing and keeps converging its other roles, Tools and VPN peers, so it can take the agent update that brings `dns`
+    %%> - a converge that sends `dns` carries the verified `orbit-dns` build in `dns` (commit, SHA-256 and a download URL only that node can use); without a release origin or build it carries none and the node keeps the DNS it serves
     %%> - every role is applied again when the node's role settings, certificates, or PHP and Bun runtime set differ from what the node reports
     %%> - the host needs work when its firewall policy does not match the Gateway's transport ports or needs a reconcile, or when unattended apt upgrades are still on
     %%> - an owned apt or release Tool matches when its installed version satisfies its pin or constraint. Orbit records the observed version without sending an order for the Tool.

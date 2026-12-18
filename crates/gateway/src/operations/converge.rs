@@ -460,6 +460,7 @@ async fn prepare(
             .await
             .map_err(db_err)?,
         fleet_root_ca: db::pki::root_certificate().await.map_err(db_err)?,
+        agent_roles: state.node_states.known_roles(&target.node),
     };
     let observed = state.node_states.fresh(&target.node, Utc::now());
     let heartbeat = state.presence.online_heartbeat(&target.node);
@@ -548,7 +549,7 @@ async fn apply(
     out["status"] = json!("converged");
     let mut role_outcomes = None;
     if work.has_node_work() {
-        let params = role_params(
+        let mut params = role_params(
             target,
             &work.roles,
             full,
@@ -556,6 +557,7 @@ async fn apply(
             work.fleet_root_ca.as_deref(),
         )
         .await?;
+        attach_dns_pin(&mut params, &work.roles, &target.node, &state.github_api).await;
         let res = send_order(
             state,
             &target.node,
@@ -707,18 +709,25 @@ pub(crate) async fn role_params(
             }
         }
     }
-    // The `dns` role owner moves port 53 to `orbit-dns.service` once it holds a verified build. Without one the
-    // payload carries no `dns`, and the node keeps the private DNS it serves, so a missing pin never fails converge.
-    if roles.iter().any(|r| r == "dns") && node.agent && node.platform == "linux" {
-        match crate::gateway_release::agent_assets::dns_pin(&node.name).await {
-            Ok(Some(pin)) => params["dns"] = json!(pin),
-            Ok(None) => {}
-            Err(err) => {
-                tracing::warn!(node = %node.name, "dns converge carries no orbit-dns pin: {err}");
-            }
-        }
-    }
     Ok(params)
+}
+
+/// The `dns` role owner moves port 53 to `orbit-dns.service` once it holds a verified build, so a converge that sends
+/// `dns` carries the `orbit-dns` pin. Without one the payload carries no `dns` and the node keeps the private DNS it
+/// serves: a missing pin never fails converge.
+async fn attach_dns_pin(params: &mut Value, roles: &[String], node: &str, github_api: &str) {
+    if !roles.iter().any(|r| r == "dns") {
+        return;
+    }
+    match db::get_node(node).await {
+        Ok(Some(n)) if n.agent && n.platform == "linux" => {}
+        _ => return,
+    }
+    match crate::gateway_release::agent_assets::dns_pin(github_api, node).await {
+        Ok(Some(pin)) => params["dns"] = json!(pin),
+        Ok(None) => {}
+        Err(err) => tracing::warn!(%node, "dns converge carries no orbit-dns pin: {err}"),
+    }
 }
 
 /// The PKI `node` holds when one of its roles serves sites ([`crate::pki::for_roles`]): the root and the node's
