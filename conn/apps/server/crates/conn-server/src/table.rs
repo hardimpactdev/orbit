@@ -184,9 +184,8 @@ impl MethodTable {
         );
     }
 
-    /// A table with only the methods named in `allow`, and the same disconnect handlers. The
-    /// managed ingress serves each profile from one: a method outside it answers "not
-    /// supported", as an unregistered method does.
+    /// A table with only the methods named in `allow`, and the same disconnect handlers: a
+    /// method outside it answers "not supported", as an unregistered method does.
     pub fn restricted(&self, allow: &[&str]) -> MethodTable {
         MethodTable {
             handlers: self

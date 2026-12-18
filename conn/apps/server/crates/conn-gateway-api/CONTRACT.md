@@ -11,8 +11,8 @@ current operations, with their callers, are in the
 Summary: 12 generated, 4 Rust contract, 30 unsupported (46). Of the served 16, 14 keep their
 release 2214 route and 2 moved. The 4 Rust contract operations, `conn-environment-session`,
 `operation-show`, `instance-wake` and `conn-me`, are read with their definitions in
-`contracts/gateway-operations`, not generated (`contract` in `operations.txt`). Of the unsupported, 5 are still called by Conn code
-(marked GAP); 2 are retired (Conn stopped calling them in 2B-7); 23 have no caller. No endpoint was added to Orbit's document for Conn, and no
+`contracts/gateway-operations`, not generated (`contract` in `operations.txt`). Of the unsupported, 1 is still called by Conn code
+(marked GAP); 6 are retired (Conn stopped calling 2 in 2B-7 and 4 in 2D-3); 23 have no caller. No endpoint was added to Orbit's document for Conn, and no
 permission changed. Every served route authenticates the WireGuard peer, as before.
 
 | operationId | Release 2214 route | Orbit route | Auth | Decision |
@@ -27,11 +27,11 @@ permission changed. Every served route authenticates the WireGuard peer, as befo
 | `conn-instance-destroy` | `POST /api/v1/conn/instances/{instance_id}/destroy` | none | peer | unsupported: no caller |
 | `conn-instance-name-check` | `GET /api/v1/conn/projects/{project}/instances/check` | none | peer | unsupported: no caller; conn-orbit only names it in doc comments |
 | `conn-instance-work` | `GET /api/v1/conn/instances/{instance_id}/work` | none | peer | unsupported: no caller |
-| `conn-managed-ack` | `POST /api/v1/conn/managed/ack` | none | managed bearer | unsupported: GAP: conn-server managed/gateway.rs posts /conn/managed/ack |
-| `conn-managed-authority` | `POST /api/v1/conn/managed/authority` | none | managed bearer | unsupported: GAP: conn-server managed/gateway.rs posts /conn/managed/authority |
+| `conn-managed-ack` | `POST /api/v1/conn/managed/ack` | none | managed bearer | unsupported: RETIRED: conn-server no longer calls it; managed mode was removed in 2D-3 |
+| `conn-managed-authority` | `POST /api/v1/conn/managed/authority` | none | managed bearer | unsupported: RETIRED: conn-server no longer calls it; managed mode was removed in 2D-3 |
 | `conn-managed-broadcasting-auth` | `POST /api/v1/conn/managed/broadcasting/auth` | none | managed bearer | unsupported: no caller |
-| `conn-managed-introspect` | `POST /api/v1/conn/managed/introspect` | none | managed bearer | unsupported: GAP: conn-server managed/gateway.rs posts /conn/managed/introspect |
-| `conn-managed-realtime` | `POST /api/v1/conn/managed/realtime` | none | managed bearer | unsupported: GAP: conn-server managed/gateway.rs posts /conn/managed/realtime |
+| `conn-managed-introspect` | `POST /api/v1/conn/managed/introspect` | none | managed bearer | unsupported: RETIRED: conn-server no longer calls it; managed mode was removed in 2D-3 |
+| `conn-managed-realtime` | `POST /api/v1/conn/managed/realtime` | none | managed bearer | unsupported: RETIRED: conn-server no longer calls it; managed mode was removed in 2D-3 |
 | `conn-managed-token-create` | `POST /api/v1/conn/environments/{environment}/managed-tokens` | none | peer | unsupported: no caller |
 | `conn-me` | `GET /api/v1/conn/me` | same | peer → peer | Rust contract |
 | `conn-me-profile` | `PUT /api/v1/conn/me/profile` | same | peer → peer | generated |
@@ -140,7 +140,6 @@ No route was added to Orbit's document for either release.
 | `crates/conn-orbit/src/panels.rs` | `GET /conn/panels` | not served; the allowlist refuses the call, and the client treats 404 as no panels |
 | `apps/server/crates/conn-server/src/orbit_link.rs` | `GET /api/v1/nodes`, `/api/v1/instances`, `/api/v1/conn/environments/{id}/session`, `/api/v1/operations/{id}` | all served (it called the two pairing routes until 2B-7) |
 | `apps/server/crates/conn-server/src/thread_push.rs` | `POST /api/v1/conn/environments/{id}/threads` (`conn:thread:record`) | not served: **GAP** |
-| `apps/server/crates/conn-server/src/managed/gateway.rs` | `POST /api/v1/conn/managed/{authority,introspect,ack,realtime,attention}` (managed bearer) | none served: **GAP** (`attention` was never in `operations.txt`) |
 | `apps/server/orbit/t3-orbit-register` | `POST /api/v1/conn/environments` | served |
 
 Orbit's `GET /conn/me` names the node and its profile only. `conn-orbit` decodes the node `id`,

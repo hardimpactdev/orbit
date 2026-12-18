@@ -15,8 +15,7 @@ source for Gateway calls and fails when the two disagree:
 - a gap without an owner and a concrete reason;
 - a boundary that guards dynamic calls (the conn-orbit allowlist, the tasks panel's bridge) that
   changed shape;
-- a classified non-call (the native attention sender, the test-only panels helper) that became a
-  call;
+- a classified non-call (the test-only panels helper) that became a call;
 - a Commander request Hub does not serve that the `commander` block does not decide: a live gap
   call of a Commander client, or a release 2214 `unsupported` id that is no decision, no Station
   entry and no GAP with a retirement. A decision is a served replacement (checked against

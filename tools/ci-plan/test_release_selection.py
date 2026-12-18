@@ -174,7 +174,7 @@ LEGAL_ELSEWHERE = ("conn/apps/server/crates/conn-preview/LICENSE.playwright",
                    "conn/apps/gpui/vendor/gpui-pre-apple/LICENSE-APACHE",
                    "conn/apps/gpui/vendor/gpui-pre-macos/LICENSE-APACHE",
                    "conn/apps/gpui/panels/tasks/src/assets/brand/PROVENANCE.md",
-                   "conn/LICENSE", "contracts/target-notices/LICENSE")
+                   "conn/LICENSE")
 
 
 def git(repo, *args):
@@ -802,7 +802,7 @@ class StationLinuxGraphTests(unittest.TestCase):
         self.assertTrue(alone["selected"])
         self.assertLessEqual({HUB, STATION_LINUX}, set(whole["current_releases"]))
         # Shared contract inputs that conn-server builds select it too.
-        alone, _ = self.agree(("contracts/target-notices/src/lib.rs",))
+        alone, _ = self.agree(("contracts/github-pr/src/lib.rs",))
         self.assertTrue(alone["selected"])
 
     def test_mac_only_docs_only_test_only_and_orbit_only_controls_do_not(self):

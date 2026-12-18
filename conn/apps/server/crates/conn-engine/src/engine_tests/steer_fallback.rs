@@ -1103,10 +1103,10 @@ async fn steer_store_read_and_fallback_dispatch_failures_do_not_silently_succeed
     );
 }
 
-/// Commit-stage SQLite `BUSY` inside `shell::thread_shell` and `attention::record` stays
-/// classified as `DispatchError::StoreBusy`, retries the fallback dispatch, and delivers once.
+/// Commit-stage SQLite `BUSY` inside `shell::thread_shell` stays classified as
+/// `DispatchError::StoreBusy`, retries the fallback dispatch, and delivers once.
 #[tokio::test(flavor = "current_thread")]
-async fn commit_stage_sqlite_busy_in_shell_and_attention_retries_and_delivers_once() {
+async fn commit_stage_sqlite_busy_in_shell_retries_and_delivers_once() {
     let db = TempDb::new("steer-commit-stage-busy");
     let mut config = EngineConfig::new(db.path());
     config.projects = vec![ProjectConfig {
@@ -1116,7 +1116,6 @@ async fn commit_stage_sqlite_busy_in_shell_and_attention_retries_and_delivers_on
     config.providers = vec![Arc::new(
         FakeProvider::new("claudeAgent").without_steering(),
     )];
-    config.attention = true;
     let engine = SqliteEngine::open(config).unwrap();
     let settled = crate::lock(&engine.inner().worker_hooks).settled.clone();
 
@@ -1130,14 +1129,10 @@ async fn commit_stage_sqlite_busy_in_shell_and_attention_retries_and_delivers_on
     dispatch(&engine, message(thread_id, "c2", "hang")).await;
     until_provider_turn(&mut thread).await;
 
-    // Seed two user messages whose initial queued runs are cancelled, then enqueue real
-    // `Effect::Steer` rows with commit-stage BUSY faults armed so the faults fire specifically
-    // during each fallback `message.dispatch`'s `tx.commit(...)` (`shell::thread_shell` and
-    // `attention::record`).
-    for (cmd_id, text) in [
-        ("c-shell-busy", "survives shell commit busy"),
-        ("c-attn-busy", "survives attention commit busy"),
-    ] {
+    // Seed a user message whose initial queued run is cancelled, then enqueue a real
+    // `Effect::Steer` row with a commit-stage BUSY fault armed so the fault fires specifically
+    // during the fallback `message.dispatch`'s `tx.commit(...)` (`shell::thread_shell`).
+    for (cmd_id, text) in [("c-shell-busy", "survives shell commit busy")] {
         dispatch(
             &engine,
             message_with(
@@ -1162,7 +1157,7 @@ async fn commit_stage_sqlite_busy_in_shell_and_attention_retries_and_delivers_on
         .await;
     }
 
-    // 1. SQLite BUSY inside `shell::thread_shell` during fallback commit.
+    // SQLite BUSY inside `shell::thread_shell` during fallback commit.
     let (shell_busy_tx, shell_busy_rx) = tokio::sync::oneshot::channel();
     crate::lock(&engine.inner().worker_hooks).steer_busy = Some(shell_busy_tx);
     crate::shell::inject_busy_once(thread_id);
@@ -1210,49 +1205,6 @@ async fn commit_stage_sqlite_busy_in_shell_and_attention_retries_and_delivers_on
     .await
     .expect("steer settled after shell::thread_shell BUSY retry");
 
-    // 2. SQLite BUSY inside `attention::record` during fallback commit.
-    let (attn_busy_tx, attn_busy_rx) = tokio::sync::oneshot::channel();
-    crate::lock(&engine.inner().worker_hooks).steer_busy = Some(attn_busy_tx);
-    crate::attention::inject_busy_once(thread_id);
-    engine
-        .inner()
-        .db(move |store| {
-            let mut tx = store.tx()?;
-            tx.enqueue(
-                Some("steer-attn-busy"),
-                &[Effect::Steer {
-                    thread_id: thread_id.into(),
-                    run_id: format!("run:{thread_id}:1"),
-                    message_id: "message:c-attn-busy".into(),
-                    attempt_id: Some("01ARZ3NDEKTSV4RRFFQ69G5FB2".into()),
-                    command_id: Some("steer-attn-busy".into()),
-                    model_selection: None,
-                }],
-            )?;
-            tx.commit(None)
-        })
-        .await
-        .unwrap();
-    engine.inner().effects_wake.notify_one();
-    timeout(Duration::from_secs(5), attn_busy_rx)
-        .await
-        .expect("attention::record BUSY classified as retryable StoreBusy")
-        .unwrap();
-    wait_for_requeued_run(&mut thread, "message:c-attn-busy", &["run:t-commit-busy:3"]).await;
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let notified = settled.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if outbox_statuses(&db, "provider-turn.steer") == ["succeeded", "succeeded"] {
-                break;
-            }
-            notified.await;
-        }
-    })
-    .await
-    .expect("steer settled after attention::record BUSY retry");
-
     // Drain the queue and confirm each message delivers exactly once.
     dispatch(
         &engine,
@@ -1264,7 +1216,7 @@ async fn commit_stage_sqlite_busy_in_shell_and_attention_retries_and_delivers_on
         }),
     )
     .await;
-    for _ in 0..3 {
+    for _ in 0..2 {
         until_run_ends(&mut thread).await;
     }
     let p = projection(&engine, thread_id).await;
@@ -1274,10 +1226,7 @@ async fn commit_stage_sqlite_busy_in_shell_and_attention_retries_and_delivers_on
         .collect();
     assert_eq!(
         echoes,
-        [
-            "assistant_message echo: survives shell commit busy",
-            "assistant_message echo: survives attention commit busy",
-        ]
+        ["assistant_message echo: survives shell commit busy"]
     );
 }
 

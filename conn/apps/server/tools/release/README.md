@@ -450,11 +450,10 @@ disclosure. Deletion cannot recall copies.
 
    - `.github/workflows/conn-server-release.yml` (the only workflow)
    - `conn/apps/server/`
-   - `contracts/gateway-operations/`, `contracts/github-pr/` and `contracts/target-notices/`
+   - `contracts/gateway-operations/` and `contracts/github-pr/`
    - `conn/apps/gpui/icons/Conn.icns`
 
-   Exclude agent folders, symlinks and all keys, including the test TLS material under
-   `crates/conn-server/src/managed/testdata/nats-tls/`. Keep reviewed build inputs such as
+   Exclude agent folders, symlinks and all keys. Keep reviewed build inputs such as
    the tracked SDK host `.npmrc`. Never copy history, local configuration, credentials,
    private data, build output or code from forks.
    Use harmless synthetic public fixtures. Prepare the changes below on a separate local
