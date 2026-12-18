@@ -102,7 +102,7 @@ enum Base {
     Green,
     /// Still running, or not run while a repair is active or before the base branch's checks settled.
     Pending,
-    /// Neither red nor green once the base branch's checks settled, such as a job its path filter skipped.
+    /// Neither red nor green once the base branch's checks settled: skipped, neutral or never run.
     Settled,
 }
 
@@ -115,13 +115,21 @@ fn base(name: &str, runs: &[CheckRun], statuses: &[CommitStatus], active: Option
     {
         return Base::Red;
     }
-    if runs_of().any(|run| run.status == "completed")
+    if runs_of()
+        .any(|run| run.status == "completed" && run.conclusion.as_deref() == Some("success"))
         || statuses_of().any(|status| status.state == "success")
     {
         return Base::Green;
     }
-    if runs_of().next().is_some() || statuses_of().next().is_some() || active.is_some() {
+    if runs_of().any(|run| run.status != "completed")
+        || statuses_of().next().is_some()
+        || active.is_some()
+    {
         return Base::Pending;
+    }
+    // Only skipped or neutral: settled, but not green, so it never resets the cap on repairs.
+    if runs_of().next().is_some() {
+        return Base::Settled;
     }
     // Never run on this commit: settled once a summary job or every job finished.
     let settled = actions(runs)
@@ -478,12 +486,15 @@ pub(crate) async fn reconcile() -> HostResult<()> {
             .map_err(database_error)?;
     for row in active {
         let project = row.try_get(0).map_err(database_error)?;
-        if let Err(error) = finish(&*host, project).await {
-            tracing::warn!(
+        match finish(&*host, project).await {
+            // As at a live end, the task pull requests that waited are read again now.
+            Ok(true) => crate::merge::reconcile_project_soon(project),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(
                 project,
                 code = error.code,
                 "Shared repair reconciliation failed"
-            );
+            ),
         }
     }
     Ok(())
@@ -536,7 +547,8 @@ mod tests {
     #[test]
     fn a_check_on_the_base_branch_is_red_green_pending_or_settled() {
         let red = run("lint", "completed", Some("failure"));
-        let green = run("lint", "completed", Some("skipped"));
+        let green = run("lint", "completed", Some("success"));
+        let skipped = run("lint", "completed", Some("skipped"));
         let running = run("lint", "in_progress", None);
         let other = run("test", "completed", Some("success"));
         assert_eq!(base("lint", &[red, green.clone()], &[], None), Base::Red);
@@ -545,6 +557,16 @@ mod tests {
             Base::Red
         );
         assert_eq!(base("lint", &[green], &[], None), Base::Green);
+        // Skipped or neutral is settled, never green, so it resets no cap; while its repair is active it is pending.
+        assert_eq!(
+            base("lint", std::slice::from_ref(&skipped), &[], None),
+            Base::Settled
+        );
+        assert_eq!(
+            base("lint", &[skipped.clone(), running.clone()], &[], None),
+            Base::Pending
+        );
+        assert_eq!(base("lint", &[skipped], &[], Some(1)), Base::Pending);
         assert_eq!(
             base("lint", &[], &[status("lint", "success")], None),
             Base::Green

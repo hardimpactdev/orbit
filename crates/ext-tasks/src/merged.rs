@@ -275,7 +275,7 @@ async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
     let held = held(task).await?;
     // A task that only waits ends, also one whose merge was held while its agents finished their round. A task still at
     // work ends too when its reviewed publication is what merged into the default branch.
-    let cleanup = merged == MergedHead::Cleanup && cleanup_failed;
+    let cleanup = cleanup_failed && matches!(merged, MergedHead::Cleanup | MergedHead::Hold);
     if status == TaskStatus::WaitingForReview
         || (status.active() && (merged == MergedHead::Published || cleanup))
     {

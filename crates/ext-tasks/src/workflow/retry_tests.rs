@@ -856,6 +856,46 @@ async fn a_cleanup_retry_ends_a_task_still_at_work_instead_of_holding_it(_app: A
 }
 
 #[laravel::test(app = app)]
+async fn the_end_of_a_hold_runs_a_failed_cleanup_of_a_task_still_at_work(_app: Application) {
+    let group = task_with_instance().await;
+    tasks_store::sql("UPDATE tasks SET merged_at = ?2 WHERE id = ?1")
+        .unwrap()
+        .bind(group.id)
+        .bind(tasks_store::ts(Utc::now()))
+        .statement()
+        .await
+        .unwrap();
+    tasks_store::flag(
+        group.id,
+        AttentionReason::CleanupFailed,
+        Some("The task Instance could not be removed."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let fake = fake("awake").await;
+    assert!(
+        tasks::status_of(&tasks::find(group.id).await.unwrap())
+            .unwrap()
+            .active()
+    );
+
+    // The cleanup was authorized: the end of the park or wake that refused it runs it, never a held merge's flag.
+    crate::merged::after_hold(group.id).await.unwrap();
+    until(&fake, || async {
+        tasks::find(group.id).await.unwrap().ended_at.is_some()
+    })
+    .await;
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(tasks::status_of(&task).unwrap(), TaskStatus::Completed);
+    assert!(
+        fake.calls().contains(&"instance_destroy"),
+        "{:?}",
+        fake.calls()
+    );
+}
+
+#[laravel::test(app = app)]
 async fn a_restart_keeps_the_backoff_of_a_check_start_retry(_app: Application) {
     let group = task_with_instance().await;
     let mut workflow = queue(

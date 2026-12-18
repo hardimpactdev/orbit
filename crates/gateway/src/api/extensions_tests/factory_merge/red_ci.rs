@@ -481,6 +481,261 @@ async fn a_failure_rerun_green_starts_one_round_for_a_new_commit() {
     .await;
 }
 
+/// [`repair_node_order`], for a round on any failing check.
+fn any_round_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        rpc::kind::TASK_TURN => {
+            Ok(json!({"thread_id": "implementer", "run_id": params["request_id"]}))
+        }
+        _ => repair_node_order(kind, params),
+    }
+}
+
+/// Waits for a round on each of `tasks` that a background reconciliation, untracked by the test, starts.
+async fn rounds_started(s: &TestState, tasks: &[i64]) {
+    for _ in 0..400 {
+        let mut started = 0;
+        for &task in tasks {
+            started += usize::from(!subtasks(s, task).await.is_empty());
+        }
+        if started == tasks.len() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Pull requests held by a repair of `lint`, which `feedback_group` published red on it as main is.
+async fn held_group(s: &TestState, github: &MockGitHub) -> ([i64; 3], i64) {
+    let tasks = feedback_group(s, github).await.map(|(task, _)| task);
+    {
+        let mut github = github.lock().unwrap();
+        github.actions = vec![failure("lint")];
+        github.commits.insert(BASE, vec![failure("lint")]);
+    }
+    tick().await;
+    crate::extensions::settle_background().await;
+    let [(_, _, repair, false)] = repairs().await[..] else {
+        panic!("one active repair");
+    };
+    for &task in &tasks {
+        assert_eq!(admission_refusal(s, task).await, MAIN_RED);
+    }
+    (tasks, repair)
+}
+
+async fn assert_released(s: &TestState, tasks: &[i64]) {
+    for &task in tasks {
+        let work = subtasks(s, task).await;
+        assert_eq!(work.len(), 1, "{work:?}");
+        let brief = work[0]["brief"].as_str().unwrap();
+        assert!(
+            brief.contains("Fetch origin/main and merge it into the task branch"),
+            "{brief}"
+        );
+        assert_ne!(admission_refusal(s, task).await, MAIN_RED);
+    }
+}
+
+async fn resolved_base_sha() -> Option<String> {
+    db::sql("SELECT resolved_base_sha FROM factory_main_repairs")
+        .unwrap()
+        .scalar()
+        .await
+        .unwrap()
+        .flatten()
+}
+
+/// A check main skipped is settled, not green: the held pull requests wait while its repair is active, are released
+/// once it ended, and the repair still counts toward the cap.
+#[tokio::test]
+async fn a_check_main_skipped_releases_held_pull_requests_without_resetting_the_repair_cap() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (tasks, repair) = held_group(&s, &github).await;
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(BASE, vec![("lint", "completed", Some("skipped"))]);
+        tick().await;
+        crate::extensions::settle_background().await;
+        for &task in &tasks {
+            assert!(subtasks(&s, task).await.is_empty());
+            assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+        }
+
+        cancel_repair(&app, &s, repair).await;
+        rounds_started(&s, &tasks).await;
+        rounds_settled(&app, &tasks).await;
+        assert_released(&s, &tasks).await;
+        assert_eq!(resolved_base_sha().await, None);
+    })
+    .await;
+}
+
+/// A held pull request's own rerun still running, or a failed read of main, settles nothing: the refusal stays, no
+/// ordinary round starts, and once main is green the release follows.
+#[tokio::test]
+async fn a_held_pull_request_keeps_waiting_through_a_pending_rerun_and_a_failed_read_of_main() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (tasks, repair) = held_group(&s, &github).await;
+        let still_held = async || {
+            tick().await;
+            crate::extensions::settle_background().await;
+            for &task in &tasks {
+                assert!(subtasks(&s, task).await.is_empty());
+                assert_eq!(admission_refusal(&s, task).await, MAIN_RED);
+            }
+        };
+        // Its own rerun runs.
+        github.lock().unwrap().actions = vec![("lint", "in_progress", None)];
+        still_held().await;
+        // Red again, and main cannot be read.
+        {
+            let mut github = github.lock().unwrap();
+            github.actions = vec![failure("lint")];
+            github.base_fails = true;
+        }
+        still_held().await;
+        // Main readable again, its checks still running after the repair ended.
+        {
+            let mut github = github.lock().unwrap();
+            github.base_fails = false;
+            github
+                .commits
+                .insert(BASE, vec![("lint", "in_progress", None)]);
+        }
+        cancel_repair(&app, &s, repair).await;
+        still_held().await;
+
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(BASE, vec![("lint", "completed", Some("success"))]);
+        tick().await;
+        rounds_settled(&app, &tasks).await;
+        assert_released(&s, &tasks).await;
+    })
+    .await;
+}
+
+/// A repair task that ended while the Gateway was down releases the held pull requests at start, without a tick.
+#[tokio::test]
+async fn a_repair_that_ended_while_the_gateway_was_down_releases_held_pull_requests_at_start() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let (tasks, repair) = held_group(&s, &github).await;
+        let host = app.resolve::<dyn Host>().await;
+        for op in operations("tasks.provision").await {
+            host.wait_operation(op.id, Duration::from_secs(5))
+                .await
+                .unwrap();
+        }
+        crate::api::tests::task_settled(&app, repair).await;
+        db::sql("UPDATE tasks SET status = 'cancelled', ended_at = updated_at WHERE id = ?1")
+            .unwrap()
+            .bind(repair)
+            .statement()
+            .await
+            .unwrap();
+        github
+            .lock()
+            .unwrap()
+            .commits
+            .insert(BASE, vec![("lint", "completed", Some("success"))]);
+        crate::extensions::reconcile_runtime("factory").await;
+        rounds_started(&s, &tasks).await;
+        rounds_settled(&app, &tasks).await;
+        assert_released(&s, &tasks).await;
+        assert_eq!(resolved_base_sha().await.as_deref(), Some(BASE));
+    })
+    .await;
+}
+
+/// A red CI eviction of a green head waits for GitHub's destroyed merge group, in either delivery order, so its round
+/// shows the group's failing checks; only a tick, with no group delivered, starts the veto round.
+#[tokio::test]
+async fn a_red_ci_eviction_waits_for_its_destroyed_group_before_a_veto_round() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), any_round_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
+        {
+            let mut github = github.lock().unwrap();
+            github.commits.insert(GROUP, vec![failure("lint")]);
+            github.logs =
+                BTreeMap::from([("lint", Ok("error: lint failed in the group\n".into()))]);
+        }
+        let dequeued = |number: u64| {
+            json!({"action": "dequeued", "reason": "CI_FAILURE",
+                "pull_request": {"number": number, "head": {"sha": HEAD}}})
+        };
+        let destroyed = |number: u64| {
+            json!({"action": "destroyed", "reason": "dequeued", "merge_group": {
+                "head_ref": format!("refs/heads/gh-readonly-queue/main/pr-{number}-0123"),
+                "base_ref": "refs/heads/main", "head_sha": GROUP
+            }})
+        };
+        let rounds = async |task: i64| {
+            rounds_settled(&app, &[task]).await;
+            subtasks(&s, task).await
+        };
+        let group_round = |work: Vec<Value>| {
+            assert_eq!(work.len(), 1, "{work:?}");
+            let brief = work[0]["brief"].as_str().unwrap();
+            assert!(
+                brief.contains(&format!("CI failed on merge queue group {GROUP}")),
+                "{brief}"
+            );
+            assert!(brief.contains("error: lint failed in the group"), "{brief}");
+        };
+
+        // Dequeued first: no round until the group is destroyed.
+        deliver_signed(&s, "pull_request", &dequeued(61)).await;
+        assert!(rounds(tasks[0]).await.is_empty());
+        deliver_signed(&s, "merge_group", &destroyed(61)).await;
+        group_round(rounds(tasks[0]).await);
+
+        // Destroyed first: the dequeue finds the group.
+        deliver_signed(&s, "merge_group", &destroyed(62)).await;
+        assert!(rounds(tasks[1]).await.is_empty());
+        deliver_signed(&s, "pull_request", &dequeued(62)).await;
+        group_round(rounds(tasks[1]).await);
+
+        // No group ever delivered: the tick starts the veto round, and the head stays out of the queue.
+        deliver_signed(&s, "pull_request", &dequeued(63)).await;
+        assert!(rounds(tasks[2]).await.is_empty());
+        assert_eq!(
+            admission_refusal(&s, tasks[2]).await,
+            "tasks.pr_merge.failed_check"
+        );
+        tick().await;
+        let work = rounds(tasks[2]).await;
+        assert_eq!(work.len(), 1, "{work:?}");
+        let brief = work[0]["brief"].as_str().unwrap();
+        assert!(
+            brief.contains(&format!(
+                "Check merge_queue failed on the published head {HEAD}"
+            )),
+            "{brief}"
+        );
+        for &task in &tasks {
+            assert_eq!(subtasks(&s, task).await.len(), 1);
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_checks() {
     let github = MockGitHub::default();
