@@ -113,12 +113,13 @@ sequenceDiagram
       %%> - each host command runs as a fixed argv vector, `launchctl asuser <uid> sudo -n -H -u #<uid> -- /Applications/VMPal.app/Contents/Helpers/VMPalMachine.app/Contents/MacOS/VMPalMachine --cli ...`, so the VM lives in the logged-in user's GUI session; it never goes through `sh -c` or an interpolated shell string, and the template and clone names are the validated names
       %%> - each completed phase is skipped on redelivery, so an interrupted create continues where it stopped
       alt VM running
-        Note over H: Prepare guest and activate private Conn route<br/>home · model · conn · checkout · project · recheck · activate
+        Note over H: Prepare guest and activate private Conn route<br/>home · model · restart Conn · checkout · verify Conn · project · recheck · activate
         %%> What it does:
         %%> - `home`: installs each `agent_home_files` entry in the guest account's home
         %%> - `model`: delivers the guest's model environment and Codex config, so the implementer's model clients reach the Gateway's model forwarder
-        %%> - `conn`: restarts the guest's Conn Server on a fresh state folder, reads its `environment_id` inside the clone, and confirms `127.0.0.1:<host_port>` answers the same `environment_id`
+        %%> - `conn`: restarts the guest's Conn Server on a fresh state folder before checkout
         %%> - `checkout`: clones `repository_url` with `source_token` into `/srv/workspace`, makes `branch` from `base_branch` (or checks out `branch` when it already exists), and reads the checked-out `commit`; the token stays out of the remote URL, argv and logs
+        %%> - `conn`: after checkout, the agent reads the guest’s `environment_id` and confirms that `127.0.0.1:<host_port>` answers with the same ID
         %%> - `project`: runs `conn-server project add /srv/workspace` with `conn.title`, so the Conn environment opens the checkout
         %%> - `recheck` and `activate`: rechecks tunnel admission after guest identity is verified, activates the held private listener on `conn.listen:conn.port` forwarding to `127.0.0.1:<host_port>`, confirms the private endpoint answers the same `environment_id`, and records the reservation; live routes are periodically rechecked without blocking on VMPal operations or inventory, closing affected listeners and streams on lost or ambiguous tunnel evidence and recovering only from a validated reservation, live tunnel proof, and verified guest ownership
         H--)N: Progress per phase<br/>orbit.agent.{node}.progress
