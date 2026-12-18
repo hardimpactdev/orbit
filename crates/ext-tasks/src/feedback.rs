@@ -13,11 +13,25 @@ use crate::{
     store::{self, New, Row},
 };
 
-pub(crate) async fn completed(task: i64, source: FeedbackSource) -> HostResult<Option<bool>> {
+pub(crate) async fn completed(task: i64, source: &FeedbackSource) -> HostResult<Option<bool>> {
     store::sql(
         "SELECT s.status = 'completed' FROM task_feedback_fixups f JOIN tasks s ON s.id = f.subtask_id
          WHERE f.task_id = ?1 AND f.source = ?2",
     )?.bind(task).bind(source.key()).scalar::<bool>().await.map_err(database_error)
+}
+
+/// How many red CI rounds the task had.
+pub(crate) async fn red_rounds(task: i64) -> HostResult<u32> {
+    let count = store::sql(
+        "SELECT COUNT(*) FROM task_feedback_fixups WHERE task_id = ?1 AND source LIKE ?2",
+    )?
+    .bind(task)
+    .bind(format!("{}%", FeedbackSource::CHECKS))
+    .scalar::<i64>()
+    .await
+    .map_err(database_error)?
+    .unwrap_or(0);
+    Ok(u32::try_from(count).unwrap_or(u32::MAX))
 }
 
 pub(crate) async fn is_fixup(subtask: i64) -> HostResult<bool> {
@@ -43,8 +57,16 @@ pub(crate) async fn pending(task: i64) -> HostResult<bool> {
     .unwrap_or(false))
 }
 
-/// The fix-up brief for trusted GitHub feedback.
+/// The fix-up brief for trusted GitHub feedback or red CI.
 pub(crate) fn brief(feedback: &GitHubFeedback) -> String {
+    if let FeedbackSource::Checks(head) = &feedback.source {
+        return format!(
+            "**Slice:** Make CI pass on the task pull request.\n\n**Red CI**\n- Source: {}\n- Head: {}\n\n**Requested change**\n{}",
+            feedback.url,
+            head.as_str(),
+            feedback.body,
+        );
+    }
     let mut brief = format!(
         "**Slice:** Address the requested change on the task pull request.\n\n**GitHub feedback**\n- Source: {}\n- Account ID: {}\n",
         feedback.url, feedback.reviewer,

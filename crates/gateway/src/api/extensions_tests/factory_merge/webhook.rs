@@ -162,7 +162,8 @@ async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved
 
         let ready = completed_check("check_run", 61, HEAD);
         accepted(&s, "check_run", &ready, "ignored").await; // auto_merge is off
-        assert_eq!(github.lock().unwrap().ci_reads, 0);
+        // Every check event on the published head reads its runs and statuses once for red CI; nothing more here.
+        assert_eq!(github.lock().unwrap().ci_reads, 2);
         assert_eq!(
             patch_project(&s, json!({"auto_merge": "on"})).await.0,
             StatusCode::OK
@@ -206,11 +207,11 @@ async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved
             "ignored",
         )
         .await;
-        assert_eq!(github.lock().unwrap().ci_reads, 0);
+        assert_eq!(github.lock().unwrap().ci_reads, 8);
 
         github.lock().unwrap().failing_ci = true;
         accepted(&s, "status", &status, "ignored").await;
-        assert_eq!(github.lock().unwrap().ci_reads, 2);
+        assert_eq!(github.lock().unwrap().ci_reads, 12);
         {
             let mut github = github.lock().unwrap();
             github.failing_ci = false;
@@ -225,7 +226,7 @@ async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved
             "ignored",
         )
         .await;
-        assert_eq!(github.lock().unwrap().ci_reads, 2);
+        assert_eq!(github.lock().unwrap().ci_reads, 14);
         assert!(operations("tasks.pr_merge").await.is_empty());
         assert!(github.lock().unwrap().queued.is_empty());
 
@@ -237,7 +238,7 @@ async fn factory_webhook_requires_authorship_opt_in_and_green_ci_on_the_approved
             db::Status::Succeeded
         );
         assert_eq!(github.lock().unwrap().queued, [61]);
-        assert_eq!(github.lock().unwrap().ci_reads, 4);
+        assert_eq!(github.lock().unwrap().ci_reads, 18);
         accepted(&s, "check_run", &ready, "ignored").await;
         assert_eq!(operations("tasks.pr_merge").await.len(), 1);
     })
@@ -1001,6 +1002,171 @@ async fn task_request_changes_on_a_published_pr_checks_and_dequeues_it_live_then
         assert_eq!((&work[0]["status"], &work[1]["status"]), (&json!("completed"), &json!("running")), "{work:?}");
         let recorded = corrections(&s, task).await;
         assert_eq!((&recorded[0]["outcome"], &recorded[0]["candidate_commit"]), (&json!("approved"), &json!(MOVED)));
+    }).await;
+}
+
+/// A node that takes the red CI round's implementer turn.
+fn red_ci_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        rpc::kind::TASK_RECEIPT => Ok(crate::api::tests::receipt_answer(params)),
+        rpc::kind::TASK_TURN => {
+            assert!(
+                params["prompt"]
+                    .as_str()
+                    .unwrap()
+                    .contains("lint (failure)")
+            );
+            Ok(json!({"thread_id": "implementer", "run_id": params["request_id"]}))
+        }
+        rpc::kind::TASK_METRICS => Ok(json!({"usage":{"Err":""}, "line_diff":{"Err":""}})),
+        _ => panic!("unexpected order {kind}"),
+    }
+}
+
+fn check_run(head: &str, conclusion: &str) -> Value {
+    json!({
+        "action": "completed",
+        "check_run": {"head_sha": head, "conclusion": conclusion, "pull_requests": [{"number": 61}]}
+    })
+}
+
+/// A published task with `auto_merge` off, so a green check admits nothing to the queue.
+async fn red_ci_task(s: &TestState, github: &MockGitHub) -> i64 {
+    let (task, _) = feedback_task(s, github).await;
+    assert_eq!(
+        patch_project(s, json!({"auto_merge": "off"})).await.0,
+        StatusCode::OK
+    );
+    task
+}
+
+#[tokio::test]
+async fn red_ci_on_a_published_head_starts_one_round_once_every_check_settled() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+
+        // All green, then a failure while another run still works: nothing starts.
+        accepted(&s, "check_run", &check_run(HEAD, "success"), "ignored").await;
+        github.lock().unwrap().actions = vec![
+            ("lint", "completed", Some("failure")),
+            ("test", "in_progress", None),
+        ];
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        assert!(subtasks(&s, task).await.is_empty());
+
+        // The failed run ended first and the last one passes: the green event still starts the round, once.
+        github.lock().unwrap().actions = vec![
+            ("lint", "completed", Some("failure")),
+            ("test", "completed", Some("success")),
+        ];
+        accepted(&s, "check_run", &check_run(HEAD, "success"), "scheduled").await;
+        for op in operations("tasks.feedback_dispatch").await {
+            assert_eq!(
+                settled(&app, op.id, task).await.status,
+                db::Status::Succeeded
+            );
+        }
+        let work = subtasks(&s, task).await;
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0]["title"], "Fix red CI");
+        let brief = work[0]["brief"].as_str().unwrap();
+        assert!(
+            brief.contains("lint (failure)") && !brief.contains("test ("),
+            "{brief}"
+        );
+        assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 1);
+        // The same head redelivered, green or red, sends nothing again.
+        accepted(&s, "check_run", &check_run(HEAD, "success"), "ignored").await;
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
+        assert_eq!(subtasks(&s, task).await.len(), 1);
+        // Feedback from an account outside the allowlist still needs trust.
+        accepted(
+            &s,
+            "issue_comment",
+            &conversation(61, 77, "/fix Rename it."),
+            "ignored",
+        )
+        .await;
+        assert_eq!(subtasks(&s, task).await.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three_rounds() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        github.lock().unwrap().actions = vec![("lint", "completed", Some("failure"))];
+        let set = |sql: &'static str| async move {
+            db::sql(sql).unwrap().bind(task).statement().await.unwrap();
+        };
+
+        // An operator hold, or a conflicted head, starts no red CI round.
+        set("UPDATE tasks SET attention_reason = 'publish_failed', attention_since = '2026-12-18 00:00:00+00:00' WHERE id = ?1").await;
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        set("UPDATE tasks SET attention_reason = NULL, attention_since = NULL WHERE id = ?1").await;
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        let (status, body) = deliver(&s, "check_run", &check_run(HEAD, "failure"), true).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = Value::Null;
+        assert!(subtasks(&s, task).await.is_empty());
+        assert!(operations("tasks.feedback_dispatch").await.is_empty());
+
+        // An interactive task takes no automatic red CI round.
+        set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1").await;
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        set("UPDATE tasks SET mode = NULL WHERE id = ?1").await;
+        assert!(subtasks(&s, task).await.is_empty());
+
+        // GitHub refuses to take the queued pull request out of the queue: nothing is recorded, and a later event
+        // starts the round once the withdrawal works.
+        {
+            let mut github = github.lock().unwrap();
+            github.queued = vec![61];
+            github.dequeue_fails = true;
+        }
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        assert!(subtasks(&s, task).await.is_empty());
+        let recorded = db::sql("SELECT COUNT(*) FROM task_feedback_fixups WHERE task_id = ?1")
+            .unwrap().bind(task).scalar::<i64>().await.unwrap();
+        assert_eq!(recorded, Some(0));
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["status"], "waiting_for_review", "{shown}");
+        github.lock().unwrap().dequeue_fails = false;
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "scheduled").await;
+        assert!(github.lock().unwrap().queued.is_empty());
+        for op in operations("tasks.feedback_dispatch").await {
+            assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
+        }
+        assert_eq!(subtasks(&s, task).await.len(), 1);
+        // Start over on the same head with three earlier red CI rounds on other heads.
+        set("DELETE FROM task_feedback_fixups WHERE task_id = ?1").await;
+        set("DELETE FROM tasks WHERE parent_id = ?1").await;
+        set("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1").await;
+
+        // After three red CI rounds the next red head flags check_failed instead of a fourth round.
+        for (position, head) in [(1, PENDING), (2, WRONG_CHECK), (3, BASE)] {
+            let subtask: i64 = db::sql(
+                "INSERT INTO tasks (project_id, parent_id, position, title, brief, status, created_at, updated_at)
+                 SELECT project_id, id, ?2, 'Fix red CI', 'Red CI', 'completed', created_at, updated_at FROM tasks WHERE id = ?1
+                 RETURNING id",
+            ).unwrap().bind(task).bind(position).scalar().await.unwrap().unwrap();
+            db::sql("INSERT INTO task_feedback_fixups (task_id, source, subtask_id) VALUES (?1, ?2, ?3)")
+                .unwrap().bind(task).bind(format!("checks:{head}")).bind(subtask).statement().await.unwrap();
+        }
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["attention"]["reason"], "check_failed", "{shown}");
+        assert!(shown["data"]["attention"]["message"].as_str().unwrap().contains("lint (failure)"));
+        assert_eq!(subtasks(&s, task).await.len(), 3);
+        assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
     }).await;
 }
 
