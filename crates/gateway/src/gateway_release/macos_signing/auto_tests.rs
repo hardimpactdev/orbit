@@ -3610,6 +3610,12 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
 async fn commander_fleet_readiness_is_independent_of_app_commit_for_newer_gpui_and_older_proof_inputs(
     app: Application,
 ) {
+    // The test thread's runtime holds its future on the 2 MiB test stack; this one's state machine outgrows it
+    // inside laravel-rust 0.4.0's application scope, so it runs from the heap.
+    Box::pin(commander_fleet_readiness_app_commit_cases(app)).await;
+}
+
+async fn commander_fleet_readiness_app_commit_cases(app: Application) {
     const PROOF_OLD: &str = "0000000000000000000000000000000000000001";
     const AGENT_PRE_ACTIVATION: &str = "1111111111111111111111111111111111111112";
     const AGENT_COMPATIBLE: &str = "2222222222222222222222222222222222222223";
