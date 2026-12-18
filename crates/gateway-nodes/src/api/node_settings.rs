@@ -20,7 +20,8 @@ use super::{
     ApiError, ApiResult,
     nodes::{
         ViewContext, check_address_available, claim_node_operation,
-        ensure_no_running_node_operation, find_node, valid_name, view,
+        ensure_no_exclusive_node_operation, ensure_no_running_node_operation, find_node,
+        valid_name, view,
     },
 };
 use crate::{
@@ -452,7 +453,12 @@ async fn update_node(
     if let Some(new) = requested_name.filter(|name| *name != node) {
         names.push(new.to_owned());
     }
-    let _claim = claim_node_operation(state, &names)?;
+    let _claim = if requested_name.is_some() {
+        Some(claim_node_operation(state, &names)?)
+    } else {
+        ensure_no_exclusive_node_operation(state, &names)?;
+        None
+    };
     // A rename, an address and a key are the node's identity: changing one ends the sessions bound to the old one.
     let _access_claim = if requested_name.is_some()
         || body.contains_key("wireguard_ip")
@@ -648,6 +654,10 @@ async fn update_node(
         && lan_ip.is_none();
     let renamed = name.unwrap_or(&current.name).to_owned();
     super::transaction(async || {
+        if requested_name.is_none() {
+            ensure_no_exclusive_node_operation(state, &names)?;
+            ensure_no_running_node_operation(&current.name).await?;
+        }
         if name.is_some() || platform.is_some() {
             // Presence intake can record the first check-in after the request read the node.
             let fresh = find_node(&current.name).await?;

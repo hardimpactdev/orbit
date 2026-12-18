@@ -27,19 +27,21 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
     Some(match op.kind.as_str() {
         kind::NODE_ADD => {
             let target: Target = serde_json::from_value(op.input.clone()).ok()?;
-            let claim = state
-                .locks
-                .try_claim_all(
-                    crate::locks::ResourceKind::Node,
-                    std::slice::from_ref(&op.node),
-                )
-                .ok()?;
             let started = op.created_at;
             let check_in_deadline = started + state.node_add_timeout;
-            Resumed::held(
-                claim,
-                Box::pin(node_add(s, target, started, check_in_deadline)),
-            )
+            let job: Job = Box::pin(node_add(s, target, started, check_in_deadline));
+            if state.locks.has_queued_operation(op.id) {
+                Resumed::from(job)
+            } else {
+                let claim = state
+                    .locks
+                    .try_claim_all(
+                        crate::locks::ResourceKind::Node,
+                        std::slice::from_ref(&op.node),
+                    )
+                    .ok()?;
+                Resumed::held(claim, job)
+            }
         }
         kind::NODE_CONVERGE => return converge::resume(state, op),
         relocate::KIND => return relocate::resume(state, op),

@@ -547,13 +547,19 @@ pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<
     .await
 }
 
-/// Whether a running node lifecycle, role, or converge Operation already holds `node` (as its
-/// target, as a `node.role_relocate` source, or inside a multi-node `node.converge` batch).
+/// Whether an open (queued or running) exclusive node lifecycle, role, converge, or Tool Operation
+/// already owns or waits on `node` (as its target, as a `node.role_relocate` source, or inside a
+/// multi-node `node.converge` batch).
 pub async fn has_running_node_operation(node: &str) -> Result<bool> {
     Ok(sql("SELECT 1 FROM operations
-         WHERE status = 'running'
+         WHERE status IN ('queued', 'running')
            AND (
-             (kind IN ('node.add', 'node.remove', 'node.role_add', 'node.role_remove', 'node.role_relocate', 'node.converge', 'node.pool_expand')
+             (kind IN (
+                 'node.add', 'node.remove', 'node.role_add', 'node.role_remove',
+                 'node.role_relocate', 'node.converge', 'node.pool_expand',
+                 'tool.install', 'tool.update', 'tool.remove', 'tool.converge',
+                 'tool.apt_repository_add', 'tool.apt_repository_remove'
+               )
               AND node = ?1)
              OR (kind = 'node.role_relocate' AND json_extract(params, '$.from') = ?1)
              OR (kind = 'node.converge' AND node = '*'
@@ -793,22 +799,102 @@ pub struct Operation {
     pub finished_at: Option<DateTime<Utc>>,
 }
 
-pub async fn insert_operation(op: &Operation) -> Result<()> {
-    if idempotency::awaits_operation() && !crate::locks::in_transaction() {
-        // The Operation and its Idempotency-Key commit together, or neither does.
-        transaction(async |_| store_operation(op).await).await?;
-    } else {
-        store_operation(op).await?;
+/// Inserts `op`, registers its holds and FIFO node ownership atomically inside a transaction
+/// before commit, and flips `op.status` to [`Status::Queued`] when earlier Hub FIFO entries precede
+/// it. Never commits the SQLite row before the lock map knows about it.
+pub async fn insert_operation_admitted(
+    op: &mut Operation,
+    reject_existing_exclusive: bool,
+) -> std::result::Result<(), InsertOperationError> {
+    Box::pin(async move {
+        if !crate::locks::in_transaction() {
+            // Ensure the AppState singleton is initialized before opening the SQLite write
+            // transaction so test/startup singleton factories that touch SQLite never run inside
+            // this transaction.
+            let _ = laravel::container::resolve::<crate::AppState>().await;
+            let mut owned = op.clone();
+            let res = transaction(async |_| {
+                match insert_operation_in_tx(&mut owned, reject_existing_exclusive).await {
+                    Ok(()) => Ok(Ok(owned.status)),
+                    Err(InsertOperationError::ExclusiveBusy(node)) => {
+                        Err(laravel::Error::msg(format!("__exclusive_busy__:{node}")))
+                    }
+                    Err(InsertOperationError::Db(err)) => Err(err),
+                }
+            })
+            .await;
+            match res {
+                Ok(Ok(status)) => {
+                    op.status = status;
+                    Ok(())
+                }
+                Ok(Err(())) => unreachable!(),
+                Err(err) => {
+                    if let Some(node) = err.to_string().strip_prefix("__exclusive_busy__:") {
+                        Err(InsertOperationError::ExclusiveBusy(node.to_owned()))
+                    } else {
+                        Err(InsertOperationError::Db(err))
+                    }
+                }
+            }
+        } else {
+            insert_operation_in_tx(op, reject_existing_exclusive).await
+        }
+    })
+    .await
+}
+
+/// Failure when inserting an admitted Operation.
+#[derive(Debug)]
+pub enum InsertOperationError {
+    /// Another exclusive Claim or exclusive Operation already owns or waits on this node.
+    ExclusiveBusy(String),
+    /// Database error.
+    Db(laravel::Error),
+}
+
+impl From<laravel::Error> for InsertOperationError {
+    fn from(err: laravel::Error) -> Self {
+        Self::Db(err)
     }
-    crate::operations::hold(op).await?;
-    realtime::created(Record::Operation(op.id)).await
+}
+
+async fn insert_operation_in_tx(
+    op: &mut Operation,
+    reject_existing_exclusive: bool,
+) -> std::result::Result<(), InsertOperationError> {
+    let rowid = store_operation(op).await?;
+    let granted = crate::operations::hold_at(op, rowid, reject_existing_exclusive).await?;
+    if !granted && op.status == Status::Running {
+        op.status = Status::Queued;
+        sql("UPDATE operations SET status = 'queued' WHERE id = ?1")?
+            .bind(op.id.to_string())
+            .update()
+            .await?;
+    }
+    realtime::created(Record::Operation(op.id)).await?;
+    Ok(())
+}
+
+pub async fn insert_operation(op: &Operation) -> Result<()> {
+    let mut copy = op.clone();
+    insert_operation_admitted(&mut copy, false)
+        .await
+        .map_err(|err| match err {
+            InsertOperationError::Db(err) => err,
+            InsertOperationError::ExclusiveBusy(node) => {
+                laravel::Error::msg(format!("node {node} is exclusively busy"))
+            }
+        })
 }
 
 /// The Operation's record and, for a keyed request, its Idempotency-Key ([`idempotency::admitting`]).
-async fn store_operation(op: &Operation) -> Result<()> {
-    sql(
+/// Returns the SQLite `rowid` assigned to this Operation (its stable Hub acceptance sequence).
+async fn store_operation(op: &Operation) -> Result<i64> {
+    let rowid = sql(
         "INSERT INTO operations (id, node, kind, params, status, result, error, created_at, finished_at, error_code)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         RETURNING rowid",
     )?
     .bind(op.id.to_string())
     .bind(&op.node)
@@ -820,9 +906,11 @@ async fn store_operation(op: &Operation) -> Result<()> {
     .bind(ts(op.created_at))
     .bind(op.finished_at.map(ts))
     .bind(&op.error_code)
-    .insert()
-    .await?;
-    idempotency::admit(op).await
+    .insert_returning_id()
+    .await?
+    .ok_or_else(|| laravel::Error::msg("insert operation returned no rowid"))?;
+    idempotency::admit(op).await?;
+    Ok(rowid)
 }
 
 /// Claims a queued Operation before its runner can send orders. A superseded one cannot start.
@@ -885,7 +973,13 @@ fn node_operation_targets(op: &Operation) -> Vec<&str> {
         | kind::ROLE_ADD
         | kind::ROLE_REMOVE
         | kind::NODE_CONVERGE
-        | "node.pool_expand" => {
+        | kind::NODE_POOL_EXPAND
+        | kinds::tools::INSTALL
+        | kinds::tools::UPDATE
+        | kinds::tools::REMOVE
+        | kinds::tools::CONVERGE
+        | kinds::tools::APT_REPOSITORY_ADD
+        | kinds::tools::APT_REPOSITORY_REMOVE => {
             vec![op.node.as_str()]
         }
         _ => Vec::new(),
@@ -1194,17 +1288,27 @@ pub async fn list_operations(
     .collect()
 }
 
-/// Every open Operation, whole, newest first: a resume rebuilds each job from its input.
-pub async fn running_operations() -> Result<Vec<Operation>> {
+/// Every open Operation, whole, in Hub acceptance order (`rowid ASC`): a resume rebuilds each job
+/// from its input and restores the persisted FIFO queue order.
+pub async fn open_operations_ordered() -> Result<Vec<(i64, Operation)>> {
     sql(
         "SELECT rowid, id, node, kind, params, status, result, error, created_at, finished_at, error_code
-         FROM operations WHERE status IN ('queued', 'running') ORDER BY rowid DESC",
+         FROM operations WHERE status IN ('queued', 'running') ORDER BY rowid ASC",
     )?
     .select()
     .await?
     .iter()
-    .map(|r| operation_row(r).map(|(_, op)| op))
+    .map(operation_row)
     .collect()
+}
+
+/// Every open Operation, whole, in Hub acceptance order (`rowid ASC`).
+pub async fn running_operations() -> Result<Vec<Operation>> {
+    Ok(open_operations_ordered()
+        .await?
+        .into_iter()
+        .map(|(_, op)| op)
+        .collect())
 }
 
 /// Operations a Gateway database restore ended (`failed` with `code`) whose records no startup has released yet: the

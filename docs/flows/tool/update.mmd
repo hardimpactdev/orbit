@@ -18,10 +18,11 @@ sequenceDiagram
   %%> Requirements:
   %%> - WireGuard peer identity and node access (`403`), positive integer `tool` and known fields (`422 validation_failed`)
   %%> - the Tool exists (`404 not_found`) and the merged pin is valid (`422 tool.release_invalid`, `tool.package_invalid`); on macOS `agent` requires a 40-char commit SHA and the Gateway's verified retained signed `darwin-arm64` pin (`409 gateway.agent_asset_not_ready`, `502 gateway.agent_asset_unavailable`, `503 gateway.agent_assets_disabled`)
-  %%> - Orbit owns an installed package (`409 tool.state_invalid`) and no other Operation holds the node (`409 node.busy`)
+  %%> - Orbit owns an installed package (`409 tool.state_invalid`) and no other exclusive Operation owns or waits on the node (`409 node.busy`)
   %%> - apt and release Tools run on Linux; the agent Tool runs on Linux and macOS (`422 tool.manager_unsupported`)
   %%> Result:
-  %%> - stores the new intent, marks the Tool `updating`, publishes `tool.updated`, and starts a `tool.update` Operation
+  %%> - when the node is free, stores the new intent, marks the Tool `updating`, publishes `tool.updated`, and starts a `running` `tool.update` Operation
+  %%> - when earlier shared work (such as `instance.deploy`, `instance.create`, `instance.replica`, transfers, or database imports) holds the node, admits a `queued` `tool.update` in Hub FIFO order without mutating the Tool's pin or status until exclusive ownership is acquired
   %%> Reserved packages:
   %%> - a package a role installs or the host needs is never updated (`409 tool.package_role_owned`, `409 tool.package_protected`); `desired_version` stays inside the Tool's constraint (`422 tool.version_constraint_blocked`)
   alt refused

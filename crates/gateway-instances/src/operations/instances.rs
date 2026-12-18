@@ -1131,7 +1131,10 @@ pub(crate) async fn record_deploy(
     commit: Option<&str>,
     origin: &str,
 ) -> crate::db::Result<crate::db::Operation> {
-    let input = json!({"instance_id": i.id, "commit": commit, "origin": origin});
+    let mut input = json!({"instance_id": i.id, "commit": commit, "origin": origin});
+    if let Some(worker) = &i.worker_node {
+        input["worker_node"] = json!(worker);
+    }
     if i.is_production() {
         super::record_queued_deploy(&i.node, input).await
     } else {
@@ -1147,8 +1150,11 @@ pub(crate) async fn record_seed_waiting_deploy(
     origin: &str,
 ) -> crate::db::Result<crate::db::Operation> {
     debug_assert!(i.is_default());
-    let input =
+    let mut input =
         json!({"instance_id": i.id, "commit": commit, "origin": origin, WAITS_FOR_SEED: true});
+    if let Some(worker) = &i.worker_node {
+        input["worker_node"] = json!(worker);
+    }
     super::record_queued_deploy(&i.node, input).await
 }
 

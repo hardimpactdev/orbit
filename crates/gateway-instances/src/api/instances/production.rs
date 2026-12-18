@@ -474,7 +474,15 @@ async fn clone(
             return Err(crate::api::routes::domain_conflict(&domain));
         }
         // The candidate holds until the clone ends: its lock map hold and idb::clone_candidate match this id.
-        let input = json!({"instance_id": i.id, "candidate_instance_id": c.id, "name": i.name});
+        let mut input = json!({
+            "instance_id": i.id,
+            "candidate_instance_id": c.id,
+            "candidate_node": c.node,
+            "name": i.name,
+        });
+        if let Some(worker) = &i.worker_node {
+            input["worker_node"] = json!(worker);
+        }
         let op = operations::record(&i.node, ops::CLONE, input).await?;
         Ok((i, op))
     })
@@ -516,7 +524,11 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
                 format!("instance {} has no retained release", i.id),
             ));
         }
-        let op = operations::record(&i.node, ops::ROLLBACK, json!({"instance_id": i.id})).await?;
+        let mut rollback_input = json!({"instance_id": i.id});
+        if let Some(worker) = &i.worker_node {
+            rollback_input["worker_node"] = json!(worker);
+        }
+        let op = operations::record(&i.node, ops::ROLLBACK, rollback_input).await?;
         let now = op.created_at;
         if let Some(mut queued) = queued {
             queued.status = db::Status::Cancelled;

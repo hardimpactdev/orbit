@@ -48,6 +48,8 @@ mod conn_thread_filings_tests;
 #[cfg(test)]
 mod idempotency_tests;
 #[cfg(test)]
+mod node_fifo_tests;
+#[cfg(test)]
 mod resolve_tests;
 #[cfg(test)]
 mod resume_tests;

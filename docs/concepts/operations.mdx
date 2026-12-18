@@ -13,15 +13,15 @@ Not every API call starts a background job:
 
 - **Synchronous (`200 OK` or `201 Created`).** Reads (`node:list`, `project:show`, `operation:show`, `process:logs`), Gateway-only record mutations (`project:*`, `project:process:*`, `project:schedule:*`, `instance:setup-step:*`, `instance:teardown-step:*`, `instance:deploy-step:*`, `github:*`, `extension:*`), and unchanged attachment repeats finish inside the HTTP request.
 - **Recorded synchronously (`202 Accepted`).** [Add a firewall rule](/api/firewall-rule/create) records `outcome: "rule_exists"` when the request repeats an Orbit-protected port.
-- **Asynchronous (`202 Accepted`).** A request that starts an Operation records it as `running`, spawns its background job, and returns immediately with the Operation record. Cancellation returns the record of the existing Operation.
+- **Asynchronous (`202 Accepted`).** A request that starts an Operation records it as `running` (or `queued` when waiting in Hub FIFO order behind earlier work on a target node), spawns its background job, and returns immediately with the Operation record. Cancellation returns the record of the existing Operation.
 
 ## Admission with `202 Accepted`
 
 When you call an asynchronous endpoint—such as [`node:add`](/api/node/add) or [`instance:create`](/api/instance/create)—the Gateway follows one admission sequence:
 
 1. Validates caller identity and access, request inputs, and resource guards (returning `403`, `404`, `409` such as `operation.target_busy`, or `422` `validation.failed` with per-field `details` before recording anything if a check fails).
-2. Writes a new Operation record with `status: "running"` and a unique UUID. A secret the job needs that no record holds yet stays in the job's memory and is never stored.
-3. Spawns the background job, which sends durable whole-action orders to target node agents and waits for receipts.
+2. Writes a new Operation record and registers its per-resource holds and Hub FIFO node ownership in the same database transaction, with `status: "running"` when granted immediately or `status: "queued"` when waiting behind earlier node work. A secret the job needs that no record holds yet stays in the job's memory and is never stored.
+3. Spawns the background job, which waits for any queued Hub FIFO node locks to be granted, transitions `queued` to `running`, applies any deferred mutations, sends durable whole-action orders to target node agents, and waits for receipts.
 4. Returns HTTP `202 Accepted` immediately with the Operation record and `poll_after_seconds`.
 
 ## Cancel an Operation
@@ -32,11 +32,17 @@ Orbit stops at a safe point and releases the Operation's locks after cleanup. Wh
 
 ## Concurrency and holds
 
-The Gateway keeps one in-process lock map for everything an admission or a running job holds: a node under a converge or role change, one send of a node's Routes, a database server, a database import, the production capacity check, and an `Idempotency-Key` while its request is admitted. An exclusive hold refuses a second claim with the target's `409` code (for example `operation.target_busy`). A send of a node's Routes is the exception: a second send waits for the first, then runs.
+The Gateway keeps one in-process lock map for everything an admission or a running job holds: Hub FIFO shared/exclusive node ownership, one send of a node's Routes, a database server, a database import, the production capacity check, and an `Idempotency-Key` while its request is admitted. Per-resource holds refuse conflicting admissions with the target's `409` code (for example `operation.target_busy`). A send of a node's Routes is the exception: a second send waits for the first, then runs.
 
-A running Operation also holds the Instances it works on: the Instance in its input, a production Instance's candidate during `instance.clone`, and the Instance a `route:target:set` moves away from. A Route Operation (`route.create`, `route.update`, `route.target_set` or `route.destroy`) also holds its Route, so another Operation on that Route answers `409 operation.target_busy`. Recording the Operation takes the hold, so the next admission sees it. The Operation's end releases it. A rejected admission whose transaction rolls back takes no hold.
+Node-level Operations share one FIFO shared/exclusive queue per node, ordered by the Operation's stable SQLite acceptance sequence (`rowid`):
 
-Some admissions wait for a hold to end, such as a change of an Instance's Processes or Schedules (up to 30 seconds, then `409 process.operation_busy`). Such a wait wakes as soon as a hold is released; it does not poll. The map lives in memory. After the Gateway stops and starts again, every running Operation takes its holds again from its stored input before any job resumes.
+- **Shared node ownership** covers ordinary Instance lifecycle work (`instance.create`, `instance.deploy`, `instance.destroy`, `instance.rollback`, `instance.clone`, `instance.sleep`, `instance.wake`, `instance.setup`, `instance.environment`, `instance.sync_environment`, `instance.mailpit_setup`), split worker hosts (`worker_node`), `instance.replica` on both source and destination, `instance.transfer`, `database_server.transfer`, `database.import`, and database server/connection mutations. Compatible shared readers at the front of a node's queue run concurrently without blocking each other.
+- **Exclusive node ownership** covers `node.converge` (single-node and fleet batches), `node.add`, `node.remove`, `node.role_add`, `node.role_remove`, `node.role_relocate`, `node.pool_expand`, and Tool writes (`tool.install`, `tool.update`, `tool.remove`, `tool.converge`, `tool.apt_repository_add`, `tool.apt_repository_remove`). A second exclusive request on the same node refuses with `409 operation.target_busy` (or `409 node.busy` for Tool writes). When only shared readers hold a target node, the exclusive Operation admits with `status: "queued"` behind them and waits before mutating rollout pins, updating Tool status, sending expiring orders, or starting confirmation timers.
+- **Strict FIFO and multi-target liveness.** Later shared readers arriving behind a waiting exclusive Operation queue behind it and never overtake it. A multi-target Operation acquires all its target nodes atomically or none, retains its queue position on each target node so it cannot starve, and leaves unrelated nodes free to proceed. Cancelling a queued Operation releases its queue slot immediately without mutating deferred pins or status and wakes later waiters.
+
+A running or queued Operation also holds the per-resource keys it works on: the Instance in its input, a production Instance's candidate during `instance.clone`, and the Instance a `route:target:set` moves away from. A Route Operation (`route.create`, `route.update`, `route.target_set` or `route.destroy`) also holds its Route, so another Operation on that Route answers `409 operation.target_busy`. Recording the Operation registers its holds and FIFO position inside the same admission transaction before commit, so the next admission sees them immediately. The Operation's end releases them after commit. A rejected admission whose transaction rolls back takes no hold.
+
+Some admissions wait for a hold to end, such as a change of an Instance's Processes or Schedules (up to 30 seconds, then `409 process.operation_busy`). Such a wait wakes as soon as a hold is released; it does not poll. After the Gateway stops and starts again, startup recovery reloads every open (`queued` and `running`) Operation in persisted `rowid` order so FIFO queue order and deferred fleet pins survive restarts before any job resumes.
 
 ## Safe retries
 
@@ -92,7 +98,7 @@ Every Operation exposes the same structure:
 | `node` | string | Target node name, or `*` for a `node.converge` over several nodes. |
 | `kind` | string | Dot-separated action type (such as `node.add`, `node.converge`, or `instance.create`). |
 | `input` | object | Public request parameters for this Operation, with internal execution fields removed and secret text redacted. [`operation:show`](/api/operation/show) returns a compact view keeping only scalar values (`null`, booleans, numbers) and strings up to 512 bytes. Omitted on [`operation:list`](/api/operation/list), which returns compact summary rows. |
-| `status` | string | Lifecycle state: `running`, `succeeded`, or `failed`. |
+| `status` | string | Lifecycle state: `queued`, `running`, `succeeded`, `failed`, or `cancelled`. |
 | `result` | object or `null` | Structured output produced when the Operation finishes with `succeeded`. Data results are returned as stored; error fields inside a result are redacted (see [Redaction](#redaction-of-results-and-errors)). Omitted on [`operation:list`](/api/operation/list). |
 | `error` | string or `null` | Human-readable error message when `status` is `failed`, redacted before storage or return (see [Redaction](#redaction-of-results-and-errors)). |
 | `progress` | array | Included by [`operation:show`](/api/operation/show) (omitted on [`operation:list`](/api/operation/list)): ordered `{phase, state, seconds}` entries reported by the agent while the Operation runs. A phase's `state` is `running`, `done`, `skipped` or `failed`. When the Operation ends, a phase still `running` becomes `done` if the Operation succeeded, or `interrupted` if it failed; the phase that failed shows `failed`. |
@@ -123,15 +129,17 @@ Example of a newly admitted `running` Operation:
 
 ## Lifecycle and recovery
 
-An Operation moves through three states:
+An Operation moves through five states:
 
 | Status | `finished_at` | `poll_after_seconds` | Meaning |
 | --- | --- | --- | --- |
-| `running` | `null` | `2`–`15` | Admitted and currently executing (including across Gateway downtime when resumed). Backs off from `2` to `15` seconds with elapsed time. |
+| `queued` | `null` | `2`–`15` | Admitted and waiting in Hub FIFO order (or for seed copies) before dispatching orders. |
+| `running` | `null` | `2`–`15` | Currently executing (including across Gateway downtime when resumed). Backs off from `2` to `15` seconds with elapsed time. |
 | `succeeded` | timestamp | `null` | Completed cleanly; inspect `result` for structured output. |
 | `failed` | timestamp | `null` | Ended with an error or interruption; inspect `error` for why it stopped. |
+| `cancelled` | timestamp | `null` | Cancelled before finishing or while queued; inspect `error` if recorded. |
 
-Stopping `orbit-gateway` does not wait for Operation jobs to drain. When the Gateway starts again, startup recovery inspects every `running` Operation record in its database before serving new work. Only the durable Operations listed below resume. Every other Operation is short: it ends `failed`, and its caller runs it again.
+Stopping `orbit-gateway` does not wait for Operation jobs to drain. When the Gateway starts again, startup recovery inspects every open (`queued` and `running`) Operation record in persisted `rowid` order before serving new work. Only the durable Operations listed below resume. Every other Operation is short: it ends `failed`, and its caller runs it again.
 
 ### Durable Operations
 

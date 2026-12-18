@@ -210,14 +210,21 @@ pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
     if playbook(role).is_none() || from == op.node {
         return None;
     }
-    let claim = state
-        .locks
-        .try_claim_all(ResourceKind::Node, &[from.to_owned(), op.node.clone()])
-        .ok()?;
-    Some(Resumed::held(
-        claim,
-        Box::pin(job(state.clone(), op.clone())),
-    ))
+    let claim = if state.locks.has_queued_operation(op.id) {
+        None
+    } else {
+        Some(
+            state
+                .locks
+                .try_claim_all(ResourceKind::Node, &[from.to_owned(), op.node.clone()])
+                .ok()?,
+        )
+    };
+    let job_fut: super::Job = Box::pin(job(state.clone(), op.clone()));
+    Some(match claim {
+        Some(claim) => Resumed::held(claim, job_fut),
+        None => Resumed::from(job_fut),
+    })
 }
 
 /// The calling Operation holds the source and target nodes ([`crate::operations::run_held`]).

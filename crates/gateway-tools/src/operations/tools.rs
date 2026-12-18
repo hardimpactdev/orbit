@@ -141,6 +141,94 @@ async fn load(id: i64) -> Result<Tool, String> {
         .ok_or_else(|| format!("tool {id} was removed"))
 }
 
+/// Update intent deferred while a `tool.update` Operation waits in Hub FIFO behind earlier shared
+/// work on the node, so rollout pins and `updating` status are never written before ownership is
+/// acquired.
+#[derive(Clone, Debug)]
+pub struct DeferredUpdate {
+    pub tool_id: i64,
+    pub desired: Option<String>,
+    pub repository_id: Option<i64>,
+    pub release: Option<tdb::Release>,
+    pub pinned: Option<bool>,
+}
+
+/// Applies `update` after the `tool.update` Operation has acquired exclusive Hub FIFO ownership
+/// of its node, returning the updated Tool record ready for dispatch.
+pub async fn apply_deferred_update(update: &DeferredUpdate) -> Result<Tool, JobError> {
+    let tool = db::transaction(async |_| {
+        let Some(tool) = tdb::get(update.tool_id).await? else {
+            return Ok(Err(JobError::from(format!(
+                "tool {} was removed",
+                update.tool_id
+            ))));
+        };
+        if matches!(tool.status.as_str(), "updating" | "installing" | "removing") {
+            return Ok(Err(JobError::coded(
+                "tool.state_invalid",
+                format!(
+                    "tool {} is {} and cannot update in this state",
+                    tool.id, tool.status
+                ),
+            )));
+        }
+        if let Some(pinned) = update.pinned {
+            tdb::set_pinned(tool.id, pinned).await?;
+        }
+        tdb::set_intent(
+            tool.id,
+            update.desired.as_deref(),
+            update.repository_id,
+            update.release.as_ref(),
+            "updating",
+            Utc::now(),
+        )
+        .await?;
+        let Some(updated) = tdb::get(tool.id).await? else {
+            return Ok(Err(JobError::from(format!(
+                "tool {} was removed",
+                update.tool_id
+            ))));
+        };
+        Ok(Ok(updated))
+    })
+    .await
+    .map_err(db_err)??;
+    Ok(tool)
+}
+
+/// Records `tool`'s `tool.update` Operation in Hub FIFO order inside the caller's transaction.
+/// When the node is immediately free (`Status::Running`), applies `pinned` and `set_intent` right
+/// inside the transaction; when earlier shared work holds the node (`Status::Queued`), leaves the
+/// Tool's stored pin and status untouched until the job acquires exclusive ownership.
+pub async fn record_update_exclusive(
+    tool: &Tool,
+    desired: Option<&str>,
+    repository: Option<(i64, &str)>,
+    release: Option<&tdb::Release>,
+    pinned: Option<bool>,
+) -> std::result::Result<crate::db::Operation, crate::db::InsertOperationError> {
+    let input = json!({"tool_id": tool.id, "manager": tool.manager, "package": tool.package,
+        "desired_version": desired, "repository": repository.map(|(_, name)| name),
+        "previous": tool.rollback_intent()});
+    let op = crate::operations::record_exclusive(&tool.node, UPDATE, input).await?;
+    if op.status == crate::db::Status::Running {
+        if let Some(pinned) = pinned {
+            tdb::set_pinned(tool.id, pinned).await?;
+        }
+        tdb::set_intent(
+            tool.id,
+            desired,
+            repository.map(|(id, _)| id),
+            release,
+            "updating",
+            Utc::now(),
+        )
+        .await?;
+    }
+    Ok(op)
+}
+
 /// Records `tool`'s new intent as `updating` and the `tool.update` Operation that writes it.
 /// The caller owns the transaction and holds the node; start [`write`] once it commits.
 pub async fn record_update(
@@ -162,6 +250,16 @@ pub async fn record_update(
         "desired_version": desired, "repository": repository.map(|(_, name)| name),
         "previous": tool.rollback_intent()});
     crate::operations::record(&tool.node, UPDATE, input).await
+}
+
+/// Runs a `tool.update` whose pin/intent mutation was deferred while waiting in Hub FIFO.
+pub async fn write_deferred_update(
+    state: AppState,
+    update: DeferredUpdate,
+    held: Vec<Key>,
+) -> JobResult {
+    let tool = apply_deferred_update(&update).await?;
+    write_held(&state, &tool, "update", &held).await
 }
 
 /// tool.install and tool.update: sends the Tool and records the answer. `held` are the keys of the claim the

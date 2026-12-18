@@ -2919,9 +2919,57 @@ async fn active_replica_source_is_deprioritized_behind_idle_same_tier_canary(app
     let busy_batch = Batch::select(&gateway, Some(AGENT)).await.unwrap();
     assert_eq!(busy_batch.nodes, vec!["sabre", "beast", "prod1"]);
 
-    // Attempt 1 converges `sabre` (canary) AND `prod1` concurrently; only `beast` is busy and
-    // deferred (zero nodes held!).
-    let failed = defer_first(&gateway).await;
+    // Attempt 1 admits into Hub FIFO (`status: "queued"`) while `replica_op` holds Shared on
+    // `beast` (source) and `sabre` (destination): no agent rollout pins are written and no orders
+    // run until `replica_op` settles.
+    let work = agent_tick(&gateway, AGENT).await;
+    let Work::Fleet(admitted) = work else {
+        panic!("expected a queued fleet converge, got {work:?}");
+    };
+    assert_eq!(admitted.operation.status, db::Status::Queued);
+    assert_eq!(
+        admitted.operation.input["nodes"],
+        json!(["sabre", "beast", "prod1"])
+    );
+    for name in ["sabre", "beast", "prod1"] {
+        let t = tool(name).await;
+        assert_ne!(
+            t.desired_version.as_deref(),
+            Some(AGENT),
+            "fleet rollout pin on {name} must stay deferred while queued behind active replica"
+        );
+        assert!(
+            t.release.is_none(),
+            "fleet release pin on {name} must stay deferred while queued behind active replica"
+        );
+    }
+    let op_id = admitted.operation.id;
+    admitted.start(&gateway);
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        db::get_operation(op_id).await.unwrap().unwrap().status,
+        db::Status::Queued,
+        "fleet converge must stay queued while replica_op is open"
+    );
+
+    // Finish the replica transfer: the queued fleet converge automatically acquires exclusive
+    // ownership, applies its deferred pins, converges `sabre` (canary) AND `prod1` concurrently,
+    // and preserves agent-side `Swap::Busy` handling on `beast` (`beast` deferred alone).
+    let mut done_replica = replica_op;
+    done_replica.status = db::Status::Succeeded;
+    done_replica.finished_at = Some(Utc::now());
+    db::finish_operation(&done_replica).await.unwrap();
+
+    let failed = operations::wait_settled(&gateway, op_id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(failed.status, db::Status::Failed, "{failed:?}");
+    assert!(matches!(
+        settle(&state().await.unwrap()).await.unwrap(),
+        Some(Work::Recheck)
+    ));
     let result = failed.result.clone().unwrap();
     assert_eq!(result["nodes"]["sabre"]["status"], "converged", "{result}");
     assert_eq!(result["nodes"]["prod1"]["status"], "converged", "{result}");
@@ -2930,12 +2978,7 @@ async fn active_replica_source_is_deprioritized_behind_idle_same_tier_canary(app
     assert_eq!(result["nodes"]["beast"]["busy_reason"], REPLICA_TRANSFER);
     assert_eq!(latest().await.pending(), vec!["beast".to_owned()]);
 
-    // Finish the replica transfer and verify Attempt 2 converges only `beast`.
-    let mut done_replica = replica_op;
-    done_replica.status = db::Status::Succeeded;
-    done_replica.finished_at = Some(Utc::now());
-    db::finish_operation(&done_replica).await.unwrap();
-
+    // Attempt 2 retries and converges only `beast`.
     make_due().await;
     let retry = agent_tick(&gateway, AGENT).await;
     let Work::Fleet(admitted) = &retry else {
@@ -3352,4 +3395,143 @@ async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and
     .unwrap();
     assert!(matches!(w, Work::WaitForMacosRollout { .. }));
     assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 1);
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn fleet_macos_update_queues_in_fifo_behind_shared_reader_and_defers_pin_until_settled(
+    app: Application,
+) {
+    use crate::gateway_release::macos_signing::auto::DARWIN_APP_BUNDLE_CAPABLE_COMMIT;
+
+    let base = gateway_state(&app).await;
+    let scripts = script(&[]);
+    let gateway = scripted(&base, &scripts);
+    record_serving().await;
+    change(Change::Enable).await.unwrap();
+    db::sql("UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = ?1 WHERE id = 1")
+        .unwrap()
+        .bind(GATEWAY)
+        .update()
+        .await
+        .unwrap();
+    register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
+
+    // Seed nick as already migrated and running a pre-AGENT commit.
+    let mut mig_op = operations::record(
+        CANARY_MAC_HOST,
+        operations::tools::UPDATE,
+        json!({"manager": tools::AGENT_MANAGER, "package": tools::AGENT_PACKAGE, "desired_version": DARWIN_APP_BUNDLE_CAPABLE_COMMIT}),
+    )
+    .await
+    .unwrap();
+    mig_op.status = db::Status::Succeeded;
+    mig_op.finished_at = Some(Utc::now());
+    db::finish_operation(&mig_op).await.unwrap();
+    record_migrated_audit_if_new(
+        CANARY_MAC_HOST,
+        DARWIN_APP_BUNDLE_CAPABLE_COMMIT,
+        mig_op.id,
+        json!({"outcome": "migrated", "node": CANARY_MAC_HOST, "source_commit": DARWIN_APP_BUNDLE_CAPABLE_COMMIT}),
+    )
+    .await
+    .unwrap();
+    let mut nick_hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+    nick_hb.runtime_version = Some(DARWIN_APP_BUNDLE_CAPABLE_COMMIT.into());
+    gateway.presence.test_put(nick_hb, Utc::now());
+
+    // Start an active Shared `instance.create` reader on `nick`.
+    let shared_op = operations::record(
+        CANARY_MAC_HOST,
+        operations::kinds::instances::CREATE,
+        json!({"instance_id": 777}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shared_op.status, db::Status::Running);
+    let tool_before = tools::find(CANARY_MAC_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Run fleet tick: macOS update MUST admit into Hub FIFO (`status: "queued"`) behind
+    // `shared_op` WITHOUT mutating the Tool's desired_version/release/status!
+    let w = tick_with_signing_gates(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(Some(AGENT.into())),
+        async |sha, _| {
+            Ok(ResolvedPin::darwin(
+                test_origin().pin(&sha, Platform::DarwinArm64, DIGEST.into()),
+                DARWIN_BINARY_DIGEST.into(),
+            ))
+        },
+        async |_| Ok(MigrationEligibility::Eligible),
+        async |_| Ok(MigrationEligibility::Eligible),
+        async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(w, Work::WaitForMacosRollout { .. }),
+        "expected WaitForMacosRollout wait handle, got {w:?}"
+    );
+
+    let queued_ops = load_macos_target_ops(CANARY_MAC_HOST, AGENT).await.unwrap();
+    assert_eq!(queued_ops.len(), 1, "expected one queued macOS tool.update");
+    let update_op = &queued_ops[0];
+    assert_eq!(
+        update_op.status,
+        db::Status::Queued,
+        "macOS fleet update must queue behind active Shared work"
+    );
+
+    // Waiting must precede Tool pin mutation and order dispatch.
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    let tool_while_waiting = tools::get(tool_before.id).await.unwrap().unwrap();
+    assert_eq!(tool_while_waiting.status, "installed");
+    assert_eq!(
+        tool_while_waiting.desired_version, tool_before.desired_version,
+        "macOS Tool pin must stay untouched while waiting in FIFO"
+    );
+
+    // A later Shared reader on `nick` MUST queue behind the waiting macOS update (no overtaking!).
+    let later_reader = operations::record(
+        CANARY_MAC_HOST,
+        operations::kinds::instances::CREATE,
+        json!({"instance_id": 778}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        later_reader.status,
+        db::Status::Queued,
+        "later macOS reader must not overtake queued macOS agent update"
+    );
+
+    // Finish the first Shared reader: macOS update acquires Exclusive and runs!
+    let mut done_shared = shared_op;
+    done_shared.status = db::Status::Succeeded;
+    done_shared.finished_at = Some(Utc::now());
+    db::finish_operation(&done_shared).await.unwrap();
+
+    let settled = operations::wait_settled(&gateway, update_op.id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert!(
+        !settled.status.is_open(),
+        "macOS update should run and settle once earlier Shared reader finishes: {settled:?}"
+    );
+    assert!(
+        gateway.locks.operation_granted(later_reader.id),
+        "later reader must be promoted once macOS update finishes"
+    );
 }
