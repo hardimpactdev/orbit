@@ -542,9 +542,10 @@ pub(super) fn planner_command(base: &str) -> String {
     )
 }
 
-/// The binaries whose release inputs changed from the trusted `base` to the checked-out tree, as main's CI decides what
-/// it publishes (`plan.py`'s `releases`). The planner is `base`'s own copy ([`planner_command`]), run isolated from a
-/// private folder, so a branch that changes the planner cannot change the answer.
+/// The runtime binaries whose release inputs changed from the trusted `base` to the checked-out tree, as main's CI
+/// decides what it publishes (`plan.py`'s `releases`). The planner is `base`'s own copy ([`planner_command`]), run
+/// isolated from a private folder, so a branch that changes the planner cannot change the answer. Other releases (such
+/// as `orbit-dns`) are not part of the runtime and do not count, as `tools/main_deploy_ready.py` reads them.
 pub(super) fn plan(sh: &mut impl Inside, base: &str) -> Result<Vec<String>, String> {
     let base = commit_id(base)?;
     let out = as_agent(sh, 180, &planner_command(base))?;
@@ -554,13 +555,10 @@ pub(super) fn plan(sh: &mut impl Inside, base: &str) -> Result<Vec<String>, Stri
         .ok_or("the planner named no releases")?;
     let releases: Vec<String> =
         serde_json::from_str(line).map_err(|_| "the planner's releases are not a list")?;
-    if releases
-        .iter()
-        .any(|r| !Binary::ALL.iter().any(|b| b.package() == r))
-    {
-        return Err(format!("the planner names an unknown binary: {line}"));
-    }
-    Ok(releases)
+    Ok(releases
+        .into_iter()
+        .filter(|r| Binary::ALL.iter().any(|b| b.package() == r))
+        .collect())
 }
 
 /// The commit and its first-parent ancestors, newest first; none when the workspace cannot list them.
