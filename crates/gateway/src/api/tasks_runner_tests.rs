@@ -96,9 +96,7 @@ pub(super) async fn todo(s: &TestState, project: i64, extra: Value) -> Value {
     body.as_object_mut()
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
-    let (status, body) = create(s, body).await;
-    assert_eq!(status, StatusCode::CREATED, "{body}");
-    body["data"].clone()
+    super::create_unqueued(s, body).await
 }
 
 pub(super) async fn start(s: &TestState, task: &Value) -> (StatusCode, Value) {
@@ -301,18 +299,17 @@ async fn tasks_runner_core_refusal_fails_provisioning_and_releases_the_reservati
         count("SELECT COUNT(*) FROM instances WHERE name LIKE 'task-%'").await,
         0
     );
-    // The task can be reconfigured, and a start after the port frees goes through on a new reservation.
+    // The task can be reconfigured, and once the port frees, moving it to todo again starts it on a new reservation.
     let (status, body) = update(&s, &task["id"], json!({"status": "backlog"})).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    update(&s, &task["id"], json!({"status": "todo"})).await;
     db::sql("DELETE FROM conn_environments WHERE instance_id = ?1")
         .unwrap()
         .bind(other)
         .statement()
         .await
         .unwrap();
-    let (status, body) = start(&s, &task).await;
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (status, body) = update(&s, &task["id"], json!({"status": "todo"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     created(&s, 1).await;
 }
 
@@ -394,4 +391,69 @@ async fn tasks_runner_start_refuses_a_project_without_a_default_branch(app: Appl
     assert_eq!(reserved(&task["id"]).await, None);
     assert_eq!(provisions().await, 0);
     assert!(creates(&s).is_empty());
+}
+
+/// Entering todo refuses a runner no wait can fix (a node that is not macOS, a Project without `default_branch`), and
+/// nothing is created. An offline macOS node is temporary: the task enters todo, its automatic start fails at once
+/// and flags `start_failed` without a retry, and `task:start` starts it once the node is back.
+#[laravel::test(app = mac_app)]
+async fn entering_todo_refuses_a_structural_runner_problem_and_flags_an_offline_node(
+    app: Application,
+) {
+    let (s, project) = ready(&app).await;
+    node(&s, MAC, "macos", false).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let ready_body = json!({
+        "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY, "deliverables": command(),
+    });
+
+    // No default_branch: refused on create and on the move from backlog, and nothing is created or reserved.
+    let (status, body) = create(&s, ready_body.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(code(&body), "validation.failed");
+    let mut backlog = ready_body.clone();
+    backlog["status"] = json!("backlog");
+    let (status, body) = create(&s, backlog).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let parked = body["data"]["id"].clone();
+    let (status, body) = update(&s, &parked, json!({"status": "todo"})).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(code(&body), "validation.failed");
+    assert_eq!(show(&s, &parked).await["status"], "backlog");
+    assert_eq!(reserved(&parked).await, None);
+    assert_eq!(count("SELECT COUNT(*) FROM tasks").await, 1);
+
+    // A runner on a node that is not macOS is refused too.
+    branch_from_main().await;
+    db::node_settings::set_platform(MAC, "linux").await.unwrap();
+    let (status, body) = create(&s, ready_body.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert_eq!(code(&body), "validation.failed");
+    assert_eq!(body["error"]["details"]["node"], MAC);
+    assert_eq!(provisions().await, 0);
+
+    // The macOS node offline: the task enters todo and its automatic start fails once, without a retry.
+    db::node_settings::set_platform(MAC, "macos").await.unwrap();
+    let (status, body) = create(&s, ready_body).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let task = body["data"].clone();
+    assert_eq!(task["status"], "todo");
+    let failed = super::auto_start(&app).await;
+    assert_eq!(failed.status, crate::db::Status::Failed, "{failed:?}");
+    super::auto_start(&app).await;
+    assert_eq!(provisions().await, 1);
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(shown["status"], "todo");
+    assert_eq!(shown["attention"]["reason"], "start_failed");
+    assert_eq!(shown["start_waiting"], Value::Null);
+    assert!(creates(&s).is_empty());
+
+    // The node is back: task:start retries, and the start reaches the node.
+    crate::presence::test_seen(MAC, "0.1.0", Utc::now())
+        .await
+        .unwrap();
+    let (status, body) = start(&s, &task).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    created(&s, 1).await;
 }

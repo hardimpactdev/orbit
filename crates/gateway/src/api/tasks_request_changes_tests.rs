@@ -28,7 +28,8 @@ use uuid::Uuid;
 
 use super::runner::{count, node};
 use super::{
-    READY, T, code, command, create, last_check, lifecycle_done, ready, settle_check, show, tool,
+    READY, T, code, command, create_unqueued, last_check, lifecycle_done, ready, settle_check,
+    show, tool,
 };
 use crate::api::tests::{TestState, call};
 use crate::bus::{Bus, fake::Agent};
@@ -376,11 +377,9 @@ async fn two_correction_rounds_hold_each_new_candidate_with_a_fresh_independent_
     let app = app(Arc::clone(&conn));
     app.scope(async || {
         let (s, project) = gateway(&app).await;
-        let (status, body) = create(&s, json!({
+        let task = create_unqueued(&s, json!({
             "project_id": project, "title": "Fix", "status": "todo", "brief": READY, "deliverables": command(),
-        })).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let task = body["data"]["id"].clone();
+        })).await["id"].clone();
         let instance = started(&app, &s, project, &task).await;
         deliver_and_approve(&app, &conn, instance, C1).await;
         let a1 = offered(&s, &task).await;
@@ -575,14 +574,12 @@ async fn a_completed_group_is_corrected_as_one_parent_round_and_ineligible_reque
     let app = app(Arc::clone(&conn));
     app.scope(async || {
         let (s, project) = gateway(&app).await;
-        let (status, body) = create(&s, json!({
+        let task = create_unqueued(&s, json!({
             "project_id": project, "title": "Split", "brief": READY, "status": "todo", "subtasks": [
                 {"title": "First", "brief": "**Slice:** the table", "deliverables": command()},
                 {"title": "Second", "brief": "**Slice:** the page", "deliverables": command()},
             ],
-        })).await;
-        assert_eq!(status, StatusCode::CREATED, "{body}");
-        let task = body["data"]["id"].clone();
+        })).await["id"].clone();
         let instance = started(&app, &s, project, &task).await;
         deliver_and_approve(&app, &conn, instance, C1).await;
         deliver_and_approve(&app, &conn, instance, C2).await;
@@ -658,10 +655,9 @@ async fn refused_and_lost_dispatches_recover_and_a_concurrent_complete_never_rel
     let app = app(Arc::clone(&conn));
     app.scope(async || {
         let (s, project) = gateway(&app).await;
-        let (_, body) = create(&s, json!({
+        let task = create_unqueued(&s, json!({
             "project_id": project, "title": "Fix", "status": "todo", "brief": READY, "deliverables": command(),
-        })).await;
-        let task = body["data"]["id"].clone();
+        })).await["id"].clone();
         let instance = started(&app, &s, project, &task).await;
         deliver_and_approve(&app, &conn, instance, C1).await;
         let a1 = offered(&s, &task).await;

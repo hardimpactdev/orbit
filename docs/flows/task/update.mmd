@@ -38,10 +38,14 @@ sequenceDiagram
       %%> - briefs: the task brief has `Problem`, `Expected outcome` and `Guardrails` sections, each with a list item, and no unresolved `<Owner:` marker; each open subtask brief has a non-empty `Slice` section (`422 tasks.brief_invalid` with `details.issues` and `details.required_template`)
       %%> - proof: a `command` deliverable on the task, or on every open subtask, unless the task brief has a `Proof` section with a list item (`422 tasks.command_deliverable_required`)
       %%> - `todo_readiness` on a `backlog` task runs the same checks, so `ready: true` means this move passes
-      alt contract not met
+      %%> - the task can start: an interactive task needs a macOS runner or a web-serving Project (`422 tasks.macos_runner_required`); a runner on an unknown or non-macOS node, or in a Project without a `default_branch`, is refused (`422 validation.failed`). An offline runner node is no refusal here
+      alt contract not met, or the task cannot start
         G--xC: Error reply<br/>422 · issues · required_template
       else contract met
-        G->>D: Save the task in todo<br/>ready_at on the first move · task.updated
+        G->>D: Save the task in todo and queue its start<br/>ready_at on the first move · start_requested_at · task.updated
+        %%> What it does:
+        %%> - in the same transaction, reserves the task's Instance name and records its requested start; once the transaction commits, the start begins as an automatic resume of `task:start` (see `task/start`)
+        %%> - full macOS VM slots, a full Linux fleet or a refreshing default make the start wait in `todo` with `start_waiting`; any other failure flags `needs_attention` `start_failed`, and `task:start` retries it
         G-->>C: 200 OK<br/>task · status todo
       end
     else todo to backlog, or an edit

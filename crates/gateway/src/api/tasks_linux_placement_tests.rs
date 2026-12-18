@@ -1815,3 +1815,191 @@ async fn incoming_task_transfer_blocks_placement_and_pinned_retry_until_failure_
         idb::status::FAILED
     );
 }
+
+/// Every way into `todo` starts the task without `task:start` (`task:create`, `task:update` from `backlog`, and a
+/// Factory maintenance round's `create_ready`): on a full fleet each waits in the Linux FIFO queue in the order it
+/// entered. `task:start` on a waiting task keeps its place and its one reservation. Cancelling the task whose copy
+/// holds the slot frees it, and the oldest waiter is admitted at once.
+#[laravel::test(app = linux_app)]
+async fn entering_todo_queues_each_start_in_fifo_order_and_a_cancel_wakes_the_linux_queue(
+    app: Application,
+) {
+    use orbit_extension::task_groups::{ReadyTaskGroup, TaskGroups};
+
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    let default_id = add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+    let held = add_active_task_copy(project, default_id, "beast", "held-1").await;
+    let todo = json!({"project_id": project, "title": "Fix", "status": "todo", "brief": super::READY, "deliverables": super::command()});
+
+    // task:create in todo.
+    let (st, body) = super::create(&s, todo.clone()).await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let created = body["data"]["id"].clone();
+    let op = super::auto_start(&app).await;
+    assert_eq!(op.status, db::Status::Succeeded, "{op:?}");
+    let result = op.result.unwrap();
+    assert_eq!(result["task_id"], created, "{result}");
+    assert_eq!(result["waiting"]["code"], INSTANCE_TASK_CAPACITY_REACHED);
+
+    // task:update from backlog to todo.
+    let mut backlog = todo.clone();
+    backlog["status"] = json!("backlog");
+    let (st, body) = super::create(&s, backlog).await;
+    assert_eq!(st, StatusCode::CREATED, "{body}");
+    let moved = body["data"]["id"].clone();
+    assert_eq!(reserved(&moved).await, None, "a backlog task never starts");
+    let (st, body) = super::update(&s, &moved, json!({"status": "todo"})).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let op = super::auto_start(&app).await;
+    assert_eq!(op.result.unwrap()["task_id"], moved);
+
+    // A Factory maintenance round's ready task, inside the caller's transaction.
+    let groups = app.resolve::<dyn TaskGroups>().await;
+    let factory = orbit_extension::transaction(
+        |_| orbit_extension::Refusal::new(500, "internal", "no transaction"),
+        groups.create_ready(
+            project,
+            ReadyTaskGroup {
+                title: "Weekly maintenance".into(),
+                brief: format!("{}\n\n**Proof:**\n- The lockfile updates.", super::READY),
+                review: "The updates are verified.",
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let op = super::auto_start(&app).await;
+    assert_eq!(op.result.unwrap()["task_id"], factory);
+
+    let tasks = [created.clone(), moved.clone(), json!(factory)];
+    for (place, task) in (1..).zip(&tasks) {
+        let shown = show(&s, task).await;
+        assert_eq!(shown["status"], "todo");
+        assert_eq!(
+            shown["start_waiting"]["code"],
+            INSTANCE_TASK_CAPACITY_REACHED
+        );
+        assert_eq!(shown["start_waiting"]["position"], place, "{task}");
+    }
+
+    // task:start on a waiting task: admitted again, same place, one reservation, no copy.
+    let name = reserved(&moved).await.unwrap();
+    let queued_at = queued_at_col(&moved).await;
+    let (st, body) = call(
+        &s,
+        Method::POST,
+        &format!("{T}/{moved}/start"),
+        Some(json!({"max_requests": 7})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(&app, &body["data"], "tasks.provision").await;
+    assert_eq!(done.status, orbit_extension::OperationStatus::Succeeded);
+    settle_linux_wakeups().await;
+    assert_eq!(reserved(&moved).await.as_deref(), Some(name.as_str()));
+    assert_eq!(queued_at_col(&moved).await, queued_at);
+    assert_eq!(show(&s, &moved).await["start_waiting"]["position"], 2);
+    assert!(task_copy(project, &moved).await.is_none());
+
+    // Cancelling the task that holds the slot destroys its copy: the Linux queue wakes, and the oldest waiter takes the
+    // slot while the others keep their places.
+    let holder = waiting_task(project, held).await;
+    let (st, body) = call(&s, Method::POST, &format!("{T}/{holder}/cancel"), None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{body}");
+    let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+    assert_eq!(
+        done.status,
+        orbit_extension::OperationStatus::Succeeded,
+        "{done:?}"
+    );
+    settle_linux_wakeups().await;
+    let next = wait_task_copy(project, &created).await;
+    assert_eq!(next.node, "beast");
+    for (place, task) in (1..).zip([&moved, &json!(factory)]) {
+        assert!(task_copy(project, task).await.is_none(), "{task}");
+        assert_eq!(show(&s, task).await["start_waiting"]["position"], place);
+    }
+}
+
+/// The Gateway's start queues every `todo` task whose start is not queued yet (one that entered `todo` just before a
+/// restart) and starts it, and skips a flagged one: on a full fleet both wait in the Linux queue. A second start
+/// queues nothing twice.
+#[laravel::test(app = linux_app)]
+async fn the_gateway_start_queues_unqueued_todo_tasks_once(app: Application) {
+    let (s, project) = ready(&app).await;
+    add_linux_node(&s, "beast", "10.44.0.5", Some("192.168.42.10"), true).await;
+    let default_id = add_default(project, "beast").await;
+    patch_task_settings(&s, "beast", json!(true), json!(1)).await;
+    add_active_task_copy(project, default_id, "beast", "held-1").await;
+    let (first, second, flagged) = (
+        todo_task(&s, project).await,
+        todo_task(&s, project).await,
+        todo_task(&s, project).await,
+    );
+    db::sql(
+        "UPDATE tasks SET attention_reason = 'start_failed', attention_since = ?2 WHERE id = ?1",
+    )
+    .unwrap()
+    .bind(flagged.as_i64().unwrap())
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
+
+    crate::extensions::reconcile_runtime("tasks").await;
+    settle_linux_wakeups().await;
+    let host = app.resolve::<dyn orbit_extension::Host>().await;
+    let ops: Vec<String> = db::sql("SELECT id FROM operations WHERE kind = 'tasks.provision'")
+        .unwrap()
+        .select()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.try_get(0).unwrap())
+        .collect();
+    assert_eq!(ops.len(), 2, "one start for each unflagged task");
+    for id in ops {
+        host.wait_operation(id.parse().unwrap(), std::time::Duration::from_secs(10))
+            .await
+            .unwrap();
+    }
+    settle_linux_wakeups().await;
+    let mut places = Vec::new();
+    for task in [&first, &second] {
+        let shown = show(&s, task).await;
+        assert_eq!(
+            shown["start_waiting"]["code"], INSTANCE_TASK_CAPACITY_REACHED,
+            "{shown}"
+        );
+        places.push(shown["start_waiting"]["position"].as_i64().unwrap());
+    }
+    places.sort_unstable();
+    assert_eq!(places, [1, 2]);
+    assert_eq!(
+        reserved(&flagged).await,
+        None,
+        "a flagged task waits for task:start"
+    );
+    let names = (reserved(&first).await, reserved(&second).await);
+    let starts = db::sql("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.provision'")
+        .unwrap()
+        .scalar::<i64>()
+        .await
+        .unwrap();
+
+    crate::extensions::reconcile_runtime("tasks").await;
+    settle_linux_wakeups().await;
+    assert_eq!((reserved(&first).await, reserved(&second).await), names);
+    assert_eq!(reserved(&flagged).await, None);
+    assert_eq!(
+        db::sql("SELECT COUNT(*) FROM operations WHERE kind = 'tasks.provision'")
+            .unwrap()
+            .scalar::<i64>()
+            .await
+            .unwrap(),
+        starts,
+        "a waiting start is never queued twice"
+    );
+}
