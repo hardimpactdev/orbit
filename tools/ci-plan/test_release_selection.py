@@ -545,9 +545,9 @@ class ScenarioTests(unittest.TestCase):
         # The zone the Gateway builds and the agent and orbit-dns serve: every Orbit binary that links it.
         self.assertSelects(select("crates/vpn-zone/src/lib.rs"), {*HUB_AND_TECHNICIANS, DNS_LINUX},
                            {*HUB_AND_TECHNICIANS, DNS_LINUX})
-        # The agent's own DNS server and orbit-dns's tests reach no DNS release.
-        self.assertSelects(select("crates/agent-vpn/src/dns.rs"), {TECHNICIAN_LINUX, TECHNICIAN_DARWIN},
-                           {TECHNICIAN_LINUX, TECHNICIAN_DARWIN})
+        # The agent's own DNS server and orbit-dns's tests reach no DNS release. The Hub links orbit-agent
+        # (its in-process broker handoff), so the agent's DNS server reaches the Hub too.
+        self.assertSelects(select("crates/agent-vpn/src/dns.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)
         self.assertSelects(select("crates/dns/tests/standalone.rs"), set())
 
     def test_shared_runtime_selects_its_real_dependents(self):

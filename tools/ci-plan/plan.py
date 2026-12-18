@@ -400,8 +400,6 @@ def plan(current, base, changed, full=False):
     )
     if any(p.startswith(NODE_FILES) and not p.endswith(".md") for p in changed):
         sources.add(AGENT)
-    if changed & DARWIN_AGENT_PACKAGING:
-        release.add(AGENT)
     if all_tests:
         sources.update(current.paths)
     if changed & CONFIG:
@@ -443,6 +441,10 @@ def plan(current, base, changed, full=False):
     else:
         tests.discard(PROOF)
     release = closure(release, current.normal)
+    # The Darwin app bundle's packaging inputs ship only in `Orbit Agent.app`: no crate compiles them, so
+    # they release orbit-agent itself and never its dependents (the Gateway links orbit-agent).
+    if changed & DARWIN_AGENT_PACKAGING:
+        release.add(AGENT)
     # The TypeScript bridge contract reaches neither the Gateway nor Swamp: its own check runs it.
     swamp = all_tests or "docs/openapi.json" in changed or any(
         p.startswith("swamp/") or (p.startswith("contracts/") and not p.startswith(surfaces.TYPESCRIPT))

@@ -722,14 +722,17 @@ class SelectionTests(unittest.TestCase):
                 self.assertEqual(sel.unknown, [])
                 self.assertTrue(out["agent_changed"])
                 self.assertTrue(out["macos_agent"])
-                self.assertFalse(out["gateway_changed"])
-                self.assertEqual(orbit.releases, ["orbit-agent"])
+                # The Gateway links orbit-agent (its in-process broker handoff), so the agent's embedded
+                # scripts release the Hub too.
+                self.assertTrue(out["gateway_changed"])
+                self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent"])
                 self.assertIn("orbit-agent", orbit.packages)
                 self.assertEqual(set(json.loads(out["selected"])), expected)
                 rs_out = rs.select(ROOT, [path], base="HEAD")
                 self.assertEqual(rs_out["uncertainties"], [])
-                self.assertEqual(set(rs_out["artifacts"]), {rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN})
-                self.assertEqual(rs_out["current_releases"], [rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN])
+                hub_and_technicians = {rs.HUB, rs.TECHNICIAN_LINUX, rs.TECHNICIAN_DARWIN}
+                self.assertEqual(set(rs_out["artifacts"]), hub_and_technicians)
+                self.assertEqual(set(rs_out["current_releases"]), hub_and_technicians)
 
 
 if __name__ == "__main__":
