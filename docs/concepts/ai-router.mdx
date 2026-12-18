@@ -57,6 +57,7 @@ The forwarder answers a refused request with a JSON body of the form `{"error":{
 | `403` | `model_peer_unknown` | The bridge source address belongs to no live container on the node (Linux only). |
 | `403` | `model_key_mismatch` | The placeholder key belongs to a different container than the one sending the request (Linux only). |
 | `403` | `model_not_allowed` | The container's [task model guard](/api/ai-router/task-guard) does not list the requested model. |
+| `503` | `model_peer_unavailable` | The node could not read its container state to identify the sender (Linux only). Retry later. |
 
 A development or feature Instance without a task model guard can use every model with its own placeholder key. A task Instance can use the models its guard lists, again only with its own key.
 
