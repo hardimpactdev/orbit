@@ -13,8 +13,8 @@ use conn_contract::{
 };
 
 use crate::thread::parse_iso8601_epoch_ms;
-use crate::thread_details::shell_thread_live;
-use crate::{PendingSubagentRequest, ThreadShell};
+use crate::thread_details::{ThreadRecord, shell_thread_live};
+use crate::{PendingSubagentRequest, RunStatus, ThreadShell, ThreadState, TimelineEntry};
 
 /// `backgroundWorkHoldsCompletion`: a subagent or background task holds the thread; a command or
 /// monitor does so only when the agent marks it awaited (it is as often a dev server).
@@ -254,6 +254,411 @@ pub fn issue_badge(thread: &ThreadShell) -> Option<IssueBadge> {
     })
 }
 
+/// What the open thread's own stream says, as [`OpenThreadState::project`] reads it: plain data,
+/// so a client replays `tests/fixtures/open_thread_transitions.json` without building a stream.
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OpenTimelineFacts {
+    /// The stream has caught up with the server.
+    pub synchronized: bool,
+    /// A turn runs.
+    pub working: bool,
+    /// The latest run failed.
+    pub failed: bool,
+    /// The active provider thread's retained goal field: `None` when omitted, `Some(None)` when
+    /// cleared, as [`ThreadState::goal_field`].
+    #[serde(with = "goal_field")]
+    pub goal: Option<Option<Goal>>,
+    /// Approval cards whose runtime request is still pending, in timeline order.
+    pub approvals: Vec<TimelineRequest>,
+    /// Pending question cards (`user_input_request`), in timeline order.
+    pub questions: Vec<TimelineRequest>,
+}
+
+/// One pending request card on the timeline.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineRequest {
+    /// The timeline entry that carries what the request asks.
+    pub entry_id: String,
+    /// The server's runtime request id.
+    pub request_id: String,
+}
+
+/// Reads a goal field so an omitted key stays `None` and `null` becomes `Some(None)`.
+mod goal_field {
+    use super::Goal;
+
+    pub(super) fn deserialize<'de, D>(deserializer: D) -> Result<Option<Option<Goal>>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        <Option<Goal> as serde::Deserialize>::deserialize(deserializer).map(Some)
+    }
+}
+
+impl OpenTimelineFacts {
+    /// What `timeline` says about its thread.
+    #[must_use]
+    pub fn of(timeline: &ThreadState) -> Self {
+        Self {
+            synchronized: timeline.synchronized,
+            working: timeline.working,
+            failed: timeline
+                .latest_run_id()
+                .is_some_and(|run| timeline.run_status(run) == Some(RunStatus::Failed)),
+            goal: timeline.goal_field().map(|goal| goal.cloned()),
+            approvals: timeline
+                .pending_approvals()
+                .into_iter()
+                .map(|approval| TimelineRequest {
+                    entry_id: approval.entry_id,
+                    request_id: approval.request_id,
+                })
+                .collect(),
+            questions: timeline
+                .entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    TimelineEntry::UserInputRequest {
+                        id,
+                        request_id,
+                        pending: true,
+                        ..
+                    } => Some(TimelineRequest {
+                        entry_id: id.clone(),
+                        request_id: request_id.clone(),
+                    }),
+                    _ => None,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// What the open thread shows, one fact each, read the same way by desktop and the iPhone app.
+///
+/// The facts are independent: opening a thread whose goal was met clears `unread` while `goal`
+/// still reads [`OpenGoalStatus::Complete`] with its objective, and a lost connection changes
+/// only `activity`. [`row_attention`] stays the sidebar's one winning badge.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OpenThreadState {
+    /// The thread's `/goal`, when it has one with an objective.
+    pub goal: Option<GoalFacts>,
+    /// What the thread's run does.
+    pub activity: OpenActivity,
+    /// What the thread, or a child of it, asks of the user.
+    pub pending_request: Option<PendingRequestFacts>,
+    /// The latest completion came after the last visit.
+    pub unread: bool,
+}
+
+/// A `/goal` as the open thread shows it: unlike the row's [`GoalState`], a met goal stays met
+/// after the thread is seen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GoalFacts {
+    pub objective: String,
+    pub status: OpenGoalStatus,
+    /// Claude's evaluated turns.
+    pub checks: Option<i64>,
+    /// Codex's counters.
+    pub tokens_used: Option<i64>,
+    pub token_budget: Option<i64>,
+    pub time_used_seconds: Option<i64>,
+}
+
+/// A goal's state on the open thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpenGoalStatus {
+    /// A run works toward the goal.
+    Checking,
+    /// Set, with no run working on it.
+    Active,
+    Paused,
+    Blocked,
+    UsageLimited,
+    BudgetLimited,
+    /// The goal's run failed.
+    RunFailed,
+    /// Met; it stays so once seen.
+    Complete,
+}
+
+impl OpenGoalStatus {
+    /// The row's badge for this goal state: a met goal shows only while `unread`. It reads the
+    /// same as [`goal_state`] for a listed thread.
+    #[must_use]
+    pub fn row_badge(self, unread: bool) -> Option<GoalState> {
+        Some(match self {
+            Self::Checking => GoalState::Checking,
+            Self::Active => GoalState::Active,
+            Self::Paused => GoalState::Paused,
+            Self::Blocked => GoalState::Blocked,
+            Self::UsageLimited | Self::BudgetLimited => GoalState::Limited,
+            Self::RunFailed => GoalState::RunFailed,
+            Self::Complete => return unread.then_some(GoalState::Met),
+        })
+    }
+}
+
+/// What the open thread's run does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OpenActivity {
+    /// The thread's environment is lost: every other fact is the last one seen.
+    Disconnected,
+    #[default]
+    Idle,
+    Working,
+    /// Held by work the agent waits on, another thread, or the provider.
+    Waiting,
+    Failed,
+}
+
+/// What a request asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OpenRequestKind {
+    Approval,
+    Question,
+}
+
+/// What the open thread asks of the user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRequestFacts {
+    pub kind: OpenRequestKind,
+    /// A subagent, side chat or delegated task asks; its own stream holds what.
+    pub child: bool,
+    /// The server's runtime request id, when known.
+    pub request_id: Option<String>,
+    /// The timeline entry with what the request asks, `None` until the timeline has it.
+    pub entry_id: Option<String>,
+}
+
+impl PendingRequestFacts {
+    /// Whether the open thread can show and answer it now.
+    #[must_use]
+    pub fn actionable(&self) -> bool {
+        self.entry_id.is_some()
+    }
+
+    fn own(kind: OpenRequestKind, card: Option<&TimelineRequest>, id: Option<&str>) -> Self {
+        Self {
+            kind,
+            child: false,
+            request_id: card
+                .map(|c| c.request_id.clone())
+                .or_else(|| id.map(str::to_owned)),
+            entry_id: card.map(|c| c.entry_id.clone()),
+        }
+    }
+
+    fn child(kind: OpenRequestKind) -> Self {
+        Self {
+            kind,
+            child: true,
+            request_id: None,
+            entry_id: None,
+        }
+    }
+}
+
+/// The card for the shell's request `id`: its own, else the latest card of that kind, so what
+/// the request asks survives a timeline that numbers it differently.
+fn card_for<'a>(cards: &'a [TimelineRequest], id: &str) -> Option<&'a TimelineRequest> {
+    cards
+        .iter()
+        .find(|card| card.request_id == id)
+        .or_else(|| cards.last())
+}
+
+/// The timeline's own request cards that no longer count as pending: the timeline has not
+/// caught up (a cached reopen, a disconnect or a resubscribe) and the shell confirms no request
+/// of the thread's own. Such a card may be long answered; a client keeps what the user typed
+/// into it, offers it again once the timeline catches up and confirms it, and drops it if not.
+#[must_use]
+pub fn stale_timeline_requests(
+    shell: Option<&ThreadShell>,
+    timeline: Option<&OpenTimelineFacts>,
+) -> Vec<String> {
+    let Some(timeline) = timeline.filter(|t| !t.synchronized) else {
+        return Vec::new();
+    };
+    let confirmed = shell.is_some_and(|thread| {
+        thread
+            .pending_runtime_request
+            .as_ref()
+            .is_some_and(|r| r.kind != RequestKind::AuthRefresh)
+    });
+    if confirmed {
+        return Vec::new();
+    }
+    timeline
+        .approvals
+        .iter()
+        .chain(&timeline.questions)
+        .map(|card| card.entry_id.clone())
+        .collect()
+}
+
+impl OpenThreadState {
+    /// The open thread's state from its [`ThreadRecord`] and timeline: a listed thread reads its
+    /// shell row, an open-only one its own stream, including the retained goal a cached reopen
+    /// keeps before the shell arrives.
+    #[must_use]
+    pub fn of_record(
+        record: Option<ThreadRecord<'_>>,
+        timeline: Option<&ThreadState>,
+        child: Option<PendingSubagentRequest>,
+        connected: bool,
+    ) -> Self {
+        let mut facts = timeline.map(OpenTimelineFacts::of);
+        if let (Some(ThreadRecord::Open(open)), Some(facts)) = (record, facts.as_mut()) {
+            facts.goal = open.goal_field().map(|goal| goal.cloned());
+        }
+        Self::project(
+            record.and_then(ThreadRecord::listed),
+            facts.as_ref(),
+            child,
+            connected,
+        )
+    }
+
+    /// The open thread's state. `shell` is its row when listed; `timeline` what its own stream
+    /// says; `child` what a child asks ([`crate::ShellState::subagent_request`]); `connected`
+    /// whether its environment is reachable.
+    ///
+    /// The shell decides the goal, the run and whether the thread asks anything; the timeline
+    /// fills in what a question or approval asks. Without a shell row the timeline decides.
+    #[must_use]
+    pub fn project(
+        shell: Option<&ThreadShell>,
+        timeline: Option<&OpenTimelineFacts>,
+        child: Option<PendingSubagentRequest>,
+        connected: bool,
+    ) -> Self {
+        let (goal, live, failed) = match (shell, timeline) {
+            (Some(thread), _) => (
+                thread_goal(thread).cloned(),
+                shell_thread_live(thread),
+                thread.status == Status::Failed,
+            ),
+            (None, Some(timeline)) => (
+                timeline.goal.clone().flatten(),
+                timeline.working,
+                timeline.failed,
+            ),
+            (None, None) => (None, false, false),
+        };
+        let goal = goal
+            .filter(|goal| !goal.objective.trim().is_empty())
+            .map(|goal| GoalFacts {
+                objective: goal.objective.trim().to_owned(),
+                status: match goal.status {
+                    GoalWire::Active if live => OpenGoalStatus::Checking,
+                    GoalWire::Active if failed => OpenGoalStatus::RunFailed,
+                    GoalWire::Active => OpenGoalStatus::Active,
+                    GoalWire::Paused => OpenGoalStatus::Paused,
+                    GoalWire::Blocked => OpenGoalStatus::Blocked,
+                    GoalWire::UsageLimited => OpenGoalStatus::UsageLimited,
+                    GoalWire::BudgetLimited => OpenGoalStatus::BudgetLimited,
+                    GoalWire::Complete => OpenGoalStatus::Complete,
+                },
+                checks: goal.checks,
+                tokens_used: goal.tokens_used,
+                token_budget: goal.token_budget.flatten(),
+                time_used_seconds: goal.time_used_seconds,
+            });
+        let activity = if !connected {
+            OpenActivity::Disconnected
+        } else {
+            match (shell, timeline) {
+                (Some(thread), _) => shell_activity(thread),
+                (None, Some(timeline)) if timeline.failed => OpenActivity::Failed,
+                (None, Some(timeline)) if timeline.working => OpenActivity::Working,
+                _ => OpenActivity::Idle,
+            }
+        };
+        Self {
+            goal,
+            activity,
+            pending_request: pending_request(shell, timeline, child),
+            unread: shell.is_some_and(has_unseen_completion),
+        }
+    }
+}
+
+fn shell_activity(thread: &ThreadShell) -> OpenActivity {
+    if thread.status == Status::Failed {
+        OpenActivity::Failed
+    } else if parks_at_idle(thread)
+        || thread.status == Status::Waiting
+        || thread.blocked_on_thread_wait == Some(true) && thread.status == Status::Running
+    {
+        OpenActivity::Waiting
+    } else if matches!(
+        thread.status,
+        Status::Preparing | Status::Queued | Status::Starting | Status::Running
+    ) {
+        OpenActivity::Working
+    } else {
+        OpenActivity::Idle
+    }
+}
+
+/// An approval before a question, the thread's own before a child's, as [`row_attention`].
+///
+/// The shell says whether the thread asks; the timeline holds what it asks. A card the shell
+/// does not confirm counts only from a synchronized timeline: a question a cached or recovering
+/// timeline still shows may be long answered, and the timeline settles it once it catches up.
+fn pending_request(
+    shell: Option<&ThreadShell>,
+    timeline: Option<&OpenTimelineFacts>,
+    child: Option<PendingSubagentRequest>,
+) -> Option<PendingRequestFacts> {
+    let empty = OpenTimelineFacts::default();
+    let cards = timeline.unwrap_or(&empty);
+    let own = shell.and_then(|thread| {
+        thread
+            .pending_runtime_request
+            .as_ref()
+            .filter(|r| r.kind != RequestKind::AuthRefresh)
+    });
+    let shell_approval = own.filter(|r| r.kind != RequestKind::UserInput);
+    let shell_question = own.filter(|r| r.kind == RequestKind::UserInput);
+    // What the timeline alone says, once it has caught up.
+    let unconfirmed = |kind, list: &[TimelineRequest]| {
+        list.last()
+            .filter(|_| cards.synchronized)
+            .map(|card| PendingRequestFacts::own(kind, Some(card), None))
+    };
+    if let Some(request) = shell_approval {
+        return Some(PendingRequestFacts::own(
+            OpenRequestKind::Approval,
+            card_for(&cards.approvals, &request.id),
+            Some(&request.id),
+        ));
+    }
+    if own.is_none()
+        && let Some(approval) = unconfirmed(OpenRequestKind::Approval, &cards.approvals)
+    {
+        return Some(approval);
+    }
+    if child == Some(PendingSubagentRequest::Approval) {
+        return Some(PendingRequestFacts::child(OpenRequestKind::Approval));
+    }
+    if let Some(request) = shell_question {
+        return Some(PendingRequestFacts::own(
+            OpenRequestKind::Question,
+            card_for(&cards.questions, &request.id),
+            Some(&request.id),
+        ));
+    }
+    if let Some(question) = unconfirmed(OpenRequestKind::Question, &cards.questions) {
+        return Some(question);
+    }
+    (child == Some(PendingSubagentRequest::UserInput))
+        .then(|| PendingRequestFacts::child(OpenRequestKind::Question))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -333,6 +738,145 @@ mod tests {
                 "the fixture never reaches {expected}"
             );
         }
+    }
+
+    /// The open-thread replay every client runs: `conn-app` and `conn-ffi` include the same file.
+    const OPEN_THREAD_FIXTURE: &str =
+        include_str!("../tests/fixtures/open_thread_transitions.json");
+
+    fn goal_status_name(status: OpenGoalStatus) -> &'static str {
+        match status {
+            OpenGoalStatus::Checking => "checking",
+            OpenGoalStatus::Active => "active",
+            OpenGoalStatus::Paused => "paused",
+            OpenGoalStatus::Blocked => "blocked",
+            OpenGoalStatus::UsageLimited => "usage_limited",
+            OpenGoalStatus::BudgetLimited => "budget_limited",
+            OpenGoalStatus::RunFailed => "run_failed",
+            OpenGoalStatus::Complete => "complete",
+        }
+    }
+
+    fn activity_name(activity: OpenActivity) -> &'static str {
+        match activity {
+            OpenActivity::Disconnected => "disconnected",
+            OpenActivity::Idle => "idle",
+            OpenActivity::Working => "working",
+            OpenActivity::Waiting => "waiting",
+            OpenActivity::Failed => "failed",
+        }
+    }
+
+    /// The four facts of `state` in the fixture's words.
+    fn open_state_json(state: &OpenThreadState) -> serde_json::Value {
+        json!({
+            "goal": state.goal.as_ref().map(|goal| json!({
+                "objective": goal.objective,
+                "status": goal_status_name(goal.status),
+            })),
+            "activity": activity_name(state.activity),
+            "pendingRequest": state.pending_request.as_ref().map(|request| json!({
+                "kind": match request.kind {
+                    OpenRequestKind::Approval => "approval",
+                    OpenRequestKind::Question => "question",
+                },
+                "child": request.child,
+                "requestId": request.request_id,
+                "entryId": request.entry_id,
+            })),
+            "unread": state.unread,
+        })
+    }
+
+    #[test]
+    fn open_thread_transitions_replay_the_shared_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(OPEN_THREAD_FIXTURE).expect("fixture is JSON");
+        let steps = fixture["steps"].as_array().expect("fixture has steps");
+        let mut phases = std::collections::BTreeSet::new();
+        for step in steps {
+            let name = step["name"].as_str().expect("step name");
+            phases.insert(step["phase"].as_str().expect("phase").to_owned());
+            let shell: Option<ThreadShell> = step["shell"].as_object().map(|patch| {
+                let mut value = fixture["base"].clone();
+                for (key, field) in patch {
+                    value[key] = field.clone();
+                }
+                conn_contract::from_json(value)
+                    .unwrap_or_else(|error| panic!("{name}: shell does not decode: {error}"))
+            });
+            let timeline: Option<OpenTimelineFacts> = (!step["timeline"].is_null()).then(|| {
+                serde_json::from_value(step["timeline"].clone())
+                    .unwrap_or_else(|error| panic!("{name}: timeline does not decode: {error}"))
+            });
+            let child = match step["child"].as_str() {
+                None => None,
+                Some("approval") => Some(PendingSubagentRequest::Approval),
+                Some("user_input") => Some(PendingSubagentRequest::UserInput),
+                Some(other) => panic!("{name}: unknown child request {other}"),
+            };
+            let connected = step["connected"].as_bool().expect("connected");
+            let state =
+                OpenThreadState::project(shell.as_ref(), timeline.as_ref(), child, connected);
+            let expect = &step["expect"];
+            let mut actual = open_state_json(&state);
+            actual["listed"] = json!(shell.is_some());
+            actual["staleTimelineRequests"] =
+                json!(stale_timeline_requests(shell.as_ref(), timeline.as_ref()));
+            actual["sidebar"] = json!(
+                shell
+                    .as_ref()
+                    .and_then(|thread| attention_name(row_attention(thread, child)))
+            );
+            assert_eq!(&actual, expect, "step {name}");
+            // The open goal reads as the row's goal badge for a listed thread.
+            if let (Some(thread), Some(goal)) = (&shell, &state.goal) {
+                assert_eq!(
+                    goal.status.row_badge(state.unread),
+                    goal_state(thread),
+                    "step {name}: row badge"
+                );
+            }
+        }
+        for phase in [
+            "cold_start",
+            "cached_reopen",
+            "disconnect",
+            "recovery",
+            "shell_only",
+        ] {
+            assert!(phases.contains(phase), "the fixture never covers {phase}");
+        }
+    }
+
+    #[test]
+    fn a_seen_met_goal_keeps_its_objective_while_unread_clears() {
+        let met = |visited: &str| {
+            thread("t", "p", |value| {
+                value["providerInstanceId"] = json!("codex");
+                value["status"] = json!("completed");
+                value["latestRunId"] = json!("run-1");
+                value["latestRunCompletedAt"] = json!("2026-12-01T10:05:00.000Z");
+                value["lastVisitedAt"] = json!(visited);
+                value["goal"] = json!({ "objective": " Ship it ", "status": "complete" });
+            })
+        };
+        let unseen =
+            OpenThreadState::project(Some(&met("2026-12-01T10:00:00.000Z")), None, None, true);
+        let seen =
+            OpenThreadState::project(Some(&met("2026-12-01T10:06:00.000Z")), None, None, true);
+        assert!(unseen.unread && !seen.unread);
+        for state in [&unseen, &seen] {
+            let goal = state
+                .goal
+                .as_ref()
+                .expect("a met goal stays on the open thread");
+            assert_eq!(
+                (goal.objective.as_str(), goal.status),
+                ("Ship it", OpenGoalStatus::Complete)
+            );
+        }
+        assert_eq!(goal_state(&met("2026-12-01T10:06:00.000Z")), None);
     }
 
     fn with_tasks(kinds: &[(&str, bool)]) -> ThreadShell {

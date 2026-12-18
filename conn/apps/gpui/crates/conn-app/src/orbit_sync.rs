@@ -5,7 +5,13 @@
 //! switching, workspace rail, custom theme catalog, Command Palette (`⌘K`), and Settings modal.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use conn_desktop::orbit::projects::{
+    OrbitProjectIcon, OrbitProjectSync, ProjectSyncChanges, ProjectSyncOutcome, ProjectSyncSnapshot,
+};
+use conn_state::{HubFilings, HubProject, HubProjectIcon};
 
 use conn_desktop::orbit::{
     APPEARANCE_SECTION, DESKTOP_DEVICE_SECTION, OrbitFleet, OrbitFleetClient, OrbitInstanceRoute,
@@ -30,6 +36,160 @@ pub(crate) struct OrbitFetchResult {
     pub(crate) profiles: Vec<OrbitProfile>,
     pub(crate) settings: Option<OrbitProfileSettings>,
     pub(crate) fleet: OrbitFleet,
+    /// The Hub's `project-sync` read that went with this fetch: `None` when none was asked for,
+    /// an error when it failed (the last valid snapshot stays applied).
+    pub(crate) project_sync: Option<ProjectSyncRead>,
+}
+
+/// One `GET /api/v1/project-sync` read for the sidebar, tagged with the reader generation it
+/// was started under, so an answer read for a replaced Hub identity is dropped.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectSyncRead {
+    pub(crate) generation: u64,
+    pub(crate) outcome: Result<ProjectSyncOutcome, ProfileError>,
+}
+
+/// The Hub's projects, icons and thread filings (`GET /api/v1/project-sync`), as the sidebar
+/// reads them. Wraps [`OrbitProjectSync`], which applies only a whole valid snapshot and keeps
+/// the last one on any failure. Indexed once per applied snapshot ([`HubFilings`]), so rows never
+/// scan the snapshot.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct HubProjectSync {
+    /// The reader for the current Hub identity, once one was started.
+    reader: Option<OrbitProjectSync>,
+    /// The Orbit Node this reader reads for; a different Node is another Hub identity.
+    identity: Option<i64>,
+    /// Bumped with every new reader: answers started under an older one are dropped.
+    generation: u64,
+    /// The last snapshot applied, indexed.
+    filings: Option<Arc<HubFilings>>,
+    /// What the last applied snapshot changed (for logs and tests).
+    last_changes: Option<ProjectSyncChanges>,
+}
+
+impl HubProjectSync {
+    /// The reader to start a read with, and its generation. Builds the live reader on first use;
+    /// `None` when the Gateway client cannot be built (or, in tests, none was installed).
+    pub(crate) fn reader(&mut self) -> Option<(OrbitProjectSync, u64)> {
+        if self.reader.is_none() && !cfg!(test) {
+            let gateway = conn_desktop::orbit::OrbitGateway::new().ok()?;
+            self.reader = Some(OrbitProjectSync::new(Arc::new(gateway)));
+        }
+        self.reader.clone().map(|reader| (reader, self.generation))
+    }
+
+    /// Reads through `transport` from now on, as a new Hub identity would.
+    #[cfg(test)]
+    pub(crate) fn install(&mut self, transport: Arc<dyn conn_desktop::orbit::GatewayTransport>) {
+        self.reader = Some(OrbitProjectSync::new(transport));
+        self.generation += 1;
+    }
+
+    /// The Orbit Node the profile fetch reported. A different one than the reader was read for
+    /// is a new Hub identity: its filings say nothing about the old one's, so the old snapshot
+    /// goes, answers in flight for the old one are dropped and a fresh reader starts. Returns
+    /// whether the identity was replaced.
+    pub(crate) fn set_identity(&mut self, node_id: i64) -> bool {
+        if self.identity == Some(node_id) {
+            return false;
+        }
+        let replaced = self.identity.is_some();
+        self.identity = Some(node_id);
+        if !replaced {
+            return false;
+        }
+        self.generation += 1;
+        if !cfg!(test) {
+            self.reader = None;
+        }
+        self.last_changes = None;
+        self.filings = None;
+        true
+    }
+
+    /// Applies a finished read. Returns the new index when the snapshot was applied; a failed
+    /// read, or one for a replaced identity, keeps the last snapshot and returns `None`.
+    pub(crate) fn apply(&mut self, read: ProjectSyncRead) -> Option<Arc<HubFilings>> {
+        if read.generation != self.generation {
+            return None;
+        }
+        let outcome = match read.outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                eprintln!("conn: Orbit project-sync failed, keeping the last snapshot: {error}");
+                return None;
+            }
+        };
+        if self.filings.is_some() && outcome.changes.is_empty() {
+            self.last_changes = Some(outcome.changes);
+            return None;
+        }
+        let filings = Arc::new(hub_filings_of(&outcome.snapshot));
+        self.filings = Some(Arc::clone(&filings));
+        self.last_changes = Some(outcome.changes);
+        Some(filings)
+    }
+
+    /// The last applied snapshot's index.
+    pub(crate) fn filings(&self) -> Option<&Arc<HubFilings>> {
+        self.filings.as_ref()
+    }
+
+    /// What the last applied read changed.
+    #[cfg(test)]
+    pub(crate) fn last_changes(&self) -> Option<&ProjectSyncChanges> {
+        self.last_changes.as_ref()
+    }
+}
+
+/// Reads one `project-sync` snapshot with `reader`.
+pub(crate) async fn read_project_sync(
+    reader: OrbitProjectSync,
+    generation: u64,
+) -> ProjectSyncRead {
+    ProjectSyncRead {
+        generation,
+        outcome: reader.sync().await,
+    }
+}
+
+/// Indexes a validated snapshot for the sidebar: by `(environment, thread)` and by Project.
+#[must_use]
+pub(crate) fn hub_filings_of(snapshot: &ProjectSyncSnapshot) -> HubFilings {
+    HubFilings::new(
+        snapshot.environments.iter().cloned(),
+        snapshot.projects.iter().map(|project| HubProject {
+            id: project.id,
+            slug: project.slug.clone(),
+            name: project.name.clone(),
+            icon: project.icon.as_ref().and_then(hub_icon_of),
+        }),
+        snapshot
+            .filings
+            .iter()
+            .map(|f| (f.environment_id.clone(), f.thread_id.clone(), f.project_id)),
+    )
+}
+
+/// The Gateway's icon in Conn's palette type; both name the same colors. An icon whose color
+/// Conn does not know shows the name's monogram.
+fn hub_icon_of(icon: &OrbitProjectIcon) -> Option<HubProjectIcon> {
+    let color = |color: &conn_desktop::orbit::projects::ProjectIconColor| {
+        serde_json::to_value(color)
+            .ok()
+            .and_then(|value| serde_json::from_value::<conn_contract::ProjectIconColor>(value).ok())
+    };
+    Some(match icon {
+        OrbitProjectIcon::Lucide { name, color: c } => HubProjectIcon::Lucide {
+            name: name.clone(),
+            color: color(c)?,
+        },
+        OrbitProjectIcon::Emoji { emoji } => HubProjectIcon::Emoji(emoji.clone()),
+        OrbitProjectIcon::Monogram { text, color: c } => HubProjectIcon::Monogram {
+            text: text.clone(),
+            color: color(c)?,
+        },
+    })
 }
 
 /// App-owned Orbit Nodes/Instances + profile sync state.
@@ -67,6 +227,8 @@ pub(crate) struct OrbitSyncState {
     /// Active light and dark theme ids last synced with the profile.
     pub(crate) light_theme_id: String,
     pub(crate) dark_theme_id: String,
+    /// The Hub's projects, icons and thread filings for the sidebar.
+    pub(crate) project_sync: HubProjectSync,
 }
 
 impl Default for OrbitSyncState {
@@ -116,6 +278,7 @@ impl Default for OrbitSyncState {
             awaits_profile: orbit_sync_enabled_by_env(),
             light_theme_id,
             dark_theme_id,
+            project_sync: HubProjectSync::default(),
         }
     }
 }
@@ -732,8 +895,11 @@ fn rgba_to_hex(rgba: Rgba) -> String {
     format!("#{r:02x}{g:02x}{b:02x}")
 }
 
-/// Fetches `/me`, `/profiles`, `/profiles/{id}/settings`, and the Orbit Nodes & Instances fleet.
-pub(crate) async fn fetch_orbit_profile() -> Result<OrbitFetchResult, ProfileError> {
+/// Fetches `/me`, `/profiles`, `/profiles/{id}/settings`, the Orbit Nodes & Instances fleet and,
+/// with a reader, the Hub's `project-sync` snapshot.
+pub(crate) async fn fetch_orbit_profile(
+    project_sync: Option<(OrbitProjectSync, u64)>,
+) -> Result<OrbitFetchResult, ProfileError> {
     let client =
         OrbitProfileClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
     let fleet_client =
@@ -748,17 +914,23 @@ pub(crate) async fn fetch_orbit_profile() -> Result<OrbitFetchResult, ProfileErr
         .list_fleet(Some(&node.name))
         .await
         .unwrap_or_default();
+    let project_sync = match project_sync {
+        Some((reader, generation)) => Some(read_project_sync(reader, generation).await),
+        None => None,
+    };
     Ok(OrbitFetchResult {
         node,
         profiles,
         settings,
         fleet,
+        project_sync,
     })
 }
 
 /// Binds this Orbit Node to `profile_id` and immediately fetches the bound profile + fleet.
 pub(crate) async fn bind_and_fetch_orbit_profile(
     profile_id: i64,
+    project_sync: Option<(OrbitProjectSync, u64)>,
 ) -> Result<OrbitFetchResult, ProfileError> {
     let client =
         OrbitProfileClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
@@ -774,22 +946,28 @@ pub(crate) async fn bind_and_fetch_orbit_profile(
         .list_fleet(Some(&node.name))
         .await
         .unwrap_or_default();
+    let project_sync = match project_sync {
+        Some((reader, generation)) => Some(read_project_sync(reader, generation).await),
+        None => None,
+    };
     Ok(OrbitFetchResult {
         node,
         profiles,
         settings,
         fleet,
+        project_sync,
     })
 }
 
 /// Creates a new Orbit profile (`POST /profiles`), binds this Node to it, and fetches state.
 pub(crate) async fn create_and_bind_orbit_profile(
     name: String,
+    project_sync: Option<(OrbitProjectSync, u64)>,
 ) -> Result<OrbitFetchResult, ProfileError> {
     let client =
         OrbitProfileClient::live().map_err(|err| ProfileError::Unreachable(err.to_string()))?;
     let created = client.create_profile(name.trim()).await?;
-    bind_and_fetch_orbit_profile(created.id).await
+    bind_and_fetch_orbit_profile(created.id, project_sync).await
 }
 
 /// Pushes an updated `appearance` section to Orbit Gateway with 3-way conflict merge.
@@ -988,6 +1166,63 @@ pub(crate) async fn fetch_orbit_project_instances(
 pub(crate) mod tests {
     use super::*;
 
+    fn read(generation: u64, filings: &[(&str, i64)]) -> ProjectSyncRead {
+        let json = json!({"data": {
+            "environments": ["env"],
+            "projects": [{"id": 7, "slug": "acme", "name": "Acme",
+                "icon": {"kind": "emoji", "emoji": "🚀"}, "icon_revision": 2}],
+            "filings": filings.iter().map(|(thread, project)| json!({
+                "environment_id": "env", "thread_id": thread, "project_id": project,
+                "updated_at": "x"})).collect::<Vec<_>>(),
+            "limits": {"projects": 10, "filings": 10},
+        }});
+        let snapshot = conn_desktop::orbit::projects::decode_project_sync(&json).expect("valid");
+        ProjectSyncRead {
+            generation,
+            outcome: Ok(ProjectSyncOutcome {
+                changes: conn_desktop::orbit::projects::reconcile_project_sync(None, &snapshot),
+                snapshot: Arc::new(snapshot),
+            }),
+        }
+    }
+
+    #[test]
+    fn orbit_filing_sync_keeps_the_last_snapshot_and_drops_a_replaced_identitys_answers() {
+        let mut sync = HubProjectSync::default();
+        assert!(!sync.set_identity(1), "the first Node is no replacement");
+        let applied = sync.apply(read(0, &[("t1", 7)])).expect("applied");
+        assert_eq!(
+            applied.filing_of("env", "t1"),
+            conn_state::HubFiling::Filed(7)
+        );
+        assert_eq!(
+            applied.project(7).and_then(|p| p.icon.clone()),
+            Some(HubProjectIcon::Emoji("🚀".to_owned()))
+        );
+        // A failed refresh keeps the snapshot.
+        let failed = ProjectSyncRead {
+            generation: 0,
+            outcome: Err(ProfileError::Unreachable("down".to_owned())),
+        };
+        assert!(sync.apply(failed).is_none());
+        assert!(sync.filings().is_some());
+        // A new identity drops it, and an answer started before is ignored.
+        assert!(sync.set_identity(2));
+        assert!(sync.filings().is_none());
+        assert!(
+            sync.apply(read(0, &[("t1", 7)])).is_none(),
+            "stale generation"
+        );
+        let fresh = sync
+            .apply(read(1, &[]))
+            .expect("applied for the new identity");
+        assert_eq!(fresh.filing_of("env", "t1"), conn_state::HubFiling::Unfiled);
+        assert_eq!(
+            fresh.filing_of("other", "t1"),
+            conn_state::HubFiling::Unknown
+        );
+    }
+
     pub(crate) fn panel_fetch(profile_id: i64, version: i64, items: Value) -> OrbitFetchResult {
         let profile = OrbitProfile {
             id: profile_id,
@@ -1005,6 +1240,7 @@ pub(crate) mod tests {
             },
             profiles: Vec::new(),
             fleet: OrbitFleet::default(),
+            project_sync: None,
             settings: Some(OrbitProfileSettings {
                 profile_id,
                 version,
@@ -1116,6 +1352,7 @@ pub(crate) mod tests {
             profiles: Vec::new(),
             settings: None,
             fleet: OrbitFleet::default(),
+            project_sync: None,
         };
         let effects = state.apply_fetch(unbound.clone(), Appearance::Dark, false);
         assert!(effects.panels_changed);

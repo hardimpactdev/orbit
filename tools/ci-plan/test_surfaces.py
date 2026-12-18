@@ -851,6 +851,52 @@ class SelectorTests(unittest.TestCase):
         self.assertTrue(surfaces.match("conn/apps/server/.claude/x/y", "conn/apps/*/.claude/**"))
         self.assertFalse(surfaces.match("conn/apps/server/.claude", "conn/apps/*/.claude/**"))
 
+    def test_no_unindexed_cross_product_manifest_dir_escapes_in_conn_rust(self):
+        # Cross-product reads from `conn/` tests that escape `conn/` via CARGO_MANIFEST_DIR
+        # (`..`) are invisible to `surfaces.included_by` unless either indexed by a literal
+        # CARGO_MANIFEST_DIR join or explicitly mirrored in a fast static contract check.
+        # Keep this allowlist exact so a new cross-product read cannot slip past CI selection.
+        import os
+        import posixpath
+        import re
+
+        allowed_escapes = {
+            # OpenAPI & http_only invariants are also enforced on Linux by
+            # `contracts/test_gateway_inventory.py::CredentialGuard` whenever
+            # `docs/openapi.json`, `crates/*/src/**`, or `conn/**/*.rs` changes.
+            "conn/apps/gpui/crates/conn-panel-browser/src/api_send_guard_tests.rs",
+        }
+        join_re = re.compile(
+            r'env!\(\s*"CARGO_MANIFEST_DIR"\s*\)\s*\)?\s*\.join\(\s*"([^"]+)"\s*\)'
+        )
+        repo_root = Path(__file__).resolve().parents[2]
+        found_escapes = set()
+        for folder, dirs, files in os.walk(repo_root / "conn"):
+            dirs[:] = [d for d in dirs if d not in surfaces.SKIP_DIRS]
+            for file in files:
+                if not file.endswith(".rs"):
+                    continue
+                source = Path(folder) / file
+                rel = source.relative_to(repo_root).as_posix()
+                text = source.read_text(errors="ignore")
+                manifest = next((p for p in source.parents if (p / "Cargo.toml").exists()), None)
+                if manifest is None:
+                    continue
+                manifest_rel = manifest.relative_to(repo_root).as_posix()
+                for m in join_re.finditer(text):
+                    target = posixpath.normpath(posixpath.join(manifest_rel, m.group(1)))
+                    if not surfaces.under(target, "conn") and (
+                        target not in surfaces.included_by(repo_root)
+                        or (repo_root / target).is_dir()
+                    ):
+                        found_escapes.add(rel)
+        self.assertEqual(
+            found_escapes,
+            allowed_escapes,
+            "Every Conn Rust file escaping `conn/` via CARGO_MANIFEST_DIR must either be indexed "
+            "by surfaces.included_by or backed by an explicit cross-surface contract gate.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

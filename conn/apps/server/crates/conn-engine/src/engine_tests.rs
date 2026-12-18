@@ -9664,38 +9664,41 @@ async fn older_settled_threads_page_and_trim() {
         "2026-01-01T00:00:05.000Z"
     );
     assert_eq!(snapshot["olderSettled"]["counts"][0]["count"], 5);
-
-    assert_eq!(
-        snapshot["olderSettled"]["filedCounts"],
-        json!([{"projectId":project_id(),"orbitProject":mini,"count":1}])
+    // Filings are the Hub's: Station counts the filed thread under its Conn project and sends
+    // no `filedCounts`.
+    assert!(
+        snapshot["olderSettled"].get("filedCounts").is_none(),
+        "{}",
+        snapshot["olderSettled"]
     );
+    let all = vec!["s04", "s03", "s02", "s01", "s00"];
     for (physical, orbit, expected) in [
-        (json!([]), Some(json!([85])), vec!["s03"]),
-        (
-            json!([project_id()]),
-            Some(json!([])),
-            vec!["s04", "s02", "s01", "s00"],
-        ),
-        (
-            json!([project_id()]),
-            None,
-            vec!["s04", "s03", "s02", "s01", "s00"],
-        ),
+        // An older Commander scoped by a filing: its ids are accepted and ignored, and its empty
+        // `projectIds` no longer hides the filed rows it now matches itself.
+        (json!([]), Some(json!([85])), all.clone()),
+        (json!([project_id()]), Some(json!([])), all.clone()),
+        (json!([project_id()]), None, all.clone()),
+        (json!(["elsewhere"]), None, vec![]),
+        (json!(["elsewhere"]), Some(json!([])), vec![]),
     ] {
         let mut input = json!({"before":{"settledAt":snapshot["olderSettled"]["before"]},"projectIds":physical,"limit":10});
         if let Some(ids) = orbit {
             input["orbitProjectIds"] = ids;
         }
-        let result = call(&engine, "orchestration.getOlderSettledThreads", input)
-            .await
-            .unwrap();
+        let result = call(
+            &engine,
+            "orchestration.getOlderSettledThreads",
+            input.clone(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{input} fails: {error:?}"));
         let ids: Vec<_> = result["threads"]
             .as_array()
             .unwrap()
             .iter()
             .map(|t| t["id"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, expected);
+        assert_eq!(ids, expected, "{input}");
     }
     // The phone's HTTP reload trims as the socket does, and a current cursor keeps its rows.
     let query = |omit: bool, resume_from: Option<u64>| crate::HttpShellQuery {

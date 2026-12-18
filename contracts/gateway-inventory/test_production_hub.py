@@ -18,6 +18,7 @@ import json
 import shutil
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -33,8 +34,7 @@ fixture_spec.loader.exec_module(fixture)
 
 ORBIT_LINK = "conn/apps/server/crates/conn-server/src/orbit_link.rs"
 PANELS = "conn/crates/conn-orbit/src/panels.rs"
-PUSH = "conn/apps/ios/Conn/PushRegistration.swift"
-TOOLBAR_PUSH = "conn/apps/gpui/crates/conn-web-toolbar/src/push.rs"
+TOOLBAR_BEACON = "conn/apps/gpui/crates/conn-web-toolbar/src/beacon.rs"
 STATION_SLEEP = "conn/apps/server/crates/conn-server/src/sleeper.rs"
 STATION_FIXTURE = "conn/apps/server/crates/conn-server/tests/fixtures/sleeper.rs"
 LOADING = "conn/apps/gpui/panels/tasks/src/lib/loading.ts"
@@ -68,13 +68,9 @@ class Production(unittest.TestCase):
         gaps = sorted((c["client"], c["method"], callers.shape(c["path"]), c["status"],
                        c["source"].rsplit(":", 1)[0])
                       for c in self.calls if c["status"] in callers.GAP_STATUSES)
-        self.assertEqual(gaps, sorted([
-            ("iPhone PushRegistration", "PUT", "/api/v1/conn/me/push-device", "deferred", PUSH),
-            ("iPhone PushRegistration", "DELETE", "/api/v1/conn/me/push-device/{}", "deferred", PUSH),
-        ]))
-        # None of them is served, by method and literal path, and GET /instances/resolve is.
-        for _, method, path, _, _ in gaps:
-            self.assertIsNone(callers.lookup(self.doc, method, path)[0], (method, path))
+        # 2D-4 removed the iPhone's push registration, the last gap: none is left.
+        self.assertEqual(gaps, [])
+        self.assertFalse([c for c in self.calls if c["path"].startswith("/api/v1/conn/me/push")])
         self.assertEqual(callers.lookup(self.doc, "GET", "/api/v1/instances/resolve")[0]["id"],
                          "instance-resolve")
 
@@ -191,14 +187,31 @@ class NewUnsupportedCalls(unittest.TestCase):
         self.gap_row("conn-orbit", CONN_ORBIT_CLIENT, "gateway-request", "POST", "/api/v1/{}")
         self.assert_rejected("conn-orbit", "POST", "/api/v1/{}", CONN_ORBIT_CLIENT)
 
+    def plant_beacon(self) -> None:
+        """test_callers' synthetic iPhone caller of two deferred, excluded routes."""
+        self.add(fixture.BEACON, fixture.BEACON_SOURCE)
+        path = self.tmp / callers.DATA
+        data = json.loads(path.read_text())
+        data["extractors"].append(fixture.BEACON_EXTRACTOR)
+        data["rows"].extend(fixture.BEACON_ROWS)
+        data["unsupported"].extend(fixture.BEACON_UNSUPPORTED)
+        data["commander"]["clients"].append(fixture.BEACON_CALLER)
+        data["commander"]["excluded"].extend(fixture.BEACON_EXCLUDED)
+        path.write_text(json.dumps(data))
+        patcher = mock.patch.dict(callers.EXCLUDABLE, fixture.BEACON_EXCLUDABLE)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_the_same_gap_from_a_new_commander_caller(self):
-        # PUT /api/v1/conn/me/push-device is an accepted gap for the iPhone only.
-        self.add(TOOLBAR_PUSH, 'pub async fn register(client: &Client) {\n'
-                 '    let _ = client.send("PUT", "/api/v1/conn/me/push-device").await;\n}\n')
-        self.assert_production_site(TOOLBAR_PUSH, "PUT", "/api/v1/conn/me/push-device")
-        self.gap_row("Desktop web toolbar", TOOLBAR_PUSH, "literal", "PUT",
-                     "/api/v1/conn/me/push-device", status="deferred")
-        self.assert_rejected("Desktop web toolbar", "PUT", "/api/v1/conn/me/push-device", TOOLBAR_PUSH)
+        # PUT /api/v1/conn/me/beacon is an accepted gap for the planted iPhone caller only.
+        self.plant_beacon()
+        self.assertEqual(problems(self.tmp), [])
+        self.add(TOOLBAR_BEACON, 'pub async fn register(client: &Client) {\n'
+                 '    let _ = client.send("PUT", "/api/v1/conn/me/beacon").await;\n}\n')
+        self.assert_production_site(TOOLBAR_BEACON, "PUT", "/api/v1/conn/me/beacon")
+        self.gap_row("Desktop web toolbar", TOOLBAR_BEACON, "literal", "PUT",
+                     "/api/v1/conn/me/beacon", status="deferred")
+        self.assert_rejected("Desktop web toolbar", "PUT", "/api/v1/conn/me/beacon", TOOLBAR_BEACON)
 
     def plant_panels_helper(self) -> None:
         self.add(PANELS, fixture.PANELS_HELPER)

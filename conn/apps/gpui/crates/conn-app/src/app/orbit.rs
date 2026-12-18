@@ -4,6 +4,9 @@ use gpui_kit::Context;
 
 use super::ConnApp;
 
+/// How often the Hub's `project-sync` snapshot is read again between other triggers.
+const PROJECT_SYNC_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl ConnApp {
     /// Listens to app-wide Orbit Gateway NATS notices (`FleetChanged`, `ProfileChanged`) on
     /// the shared `private-orbit` WebSocket so Nodes, Instances, and profiles refresh live.
@@ -23,6 +26,10 @@ impl ConnApp {
                     break;
                 };
                 events = next_rx;
+                let lagged = matches!(
+                    item,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+                );
                 let event = match item {
                     Ok(ev) => ev,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
@@ -33,6 +40,10 @@ impl ConnApp {
                 let alive = this.update(cx, |app, cx| match event {
                     conn_desktop::orbit::OrbitRealtimeEvent::FleetChanged => {
                         app.refresh_orbit_fleet(cx);
+                        // A lagged stream may have missed anything: read filings again too.
+                        if lagged {
+                            app.refresh_project_sync(cx);
+                        }
                     }
                     conn_desktop::orbit::OrbitRealtimeEvent::ProfileChanged => {
                         app.sync_orbit_profile(true, cx);
@@ -65,6 +76,103 @@ impl ConnApp {
             }
         })
         .detach();
+    }
+
+    /// Reads the Hub's `project-sync` snapshot again on a short timer: filings an agent or another
+    /// client writes through the Hub reach no shell stream, and one bulk read covers them all.
+    pub(super) fn start_project_sync_refresh(cx: &mut Context<'_, Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(PROJECT_SYNC_REFRESH).await;
+                if this
+                    .update(cx, |app, cx| app.refresh_project_sync(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Reads the Hub's projects, icons and filings once (`GET /api/v1/project-sync`) and applies
+    /// the snapshot when it validated whole; a failure keeps the last one.
+    pub(crate) fn refresh_project_sync(&mut self, cx: &mut Context<'_, Self>) {
+        if !crate::orbit_sync::orbit_sync_enabled_by_env() {
+            return;
+        }
+        let Some((reader, generation)) = self.orbit.project_sync.reader() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let task =
+                crate::live::RT.spawn(crate::orbit_sync::read_project_sync(reader, generation));
+            let read = match task.await {
+                Ok(read) => read,
+                Err(err) => crate::orbit_sync::ProjectSyncRead {
+                    generation,
+                    outcome: Err(conn_desktop::orbit::ProfileError::Unreachable(
+                        err.to_string(),
+                    )),
+                },
+            };
+            let _ = this.update(cx, |app, cx| app.apply_project_sync(read, cx));
+        })
+        .detach();
+    }
+
+    /// The Orbit Node a profile fetch reported. Another Node than before is another Hub identity:
+    /// the old snapshot says nothing about it and goes at once. Returns whether it was replaced.
+    pub(crate) fn adopt_hub_identity(&mut self, node_id: i64, cx: &mut Context<'_, Self>) -> bool {
+        if !self.orbit.project_sync.set_identity(node_id) {
+            return false;
+        }
+        self.shell.set_hub_filings(None);
+        self.hub_filings_changed(cx);
+        true
+    }
+
+    /// Applies a finished `project-sync` read to the sidebar.
+    pub(crate) fn apply_project_sync(
+        &mut self,
+        read: crate::orbit_sync::ProjectSyncRead,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Some(filings) = self.orbit.project_sync.apply(read) {
+            self.shell.set_hub_filings(Some(filings));
+            self.hub_filings_changed(cx);
+        }
+    }
+
+    /// The Hub's filings or the ids the primary environment goes by changed: the sidebar groups,
+    /// the scope's older pages and the rows redraw.
+    pub(crate) fn hub_filings_changed(&mut self, cx: &mut Context<'_, Self>) {
+        self.sync_hub_environment_ids();
+        self.invalidate_thread_directory();
+        self.drive_older_pages(cx);
+        cx.notify();
+    }
+
+    /// Gives a replaced shell the last applied Hub snapshot: the Hub's filings outlive any one
+    /// environment's shell.
+    pub(crate) fn reapply_hub_filings(&mut self) {
+        self.shell
+            .set_hub_filings(self.orbit.project_sync.filings().cloned());
+        self.sync_hub_environment_ids();
+    }
+
+    /// Hands the shell the ids the Hub may name the primary environment by: the id its server
+    /// reports for itself and the Orbit target id, besides the id merges name it by.
+    pub(crate) fn sync_hub_environment_ids(&mut self) {
+        let mut ids: Vec<String> = Vec::new();
+        if let Some(configured) = self.server_config.environment_id() {
+            ids.push(configured.to_owned());
+        }
+        let primary = self.primary_environment_id();
+        if !ids.contains(&primary) {
+            ids.push(primary);
+        }
+        self.shell.set_hub_environment_ids(ids);
     }
 
     /// Background refresh of the Orbit Nodes & Instances fleet triggered by Orbit NATS notices.
@@ -152,8 +260,9 @@ impl ConnApp {
     ) {
         self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Syncing;
         self.refresh_settings_orbit_info(cx);
+        let project_sync = self.orbit.project_sync.reader();
         cx.spawn(async move |this, cx| {
-            let task = crate::live::RT.spawn(crate::orbit_sync::fetch_orbit_profile());
+            let task = crate::live::RT.spawn(crate::orbit_sync::fetch_orbit_profile(project_sync));
             let outcome = match task.await {
                 Ok(res) => res,
                 Err(err) => Err(conn_desktop::orbit::ProfileError::Unreachable(
@@ -171,9 +280,12 @@ impl ConnApp {
     pub(super) fn bind_orbit_profile(&mut self, profile_id: i64, cx: &mut Context<'_, Self>) {
         self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Syncing;
         self.refresh_settings_orbit_info(cx);
+        let project_sync = self.orbit.project_sync.reader();
         cx.spawn(async move |this, cx| {
-            let task =
-                crate::live::RT.spawn(crate::orbit_sync::bind_and_fetch_orbit_profile(profile_id));
+            let task = crate::live::RT.spawn(crate::orbit_sync::bind_and_fetch_orbit_profile(
+                profile_id,
+                project_sync,
+            ));
             let outcome = match task.await {
                 Ok(res) => res,
                 Err(err) => Err(conn_desktop::orbit::ProfileError::Unreachable(
@@ -194,7 +306,15 @@ impl ConnApp {
         cx: &mut Context<'_, Self>,
     ) {
         match outcome {
-            Ok(result) => {
+            Ok(mut result) => {
+                // A different Orbit Node is another Hub identity: its snapshot replaces the old
+                // one's, which says nothing about it.
+                if self.adopt_hub_identity(result.node.id, cx) {
+                    self.refresh_project_sync(cx);
+                }
+                if let Some(read) = result.project_sync.take() {
+                    self.apply_project_sync(read, cx);
+                }
                 let profile_id = result.node.profile.as_ref().map(|profile| profile.id);
                 let profile_was_known = self.orbit.panel_profile_known();
                 let effects =
@@ -393,9 +513,12 @@ impl ConnApp {
         self.orbit.status = crate::orbit_sync::OrbitSyncStatus::Syncing;
         self.orbit.notice = Some(format!("Creating Orbit profile \"{name}\"…"));
         self.refresh_settings_orbit_info(cx);
+        let project_sync = self.orbit.project_sync.reader();
         cx.spawn(async move |this, cx| {
-            let task =
-                crate::live::RT.spawn(crate::orbit_sync::create_and_bind_orbit_profile(name));
+            let task = crate::live::RT.spawn(crate::orbit_sync::create_and_bind_orbit_profile(
+                name,
+                project_sync,
+            ));
             let outcome = match task.await {
                 Ok(res) => res,
                 Err(err) => Err(conn_desktop::orbit::ProfileError::Unreachable(
@@ -532,6 +655,92 @@ impl ConnApp {
             modal.update(cx, |m, cx| {
                 m.set_orbit_state(connection, live_connection, projects, info, &custom, cx);
             });
+        }
+    }
+}
+
+/// Test seam: one scripted Hub `project-sync` read through the real [`OrbitProjectSync`]
+/// reader and the app's apply path.
+#[cfg(test)]
+pub(crate) mod project_sync_tests {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use conn_desktop::orbit::{GatewayError, GatewayRequest, GatewayResponse, GatewayTransport};
+
+    /// A Gateway that answers each read with the next scripted response.
+    #[derive(Default)]
+    pub(crate) struct ScriptedHub {
+        responses: Mutex<VecDeque<Result<GatewayResponse, GatewayError>>>,
+    }
+
+    impl ScriptedHub {
+        pub(crate) fn push_json(&self, body: &serde_json::Value) {
+            self.push(Ok(GatewayResponse {
+                status: 200,
+                body: body.to_string(),
+            }));
+        }
+
+        pub(crate) fn push(&self, response: Result<GatewayResponse, GatewayError>) {
+            self.responses
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push_back(response);
+        }
+    }
+
+    impl GatewayTransport for ScriptedHub {
+        fn send(
+            &self,
+            request: GatewayRequest,
+        ) -> conn_desktop::orbit::gateway::BoxFuture<'_, Result<GatewayResponse, GatewayError>>
+        {
+            assert_eq!(
+                request.path, "/project-sync",
+                "one bulk read, never per thread"
+            );
+            let next = self
+                .responses
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or_else(|| Err(GatewayError::Network("no script".to_owned())));
+            Box::pin(async move { next })
+        }
+    }
+
+    impl super::ConnApp {
+        /// Reads through `hub` from now on, as a fresh Hub identity.
+        pub(crate) fn install_project_sync_for_test(&mut self, hub: Arc<ScriptedHub>) {
+            self.orbit.project_sync.install(hub);
+        }
+
+        /// Runs one `project-sync` read to completion and applies it, as a refresh does.
+        pub(crate) fn run_project_sync_for_test(&mut self, cx: &mut gpui_kit::Context<'_, Self>) {
+            let Some((reader, generation)) = self.orbit.project_sync.reader() else {
+                panic!("no project-sync reader installed");
+            };
+            let read = futures::executor::block_on(crate::orbit_sync::read_project_sync(
+                reader, generation,
+            ));
+            self.apply_project_sync(read, cx);
+        }
+
+        /// The profile fetch reported Orbit Node `node_id` with `read` attached.
+        pub(crate) fn finish_identity_for_test(
+            &mut self,
+            node_id: i64,
+            cx: &mut gpui_kit::Context<'_, Self>,
+        ) {
+            self.adopt_hub_identity(node_id, cx);
+        }
+
+        /// What the last applied `project-sync` read changed.
+        pub(crate) fn project_sync_changes_for_test(
+            &self,
+        ) -> Option<conn_desktop::orbit::projects::ProjectSyncChanges> {
+            self.orbit.project_sync.last_changes().cloned()
         }
     }
 }

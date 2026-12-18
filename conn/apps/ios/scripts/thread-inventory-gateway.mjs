@@ -59,7 +59,8 @@ const page = (data) => json(200, { data, meta: { next_cursor: null } });
 const trim = (url) => String(url).replace(/\/+$/, "");
 
 /**
- * servers: { [environmentId]: { url, kind: "node" | "instance", instanceId?, label?, node? } }
+ * servers: { [environmentId]: { url, kind: "node" | "instance", instanceId?, label?, node?, primary? } }
+ *   `primary: true` marks that Node as the fleet's primary agent (`is_primary_agent`).
  *   Nodes are listed while `listed(id, fleetState)` holds; the default lists every node, the
  *   instance only before removal, and "witness-alias" only after it (the old registrations).
  * token(environmentId): the held bearer for that server.
@@ -195,7 +196,7 @@ export function createGateway({
     return {
       name: id + "-node", host: id + ".fixture.invalid", roles: [], online: true,
       wireguard_ip: null, platform: "linux", created_at: STAMP,
-      conn: { environment_id: id, label: s.label ?? id, url: trim(s.url), is_primary_agent: false },
+      conn: { environment_id: id, label: s.label ?? id, url: trim(s.url), is_primary_agent: s.primary === true },
     };
   }
   function instanceRow(id) {

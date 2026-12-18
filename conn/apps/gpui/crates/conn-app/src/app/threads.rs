@@ -372,6 +372,7 @@ impl ConnApp {
             .map(|t| t.id.clone())
             .collect();
         self.shell = saved;
+        self.reapply_hub_filings();
         self.pending_shell = Some(conn_state::ShellChange {
             projects_changed: true,
             threads_changed,
@@ -1456,6 +1457,7 @@ mod tests {
                 app.server_url = Some(ENV.to_owned());
                 // A launch with a server starts with an empty list, not the demo.
                 app.shell = conn_state::ShellState::default();
+                app.reapply_hub_filings();
                 app.start_engine(ENV, connection, cx);
             })
         });

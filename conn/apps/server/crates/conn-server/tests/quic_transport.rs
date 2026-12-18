@@ -1908,9 +1908,15 @@ async fn quic_hol_round(server: &QuicTestServer, bulk_frames: &Arc<[Vec<u8>]>) -
 ///
 /// [`HOL_BENCH_ROUNDS`] rounds alternate which transport goes first, giving 40 matched samples
 /// per transport. Each round keeps the original absolute bounds; the pooled samples carry the
-/// relative median and tail checks. The isolation property itself is proven without timing by
-/// `quic_stop_and_live_complete_while_a_bulk_frame_is_held_incomplete`.
+/// relative median and tail checks.
+///
+/// Ignored in default `cargo test` runs because shared CI VMs add wall-clock CPU/QUIC loss-recovery
+/// jitter that cannot be bounded reliably in merge gates. The HoL-isolation property itself is
+/// proven deterministically without timing by
+/// `quic_stop_and_live_complete_while_a_bulk_frame_is_held_incomplete`. Run this benchmark
+/// explicitly on dedicated hardware with `cargo test --test quic_transport -- --ignored --nocapture`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "wall-clock latency benchmark; run explicitly on dedicated hardware (-- --ignored --nocapture); HoL isolation is gated deterministically by quic_stop_and_live_complete_while_a_bulk_frame_is_held_incomplete"]
 async fn bench_m22_1mib_bulk_hol_blocking_quic_vs_single_stream_ws() {
     let server = start_quic_and_http_server("hol-bench", hol_method_table()).await;
     // Encode every bulk frame before any clock starts, so no sample includes client encoding.

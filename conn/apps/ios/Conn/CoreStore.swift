@@ -129,10 +129,8 @@ final class CoreStore {
     @ObservationIgnored let uploads = ComposerUploads()
     private var readerConnection: UInt64?
     var lastError: String?
-    /// A thread to show, set by a `conn://thread/...` URL or a push tap; the workspace consumes it.
+    /// A thread to show, set by a `conn://thread/...` URL; the workspace consumes it.
     private(set) var pendingLink: ThreadLink?
-    /// The thread inbox is on screen (no thread pushed, no sheet), for push suppression.
-    var isInboxVisible = false
     /// Bumped whenever the server's provider list changes; model pickers re-read on it.
     private(set) var providersRevision = 0
     @ObservationIgnored private var drafts: [ComposerDraftKey: ComposerDraft] = [:]
@@ -453,7 +451,9 @@ final class CoreStore {
         } catch {
             lastError = error.localizedDescription
         }
-        let saved = KeychainStore.loadSession(scope: scope).map {
+        // A session saved by the removed manual pairing (no Orbit server id) is discarded: it
+        // neither reconnects nor draws its old Station's threads at launch.
+        let saved = KeychainStore.loadSession(scope: scope).flatMap { $0.orbitServerId == nil ? nil : $0 }.map {
             FfiSavedSession(
                 serverUrl: $0.serverURL,
                 bearer: $0.bearerToken,
@@ -464,11 +464,13 @@ final class CoreStore {
         }
         fleetID = saved?.orbitServerId
         if scope.isEmpty {
-            guard !arguments.contains("--manual-pairing") else { return }
             session?.launch(saved: saved)
             linkedOrder = UserDefaults.standard.stringArray(forKey: "linkedSessions") ?? []
             for id in linkedOrder {
-                guard let savedChild = KeychainStore.loadSession(scope: id) else { continue }
+                // A session saved by the removed manual pairing has no Orbit server id: Rust
+                // discards it, so it gets no scope here either.
+                guard let savedChild = KeychainStore.loadSession(scope: id), savedChild.orbitServerId != nil
+                else { continue }
                 let child = CoreStore(scope: id, deferOrbit: true, publications: publications)
                 child.isOrbitInstance = savedChild.orbitInstanceId != nil
                 child.onThreadActivity = { [weak self] in self?.scheduleDemandRefresh() }
@@ -688,22 +690,6 @@ final class CoreStore {
         session?.retry()
     }
 
-    func showManualPairing() {
-        discardComposerDrafts()
-        session?.connectManually()
-    }
-
-    func connectWithPairingURL(_ raw: String) {
-        lastError = nil
-        do {
-            let parsed = try PairingURLParser.parse(raw)
-            discardComposerDrafts()
-            session?.pairManual(serverUrl: parsed.serverURL, pairingCode: parsed.pairingCode)
-        } catch {
-            lastError = error.localizedDescription
-        }
-    }
-
     func assetURL(id: String, name: String, mime: String, mcp: Bool = false) async throws -> URL {
         guard let core, status == .connected else { throw URLError(.notConnectedToInternet) }
         let epoch = identityEpoch
@@ -888,7 +874,6 @@ final class CoreStore {
                 draft.files = []
             }
             if case .new = draftKey { drafts[draftKey] = nil }
-            PushRegistration.shared.noteThreadActivity()
             return id
         } catch {
             guard epoch == identityEpoch, drafts[draftKey] === draft else { return nil }
@@ -1177,20 +1162,6 @@ final class CoreStore {
         }
     }
 
-    func addLinked(_ raw: String) {
-        do {
-            let parsed = try PairingURLParser.parse(raw)
-            guard !([self] + Array(linked.values)).contains(where: { $0.serverURL == parsed.serverURL }) else {
-                lastError = "This environment is already linked."
-                return
-            }
-            let id = UUID().uuidString
-            let child = CoreStore(scope: id, publications: publications)
-            child.connectWithPairingURL(raw)
-            registerLinked(child)
-        } catch { lastError = error.localizedDescription }
-    }
-
     var disabledOrbitLinks: [String] {
         UserDefaults.standard.stringArray(forKey: "disabledOrbitLinks") ?? []
     }
@@ -1247,7 +1218,6 @@ final class CoreStore {
             position = nil
             UserDefaults.standard.removeObject(forKey: Self.bookmarkKey)
             clearLinkedSessions()
-            Task { await PushRegistration.shared.unregister() }
         }
         session?.signOut()
         lastError = nil
@@ -1265,16 +1235,7 @@ final class CoreStore {
         for child in linked.values { child.handleScenePhase(phase) }
     }
 
-    // MARK: - Thread links (conn://thread/<environment>/<thread> and push taps)
-
-    /// True when that thread, or the inbox, of the connected environment is on screen.
-    func isShowing(_ link: ThreadLink) -> Bool {
-        if let child = linked.values.first(where: { $0.environmentId == link.environmentId }) {
-            return isInboxVisible || child.openThreadId == link.threadId
-        }
-        guard environmentId == link.environmentId else { return false }
-        return openThreadId == link.threadId || isInboxVisible
-    }
+    // MARK: - Thread links (conn://thread/<environment>/<thread>)
 
     /// Opens a thread from a link. Rust decides: this store keeps it only for its already known
     /// environment; any other link opens right away in its environment's own scope.

@@ -644,12 +644,6 @@ impl ConnCore {
         self.connection.auth_rejected()
     }
 
-    /// From the next handshake on, sends the bearer only to `environment_id`'s server.
-    pub(crate) fn expect_environment(&self, environment_id: String) {
-        self.connection
-            .set_expected_environment(Some(environment_id));
-    }
-
     /// Names the environment this core serves, for the roll-ups its shell computes alone.
     pub(crate) fn name_environment(&self, environment_id: String) {
         let _ = self

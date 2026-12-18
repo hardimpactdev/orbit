@@ -273,7 +273,8 @@ impl TokenCache {
     }
 }
 
-async fn installation(
+/// The App's installation on `repository`: its ID and GitHub's answer.
+pub(super) async fn installation(
     api: &str,
     repository: &Repository,
     jwt: &str,

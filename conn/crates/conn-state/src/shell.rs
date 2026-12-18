@@ -1,6 +1,8 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use crate::hub_filings::{HubFiling, HubFilings, HubProject};
 use crate::sidebar_rows::has_unseen_completion;
 use crate::thread::parse_iso8601_epoch_ms;
 use crate::timeline::format_subagent_display_title;
@@ -103,13 +105,14 @@ pub struct SettledCursor {
 }
 
 /// Where the last snapshot cut the Settled shelf (`omitOlderSettled`): older settled threads are
-/// left out of the shell and counted per project (`OlderSettled`).
+/// left out of the shell and counted per Conn project (`OlderSettled`). Orbit Project filings
+/// are the Hub's: the counts never move threads between projects by filing.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OlderSettledCut {
     pub before: String,
     pub before_ms: i64,
+    /// Older settled threads left out, by the Conn project id Station keeps them under.
     pub counts: HashMap<String, i64>,
-    filings: Vec<conn_contract::OrbitProjectRef>,
 }
 
 #[must_use]
@@ -122,11 +125,60 @@ pub fn orbit_filing_id(key: &str) -> Option<i64> {
     key.strip_prefix("orbit-project:")?.parse().ok()
 }
 
+/// The sidebar group of `thread` in `shell`: its Orbit Project filing ([`ShellState::orbit_filing`])
+/// as [`orbit_filing_key`], else its Conn project id.
 #[must_use]
-pub fn sidebar_project_key(thread: &ThreadShell) -> std::borrow::Cow<'_, str> {
-    match thread.orbit_project.as_ref().and_then(Option::as_ref) {
-        Some(project) => orbit_filing_key(project.id).into(),
+pub fn sidebar_project_key<'a>(
+    shell: &ShellState,
+    thread: &'a ThreadShell,
+) -> std::borrow::Cow<'a, str> {
+    match shell.orbit_filing(thread).id() {
+        Some(id) => orbit_filing_key(id).into(),
         None => thread.project_id.as_str().into(),
+    }
+}
+
+/// The Orbit Project a thread is filed under, and who said so.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum OrbitFiling<'a> {
+    /// The Hub's project-sync snapshot covers the thread's environment and files it here.
+    Hub(&'a HubProject),
+    /// The Hub says nothing about the thread's environment; Station's `orbitProject` metadata
+    /// files it here.
+    Station(&'a conn_contract::OrbitProjectRef),
+    /// Not filed: the Hub covers the environment and holds no filing, or nobody filed it.
+    None,
+}
+
+impl<'a> OrbitFiling<'a> {
+    /// The Orbit Project id, when filed.
+    #[must_use]
+    pub fn id(&self) -> Option<i64> {
+        match self {
+            Self::Hub(project) => Some(project.id),
+            Self::Station(project) => Some(project.id),
+            Self::None => None,
+        }
+    }
+
+    /// The Orbit Project slug, when filed.
+    #[must_use]
+    pub fn slug(&self) -> Option<&'a str> {
+        match self {
+            Self::Hub(project) => Some(&project.slug),
+            Self::Station(project) => Some(&project.slug),
+            Self::None => None,
+        }
+    }
+
+    /// The name the sidebar shows: the Hub's display name, else the slug.
+    #[must_use]
+    pub fn label(&self) -> Option<&'a str> {
+        match self {
+            Self::Hub(project) => Some(project.label()),
+            Self::Station(project) => Some(&project.slug),
+            Self::None => None,
+        }
     }
 }
 
@@ -458,7 +510,8 @@ pub(crate) fn moves_others(thread: &ThreadShell) -> bool {
 pub struct OlderPageRequest {
     generation: u64,
     pub before: SettledCursor,
-    /// `None`: every project.
+    /// The sidebar keys in scope (`None`: every project). A scope with an Orbit Project filing
+    /// key reads every project.
     pub project_ids: Option<Vec<String>>,
 }
 
@@ -472,17 +525,12 @@ impl OlderPageRequest {
         if let Some(id) = &self.before.thread_id {
             value["before"]["threadId"] = serde_json::json!(id);
         }
-        if let Some(keys) = &self.project_ids {
-            value["orbitProjectIds"] = serde_json::json!(
-                keys.iter()
-                    .filter_map(|key| orbit_filing_id(key))
-                    .collect::<Vec<_>>()
-            );
-            value["projectIds"] = serde_json::json!(
-                keys.iter()
-                    .filter(|key| orbit_filing_id(key).is_none())
-                    .collect::<Vec<_>>()
-            );
+        // A scope with an Orbit Project filing pages every project: the Hub, not Station, says
+        // which threads are filed, so the client matches the rows itself.
+        if let Some(keys) = &self.project_ids
+            && keys.iter().all(|key| orbit_filing_id(key).is_none())
+        {
+            value["projectIds"] = serde_json::json!(keys);
         }
         value
     }
@@ -526,6 +574,10 @@ pub struct ShellState {
     foreign: Vec<ForeignOlder>,
     /// Which of `foreign` a merged-in thread belongs to, by thread id.
     foreign_of: HashMap<String, usize>,
+    /// The Hub's project-sync filings, once a snapshot applied; kept across failed refreshes.
+    hub: Option<Arc<HubFilings>>,
+    /// Other ids this shell's own environment goes by in the Hub (its server's configured id).
+    hub_own_ids: Vec<String>,
     /// Projects of merged-in environments, keyed by `(environment_id, project_id)` so two
     /// environments with the same project id (e.g. `/srv/workspace`) never collide.
     foreign_projects: HashMap<(String, String), ProjectShell>,
@@ -825,9 +877,10 @@ impl ShellState {
             .chain(&other.older.threads)
         {
             if is_older_settled(thread, cut.before_ms) {
+                // Keyed as Station counts them: by Conn project, whatever the filing.
                 *foreign
                     .held_by_project
-                    .entry(sidebar_project_key(thread).into_owned())
+                    .entry(thread.project_id.clone())
                     .or_default() += 1;
             }
         }
@@ -1387,6 +1440,8 @@ impl ShellState {
             .iter()
             .filter_map(|foreign| {
                 let cut = foreign.cut.as_ref()?;
+                // Every page read: whatever the counts say, nothing is left to load.
+                foreign.frontier.as_ref()?;
                 let counted: i64 = cut
                     .counts
                     .iter()
@@ -1411,6 +1466,9 @@ impl ShellState {
         let Some(cut) = &self.older.cut else {
             return 0;
         };
+        if self.older.frontier.is_none() {
+            return 0;
+        }
         let counted: i64 = cut
             .counts
             .iter()
@@ -1425,7 +1483,7 @@ impl ShellState {
             // Runs on every sidebar render over thousands of threads: cheapest test first.
             .filter(|t| {
                 is_older_settled(t, cut.before_ms)
-                    && in_scope(&sidebar_project_key(t))
+                    && in_scope(&t.project_id)
                     && !self.foreign_of.contains_key(&t.id)
             })
             .count();
@@ -1519,35 +1577,100 @@ impl ShellState {
         }
     }
 
-    pub fn older_orbit_projects(&self) -> impl Iterator<Item = &conn_contract::OrbitProjectRef> {
-        self.older
-            .cut
+    /// Whether a scope that holds an Orbit Project filing may still find rows in older pages.
+    /// Station counts older threads by Conn project only, so a filing scope cannot count what it
+    /// has not read: until every environment's pages are read, the shelf offers more.
+    #[must_use]
+    pub fn older_filing_pages_remain(&self, scope: Option<&HashSet<String>>) -> bool {
+        scope.is_some_and(|keys| keys.iter().any(|key| orbit_filing_id(key).is_some()))
+            && (self.older.frontier.is_some() || self.foreign.iter().any(|f| f.frontier.is_some()))
+    }
+
+    /// Replaces the Hub's filings (`None` when this client has no Hub snapshot, or after the
+    /// Orbit identity changed). A failed refresh keeps the last snapshot: do not call it then.
+    pub fn set_hub_filings(&mut self, hub: Option<Arc<HubFilings>>) {
+        self.hub = hub;
+    }
+
+    /// The Hub's filings this shell resolves threads with.
+    #[must_use]
+    pub fn hub_filings(&self) -> Option<&HubFilings> {
+        self.hub.as_deref()
+    }
+
+    /// Other ids the Hub may name this shell's own environment by, besides the id a merge or
+    /// [`Self::name_environment`] named it by (its server's configured environment id).
+    pub fn set_hub_environment_ids(&mut self, ids: Vec<String>) {
+        self.hub_own_ids = ids;
+    }
+
+    /// Where the Hub files `thread`: by the environment the row came from, under any id that
+    /// environment goes by. [`HubFiling::Unknown`] when no snapshot covers it.
+    #[must_use]
+    pub fn hub_filing(&self, thread: &ThreadShell) -> HubFiling {
+        let Some(hub) = self.hub.as_deref() else {
+            return HubFiling::Unknown;
+        };
+        let foreign = self
+            .foreign_of
+            .get(&thread.id)
+            .and_then(|&index| self.foreign.get(index));
+        let env = foreign.map_or(self.environment_id.as_deref(), |f| {
+            Some(f.environment_id.as_str())
+        });
+        let own_ids = if foreign.is_none() {
+            self.hub_own_ids.as_slice()
+        } else {
+            &[]
+        };
+        let aliases = self
+            .environment_aliases
             .iter()
-            .chain(self.foreign.iter().filter_map(|f| f.cut.as_ref()))
-            .flat_map(|cut| cut.filings.iter())
+            .filter(|(_, id)| env == Some(id.as_str()))
+            .map(|(alias, _)| alias.as_str());
+        env.into_iter()
+            .chain(own_ids.iter().map(String::as_str))
+            .chain(aliases)
+            .find(|id| hub.covers(id))
+            .map_or(HubFiling::Unknown, |id| hub.filing_of(id, &thread.id))
+    }
+
+    /// The Orbit Project `thread` is filed under. The Hub decides wherever its snapshot covers
+    /// the thread's environment, so an unfile there never brings back Station's older
+    /// `orbitProject`; Station's metadata counts only where the Hub says nothing.
+    #[must_use]
+    pub fn orbit_filing<'a>(&'a self, thread: &'a ThreadShell) -> OrbitFiling<'a> {
+        match self.hub_filing(thread) {
+            HubFiling::Filed(id) => self
+                .hub
+                .as_deref()
+                .and_then(|hub| hub.project(id))
+                .map_or(OrbitFiling::None, OrbitFiling::Hub),
+            HubFiling::Unfiled => OrbitFiling::None,
+            HubFiling::Unknown => thread
+                .orbit_project
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map_or(OrbitFiling::None, OrbitFiling::Station),
+        }
+    }
+
+    /// [`sidebar_project_key`] of `thread`.
+    #[must_use]
+    pub fn project_key<'a>(&self, thread: &'a ThreadShell) -> std::borrow::Cow<'a, str> {
+        sidebar_project_key(self, thread)
     }
 
     fn reset_older(&mut self, cut: Option<&OlderSettledSnapshot>) {
-        self.older.cut = cut.map(|cut| {
-            let mut counts: HashMap<String, i64> = cut
+        // `filedCounts` from an older Station is ignored: filings are the Hub's.
+        self.older.cut = cut.map(|cut| OlderSettledCut {
+            before: cut.before.clone(),
+            before_ms: parse_iso8601_epoch_ms(&cut.before).unwrap_or(i64::MIN),
+            counts: cut
                 .counts
                 .iter()
                 .map(|c| (c.project_id.clone(), c.count))
-                .collect();
-            let mut filings = Vec::new();
-            for filed in cut.filed_counts.iter().flatten() {
-                *counts.entry(filed.project_id.clone()).or_default() -= filed.count;
-                *counts
-                    .entry(orbit_filing_key(filed.orbit_project.id))
-                    .or_default() += filed.count;
-                filings.push(filed.orbit_project.clone());
-            }
-            OlderSettledCut {
-                before: cut.before.clone(),
-                before_ms: parse_iso8601_epoch_ms(&cut.before).unwrap_or(i64::MIN),
-                counts,
-                filings,
-            }
+                .collect(),
         });
         self.older.threads.clear();
         self.older.frontier = self.older.cut.as_ref().map(|cut| SettledCursor {
@@ -2180,25 +2303,151 @@ mod tests {
         assert_eq!(snapshot(vec![], None).unloaded_older_settled(None), 0);
     }
 
+    fn hub(filings: &[(&str, &str, i64)]) -> Arc<HubFilings> {
+        let project = |id: i64, slug: &str| HubProject {
+            id,
+            slug: slug.to_owned(),
+            name: format!("{slug} name"),
+            icon: None,
+        };
+        Arc::new(HubFilings::new(
+            ["env-a".to_owned(), "env-b".to_owned()],
+            [project(85, "mini"), project(86, "maxi")],
+            filings
+                .iter()
+                .map(|(env, thread, id)| ((*env).to_owned(), (*thread).to_owned(), *id)),
+        ))
+    }
+
+    fn filed_by_station(id: &str, project: i64) -> Value {
+        thread_json(id, "p", |t| {
+            t["orbitProject"] = json!({"id": project, "slug": "station-slug"});
+        })
+    }
+
     #[test]
     fn a_project_with_only_omitted_filings_has_an_older_page() {
+        // An older Station still sends `filedCounts`; the counts stay Station's, per Conn project.
         let mut older = cut();
         older["filedCounts"] =
             json!([{"projectId":"p","orbitProject":{"id":85,"slug":"mini"},"count":2}]);
         let mut state = snapshot(vec![], Some(older));
+        state.name_environment("env-a");
+        state.set_hub_filings(Some(hub(&[("env-a", "old-001", 85)])));
         let key = orbit_filing_key(85);
+        let scope = HashSet::from([key.clone()]);
         assert_eq!(
-            state.unloaded_older_settled(Some(&HashSet::from([key.clone()]))),
-            2
+            state.unloaded_older_settled(Some(&scope)),
+            0,
+            "no count is inferred from Hub filings"
         );
+        assert!(state.older_filing_pages_remain(Some(&scope)));
+        assert!(!state.older_filing_pages_remain(Some(&HashSet::from(["p".to_owned()]))));
         assert_eq!(
             state.unloaded_older_settled(Some(&HashSet::from(["p".to_owned()]))),
-            28
+            30,
+            "filedCounts no longer moves threads out of their Conn project"
         );
-        state.set_older_scope(Some(vec![key]));
+        state.set_older_scope(Some(vec![key, "q".to_owned()]));
         let request = state.next_older_page(0, 10).expect("filed threads omitted");
-        assert_eq!(request.payload()["projectIds"], json!([]));
-        assert_eq!(request.payload()["orbitProjectIds"], json!([85]));
+        let payload = request.payload();
+        assert!(payload.get("orbitProjectIds").is_none(), "{payload}");
+        assert!(
+            payload.get("projectIds").is_none(),
+            "a filing scope pages every project: {payload}"
+        );
+        state.older_page_started(&request);
+        state.apply_older_page(&request, older_page(0, 3));
+        assert!(
+            !state.older_filing_pages_remain(Some(&scope)),
+            "a short page reads the last one"
+        );
+        let filed = state.find_thread("old-001").expect("loaded");
+        assert_eq!(state.project_key(filed), "orbit-project:85");
+        let unfiled = state.find_thread("old-000").expect("loaded");
+        assert_eq!(state.project_key(unfiled), "p");
+    }
+
+    #[test]
+    fn a_scope_of_conn_projects_still_filters_older_pages_by_project() {
+        let mut state = snapshot(vec![], Some(cut()));
+        state.set_older_scope(Some(vec!["p".to_owned()]));
+        let payload = state.next_older_page(0, 10).expect("wanted").payload();
+        assert_eq!(payload["projectIds"], json!(["p"]));
+        assert!(payload.get("orbitProjectIds").is_none());
+    }
+
+    #[test]
+    fn hub_filings_file_reassign_and_unfile_without_resurrecting_station_metadata() {
+        let threads = vec![filed_by_station("t1", 40), filed_by_station("t2", 41)];
+        let mut state = snapshot(threads, None);
+        let key = |state: &ShellState, id: &str| {
+            state
+                .project_key(state.thread(id).expect("held"))
+                .into_owned()
+        };
+        // No snapshot yet: Station's metadata is all there is.
+        assert_eq!(key(&state, "t1"), "orbit-project:40");
+        assert_eq!(
+            state.hub_filing(state.thread("t1").expect("t1")),
+            HubFiling::Unknown
+        );
+
+        // The shell's environment is not named: the configured id the Hub knows finds it.
+        state.set_hub_environment_ids(vec!["env-a".to_owned()]);
+        state.set_hub_filings(Some(hub(&[("env-a", "t1", 85)])));
+        assert_eq!(key(&state, "t1"), "orbit-project:85", "file");
+        let t1 = state.thread("t1").expect("t1");
+        assert_eq!(state.orbit_filing(t1).label(), Some("mini name"));
+        assert_eq!(state.orbit_filing(t1).slug(), Some("mini"));
+        assert_eq!(
+            key(&state, "t2"),
+            "p",
+            "covered and unfiled: Station's 41 stays gone"
+        );
+
+        state.set_hub_filings(Some(hub(&[("env-a", "t1", 86)])));
+        assert_eq!(key(&state, "t1"), "orbit-project:86", "reassign");
+
+        state.set_hub_filings(Some(hub(&[])));
+        assert_eq!(
+            key(&state, "t1"),
+            "p",
+            "unfile never resurrects orbitProject 40"
+        );
+        assert_eq!(
+            state.orbit_filing(state.thread("t1").expect("t1")),
+            OrbitFiling::None
+        );
+
+        // A snapshot that no longer covers the environment says nothing about it.
+        state.set_hub_environment_ids(vec!["env-z".to_owned()]);
+        assert_eq!(key(&state, "t1"), "orbit-project:40");
+    }
+
+    #[test]
+    fn identical_thread_ids_resolve_by_their_own_environment() {
+        let mut primary = snapshot(vec![thread_json("shared", "p", |_| {})], None);
+        let linked = ShellState::from_parts(
+            vec![],
+            vec![
+                from_json(thread_json("shared", "p", |_| {})).expect("thread"),
+                from_json(thread_json("only-b", "p", |_| {})).expect("thread"),
+            ],
+            vec![],
+            Some(1),
+        );
+        primary.set_environment_id("env-a");
+        primary.extend_with_environment("env-b", &linked);
+        primary.set_hub_filings(Some(hub(&[
+            ("env-a", "shared", 85),
+            ("env-b", "shared", 86),
+            ("env-b", "only-b", 86),
+        ])));
+        let shared = primary.thread("shared").expect("primary copy wins");
+        assert_eq!(primary.project_key(shared), "orbit-project:85");
+        let only_b = primary.thread("only-b").expect("merged");
+        assert_eq!(primary.project_key(only_b), "orbit-project:86");
     }
 
     #[test]

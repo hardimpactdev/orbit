@@ -20,7 +20,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use conn_contract::{OrchestrationV2ProviderGoal, OrchestrationV2ProviderGoalStatus as Wire};
+use conn_state::sidebar_rows::{GoalFacts, OpenGoalStatus};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -63,18 +63,15 @@ const CLEAR_CIRCLE: &str = "superhero/clear-circle.svg";
 const PAUSE: &str = "superhero/pause.svg";
 const PLAY: &str = "superhero/play.svg";
 
-/// The goal of the open thread, as the app reads it from the thread shell.
+/// The goal of the open thread, as `conn-state`'s shared [`conn_state::sidebar_rows::OpenThreadState`]
+/// reads it from the thread's record: its shell row, else the open thread's retained goal.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GoalInput {
     pub(crate) thread_id: String,
     /// The provider driver behind the thread (`claudeAgent`, `codex`, …).
     pub(crate) driver: String,
-    /// The shell's `goal`; `None` when the thread has none.
-    pub(crate) goal: Option<OrchestrationV2ProviderGoal>,
-    /// A run is working on the thread.
-    pub(crate) live: bool,
-    /// The thread's last run failed.
-    pub(crate) failed: bool,
+    /// The open thread's goal with its shared state; `None` when the thread has none.
+    pub(crate) goal: Option<GoalFacts>,
 }
 
 /// The strip's status chip.
@@ -211,15 +208,16 @@ pub(crate) fn goal_banner(input: &GoalInput) -> Option<GoalBanner> {
     if objective.is_empty() {
         return None;
     }
+    // The state is the shared one; only the chip's words live here.
     let status = match goal.status {
-        Wire::Active if input.live => GoalStatus::Checking,
-        Wire::Active if input.failed => GoalStatus::Error(GoalError::RunFailed),
-        Wire::Active => GoalStatus::Active,
-        Wire::Paused => GoalStatus::Paused,
-        Wire::Blocked => GoalStatus::Error(GoalError::Blocked),
-        Wire::UsageLimited => GoalStatus::Error(GoalError::UsageLimited),
-        Wire::BudgetLimited => GoalStatus::Error(GoalError::BudgetLimited),
-        Wire::Complete => GoalStatus::Complete,
+        OpenGoalStatus::Checking => GoalStatus::Checking,
+        OpenGoalStatus::Active => GoalStatus::Active,
+        OpenGoalStatus::Paused => GoalStatus::Paused,
+        OpenGoalStatus::Blocked => GoalStatus::Error(GoalError::Blocked),
+        OpenGoalStatus::UsageLimited => GoalStatus::Error(GoalError::UsageLimited),
+        OpenGoalStatus::BudgetLimited => GoalStatus::Error(GoalError::BudgetLimited),
+        OpenGoalStatus::RunFailed => GoalStatus::Error(GoalError::RunFailed),
+        OpenGoalStatus::Complete => GoalStatus::Complete,
     };
     Some(GoalBanner {
         thread_id: input.thread_id.clone(),
@@ -232,7 +230,7 @@ pub(crate) fn goal_banner(input: &GoalInput) -> Option<GoalBanner> {
 }
 
 /// `12.4k tokens · 3m 5s` from Codex's counters; `None` before any use.
-fn usage(goal: &OrchestrationV2ProviderGoal) -> Option<String> {
+fn usage(goal: &GoalFacts) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(tokens) = goal.tokens_used.filter(|n| *n > 0) {
         let tokens = if tokens >= 1_000 {
@@ -242,7 +240,6 @@ fn usage(goal: &OrchestrationV2ProviderGoal) -> Option<String> {
         };
         let budget = goal
             .token_budget
-            .flatten()
             .filter(|n| *n > 0)
             .map(|n| format!(" of {}k", n / 1_000))
             .unwrap_or_default();
@@ -845,6 +842,9 @@ pub(crate) fn save_tip(status: GoalStatus) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use conn_contract::{OrchestrationV2ProviderGoal, OrchestrationV2ProviderGoalStatus as Wire};
+    use conn_state::sidebar_rows::{OpenThreadState, OpenTimelineFacts};
+
     use super::*;
 
     fn claude_goal(checks: i64, last_check: Option<&str>) -> OrchestrationV2ProviderGoal {
@@ -859,14 +859,30 @@ mod tests {
         }
     }
 
-    fn input(driver: &str, goal: Option<OrchestrationV2ProviderGoal>) -> GoalInput {
+    /// The strip's input for `goal` through the shared open-thread projection, with a run
+    /// working on it (`live`) or failed.
+    fn run_input(
+        driver: &str,
+        goal: Option<OrchestrationV2ProviderGoal>,
+        live: bool,
+        failed: bool,
+    ) -> GoalInput {
+        let timeline = OpenTimelineFacts {
+            synchronized: true,
+            working: live,
+            failed,
+            goal: Some(goal),
+            ..OpenTimelineFacts::default()
+        };
         GoalInput {
             thread_id: "t1".to_owned(),
             driver: driver.to_owned(),
-            goal,
-            live: false,
-            failed: false,
+            goal: OpenThreadState::project(None, Some(&timeline), None, true).goal,
         }
+    }
+
+    fn input(driver: &str, goal: Option<OrchestrationV2ProviderGoal>) -> GoalInput {
+        run_input(driver, goal, false, false)
     }
 
     #[test]
@@ -904,14 +920,12 @@ mod tests {
 
     #[test]
     fn statuses_follow_the_wire_and_the_run() {
-        let mut live = input("claudeAgent", Some(claude_goal(0, None)));
-        live.live = true;
+        let live = run_input("claudeAgent", Some(claude_goal(0, None)), true, false);
         assert_eq!(
             goal_banner(&live).map(|b| b.status),
             Some(GoalStatus::Checking)
         );
-        let mut failed = input("claudeAgent", Some(claude_goal(0, None)));
-        failed.failed = true;
+        let failed = run_input("claudeAgent", Some(claude_goal(0, None)), false, true);
         assert_eq!(
             goal_banner(&failed).map(|b| b.status),
             Some(GoalStatus::Error(GoalError::RunFailed))
@@ -1013,9 +1027,9 @@ mod tests {
 
     #[test]
     fn only_a_checking_goal_turns_its_glyph() {
-        let mut live = input("claudeAgent", Some(claude_goal(1, None)));
-        assert!(!goal_banner(&live).expect("banner").glyph_turns());
-        live.live = true;
+        let idle = input("claudeAgent", Some(claude_goal(1, None)));
+        assert!(!goal_banner(&idle).expect("banner").glyph_turns());
+        let live = run_input("claudeAgent", Some(claude_goal(1, None)), true, false);
         assert!(goal_banner(&live).expect("banner").glyph_turns());
     }
 }

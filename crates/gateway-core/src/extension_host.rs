@@ -259,6 +259,14 @@ pub trait Resources: Send + Sync + 'static {
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>>;
 
+    fn github_job_log_tail(
+        &self,
+        project: i64,
+        repository_id: u64,
+        job: u64,
+        max_bytes: usize,
+    ) -> BoxFuture<'_, HostResult<String>>;
+
     fn github_runner_registration<'a>(
         &'a self,
         repository: &'a str,
@@ -383,6 +391,17 @@ impl<S: Resources> Host for GatewayHost<S> {
     fn nats(&self) -> HostResult<async_nats::Client> {
         outside_transaction()?;
         Ok(self.state.nats.clone())
+    }
+
+    fn github_job_log_tail(
+        &self,
+        project: i64,
+        repository_id: u64,
+        job: u64,
+        max_bytes: usize,
+    ) -> BoxFuture<'_, HostResult<String>> {
+        self.resources
+            .github_job_log_tail(project, repository_id, job, max_bytes)
     }
 
     fn github_runner_registration<'a>(

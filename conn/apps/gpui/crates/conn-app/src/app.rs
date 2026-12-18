@@ -57,6 +57,8 @@ mod regions;
 mod render;
 mod right_panel;
 #[cfg(test)]
+pub(crate) use self::orbit::project_sync_tests;
+#[cfg(test)]
 pub(crate) use right_panel::resolve_menu_shortcut_tab;
 mod send_pending;
 #[cfg(test)]
@@ -1247,6 +1249,7 @@ impl ConnApp {
                 Self::pump_orbit_realtime(rx, cx);
             }
             Self::start_orbit_profile_channel_renewal(cx);
+            Self::start_project_sync_refresh(cx);
         }
         app
     }
@@ -1261,6 +1264,7 @@ impl ConnApp {
     )]
     pub(crate) fn set_shell(&mut self, shell: ShellState, cx: &mut Context<'_, Self>) {
         self.shell = shell;
+        self.reapply_hub_filings();
         cx.notify();
     }
 

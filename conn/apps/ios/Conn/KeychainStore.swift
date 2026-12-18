@@ -5,7 +5,8 @@ import OSLog
 struct StoredSession: Codable, Sendable, Equatable {
     let serverURL: String
     let bearerToken: String
-    /// The Orbit environment this session belongs to; `nil` for a manual pairing.
+    /// The Orbit environment this session belongs to. `nil` only in a session saved by the
+    /// removed manual pairing; it still decodes, and Rust discards it.
     let orbitServerId: String?
     let orbitInstanceId: Int64?
     /// Which server this is; its offline cache belongs to it.
@@ -99,19 +100,6 @@ enum KeychainStore {
         delete(account: bearerTokenAccount + scope)
         delete(account: orbitServerIdAccount + scope)
         delete(account: environmentIdAccount + scope)
-    }
-
-    private static let pushDeviceIdAccount = "push-device-id"
-
-    /// A stable UUID that names this install to the Orbit Gateway's push registry. It survives
-    /// sign-out, so a later registration replaces the same device row.
-    static func pushDeviceId() -> String {
-        if let existing = read(account: pushDeviceIdAccount), !existing.isEmpty {
-            return existing
-        }
-        let created = UUID().uuidString.lowercased()
-        write(created, account: pushDeviceIdAccount)
-        return created
     }
 
     /// A named secret outside the session, such as the dictation sign-in.

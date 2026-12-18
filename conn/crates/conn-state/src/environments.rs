@@ -1270,10 +1270,12 @@ mod tests {
         );
         linked.merge_into("nick", "nick", &mut primary, &origins);
 
+        // mini's short page read its last one: its count can no longer promise rows (Station
+        // counts by Conn project, filed threads included), so only nick's 3 remain.
         assert_eq!(
             primary.unloaded_older_settled(None),
-            6,
-            "3 on nick and 3 on mini remain"
+            3,
+            "3 on nick remain; mini read all it has"
         );
         assert!(primary.find_thread("t-mini-old-1").is_some());
         let settled_ids: Vec<&str> = primary

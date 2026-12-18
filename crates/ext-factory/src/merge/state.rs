@@ -27,6 +27,18 @@ pub(super) struct PullState {
 }
 
 impl PullState {
+    /// The merge group GitHub destroyed when it evicted `head` for red CI, which then failed there rather than on the
+    /// head itself.
+    pub(super) fn evicted_group(&self, head: &Commit) -> Option<&str> {
+        (self.dequeued_sha.as_deref() == Some(head.as_str())
+            && matches!(
+                self.dequeued_reason.as_deref(),
+                Some("CI_FAILURE" | "CI_TIMEOUT")
+            ))
+        .then_some(self.dequeued_group_sha.as_deref())
+        .flatten()
+    }
+
     /// Why `head` must not join the queue: its first red check, which a rerun never clears, or a manual dequeue of the
     /// same head. A new commit clears both.
     pub(super) fn hold(&self, head: &Commit) -> Option<Refusal> {

@@ -17,7 +17,10 @@ use super::{
     ci_not_green, conflicted, connected_repository, dependency, enqueue, github_error, green_ci,
     outside_task, queued, repository, resolve_services, reviewed_head, settings, state,
 };
-use crate::github::{Review, workflow_run};
+use crate::{
+    feedback::{Checked, Red, RedCi},
+    github::{Review, workflow_run},
+};
 
 /// Refusals recorded on the task as `last_admission_refusal`: each says why its pull request is not in the queue.
 const RECORDED: [&str; 10] = [
@@ -419,7 +422,7 @@ async fn reconcile_task(
         return Ok(false);
     }
     let head = commit(&pull.head.sha)?;
-    state::observe(project, number, &head).await?;
+    let recorded = state::observe(project, number, &head).await?;
     record_named(project, number, &head, named).await?;
 
     // A confirmed conflict comes first, with or without `auto_merge`, and needs no CI read: a task under repair is
@@ -449,14 +452,16 @@ async fn reconcile_task(
         Some(ci)
     };
 
-    // Red CI on the published head starts a fix-up round once every check on it settled, whichever check ended last.
+    // Red CI on the published head starts a fix-up round once every check on it settled, whichever check ended last;
+    // so does red CI on the merge group GitHub evicted the green head from.
     let mut acted = false;
-    if let Some(ci) = &ci
-        && ci.failure().is_some()
-    {
+    if let Some(ci) = &ci {
         // A failed round leaves the head for a later event or tick; admission still goes on.
-        match crate::feedback::checks(project, number, &head, &ci.runs, &ci.statuses).await {
-            Ok(round) => acted = round,
+        match red_ci(&repository, &pull, task, &recorded, ci).await {
+            // The task waits for shared repairs of its base branch, which its refusal says.
+            Ok(Red::Held) => return Ok(false),
+            Ok(Red::Round(round)) => acted = round,
+            Ok(Red::Not) => {}
             Err(error) => tracing::warn!(task, code = error.code, "Red CI round did not start"),
         }
     }
@@ -466,6 +471,40 @@ async fn reconcile_task(
         return Ok(acted);
     }
     Ok(admit_task(host, reviews, project, task, pull, ci).await? || acted)
+}
+
+/// Red CI on the task's published head, or, when the head is settled green, on the merge group GitHub evicted it from for
+/// `CI_FAILURE` or `CI_TIMEOUT`.
+async fn red_ci(
+    repository: &Repository,
+    pull: &PullRequest,
+    task: i64,
+    recorded: &state::PullState,
+    ci: &Ci,
+) -> HostResult<Red> {
+    let group = match recorded.evicted_group(&ci.head) {
+        // Only a settled green head: a rerun still running may yet fail on the head itself.
+        Some(group) if ci.green() => Some(Ci::read(repository, commit(group)?).await?),
+        _ => None,
+    };
+    let (checked, read) = match &group {
+        Some(group) => (Checked::Group(&group.head), group),
+        None if ci.failure().is_some() => (Checked::Head, ci),
+        None => return Ok(Red::Not),
+    };
+    crate::feedback::checks(RedCi {
+        task,
+        number: pull.number,
+        head: &ci.head,
+        head_branch: &pull.head.name,
+        base_branch: &pull.base.name,
+        repository,
+        repository_id: pull.base.repo.as_ref().map(|repo| repo.id),
+        checked,
+        runs: &read.runs,
+        statuses: &read.statuses,
+    })
+    .await
 }
 
 /// A merge into the Project's default branch that GitHub shows: Tasks ends the task, also when its webhook was dropped.

@@ -3,9 +3,7 @@ import SwiftUI
 
 @main
 struct ConnApp: App {
-    @UIApplicationDelegateAdaptor(ConnAppDelegate.self) private var appDelegate
     @State private var store: CoreStore
-    @State private var push = PushRegistration.shared
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
@@ -23,8 +21,6 @@ struct ConnApp: App {
         let store = CoreStore()
         perfMark(stage: "swift.store_ready")
         _store = State(initialValue: store)
-        // Push taps can arrive at launch, before the first view appears.
-        ConnAppDelegate.store = store
     }
 
     /// Gives the Rust perf log (`CONN_PERF_LOG_FILE`) the process start, which its `sync.*`
@@ -53,7 +49,7 @@ struct ConnApp: App {
         WindowGroup {
             ConnThemeProvider {
                 Group {
-                    // Rust's state decides: the full Orbit or pairing screen only until this
+                    // Rust's state decides: the full Orbit connect screen only until this
                     // scope has connected; after that a reconnect shows inline in the workspace.
                     if Self.showsBranchFixture {
                         #if DEBUG
@@ -73,15 +69,7 @@ struct ConnApp: App {
                     } else if let orbitConnect = store.orbitConnect {
                         OrbitConnectView(store: store, state: orbitConnect)
                     } else {
-                        #if DEBUG && targetEnvironment(simulator)
-                        if ProcessInfo.processInfo.arguments.contains("--manual-pairing") {
-                            PairingView(store: store)
-                        } else {
-                            OrbitConnectView(store: store, state: .connecting("Checking connection"))
-                        }
-                        #else
                         OrbitConnectView(store: store, state: .connecting("Checking connection"))
-                        #endif
                     }
                 }
             }
@@ -99,15 +87,6 @@ struct ConnApp: App {
                 if let link = ThreadLink(url: url) {
                     store.open(link)
                 }
-            }
-            .task {
-                await push.start()
-            }
-            .sheet(isPresented: $push.showsExplainer) {
-                PushExplainerSheet(
-                    onTurnOn: { push.acceptExplainer() },
-                    onNotNow: { push.declineExplainer() }
-                )
             }
         }
     }

@@ -111,6 +111,7 @@ words!(pub AttentionReason {
     ReviewBlocked = "review_blocked",
     CleanupFailed = "cleanup_failed",
     PullRequestMerged = "pull_request_merged",
+    NodeOffline = "node_offline",
 });
 
 words!(pub AgentScope {
@@ -181,6 +182,9 @@ pub enum AttentionReason {
     CleanupFailed,
     /// The pull request merged while the task was not only waiting for it; `task:complete` or `task:cancel` ends it.
     PullRequestMerged,
+    /// The Conn agent of the task instance's node did not answer repeated probes of the running turn; `task:start`
+    /// resumes the task once the node is back.
+    NodeOffline,
 }
 
 /// How a task executes: automated check/review/publish, or interactive user-directed edits with explicit finish.

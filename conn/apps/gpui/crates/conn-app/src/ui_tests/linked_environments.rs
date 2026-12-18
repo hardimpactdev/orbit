@@ -1828,3 +1828,72 @@ fn pull_request_tab_routing_from_the_tasks_panel_payload(cx: &mut TestAppContext
         Err((400, "Invalid pull request target"))
     );
 }
+
+/// The Hub files threads per environment: the same thread id on two environments resolves by
+/// the environment its row came from, and a replaced primary shell (a reconnect) keeps the last
+/// snapshot.
+#[gpui_kit::test]
+fn orbit_filing_hub_resolves_each_environments_threads_and_survives_a_reconnect(
+    cx: &mut TestAppContext,
+) {
+    let (window, app) = mount_app(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.set_shell(kitchen_sink_shell(), cx);
+            app.add_linked_shell_for_test(
+                "mini",
+                "mini",
+                linked_mini_shell("/work/mini", "Mini diagnostics"),
+                cx,
+            );
+        });
+    });
+    let primary = cx.read(|cx| app.read(cx).primary_environment_id_for_test());
+    let hub = std::sync::Arc::new(crate::app::project_sync_tests::ScriptedHub::default());
+    let filing = |env: &str, thread: &str, project: i64| json!({"environment_id": env, "thread_id": thread, "project_id": project, "updated_at": "x"});
+    hub.push_json(&json!({"data": {
+        "environments": [primary, "mini"],
+        "projects": [
+            {"id": 85, "slug": "mini", "name": "Mac mini", "icon": null, "icon_revision": 0},
+            {"id": 86, "slug": "nick", "name": "Nick", "icon": null, "icon_revision": 0},
+        ],
+        "filings": [
+            filing("mini", "thread-mini", 85),
+            // The same thread id on the primary environment, filed elsewhere.
+            filing(&primary, "thread-mini", 86),
+            filing(&primary, "thread-failed", 86),
+        ],
+        "limits": {"projects": 500, "filings": 5000},
+    }}));
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.install_project_sync_for_test(hub);
+            app.run_project_sync_for_test(cx);
+        });
+    });
+    let key = |cx: &mut TestAppContext, id: &str| {
+        cx.read(|cx| {
+            let shell = app.read(cx).shell();
+            shell
+                .project_key(shell.find_thread(id).expect("thread"))
+                .into_owned()
+        })
+    };
+    assert_eq!(key(cx, "thread-mini"), "orbit-project:85");
+    assert_eq!(key(cx, "thread-failed"), "orbit-project:86");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.select_workspace(Some(conn_state::orbit_filing_key(85)), cx);
+        });
+    });
+    cx.update_window(window, |_, w, cx| {
+        w.render_frame(cx);
+        assert!(has_label(w, cx, "Mini diagnostics"));
+        assert!(!has_label(w, cx, "Failed thread card"));
+    })
+    .unwrap();
+
+    // The primary shell is replaced, as a reconnect to its server does: filings stay.
+    cx.update(|cx| app.update(cx, |app, cx| app.set_shell(kitchen_sink_shell(), cx)));
+    assert_eq!(key(cx, "thread-failed"), "orbit-project:86");
+}

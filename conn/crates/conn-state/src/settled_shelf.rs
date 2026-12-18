@@ -63,6 +63,9 @@ pub struct ShelfInput<'a> {
     pub held: &'a [String],
     /// Older settled threads the client does not hold (`unloadedOlderSettled`).
     pub unloaded: usize,
+    /// Older pages may hold rows `unloaded` cannot count (an Orbit Project filing scope,
+    /// [`crate::ShellState::older_filing_pages_remain`]).
+    pub more_pages: bool,
     /// The open thread's row (`routeRowThreadKey`).
     pub open: Option<&'a str>,
     pub expanded: bool,
@@ -79,13 +82,15 @@ pub struct ShelfView {
     pub count: usize,
     /// Settled threads in scope that no row shows yet.
     pub hidden: usize,
+    /// Older pages may hold more rows than `hidden` counts.
+    pub more_pages: bool,
 }
 
 impl ShelfView {
     /// Whether the footer offers `Show more`.
     #[must_use]
     pub fn has_more(&self, expanded: bool) -> bool {
-        expanded && self.hidden > 0
+        expanded && (self.hidden > 0 || self.more_pages)
     }
 }
 
@@ -116,6 +121,7 @@ pub fn shelf_view(input: &ShelfInput<'_>) -> ShelfView {
         rows,
         count,
         hidden,
+        more_pages: input.more_pages,
     }
 }
 
@@ -133,6 +139,7 @@ pub fn more_label(state: MoreState, hidden: usize) -> String {
     match state {
         MoreState::Loading => "Loading".to_owned(),
         MoreState::Failed => "Could not load older threads. Retry".to_owned(),
+        MoreState::Idle if hidden == 0 => "Show more".to_owned(),
         MoreState::Idle => format!("Show {} more", hidden.min(SETTLED_TAIL_PAGE_COUNT)),
     }
 }
@@ -204,6 +211,7 @@ mod tests {
             listed,
             held: listed,
             unloaded,
+            more_pages: false,
             open,
             expanded,
             visible_count: visible,
@@ -251,6 +259,7 @@ mod tests {
             listed: &listed,
             held: &held,
             unloaded: 0,
+            more_pages: false,
             open: None,
             expanded: true,
             visible_count: 10,

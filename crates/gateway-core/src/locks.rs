@@ -109,7 +109,7 @@ impl Key {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Holder {
-    Claim(u64),
+    Claim { id: u64, operation: Option<Uuid> },
     Operation { id: Uuid, kind: String },
 }
 
@@ -157,7 +157,7 @@ impl Default for Inner {
 fn key_eligible(state: &LockState, key: &Key, id: Uuid, seq: u64, mode: Mode) -> bool {
     if state.held.get(key).is_some_and(|holders| {
         holders.iter().any(|h| match h {
-            Holder::Claim(_) => true,
+            Holder::Claim { operation, .. } => *operation != Some(id),
             Holder::Operation { id: other, .. } => *other != id,
         })
     }) {
@@ -269,12 +269,16 @@ impl Locks {
                 .held
                 .entry(k.clone())
                 .or_default()
-                .push(Holder::Claim(id));
+                .push(Holder::Claim {
+                    id,
+                    operation: None,
+                });
         }
         Ok(Claim {
             locks: self.clone(),
             id,
             keys,
+            attached: false,
         })
     }
 
@@ -311,7 +315,7 @@ impl Locks {
             .expect("locks")
             .held
             .get(key)
-            .is_some_and(|holders| holders.iter().any(|h| matches!(h, Holder::Claim(_))))
+            .is_some_and(|holders| holders.iter().any(|h| matches!(h, Holder::Claim { .. })))
     }
 
     /// Whether a synchronous in-memory [`Claim`] currently holds `node`.
@@ -322,10 +326,14 @@ impl Locks {
     /// Whether an exclusive [`Claim`] or exclusive FIFO Operation (other than `except`) owns or waits on `key`.
     pub fn has_exclusive(&self, key: &Key, except: Option<Uuid>) -> bool {
         let state = self.0.state.lock().expect("locks");
-        let claim_held = state
-            .held
-            .get(key)
-            .is_some_and(|holders| holders.iter().any(|h| matches!(h, Holder::Claim(_))));
+        let claim_held = state.held.get(key).is_some_and(|holders| {
+            holders.iter().any(|h| {
+                matches!(
+                    h,
+                    Holder::Claim { operation, .. } if except.is_none() || *operation != except
+                )
+            })
+        });
         if claim_held {
             return true;
         }
@@ -345,13 +353,61 @@ impl Locks {
     pub fn held_by_other(&self, key: &Key, except: Option<Uuid>) -> bool {
         let state = self.0.state.lock().expect("locks");
         state.held.get(key).is_some_and(|holders| {
-            holders
-                .iter()
-                .any(|h| matches!(h, Holder::Operation { id, .. } if Some(*id) != except))
+            holders.iter().any(|h| match h {
+                Holder::Operation { id, .. }
+                | Holder::Claim {
+                    operation: Some(id),
+                    ..
+                } => Some(*id) != except,
+                Holder::Claim {
+                    operation: None, ..
+                } => false,
+            })
         }) || state
             .queues
             .get(key)
             .is_some_and(|queue| queue.iter().any(|entry| Some(entry.id) != except))
+    }
+
+    /// Whether Operation `id` currently holds any resource, attached claim, or FIFO queue entry.
+    pub fn has_operation(&self, id: Uuid) -> bool {
+        let state = self.0.state.lock().expect("locks");
+        state.queued_ops.contains_key(&id)
+            || state.held.values().any(|holders| {
+                holders.iter().any(|h| {
+                    matches!(
+                        h,
+                        Holder::Operation { id: o, .. }
+                            | Holder::Claim {
+                                operation: Some(o),
+                                ..
+                            }
+                            if *o == id
+                    )
+                })
+            })
+    }
+
+    /// Attaches `claim` to Operation `op_id` so [`Locks::release`] (called in
+    /// `db::finish_operation`'s `after_commit` hook and `OperationLockGuard::drop`) frees it
+    /// atomically when the Operation publishes its terminal status.
+    pub fn attach_claim_to_operation(&self, op_id: Uuid, mut claim: Claim) {
+        {
+            let mut state = self.0.state.lock().expect("locks");
+            for key in &claim.keys {
+                if let Some(holders) = state.held.get_mut(key) {
+                    for holder in holders.iter_mut() {
+                        if let Holder::Claim { id, operation } = holder
+                            && *id == claim.id
+                        {
+                            *operation = Some(op_id);
+                        }
+                    }
+                }
+            }
+            promote_waiters(&mut state);
+        }
+        claim.attached = true;
     }
 
     /// Whether a running Operation of one of `kinds` holds `key`.
@@ -559,12 +615,23 @@ impl Locks {
         }
     }
 
-    /// Drops every hold and FIFO queue entry of Operation `id`, promotes newly eligible waiters, and wakes waiters.
+    /// Drops every hold, attached claim, and FIFO queue entry of Operation `id`, promotes newly
+    /// eligible waiters, and wakes waiters.
     pub fn release(&self, id: Uuid) {
         {
             let mut state = self.0.state.lock().expect("locks");
             state.held.retain(|_, holders| {
-                holders.retain(|h| !matches!(h, Holder::Operation { id: o, .. } if *o == id));
+                holders.retain(|h| {
+                    !matches!(
+                        h,
+                        Holder::Operation { id: o, .. }
+                            | Holder::Claim {
+                                operation: Some(o),
+                                ..
+                            }
+                            if *o == id
+                    )
+                });
                 !holders.is_empty()
             });
             if let Some(op) = state.queued_ops.remove(&id) {
@@ -576,8 +643,8 @@ impl Locks {
                         }
                     }
                 }
-                promote_waiters(&mut state);
             }
+            promote_waiters(&mut state);
         }
         self.changed();
     }
@@ -591,7 +658,7 @@ impl Locks {
         {
             let mut state = self.0.state.lock().expect("locks");
             state.held.retain(|_, holders| {
-                holders.retain(|h| !matches!(h, Holder::Claim(c) if *c == claim_id));
+                holders.retain(|h| !matches!(h, Holder::Claim { id, .. } if *id == claim_id));
                 !holders.is_empty()
             });
             promote_waiters(&mut state);
@@ -622,11 +689,12 @@ impl Releases {
     }
 }
 
-/// Held keys; dropping it frees them and wakes the waiters.
+/// Held keys; dropping it frees them and wakes the waiters unless attached to an Operation.
 pub struct Claim {
     locks: Locks,
     id: u64,
     keys: Vec<Key>,
+    attached: bool,
 }
 
 impl Claim {
@@ -644,7 +712,9 @@ impl std::fmt::Debug for Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.locks.release_claim(self.id);
+        if !self.attached {
+            self.locks.release_claim(self.id);
+        }
     }
 }
 
@@ -670,6 +740,28 @@ mod tests {
         assert!(!locks.held(&node("a")));
         locks.try_claim([node("a"), node("b")]).unwrap();
         drop(c);
+    }
+
+    #[test]
+    fn attached_claim_stays_held_across_drop_and_releases_with_operation() {
+        let locks = Locks::default();
+        let key = Key::new(ResourceKind::Extension("tasks"), "task-42");
+        let op_id = Uuid::new_v4();
+        let claim = locks.try_claim([key.clone()]).unwrap();
+        locks.attach_claim_to_operation(op_id, claim);
+        // Dropping the transferred Claim must not release the key early.
+        assert!(locks.held(&key));
+        assert!(locks.has_claim(&key));
+        assert!(locks.has_operation(op_id));
+        assert!(locks.try_claim([key.clone()]).is_err());
+
+        // Releasing the Operation atomically frees the attached Claim.
+        locks.release(op_id);
+        assert!(!locks.held(&key));
+        assert!(!locks.has_claim(&key));
+        assert!(!locks.has_operation(op_id));
+        let next = locks.try_claim([key]).unwrap();
+        drop(next);
     }
 
     #[test]

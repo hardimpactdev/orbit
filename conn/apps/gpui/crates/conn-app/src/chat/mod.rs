@@ -576,6 +576,11 @@ pub(crate) struct ChatView {
     /// hides any of them.
     incoming_approvals: Vec<conn_state::PendingApproval>,
     incoming_questions: Vec<(String, String)>,
+    /// The open thread's shared state (`conn-state`'s `OpenThreadState`), when a thread is open.
+    open_thread: Option<conn_state::sidebar_rows::OpenThreadState>,
+    /// Timeline request cards that no longer count as pending (`stale_timeline_requests`): kept
+    /// with what the user typed, but out of the request stack until the timeline confirms them.
+    stale_requests: HashSet<String>,
     /// Pending approvals of the thread itself, as cards for the request stack.
     own_approvals: Vec<ChildApprovalCard>,
     /// Pending approvals of the thread's children, shown in the request stack.
@@ -894,6 +899,8 @@ impl ChatView {
             pending_question_id: None,
             incoming_approvals: Vec::new(),
             incoming_questions: Vec::new(),
+            open_thread: None,
+            stale_requests: HashSet::new(),
             own_approvals: Vec::new(),
             child_approvals: Vec::new(),
             incoming_requests: Vec::new(),

@@ -66,7 +66,13 @@ async fn pull(host: &dyn Host, instance: u64, agent: &Agent) -> HostResult<()> {
         pricing::estimate_missing(usage, Utc::now()).await?;
     }
     if usage.is_some() || line_diff.is_some() {
-        store::save_metrics(agent.id, usage.as_ref(), line_diff.as_ref()).await?;
+        store::save_metrics(
+            agent.id,
+            (environment, thread),
+            usage.as_ref(),
+            line_diff.as_ref(),
+        )
+        .await?;
     }
     Ok(())
 }

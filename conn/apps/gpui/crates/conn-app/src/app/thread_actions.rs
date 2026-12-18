@@ -207,9 +207,8 @@ impl ConnApp {
                 cx,
             ),
             ThreadMenuAction::FilterByProject => {
-                let key = conn_state::sidebar_project_key(&thread);
-                let next = (self.active_workspace.as_deref() != Some(key.as_ref()))
-                    .then(|| key.into_owned());
+                let key = self.shell.project_key(&thread).into_owned();
+                let next = (self.active_workspace.as_deref() != Some(key.as_str())).then_some(key);
                 self.select_workspace(next, cx);
             }
             ThreadMenuAction::Copy => {}

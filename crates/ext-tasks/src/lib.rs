@@ -15,8 +15,10 @@
 mod brief;
 mod check;
 mod conflict;
+mod conversations;
 mod correction;
 mod deliverable;
+mod evidence;
 mod feedback;
 mod groups;
 mod lifecycle;
@@ -30,9 +32,11 @@ mod publish;
 mod queue;
 mod receipt;
 mod relay;
+mod retries;
 mod roles;
 mod runner;
 mod store;
+mod task_checks;
 mod tasks;
 mod wake;
 mod workflow;
@@ -178,10 +182,16 @@ impl Extension for Tasks {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 1] = [ScheduledWork {
-            period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
-            tick: || Box::pin(workflow::reconcile_active_turns_tick()),
-        }];
+        static WORK: [ScheduledWork; 2] = [
+            ScheduledWork {
+                period: workflow::ACTIVE_TURN_RECONCILE_PERIOD,
+                tick: || Box::pin(workflow::reconcile_active_turns_tick()),
+            },
+            ScheduledWork {
+                period: retries::PERIOD,
+                tick: || Box::pin(retries::scheduled()),
+            },
+        ];
         &WORK
     }
 
@@ -218,7 +228,8 @@ impl Extension for Tasks {
     }
 
     /// A node's agent is back, online or updated: reconcile active turns and look at parking again
-    /// (`task/park-and-wake`). A sleep the agent refused while it was old or away may succeed now.
+    /// (`task/park-and-wake`). A sleep the agent refused while it was old or away may succeed now. The automatic retries
+    /// that wait for the node, such as a macOS start that failed while it was offline, run now ([`retries`]).
     fn node_agent_returned<'a>(&'a self, node: &'a str) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async move {
             let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
@@ -227,6 +238,7 @@ impl Extension for Tasks {
                 .into();
             if host.extension_enabled(SLUG).await? {
                 workflow::reconcile_on_node(&host, node).await?;
+                retries::tick_for_node(&host, node).await?;
             }
             Ok(())
         })

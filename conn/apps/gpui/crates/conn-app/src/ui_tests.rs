@@ -57,6 +57,7 @@ mod image_viewer;
 mod linked_environments;
 #[cfg(feature = "memory-bench")]
 mod memory_bench;
+mod open_thread;
 mod panel_state;
 mod panels;
 mod panels_load_errors;
