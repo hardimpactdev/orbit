@@ -1,4 +1,4 @@
-//! Carries a T3 server's sessions, pairing links, peer links and scheduled tasks over to this
+//! Carries a T3 server's sessions, pairing links and scheduled tasks over to this
 //! server's own files, once, at the first start in a T3 state folder. The threads and projects
 //! go to the engine (`conn_engine::import_t3_state`); these live outside it.
 //!
@@ -17,9 +17,8 @@
 //!   unexpired one-time codes, kept by their hash, peer-link codes included. Not carried:
 //!   codes bound to an MCP sign-in in progress, codes waiting for T3 Connect approval or bound
 //!   to a device key.
-//! - **Peer links** (`peer_environment_links`, `PeerLinks`): every row, in T3's order. Their
-//!   tokens stay in the secret store under the same names. A link T3 would show as expired
-//!   (made before link fencing, `fenced = 0`) gets its `linkedAt` as expiry, as T3 shows it.
+//! - **Not carried: peer links** (`peer_environment_links`). Orbit grants the access between
+//!   environments, so this server keeps no peer links.
 //! - **Scheduled tasks** (`scheduled_tasks`, `ScheduledTaskService.decodeRow`): every task
 //!   with its schedule, state, counters and webhook credentials. Not carried: webhook replay
 //!   keys and deliveries waiting for dispatch, and webhook coalescing (this server has none);
@@ -32,12 +31,10 @@ use rusqlite::{Connection, Row};
 use serde_json::{Value, json};
 
 use crate::auth::{ClientInfo, T3PairingLink, T3Session};
-use crate::peers::T3PeerLink;
 
 const T3_STATE_FILE: &str = "statev2.sqlite";
 const ENGINE_FILE: &str = "engine.sqlite";
 const AUTH_FILE: &str = "auth.json";
-const PEERS_FILE: &str = "peer-links.json";
 const TASKS_FILE: &str = "scheduled-tasks.json";
 /// The files a carry-over wrote, until the thread import of the same start is in place.
 const PENDING_FILE: &str = "t3-carry.pending";
@@ -48,7 +45,6 @@ pub struct CarryReport {
     pub sessions: Option<usize>,
     pub sessions_skipped: usize,
     pub pairing_links: Option<usize>,
-    pub peer_links: Option<usize>,
     pub scheduled_tasks: Option<usize>,
 }
 
@@ -57,11 +53,10 @@ impl CarryReport {
         let count = |n: Option<usize>| n.map_or_else(|| "kept".to_owned(), |n| n.to_string());
         format!(
             "carried over from the T3 server: sessions {} ({} not carried: cookie or DPoP), \
-             pairing links {}, peer links {}, scheduled tasks {}",
+             pairing links {}, scheduled tasks {}",
             count(self.sessions),
             self.sessions_skipped,
             count(self.pairing_links),
-            count(self.peer_links),
             count(self.scheduled_tasks),
         )
     }
@@ -82,7 +77,7 @@ pub fn carry_t3_state(state_dir: &Path) -> Result<Option<CarryReport>, String> {
     let marker = state_dir.join(PENDING_FILE);
     let pending = std::fs::read_to_string(&marker).unwrap_or_default();
     let is_pending = |name: &str| pending.lines().any(|line| line == name);
-    let mut carry: Vec<&str> = [AUTH_FILE, PEERS_FILE, TASKS_FILE]
+    let mut carry: Vec<&str> = [AUTH_FILE, TASKS_FILE]
         .into_iter()
         .filter(|name| !state_dir.join(name).exists() || is_pending(name))
         .collect();
@@ -112,12 +107,6 @@ pub fn carry_t3_state(state_dir: &Path) -> Result<Option<CarryReport>, String> {
             carry.retain(|name| *name != AUTH_FILE);
             save_marker(&carry)?;
         }
-    }
-    if carry.contains(&PEERS_FILE) && has_table(&conn, "peer_environment_links")? {
-        let links = read_peer_links(&conn)?;
-        report.peer_links = Some(links.len());
-        crate::peers::write_t3_import(state_dir, links)
-            .map_err(|e| format!("t3 carry: cannot write {PEERS_FILE}: {e}"))?;
     }
     if carry.contains(&TASKS_FILE) && has_table(&conn, "scheduled_tasks")? {
         let tasks = read_scheduled_tasks(&conn)?;
@@ -315,53 +304,6 @@ fn query_pairing_links(
                 .and_then(ms)
                 .unwrap_or(0),
             expires_at_ms,
-        });
-    }
-    Ok(links)
-}
-
-fn read_peer_links(conn: &Connection) -> Result<Vec<T3PeerLink>, String> {
-    let cols = columns(conn, "peer_environment_links")?;
-    let sql = format!(
-        "SELECT environment_id, secret_name, label, urls_json, access, linked_at, expires_at,
-                last_reached_at, last_error, {fenced}
-         FROM t3.peer_environment_links ORDER BY label, environment_id",
-        fenced = column_or(&cols, "fenced", "0"),
-    );
-    let mut stmt = conn.prepare(&sql).map_err(err)?;
-    let mut rows = stmt.query([]).map_err(err)?;
-    let mut links = Vec::new();
-    while let Some(row) = rows.next().map_err(err)? {
-        let linked_at_ms = row
-            .get::<_, String>(5)
-            .ok()
-            .as_deref()
-            .and_then(ms)
-            .unwrap_or(0);
-        let fenced = row.get::<_, i64>(9).map_err(err)? == 1;
-        let expires_at_ms = if fenced {
-            row.get::<_, String>(6)
-                .ok()
-                .as_deref()
-                .and_then(ms)
-                .unwrap_or(linked_at_ms)
-        } else {
-            linked_at_ms
-        };
-        links.push(T3PeerLink {
-            environment_id: row.get(0).map_err(err)?,
-            secret_name: row.get(1).map_err(err)?,
-            label: row.get(2).map_err(err)?,
-            urls: serde_json::from_str(&row.get::<_, String>(3).map_err(err)?).unwrap_or_default(),
-            access: row.get(4).map_err(err)?,
-            linked_at_ms,
-            expires_at_ms,
-            last_reached_at_ms: row
-                .get::<_, Option<String>>(7)
-                .map_err(err)?
-                .as_deref()
-                .and_then(ms),
-            last_error: row.get(8).map_err(err)?,
         });
     }
     Ok(links)
@@ -673,7 +615,6 @@ mod tests {
             Some(2),
             "the open code and the peer-link code"
         );
-        assert_eq!(report.peer_links, Some(2));
         assert_eq!(report.scheduled_tasks, Some(1));
 
         let auth: Value =
@@ -682,16 +623,8 @@ mod tests {
         assert_eq!(auth["sessions"][0]["t3Signed"], true);
         assert_eq!(auth["sessions"][0]["client"]["label"], "phone");
 
-        let peers: Value =
-            serde_json::from_slice(&std::fs::read(dir.join(PEERS_FILE)).unwrap()).unwrap();
-        let links = peers["links"].as_array().unwrap();
-        assert_eq!(links[0]["label"], "aged", "T3's order: label, then id");
-        assert_eq!(
-            links[0]["expiresAtMs"], links[0]["linkedAtMs"],
-            "an unfenced link shows as expired, as T3 shows it"
-        );
-        assert_eq!(links[1]["secretName"], "peer-link-b");
-        assert_eq!(links[1]["urls"][0], "http://10.44.0.7:3773");
+        // T3's peer links are not carried: Orbit grants the access.
+        assert!(!dir.join("peer-links.json").exists());
 
         let tasks: Value =
             serde_json::from_slice(&std::fs::read(dir.join(TASKS_FILE)).unwrap()).unwrap();
@@ -704,16 +637,13 @@ mod tests {
         // While the thread import has not finished, the carried files are read again (the
         // T3 server may have revoked a session since).
         let again = carry_t3_state(&dir).unwrap().unwrap();
-        assert_eq!(
-            (again.sessions, again.peer_links, again.scheduled_tasks),
-            (Some(1), Some(2), Some(1))
-        );
+        assert_eq!((again.sessions, again.scheduled_tasks), (Some(1), Some(1)));
 
         // Files this server wrote itself are never replaced.
         std::fs::remove_file(dir.join(PENDING_FILE)).unwrap();
         std::fs::remove_file(dir.join(TASKS_FILE)).unwrap();
         let again = carry_t3_state(&dir).unwrap().unwrap();
-        assert_eq!((again.sessions, again.peer_links), (None, None));
+        assert_eq!(again.sessions, None);
         assert_eq!(again.scheduled_tasks, Some(1));
         assert_eq!(
             std::fs::read_to_string(dir.join(PENDING_FILE)).unwrap(),

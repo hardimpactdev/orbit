@@ -250,8 +250,8 @@ pub async fn serve_with_instances(
         })
         .collect();
     let restart = crate::restart::Restart::detect(desktop.is_some()).await;
-    // A state folder the T3 server used: its sessions, pairing links, peer links and
-    // scheduled tasks, once, before the stores that read them open (`t3_carry.rs`).
+    // A state folder the T3 server used: its sessions, pairing links and scheduled tasks,
+    // once, before the stores that read them open (`t3_carry.rs`).
     let carry_dir = state_dir.clone();
     match tokio::task::spawn_blocking(move || crate::t3_carry::carry_t3_state(&carry_dir)).await {
         Ok(Ok(Some(report))) => eprintln!("conn-server: {}", report.summary()),
@@ -498,7 +498,7 @@ pub async fn serve_with_instances(
         oauth: Some(Arc::new(crate::oauth::McpOAuth::new(
             &state_dir.join("secrets"),
         ))),
-        // An inert copy holds the original's peer links: it must not use them.
+        // An inert copy must not reach other environments as the original.
         peers: (!inert).then(|| {
             crate::peers::PeerLinks::with_orbit(environment.clone(), engine.clone(), orbit)
         }),
