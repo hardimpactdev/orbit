@@ -851,7 +851,7 @@ fn node_add_across_a_restart(
         Ok(match kind {
             action::ROLE_ADD => json!({"role": params["role"]}),
             action::VPN_CONVERGE => json!({
-                "wireguard": {"public_key": HUB_KEY}, "dns": {"digest": "a".repeat(64)}
+                "wireguard": {"public_key": HUB_KEY}, "dns": {"digest": orbit_gateway_core::vpn_zone::expected_digest(kind, params).unwrap_or_default()}
             }),
             action::NODE_WIREGUARD_CONVERGE => json!({"public_key": PEER_KEY}),
             _ => json!({}),

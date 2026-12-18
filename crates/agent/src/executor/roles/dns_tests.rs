@@ -727,3 +727,58 @@ fn retirement_with_the_real_server_frees_the_port_and_deletes_the_zone() {
     assert!(fs::metadata(format!("{dir}/vpn/dns.json")).is_err());
     std::net::TcpListener::bind(("127.0.0.1", port)).expect("port 53 stand-in is free");
 }
+
+#[test]
+fn a_cold_dns_only_install_defers_then_serves_the_first_zone_and_hands_it_over() {
+    // A node that holds `dns` and not `vpn`, with no zone yet: the pinned install is deferred (never verified), the
+    // first `dns.converge` is served by the fallback, and the next install moves port 53 to the service.
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = state();
+    let dir = dir.path().to_string_lossy().into_owned();
+    let port = free_port();
+    let dns = start_in_process(runtime.handle().clone(), &dir, port, || false);
+    assert!(
+        !dns.is_listening(),
+        "nothing to serve before the first zone"
+    );
+    let mut service = StandIn {
+        runtime: runtime.handle().clone(),
+        state: dir.clone(),
+        port,
+        server: None,
+        answer: true,
+        reloads: true,
+    };
+    assert_eq!(
+        handover(&mut service, &dns, Some(&pin())),
+        Ok(Outcome::NoZone)
+    );
+    assert!(!service.serving(), "a deferred install starts nothing");
+
+    let zone = published("127.0.0.1");
+    let out = publish(&mut service, &dns, zone.clone()).unwrap();
+    assert_eq!(out["served_by"], "agent");
+    orbit_agent_vpn::dns::probe(
+        SocketAddr::new(zone.listen, port),
+        &zone.zone,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+
+    assert_eq!(
+        handover(&mut service, &dns, Some(&pin())),
+        Ok(Outcome::HandedOver)
+    );
+    let mut next = zone.clone();
+    next.zone
+        .records
+        .insert("gateway.orbit".into(), "10.6.0.30".parse().unwrap());
+    let out = publish(&mut service, &dns, next.clone()).unwrap();
+    assert_eq!(out["served_by"], "orbit-dns");
+    orbit_agent_vpn::dns::probe(
+        SocketAddr::new(next.listen, port),
+        &next.zone,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+}
