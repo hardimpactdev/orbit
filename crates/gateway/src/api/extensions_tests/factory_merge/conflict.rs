@@ -156,11 +156,12 @@ async fn resolve_conflicts_wakes_a_sleeping_task_instance_then_fetches_the_base_
             StatusCode::OK
         );
         {
-            // GitHub found the conflict against a base the target has since moved past: the round still starts, and
-            // resolves against the live tip.
+            // GitHub found the conflict against a recorded base the target has since moved past: the round still
+            // starts, pinned to the live tip `BASE`.
             let mut github = github.lock().unwrap();
-            github.pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
-            github.tip = Some(WRONG_CHECK);
+            let pull = github.pulls.get_mut(&61).unwrap();
+            pull["mergeable"] = json!(false);
+            pull["base"]["sha"] = json!(WRONG_CHECK);
         }
         instances::set_power(instance, instances::power::ASLEEP, Utc::now())
             .await
@@ -209,7 +210,7 @@ async fn resolve_conflicts_wakes_a_sleeping_task_instance_then_fetches_the_base_
             ]
         );
         assert_eq!(operations("tasks.wake").await.len(), 1);
-        assert_eq!(fetches()[0]["base"], WRONG_CHECK);
+        assert_eq!(fetches()[0]["base"], BASE);
         assert_eq!(
             instances::get(instance).await.unwrap().unwrap().power,
             instances::power::AWAKE
