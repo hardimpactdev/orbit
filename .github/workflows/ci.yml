@@ -464,10 +464,10 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
           rustup show active-toolchain
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
-          shared-key: ci-clippy
+          shared-key: ci-clippy-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@0cccd59f03b32c54f0db097c518c320bfc8c73b3 # v2.71.1
         if: runner.environment == 'github-hosted'
@@ -663,10 +663,10 @@ jobs:
             echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
             echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
           fi
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
-          shared-key: ci-dev-${{ matrix.shard.cache_key }}
+          shared-key: ci-dev-${{ matrix.shard.cache_key }}-v2
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard.save_cache == true }}
       - name: Nextest and doctests
         # A plan with only the nightly updater lists no package (an empty list would mean all of them).
@@ -858,10 +858,10 @@ jobs:
             echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
             echo "RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
           fi
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
-          shared-key: ci-nats-${{ matrix.shard.id }}
+          shared-key: ci-nats-${{ matrix.shard.id }}-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install nats-server
         working-directory: ${{ runner.temp }}
@@ -938,11 +938,12 @@ jobs:
           actual="$(rustc --version)"
           echo "$actual"
           [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected} from rust-toolchain.toml, got: ${actual}"; exit 1; }
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: needs.plan.outputs.clean != 'true'
         with:
           # macOS 27 targets only: no cache from an older macOS or its SDK.
           prefix-key: v0-rust-macos27
+          shared-key: macos-agent-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo check --locked --package orbit-agent
       # Exercises macOS Developer ID signature verification, two-pass fixed-path migration, and rollback tests natively.
@@ -1317,7 +1318,7 @@ jobs:
           actual="$(rustc --version)"
           echo "$actual"
           [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected}, got: ${actual}"; exit 1; }
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
           shared-key: release-linux-binaries
@@ -1604,12 +1605,12 @@ jobs:
           actual="$(rustc --version)"
           echo "$actual"
           [[ "$actual" == "rustc ${expected} "* ]] || { echo "::error::Expected rustc ${expected} from rust-toolchain.toml, got: ${actual}"; exit 1; }
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         if: needs.plan.outputs.clean != 'true' && runner.environment == 'github-hosted'
         with:
           # macOS 27 targets only: no cache from an older macOS or its SDK.
           prefix-key: v0-rust-macos27
-          shared-key: release-orbit-agent-darwin
+          shared-key: release-orbit-agent-darwin-v2
           cache-workspace-crates: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build and verify the release asset
