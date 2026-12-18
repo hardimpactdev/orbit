@@ -707,6 +707,17 @@ pub(crate) async fn role_params(
             }
         }
     }
+    // The `dns` role owner moves port 53 to `orbit-dns.service` once it holds a verified build. Without one the
+    // payload carries no `dns`, and the node keeps the private DNS it serves, so a missing pin never fails converge.
+    if roles.iter().any(|r| r == "dns") && node.agent && node.platform == "linux" {
+        match crate::gateway_release::agent_assets::dns_pin(&node.name).await {
+            Ok(Some(pin)) => params["dns"] = json!(pin),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(node = %node.name, "dns converge carries no orbit-dns pin: {err}");
+            }
+        }
+    }
     Ok(params)
 }
 

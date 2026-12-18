@@ -334,7 +334,7 @@ async fn configured_service_ports_are_managed_and_block_denies(app: Application)
     node("gw", &["gateway"]).await;
     node("broker", &["nats"]).await;
     node("ingress", &["ingress"]).await;
-    node("vpn", &["vpn"]).await;
+    node("vpn", &["vpn", "dns"]).await;
     node("reverb", &["websocket"]).await;
     node("dev", &["app-dev"]).await;
     for (name, settings) in [

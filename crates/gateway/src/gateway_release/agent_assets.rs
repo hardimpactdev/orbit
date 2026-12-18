@@ -25,8 +25,9 @@ use orbit_gateway_core::{
         RetainedDarwinTechnician, SignError, error_code, hub_caller,
         lookup_retained_darwin_technician,
     },
-    release_assets::{AssetOrigin, DARWIN_ASSET_NOT_READY, Grant, VerifiedDarwinPin},
+    release_assets::{AssetBinary, AssetOrigin, DARWIN_ASSET_NOT_READY, Grant, VerifiedDarwinPin},
 };
+use orbit_proto::dns_binary::DnsBinaryPin;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_util::io::ReaderStream;
@@ -108,6 +109,88 @@ pub(crate) async fn ensure_bootstrap_agent(
         tarball_sha256: Some(tarball_sha256),
         release_url,
     }))
+}
+
+/// The `orbit-dns` build the `dns` role owner `node` should run: the newest green `orbit-dns` build on main (found on
+/// its own, since CI publishes it only when it changes), its published SHA-256, and a short-lived download URL only
+/// `node` can use. The Gateway fetches and verifies the binary from GitHub itself when the node downloads it, so the
+/// node never holds GitHub credentials. `None` when no release origin, GitHub App or build is there: the node keeps
+/// the DNS it serves.
+pub(crate) async fn dns_pin(node: &str) -> Result<Option<DnsBinaryPin>, String> {
+    let Some(origin) = AssetOrigin::configured() else {
+        return Ok(None);
+    };
+    let (Ok(state), Ok(service)) = (
+        laravel::container::resolve::<AppState>().await,
+        super::service().await,
+    ) else {
+        return Ok(None);
+    };
+    let Some(commit) = release_or_local(service.source.latest_green_dns(&state.github_api).await)?
+    else {
+        return Ok(None);
+    };
+    let Some(sha256) = release_or_local(
+        service
+            .source
+            .checksum(&state.github_api, Binary::Dns, &commit)
+            .await,
+    )?
+    else {
+        return Ok(None);
+    };
+    let url = origin
+        .sign_dns(&commit, &sha256, node)
+        .map_err(|error| format!("sign orbit-dns download: {error}"))?;
+    let pin = DnsBinaryPin {
+        commit,
+        sha256,
+        url,
+    };
+    pin.validate()?;
+    Ok(Some(pin))
+}
+
+/// Serves the verified `orbit-dns` binary to the `dns` role owner its grant names.
+async fn download_dns(
+    state: &AppState,
+    caller: &Caller,
+    commit: &str,
+    grant: &Grant,
+) -> ApiResult<Response> {
+    if grant.platform != Platform::LinuxX86_64
+        || grant.node.as_deref() != Some(caller.node.as_str())
+        || db::get_role(&caller.node, "dns").await?.is_none()
+    {
+        return Err(forbidden());
+    }
+    let service = super::service().await?;
+    let download = service
+        .source
+        .download(
+            &state.github_api,
+            Binary::Dns,
+            commit,
+            &std::env::temp_dir(),
+        )
+        .await
+        .map_err(|_| unavailable())?
+        .ok_or_else(missing)?;
+    if !constant_time_eq(download.sha256.as_bytes(), grant.sha256.as_bytes()) {
+        return Err(unavailable());
+    }
+    let file = download.file.into_file();
+    let size = file.metadata().map_err(|_| unavailable())?.len();
+    let file = tokio::fs::File::from_std(file);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (header::CACHE_CONTROL, "private, no-store".to_owned()),
+        ],
+        Body::from_stream(ReaderStream::new(file)),
+    )
+        .into_response())
 }
 
 fn release_or_local<T>(result: Result<Option<T>, GitHubError>) -> Result<Option<T>, String> {
@@ -520,6 +603,9 @@ pub(crate) async fn download(
     };
     if !grant.valid_for_caller(&commit, &caller.node) {
         return Err(forbidden());
+    }
+    if grant.binary == AssetBinary::Dns {
+        return download_dns(&state, caller, &commit, &grant).await;
     }
     let service = super::service().await?;
     match grant.platform {

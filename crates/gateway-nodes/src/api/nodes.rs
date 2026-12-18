@@ -239,6 +239,16 @@ fn check_requested_roles_conflict(roles: &[String]) -> ApiResult<()> {
     Ok(())
 }
 
+/// `dns` runs next to the `vpn` hub: a `node:add` that asks for either role enrolls both. The partner goes last, so
+/// the requested role is the one a singleton refusal names.
+fn co_locate_dns(roles: &mut Vec<String>) {
+    for (role, partner) in [("vpn", "dns"), ("dns", "vpn")] {
+        if roles.iter().any(|r| r == role) && !roles.iter().any(|r| r == partner) {
+            roles.push(partner.to_owned());
+        }
+    }
+}
+
 fn check_role_add_state(node: &str, role: &str, roles: &[db::Role]) -> ApiResult<()> {
     check_role_add_conflict(role, roles)?;
     match roles
@@ -452,6 +462,7 @@ async fn add(
     check_requested_roles_conflict(&body.roles)?;
     body.roles.sort();
     body.roles.dedup();
+    co_locate_dns(&mut body.roles);
 
     let now = Utc::now();
     let deadline = now + state.node_add_timeout;
@@ -1366,6 +1377,21 @@ mod tests {
     use laravel::Application;
     use orbit_gateway_test_support::{FP, assert_operations_hold_none_of, call, state};
     use serde_json::json;
+
+    #[test]
+    fn vpn_and_dns_are_enrolled_together() {
+        for (requested, enrolled) in [
+            (&["vpn"][..], &["vpn", "dns"][..]),
+            (&["dns"], &["dns", "vpn"]),
+            (&["app-dev", "vpn"], &["app-dev", "vpn", "dns"]),
+            (&["dns", "vpn"], &["dns", "vpn"]),
+            (&["app-dev"], &["app-dev"]),
+        ] {
+            let mut roles: Vec<String> = requested.iter().map(|&r| r.to_owned()).collect();
+            super::co_locate_dns(&mut roles);
+            assert_eq!(roles, enrolled, "{requested:?}");
+        }
+    }
 
     #[laravel::test(app = crate::app::testing)]
     async fn debug_action_refuses_kinds_with_own_endpoint_and_secrets(app: Application) {

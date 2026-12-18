@@ -16,18 +16,25 @@ const MAX_CHECKSUM: u64 = 512;
 
 pub use orbit_gateway_core::release_assets::Platform;
 
-/// A published build. Only Linux publishes a Gateway, so a Gateway has no platform.
+/// A published build. Only Linux publishes a Gateway or the private DNS server, so neither has a platform.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Binary {
     Gateway,
     Agent(Platform),
     Station(Platform),
+    /// The standalone private DNS server, `orbit-dns`, a bare Linux binary like the Gateway's.
+    Dns,
 }
 
 impl Binary {
     pub fn asset(self, sha: &str) -> String {
         match self {
             Self::Gateway => format!("orbit-gateway-{sha}-{}", Platform::LinuxX86_64.as_str()),
+            Self::Dns => format!(
+                "{}-{sha}-{}",
+                orbit_proto::dns_binary::BINARY,
+                Platform::LinuxX86_64.as_str()
+            ),
             Self::Agent(platform) => format!("orbit-agent-{sha}-{}.tar.gz", platform.as_str()),
             Self::Station(platform) => format!("orbit-station-{sha}-{}.tar.gz", platform.as_str()),
         }
@@ -340,6 +347,10 @@ mod tests {
         assert_eq!(
             Binary::Station(Platform::LinuxX86_64).asset(&sha),
             format!("orbit-station-{sha}-linux-x86_64.tar.gz")
+        );
+        assert_eq!(
+            Binary::Dns.asset(&sha),
+            format!("orbit-dns-{sha}-linux-x86_64")
         );
     }
 
