@@ -1,6 +1,7 @@
 //! Server events: the shell and thread streams, server config, and the chat view they feed.
 
 use conn_client::{ClientEvent, ConnectionStatus};
+use conn_state::thread_details::{ThreadFolder, ThreadRecord};
 use gpui_kit::{Context, Window};
 
 use super::{ConnApp, PanelOrigin, PanelReply, thread_stream_item_kind};
@@ -218,7 +219,15 @@ impl ConnApp {
         let terminal_thread = thread_id
             .clone()
             .or_else(|| self.draft.as_ref().map(|draft| draft.draft_id.clone()));
-        let terminal_target = self.terminal_target(terminal_thread.as_deref(), root.clone());
+        // The terminal follows the thread's folder binding. A bound thread's shell starts only in
+        // its folder and an invalid binding starts none: neither falls back to the worktree,
+        // project, draft or scratch root that `root` names. Files and the other panels keep
+        // `root` until Commander Files serve bound threads (2G-7).
+        let terminal_folder = selected
+            .and_then(|id| ThreadRecord::resolve(&self.shell, self.thread(id), id))
+            .map_or(ThreadFolder::Unbound, ThreadRecord::folder);
+        let terminal_target =
+            self.terminal_target(terminal_thread.as_deref(), terminal_folder, root.clone());
         let terminal_connection = self.context_connection();
         // Files reads a linked thread's files on its own machine, like its terminal, and never
         // falls back to this Mac's server. Other threads read over the primary connection. With

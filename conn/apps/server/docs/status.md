@@ -559,7 +559,7 @@ or `/`, and nothing recreates the folder.
 
 Station Files and HTTP definitions serve bound threads since 2G-7 Part 1 (see its section).
 Launching in an existing folder stays off until 2G-8. The Mac GPUI terminal target and the local
-PTY fallback fix are in 2G-6 Part 2.
+PTY fallback fix are in 2G-6 Part 2 (see the next section).
 
 Proof: `folder_binding_terminals_bind_to_thread_folder` (conn-server), and
 `folder_binding_panel_paths_bind_to_thread_folder` and
@@ -568,6 +568,46 @@ cwd or root, and refusal of a retargeted and a missing folder. The terminal test
 reopen and a reconnect. They replace the earlier refusal tests. `directory::tests` adds
 `bound_folder_checks_the_folder_on_disk`. `terminals_restore_a_missing_managed_worktree_once`
 stays green.
+
+## Mac terminals and thread details in a thread's folder (Phase 2G-6 Part 2, 2026-12-18)
+
+2G-6 Part 2 binds the Mac's terminal and the shared thread details to a bound thread's folder.
+
+- `conn-state` reads the binding from the thread record alone, for a listed and an open-only
+  thread: `ThreadRecord::folder` returns `ThreadFolder::Unbound`, `Bound(path)` or
+  `InvalidBinding`. It reads `folderPath` before any empty-string filtering, so `Some("")`
+  (also what a binding of another type decodes to) is invalid, not unbound. A relative or
+  non-canonical path, or a folder beside any stored `worktreePath`, is invalid too. It does no
+  filesystem I/O: the crate also runs on the iPhone.
+- `thread_cwd` returns the bound folder, else the worktree, else the project root, and `None`
+  for an invalid binding. Desktop's details card (copy path, Git status, Initialize Git), the
+  thread menu's Copy path and the iPhone sheet's folder rows (`conn-ffi` `thread_details`)
+  follow it, so none falls back to the worktree or project root. The FFI record is unchanged.
+  The card shows "Folder binding is not valid" for an invalid one, and offers no "Open in Files"
+  for a bound thread.
+- The Mac terminal target carries the binding (`TerminalTarget::folder`). A local bound thread
+  checks its folder on the background executor before each new PTY launch (first show,
+  Restart, and the first show after the panel remounts), with Station's `verify_folder` rules
+  (`conn-panel-terminal/src/folder.rs`). A missing, unreadable or retargeted folder (moved, or
+  a link swapped in for it or a folder above it) ends the session with the reason. An invalid
+  binding starts no shell. Nothing recreates the folder or falls back to the worktree, project
+  root, scratch, `$HOME` or `/`. A running shell is kept as it is when the thread is shown again
+  or a connection drops. A linked or remote thread sends its bound folder to its server as
+  `cwd` unchanged and never checks it on the Mac; environment, terminal identity and reattach
+  are as before.
+- Unbound threads, drafts, scratch threads and composer uploads behave as before. Files, the
+  web panels, relative links (2G-7 Part 2) and launching in an existing folder (2G-8) stay off
+  for bound threads.
+
+Proof: `conn-state` `thread_details::tests::folder_binding_is_read_from_the_record_alone` and
+`thread_cwd_follows_the_binding_for_listed_and_open_only_records`; `conn-ffi`
+`details::tests::the_folder_follows_the_threads_binding`; `conn-panel-terminal` `folder::tests`
+(real temporary directories: valid, missing, ancestor and own link, file, malformed, restored);
+`conn-app` `terminal_environment::` tests for a valid folder, a missing folder restored and
+removed again across Restart, an ancestor link refused on Restart and on a remounted panel and
+recovered, an invalid binding, a kept shell across a dropped connection, a remote bound
+thread's unchanged `cwd` across a reattach, and the app's target for unbound, bound, `Some("")`,
+conflicting and worktree threads, local and linked.
 
 ## Remote launch in an existing folder (Phase 2G-5, 2026-12-17)
 
@@ -838,9 +878,9 @@ the switch off, a folder beside `root` ignored). The passes are the root, worktr
 controls. The review-round-4 regressions fail in behavior on 8d440fc9 (with only the test pause
 point added): the pre-warmed session replacement, the overlapping launch, the child ownership
 check, and both retargeted subagent launches. `tools/check.sh` passes all steps, including
-`cargo deny` and instances-flow. Left: remote checks (2G-5), Mac terminals and Files (2G-6/7 Part 2) and activation (2G-8);
-2G-6 Part 1 (Station terminals and panel tools) and 2G-7 Part 1 (Station Files and definitions)
-are in their sections above. Checkpoints and
+`cargo deny` and instances-flow. Left: remote checks (2G-5), Mac Files (2G-7 Part 2) and activation (2G-8);
+2G-6 Parts 1 and 2 (Station and Mac terminals, panel tools, thread details) and 2G-7 Part 1
+(Station Files and definitions) are in their sections above. Checkpoints and
 cleanup are in the 2G-10 section below. Nothing proves the option on an installed server yet
 (2Z, 2Z-2).
 
@@ -876,8 +916,9 @@ definitions since 2G-7 Part 1 (see their sections). `thread.create` with
 `folderPath` is still refused for clients. 2G-3 adds the launch option behind a switch that is
 off (see the section above). Proof:
 `engine_tests::directory_binding` (fails on the base with the provider in the project root and
-the binding lost) and the `folder_binding_` tests in conn-server and conn-mcp. Left: Mac terminals
-and Files (2G-6/7 Part 2), checkpoints and cleanup (2G-10).
+the binding lost) and the `folder_binding_` tests in conn-server and conn-mcp. Mac terminals
+serve bound threads since 2G-6 Part 2. Left: Mac Files (2G-7 Part 2), checkpoints and cleanup
+(2G-10).
 
 ## Automatic settlement and idle compaction (2026-11-23)
 

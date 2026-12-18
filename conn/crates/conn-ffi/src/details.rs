@@ -386,4 +386,41 @@ mod tests {
             assert!(details.running.is_empty() && details.previous.is_empty());
         }
     }
+
+    /// The sheet's folder rows follow the thread's folder binding. An invalid binding shows no
+    /// folder at all, so the sheet never copies, checks or initializes Git in the worktree or
+    /// the project root instead. The record shape is unchanged.
+    #[test]
+    fn the_folder_follows_the_threads_binding() {
+        let shell = shell();
+        let details = |edit: &dyn Fn(&mut Value)| {
+            let timeline = open_thread("t", edit);
+            thread_details(&shell, Some(&timeline), &ModelCatalog::default(), "t", 0)
+        };
+
+        let bound = details(&|thread| thread["folderPath"] = json!("/Users/nick/notes"));
+        assert_eq!(bound.folder.as_deref(), Some("/Users/nick/notes"));
+        assert_eq!(bound.folder_label.as_deref(), Some("~/notes"));
+        assert_eq!(bound.project_title.as_deref(), Some("apps"));
+
+        let unbound = details(&|thread| thread["folderPath"] = Value::Null);
+        assert_eq!(unbound.folder.as_deref(), Some("/Users/nick/apps"));
+
+        let invalid: [&dyn Fn(&mut Value); 4] = [
+            &|thread| thread["folderPath"] = json!(""),
+            &|thread| thread["folderPath"] = json!(7),
+            &|thread| thread["folderPath"] = json!("notes/../x"),
+            &|thread| {
+                thread["folderPath"] = json!("/Users/nick/notes");
+                thread["worktreePath"] = json!("/Users/nick/apps/conn-fix");
+            },
+        ];
+        for edit in invalid {
+            let details = details(edit);
+            assert_eq!(details.folder, None);
+            assert_eq!(details.folder_label, None);
+            assert_eq!(details.thread_id, "t");
+            assert_eq!(details.project_title.as_deref(), Some("apps"));
+        }
+    }
 }

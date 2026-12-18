@@ -2,7 +2,10 @@
 //!
 //! The terminal belongs to the thread on screen. A thread on this Mac's own server gets the
 //! user's login shell in a local PTY, started lazily on first display in the thread's folder
-//! (fallback `$HOME`). A thread on a linked environment gets a shell on that machine instead:
+//! (fallback `$HOME` for an unbound thread). A thread bound to its own folder starts only in that
+//! folder, after [`folder::verify_bound_folder`] checks it off the UI thread before each launch;
+//! it never falls back to another directory. A thread on a linked environment gets a shell on
+//! that machine instead, and its folder is never checked against this Mac's filesystem:
 //! the panel attaches to the thread's `terminal.*` RPCs on that environment's connection and
 //! feeds the output into the same emulator. Sessions are kept per environment and thread.
 //! Repaints happen only on output (no continuous animation/blink loop), and a local PTY child is
@@ -48,11 +51,12 @@ use tokio::sync::{mpsc, watch};
 
 use self::palette::{KeyInput, TerminalKeyAction, TerminalPalette, dim_rgb8, encode_terminal_key};
 use self::target::{DEFAULT_TERMINAL_ID, attach_input, write_chunks};
-pub use self::target::{SessionKey, TerminalTarget};
+pub use self::target::{SessionKey, TerminalFolder, TerminalTarget};
 use conn_ui::color::{Rgb8, rgb8_to_hsla, to_hsla};
 use conn_ui::icons::superhero_icon;
 
 pub mod demo;
+pub mod folder;
 mod palette;
 pub mod settings;
 pub mod target;
@@ -177,6 +181,12 @@ struct TerminalSession {
     reconnecting: bool,
     /// A write may not have reached a remote shell; shown until the next keystroke.
     input_lost: bool,
+    /// A local shell waits for its bound folder's check before it starts.
+    checking_folder: bool,
+    /// The folder check of a local launch; dropping the session cancels it.
+    _launch_task: Option<Task<()>>,
+    /// Where a local shell started.
+    launched_in: Option<PathBuf>,
     _events_task: Task<()>,
 }
 
@@ -270,6 +280,9 @@ impl TerminalSession {
             remote: None,
             reconnecting: false,
             input_lost: false,
+            checking_folder: false,
+            _launch_task: None,
+            launched_in: None,
             _events_task: events_task,
         }
     }
@@ -583,6 +596,32 @@ impl TerminalPanel {
         self.session().is_some_and(|session| session.exited)
     }
 
+    /// Test helper: why the shown terminal ended, when it failed.
+    #[doc(hidden)]
+    pub fn failure_for_test(&self) -> Option<String> {
+        self.session().and_then(|session| session.failed.clone())
+    }
+
+    /// Test helper: where the shown local shell started, once it has.
+    #[doc(hidden)]
+    pub fn launched_in_for_test(&self) -> Option<PathBuf> {
+        self.session()
+            .and_then(|session| session.launched_in.clone())
+    }
+
+    /// Test helper: the shown local shell waits for its folder check.
+    #[doc(hidden)]
+    pub fn checking_folder_for_test(&self) -> bool {
+        self.session()
+            .is_some_and(|session| session.checking_folder)
+    }
+
+    /// Test helper: restarts the shown terminal, as its Restart button does.
+    #[doc(hidden)]
+    pub fn restart_for_test(&mut self, cx: &mut Context<'_, Self>) {
+        self.restart_session(cx);
+    }
+
     /// Test helper: the first screen row of the shown terminal, without trailing blanks.
     #[doc(hidden)]
     pub fn first_row_for_test(&self) -> String {
@@ -672,8 +711,19 @@ impl TerminalPanel {
             };
             self.start_remote_session(&key, connection, fresh, cx)
         } else {
-            let cwd = resolve_cwd(self.target.cwd.as_deref());
-            self.start_session(&key, cwd, cx)
+            match self.target.folder {
+                TerminalFolder::Unbound => {
+                    let cwd = resolve_cwd(self.target.cwd.as_deref());
+                    self.start_session(&key, cwd, cx)
+                }
+                TerminalFolder::Bound => {
+                    let path = self.target.cwd.clone().unwrap_or_default();
+                    self.start_bound_session(&key, path, cx)
+                }
+                TerminalFolder::Invalid => {
+                    self.failed_session(&key, folder::INVALID_BINDING.to_owned(), cx)
+                }
+            }
         };
         self.sessions.insert(key, session);
         self.mark_shown();
@@ -714,12 +764,63 @@ impl TerminalPanel {
     ) -> TerminalSession {
         let config = terminal_config(&settings::current(cx));
         let mut session = TerminalSession::empty(config, GridSize::default(), key.clone(), cx);
+        launch_local(&mut session, cwd);
+        session
+    }
 
-        if let Err(err) = spawn_pty(&mut session, cwd) {
-            session.exited = true;
-            session.failed = Some(err.to_string());
-        }
+    /// A local session that ended before any shell started, saying why.
+    fn failed_session(
+        &self,
+        key: &SessionKey,
+        why: String,
+        cx: &mut Context<'_, Self>,
+    ) -> TerminalSession {
+        let config = terminal_config(&settings::current(cx));
+        let mut session = TerminalSession::empty(config, GridSize::default(), key.clone(), cx);
+        session.exited = true;
+        session.failed = Some(why);
+        session
+    }
 
+    /// A local session for a thread bound to `path`. The folder is checked on the background
+    /// executor; the shell starts in it only when the check passes and the session is still the
+    /// one this launch made. A failed check ends the session with the reason and starts nothing
+    /// anywhere else. Restart (or a new session after the panel remounts) checks again.
+    fn start_bound_session(
+        &self,
+        key: &SessionKey,
+        path: String,
+        cx: &mut Context<'_, Self>,
+    ) -> TerminalSession {
+        let config = terminal_config(&settings::current(cx));
+        let mut session = TerminalSession::empty(config, GridSize::default(), key.clone(), cx);
+        session.checking_folder = true;
+        let check = cx
+            .background_executor()
+            .spawn(async move { folder::verify_bound_folder(&path) });
+        let key = key.clone();
+        session._launch_task = Some(cx.spawn(async move |this, cx| {
+            let checked = check.await;
+            let _ = this.update(cx, |panel, cx| {
+                let Some(session) = panel.sessions.get_mut(&key) else {
+                    return;
+                };
+                if !session.checking_folder {
+                    return;
+                }
+                session.checking_folder = false;
+                match checked {
+                    Ok(cwd) => launch_local(session, cwd),
+                    Err(why) => {
+                        session.exited = true;
+                        session.failed = Some(why);
+                    }
+                }
+                if key == panel.target.key {
+                    cx.notify();
+                }
+            });
+        }));
         session
     }
 
@@ -819,7 +920,7 @@ impl TerminalPanel {
         let Some(session) = self.session_mut() else {
             return;
         };
-        if session.exited || session.reconnecting {
+        if session.exited || session.reconnecting || session.checking_folder {
             return;
         }
         session.input_lost = false;
@@ -1187,7 +1288,9 @@ impl Render for TerminalPanel {
             self.session().and_then(|s| {
                 if !s.exited {
                     // Quiet notes for a shell that is still there. Reconnecting never restarts it.
-                    return if s.reconnecting {
+                    return if s.checking_folder {
+                        Some("Checking this thread's folder…".to_owned())
+                    } else if s.reconnecting {
                         Some(match &machine {
                             Some(name) => format!(
                                 "Reconnecting to {name}… Typing is paused until the terminal is back."
@@ -1339,6 +1442,17 @@ fn resolve_cwd(workspace_root: Option<&str>) -> PathBuf {
         return PathBuf::from(home);
     }
     PathBuf::from("/")
+}
+
+/// Starts the local shell of `session` in `cwd`, or ends the session with the reason.
+fn launch_local(session: &mut TerminalSession, cwd: PathBuf) {
+    match spawn_pty(session, cwd.clone()) {
+        Ok(()) => session.launched_in = Some(cwd),
+        Err(err) => {
+            session.exited = true;
+            session.failed = Some(err.to_string());
+        }
+    }
 }
 
 fn spawn_pty(session: &mut TerminalSession, cwd: PathBuf) -> std::io::Result<()> {

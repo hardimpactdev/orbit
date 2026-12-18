@@ -214,6 +214,8 @@ impl ConnApp {
             }
             ThreadMenuAction::Copy => {}
             ThreadMenuAction::CopyPath => {
+                // The bound folder, else the worktree or project root. An invalid folder binding
+                // copies nothing rather than a path the thread does not work in.
                 if let Some(path) = thread_cwd(&self.shell, &thread) {
                     self.copy_to_clipboard(path, cx);
                 }

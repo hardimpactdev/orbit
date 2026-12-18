@@ -26,7 +26,9 @@ use conn_state::environments::{LinkedShellSnapshot, LinkedShells, Origins};
 use gpui_kit::Context;
 
 use super::ConnApp;
-use crate::panels::terminal_target::{SessionKey, TerminalTarget, is_local_server_url};
+use crate::panels::terminal_target::{
+    SessionKey, TerminalFolder, TerminalTarget, is_local_server_url,
+};
 
 /// How often a linked shell is written at most: the file is megabytes.
 pub(super) const SHELL_SAVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -1168,11 +1170,22 @@ impl ConnApp {
     /// Where the terminal of what is open runs. A thread on a linked environment (or on a primary
     /// server that is not on this Mac) gets its shell on that server, in the thread's folder
     /// there; any other thread keeps the local shell, still in the thread's folder.
+    ///
+    /// `folder` is the thread's binding as its record says. A bound folder travels as `cwd` with
+    /// [`TerminalFolder::Bound`]: the local shell checks it on this Mac before each launch, and a
+    /// remote shell sends it to its server unchanged, never checked here.
     pub(crate) fn terminal_target(
         &self,
         thread_id: Option<&str>,
-        cwd: Option<String>,
+        folder: conn_state::thread_details::ThreadFolder<'_>,
+        unbound_cwd: Option<String>,
     ) -> TerminalTarget {
+        use conn_state::thread_details::ThreadFolder;
+        let (cwd, folder) = match folder {
+            ThreadFolder::Unbound => (unbound_cwd, TerminalFolder::Unbound),
+            ThreadFolder::Bound(path) => (Some(path.to_owned()), TerminalFolder::Bound),
+            ThreadFolder::InvalidBinding => (None, TerminalFolder::Invalid),
+        };
         let environment = self.context_environment();
         let remote = environment.is_some() || !is_local_server_url(self.server_url.as_deref());
         let label = match environment.as_deref() {
@@ -1190,6 +1203,7 @@ impl ConnApp {
                 thread: thread_id.map(str::to_owned),
             },
             cwd,
+            folder,
             label,
             remote,
         }
