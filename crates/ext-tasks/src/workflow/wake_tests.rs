@@ -108,6 +108,8 @@ pub(super) struct Fake {
     pub(super) receipt_reads: Mutex<Vec<String>>,
     /// How the node refuses receipt reads, while set.
     pub(super) receipt_refusal: Mutex<Option<Refusal>>,
+    /// While set, the next receipt read answers only once it is notified, as a slow node does.
+    receipt_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 /// A task lock the Fake counts while it is held; it does not exclude anyone.
@@ -540,13 +542,18 @@ impl Host for Fake {
             }
             let handoff = call.handoff.to_string();
             self.receipt_reads.lock().unwrap().push(handoff.clone());
-            Ok(self
+            let file = self
                 .receipts
                 .lock()
                 .unwrap()
                 .get(&handoff)
                 .cloned()
-                .unwrap_or(ReceiptFile::Missing))
+                .unwrap_or(ReceiptFile::Missing);
+            let gate = self.receipt_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            Ok(file)
         })
     }
 
@@ -4229,4 +4236,84 @@ async fn the_watchdog_leaves_a_live_run_and_its_receipt_alone(_app: Application)
     );
     assert_still_waiting(task, &fake).await;
     assert_eq!(*fake.receipt_reads.lock().unwrap(), Vec::<String>::new());
+}
+
+/// Runs the watchdog while its receipt read waits, applies `meanwhile` once the read was made, then lets it answer.
+async fn reconcile_during_receipt_read(
+    task: i64,
+    fake: &Arc<Fake>,
+    meanwhile: impl AsyncFnOnce(),
+) -> bool {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.receipt_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let host = fake.host();
+    let watchdog =
+        laravel::task::spawn(async move { reconcile_active_turn(&host, task, Utc::now()).await });
+    while fake.receipt_reads.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    meanwhile().await;
+    gate.notify_one();
+    watchdog.await.unwrap().unwrap()
+}
+
+/// The turn the watchdog read moves on to a newer ended run on the same thread while its receipt read is in flight:
+/// the missed settle decides nothing, and the newer turn stays as it is.
+#[laravel::test(app = app)]
+async fn the_watchdog_drops_a_missed_settle_when_the_turn_moved_on_during_its_read(
+    _app: Application,
+) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, _) = missed_settle(
+        activity(1, 30, stamp, None, Some(false)),
+        Some(valid_delivery()),
+    )
+    .await;
+    let decided = reconcile_during_receipt_read(task, &fake, async || {
+        let mut workflow = store::workflow(task).await.unwrap().unwrap();
+        if let Step::Agent(active) = &mut workflow.step
+            && let Turn::Accepted { run_id, .. } = &mut active.turn
+        {
+            *run_id = "run-2".into();
+        }
+        store::save(task, &workflow).await.unwrap();
+    })
+    .await;
+    assert!(!decided);
+    assert_still_waiting(task, &fake).await;
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    assert!(
+        matches!(&workflow.step, Step::Agent(ActiveAgent { turn: Turn::Accepted { run_id, .. }, .. }) if run_id == "run-2")
+    );
+    assert!(fake.check_calls.lock().unwrap().is_empty());
+}
+
+/// Unsettled work decides on the receipt the watchdog already found valid: a node that cannot answer again, or a file
+/// that changed since, neither nudges nor flags the turn.
+#[laravel::test(app = app)]
+async fn the_watchdog_delivers_the_receipt_it_validated_without_reading_it_again(
+    _app: Application,
+) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, handoff) = missed_settle(
+        activity(1, 30, stamp, None, Some(false)),
+        Some(valid_delivery()),
+    )
+    .await;
+    let decided = reconcile_during_receipt_read(task, &fake, async || {
+        fake.receipts
+            .lock()
+            .unwrap()
+            .insert(handoff.clone(), ReceiptFile::Present("{broken".into()));
+        *fake.receipt_refusal.lock().unwrap() = Some(Refusal::new(
+            502,
+            "conn.receipt_failed",
+            "node tasks-dev did not answer within 10s",
+        ));
+    })
+    .await;
+    assert!(decided);
+    *fake.receipt_refusal.lock().unwrap() = None;
+    assert_delivered(task, &fake).await;
+    assert_eq!(*fake.receipt_reads.lock().unwrap(), [handoff]);
 }
