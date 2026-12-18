@@ -24,6 +24,7 @@ pub mod cluster;
 pub mod conn;
 pub mod dependencies;
 mod development_mail;
+pub mod dns_binary;
 pub mod docker;
 pub use development_mail::DevelopmentMail;
 pub mod firewall;
@@ -175,6 +176,7 @@ pub const ROLES: &[&str] = &[
     "database",
     "websocket",
     "vpn",
+    "dns",
     "ingress",
     "nats",
 ];
@@ -207,8 +209,9 @@ pub fn roles_conflict(first: &str, second: &str) -> bool {
 
 /// Roles that at most one node in the fleet may hold, ported from the PHP Orbit's `RoleRegistry`
 /// (`singleton: true`). `ingress` is per-Cluster in the PHP Orbit rather than fleet-wide; Orbit has no
-/// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker.
-pub const SINGLETON_ROLES: &[&str] = &["gateway", "vpn", "websocket", "nats"];
+/// Clusters yet. `nats` owns the fleet's one NATS/JetStream broker. `dns` owns the fleet's one private DNS
+/// server (`orbit-dns`), which sits next to the `vpn` hub.
+pub const SINGLETON_ROLES: &[&str] = &["gateway", "vpn", "dns", "websocket", "nats"];
 
 /// Whether `role` is a fleet-wide singleton role.
 #[must_use]
@@ -218,8 +221,9 @@ pub fn is_singleton_role(role: &str) -> bool {
 
 /// Roles protected from generic add/remove/relocate after enrollment, ported from Orbit's
 /// `RoleRegistry` (`mutable: false`). `vpn` and `nats` are assigned during `node:add` enrollment; only the
-/// dedicated broker adoption and relocation flow may move `nats`.
-pub const IMMUTABLE_ROLES: &[&str] = &["vpn", "nats"];
+/// dedicated broker adoption and relocation flow may move `nats`. `dns` comes with `vpn` at enrollment and
+/// stays on the `vpn` owner.
+pub const IMMUTABLE_ROLES: &[&str] = &["vpn", "dns", "nats"];
 
 /// Whether `role` is a known role that may be added or removed after enrollment via generic role
 /// endpoints.
@@ -634,6 +638,30 @@ pub mod action {
     /// Params [`super::hub_switch::HubRetirement`]. On the fenced former hub: deletes the hub interface, file,
     /// forwarding and boot unit, verified gone, and leaves the private DNS zone and its server as they are.
     pub const VPN_HUB_RETIRE: &str = "vpn.hub_retire";
+    /// Params [`super::hub_switch::BrokerPassiveInstall`]. On a broker handoff's destination: installs the pinned
+    /// `nats-server`, its unit and its validated config with the source's `server_name`, and leaves
+    /// `nats-server.service` stopped until the populated store is imported and verified.
+    pub const BROKER_PASSIVE_INSTALL: &str = "broker.passive_install";
+    /// Params [`super::hub_switch::BrokerHandoffStage`]. Persists one side of a broker handoff while the old broker
+    /// still runs. The source starts its WireGuard HTTPS listener and answers `{"certificate_sha256"}`; the destination
+    /// starts pulling, and imports and activates on its own once the source has exported.
+    pub const BROKER_HANDOFF_STAGE: &str = "broker.handoff_stage";
+    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the source: masks `nats-server.service`, stops it and waits
+    /// until its process has exited, then exports the stopped store for the staged pull. The answer may never arrive:
+    /// the broker that would carry it is gone.
+    pub const BROKER_SOURCE_FENCE: &str = "broker.source_fence";
+    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the fenced source: exports the stopped store again, or
+    /// answers the existing manifest.
+    pub const BROKER_EXPORT: &str = "broker.export";
+    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the destination: one staged pull over WireGuard HTTPS and
+    /// the verified import of the store; the broker stays stopped.
+    pub const BROKER_PULL_IMPORT: &str = "broker.pull_import";
+    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the destination: starts the imported broker and records that
+    /// it accepts writes, after which no rollback restarts the fenced source.
+    pub const BROKER_ACTIVATE: &str = "broker.activate";
+    /// Params [`super::hub_switch::BrokerHandoffStep`]. On the fenced source: stops serving, removes the staged archive
+    /// and its TLS identity, and keeps the broker masked for good.
+    pub const BROKER_RETIRE: &str = "broker.retire";
     /// Params `{"pool"?, "size"}` ([`super::storage::PoolExpandRequest`]). Expands an Incus-managed
     /// file-backed Btrfs storage pool online and returns [`super::storage::PoolExpandResult`].
     pub const NODE_POOL_EXPAND: &str = "node.pool_expand";
@@ -779,6 +807,13 @@ pub mod action {
         HUB_SWITCH_ROLLBACK,
         VPN_HUB_FENCE,
         VPN_HUB_RETIRE,
+        BROKER_PASSIVE_INSTALL,
+        BROKER_HANDOFF_STAGE,
+        BROKER_SOURCE_FENCE,
+        BROKER_EXPORT,
+        BROKER_PULL_IMPORT,
+        BROKER_ACTIVATE,
+        BROKER_RETIRE,
         NODE_POOL_EXPAND,
         INCUS_PEER_CLIENT_IDENTITY,
         INCUS_PEER_TRUST_ENSURE,
@@ -1567,6 +1602,7 @@ mod tests {
     fn roles() {
         assert!(is_role("app-dev"));
         assert!(is_role("vpn"));
+        assert!(is_role("dns"));
         assert!(is_role("nats"));
         assert!(!is_role("relay"));
     }
@@ -1601,6 +1637,8 @@ mod tests {
             ("gateway", "vpn"),
             ("gateway", "websocket"),
             ("ingress", "vpn"),
+            ("dns", "vpn"),
+            ("dns", "gateway"),
         ] {
             assert!(!roles_conflict(a, b), "unexpected conflict for ({a}, {b})");
             assert!(!roles_conflict(b, a), "unexpected conflict for ({b}, {a})");
@@ -1613,7 +1651,7 @@ mod tests {
             assert!(is_role(role), "unknown role {role} in SINGLETON_ROLES");
             assert!(is_singleton_role(role));
         }
-        for role in ["gateway", "vpn", "websocket", "nats"] {
+        for role in ["gateway", "vpn", "dns", "websocket", "nats"] {
             assert!(is_singleton_role(role), "{role} should be singleton");
         }
         for role in ["app-dev", "app-prod", "database", "ingress", "unknown"] {
@@ -1628,6 +1666,7 @@ mod tests {
             assert!(!is_mutable_role(role));
         }
         assert!(!is_mutable_role("vpn"));
+        assert!(!is_mutable_role("dns"));
         assert!(!is_mutable_role("nats"));
         assert!(!is_mutable_role("unknown"));
         for role in [

@@ -43,6 +43,11 @@ pub(crate) struct OrbitSyncState {
     pub(crate) sessions: OrbitSessionStore,
     pub(crate) active_server_id: Option<String>,
     pub(crate) connecting_server_id: Option<String>,
+    /// Whether the active primary Orbit connection may automatically fetch a fresh held session
+    /// once if the server rejects its bearer. True for cached or previously-connected bearers;
+    /// cleared while a freshly-paired bearer has not yet connected so a rejecting server cannot
+    /// trigger a hot-loop.
+    pub(crate) primary_can_repair_auth: bool,
     /// Counts the held-session reads `connect_orbit_target` starts; only the latest may connect.
     pub(crate) target_read_generation: u64,
     /// The latest of those reads while it runs; a replacing read or connection aborts it, which
@@ -98,6 +103,7 @@ impl Default for OrbitSyncState {
             sessions,
             active_server_id: None,
             connecting_server_id: None,
+            primary_can_repair_auth: true,
             target_read_generation: 0,
             target_read: None,
             waking_instance_id: None,
@@ -924,6 +930,13 @@ pub(crate) mod held_session_gateway {
             .unwrap_or_else(PoisonError::into_inner)
             .get(environment_id)
             .cloned()
+    }
+
+    pub(crate) fn has_script(environment_id: &str) -> bool {
+        SCRIPTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(environment_id)
     }
 }
 

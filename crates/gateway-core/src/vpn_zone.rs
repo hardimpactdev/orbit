@@ -36,6 +36,28 @@ pub struct ClusterAnswer {
     pub lan_members: Vec<String>,
 }
 
+/// One proved private name of a Cluster in `direct` mode and its owning member's client-facing addresses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct DirectName {
+    /// The Route's domain: an exact name, or `*.suffix` for a wildcard Route.
+    pub name: String,
+    /// The owner's WireGuard address.
+    pub address: Ipv4Addr,
+    /// The owner's LAN address, answered to the Cluster's LAN members.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan: Option<Ipv4Addr>,
+}
+
+/// A Cluster's names answered directly by their owning members. Only `cluster:mode:set` stores it, after every name
+/// passed its Fleet Root TLS and HTTP access probes on port 443 of each address here: ordinary VPN convergence never
+/// derives one from Routes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct DirectAnswer {
+    pub cluster_id: i64,
+    pub names: Vec<DirectName>,
+    pub lan_members: Vec<String>,
+}
+
 /// An imported answer: `record` or `suffix`, for everyone (`requester` empty) or one requester.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Imported {
@@ -64,6 +86,8 @@ pub struct Facts {
     /// Served Routes (pending or active): domain and node.
     pub routes: Vec<(String, String)>,
     pub clusters: Vec<ClusterAnswer>,
+    /// Proved direct-HTTPS answers of Clusters in `direct` mode.
+    pub direct: Vec<DirectAnswer>,
     pub clustered_nodes: BTreeSet<String>,
     pub imported: Vec<Imported>,
     /// The serving host. Without one the zone has no [`GATEWAY_NAME`].
@@ -185,6 +209,50 @@ pub fn build(facts: &Facts) -> Zone {
         }
         routed_names.extend(names);
         routed_suffixes.extend(suffixes);
+    }
+    for d in &facts.direct {
+        // Each proved name answers its owner; no Router and no Cluster-wide suffix stands in for an unproved name.
+        let answers: Vec<_> = d
+            .names
+            .iter()
+            .map(|n| match n.name.strip_prefix("*.") {
+                Some(suffix) => (true, normalize(suffix), n),
+                None => (false, normalize(&n.name), n),
+            })
+            .collect();
+        let covered = |name: &str| {
+            answers.iter().any(|(wildcard, suffix, _)| {
+                *wildcard
+                    && (name == suffix
+                        || name
+                            .strip_suffix(suffix.as_str())
+                            .is_some_and(|prefix| prefix.ends_with('.')))
+            })
+        };
+        let claimed =
+            |name: &str| covered(name) || answers.iter().any(|(w, n, _)| !*w && n == name);
+        zone.records.retain(|name, _| !claimed(name));
+        zone.suffixes.retain(|name, _| !covered(name));
+        for overrides in zone.overrides.values_mut() {
+            overrides.retain(|name, _| !claimed(name));
+        }
+        for (wildcard, name, owner) in &answers {
+            if *wildcard {
+                zone.suffixes.insert(name.clone(), owner.address);
+                routed_suffixes.insert(name.clone());
+            } else {
+                zone.records.insert(name.clone(), owner.address);
+                routed_names.insert(name.clone());
+            }
+            if let Some(lan) = owner.lan {
+                for member in &d.lan_members {
+                    zone.overrides
+                        .entry(member.clone())
+                        .or_default()
+                        .insert(name.clone(), lan);
+                }
+            }
+        }
     }
     // A detached Node's explicit Route remains reachable under the Cluster's TLD.
     for (domain, node) in &facts.routes {
@@ -326,6 +394,7 @@ mod tests {
                 ("gone.alt".into(), "fresh".into()),
             ],
             clusters: vec![],
+            direct: vec![],
             clustered_nodes: BTreeSet::new(),
             imported: vec![],
             serving: Some(Serving {

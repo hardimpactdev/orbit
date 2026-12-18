@@ -1,0 +1,17 @@
+[package]
+name = "orbit-broker-inspect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The read-only host read of an installed nats-server: its unit, main process, config, listeners and store"
+
+[dependencies]
+orbit-proto = { path = "../proto" }
+orbit-redact = { path = "../redact" }
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

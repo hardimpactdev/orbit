@@ -590,8 +590,8 @@ pub async fn role_remove(
 /// The `node.remove` step a resumed `node.remove` skips once the agent has answered.
 const NODE_REMOVE_STEP: &str = "node.remove";
 
-/// Roles protected from node removal on checked-in nodes (`gateway`, `vpn`).
-const PROTECTED_NODE_ROLES: &[&str] = &["gateway", "vpn"];
+/// Roles protected from node removal on checked-in nodes (`gateway`, `vpn` and its `dns`).
+const PROTECTED_NODE_ROLES: &[&str] = &["gateway", "vpn", "dns"];
 
 fn role_remove_step(role: &str) -> String {
     format!("role.remove.{role}")

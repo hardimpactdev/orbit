@@ -1597,7 +1597,7 @@ async fn tasks_reconcile_interrupted_check_and_publication(app: Application) {
             Some(publish.id),
             None,
         ),
-        // A release only `task:complete` started is not replayed: it is flagged, and `task:wake` retries it.
+        // A release only `task:complete` started is not replayed: it is flagged, and `task:start` retries it.
         (
             "waiting_for_review",
             json!({"Approved": commit}),

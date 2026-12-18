@@ -762,7 +762,7 @@ impl ConnApp {
     }
 
     #[cfg(test)]
-    pub(super) fn flush_primary_engine_for_test(&self) {
+    pub(crate) fn flush_primary_engine_for_test(&self) {
         if let Some(slot) = self
             .server_url
             .as_deref()

@@ -129,8 +129,22 @@
         "tags": [
           "Gateway"
         ],
-        "description": "Serves a SHA-256 verified orbit-agent tarball to a registered WireGuard peer. Use the signed URL from the Tool order over HTTPS.",
+        "description": "Serves a SHA-256 verified orbit-agent tarball to a registered WireGuard peer. Use the signed URL from the Tool order over HTTPS. With binary=orbit-dns it serves the verified orbit-dns Linux binary to the one node holding the dns role that the grant names; node.converge hands that node the signed URL.",
         "parameters": [
+          {
+            "name": "binary",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "orbit-agent",
+                "orbit-dns"
+              ],
+              "default": "orbit-agent"
+            },
+            "description": "Build the grant was signed for. Agent URLs omit it; orbit-dns URLs carry it and name the node."
+          },
           {
             "name": "platform",
             "in": "query",
@@ -176,9 +190,15 @@
         ],
         "responses": {
           "200": {
-            "description": "The verified orbit-agent tarball.",
+            "description": "The verified orbit-agent tarball, or the verified orbit-dns binary.",
             "content": {
               "application/gzip": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "application/octet-stream": {
                 "schema": {
                   "type": "string",
                   "format": "binary"
@@ -2942,7 +2962,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`.",
+            "description": "Conflict codes include `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3012,7 +3032,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `node.removing`, `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `cluster.router_required`, `route.router_required`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`.",
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `node.removing`, `cluster.membership_conflict`, `cluster.lan_ip_conflict`, `cluster.router_required`, `route.router_required`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3101,7 +3121,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`.",
+            "description": "Conflict codes are `cluster.router_busy`, `node.busy`, `node.unreachable`, `operation.target_busy`, `cluster.membership_missing`, `cluster.router_detach_forbidden`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3179,7 +3199,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict codes include `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`.",
+            "description": "Conflict codes include `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. A Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -3276,6 +3296,109 @@
           },
           "409": {
             "description": "Conflict codes include `cluster.active_router_required` or `cluster.routes_require_router`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        }
+      }
+    },
+    "/api/v1/clusters/{cluster}/mode": {
+      "put": {
+        "operationId": "cluster-mode-set",
+        "summary": "Set the Cluster routing mode",
+        "tags": [
+          "Clusters"
+        ],
+        "description": "Switches an active Cluster between `router` mode, where its Router answers every private name, and `direct` mode, where each private name answers its owning member over direct HTTPS. The mode is always explicit: a missing, failed or cleared Router never selects `direct`. Selecting `direct` refuses a Cluster with a TLD (a catch-all no single member owns) and any member whose Technician does not report the direct-client capability. It then stages each owner's direct-client policy while the Router still serves, proves every name on port 443 of each published address with the Fleet Root CA and the policy's HTTP allow and deny decisions, publishes the proved per-name answers, waits the private DNS TTL, and withdraws the Router. Leaving `direct` names the Router explicitly: Orbit stages its proxies while members keep direct access, proves the Router and its upstreams, publishes the Router's answers, waits the private DNS TTL, and removes direct access. A failure before publication restores the prior DNS, policies and routing; cleanup after publication retries with the same request. While a Cluster is in `direct` mode, deactivation, membership, Router and private Route changes return `cluster.direct_mode_active`. Requires Gateway authority.",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/ClusterId"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "mode"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "router",
+                      "direct"
+                    ],
+                    "description": "The routing mode to select."
+                  },
+                  "router": {
+                    "type": "string",
+                    "description": "The Router Node. Required with `router`, refused with `direct`."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The routing mode is unchanged. Returns the Cluster with `meta.skipped` set to `cluster.mode_unchanged`. A Cluster without members changes its mode here.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/Cluster"
+                    },
+                    "meta": {
+                      "type": "object",
+                      "properties": {
+                        "skipped": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Accepted. Returns the `cluster.mode_set` Operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "description": "Conflict codes include `cluster.inactive`, `cluster.direct_tld_ambiguous`, `cluster.router_node_invalid`, `cluster.router_busy`, `cluster.router_transition_conflict`, `cluster.idempotency_conflict`, `operation.target_busy`, and `node.unreachable`. The Operation fails with `cluster.direct_capability_missing` when a member's Technician lacks the direct-client capability, `route.probe_failed` when a name fails its TLS or HTTP access probe, and `cluster.direct_owner_invalid` or `cluster.direct_owner_ambiguous` when a name has no single identifiable owner.",
             "content": {
               "application/json": {
                 "schema": {
@@ -6989,7 +7112,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`). Adding a private Route to a member of an active Cluster returns `route.router_required`. A Cluster Router change in progress returns `cluster.router_busy`.",
+            "description": "Conflict (`route.target_inactive`, `route.target_conflict` when the Instance serves no web pages or another Route holds it, `route.domain_conflict` when another Route serves the domain, a `failed` Route of another kind holds it, or it is a reserved platform hostname, `route.retry_conflict` when a `failed` Route for the domain has a different target, serving node, or publication, `route.executor_unavailable`, `operation.target_busy` when another Operation holds the target Instance or the `failed` Route created again, or `operation.idempotency_conflict`). Adding a private Route to a member of an active Cluster returns `route.router_required`. A Cluster Router change in progress returns `cluster.router_busy`. A member of an active Cluster in `direct` mode returns `cluster.direct_mode_active`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -19518,11 +19641,11 @@
     "/api/v1/instances/{instance}/transfer": {
       "post": {
         "operationId": "instance-transfer",
-        "summary": "Move a development Instance to another app-dev node",
+        "summary": "Move an Instance to another node",
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.transfer` Operation: export on the source, import on the destination, wait until it serves, move the Routes, then delete the source container. A failure before the move finished restores the Instance on the source.",
+        "description": "Starts an `instance.transfer` Operation. A development Instance moves its container to another app-dev node. A production Instance moves its live release to another app-prod node: a single-node one with its Processes and Schedules, a split one (with a `worker_node`) only its web release, while its worker release, worker Processes and Schedules stay on `worker_node`. The source exports, the destination imports and serves, the Routes move, then the source is deleted. A failure before the move finished restores the Instance on the source.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -19544,7 +19667,7 @@
                 "properties": {
                   "node": {
                     "type": "string",
-                    "description": "The destination node's name: an online node with an active app-dev role, not the Instance's own."
+                    "description": "The destination node's name: an online node with an active app-dev role for a development Instance or an active app-prod role for a production Instance, not the Instance's own and, for a split production Instance, not its `worker_node`."
                   }
                 }
               }
@@ -19569,7 +19692,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), the destination is not opted in to host Linux task Instances for a restricted task copy (`instance.no_eligible_task_node`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), an attached database server is transferring (`database.server_busy`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`), a production Instance's source, destination or worker node has no active app-prod role (`instance.host_unavailable`) or a node is offline (`instance.node_inactive`), a node is being removed (`node.removing`), the destination hosts a production Instance of the same Project (`instance.production_exists`), the destination is a split production Instance's `worker_node` (`instance.transfer_split_unsupported`), the destination and the retained worker node have no LAN or WireGuard route to each other (`deployment.peer_unreachable`), the destination is not opted in to host Linux task Instances for a restricted task copy (`instance.no_eligible_task_node`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), an attached database server is transferring (`database.server_busy`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -27293,6 +27416,7 @@
           "database",
           "websocket",
           "vpn",
+          "dns",
           "ingress",
           "nats"
         ],
@@ -27322,6 +27446,7 @@
           "name",
           "tld",
           "state",
+          "mode",
           "router",
           "router_status",
           "retiring_router",
@@ -27351,6 +27476,14 @@
               "active"
             ]
           },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "router",
+              "direct"
+            ],
+            "description": "How clients reach the Cluster's private names. Only `cluster:mode:set` selects `direct`."
+          },
           "router": {
             "type": [
               "string",
@@ -27367,6 +27500,7 @@
               "staging",
               "activating",
               "deactivating",
+              "withdrawing",
               null
             ]
           },
@@ -32771,7 +32905,7 @@
         "properties": {
           "name": {
             "type": "string",
-            "description": "What keeps the port open: `ssh`, `wireguard`, `nats`, `wireguard-hub`, `private-dns`, `http`, `https`, or `database-server`."
+            "description": "What keeps the port open: `ssh`, `wireguard`, `nats`, `wireguard-hub` (`vpn`), `private-dns` (`dns`), `http`, `https`, or `database-server`."
           },
           "role": {
             "type": [

@@ -537,7 +537,7 @@ async fn create_phases(
                         .map_err(db_err)?
                         .ok_or("the default Instance was removed")?;
                     seed_source = Some(SeedSource::read(&d).await.map_err(db_err)?);
-                    let base_branch = linux_copy_base_branch(&p, &d, files);
+                    let base_branch = linux_copy_base_branch(&p, &d);
                     let mut source = json!({"instance_id": d.id});
                     if d.node != i.node {
                         source["replica"] = json!(
@@ -805,16 +805,14 @@ fn linux_base_branch(p: &Project) -> Option<&str> {
         .filter(|b| orbit_proto::is_valid_branch(b))
 }
 
-fn linux_copy_base_branch<'a>(
-    p: &'a Project,
-    d: &Instance,
-    files: Option<&[orbit_proto::instance::AgentHomeFile]>,
-) -> Option<&'a str> {
+/// The base branch a copy of default `d` sends. None, so a new branch starts at the seed's commit, when `d` deploys the
+/// Project's default branch automatically behind a merge check: a new task or feature branch never jumps past that
+/// check, even on a replica. The seed's commit passed it, and a nested fleet's seed already holds the proved runtime
+/// for it, while the branch's newer head may still wait for its published builds.
+fn linux_copy_base_branch<'a>(p: &'a Project, d: &Instance) -> Option<&'a str> {
     let mut base_branch = linux_base_branch(p);
     let gate = d.auto_deploy.merge_check.as_deref();
-    // A new task branch must not jump past the default's merge check, even on a replica.
-    if files.is_some()
-        && d.project_id == p.id
+    if d.project_id == p.id
         && d.is_default()
         && d.auto_deploy.enabled
         && gate.is_some_and(|s| !s.trim().is_empty())
@@ -1545,13 +1543,13 @@ mod tests {
         d
     }
 
+    /// Task and feature copies alike: a new branch starts at the seed, never past the default's merge check.
     #[test]
-    fn only_restricted_copies_of_the_gated_default_start_at_its_seed() {
+    fn copies_of_the_gated_default_start_at_its_seed() {
         let p = project(None, "monorepo");
         let d = gated_default(&"ab12".repeat(10));
-        let base = |d: &Instance| linux_copy_base_branch(&p, d, Some(&[]));
+        let base = |d: &Instance| linux_copy_base_branch(&p, d);
         assert_eq!(base(&d), None);
-        assert_eq!(linux_copy_base_branch(&p, &d, None), Some("main"));
 
         for gate in [None, Some(""), Some(" ")] {
             let mut other = d.clone();
@@ -1575,7 +1573,7 @@ mod tests {
     #[test]
     fn a_task_needs_a_full_lowercase_commit_and_its_matching_seed() {
         let p = project(None, "monorepo");
-        let base = |d: &Instance| linux_copy_base_branch(&p, d, Some(&[]));
+        let base = |d: &Instance| linux_copy_base_branch(&p, d);
         assert_eq!(base(&gated_default(&"a".repeat(64))), None);
         for bad in [
             "a".repeat(39),

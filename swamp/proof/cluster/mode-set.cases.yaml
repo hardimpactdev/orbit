@@ -1,0 +1,225 @@
+command: cluster:mode:set
+chart: cluster/mode-set
+target: app-prod
+sources: [gateway]
+baseline: [operations]
+parallel: 1
+batches:
+  direct-mode:
+    summary: Clean clone where `app-prod` holds the `app-prod` role, so it serves a private marker Route in a Cluster without a TLD.
+    budget_seconds: 1800
+    setup:
+      - node_enroll:
+          nodes: [app-dev, app-prod]
+          roles:
+            app-prod: [app-prod]
+
+cases:
+  - id: mode-set-is-explicit-and-refuses-inactive-and-tld-clusters
+    batch: prod-fleet
+    exclusive: true
+    covers: [validation, inactive-refusal, tld-refusal, explicit-router]
+    summary: >-
+      cluster:mode:set takes only an explicit mode, names a Router only when leaving direct mode, refuses an inactive
+      Cluster, and refuses direct mode for a Cluster whose TLD no single member owns.
+    setup:
+      - api:
+          method: POST
+          path: clusters
+          body: {name: proof-mode, tld: s5-mode}
+          save: {data.id: cluster}
+          expect: {status: 201}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/nodes/app-prod'
+          expect: {status: 200}
+    act:
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/mode'
+          body: {mode: sideways}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/mode'
+          body: {mode: router}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/mode'
+          body: {mode: direct, router: app-prod}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/mode'
+          body: {mode: direct}
+          expect: {status: 409, code: cluster.inactive, request: none}
+    expect:
+      - api:
+          method: GET
+          path: 'clusters/${cluster}'
+          expect:
+            status: 200
+            request: none
+            json:
+              - {path: data.mode, equals: router}
+              - {path: data.state, equals: inactive}
+
+  - id: router-direct-router-round-trip-keeps-the-marker-reachable
+    batch: direct-mode
+    exclusive: true
+    covers: [cutover, reversal, proved-dns, capability, router-loss-keeps-mode, direct-refusals]
+    timeout: 1500
+    summary: >-
+      A private marker Route stays reachable over HTTPS with the Fleet Root CA through router -> direct -> router.
+      In direct mode the name answers its owner, Router and Route changes refuse with cluster.direct_mode_active,
+      and a forced Router unset never selects direct mode.
+    setup:
+      - clone_vpn_enroll: {}
+      - api:
+          method: PATCH
+          path: vpn
+          body: {address: 10.232.2.12/24}
+          expect: {status: 200}
+      - api:
+          method: POST
+          path: vpn/converge
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: GET
+          path: nodes/app-prod
+          save: {data.wireguard_ip: prod_wg}
+          expect: {status: 200}
+      - http_stub:
+          as: marker
+          on: app-prod
+          routes:
+            "GET /": {status: 200, body: mode-set-marker}
+      - api:
+          method: POST
+          path: clusters
+          body: {name: proof-direct}
+          save: {data.id: cluster}
+          expect: {status: 201}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/nodes/app-prod'
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/nodes/app-dev'
+          expect: {status: 200}
+      - api:
+          method: PUT
+          path: 'clusters/${cluster}/router/app-dev'
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: routes
+          body:
+            domain: mode-marker.orbit
+            publication: private
+            node: app-prod
+            upstream: 'http://127.0.0.1:${marker.port}'
+          operation_seconds: 180
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - api:
+          method: POST
+          path: 'clusters/${cluster}/activate'
+          expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+      - node_sh:
+          on: app-prod
+          cmd: install -m 0644 /var/lib/orbit/caddy/orbit-ca/root.crt /tmp/proof-mode-ca.crt
+    stages:
+      # 1. router -> direct: the owner's names are proved, published and served directly.
+      - act:
+          - api:
+              method: PUT
+              path: 'clusters/${cluster}/mode'
+              body: {mode: direct}
+              operation_seconds: 300
+              expect:
+                status: 202
+                json: [{path: data.kind, equals: cluster.mode_set}]
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.mode, equals: direct}
+        expect:
+          - api:
+              method: GET
+              path: 'clusters/${cluster}'
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.mode, equals: direct}
+                  - {path: data.router, is_null: true}
+                  - {path: data.router_status, is_null: true}
+          - node_sh:
+              on: app-prod
+              cmd: >-
+                curl --fail --silent --show-error --noproxy '*' --max-time 20
+                --cacert /tmp/proof-mode-ca.crt
+                --resolve mode-marker.orbit:443:${prod_wg} https://mode-marker.orbit/
+              contains: [mode-set-marker]
+          - api:
+              method: PUT
+              path: 'clusters/${cluster}/router/app-dev'
+              expect: {status: 409, code: cluster.direct_mode_active, request: none}
+          - api:
+              method: POST
+              path: 'clusters/${cluster}/deactivate'
+              expect: {status: 409, code: cluster.direct_mode_active, request: none}
+          - api:
+              method: PUT
+              path: 'clusters/${cluster}/mode'
+              body: {mode: direct}
+              expect:
+                status: 200
+                request: none
+                json: [{path: meta.skipped, equals: cluster.mode_unchanged}]
+      # 2. direct -> router with an explicit Router; the marker stays reachable through it.
+      - act:
+          - api:
+              method: PUT
+              path: 'clusters/${cluster}/mode'
+              body: {mode: router, router: app-dev}
+              operation_seconds: 300
+              expect:
+                status: 202
+                json: [{path: data.kind, equals: cluster.mode_set}]
+                operation:
+                  - {path: status, equals: succeeded}
+                  - {path: result.router, equals: app-dev}
+        expect:
+          - api:
+              method: GET
+              path: 'clusters/${cluster}'
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.mode, equals: router}
+                  - {path: data.router, equals: app-dev}
+                  - {path: data.router_status, equals: active}
+      # 3. Clearing the Router never selects direct mode.
+      - act:
+          - api:
+              method: POST
+              path: 'clusters/${cluster}/deactivate'
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+          - api:
+              method: DELETE
+              path: 'clusters/${cluster}/router'
+              body: {force: true}
+              expect: {status: 202, operation: [{path: status, equals: succeeded}]}
+        expect:
+          - api:
+              method: GET
+              path: 'clusters/${cluster}'
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.mode, equals: router}
+                  - {path: data.router, is_null: true}

@@ -145,7 +145,9 @@ async fn hub_prepares_the_broker_config_for_the_nats_node(app: laravel::Applicat
     // The rendered nats.conf names the PEM path, never the key.
     assert!(!config.render("/etc/nats/ws.pem").contains("BEGIN"));
 
-    // A node with no WireGuard address yet gets no broker config.
+    // A node with no WireGuard address yet gets no broker config. One node holds `nats` at most
+    // (`node_roles_single_nats`), so the first one gives it up.
+    crate::db::delete_role("broker", "nats").await.unwrap();
     crate::db::insert_node("early", "192.0.2.10", &["nats".to_owned()], Utc::now())
         .await
         .unwrap();

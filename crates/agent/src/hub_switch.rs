@@ -9,8 +9,14 @@
 //! locally.
 //!
 //! On start, an active switch decides the NATS URL ([`startup`]); with none, `ORBIT_NATS_URL` stays in effect.
-//! Confirmation hands the destination over to the bootstrap configuration, which the relocation playbook rewrites
-//! before it confirms.
+//! Confirmation makes the destination permanent: before the confirmed phase is persisted, the destination's URL is
+//! written into the agent's bootstrap file (`ORBIT_NATS_URL` in `agent.env`, whole and synced), so every start after a
+//! confirmation dials the new broker. A confirmed switch also keeps deciding the URL itself until the next switch.
+//! A running daemon reconnects to the switched broker live ([`HubTarget::with_reconnect`]).
+//!
+//! A rollback puts the prior client endpoints back first and decides on the broker separately: it restarts a local
+//! source broker that a broker handoff fenced only while the handoff allows it ([`nats::restart_fenced_source`]),
+//! and never once the destination may have accepted writes.
 //!
 //! A switch that moves the WireGuard tunnel ([`HubTarget`]) renders both interface files at prepare, while the old
 //! control channel answers, and persists them with the switch ([`WireGuardPlan`]) before the interface changes. The
@@ -31,6 +37,7 @@ use orbit_proto::hub_switch::{
     RollbackReason, WireGuardPlan,
 };
 
+use crate::executor::roles::nats::{self, SourceRestart};
 use crate::executor::{firewall, roles};
 
 /// The state file's name in the agent's state folder.
@@ -116,10 +123,88 @@ pub trait Endpoints {
         endpoints: &HubEndpoints,
         wireguard: Option<&WireGuardPlan>,
     ) -> anyhow::Result<()>;
+
+    /// Makes `endpoints` the node's permanent configuration, durably (written whole and synced), so a start after the
+    /// confirmation dials them. Runs before the confirmation is persisted.
+    ///
+    /// # Errors
+    ///
+    /// The bootstrap configuration could not be written.
+    fn persist(&mut self, endpoints: &HubEndpoints) -> anyhow::Result<()>;
+
+    /// After a rollback restored the client endpoints: restarts a local source broker a handoff fenced, only when
+    /// the handoff allows it. Answers the decision.
+    ///
+    /// # Errors
+    ///
+    /// The handoff could not be read, or an allowed restart failed.
+    fn restart_fenced_source(&mut self) -> anyhow::Result<SourceRestart>;
+}
+
+/// The variable of the bootstrap file that names the broker.
+pub const NATS_URL_VAR: &str = "ORBIT_NATS_URL";
+
+/// Writes `url` as `ORBIT_NATS_URL` into the `KEY=VALUE` bootstrap file at `path`, keeping every other line and the
+/// file's mode. The file is replaced whole and synced with its folder before this returns.
+///
+/// # Errors
+///
+/// The file could not be read or published.
+pub fn persist_bootstrap_nats_url(path: &Path, url: &str) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (text, mode) = match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let mode = std::fs::metadata(path)
+                .with_context(|| format!("read {}", path.display()))?
+                .permissions()
+                .mode()
+                & 0o777;
+            (text, mode)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (String::new(), 0o600),
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
+    let line = format!("{NATS_URL_VAR}={url}");
+    let mut out = String::new();
+    let mut written = false;
+    for existing in text.lines() {
+        let names_url = existing
+            .trim_start()
+            .strip_prefix(NATS_URL_VAR)
+            .is_some_and(|rest| rest.trim_start().starts_with('='));
+        if !names_url {
+            out.push_str(existing);
+            out.push('\n');
+        } else if !written {
+            out.push_str(&line);
+            out.push('\n');
+            written = true;
+        }
+    }
+    if !written {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    orbit_atomic_file::publish_file(path, out.as_bytes(), mode)
+        .with_context(|| format!("write {}", path.display()))
+}
+
+/// The `ORBIT_NATS_URL` a bootstrap file names, if any.
+pub fn bootstrap_nats_url(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let rest = line.trim_start().strip_prefix(NATS_URL_VAR)?.trim_start();
+            Some(rest.strip_prefix('=')?.trim().to_owned())
+        })
 }
 
 /// Projects the firewall after the WireGuard listener changed.
 type FirewallSync = Box<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// Moves the running daemon's NATS connection to a broker URL, live.
+type Reconnect = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 /// The node's real endpoints: the NATS URL the daemon connects to, and its WireGuard interface with forwarding and
 /// the firewall's listener rule.
@@ -128,6 +213,11 @@ pub struct HubTarget {
     pub nats_url: Option<String>,
     host: orbit_agent_vpn::Host,
     firewall: FirewallSync,
+    /// The bootstrap file (`agent.env`) a confirmation persists the broker into.
+    bootstrap: Option<PathBuf>,
+    /// The local broker a handoff may have fenced.
+    broker: Option<(nats::Paths, nats::Handoff)>,
+    reconnect: Option<Reconnect>,
 }
 
 impl HubTarget {
@@ -140,14 +230,32 @@ impl HubTarget {
             nats_url: None,
             host,
             firewall: Box::new(firewall),
+            bootstrap: None,
+            broker: None,
+            reconnect: None,
         }
     }
 
-    /// The node's own interface and firewall.
+    /// The node's own interface and firewall, its bootstrap file and its broker.
     pub fn system(roles: &roles::Settings) -> Self {
         let host = orbit_agent_vpn::Host::system(roles.wireguard_interface(), &roles.prefix);
+        let bootstrap = PathBuf::from(format!("{}/agent.env", roles.etc()));
+        let handoff = nats::Handoff::in_state_dir(&roles.state);
         let roles = roles.clone();
-        Self::new(host, move || firewall::sync(&roles, None))
+        let mut target = Self::new(host, move || firewall::sync(&roles, None));
+        target.bootstrap = Some(bootstrap);
+        target.broker = Some((nats::Paths::default(), handoff));
+        target
+    }
+
+    /// Moves the running daemon to each broker this target puts in effect, without a restart.
+    #[must_use]
+    pub fn with_reconnect(
+        mut self,
+        reconnect: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static,
+    ) -> Self {
+        self.reconnect = Some(Box::new(reconnect));
+        self
     }
 
     pub fn host(&self) -> &orbit_agent_vpn::Host {
@@ -213,8 +321,30 @@ impl Endpoints for HubTarget {
                     .context("sync the firewall with the WireGuard listener")?;
             }
         }
+        let moved = self.nats_url.as_deref() != Some(endpoints.nats_url.as_str());
         self.nats_url = Some(endpoints.nats_url.clone());
+        if moved && let Some(reconnect) = &self.reconnect {
+            // The daemon's next start dials it anyway; a failed live move is not a failed switch.
+            if let Err(err) = reconnect(&endpoints.nats_url) {
+                tracing::warn!(%err, nats = %endpoints.nats_url, "reconnect to the switched NATS broker");
+            }
+        }
         Ok(())
+    }
+
+    fn persist(&mut self, endpoints: &HubEndpoints) -> anyhow::Result<()> {
+        match &self.bootstrap {
+            Some(path) => persist_bootstrap_nats_url(path, &endpoints.nats_url),
+            None => Ok(()),
+        }
+    }
+
+    fn restart_fenced_source(&mut self) -> anyhow::Result<SourceRestart> {
+        match &self.broker {
+            Some((paths, handoff)) => nats::restart_fenced_source(paths, handoff, &nats::System)
+                .map_err(anyhow::Error::msg),
+            None => Ok(SourceRestart::NotFenced),
+        }
     }
 }
 
@@ -345,6 +475,11 @@ impl<E: Endpoints> Stager<E> {
             self.roll_back(state, reason)?;
             return Err(HubSwitchError::RolledBack(reason).into());
         }
+        // The destination becomes permanent on disk first: a start after the confirmation must never dial the prior
+        // broker, which a relocation retires.
+        self.endpoints
+            .persist(&state.prepare.destination)
+            .context("persist the confirmed NATS broker")?;
         state.observe(now);
         state.phase = HubSwitchPhase::Confirmed;
         self.store.save(&state)?;
@@ -455,6 +590,24 @@ impl<E: Endpoints> Stager<E> {
             apply(&mut self.endpoints, &state, Side::Prior)
                 .context("apply the prior hub endpoints")?;
         }
+        // The client endpoints are back; whether the prior broker may run again is a separate decision that only the
+        // handoff's markers make.
+        match self
+            .endpoints
+            .restart_fenced_source()
+            .context("decide on the fenced source broker")?
+        {
+            SourceRestart::NotFenced => {}
+            SourceRestart::Allowed => tracing::warn!(
+                operation = %state.prepare.operation_id,
+                "the rollback restarted the fenced source broker before its store left"
+            ),
+            SourceRestart::Forbidden(why) => tracing::error!(
+                operation = %state.prepare.operation_id,
+                why,
+                "the rollback leaves the fenced source broker stopped"
+            ),
+        }
         Ok(Outcome::of(&state, false))
     }
 }
@@ -476,9 +629,10 @@ fn rolled_back(state: &HubSwitchState) -> HubSwitchError {
     HubSwitchError::RolledBack(state.rollback_reason.unwrap_or(RollbackReason::Requested))
 }
 
-/// The NATS URL to connect to: an active switch's effective broker, otherwise `bootstrap` (`ORBIT_NATS_URL`).
+/// The NATS URL to connect to: an active or confirmed switch's effective broker, otherwise `bootstrap`
+/// (`ORBIT_NATS_URL`). A confirmed switch never falls back to a bootstrap URL that may still name the retired broker.
 pub fn effective_nats_url<'a>(bootstrap: &'a str, state: Option<&'a HubSwitchState>) -> &'a str {
-    match state.filter(|state| state.is_active()) {
+    match state.filter(|state| state.is_active() || state.phase == HubSwitchPhase::Confirmed) {
         Some(state) => &state.effective().nats_url,
         None => bootstrap,
     }
@@ -507,6 +661,16 @@ pub fn startup<E: Endpoints>(
     let mut stager = Stager::new(store.clone(), target);
     let state = stager.recover(now)?;
     let nats_url = effective_nats_url(bootstrap, state.as_ref()).to_owned();
+    if let Some(confirmed) = state
+        .as_ref()
+        .filter(|s| s.phase == HubSwitchPhase::Confirmed && bootstrap != nats_url)
+    {
+        // A bootstrap file that lost the confirmed broker (restored or edited) gets it back.
+        stager
+            .endpoints
+            .persist(&confirmed.prepare.destination)
+            .context("persist the confirmed NATS broker again")?;
+    }
     Ok(Startup {
         nats_url,
         active: state.filter(HubSwitchState::is_active),
@@ -607,6 +771,15 @@ mod tests {
         path: PathBuf,
         writes: usize,
         fail: bool,
+        /// The bootstrap file a confirmation persists into: `agent.env` beside the settings.
+        bootstrap: PathBuf,
+        fail_persist: bool,
+        /// A local source broker a handoff fenced, when the node is one.
+        fenced: Option<(
+            nats::Paths,
+            nats::Handoff,
+            std::sync::Arc<nats::tests::FakeService>,
+        )>,
     }
 
     impl Synthetic {
@@ -622,9 +795,12 @@ mod tests {
 
         fn open(path: PathBuf) -> Self {
             Self {
+                bootstrap: path.with_file_name("agent.env"),
                 path,
                 writes: 0,
                 fail: false,
+                fail_persist: false,
+                fenced: None,
             }
         }
 
@@ -688,6 +864,21 @@ mod tests {
                 std::fs::write(&self.path, serde_json::to_vec(&settings).unwrap())?;
             }
             Ok(())
+        }
+
+        fn persist(&mut self, endpoints: &HubEndpoints) -> anyhow::Result<()> {
+            anyhow::ensure!(!self.fail_persist, "synthetic persist failure");
+            persist_bootstrap_nats_url(&self.bootstrap, &endpoints.nats_url)
+        }
+
+        fn restart_fenced_source(&mut self) -> anyhow::Result<SourceRestart> {
+            match &self.fenced {
+                Some((paths, handoff, service)) => {
+                    nats::restart_fenced_source(paths, handoff, service.as_ref())
+                        .map_err(anyhow::Error::msg)
+                }
+                None => Ok(SourceRestart::NotFenced),
+            }
         }
     }
 
@@ -1054,6 +1245,138 @@ mod tests {
             (start.nats_url.as_str(), start.active.is_none()),
             (DEST, true)
         );
+    }
+
+    #[test]
+    fn confirmed_switch_survives_restart() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let fx = Fixture::new();
+        let env = fx.settings.with_file_name("agent.env");
+        let before =
+            format!("ORBIT_NODE=beast\n{NATS_URL_VAR}={PRIOR}\nORBIT_SUBJECT_PREFIX=orbit\n");
+        std::fs::write(&env, &before).unwrap();
+        std::fs::set_permissions(&env, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let mut stager = fx.stager();
+        stager.prepare(prepare(), &prior(), at(0)).unwrap();
+        stager.switch(&step(), at(10)).unwrap();
+
+        // The confirmation is recorded only after the broker is durable in the bootstrap file.
+        stager.endpoints.fail_persist = true;
+        stager.confirm(&step(), at(20)).unwrap_err();
+        assert_eq!(fx.phase(), Some(HubSwitchPhase::Switched));
+        assert_eq!(std::fs::read_to_string(&env).unwrap(), before);
+        stager.endpoints.fail_persist = false;
+        stager.confirm(&step(), at(21)).unwrap();
+        assert_eq!(fx.phase(), Some(HubSwitchPhase::Confirmed));
+        assert_eq!(
+            std::fs::read_to_string(&env).unwrap(),
+            format!("ORBIT_NODE=beast\n{NATS_URL_VAR}={DEST}\nORBIT_SUBJECT_PREFIX=orbit\n"),
+            "only the broker line changed"
+        );
+        assert_eq!(
+            std::fs::metadata(&env).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        drop(stager);
+
+        // Restarts long after the deadline read the bootstrap file and dial the new broker; nothing rolls back.
+        for now in [30, 300, 10_000] {
+            let bootstrap = bootstrap_nats_url(&env).unwrap();
+            let start = startup(&fx.store, fx.synthetic(), &bootstrap, at(now)).unwrap();
+            assert_eq!(start.nats_url, DEST);
+            assert!(start.active.is_none());
+        }
+        assert_eq!(fx.phase(), Some(HubSwitchPhase::Confirmed));
+        assert_one_effective(&fx, DEST);
+
+        // A bootstrap file put back to the old broker never takes the node back to it, and is repaired.
+        std::fs::write(&env, &before).unwrap();
+        let start = startup(&fx.store, fx.synthetic(), PRIOR, at(20_000)).unwrap();
+        assert_eq!(start.nats_url, DEST);
+        assert_eq!(bootstrap_nats_url(&env).as_deref(), Some(DEST));
+    }
+
+    #[test]
+    fn expired_deadline_never_restarts_a_fenced_source() {
+        use nats::tests::fenced_source;
+        use nats::{SourceExport, marker};
+
+        // The node is the source broker: its clients switch to the destination, then the relocation fences it.
+        let node = |accepted_by: &str| {
+            let fx = Fixture::new();
+            let broker = tempfile::tempdir().unwrap();
+            let (paths, handoff, service) = fenced_source(broker.path());
+            let service = std::sync::Arc::new(service);
+            match accepted_by {
+                // The source began sending its archive.
+                "served" => crate::executor::roles::nats_transfer::Exported::serving(
+                    &SourceExport::new(handoff.clone()),
+                )
+                .unwrap(),
+                // The destination reported that it accepts writes.
+                "accepted" => handoff.mark(marker::ACCEPTED, nats::tests::OP).unwrap(),
+                _ => {}
+            }
+            let fenced = Some((paths.clone(), handoff, std::sync::Arc::clone(&service)));
+            let stager = move |fx: &Fixture| {
+                let mut endpoints = Synthetic::open(fx.settings.clone());
+                endpoints.fenced = fenced.clone();
+                Stager::new(fx.store.clone(), endpoints)
+            };
+            let mut s = stager(&fx);
+            s.prepare(prepare(), &prior(), at(0)).unwrap();
+            s.switch(&step(), at(10)).unwrap();
+            (fx, broker, paths, service, stager)
+        };
+        let started = |service: &nats::tests::FakeService| {
+            service
+                .calls()
+                .iter()
+                .filter(|c| *c == "start" || *c == "unmask")
+                .count()
+        };
+
+        for accepted_by in ["served", "accepted"] {
+            let (fx, _broker, paths, service, stager) = node(accepted_by);
+            // No confirmation arrives: the deadline rolls the client endpoints back...
+            let rolled = stager(&fx).enforce(at(300)).unwrap().unwrap();
+            assert_eq!(rolled.phase, HubSwitchPhase::RolledBack);
+            assert_eq!(
+                fx.store.load().unwrap().unwrap().rollback_reason,
+                Some(RollbackReason::DeadlineExpired)
+            );
+            assert_one_effective(&fx, PRIOR);
+            // ...but never starts the fenced source once the destination may accept writes.
+            assert_eq!(started(&service), 0, "{accepted_by}: {:?}", service.calls());
+            assert!(nats::masked(&paths), "{accepted_by}");
+            // Nor does a restart, a replayed rollback, or a late one.
+            startup(
+                &fx.store,
+                {
+                    let mut e = Synthetic::open(fx.settings.clone());
+                    e.fenced = stager(&fx).endpoints.fenced.clone();
+                    e
+                },
+                PRIOR,
+                at(400),
+            )
+            .unwrap();
+            assert!(
+                stager(&fx)
+                    .rollback(&step(), RollbackReason::Requested)
+                    .unwrap()
+                    .replay
+            );
+            assert_eq!(started(&service), 0, "{accepted_by}");
+            assert!(nats::masked(&paths));
+        }
+
+        // Before any byte of the store left, the same rollback may bring the source back, after the clients.
+        let (fx, _broker, paths, service, stager) = node("none");
+        stager(&fx).enforce(at(300)).unwrap().unwrap();
+        assert_one_effective(&fx, PRIOR);
+        assert_eq!(started(&service), 2);
+        assert!(!nats::masked(&paths));
     }
 
     #[test]

@@ -39,6 +39,24 @@
 //! which starts the live release again at its recorded address, checks readiness, points the upstream back and restarts
 //! the drained work.
 //!
+//! A split production Instance (with a `worker_node`) moves only its web release; its worker release, worker Processes
+//! and Schedules stay on `worker_node` ([`idb::move_to`] moves only the web half). Its orders add `"split_web": true`:
+//!
+//! 1. Before the export, the worker's `instance.release_read` must answer the recorded live commit, the worker and the
+//!    destination converge Incus peer trust (the next deploy pushes its workspace volume there), and
+//!    `instance.split_worker_cutover` `quiesce_previous` with the `transfer` journals the worker's work once and stops
+//!    its timers and non-exposed Processes (SSR and Nightwatch keep serving).
+//! 2. The export carries the web release's workspace volume too. Before the import, a second `quiesce_previous` rebinds
+//!    the worker's exposed services to the destination's peer addresses, keeping their ports, so the worker's proxy
+//!    devices and LAN firewall rules admit the new web host.
+//! 3. The import installs only the web server, with the web `.env` and access (worker host, SSR and Nightwatch
+//!    endpoints) rendered for the destination: no Processes, no Schedules.
+//! 4. After cutover, `restore_quiesced` restarts once the worker work the quiesce stopped. Before cutover, a rollback
+//!    restores the source web release first, then rebinds the worker's services to the source and restores its work.
+//!
+//! The cutover clears the recorded `old` release for both halves: the next paired rollback finds none until a deploy
+//! retains one on both nodes again.
+//!
 //! The Conn ports stay held (`conn_port_reservations`) until the transfer settles: the destination's from admission
 //! until cutover, the source's from cutover until its old container is gone or the rollback finished. Every forward
 //! step, the rollback start, and every rollback step are recorded in `operation_steps` with distinct step keys
@@ -55,10 +73,13 @@ use chrono::Utc;
 use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
+use orbit_proto::production::{ExposedService, ReleaseRole, SplitCutoverPhase};
+
 use super::{
     JobResult, attach, conn, current_operation, db_err, instances, load_step, power, record_step,
     require_online, scoped_step, send_step,
 };
+use crate::split_services::{self, SplitPeers};
 use crate::{
     AppState,
     db::{
@@ -97,6 +118,13 @@ const STEP_ROLLBACK_CONVERGE_SOURCE: &str = "rollback.converge.source";
 const STEP_ROLLBACK_DESTROY: &str = "rollback.destroy";
 const STEP_ROLLBACK_RESTORE: &str = "rollback.restore";
 const STEP_ROLLBACK_WAKE: &str = "rollback.wake";
+/// A split transfer's retained worker: recorded before its quiesce is sent, so a rollback restores its work.
+const STEP_WORKER_QUIESCE_STARTED: &str = "forward.worker_quiesce_started";
+const STEP_WORKER_QUIESCE: &str = "forward.worker_quiesce";
+/// The worker's exposed services rebound to the destination, as sent.
+const STEP_WORKER_REBIND: &str = "forward.worker_rebind";
+const STEP_WORKER_RESTORE: &str = "forward.worker_restore";
+const STEP_ROLLBACK_WORKER_RESTORE: &str = "rollback.worker_restore";
 
 /// Where the transfer moves the Instance from and to, as its Operation records it.
 #[derive(Debug, Clone, PartialEq)]
@@ -123,6 +151,9 @@ pub struct Plan {
 pub struct Production {
     pub commit: String,
     pub artifact: String,
+    /// The `worker_node` a split production Instance keeps: only its web release moves. None for a single-node one,
+    /// and for an Operation an earlier Gateway release recorded.
+    pub worker_node: Option<String>,
 }
 
 impl Plan {
@@ -130,6 +161,19 @@ impl Plan {
     fn flavored(&self, mut params: Value) -> Value {
         if self.production.is_some() {
             params["flavor"] = json!(PRODUCTION_FLAVOR);
+        }
+        params
+    }
+
+    /// The retained worker node of a split production transfer.
+    fn worker_node(&self) -> Option<&str> {
+        self.production.as_ref()?.worker_node.as_deref()
+    }
+
+    /// `params` with `"split_web": true` for a split production transfer's export and import.
+    fn split_web(&self, mut params: Value) -> Value {
+        if self.worker_node().is_some() {
+            params["split_web"] = json!(true);
         }
         params
     }
@@ -159,6 +203,9 @@ impl Plan {
                 let mut input = self.flavored(input);
                 input["commit"] = json!(p.commit);
                 input["artifact"] = json!(p.artifact);
+                if let Some(worker) = &p.worker_node {
+                    input["worker_node"] = json!(worker);
+                }
                 input
             }
             None => input,
@@ -181,6 +228,11 @@ impl Plan {
                 Some(PRODUCTION_FLAVOR) => Some(Production {
                     commit: s("commit")?,
                     artifact: s("artifact")?,
+                    worker_node: match &input["worker_node"] {
+                        Value::Null => None,
+                        Value::String(worker) => Some(worker.clone()),
+                        _ => return None,
+                    },
                 }),
                 Some(_) => return None,
             },
@@ -355,6 +407,15 @@ async fn before_cutover<'a>(
             ));
         }
     }
+    // A split transfer's retained worker and the destination web node: they reach each other.
+    let split = match (plan.worker_node(), &plan.production) {
+        (Some(worker), Some(release)) => {
+            let peers = split_services::resolve_split_peers(&plan.destination, worker).await?;
+            quiesce_worker(state, plan, release, worker, &peers).await?;
+            Some((worker, peers))
+        }
+        _ => None,
+    };
     let exported = match load_step(STEP_EXPORT).await? {
         Some(done) => done,
         None => {
@@ -366,8 +427,8 @@ async fn before_cutover<'a>(
                 &plan.source,
                 action::INSTANCE_TRANSFER_EXPORT,
                 "export",
-                plan.flavored(json!({"instance_id": id, "transfer": plan.transfer,
-                    "bucket": orbit_proto::object::out_bucket(&state.subject_prefix, &plan.source)})),
+                plan.split_web(plan.flavored(json!({"instance_id": id, "transfer": plan.transfer,
+                    "bucket": orbit_proto::object::out_bucket(&state.subject_prefix, &plan.source)}))),
             )
             .await?;
             record_step(STEP_EXPORT, &out).await?;
@@ -419,7 +480,15 @@ async fn before_cutover<'a>(
                 "sha256": exported["sha256"], "bytes": exported["bytes"]});
             let web = super::instances::web(&i, &p);
             if let Some(release) = &plan.production {
-                import = plan.flavored(import);
+                import = plan.split_web(plan.flavored(import));
+                let split_web = match (&split, &plan.production) {
+                    (Some((worker, peers)), Some(release)) => Some(SplitWeb {
+                        services: rebind_worker(state, plan, release, worker, peers).await?,
+                        worker_peer: peers.worker_peer_v4,
+                        domain_suffix: &state.domain_suffix,
+                    }),
+                    _ => None,
+                };
                 production_import(
                     &mut import,
                     &i,
@@ -428,6 +497,7 @@ async fn before_cutover<'a>(
                     web,
                     &dest_env,
                     dest_access.clone(),
+                    split_web.as_ref(),
                 )
                 .await?;
             } else if !web.is_null() {
@@ -514,8 +584,147 @@ async fn before_cutover<'a>(
     Ok(cluster)
 }
 
+/// What a split transfer's destination web release reaches on the retained worker.
+struct SplitWeb<'a> {
+    /// The worker's exposed services, rebound to the destination.
+    services: Vec<ExposedService>,
+    /// The worker's address as the destination sees it.
+    worker_peer: std::net::Ipv4Addr,
+    domain_suffix: &'a str,
+}
+
+/// The worker's exposed services, as split deploys plan them, with the peer addresses of `peers`: the worker listens
+/// on its address toward the web node and admits only that web node. Ports stay, so no other Instance's port moves.
+fn rebind_services(services: &[ExposedService], peers: &SplitPeers) -> Vec<ExposedService> {
+    services
+        .iter()
+        .map(|svc| ExposedService {
+            listen_ip: peers.worker_peer_v4,
+            web_peer_ip: Some(peers.web_peer_v4),
+            ..svc.clone()
+        })
+        .collect()
+}
+
+/// The `instance.split_worker_cutover` params of a split transfer's `phase` on the retained worker.
+fn worker_cutover(
+    plan: &Plan,
+    release: &Production,
+    phase: SplitCutoverPhase,
+    services: &[ExposedService],
+) -> Value {
+    let mut params = json!({
+        "phase": phase,
+        "instance_id": plan.instance_id,
+        "commit": release.commit,
+        "transfer": plan.transfer,
+    });
+    if phase == SplitCutoverPhase::QuiescePrevious {
+        params["previous"] = json!(release.commit);
+    }
+    if !services.is_empty() {
+        params["exposed_services"] = json!(services);
+    }
+    params
+}
+
+/// A split transfer's first step on the retained worker: its live release must be the recorded one; the worker and
+/// the destination trust each other for the next deploy's push; then its work is journaled once and quiesced.
+async fn quiesce_worker(
+    state: &AppState,
+    plan: &Plan,
+    release: &Production,
+    worker: &str,
+    peers: &SplitPeers,
+) -> Result<(), JobError> {
+    if load_step(STEP_WORKER_QUIESCE).await?.is_some() {
+        return Ok(());
+    }
+    require_online(state, worker).await?;
+    let read = send_step(
+        state,
+        worker,
+        action::INSTANCE_RELEASE_READ,
+        "worker-read",
+        json!({"instance_id": plan.instance_id, "role": ReleaseRole::Worker}),
+    )
+    .await?;
+    if read["live"].as_str() != Some(release.commit.as_str()) {
+        return Err(JobError::coded(
+            "deployment.selection_invalid",
+            format_args!(
+                "the worker node {worker} serves {}, not the recorded live release {}",
+                read["live"], release.commit
+            ),
+        ));
+    }
+    super::production::converge_peer_trust(
+        state,
+        worker,
+        &plan.destination,
+        peers,
+        ("peer-identity", "peer-trust"),
+    )
+    .await?;
+    record_step(STEP_WORKER_QUIESCE_STARTED, &json!({})).await?;
+    send_step(
+        state,
+        worker,
+        action::INSTANCE_SPLIT_WORKER_CUTOVER,
+        "worker-quiesce",
+        worker_cutover(plan, release, SplitCutoverPhase::QuiescePrevious, &[]),
+    )
+    .await?;
+    record_step(STEP_WORKER_QUIESCE, &json!({})).await?;
+    Ok(())
+}
+
+/// Rebinds the quiesced worker's exposed services to the destination (a repeated `quiesce_previous` of the same
+/// transfer keeps the journaled work). Answers the rebound services, which the import's web `.env` and access name.
+async fn rebind_worker(
+    state: &AppState,
+    plan: &Plan,
+    release: &Production,
+    worker: &str,
+    peers: &SplitPeers,
+) -> Result<Vec<ExposedService>, JobError> {
+    if let Some(done) = load_step(STEP_WORKER_REBIND).await? {
+        return recorded_services(&done);
+    }
+    let current = split_services::read_worker_exposed_services(
+        state,
+        plan.instance_id,
+        worker,
+        Some("worker-services"),
+    )
+    .await?;
+    let services = rebind_services(&current, peers);
+    if !services.is_empty() {
+        send_step(
+            state,
+            worker,
+            action::INSTANCE_SPLIT_WORKER_CUTOVER,
+            "worker-rebind",
+            worker_cutover(plan, release, SplitCutoverPhase::QuiescePrevious, &services),
+        )
+        .await?;
+    }
+    record_step(STEP_WORKER_REBIND, &json!({"exposed_services": services})).await?;
+    Ok(services)
+}
+
+fn recorded_services(step: &Value) -> Result<Vec<ExposedService>, JobError> {
+    serde_json::from_value(step["exposed_services"].clone())
+        .map_err(|e| JobError::from(format!("read the recorded worker services: {e}")))
+}
+
 /// The rest of a production `instance.transfer_import`: what the destination installs and checks before its release
-/// serves. `environment` holds the rendered `.env`: a secret, sealed in the order and never recorded.
+/// serves. `environment` holds the rendered `.env`: a secret, sealed in the order and never recorded. A split web
+/// release takes no Processes or Schedules, and its `.env` and access reach the worker's services.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the import's fields come from the plan, the Instance and the destination's rendering"
+)]
 async fn production_import(
     import: &mut Value,
     i: &Instance,
@@ -524,12 +733,43 @@ async fn production_import(
     web: Value,
     environment: &Map<String, Value>,
     access: Value,
+    split: Option<&SplitWeb<'_>>,
 ) -> Result<(), JobError> {
     if web.is_null() {
         return Err(JobError::coded(
             "deployment.not_ready",
             "a production Instance serves web pages",
         ));
+    }
+    if let Some(split) = split {
+        let fields = json!({
+            "commit": release.commit,
+            "artifact": release.artifact,
+            "application": instances::application(i, p),
+            "web": web,
+            "routes": super::production::release_routes(i).await?,
+            "health_path": orbit_proto::production::HEALTH_PATH,
+            "environment": instances::render_env(&split_services::web_environment(
+                environment,
+                i.id,
+                split.domain_suffix,
+                split.worker_peer,
+                &split.services,
+            )),
+            "processes": [],
+            "schedules": [],
+            "access": split_services::merge_web_access(
+                access,
+                i.id,
+                split.domain_suffix,
+                split.worker_peer,
+                &split.services,
+            ),
+        });
+        if let (Some(import), Value::Object(fields)) = (import.as_object_mut(), fields) {
+            import.extend(fields);
+        }
+        return Ok(());
     }
     // The Instance's Processes as they are recorded: the destination installs them and starts the running ones.
     let processes: Vec<_> =
@@ -640,6 +880,24 @@ async fn finish_move(
     }
     cluster.refresh().await?;
     drop(cluster);
+    if let (Some(worker), Some(release)) = (plan.worker_node(), &plan.production)
+        && load_step(STEP_WORKER_RESTORE).await?.is_none()
+    {
+        // The worker restarts, once, the work its quiesce stopped, serving the destination.
+        let services = match load_step(STEP_WORKER_REBIND).await? {
+            Some(done) => recorded_services(&done)?,
+            None => Vec::new(),
+        };
+        send_step(
+            state,
+            worker,
+            action::INSTANCE_SPLIT_WORKER_CUTOVER,
+            &attempt_step("worker-restore", attempt),
+            worker_cutover(plan, release, SplitCutoverPhase::RestoreQuiesced, &services),
+        )
+        .await?;
+        record_step(STEP_WORKER_RESTORE, &json!({})).await?;
+    }
     if let Some(port) = plan.conn_to {
         if load_step(STEP_CONN_REVOKE_DEST).await?.is_none() {
             conn::revoke_transfer(
@@ -704,6 +962,9 @@ async fn finish_move(
         out["flavor"] = json!(PRODUCTION_FLAVOR);
         out["live"] = json!(release.commit);
         out["artifact"] = json!(release.artifact);
+        if let Some(worker) = &release.worker_node {
+            out["worker_node"] = json!(worker);
+        }
     }
     Ok(out)
 }
@@ -738,7 +999,9 @@ async fn move_records(
     let moved = db::transaction(async |_| {
         idb::move_to(plan.instance_id, &plan.destination, container, address, now).await?;
         idb::set_environment(plan.instance_id, environment, now).await?;
-        // Only the live release moved: the destination keeps no `old` until its next deploy.
+        // Only the live release moved: the destination keeps no `old` until its next deploy. For a split Instance this
+        // clears `old` for both halves, so a paired rollback never selects a worker release whose web half stayed on
+        // the source.
         if let Some(release) = &plan.production {
             idb::set_release(
                 plan.instance_id,
@@ -900,6 +1163,31 @@ async fn roll_back(
         .await?;
         record_step(STEP_ROLLBACK_RESTORE, &json!({})).await?;
     }
+    if let (Some(worker), Some(release)) = (plan.worker_node(), &plan.production)
+        && load_step(STEP_WORKER_QUIESCE_STARTED).await?.is_some()
+        && load_step(STEP_ROLLBACK_WORKER_RESTORE).await?.is_none()
+    {
+        // The source web release serves again: the worker's services admit it again, then its work restarts once.
+        // A rebind sent before its record was written moved them, so they are always bound to the source again.
+        let peers = split_services::resolve_split_peers(&plan.source, worker).await?;
+        let current = split_services::read_worker_exposed_services(
+            state,
+            plan.instance_id,
+            worker,
+            Some("rollback-worker-services"),
+        )
+        .await?;
+        let services = rebind_services(&current, &peers);
+        send_step(
+            state,
+            worker,
+            action::INSTANCE_SPLIT_WORKER_CUTOVER,
+            "rollback-worker-restore",
+            worker_cutover(plan, release, SplitCutoverPhase::RestoreQuiesced, &services),
+        )
+        .await?;
+        record_step(STEP_ROLLBACK_WORKER_RESTORE, &json!({})).await?;
+    }
     // The exported source still held these subjects, including any whose node was removed during the move.
     if let Some(revocations) = load_conn_revocations().await? {
         conn::revoke_transfer(
@@ -973,14 +1261,29 @@ mod tests {
             production: Some(Production {
                 commit: "1".repeat(40),
                 artifact: format!("sha256:{}", "a".repeat(64)),
+                worker_node: None,
             }),
             ..plan.clone()
         };
+        assert!(production.input().get("worker_node").is_none());
         assert_eq!(production.input()["flavor"], "production");
         assert_eq!(
             Plan::from_input(&production.input()),
             Some(production.clone())
         );
+        // A split transfer records the worker it keeps; an input without one is a single-node transfer.
+        let split = Plan {
+            production: Some(Production {
+                worker_node: Some("w".into()),
+                ..production.production.clone().unwrap()
+            }),
+            ..production.clone()
+        };
+        assert_eq!(split.input()["worker_node"], "w");
+        assert_eq!(Plan::from_input(&split.input()), Some(split.clone()));
+        let mut bad_worker = split.input();
+        bad_worker["worker_node"] = json!(7);
+        assert_eq!(Plan::from_input(&bad_worker), None);
         let mut unknown = production.input();
         unknown["flavor"] = json!("staging");
         assert_eq!(Plan::from_input(&unknown), None);
@@ -996,5 +1299,41 @@ mod tests {
         let mut input = plan.input();
         input["destination"] = Value::Null;
         assert_eq!(Plan::from_input(&input), None);
+    }
+
+    /// A rebound service keeps its kind, unit and ports, and takes the peer addresses toward the new web node.
+    #[test]
+    fn rebinding_keeps_the_worker_ports() {
+        use orbit_proto::production::ExposedServiceKind;
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let svc = ExposedService {
+            kind: ExposedServiceKind::Nightwatch,
+            unit_name: "orbit-process-4-nightwatch.service".into(),
+            listen_ip: Ipv4Addr::new(10, 0, 0, 5),
+            host_port: 24_001,
+            container_port: 2_407,
+            web_peer_ip: Some(Ipv4Addr::new(10, 0, 0, 6)),
+        };
+        let addr = |ip: Ipv4Addr| orbit_gateway_core::lan::PeerAddress {
+            ip: IpAddr::V4(ip),
+            is_lan: true,
+        };
+        let peers = SplitPeers {
+            web_peer: addr(Ipv4Addr::new(10, 0, 0, 7)),
+            web_peer_v4: Ipv4Addr::new(10, 0, 0, 7),
+            web_incus_port: 8_444,
+            worker_peer: addr(Ipv4Addr::new(10, 0, 0, 8)),
+            worker_peer_v4: Ipv4Addr::new(10, 0, 0, 8),
+        };
+        let rebound = rebind_services(std::slice::from_ref(&svc), &peers);
+        assert_eq!(
+            rebound,
+            [ExposedService {
+                listen_ip: Ipv4Addr::new(10, 0, 0, 8),
+                web_peer_ip: Some(Ipv4Addr::new(10, 0, 0, 7)),
+                ..svc
+            }]
+        );
     }
 }

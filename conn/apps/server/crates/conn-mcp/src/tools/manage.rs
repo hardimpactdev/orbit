@@ -10,7 +10,7 @@ use super::{
     Args, Cx, SelectionRefused, ToolError, ToolResult, fail, has_active_run, str_arg, threads,
     u64_arg,
 };
-use crate::{McpService, view};
+use crate::{FilingError, McpService, view};
 
 /// `readThread`: the target (`threadId`, else the caller's own thread) and its projection.
 async fn read_thread(cx: &Cx<'_>, args: &Args) -> Result<(String, Value), ToolError> {
@@ -46,7 +46,8 @@ fn required<'a>(args: &'a Args, name: &str) -> Result<&'a Value, ToolError> {
 
 /// `conn_thread_organize`: `writesThreads([threadId])`, then one engine command. A thread's own
 /// agent that settles its thread mid-turn gets `settlesWhenTurnEnds` and the thread settles
-/// after the run completes (`ThreadManagementService.settleThread`).
+/// after the run completes (`ThreadManagementService.settleThread`). `file_project` and
+/// `unfile_project` write the Hub's filing instead ([`file_thread`]) and answer `filing`.
 pub(super) async fn organize(cx: &Cx<'_>, args: &Args) -> ToolResult {
     cx.writes_threads(&[str_arg(args, "threadId")]).await?;
     let (id, projection) = read_thread(cx, args).await?;
@@ -54,13 +55,9 @@ pub(super) async fn organize(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let command_id = new_command_id();
     let command = match action {
         "file_project" | "unfile_project" => {
-            let project = if action == "file_project" {
-                required(args, "orbitProject")?.clone()
-            } else {
-                Value::Null
-            };
-            json!({"type": "thread.metadata.update", "commandId": command_id, "threadId": id,
-                   "orbitProject": project})
+            // Filing is the Hub's: it never becomes an engine command or local metadata.
+            let thread_id = projection["thread"]["id"].as_str().unwrap_or(id.as_str());
+            return file_thread(cx, thread_id, action == "file_project", args).await;
         }
         "settle" => {
             let by_own_agent = cx.caller_thread_id() == Some(id.as_str());
@@ -93,6 +90,95 @@ pub(super) async fn organize(cx: &Cx<'_>, args: &Args) -> ToolResult {
     };
     let sequence = cx.dispatch(command).await?;
     Ok(json!({ "sequence": sequence }))
+}
+
+/// The largest id an Orbit project may have (`Number.MAX_SAFE_INTEGER`).
+const MAX_ORBIT_PROJECT_ID: i64 = 9_007_199_254_740_991;
+/// The longest slug, in UTF-16 units.
+const MAX_ORBIT_SLUG_UNITS: usize = 255;
+
+/// The project id of a `file_project` call's `orbitProject` (`{ id, slug }`), checked as the
+/// engine once checked it. Only the id goes to the Hub; the answer carries the current slug.
+fn orbit_project_id(value: &Value) -> Result<i64, ToolError> {
+    let invalid = || fail("invalid_request", "Invalid Orbit project id or slug.");
+    let id = value["id"].as_i64().ok_or_else(invalid)?;
+    let slug = value["slug"].as_str().map(str::trim).ok_or_else(invalid)?;
+    if !(1..=MAX_ORBIT_PROJECT_ID).contains(&id)
+        || slug.is_empty()
+        || slug.encode_utf16().count() > MAX_ORBIT_SLUG_UNITS
+    {
+        return Err(invalid());
+    }
+    Ok(id)
+}
+
+/// A Hub filing failure in words an agent can act on, with a code a linked environment passes
+/// on (`peers::FAILURE_CODES`). Nothing here changed local metadata.
+fn filing_failure(error: FilingError, environment_id: &str) -> ToolError {
+    match error {
+        FilingError::Unavailable => fail(
+            "orchestration_error",
+            "The Orbit Gateway did not answer, so the thread's filing is unchanged. Try again later.",
+        ),
+        FilingError::Invalid => fail(
+            "orchestration_error",
+            "The Orbit Gateway answered with a filing this version cannot read. Read the thread with conn_thread_read to see its filing.",
+        ),
+        FilingError::Denied => fail(
+            "capability_denied",
+            format!(
+                "Orbit refused the filing: this machine's Node needs access to environment {environment_id} and to the Orbit project."
+            ),
+        ),
+        FilingError::UnknownEnvironment => fail(
+            "orchestration_error",
+            format!(
+                "Orbit does not know environment {environment_id}, so it holds no filings for it. Check that this server is registered with Orbit."
+            ),
+        ),
+        FilingError::Rejected => fail(
+            "invalid_request",
+            "Orbit refused the filing: the Orbit project does not exist. Pass an id from Orbit.",
+        ),
+    }
+}
+
+/// `file_project` / `unfile_project`: one `PUT` or `DELETE` of this environment's filing on the
+/// Hub. A call for a linked environment was forwarded and runs there, so `environment_id` is
+/// always the destination's own. The answer names the project as the Hub holds it.
+async fn file_thread(cx: &Cx<'_>, thread_id: &str, filing: bool, args: &Args) -> ToolResult {
+    let project_id = if filing {
+        Some(orbit_project_id(required(args, "orbitProject")?)?)
+    } else {
+        None
+    };
+    let config = cx.config();
+    let environment_id = config.environment_id.clone();
+    let Some(hub) = config.thread_filings.as_ref() else {
+        return Err(fail(
+            "orchestration_error",
+            "Thread filings live in Orbit, and this server does not reach Orbit.",
+        ));
+    };
+    let project = match project_id {
+        Some(project_id) => {
+            let filed = hub
+                .put(environment_id.clone(), thread_id.to_owned(), project_id)
+                .await
+                .map_err(|error| filing_failure(error, &environment_id))?;
+            if filed.thread_id != thread_id || filed.project.id != project_id {
+                return Err(filing_failure(FilingError::Invalid, &environment_id));
+            }
+            filed.project.to_json()
+        }
+        None => {
+            hub.delete(environment_id.clone(), thread_id.to_owned())
+                .await
+                .map_err(|error| filing_failure(error, &environment_id))?;
+            Value::Null
+        }
+    };
+    Ok(json!({"filing": {"threadId": thread_id, "orbitProject": project}}))
 }
 
 /// `SETTLE_AFTER_RUN_WAIT_MS`.
@@ -473,4 +559,326 @@ pub(super) async fn transfer(cx: &Cx<'_>, args: &Args) -> ToolResult {
     }
     let sequence = cx.dispatch(command).await?;
     Ok(json!({ "sequence": sequence, "targetThreadId": target }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::{Value, json};
+
+    use crate::{
+        Caller, ClientCaller, FilingError, McpConfig, McpService, PeerCall, PeerFailure, Peers,
+        filings::fake::FakeFilings,
+        tests::{Client, agent_of, client, fixture, launch_as_swamp, thread_field},
+    };
+
+    /// The organize result schema takes a Hub filing (third branch) besides `sequence` and
+    /// `settlesWhenTurnEnds`, and refuses a malformed filing.
+    #[test]
+    fn result_schemas_take_a_hub_filing_for_organize() {
+        for good in [
+            json!({"sequence": 3}),
+            json!({"settlesWhenTurnEnds": true}),
+            json!({"filing": {"threadId": "t", "orbitProject": {"id": 7, "slug": "acme"}}}),
+            json!({"filing": {"threadId": "t", "orbitProject": null}}),
+        ] {
+            assert!(
+                crate::tool_result_matches("conn_thread_organize", &good),
+                "{good}"
+            );
+        }
+        for bad in [
+            json!({}),
+            json!({"filing": {"threadId": "t"}}),
+            json!({"filing": {"orbitProject": null}}),
+            json!({"filing": {"threadId": "t", "orbitProject": {"id": 0, "slug": "a"}}}),
+            json!({"filing": {"threadId": "t", "orbitProject": {"id": 7, "slug": ""}}}),
+            json!({"filing": {"threadId": "t", "orbitProject": {"id": 7}}}),
+            json!({"filing": {"threadId": "t", "orbitProject": "acme"}}),
+        ] {
+            assert!(
+                !crate::tool_result_matches("conn_thread_organize", &bad),
+                "{bad}"
+            );
+        }
+    }
+
+    /// `file_project` sends one PUT under this environment and answers the project as the Hub
+    /// holds it (its current slug, not the one passed). The thread's physical project, folder
+    /// and local metadata stay as they were; no engine command runs.
+    #[tokio::test(flavor = "current_thread")]
+    async fn file_project_writes_the_hub_and_answers_its_project() {
+        let f = fixture("organize-hub-file");
+        let mut swamp = Client::open(&f.service, client(true)).await;
+        let thread = launch_as_swamp(&mut swamp, "File", "hang", "full-access", "default").await;
+        let physical = thread_field(&f, &thread, "projectId").await;
+        let cwd = thread_field(&f, &thread, "worktreePath").await;
+        let filed = swamp
+            .ok(
+                "conn_thread_organize",
+                json!({"threadId": thread, "action": "file_project",
+                       "orbitProject": {"id": 84, "slug": "an-old-slug"}}),
+            )
+            .await;
+        assert_eq!(
+            filed,
+            json!({"filing": {"threadId": thread, "orbitProject": {"id": 84, "slug": "nick"}}})
+        );
+        assert_eq!(
+            f.filings.calls(),
+            [("PUT", "env-test".to_owned(), Some(thread.clone()))]
+        );
+        assert!(thread_field(&f, &thread, "orbitProject").await.is_null());
+        assert_eq!(thread_field(&f, &thread, "projectId").await, physical);
+        assert_eq!(thread_field(&f, &thread, "worktreePath").await, cwd);
+
+        let unfiled = swamp
+            .ok(
+                "conn_thread_organize",
+                json!({"threadId": thread, "action": "unfile_project"}),
+            )
+            .await;
+        assert_eq!(
+            unfiled,
+            json!({"filing": {"threadId": thread, "orbitProject": null}})
+        );
+        assert_eq!(f.filings.calls().last().unwrap().0, "DELETE");
+        // Unfiling again is a no-op on the Hub, not a failure.
+        swamp
+            .ok(
+                "conn_thread_organize",
+                json!({"threadId": thread, "action": "unfile_project"}),
+            )
+            .await;
+    }
+
+    /// Authorization, target and input checks run before the Hub is asked; each Hub refusal or
+    /// outage comes back as an error and changes nothing here.
+    #[tokio::test(flavor = "current_thread")]
+    async fn refusals_reach_the_caller_without_a_local_change() {
+        let f = fixture("organize-hub-refusals");
+        let mut swamp = Client::open(&f.service, client(true)).await;
+        let full = launch_as_swamp(&mut swamp, "Full", "hang", "full-access", "default").await;
+        let narrow =
+            launch_as_swamp(&mut swamp, "Narrow", "hang", "approval-required", "plan").await;
+        let project = json!({"id": 84, "slug": "nick"});
+
+        // A read-only client, an agent below the target's modes, an unknown thread, bad input.
+        let mut reader = Client::open(&f.service, client(false)).await;
+        let (code, _) = reader
+            .failure(
+                "conn_thread_organize",
+                json!({"threadId": full, "action": "file_project", "orbitProject": project}),
+            )
+            .await;
+        assert_eq!(code, "capability_denied");
+        let mut agent = Client::open(&f.service, agent_of(&f, &narrow)).await;
+        let (code, _) = agent
+            .failure(
+                "conn_thread_organize",
+                json!({"threadId": full, "action": "file_project", "orbitProject": project}),
+            )
+            .await;
+        assert_eq!(code, "runtime_mode_escalation_denied");
+        let (code, _) = swamp
+            .failure(
+                "conn_thread_organize",
+                json!({"threadId": "missing", "action": "file_project", "orbitProject": project}),
+            )
+            .await;
+        assert_eq!(code, "thread_not_found");
+        let (code, _) = swamp
+            .failure(
+                "conn_thread_organize",
+                json!({"threadId": full, "action": "file_project",
+                       "orbitProject": {"id": 84, "slug": " "}}),
+            )
+            .await;
+        assert_eq!(code, "invalid_request");
+        let (code, _) = swamp
+            .failure(
+                "conn_thread_organize",
+                json!({"threadId": full, "action": "file_project"}),
+            )
+            .await;
+        assert_eq!(code, "invalid_request");
+        assert!(f.filings.calls().is_empty(), "{:?}", f.filings.calls());
+
+        // A project the Hub does not know.
+        let (code, _) = swamp
+            .failure(
+                "conn_thread_organize",
+                json!({"threadId": full, "action": "file_project",
+                       "orbitProject": {"id": 999, "slug": "gone"}}),
+            )
+            .await;
+        assert_eq!(code, "invalid_request");
+        for (failure, expected) in [
+            (FilingError::Denied, "capability_denied"),
+            (FilingError::Unavailable, "orchestration_error"),
+            (FilingError::UnknownEnvironment, "orchestration_error"),
+            (FilingError::Invalid, "orchestration_error"),
+        ] {
+            f.filings.fail(Some(failure));
+            for args in [
+                json!({"threadId": full, "action": "file_project", "orbitProject": project}),
+                json!({"threadId": full, "action": "unfile_project"}),
+            ] {
+                let (code, _) = swamp.failure("conn_thread_organize", args).await;
+                assert_eq!(code, expected, "{failure:?}");
+            }
+        }
+        f.filings.fail(None);
+        assert!(thread_field(&f, &full, "orbitProject").await.is_null());
+        assert!(f.filings.state.lock().unwrap().filings.is_empty());
+        // Other actions still dispatch their engine command.
+        let pinned = swamp
+            .ok(
+                "conn_thread_organize",
+                json!({"threadId": full, "action": "pin"}),
+            )
+            .await;
+        assert!(pinned["sequence"].as_u64().unwrap() > 0);
+    }
+
+    /// A server that does not reach Orbit refuses a filing and never writes it locally.
+    #[tokio::test(flavor = "current_thread")]
+    async fn without_a_hub_a_filing_is_refused() {
+        let f = fixture("organize-hub-none");
+        let service = with(&f, "env-test", None, None);
+        let mut swamp = Client::open(&service, client(true)).await;
+        let thread = launch_as_swamp(&mut swamp, "None", "hang", "full-access", "default").await;
+        let (code, message) = swamp
+            .failure(
+                "conn_thread_organize",
+                json!({"threadId": thread, "action": "file_project",
+                       "orbitProject": {"id": 84, "slug": "nick"}}),
+            )
+            .await;
+        assert_eq!(code, "orchestration_error");
+        assert!(message.contains("Orbit"), "{message}");
+        assert!(thread_field(&f, &thread, "orbitProject").await.is_null());
+    }
+
+    /// `f`'s engine behind a new service in `environment`, with `filings` and `peers`.
+    fn with(
+        f: &crate::tests::Fixture,
+        environment: &str,
+        filings: Option<FakeFilings>,
+        peers: Option<Arc<dyn Peers>>,
+    ) -> Arc<McpService> {
+        let config = &f.service.config;
+        McpService::new(McpConfig {
+            listen_address: "0.0.0.0:4711".parse().unwrap(),
+            refresh_provider: None,
+            files: config.files.clone(),
+            features: crate::Features::default(),
+            worktrees: None,
+            peers,
+            settings: None,
+            pull_requests: None,
+            clone_repository: None,
+            thread_filings: filings.map(|f| Arc::new(f) as Arc<dyn crate::ThreadFilings>),
+            engine: config.engine.clone(),
+            environment_id: environment.into(),
+            label: config.label.clone(),
+            server_version: config.server_version.clone(),
+            platform: config.platform.clone(),
+            providers: config.providers.clone(),
+        })
+    }
+
+    /// Forwards every call to the one linked environment, as its link client.
+    struct Link {
+        there: Mutex<Option<Arc<McpService>>>,
+    }
+
+    impl Peers for Link {
+        fn list(&self) -> conn_engine::BoxFuture<'_, Result<Vec<Value>, String>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+
+        fn get(
+            &self,
+            environment_id: &str,
+        ) -> conn_engine::BoxFuture<'_, Result<Option<crate::LinkInfo>, String>> {
+            let known = environment_id == "env-peer";
+            Box::pin(async move {
+                Ok(known.then(|| crate::LinkInfo {
+                    label: "Peer".into(),
+                    access: "full-access".into(),
+                    expired: false,
+                }))
+            })
+        }
+
+        fn call(&self, call: PeerCall) -> conn_engine::BoxFuture<'_, Result<Value, PeerFailure>> {
+            let there = self.there.lock().unwrap().clone();
+            Box::pin(async move {
+                let there = there.unwrap();
+                assert_eq!(call.environment_id, "env-peer");
+                let caller = Caller::Client(ClientCaller {
+                    session_id: "link-session".into(),
+                    max_runtime_mode: Some("full-access"),
+                    label: "Here".into(),
+                    linked: true,
+                    sender_thread: call.sender.clone(),
+                    ..ClientCaller::default()
+                });
+                crate::tools::call(&there, &caller, &call.tool, call.arguments, None)
+                    .await
+                    .map_err(|error| PeerFailure {
+                        code: "orchestration_error".into(),
+                        message: error.to_string(),
+                    })
+            })
+        }
+    }
+
+    /// A filing for a thread in a linked environment runs there, so it is filed under that
+    /// environment's id, never the one the call came from. Its list and read there show it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_linked_thread_is_filed_under_its_own_environment() {
+        let hub = FakeFilings::with_projects(&[(84, "nick")]);
+        let peer = fixture("organize-hub-peer");
+        let there = with(&peer, "env-peer", Some(hub.clone()), None);
+        let link = Arc::new(Link {
+            there: Mutex::new(Some(there.clone())),
+        });
+        let local = fixture("organize-hub-local");
+        let here = with(&local, "env-test", Some(hub.clone()), Some(link));
+        let thread = {
+            let mut direct = Client::open(&there, client(true)).await;
+            launch_as_swamp(&mut direct, "Remote", "hang", "full-access", "default").await
+        };
+        let mut swamp = Client::open(&here, client(true)).await;
+        let filed = swamp
+            .ok(
+                "conn_thread_organize",
+                json!({"environmentId": "env-peer", "threadId": thread,
+                       "action": "file_project", "orbitProject": {"id": 84, "slug": "nick"}}),
+            )
+            .await;
+        assert_eq!(filed["filing"]["orbitProject"]["slug"], "nick");
+        assert_eq!(
+            hub.calls(),
+            [("PUT", "env-peer".to_owned(), Some(thread.clone()))]
+        );
+        let read = swamp
+            .ok(
+                "conn_thread_read",
+                json!({"environmentId": "env-peer", "threadId": thread}),
+            )
+            .await;
+        assert_eq!(
+            read["thread"]["orbitProject"],
+            json!({"id": 84, "slug": "nick"})
+        );
+        assert_eq!(
+            hub.calls().last().unwrap(),
+            &("GET", "env-peer".to_owned(), None)
+        );
+        assert!(hub.calls().iter().all(|(_, env, _)| env == "env-peer"));
+    }
 }
