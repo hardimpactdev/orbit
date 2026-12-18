@@ -8,6 +8,7 @@
 //! preparation failed), the playbook's fence steps, then `source.removed`.
 
 mod app_dev;
+mod app_prod;
 mod database;
 mod ingress;
 mod websocket;
@@ -37,6 +38,7 @@ static PLAYBOOKS: &[&dyn Playbook] = &[
     &websocket::Websocket,
     &ingress::Ingress,
     &app_dev::AppDev,
+    &app_prod::AppProd,
     &database::Database,
     &Hub,
 ];

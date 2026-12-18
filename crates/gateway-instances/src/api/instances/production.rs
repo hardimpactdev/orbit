@@ -273,6 +273,7 @@ async fn update(
             if let Some(worker) = normalized.as_deref() {
                 crate::api::require_access(&state, &caller, &Scope::Nodes(&[worker])).await?;
                 validate_production_node("worker_node", worker).await?;
+                crate::api::refuse_app_prod_relocation(worker).await?;
             }
             idb::set_worker_node(i.id, normalized.as_deref(), Utc::now()).await?;
         }
@@ -399,8 +400,10 @@ async fn clone(
             ));
         }
         let n = validate_production_node("node", &node).await?;
+        crate::api::refuse_app_prod_relocation(&n.name).await?;
         if let Some(worker) = worker_node.as_deref() {
             validate_production_node("worker_node", worker).await?;
+            crate::api::refuse_app_prod_relocation(worker).await?;
         }
         if idb::production_on(p.id, &n.name).await?.is_some() {
             return Err(ApiError::conflict(
