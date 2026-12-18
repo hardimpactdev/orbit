@@ -24,5 +24,8 @@ tokio = { workspace = true, features = ["sync"] }
 toml_edit = "0.22"
 orbit-http1-server = { path = "../http1-server" }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+
 [lints]
 workspace = true

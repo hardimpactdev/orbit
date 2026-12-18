@@ -137,6 +137,23 @@ async fn the_serving_host_reaches_everything_without_a_grant(app: Application) {
     assert_eq!(status, StatusCode::OK, "{body}");
 }
 
+/// Routes match by HTTP method: `HEAD` reaches a `GET` route, through the node access check too, and answers no body,
+/// while a method the route does not register is refused.
+#[laravel::test(app = crate::app::testing)]
+async fn head_reaches_a_get_route_and_an_unregistered_method_does_not(app: Application) {
+    record_serving().await;
+    let serving = crate::api::tests::SERVING_IP;
+    for uri in ["/health", "/api/v1/gateway/status"] {
+        let res = app.request(Method::HEAD, uri).with_ip(serving).await;
+        assert_eq!(res.status(), StatusCode::OK, "HEAD {uri}");
+        assert_eq!(res.text(), "", "HEAD {uri}");
+    }
+    let (status, _) = from(&app, serving, Method::POST, "/health").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    let (status, _) = from(&app, serving, Method::DELETE, "/api/v1/gateway/status").await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn an_operator_node_needs_a_grant_to_the_gateway_node(app: Application) {
     let mac = operator(&app, "nick", "10.44.0.6", "macos").await;

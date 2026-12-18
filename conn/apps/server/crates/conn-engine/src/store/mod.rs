@@ -127,8 +127,6 @@ pub(crate) struct Store {
     /// Which runs' provider starts were accepted or abandoned. In memory: a restart starts
     /// every active run again, so nothing here outlives the process.
     starts: StartLedger,
-    /// Set when attention events are on (`attention.rs`); raised after a commit that wrote one.
-    pub(crate) attention: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// Set when preexisting outbox title refreshes are on (`thread_push.rs`); raised after a commit that updated a pending row.
     pub(crate) thread_push: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// Raised after a commit that wrote outbox rows (`outbox.rs`): the effect worker wakes.
@@ -251,9 +249,6 @@ pub(crate) struct Tx<'a> {
     starts: &'a mut StartLedger,
     /// The ledger as this write changed it; it replaces the store's on commit only.
     starts_changed: Option<StartLedger>,
-    /// See [`Store::attention`].
-    attention: Option<std::sync::Arc<tokio::sync::Notify>>,
-    attention_written: bool,
     /// See [`Store::thread_push`].
     thread_push: Option<std::sync::Arc<tokio::sync::Notify>>,
     thread_push_written: bool,
@@ -319,7 +314,6 @@ impl Store {
             generates_titles: false,
             providers: conn_provider::ProviderSet::default(),
             starts: StartLedger::default(),
-            attention: None,
             thread_push: None,
             effects_wake: std::sync::Arc::default(),
             published: std::sync::Arc::new(tokio::sync::watch::Sender::new(high)),
@@ -387,8 +381,6 @@ impl Store {
             reserved: None,
             #[cfg(test)]
             before_sqlite_commit: &mut self.before_sqlite_commit,
-            attention: self.attention.clone(),
-            attention_written: false,
             thread_push: self.thread_push.clone(),
             thread_push_written: false,
             effects_wake: self.effects_wake.clone(),

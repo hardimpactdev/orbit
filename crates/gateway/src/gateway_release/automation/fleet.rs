@@ -1366,7 +1366,7 @@ fn risk(node: &db::Node) -> u8 {
         .map(|role| match role.role.as_str() {
             "ingress" => 4,
             "app-prod" => 3,
-            "database" | "websocket" | "vpn" => 2,
+            "database" | "websocket" | "vpn" | "nats" => 2,
             "app-dev" => 0,
             _ => 1,
         })

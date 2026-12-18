@@ -2297,7 +2297,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
                 // The sleeping task instance is eligible for an explicit wake, which the read only offers.
                 assert_eq!(shown["data"]["hub"]["instance_state"], "asleep");
                 assert_eq!(shown["data"]["hub"]["instance_id"], json!(instance));
-                assert_eq!(shown["data"]["hub"]["available_actions"], json!(["complete", "cancel", "wake"]));
+                assert_eq!(shown["data"]["hub"]["available_actions"], json!(["complete", "cancel", "request_changes", "wake"]));
                 assert_eq!(db::instances::get(instance).await.unwrap().unwrap().power, "asleep");
                 // Final usage sampling during teardown needs a reachable Instance.
                 db::instances::set_power(instance, "awake", chrono::Utc::now()).await.unwrap();
@@ -2309,7 +2309,7 @@ async fn live_nats_tasks_provision_and_teardown_use_the_seed_receipt_bootstrap_a
             assert!(!error);
             if ending == "complete" {
                 assert_eq!(before["instance_id"], instance);
-                assert_eq!(before["hub"]["available_actions"], json!(["complete", "cancel"]));
+                assert_eq!(before["hub"]["available_actions"], json!(["complete", "cancel", "request_changes"]));
                 assert_eq!(agents["data"].as_array().unwrap().len(), 2);
             }
             let before_end = PULLS.load(Ordering::SeqCst);

@@ -19,7 +19,7 @@ import release_preview_fixture as fx
 
 BASE = subprocess.run(["git", "rev-parse", "HEAD"], cwd=fx.REPOSITORY, check=True,
                       capture_output=True, text=True).stdout.strip()
-EVERY = sorted([fx.HUB, *fx.TECHNICIANS, *fx.STATIONS, *fx.COMMANDERS, fx.ORBIT_APP])
+EVERY = sorted([fx.HUB, *fx.TECHNICIANS, fx.DNS, *fx.STATIONS, *fx.COMMANDERS, fx.ORBIT_APP])
 CADDY_ROLES = ["app-dev", "app-prod", "ingress", "websocket"]
 real_graph = unittest.skipUnless(os.environ.get("ORBIT_TEST_RELEASE_GRAPH") == "1",
                                  "runs the real selector on the Cargo graphs; set ORBIT_TEST_RELEASE_GRAPH=1")
@@ -145,6 +145,15 @@ class ScenarioTests(unittest.TestCase):
     def test_hub_handler_rebuilds_the_hub_only(self):
         self.check_release(scenario("hub-handler"), [fx.HUB])
 
+    def test_dns_only_rebuilds_the_linux_dns_server_only(self):
+        result = scenario("dns-only")
+        self.check_release(result, [fx.DNS])
+        dns = next(r for r in result["preview"]["release"]["versions"] if r["artifact"] == fx.DNS)
+        self.assertEqual(dns["reasons"], ["crates/dns/src/server.rs: release input of orbit-dns (plan.py)"])
+
+    def test_the_shared_vpn_zone_rebuilds_the_hub_both_technicians_and_dns(self):
+        self.check_release(scenario("vpn-zone-shared"), [fx.HUB, *fx.TECHNICIANS, fx.DNS])
+
     def test_shared_operation_runtime_rebuilds_its_real_consumers(self):
         result = scenario("shared-operation-runtime")
         self.check_release(result, [fx.HUB, *fx.TECHNICIANS, *fx.STATIONS, *fx.COMMANDERS])
@@ -226,8 +235,8 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(len(hub["reasons"]), 2, hub)  # the recipe and the manifest, both named
 
     def test_a_workspace_version_with_a_caddy_pin_keeps_every_orbit_binary_in_phase7(self):
-        self.compare_targets("workspace-version-and-caddy-pin", [fx.HUB, *fx.TECHNICIANS],
-                             [fx.HUB, *fx.TECHNICIANS])
+        self.compare_targets("workspace-version-and-caddy-pin", [fx.HUB, *fx.TECHNICIANS, fx.DNS],
+                             [fx.HUB, *fx.TECHNICIANS, fx.DNS])
 
     def test_retry_compares_with_the_last_success_not_the_failed_attempt(self):
         result = scenario("retry-after-failed-attempt")
@@ -400,7 +409,7 @@ class InterfaceTests(unittest.TestCase):
     def test_package_roles_follow_the_agents_role_table(self):
         every, mapped = rp.package_roles(fx.REPOSITORY, BASE)
         self.assertEqual(mapped["caddy"], CADDY_ROLES)
-        self.assertEqual(every, ["app-dev", "app-prod", "database", "gateway", "ingress", "vpn", "websocket"])
+        self.assertEqual(every, ["app-dev", "app-prod", "database", "gateway", "ingress", "nats", "vpn", "websocket"])
 
     def test_the_cli_prints_the_preview_and_refuses_with_status_1(self):
         script = Path(rp.__file__).resolve()

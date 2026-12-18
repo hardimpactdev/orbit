@@ -20,7 +20,7 @@ sequenceDiagram
   %%> - the WireGuard peer identity and node access (`403`) and the node (`404 not_found`); the node runs Linux (`422 firewall_rule.platform_unsupported`)
   %%> - the port and source are valid (`422 validation.failed`); the Gateway sends them in one form: `80:80` is `80`, host bits masked, an omitted protocol is `any`
   %%> - no other firewall change runs on the node; the Gateway holds one per node (`409 operation.target_busy`)
-  %%> - a deny includes no protected port, whatever its source and protocol: ports derived from Gateway config and node settings (SSH, WireGuard, gateway ports, role ports, database server ports) (`422 firewall_rule.protected_port`), so a deny never cuts the node off
+  %%> - a deny includes no protected port, whatever its source and protocol: ports derived from Gateway config and node settings (SSH, WireGuard, gateway ports, NATS transport ports on `nats`, role ports, database server ports) (`422 firewall_rule.protected_port`), so a deny never cuts the node off
   %%> - an opposite action for the same port, protocol and source is refused (`409 firewall_rule.conflict`); a both-protocol rule beside a single-protocol rule on the same port and source is refused, for either action (`409 firewall_rule.overlap`)
   %%> Allowed:
   %%> - overlapping rules with a different scope, such as a broad deny with an allow for one source

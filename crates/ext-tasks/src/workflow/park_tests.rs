@@ -205,7 +205,9 @@ async fn an_approval_not_yet_republished_keeps_the_task_awake(_app: Application)
 async fn an_open_fixup_subtask_keeps_the_task_awake(_app: Application) {
     let group = task_with_instance().await;
     published(&group).await;
-    feedback::append(&group, &feedback()).await.unwrap();
+    feedback::append(&group, "review:5", "Fix", &feedback::brief(&feedback()))
+        .await
+        .unwrap();
     let fake = fake("awake").await;
     stays_awake(&fake, group.id).await;
 }

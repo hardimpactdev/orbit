@@ -962,6 +962,11 @@ impl ConnApp {
                     app.chat
                         .update(cx, |chat, cx| chat.attach_source(source, window, cx));
                 }
+                crate::panels::RightPanelEvent::OpenImage { name, mime, bytes } => {
+                    let item =
+                        crate::chat::image_viewer::ViewerItem::preloaded(name, mime, bytes.clone());
+                    app.open_image_viewer(vec![item], 0, window, cx);
+                }
                 crate::panels::RightPanelEvent::OpenFile(path) => {
                     app.select_right_panel_surface(PanelSurface::File(path.clone()), cx);
                 }

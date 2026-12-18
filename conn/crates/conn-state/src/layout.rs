@@ -120,6 +120,9 @@ pub enum PanelSurface {
     Kind(RightPanelTab),
     File(String),
     Browser(BrowserTabId),
+    /// An Orbit Project document, read-only in the Files viewer. It needs no thread: the
+    /// document comes from the Orbit Gateway. It is not saved with the thread's tabs.
+    OrbitDocument(crate::OrbitDocumentRef),
 }
 
 impl PanelSurface {
@@ -128,7 +131,7 @@ impl PanelSurface {
     pub fn kind(&self) -> RightPanelTab {
         match self {
             Self::Kind(tab) => tab.clone(),
-            Self::File(_) => RightPanelTab::File,
+            Self::File(_) | Self::OrbitDocument(_) => RightPanelTab::File,
             Self::Browser(_) => RightPanelTab::Browser,
         }
     }
@@ -137,8 +140,17 @@ impl PanelSurface {
     #[must_use]
     pub fn file_path(&self) -> Option<&str> {
         match self {
-            Self::Kind(_) | Self::Browser(_) => None,
+            Self::Kind(_) | Self::Browser(_) | Self::OrbitDocument(_) => None,
             Self::File(path) => Some(path),
+        }
+    }
+
+    /// The Orbit document of an Orbit document surface.
+    #[must_use]
+    pub fn orbit_document(&self) -> Option<&crate::OrbitDocumentRef> {
+        match self {
+            Self::OrbitDocument(document) => Some(document),
+            Self::Kind(_) | Self::File(_) | Self::Browser(_) => None,
         }
     }
 

@@ -76,7 +76,7 @@ In the `review_before_pr` publish mode, the default today, an approved task wait
 
 The Gateway revokes that approval at once, so [`task:complete`](/api/task/complete) can no longer publish it. The task keeps its Instance, branch, agents, receipts and completed subtasks, and nothing is pushed or published. One correction round runs on the whole task: the implementer gets the feedback and the prior candidate, the Project check runs on a new commit, and a fresh independent reviewer reviews it. An approval returns the task to `waiting_for_review` with a new `review_approval_id`, held for a separate decision even if the Project switched to `pr_when_done` meanwhile.
 
-Feedback on a pull request that is already published goes through GitHub instead, as the next section describes. Once every approval publishes at once, no task is held unpublished, and `task:request-changes` goes away with `pr_mode`.
+Feedback on a pull request that is already published goes through GitHub, as the next section describes, or through `task:request-changes`: on a task whose approval is the head of its open pull request, with nothing else running, it starts the same fixup round as trusted GitHub feedback, which wakes the task instance and publishes the new approval to the same pull request.
 
 <div className="flow-at" data-chart="task/request-changes"></div>
 
@@ -202,7 +202,7 @@ Usage and line-diff metrics are **pull-only**: the Gateway pulls them from Conn 
 | [`task:finish`](/api/task/finish) | `task-finish` | Hand an idle interactive task to check, review, and publication (`tasks.finish`). |
 | [`task:cancel`](/api/task/cancel) | `task-cancel` | Cancel a task (`tasks.cancel`). |
 | [`task:complete`](/api/task/complete) | `task-complete` | Finish the cleanup of a task whose pull request merged (`tasks.complete`). |
-| [`task:request-changes`](/api/task/request-changes) | `task-request-changes` | Send an approved task held before publication back for a correction round (`tasks.request_changes`). |
+| [`task:request-changes`](/api/task/request-changes) | `task-request-changes` | Send an approved task back for a correction round before publication, or a fixup round on its open pull request (`tasks.request_changes`). |
 | [`task:resolve-conflicts`](/api/task/resolve-conflicts) | `task-resolve-conflicts` | Ask the task's implementer to resolve a conflict GitHub confirmed on its published pull request, or retry that fix's publication (`tasks.resolve_conflicts`). |
 | [`task:wake`](/api/task/wake) | `task-wake` | Wake a task's sleeping task instance without moving the task on (`tasks.wake`). |
 | [`task:agent:list`](/api/task/agent-list) | `task-agent-list` | List task agents with pull-only usage and diff stats. |

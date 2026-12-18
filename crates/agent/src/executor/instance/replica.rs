@@ -9,6 +9,7 @@ use super::{
 };
 mod inner;
 mod relay;
+mod root;
 use crate::executor::instance_lock;
 use inner::{Side, Stage};
 use orbit_incus::{Local, PoolQuery, State, VolumeRequest};
@@ -332,12 +333,8 @@ impl Store {
     }
 
     fn pull(&self, ctx: &Context, p: &Plan, part: Part, offer: Offer) -> Result<(), ActionError> {
-        let key =
-            crate::credentials::seal_key(&crate::credentials::seal_key_path(&ctx.roles.state))
-                .map_err(|_| invalid())?;
-        let bytes = Zeroizing::new(key.open_sealed(&offer.sealed).map_err(|_| invalid())?);
-        let ticket: Ticket = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
-        let (url, body) = self.pull_request(p, part, &ticket, &offer.operation)?;
+        let ticket = Ticket::open(ctx, &offer)?;
+        let (url, body) = self.pull_request(p, part, &ticket, &offer.operation, &self.driver()?)?;
         route(p.source_ip, p.destination_ip)?;
         self.receive(&ticket, &url, &body, deadline(7000))
     }
@@ -378,9 +375,9 @@ impl Store {
         part: Part,
         ticket: &Ticket,
         operation: &str,
+        driver: &str,
     ) -> Result<(String, Value), ActionError> {
         let source = ticket.source(p, part, operation)?;
-        let driver = self.driver()?;
         let (url, body) = match part {
             Part::Container => {
                 let mut disk = json!({"type":"disk","path":"/","pool":self.pool});
@@ -399,7 +396,7 @@ impl Store {
             }
             Part::Inner => {
                 let mut config =
-                    super::nested::volume_config(&driver, p.nested.as_ref().ok_or_else(invalid)?)?;
+                    super::nested::volume_config(driver, p.nested.as_ref().ok_or_else(invalid)?)?;
                 config.insert(MARK.into(), p.generation.to_string());
                 (
                     format!(
@@ -790,12 +787,16 @@ struct Ticket {
 }
 
 impl Ticket {
-    fn open_refresh(ctx: &Context, offer: &Offer) -> Result<Self, ActionError> {
+    fn open(ctx: &Context, offer: &Offer) -> Result<Self, ActionError> {
         let key =
             crate::credentials::seal_key(&crate::credentials::seal_key_path(&ctx.roles.state))
                 .map_err(|_| invalid())?;
         let bytes = Zeroizing::new(key.open_sealed(&offer.sealed).map_err(|_| invalid())?);
-        let ticket: Ticket = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        serde_json::from_slice(&bytes).map_err(|_| invalid())
+    }
+
+    fn open_refresh(ctx: &Context, offer: &Offer) -> Result<Self, ActionError> {
+        let ticket = Self::open(ctx, offer)?;
         if ticket.inner_transfer != Some(InnerTransfer::ZfsRefresh)
             || offer.inner_transfer != ticket.inner_transfer
         {
@@ -832,6 +833,18 @@ impl Ticket {
         }
         relay::validate_secrets(&self.secrets)
     }
+}
+
+/// Logs Incus's own detail on this node only. The receipt keeps the code and a fixed message.
+fn finish_error(operation: &str, relay_was_active: bool, e: &orbit_incus::Failure) -> String {
+    tracing::warn!(
+        code = e.code,
+        detail = %e.detail,
+        operation,
+        relay_was_active,
+        "replica source migration did not finish"
+    );
+    format!("{}: snapshot migration failed", e.code)
 }
 
 fn offer(
@@ -943,7 +956,10 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
     }
     let cleanup = matches!(
         action,
-        Step::Cleanup { .. } | Step::CleanupSourceStage | Step::CleanupDestinationStage
+        Step::Cleanup { .. }
+            | Step::CleanupSourceStage
+            | Step::CleanupDestinationStage
+            | Step::RemoveRootStage
     );
     let _guard = claim(ctx, &p, cleanup)?;
     let store = if cleanup {
@@ -952,20 +968,46 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         Store::new(ctx, p.nested.is_some())?
     };
     match action {
-        Step::Probe { inner_transfer } => {
+        Step::Probe {
+            inner_transfer,
+            root_transfer,
+        } => {
             let ip = route(p.source_ip, p.destination_ip)?;
             store.capacity(ctx, &p)?;
-            if inner_transfer.is_some() && p.nested.is_some() {
-                return Ok(json!(Probe::Extended {
-                    address: Some(ip),
-                    inner_transfer: if store.driver()? == "zfs" {
-                        inner_transfer
-                    } else {
-                        None
-                    }
-                }));
+            let inner_transfer = inner_transfer.filter(|_| p.nested.is_some());
+            if root_transfer.is_none() && inner_transfer.is_none() {
+                return Ok(json!(ip));
             }
-            return Ok(json!(ip));
+            let zfs = store.driver()? == "zfs";
+            return Ok(json!(Probe::Extended {
+                address: Some(ip),
+                root_transfer: root_transfer.filter(|_| zfs),
+                inner_transfer: inner_transfer.filter(|_| zfs),
+            }));
+        }
+        Step::PullRootRefresh { offer } => {
+            if offer.inner_transfer.is_some() || store.driver()? != "zfs" {
+                return Err(invalid());
+            }
+            let ticket = Ticket::open(ctx, &offer)?;
+            let (url, body) =
+                store.pull_request(&p, Part::Container, &ticket, &offer.operation, "zfs")?;
+            route(p.source_ip, p.destination_ip)?;
+            root::Stage::new(&store, &p).receive(
+                body,
+                |body| store.receive(&ticket, &url, body, deadline(7000)),
+                |body| {
+                    store
+                        .local
+                        .change("POST", &url, Some(body), None, deadline(600))
+                        .map_err(incus_error)
+                        .map_err(Into::into)
+                },
+            )?;
+        }
+        Step::RemoveRootStage => {
+            root::Stage::new(&store, &p).remove()?;
+            return Ok(json!({"generation":p.generation,"root_stage_removed":true}));
         }
         Step::Inspect => return Ok(json!(store.source(&p)?)),
         Step::Offer {
@@ -998,11 +1040,11 @@ pub(in crate::executor) fn run(ctx: &Context, params: &Value) -> Result<Value, A
         Step::Pull { ref offer, .. } if offer.inner_transfer.is_some() => return Err(invalid()),
         Step::Pull { part, offer } => store.pull(ctx, &p, part, offer)?,
         Step::Finish { operation, .. } => {
-            relay::close(&ctx.roles, p.generation, Some(&operation))?;
+            let relay_was_active = relay::close(&ctx.roles, p.generation, Some(&operation))?;
             store
                 .local
                 .finish_migration(&operation, deadline(60))
-                .map_err(incus_error)?;
+                .map_err(|e| finish_error(&operation, relay_was_active, &e))?;
         }
         Step::Verify => {
             let bridge = super::bridge_gateway(&ctx.roles)?
@@ -1116,7 +1158,7 @@ pub(in crate::executor) fn test_close(
     id: uuid::Uuid,
     operation: Option<&str>,
 ) -> Result<(), ActionError> {
-    relay::close(&ctx.roles, id, operation)
+    relay::close(&ctx.roles, id, operation).map(drop)
 }
 
 #[cfg(test)]

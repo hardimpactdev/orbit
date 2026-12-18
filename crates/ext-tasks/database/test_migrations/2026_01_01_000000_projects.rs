@@ -41,5 +41,18 @@ pub(crate) async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query("CREATE TABLE ai_router_guarded_instances (instance_id INTEGER PRIMARY KEY)")
         .statement()
         .await?;
+    tx.query(
+        "CREATE TABLE ai_router_instance_credentials (
+        instance_id       INTEGER PRIMARY KEY,
+        credential        TEXT,
+        credential_sha256 TEXT UNIQUE,
+        guarded           INTEGER NOT NULL DEFAULT 0,
+        issued_at         TEXT,
+        revoked_at        TEXT,
+        updated_at        TEXT NOT NULL
+    )",
+    )
+    .statement()
+    .await?;
     Ok(())
 }

@@ -39,19 +39,22 @@ pub const UNSUPPORTED_OPERATION_IDS: &[(&str, &str)] = &[
     ("conn-instance-destroy", "no caller"),
     ("conn-instance-name-check", "no caller; conn-orbit only names it in doc comments"),
     ("conn-instance-work", "no caller"),
-    ("conn-managed-ack", "GAP: conn-server managed/gateway.rs posts /conn/managed/ack"),
+    (
+        "conn-managed-ack",
+        "RETIRED: conn-server no longer calls it; managed mode was removed in 2D-3",
+    ),
     (
         "conn-managed-authority",
-        "GAP: conn-server managed/gateway.rs posts /conn/managed/authority",
+        "RETIRED: conn-server no longer calls it; managed mode was removed in 2D-3",
     ),
     ("conn-managed-broadcasting-auth", "no caller"),
     (
         "conn-managed-introspect",
-        "GAP: conn-server managed/gateway.rs posts /conn/managed/introspect",
+        "RETIRED: conn-server no longer calls it; managed mode was removed in 2D-3",
     ),
     (
         "conn-managed-realtime",
-        "GAP: conn-server managed/gateway.rs posts /conn/managed/realtime",
+        "RETIRED: conn-server no longer calls it; managed mode was removed in 2D-3",
     ),
     ("conn-managed-token-create", "no caller"),
     (

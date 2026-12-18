@@ -571,6 +571,11 @@ impl SavedThreadPanel {
                     PanelSurface::Kind(tab) => SavedSurface::Panel { tab: tab.clone() },
                     PanelSurface::File(path) => SavedSurface::File { path: path.clone() },
                     PanelSurface::Browser(id) => SavedSurface::Browser { url: url(*id) },
+                    // An Orbit document is read fresh from Hub each time: it is saved as a bare
+                    // file panel, which restore drops, so older builds read the save unchanged.
+                    PanelSurface::OrbitDocument(_) => SavedSurface::Panel {
+                        tab: RightPanelTab::File,
+                    },
                 })
                 .collect(),
         }
@@ -922,6 +927,39 @@ mod tests {
             restored.tabs.tabs(),
             [PanelSurface::Kind(RightPanelTab::Files)]
         );
+    }
+
+    #[test]
+    fn an_orbit_document_tab_is_read_fresh_and_never_restored() {
+        let mut panels = ThreadPanels::default();
+        let mut shown = ThreadPanel::default();
+        panels.switch(Some("a".into()), &mut shown);
+        let document = crate::OrbitDocumentRef::parse("orbit", "341").expect("a document");
+        shown.tabs.activate(PanelSurface::File("src/lib.rs".into()));
+        shown
+            .tabs
+            .activate(PanelSurface::OrbitDocument(document.clone()));
+        assert_eq!(
+            shown.tabs.active().map(PanelSurface::kind),
+            Some(RightPanelTab::File)
+        );
+        assert_eq!(
+            shown.tabs.active().and_then(PanelSurface::orbit_document),
+            Some(&document)
+        );
+        assert_eq!(shown.tabs.active().and_then(PanelSurface::file_path), None);
+        shown.open = true;
+        let json = panels.save(&shown, |_| None).to_json();
+        let saved = SavedThreadPanels::from_json(&json).expect("this format");
+        let mut fresh = ThreadPanels::default();
+        fresh.restore(saved);
+        let mut restored = ThreadPanel::default();
+        fresh.switch(Some("a".into()), &mut restored);
+        assert_eq!(
+            restored.tabs.tabs(),
+            [PanelSurface::File("src/lib.rs".into())]
+        );
+        assert_eq!(restored.tabs.active(), None);
     }
 
     #[test]

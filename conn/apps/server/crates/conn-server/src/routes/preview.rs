@@ -80,7 +80,7 @@ async fn upgrade(
 /// The session a stream ends with when it is revoked or logs out, as `/ws` does.
 pub(crate) type EndsWith = Option<(Arc<AuthStore>, String)>;
 
-/// Attaches a viewer and upgrades to its stream. With a `gate` (managed access) the stream
+/// Attaches a viewer and upgrades to its stream. With a `gate` the stream
 /// checks it before every input and every frame, and ends when it closes. With a `session`
 /// it ends when that session does.
 #[expect(

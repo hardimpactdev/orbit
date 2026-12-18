@@ -792,6 +792,83 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Under SQLite's `BEGIN IMMEDIATE`, a Gateway transaction waits out another process's write lock within the busy
+    /// timeout, concurrent Gateway transactions serialize without losing an update, and a failed one rolls back.
+    #[test]
+    fn transactions_wait_out_another_writer_serialize_and_roll_back() {
+        use orbit_gateway_core::db::{sql, transaction};
+
+        async fn bump() -> laravel::Result<()> {
+            transaction(async |_| {
+                let n: i64 = sql("SELECT n FROM counter")?
+                    .scalar()
+                    .await?
+                    .unwrap_or_default();
+                tokio::task::yield_now().await;
+                sql("UPDATE counter SET n = ?1")?
+                    .bind(n + 1)
+                    .statement()
+                    .await?;
+                Ok(())
+            })
+            .await
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.db");
+        let app = configure(
+            "127.0.0.1:8080",
+            Env::from_iter([(
+                "APP_KEY",
+                laravel::crypt::Encrypter::generate_key(laravel::crypt::Cipher::Aes256Cbc),
+            )]),
+            sqlite(path.to_str().unwrap()),
+        )
+        .create();
+        laravel::testing::__run(app.scope(async || {
+            sql("CREATE TABLE counter (n INTEGER NOT NULL)")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+            sql("INSERT INTO counter (n) VALUES (0)")
+                .unwrap()
+                .statement()
+                .await
+                .unwrap();
+
+            // Another connection holds the write lock for a moment, as the backup's own connection may.
+            let other = rusqlite::Connection::open(&path).unwrap();
+            other
+                .execute_batch("BEGIN IMMEDIATE; UPDATE counter SET n = n + 100;")
+                .unwrap();
+            let started = std::time::Instant::now();
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                other.execute_batch("COMMIT").unwrap();
+            });
+            futures::future::try_join_all((0..8).map(|_| bump()))
+                .await
+                .unwrap();
+            assert!(started.elapsed() >= std::time::Duration::from_millis(250));
+            release.join().unwrap();
+
+            let failed = transaction(async |_| {
+                sql("UPDATE counter SET n = -1")?.statement().await?;
+                Err::<(), _>(laravel::Error::msg("abort"))
+            })
+            .await;
+            assert!(failed.is_err());
+            let n: i64 = sql("SELECT n FROM counter")
+                .unwrap()
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(n, 108);
+        }));
+    }
+
     /// The schema as SQLite reports it: each column with its type, `NOT NULL`, default and key, each foreign key, and
     /// each index and trigger with its SQL.
     async fn schema() -> String {
@@ -998,6 +1075,7 @@ mod tests {
             "CREATE INDEX capacity_reservations_node ON capacity_reservations (node)".to_owned(),
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),
+            "DROP TABLE ai_router_instance_credentials".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
             "DROP TABLE task_agent_turns".to_owned(),
             "DROP TABLE task_role_models".to_owned(),
@@ -1367,9 +1445,13 @@ mod tests {
                 "ALTER TABLE projects DROP COLUMN mail",
                 "DROP INDEX routes_mailpit_node",
                 "ALTER TABLE routes DROP COLUMN mailpit",
+                // A Gateway from before Project icons and per-Instance AI Router credentials: projects
+                // without their icon columns, and the AI Router extension's earlier tables only.
                 "ALTER TABLE projects DROP COLUMN icon_revision",
                 "ALTER TABLE projects DROP COLUMN icon",
                 "DELETE FROM migrations WHERE migration = '2026_12_18_090000_project_icons'",
+                "DROP TABLE ai_router_instance_credentials",
+                "DELETE FROM migrations WHERE migration = '2026_12_18_000000_ai_router_instance_credentials'",
                 "UPDATE migrations SET batch = 42 WHERE migration = '2026_12_07_000000_schema'",
             ] {
                 db::sql(statement).unwrap().statement().await.unwrap();

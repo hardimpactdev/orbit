@@ -14,6 +14,7 @@ pub mod file_path;
 mod mermaid;
 mod navigation;
 mod navigator;
+mod orbit_document;
 mod tree;
 mod view_prefs;
 
@@ -44,6 +45,9 @@ use std::sync::Arc;
 
 use self::file_kind::PreviewKind;
 use self::file_path::Crumb;
+pub use self::orbit_document::{
+    LocalFuture, OrbitDocumentContent, OrbitDocumentSource, OrbitDocumentView, document_ref_of_url,
+};
 use self::tree::FileTreeState;
 use conn_contract::source::{SourceLines, SourceSelection};
 use conn_ui::chrome::{ConnTooltipExt as _, FloatingSurfaceExt as _};
@@ -156,6 +160,12 @@ pub enum FilesEvent {
     OpenInBrowser(String),
     Attach(SourceSelection),
     Definition(conn_contract::source::SourceLocation),
+    /// Open this picture of an Orbit document in the image viewer.
+    OpenImage {
+        name: String,
+        mime: String,
+        bytes: Arc<[u8]>,
+    },
 }
 
 impl gpui_kit::EventEmitter<FilesEvent> for FilesPanel {}
@@ -359,6 +369,10 @@ pub struct FilesPanel {
     thread_id: Option<String>,
     /// The open file shows its rendered view (Markdown, diagram or table) instead of its source.
     render_preview: bool,
+    /// The Orbit document the file tab shows instead of a workspace file.
+    orbit: Option<orbit_document::OrbitDocumentState>,
+    /// Reads Orbit documents; `conn-app` sets it.
+    orbit_source: Option<Rc<dyn OrbitDocumentSource>>,
 }
 
 struct PendingReveal {
@@ -457,6 +471,8 @@ impl FilesPanel {
             search_error: None,
             thread_id: None,
             render_preview: false,
+            orbit: None,
+            orbit_source: None,
         }
     }
 
@@ -590,6 +606,7 @@ impl FilesPanel {
 
     pub fn reset_preview(&mut self, cx: &mut Context<'_, Self>) {
         self.preview_generation = self.preview_generation.wrapping_add(1);
+        self.drop_orbit_document(cx);
         let previous = std::mem::replace(&mut self.preview, PreviewState::Empty);
         release_preview_image(previous, cx);
         self.mermaid = None;
@@ -1008,6 +1025,9 @@ impl FilesPanel {
         let PreviewState::Loaded { path, .. } = &self.preview else {
             return None;
         };
+        if orbit_document::is_orbit_path(path) {
+            return None;
+        }
         let editor = self.editor.as_ref()?.read(cx);
         let range = editor.selected_range();
         if range.is_empty() {
@@ -1048,9 +1068,11 @@ impl FilesPanel {
     }
 
     fn remember_text(&mut self, preview: PreviewState) {
+        // An Orbit document is read from Hub each time it opens, never from here.
         if let PreviewState::Loaded {
             path, raw_contents, ..
         } = &preview
+            && !orbit_document::is_orbit_path(path)
             && raw_contents.len() <= 512 * 1024
         {
             self.recent_text.retain(
@@ -1128,6 +1150,7 @@ impl FilesPanel {
     fn open_file(&mut self, path: String, cx: &mut Context<'_, Self>) {
         self.preview_generation = self.preview_generation.wrapping_add(1);
         let generation = self.preview_generation;
+        self.drop_orbit_document(cx);
         self.pending_path = None;
         self.definition_lookup = None;
         self.definition_press = None;
@@ -1563,6 +1586,10 @@ impl FilesPanel {
         let muted = to_hsla(self.tokens.muted_foreground);
         let control_border = to_hsla(self.tokens.shell_divider_header);
         let mut row = conn_ui::chrome::toolbar_row(&self.tokens).p(px(TOOLBAR_PAD_PX));
+        // An Orbit document has no breadcrumbs or explorer: its read-only header instead.
+        if let Some(header) = self.render_orbit_header(cx) {
+            return row.child(header);
+        }
         if let Some(path) = self.preview.path() {
             // The path sits straight on the panel: no back button and no pill, a 4px inset.
             row = row
@@ -1952,24 +1979,28 @@ impl FilesPanel {
             );
         }
         let menu_path = path.to_owned();
-        group = group.child(
-            self.toolbar_button(
-                "files-preview-more-btn",
-                "panel.files.preview-more",
-                "More actions",
-                "superhero/more-horizontal.svg",
-                self.row_menu.is_some(),
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.row_menu = Some(RowMenu {
-                        path: menu_path.clone(),
-                        position: event.position,
-                    });
-                    cx.notify();
-                }),
-            )
-            .test_support(),
-        );
+        // An Orbit document's file actions (add to chat, reveal, copy path) do not apply.
+        let more = !orbit_document::is_orbit_path(path);
+        if more {
+            group = group.child(
+                self.toolbar_button(
+                    "files-preview-more-btn",
+                    "panel.files.preview-more",
+                    "More actions",
+                    "superhero/more-horizontal.svg",
+                    self.row_menu.is_some(),
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.row_menu = Some(RowMenu {
+                            path: menu_path.clone(),
+                            position: event.position,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .test_support(),
+            );
+        }
         Some(
             h_flex()
                 .absolute()
@@ -2238,10 +2269,25 @@ impl FilesPanel {
                 .justify_center()
                 .child(muted_message("Select a file to preview.", muted)),
             PreviewState::Loading(_) if !self.loading_hint => container,
+            PreviewState::Loading(_) if self.orbit.is_some() => container
+                .items_center()
+                .justify_center()
+                .child(muted_message("Loading Orbit document\u{2026}", muted)),
             PreviewState::Loading(path) => container
                 .items_center()
                 .justify_center()
                 .child(muted_message(&format!("Loading {path}…"), muted)),
+            PreviewState::Error { message, .. } if self.orbit.is_some() => container
+                .items_center()
+                .justify_center()
+                .px(px(16.0))
+                .child(
+                    div()
+                        .id("files-orbit-error")
+                        .a11y_group("panel.files.orbit-document.error", message.clone())
+                        .test_support()
+                        .child(muted_message(message, muted)),
+                ),
             PreviewState::Error { path, message } => container
                 .items_center()
                 .justify_center()
@@ -2250,6 +2296,14 @@ impl FilesPanel {
                     &format!("Could not read {path}: {message}"),
                     muted,
                 )),
+            PreviewState::Image { image, .. } if self.orbit.is_some() => {
+                let image = image.clone();
+                container
+                    .items_center()
+                    .justify_center()
+                    .p(px(12.0))
+                    .child(self.render_orbit_image(&image, cx))
+            }
             PreviewState::Image { image, .. } => container
                 .items_center()
                 .justify_center()
@@ -2307,6 +2361,13 @@ impl FilesPanel {
                         &file_kind::parse_delimited(raw_contents, delimiter, file_kind::MAX_TABLE_ROWS),
                         cx,
                     ),
+                    _ if orbit_document::is_orbit_path(path) => {
+                        let (path, raw_contents) = (path.clone(), raw_contents.clone());
+                        container
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .child(self.render_orbit_markdown(&path, &raw_contents, cx))
+                    }
                     _ => container.px(px(16.0)).py(px(12.0)).child(match &self.markdown {
                         Some(render) => render(&format!("file-preview-{path}"), raw_contents, &self.tokens),
                         None => div().child(raw_contents.clone()).into_any_element(),
@@ -2322,7 +2383,8 @@ impl FilesPanel {
                 let family = crate::editor_settings::family(cx);
                 let font_id = cx.text_system().resolve_font(&gpui_kit::font(family.clone()));
                 let size = px(prefs.font_size);
-                let is_php_navigable = path.ends_with(".php") && !*truncated;
+                let is_php_navigable =
+                    path.ends_with(".php") && !*truncated && !orbit_document::is_orbit_path(path);
                 let editor = self.editor.get_or_insert_with(|| {
                     let language = (raw_contents.len() <= 512 * 1024)
                         .then(|| std::path::Path::new(path).extension()?.to_str())
@@ -2804,11 +2866,16 @@ impl Render for FilesPanel {
                         .children(self.render_file_controls(cx)),
                 )
                 .into_any_element();
+            let body = if self.orbit.is_some() {
+                editor
+            } else {
+                self.render_file_split(editor, navigator, cx)
+            };
             return v_flex()
                 .size_full()
                 .min_w_0()
                 .child(header)
-                .child(self.render_file_split(editor, navigator, cx))
+                .child(body)
                 .children(self.render_row_menu(cx))
                 .into_any_element();
         }

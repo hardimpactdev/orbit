@@ -56,7 +56,7 @@ whose derived slots are emptied it writes the same bytes on every run, and runni
 output changes nothing.
 
 The published digest of `docs/openapi.json` at this tree is
-`80aef3d7e37a67672e056ce2474313f8208fa1e8f322e428c24d749b8732423d`. `openapi.source` and
+`723a6fe9f875a0d150fc5cd1903ceeb3155533ebd1ff86a0a4a62b9498f8f0a1`. `openapi.source` and
 `typescript/gateway-bridge.export.ts` pin it, and the Gateway serves it in
 `X-Orbit-OpenAPI-SHA256`. Any later change to the document changes all four together.
 
@@ -153,7 +153,7 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
    call in shipped Conn code and in Orbit's own clients (a nested fleet's local Gateway apart),
    ids that only an allowlist arm or a generated client declares, and test-only code, each kept
    apart. Every call to no served operation is printed with its status, file and owner:
-   retirement candidates (the release 2214 GAP ids and `managed/attention`), deferred iPhone push
+   retirement candidates (the release 2214 GAP ids), deferred iPhone push
    calls, the Desktop toolbar's repair and the test-only panels read. A served id with no in-tree
    client is reported as reached from outside the tree (an operator's HTTP or MCP client, a panel),
    never as unused.
@@ -190,9 +190,10 @@ directly (no build slots, no disk floor). `CARGO_NET_OFFLINE=true` keeps cargo f
    `conn/apps/ios/scripts/thread-inventory-gateway.test.mjs`, on the `node` on `PATH`). The step
    prints how many ids are generated, defined in Rust and unsupported, checks that the `contract`
    ids are the four above, and counts and lists the historical GAP ids: release 2214 ids that
-   are unsupported and that Conn code still calls (5 at this tree, counted from `operations.txt`;
+   are unsupported and that Conn code still calls (1 at this tree, counted from `operations.txt`;
    it was 5 before `conn-thread-record` and `conn-pairing-show` were found, then 7 until 2B-7
-   retired `conn-pairing-create` and `conn-pairing-show`). Release
+   retired `conn-pairing-create` and `conn-pairing-show`, then 5 until 2D-3 removed managed mode's
+   four `conn-managed-*` calls). Release
    2214's 46 ids are a frozen regression fixture (`conn-gateway-api`'s `tests/release-2214.txt`,
    checked by `every_release_2214_operation_is_generated_or_unsupported`), not the active
    coverage, which is step 2's join.
@@ -326,7 +327,7 @@ Wire contracts that more than one project in this monorepo builds against. Each 
 
 | Crate | Wire | Used by |
 | --- | --- | --- |
-| `target-notices` (`orbit-target-notices`) | A managed Conn target's `TARGET_NOTICES` over Orbit NATS | `conn/apps/server` (conn-server) |
+| `target-notices` (`orbit-target-notices`) | A managed Conn target's `TARGET_NOTICES` over Orbit NATS | None since 2D-3 removed conn-server's managed mode |
 | `gateway-operations` (`orbit-gateway-operations`) | The Gateway's `conn-environment-session`, `operation-show`, `instance-wake` and `conn-me`: definitions and wire types | Orbit's Gateway, and `conn-gateway-api` (and through it `conn-orbit` and `conn-server`) |
 | `gateway-openapi` (`orbit-gateway-openapi`) | The exporter that writes those operations into `../docs/openapi.json` | No crate: run it as a binary |
 

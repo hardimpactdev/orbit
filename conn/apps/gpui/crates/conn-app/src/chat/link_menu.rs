@@ -9,7 +9,7 @@ use conn_contract::{
     OrchestrationV2Command, OrchestrationV2CommandThreadPullRequestLink,
     OrchestrationV2CommandThreadPullRequestUnlink, ThreadPullRequestLinkSource, lit,
 };
-use conn_desktop::control::{is_conn_scheme, is_web_url, parse_deep_link};
+use conn_desktop::control::{is_conn_scheme, is_web_url, parse_deep_link, parse_document_link};
 use conn_theme::Tokens;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -309,7 +309,8 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if is_conn_scheme(href) {
+        // An Orbit document link (`orbit://document/…` too) opens in the app, never the system.
+        if is_conn_scheme(href) || parse_document_link(href).is_some() {
             let href = href.trim().to_owned();
             let items = conn_link_menu_items(&href);
             self.show_menu(href, items, position, window, cx);

@@ -925,6 +925,12 @@ async fn end_to_end_station_and_technician_sign_retain_replay_and_refuse_changed
 async fn fleet_readiness_defers_older_technician_without_spending_one_use_key_then_signs_after_update(
     app: Application,
 ) {
+    // The test thread's runtime holds its future on the 2 MiB test stack; this one's state machine outgrows it
+    // inside laravel-rust 0.4.0's application scope, so it runs from the heap.
+    Box::pin(fleet_readiness_deferral_cases(app)).await;
+}
+
+async fn fleet_readiness_deferral_cases(app: Application) {
     record_serving().await;
     let (_dir, db_path) = private_test_db_dir();
     let mini_calls = Arc::new(AtomicUsize::new(0));
@@ -1626,6 +1632,12 @@ fn storage_root_protects_all_ancestor_parents_and_leaf_permissions() {
 async fn recovers_from_offline_login_and_locked_keychain_without_double_signing_or_bypassing_conflict(
     app: Application,
 ) {
+    // The test thread's runtime holds its future on the 2 MiB test stack; this one's state machine outgrows it
+    // inside laravel-rust 0.4.0's application scope, so it runs from the heap.
+    Box::pin(offline_login_and_locked_keychain_cases(app)).await;
+}
+
+async fn offline_login_and_locked_keychain_cases(app: Application) {
     record_serving().await;
     let (_dir, db_path) = private_test_db_dir();
     let mini_calls = Arc::new(AtomicUsize::new(0));
@@ -3687,6 +3699,12 @@ async fn commander_fleet_readiness_and_independent_recovery_preserve_key_until_m
 async fn commander_fleet_readiness_is_independent_of_app_commit_for_newer_gpui_and_older_proof_inputs(
     app: Application,
 ) {
+    // The test thread's runtime holds its future on the 2 MiB test stack; this one's state machine outgrows it
+    // inside laravel-rust 0.4.0's application scope, so it runs from the heap.
+    Box::pin(commander_fleet_readiness_app_commit_cases(app)).await;
+}
+
+async fn commander_fleet_readiness_app_commit_cases(app: Application) {
     const PROOF_OLD: &str = "0000000000000000000000000000000000000001";
     const AGENT_PRE_ACTIVATION: &str = "1111111111111111111111111111111111111112";
     const AGENT_COMPATIBLE: &str = "2222222222222222222222222222222222222223";
@@ -4589,6 +4607,12 @@ async fn commander_cef_resolver_verifies_real_228_persisted_sqlite_record_and_li
 async fn darwin_technician_bootstrap_post_migration_provenance_and_invalid_signer_refusals(
     app: Application,
 ) {
+    // The test thread's runtime holds its future on the 2 MiB test stack; this one's state machine outgrows it
+    // inside laravel-rust 0.4.0's application scope, so it runs from the heap.
+    Box::pin(darwin_technician_bootstrap_cases(app)).await;
+}
+
+async fn darwin_technician_bootstrap_cases(app: Application) {
     record_serving().await;
     let (_dir, db_path) = private_test_db_dir();
     let mini_calls = Arc::new(AtomicUsize::new(0));
@@ -4911,6 +4935,12 @@ async fn darwin_technician_bootstrap_post_migration_provenance_and_invalid_signe
 async fn darwin_technician_signing_allows_rolled_back_mini_via_confirmed_intent_and_rejects_mismatches(
     app: Application,
 ) {
+    // The test thread's runtime holds its future on the 2 MiB test stack; this one's state machine outgrows it
+    // inside laravel-rust 0.4.0's application scope, so it runs from the heap.
+    Box::pin(darwin_technician_rolled_back_mini_cases(app)).await;
+}
+
+async fn darwin_technician_rolled_back_mini_cases(app: Application) {
     const COMMIT_3: &str = "7777777777777777777777777777777777777777";
     const COMMIT_4: &str = "8888888888888888888888888888888888888888";
 

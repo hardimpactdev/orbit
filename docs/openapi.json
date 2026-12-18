@@ -1350,7 +1350,7 @@
                       "$ref": "#/components/schemas/RoleName"
                     },
                     "default": [],
-                    "description": "Initial roles to apply to the node (sorted and deduplicated before saving). Incompatible role pairs and singleton roles (`gateway`, `vpn`, `websocket`) already held by another node are refused with `422 node.role_conflict`. `vpn` is protected from generic mutation after enrollment and must be assigned here.",
+                    "description": "Initial roles to apply to the node (sorted and deduplicated before saving). Incompatible role pairs and singleton roles (`gateway`, `vpn`, `websocket`, `nats`) already held by another node are refused with `422 node.role_conflict`. `vpn` and `nats` are protected from generic mutation after enrollment and must be assigned here.",
                     "example": [
                       "app-dev"
                     ]
@@ -1441,7 +1441,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`gateway`, `vpn`, `websocket`) already assigned to another node (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`).",
+            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`gateway`, `vpn`, `websocket`, `nats`) already assigned to another node (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2123,7 +2123,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, unknown field, unknown or unassigned role, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "description": "Invalid body, unknown field, unknown or unassigned role, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2244,7 +2244,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body, unknown role, invalid `settings`, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `websocket`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
+            "description": "Invalid request body, unknown role, invalid `settings`, protected role `vpn` or `nats` (`details.role`: `Role [<role>] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `websocket`, `nats`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2328,7 +2328,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "422": {
-            "description": "`force` is not `true` (`validation.failed`, message `Use --force to remove this node role.`, `details` `{field: force, reason: destructive_consent_required, role}`), unknown role, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), the body is not a JSON object of `force` and `purge_data` booleans, `purge_data` is `true` without `force: true` (`details.force` contains `The force field must be true when purge data is requested.`), or `Idempotency-Key` is invalid (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
+            "description": "`force` is not `true` (`validation.failed`, message `Use --force to remove this node role.`, `details` `{field: force, reason: destructive_consent_required, role}`), unknown role, protected role `vpn` or `nats` (`details.role`: `Role [<role>] is protected from generic mutation.`), the body is not a JSON object of `force` and `purge_data` booleans, `purge_data` is `true` without `force: true` (`details.force` contains `The force field must be true when purge data is requested.`), or `Idempotency-Key` is invalid (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -11070,7 +11070,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, unknown field, no node to converge, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "description": "Invalid body, unknown field, no node to converge, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13995,7 +13995,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including Hub (`gateway`) and the protected `vpn` role even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, or an ineligible ingress Route or destination), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
+            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including Hub (`gateway`) and the protected `vpn` and `nats` roles even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, or an ineligible ingress Route or destination), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -22661,11 +22661,11 @@
       ],
       "post": {
         "operationId": "task-request-changes",
-        "summary": "Request changes on a held, approved task",
+        "summary": "Request changes on an approved task",
         "tags": [
           "Tasks"
         ],
-        "description": "Sends an approved automated task that is held for review before publication (`waiting_for_review` under `review_before_pr`, no pull request, no release started) back for one correction round on its own copy and branch. Bind the request to the approval `task:show` names in `hub.review_approval_id`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, the Project check requires a changed commit, and a fresh independent reviewer reviews the whole combined candidate. The new approval is held again, even if the Project switched to `pr_when_done`, with a new `review_approval_id`. Nothing is pushed, published, merged or removed. Repeat a `request_id` with the same `feedback` and `review_approval_id` to get the original Operation back after a lost response, a restart or later rounds.",
+        "description": "Sends an approved automated task back for one round on its own copy and branch. An approval held for review before publication (`waiting_for_review` under `review_before_pr`, no pull request, no release started) gets a correction round. An approval that is the head of the task's open pull request, with no publication, conflict round, merge or attention holding the task, gets the fixup round trusted GitHub feedback starts: GitHub must still show the pull request open on that head, a queued pull request leaves the merge queue before anything is recorded, a sleeping task instance wakes, and the approved fixup is published to the same pull request. Bind the request to the approval `task:show` names in `hub.review_approval_id`. The approval is revoked in the same step that records the request, so `task:complete` refuses the task until a new approval exists. The implementer receives the exact feedback once with the prior candidate, the Project check requires a changed commit, and a fresh independent reviewer reviews the whole combined candidate. Before publication the new approval is held again, even if the Project switched to `pr_when_done`, with a new `review_approval_id`, and nothing is pushed, published, merged or removed. Repeat a `request_id` with the same `feedback` and `review_approval_id` to get the original Operation back after a lost response, a restart or later rounds.",
         "parameters": [
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -22724,7 +22724,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is interactive or not waiting for review with an approved candidate (`tasks.not_correctable`), publication started or may have started (`tasks.publication_started`), the task has no active restricted copy of its own (`tasks.instance_unavailable`), `review_approval_id` is not the current approval (`tasks.approval_stale`), or `request_id` was used with a different `feedback` or `review_approval_id` (`tasks.idempotency_conflict`).",
+            "description": "Tasks is disabled (`extension.disabled`), another task command holds the task (`extension.busy`), the record is a subtask (`tasks.subtask_lifecycle`), the task is interactive or not waiting for review with an approved candidate (`tasks.not_correctable`), the approval is neither held before publication nor the idle head of the open pull request, or trusted feedback waits (`tasks.publication_started`), the task has no active restricted copy of its own (`tasks.instance_unavailable`), `review_approval_id` is not the current approval (`tasks.approval_stale`), or `request_id` was used with a different `feedback` or `review_approval_id` (`tasks.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -22735,6 +22735,16 @@
           },
           "422": {
             "description": "Invalid task ID, `review_approval_id`, `feedback` or `request_id` (`validation_failed`).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "On a published pull request, GitHub could not be read or did not dequeue it (`github.unavailable`). Nothing was recorded.",
             "content": {
               "application/json": {
                 "schema": {
@@ -26861,7 +26871,8 @@
           "database",
           "websocket",
           "vpn",
-          "ingress"
+          "ingress",
+          "nats"
         ],
         "description": "Role assigned to a node."
       },
