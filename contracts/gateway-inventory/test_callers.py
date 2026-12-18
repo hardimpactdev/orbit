@@ -66,9 +66,9 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (34, 79, 1))
-        self.assertEqual(counts["served_ids_called"], 48)
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 44, "orbit": 4, "orbit_local": 2})
+                          counts["use_records_test_only"]), (37, 82, 1))
+        self.assertEqual(counts["served_ids_called"], 51)
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 47, "orbit": 4, "orbit_local": 2})
 
     def test_the_known_gaps_and_their_states(self):
         state = {(c["method"], c["path"]): (c["status"], c["id"]) for c in self.calls
@@ -90,7 +90,7 @@ class RealTree(unittest.TestCase):
                           if o["kind"] == "classified"},
                          {"OrbitProfileClient::list_panels": "test-only"})
         arms = [c for c in self.calls if c["kind"] == "allowlist"]
-        self.assertEqual(len(arms), 34)
+        self.assertEqual(len(arms), 37)
         self.assertTrue(all(c["status"] == "supported" and c["id"] for c in arms))
 
 

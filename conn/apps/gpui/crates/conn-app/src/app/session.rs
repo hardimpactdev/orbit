@@ -116,7 +116,9 @@ impl ConnApp {
                 });
                 let file = active.and_then(|surface| match surface {
                     PanelSurface::File(path) => Some(path.clone()),
-                    PanelSurface::Kind(_) | PanelSurface::Browser(_) => None,
+                    PanelSurface::Kind(_)
+                    | PanelSurface::Browser(_)
+                    | PanelSurface::OrbitDocument(_) => None,
                 });
                 // Avoid saving `RightPanelTab::File` without its file path.
                 let tab = if matches!(tab, Some(RightPanelTab::File)) && file.is_none() {

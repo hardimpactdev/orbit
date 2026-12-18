@@ -39,6 +39,83 @@ pub enum DeepLink {
     },
     /// `conn://open-workspace?path=<abs-path>` or `conn://workspace-root?path=<abs-path>`.
     WorkspaceRoot(String),
+    /// `conn://document/<project>/<entry>` (also `conn-dev://`, `orbit://`, `orbit-dev://`): an
+    /// Orbit Project document to open read-only in the Files panel.
+    Document(DocumentLink),
+}
+
+/// An Orbit Project document a link names: `<scheme>://document/<project>/<entry>`, where the
+/// scheme is `conn`, `conn-dev`, `orbit` or `orbit-dev`, the project is a slug or a positive
+/// numeric id (`^[A-Za-z0-9_-]{1,63}$`) and the entry a positive integer. Hub writes these links
+/// (`[Name](conn://document/orbit/341)`).
+///
+/// Only the exact host `document` counts, so the app's own `conn://document-start` and
+/// `conn://annotations` labels never read as one. A query or fragment is ignored for now, so a
+/// later `?version=` or `#L10` still opens the document.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DocumentLink {
+    pub project: String,
+    pub entry: u64,
+}
+
+/// The schemes a document link may be written in.
+const DOCUMENT_SCHEMES: [&str; 4] = ["conn", "conn-dev", "orbit", "orbit-dev"];
+const DOCUMENT_HOST: &str = "document/";
+/// The longest Project slug Hub accepts.
+const MAX_DOCUMENT_PROJECT_LEN: usize = 63;
+
+/// Reads a whole string as an Orbit document link, or `None`. Surrounding whitespace is ignored;
+/// whitespace, angle brackets, parentheses or quotes inside are not (see
+/// [`is_thread_link_terminator`]), so a link cut out of prose reads the same as a Markdown
+/// destination.
+#[must_use]
+pub fn parse_document_link(raw: &str) -> Option<DocumentLink> {
+    let raw = raw.trim();
+    let (scheme, rest) = raw.split_once("://")?;
+    if !DOCUMENT_SCHEMES
+        .iter()
+        .any(|candidate| scheme.eq_ignore_ascii_case(candidate))
+    {
+        return None;
+    }
+    let head = rest.get(..DOCUMENT_HOST.len())?;
+    if !head.eq_ignore_ascii_case(DOCUMENT_HOST) {
+        return None;
+    }
+    let rest = &rest[DOCUMENT_HOST.len()..];
+    if rest.chars().any(is_thread_link_terminator) {
+        return None;
+    }
+    let path = rest.split(['?', '#']).next().unwrap_or_default();
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let (project, entry) = path.split_once('/')?;
+    let project_ok = (1..=MAX_DOCUMENT_PROJECT_LEN).contains(&project.len())
+        && project
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    let digits = entry.as_bytes();
+    let entry_ok = !digits.is_empty() && digits[0] != b'0' && digits.iter().all(u8::is_ascii_digit);
+    if !project_ok || !entry_ok {
+        return None;
+    }
+    Some(DocumentLink {
+        project: project.to_owned(),
+        entry: entry.parse().ok()?,
+    })
+}
+
+/// Whether `text` at `at` starts a document link scheme (`conn://document/`, `conn-dev://…`,
+/// `orbit://…`, `orbit-dev://…`), case-insensitively. Prose scanners use it to find bare links.
+#[must_use]
+pub fn starts_document_link(text: &str) -> bool {
+    DOCUMENT_SCHEMES.iter().any(|scheme| {
+        let prefix_len = scheme.len() + 3 + DOCUMENT_HOST.len();
+        text.get(..prefix_len).is_some_and(|head| {
+            head.get(..scheme.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+                && head[scheme.len()..].eq_ignore_ascii_case(&format!("://{DOCUMENT_HOST}"))
+        })
+    })
 }
 
 /// A thread a link names: `conn://thread/<environmentId>/<threadId>`, or the older
@@ -144,7 +221,8 @@ fn read_thread_link(raw: &str, ends: fn(char) -> bool) -> Option<ThreadLink> {
     })
 }
 
-/// Parses a `conn://`, `conn-dev://`, `t3code://`, or `t3code-dev://` URL, or a thread link
+/// Parses a `conn://`, `conn-dev://`, `t3code://`, or `t3code-dev://` URL, an Orbit document
+/// link ([`parse_document_link`], which also takes `orbit://` and `orbit-dev://`), or a thread link
 /// ([`parse_thread_link`], whose ids may here hold `)` or a quote, as the Conn Server writes
 /// them: taken as written, never decoded).
 ///
@@ -152,6 +230,9 @@ fn read_thread_link(raw: &str, ends: fn(char) -> bool) -> Option<ThreadLink> {
 /// sign-in callbacks like `conn://app/welcome`).
 #[must_use]
 pub fn parse_deep_link(raw: &str) -> Option<DeepLink> {
+    if let Some(link) = parse_document_link(raw) {
+        return Some(DeepLink::Document(link));
+    }
     if let Some(link) = read_thread_link(raw, char::is_whitespace) {
         return Some(DeepLink::Thread {
             thread_id: link.thread_id,
@@ -681,13 +762,109 @@ async fn handle_connection(
     }
 }
 
-#[cfg(test)]
 #[expect(
     clippy::panic_in_result_fn,
     reason = "tests assert expected control socket responses and use ? for setup"
 )]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn doc(project: &str, entry: u64) -> Option<DocumentLink> {
+        Some(DocumentLink {
+            project: project.to_owned(),
+            entry,
+        })
+    }
+
+    #[test]
+    fn parses_document_links_in_all_four_schemes() {
+        for raw in [
+            "conn://document/orbit/341",
+            "conn-dev://document/orbit/341",
+            "orbit://document/orbit/341",
+            "orbit-dev://document/orbit/341",
+            "  conn://document/orbit/341/  ",
+            "CONN://Document/orbit/341",
+            "conn://document/orbit/341?version=2",
+            "conn://document/orbit/341#L10-L20",
+        ] {
+            assert_eq!(parse_document_link(raw), doc("orbit", 341), "{raw}");
+            assert_eq!(
+                parse_deep_link(raw),
+                Some(DeepLink::Document(DocumentLink {
+                    project: "orbit".to_owned(),
+                    entry: 341
+                })),
+                "{raw}"
+            );
+        }
+        assert_eq!(parse_document_link("conn://document/42/7"), doc("42", 7));
+        assert_eq!(
+            parse_document_link("orbit://document/my_proj-2/18446744073709551615"),
+            doc("my_proj-2", u64::MAX)
+        );
+    }
+
+    #[test]
+    fn document_links_never_take_the_apps_own_labels_or_other_routes() {
+        for raw in [
+            "conn://document-start",
+            "conn://document-start/orbit/341",
+            "conn://documents/orbit/341",
+            "conn://annotations",
+            "conn://annotations/orbit/341",
+            "conn://document",
+            "conn://document/",
+            "conn://document/orbit",
+            "conn://document/orbit/",
+            "conn://document/orbit/0",
+            "conn://document/orbit/01",
+            "conn://document/orbit/-1",
+            "conn://document/orbit/abc",
+            "conn://document/orbit/341/extra",
+            "conn://document//341",
+            "conn://document/or.bit/341",
+            "conn://document/%2e%2e/341",
+            "conn://document/orbit/99999999999999999999999",
+            "conn://document/orbit/341)",
+            "conn://document/orbit/3 41",
+            "see conn://document/orbit/341",
+            "t3code://document/orbit/341",
+            "https://document/orbit/341",
+            "https://gateway.orbit/api/v1/projects/orbit/documents/341/content",
+            "orbit://task/42",
+        ] {
+            assert_eq!(parse_document_link(raw), None, "{raw}");
+            assert!(
+                !matches!(parse_deep_link(raw), Some(DeepLink::Document(_))),
+                "{raw}"
+            );
+        }
+        assert_eq!(
+            parse_document_link(&format!("conn://document/{}/1", "a".repeat(64))),
+            None
+        );
+        // The labels stay what they were: not deep links at all.
+        assert_eq!(parse_deep_link("conn://document-start"), None);
+        assert_eq!(parse_deep_link("conn://annotations"), None);
+        // Thread links still read as threads.
+        assert!(matches!(
+            parse_deep_link("conn://thread/env-1/thr-9"),
+            Some(DeepLink::Thread { .. })
+        ));
+    }
+
+    #[test]
+    fn finds_where_a_document_link_starts() {
+        assert!(starts_document_link("conn://document/orbit/1 and more"));
+        assert!(starts_document_link("Orbit-Dev://DOCUMENT/x/1"));
+        assert!(starts_document_link("conn-dev://document/"));
+        assert!(!starts_document_link("conn://document-start"));
+        assert!(!starts_document_link("conn://thread/e/t"));
+        assert!(!starts_document_link("xconn://document/a/1"));
+        assert!(!starts_document_link("conn://doc"));
+    }
 
     #[test]
     fn parses_conn_and_t3code_deep_links() {
