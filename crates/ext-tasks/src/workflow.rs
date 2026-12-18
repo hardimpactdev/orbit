@@ -1253,16 +1253,21 @@ pub(crate) async fn start(
         Ok(())
     })
     .await?;
+    let retry = publication_retry(&tasks::find(task).await?).await?;
     // A sleeping task instance is woken first, also when no step is left: a ready one clears `wake_failed`. While it
     // wakes, the start returns and the wake resumes the step.
     if !wake::ready(&**host, task).await? {
         // A publication retry fails while its wake runs, as `task:complete` does; the wake's end publishes.
-        if publication_retry(&tasks::find(task).await?).await? {
+        if retry {
             return Err(wake::waking());
         }
         return Ok(());
     }
-    resume(host, task).await
+    let resumed = resume(host, task).await;
+    if retry {
+        publish::follow_up(Arc::clone(host), task, &resumed);
+    }
+    resumed
 }
 
 /// Carries on with the task's pending step: a pending Project check, a publication that should start, or a queued

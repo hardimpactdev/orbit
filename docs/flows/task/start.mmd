@@ -57,7 +57,7 @@ sequenceDiagram
       opt the task's Instance sleeps
         G-)I: Request the wake and leave the publication pending<br/>tasks.wake · see task/park-and-wake
         %%> Errors:
-        %%> - the retry fails with `409 tasks.instance_waking`; the wake's end publishes, or flags `wake_failed`; nothing is exported or pushed before the task instance is awake
+        %%> - the retry fails with `409 tasks.instance_waking`; the wake's end publishes, or keeps `publish_failed` with the wake's error; nothing is exported or pushed before the task instance is awake
       end
       G->>GH: Read the task's branch and pull request<br/>live head · state · merged
       GH-->>G: branch head · pull request state

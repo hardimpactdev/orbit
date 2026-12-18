@@ -571,11 +571,13 @@ async fn wake_and_resume(
         tracing::warn!(task, code = error.code, "Could not wake the task instance");
         return Err(error);
     }
-    workflow::resume(host, task).await?;
+    // A step that fails, such as a publication retry that fails again, still lets the waiting task park below.
+    let resumed = workflow::resume(host, task).await;
     let waiting = tasks::status_of(&tasks::find(task).await?)? == TaskStatus::WaitingForReview;
     drop(lock);
     // The resumed steps ran above, a conflict round's included; the merge queue looks at the task's pull request again.
     if waiting
+        && resumed.is_ok()
         && let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await
         && let Err(error) = queue.task_published(task).await
     {
@@ -593,6 +595,7 @@ async fn wake_and_resume(
             "Could not look at parking the woken task"
         );
     }
+    resumed?;
     output()
 }
 

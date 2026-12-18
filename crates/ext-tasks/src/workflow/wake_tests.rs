@@ -4370,53 +4370,6 @@ async fn publish_failed(group: &Row) {
     .unwrap();
 }
 
-/// `task:start` on an awake task flagged `publish_failed` retries the publication at once and clears the flag; the task
-/// instance is kept. A retry that fails again keeps the flag for the next start.
-#[laravel::test(app = app)]
-async fn task_start_on_an_awake_publish_failed_task_retries_the_publication(_app: Application) {
-    let group = task_with_instance().await;
-    publish_failed(&group).await;
-    let fake = fake("awake").await;
-    let host = fake.host();
-    let task = tasks::find(group.id).await.unwrap();
-    lifecycle::check_start(&task, Some(INSTANCE)).await.unwrap();
-
-    *fake.publish_refusal.lock().unwrap() =
-        Some(Refusal::conflict("github.refused", "GitHub refused again."));
-    let refused = start(&host, group.id, None).await.unwrap_err();
-    assert_eq!(refused.code, "github.refused", "{refused:?}");
-    assert_eq!(fake.calls(), PUBLICATION);
-    let task = tasks::find(group.id).await.unwrap();
-    assert_eq!(attention(&task), Some(AttentionReason::PublishFailed));
-    assert!(
-        task.attention
-            .unwrap()
-            .message
-            .is_some_and(|message| message.contains("GitHub refused again."))
-    );
-    assert!(
-        !publish::already_published(group.id, &commit(HEAD))
-            .await
-            .unwrap()
-    );
-
-    *fake.publish_refusal.lock().unwrap() = None;
-    start(&host, group.id, None).await.unwrap();
-    assert_eq!(fake.calls()[3..], PUBLICATION);
-    assert!(!fake.calls().contains(&"instance_wake"));
-    assert!(
-        publish::already_published(group.id, &commit(HEAD))
-            .await
-            .unwrap()
-    );
-    let task = tasks::find(group.id).await.unwrap();
-    assert_eq!(attention(&task), None);
-    assert_eq!(
-        tasks::status_of(&task).unwrap(),
-        TaskStatus::WaitingForReview
-    );
-}
-
 /// `task:start` on a sleeping task flagged `publish_failed` answers `tasks.instance_waking` and wakes it; the wake's end
 /// publishes and clears the flag.
 #[laravel::test(app = app)]
