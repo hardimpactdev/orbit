@@ -210,9 +210,7 @@ export function decodeTaskDetail(body: unknown): TaskDetail | null {
     }
   }
   subtasks.sort((a, b) => a.position - b.position);
-  const agents = Array.isArray(value.agents)
-    ? (value.agents.filter((agent) => isObject(agent) && isInteger(agent.id)) as unknown as TaskAgent[])
-    : [];
+  const agents = Array.isArray(value.agents) ? normalizeTaskAgents(value.agents) : [];
   return {
     ...(summary as TaskSummary),
     brief: textOrEmpty(value.brief),
@@ -221,6 +219,104 @@ export function decodeTaskDetail(body: unknown): TaskDetail | null {
     subtasks,
     agents,
   };
+}
+
+const ACTIVE_AGENT_STATES = new Set(["working", "asking_for_input", "awaiting_approval"]);
+
+function normalizeTaskAgents(rawList: unknown[]): TaskAgent[] {
+  const rows: Array<{ agent: TaskAgent; hasExplicitCurrent: boolean; hasExplicitAttempt: boolean }> = [];
+  for (const item of rawList) {
+    if (!isObject(item) || !isInteger(item.id)) continue;
+    const role = typeof item.role === "string" ? item.role : "agent";
+    const subtaskIds = Array.isArray(item.subtask_ids)
+      ? item.subtask_ids.filter(isInteger)
+      : isInteger(item.subtask_id)
+        ? [item.subtask_id]
+        : [];
+    const rawConn = isObject(item.conn) ? item.conn : null;
+    const conn =
+      rawConn &&
+      typeof rawConn.environment_id === "string" &&
+      rawConn.environment_id.length > 0 &&
+      typeof rawConn.thread_id === "string" &&
+      rawConn.thread_id.length > 0
+        ? {
+            environment_id: rawConn.environment_id,
+            thread_id: rawConn.thread_id,
+            ...(typeof rawConn.link === "string" ? { link: rawConn.link } : {}),
+          }
+        : null;
+    const hasExplicitCurrent = typeof item.current === "boolean";
+    const hasExplicitAttempt = typeof item.attempt === "number" && item.attempt >= 1;
+    rows.push({
+      hasExplicitCurrent,
+      hasExplicitAttempt,
+      agent: {
+        ...(item as unknown as TaskAgent),
+        id: item.id,
+        role,
+        scope: typeof item.scope === "string" ? item.scope : null,
+        subtask_id: isInteger(item.subtask_id) ? item.subtask_id : null,
+        subtask_ids: subtaskIds,
+        provider: typeof item.provider === "string" ? item.provider : null,
+        model: typeof item.model === "string" ? item.model : null,
+        effort: typeof item.effort === "string" ? item.effort : null,
+        state: typeof item.state === "string" ? item.state : null,
+        conn,
+      },
+    });
+  }
+
+  // Orbit Hub's `GET /api/v1/tasks/{task}/agents` returns oldest-first agent records without
+  // explicit `current` / `attempt` booleans. Derive them per (role, scope) group: active agents
+  // and the latest agent in each group are current; earlier superseded attempts land below.
+  const lastIndexByGroup = new Map<string, number>();
+  const countByGroup = new Map<string, number>();
+  const groupKeys: string[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const a = rows[i]!.agent;
+    const scopeKey = a.subtask_ids && a.subtask_ids.length > 0 ? a.subtask_ids.join(",") : "task";
+    const key = `${a.role}:${scopeKey}`;
+    groupKeys.push(key);
+    lastIndexByGroup.set(key, i);
+  }
+  return rows.map((entry, i) => {
+    const key = groupKeys[i]!;
+    const attempt = (countByGroup.get(key) ?? 0) + 1;
+    countByGroup.set(key, attempt);
+    const active = typeof entry.agent.state === "string" && ACTIVE_AGENT_STATES.has(entry.agent.state);
+    const derivedCurrent = active || lastIndexByGroup.get(key) === i;
+    return {
+      ...entry.agent,
+      current: entry.hasExplicitCurrent ? entry.agent.current : derivedCurrent,
+      attempt: entry.hasExplicitAttempt ? entry.agent.attempt : attempt,
+    };
+  });
+}
+
+/**
+ * Decodes `GET /api/v1/tasks/{task}/agents` (`{ data: [...] }`). Returns `null` when the body is
+ * not an array envelope; individual malformed rows are skipped.
+ */
+export function decodeTaskAgents(body: unknown): TaskAgent[] | null {
+  if (!isObject(body) || !Array.isArray(body.data)) return null;
+  return normalizeTaskAgents(body.data);
+}
+
+/**
+ * Merges agents fetched from `GET /api/v1/tasks/{task}/agents` into a decoded task detail when
+ * `GET /api/v1/tasks/{task}` did not embed them.
+ */
+export function mergeTaskDetailAgents(detail: TaskDetail, agents: TaskAgent[]): TaskDetail {
+  if (detail.agents.length > 0 || agents.length === 0) return detail;
+  let execution = detail.execution ?? null;
+  if (!execution?.implementer_mode) {
+    const hasShared = agents.some((a) => a.role === "implementer" && a.scope === "shared");
+    const hasPerSubtask = agents.some((a) => a.role === "implementer" && a.scope === "per_subtask");
+    if (hasShared) execution = { ...execution, implementer_mode: "shared" };
+    else if (hasPerSubtask && detail.subtasks.length > 0) execution = { ...execution, implementer_mode: "per_subtask" };
+  }
+  return { ...detail, execution, agents };
 }
 
 /**

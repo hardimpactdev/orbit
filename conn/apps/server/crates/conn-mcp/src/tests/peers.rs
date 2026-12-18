@@ -10,7 +10,6 @@ use crate::{LinkInfo, PeerCall, PeerFailure, PeerSender, Peers};
 
 #[derive(Default)]
 struct StandIn {
-    enabled: bool,
     calls: Mutex<Vec<PeerCall>>,
     read: Mutex<Option<Value>>,
     /// Waits on run `first` end at `release`, and report run `second` as the thread's answer.
@@ -28,10 +27,6 @@ struct StandIn {
 }
 
 impl Peers for StandIn {
-    fn enabled(&self) -> bool {
-        self.enabled
-    }
-
     fn list(&self) -> BoxFuture<'_, Result<Vec<Value>, String>> {
         Box::pin(async {
             Ok(vec![json!({
@@ -174,10 +169,7 @@ fn linked(access: &'static str) -> Caller {
 
 #[tokio::test(flavor = "current_thread")]
 async fn forwards_with_the_callers_limits_and_a_scoped_retry_key() {
-    let peers = Arc::new(StandIn {
-        enabled: true,
-        ..StandIn::default()
-    });
+    let peers = Arc::new(StandIn::default());
     let f = fixture_full(
         "peers-forward",
         None,
@@ -254,15 +246,12 @@ async fn forwards_with_the_callers_limits_and_a_scoped_retry_key() {
 #[tokio::test(flavor = "current_thread")]
 async fn retired_environment_unlink_tool_is_unknown() {
     for enabled in [false, true] {
-        let peers = Arc::new(StandIn {
-            enabled,
-            ..StandIn::default()
-        });
+        let peers = Arc::new(StandIn::default());
         let f = fixture_full(
             "peers-retired-unlink",
             None,
             FakeProvider::new("claudeAgent"),
-            Some(peers.clone()),
+            enabled.then(|| peers.clone() as Arc<dyn Peers>),
         );
         let mut client = Client::open(&f.service, client(true)).await;
         let list = client.request("tools/list", json!({})).await;
@@ -290,15 +279,12 @@ async fn retired_environment_unlink_tool_is_unknown() {
 #[tokio::test(flavor = "current_thread")]
 async fn removed_link_tool_is_never_listed_or_callable() {
     for enabled in [false, true] {
-        let peers = Arc::new(StandIn {
-            enabled,
-            ..StandIn::default()
-        });
+        let peers = Arc::new(StandIn::default());
         let f = fixture_full(
             "peers-removed-link",
             None,
             FakeProvider::new("claudeAgent"),
-            Some(peers.clone()),
+            enabled.then(|| peers.clone() as Arc<dyn Peers>),
         );
         let mut client = Client::open(&f.service, client(true)).await;
         let list = client.request("tools/list", json!({})).await;
@@ -323,14 +309,11 @@ async fn removed_link_tool_is_never_listed_or_callable() {
     }
 }
 
+/// Without peer links (an inert copy), the link tools are hidden and a call for another
+/// environment names Orbit, never a Labs setting.
 #[tokio::test(flavor = "current_thread")]
-async fn links_off_hides_the_link_tools_and_keeps_calls_here() {
-    let f = fixture_full(
-        "peers-off",
-        None,
-        FakeProvider::new("claudeAgent"),
-        Some(Arc::new(StandIn::default())),
-    );
+async fn no_peer_links_hides_the_link_tools_and_keeps_calls_here() {
+    let f = fixture_full("peers-off", None, FakeProvider::new("claudeAgent"), None);
     let mut swamp = Client::open(&f.service, client(true)).await;
     let list = swamp.request("tools/list", json!({})).await;
     let names: Vec<&str> = list["result"]["tools"]
@@ -352,19 +335,21 @@ async fn links_off_hides_the_link_tools_and_keeps_calls_here() {
         .failure("conn_thread_list", json!({"environmentId": "env-peer"}))
         .await;
     assert_eq!(code, "capability_denied");
-    assert!(message.starts_with("Linked environments is off on this machine"));
-    assert!(message.contains("`conn_environment_links`"), "{message}");
-    for stale in ["conn-environment-session", "conn-environment-list"] {
+    assert_eq!(message, crate::peers::NO_LINKED_ENVIRONMENTS);
+    assert!(message.contains("Orbit"), "{message}");
+    for stale in [
+        "conn-environment-session",
+        "conn-environment-list",
+        "Labs",
+        "Settings",
+    ] {
         assert!(!message.contains(stale), "{message}");
     }
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_peer_links_work_stays_within_its_link() {
-    let peers = Arc::new(StandIn {
-        enabled: true,
-        ..StandIn::default()
-    });
+    let peers = Arc::new(StandIn::default());
     let f = fixture_full(
         "peers-fence",
         None,
@@ -479,7 +464,6 @@ async fn desktop_tools_are_only_available_to_main_threads_on_a_linked_server() {
         Some(host.clone()),
         fake,
         Some(Arc::new(StandIn {
-            enabled: true,
             ..Default::default()
         })),
     );
@@ -722,10 +706,7 @@ async fn attach_subagent_on_target_restricts_the_live_token_and_future_runs() {
 /// Here an agent's launch keeps it only when it names the agent's own thread.
 #[tokio::test(flavor = "current_thread")]
 async fn only_a_remote_task_names_its_parent_there() {
-    let peers = Arc::new(StandIn {
-        enabled: true,
-        ..StandIn::default()
-    });
+    let peers = Arc::new(StandIn::default());
     let f = fixture_full(
         "peers-remote-parent",
         None,
@@ -981,7 +962,6 @@ fn conn_mcp_sender(environment: &str, thread: &str) -> crate::peers::PeerSender 
 #[tokio::test(flavor = "current_thread")]
 async fn a_server_too_old_for_the_marker_refuses_the_task() {
     let peers = Arc::new(StandIn {
-        enabled: true,
         no_delegate_launch: true,
         ..StandIn::default()
     });
@@ -1094,10 +1074,7 @@ async fn a_native_session_needs_the_scopes_settings_and_links_need() {
         "peers-scopes",
         None,
         FakeProvider::new("claudeAgent"),
-        Some(Arc::new(StandIn {
-            enabled: true,
-            ..StandIn::default()
-        })),
+        Some(Arc::new(StandIn::default())),
     );
     let operate_only = Caller::Client(ClientCaller {
         session_id: "device".into(),
@@ -1170,10 +1147,7 @@ async fn a_failed_thread_read_does_not_open_the_fence() {
 /// environment either: refused here, and nothing reaches the peer.
 #[tokio::test(flavor = "current_thread")]
 async fn a_native_sessions_scopes_hold_for_a_linked_environment() {
-    let peers = Arc::new(StandIn {
-        enabled: true,
-        ..StandIn::default()
-    });
+    let peers = Arc::new(StandIn::default());
     let f = fixture_full(
         "peers-scopes-remote",
         None,
@@ -1260,7 +1234,6 @@ fn stored_task(f: &Fixture, parent: &str, task: &str) -> (Value, usize, usize) {
 async fn a_follow_up_recorded_during_the_wait_keeps_its_reply() {
     for during in [true, false] {
         let peer = Arc::new(StandIn {
-            enabled: true,
             overlap: true,
             ..Default::default()
         });
@@ -1313,7 +1286,6 @@ async fn a_follow_up_recorded_during_the_wait_keeps_its_reply() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_final_refusal_is_recorded_after_a_failed_local_write() {
     let peer = Arc::new(StandIn {
-        enabled: true,
         gone: true,
         ..Default::default()
     });
@@ -1364,7 +1336,6 @@ async fn a_final_refusal_is_recorded_after_a_failed_local_write() {
 #[tokio::test(flavor = "current_thread")]
 async fn a_follower_past_its_defect_limit_still_records_the_task_once() {
     let peer = Arc::new(StandIn {
-        enabled: true,
         gone: true,
         ..Default::default()
     });
@@ -1414,7 +1385,6 @@ async fn a_follower_past_its_defect_limit_still_records_the_task_once() {
 #[tokio::test(flavor = "current_thread")]
 async fn shutdown_stops_a_follower_in_its_back_off() {
     let peer = Arc::new(StandIn {
-        enabled: true,
         gone: true,
         ..Default::default()
     });
@@ -1458,7 +1428,6 @@ async fn shutdown_stops_a_follower_in_its_back_off() {
 #[tokio::test(flavor = "current_thread")]
 async fn shutdown_drains_a_completion_already_submitted() {
     let peer = Arc::new(StandIn {
-        enabled: true,
         gone: true,
         hold_first: true,
         ..Default::default()
@@ -1495,7 +1464,6 @@ async fn shutdown_drains_a_completion_already_submitted() {
 #[tokio::test(flavor = "current_thread")]
 async fn attach_subagent_registers_existing_remote_thread_and_is_idempotent() {
     let peers = Arc::new(StandIn {
-        enabled: true,
         read: Mutex::new(Some(remote_read("first"))),
         ..StandIn::default()
     });
@@ -1611,7 +1579,6 @@ async fn attach_subagent_registers_existing_remote_thread_and_is_idempotent() {
 
 async fn attachment_fixture(name: &str, read: Value) -> (Fixture, Arc<StandIn>, String) {
     let peers = Arc::new(StandIn {
-        enabled: true,
         read: Mutex::new(Some(read)),
         ..StandIn::default()
     });
@@ -1812,10 +1779,7 @@ async fn attach_subagent_is_hidden_from_outside_clients_and_links_off_refuse_rem
             &format!("attach-visible-{enabled}"),
             None,
             FakeProvider::new("claudeAgent"),
-            Some(Arc::new(StandIn {
-                enabled,
-                ..StandIn::default()
-            })),
+            enabled.then(|| Arc::new(StandIn::default()) as Arc<dyn Peers>),
         );
         let args = json!({"environmentId": "env-peer", "threadId": "thread-4225"});
         let mut outside = Client::open(&f.service, client(true)).await;
@@ -1854,10 +1818,7 @@ async fn attach_subagent_is_hidden_from_outside_clients_and_links_off_refuse_rem
 #[tokio::test(flavor = "current_thread")]
 async fn attach_subagent_refuses_fenced_callers_even_with_an_open_attachment() {
     for existing in [false, true] {
-        let peers = Arc::new(StandIn {
-            enabled: true,
-            ..StandIn::default()
-        });
+        let peers = Arc::new(StandIn::default());
         let f = fixture_full(
             &format!("attach-fenced-{existing}"),
             None,
@@ -1900,7 +1861,6 @@ async fn attach_subagent_refuses_fenced_callers_even_with_an_open_attachment() {
 #[tokio::test(flavor = "current_thread")]
 async fn attach_subagent_propagates_a_missing_remote_thread() {
     let peers = Arc::new(StandIn {
-        enabled: true,
         gone: true,
         ..StandIn::default()
     });

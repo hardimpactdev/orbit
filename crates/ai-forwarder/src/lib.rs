@@ -23,7 +23,9 @@ pub use files::{
     is_instance_container, is_orbit_placeholder, is_placeholder_for, model_files,
     reconcile_conn_settings, without_obsolete_codex_provider,
 };
-pub use http::{Forwarder, container_environment, request_headers, response_headers};
+pub use http::{
+    Forwarder, PeerIdentity, PeerLookup, container_environment, request_headers, response_headers,
+};
 #[cfg(feature = "guard-store")]
 pub use store::GuardStore;
 pub use task_guard::{

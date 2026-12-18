@@ -24,6 +24,7 @@ mod background_wait;
 mod calls;
 mod checkpoint;
 pub mod citations;
+mod claude_admission;
 mod clock;
 pub mod cold_pack;
 mod commands;

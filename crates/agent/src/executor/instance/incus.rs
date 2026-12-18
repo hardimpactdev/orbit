@@ -44,10 +44,25 @@ pub fn instance(project: &str, name: &str) -> Result<Option<Present>, String> {
         } => Some(Present {
             status,
             config,
-            snapshots: snapshots.into_iter().map(|s| s.name).collect(),
+            snapshots: ordered_snapshots(snapshots.into_iter().map(|s| (s.name, s.created_at)))?,
         }),
         _ => None,
     })
+}
+
+/// Keep Incus order for equal timestamps. Pair reconciliation preserves this order.
+pub(super) fn ordered_snapshots(
+    snapshots: impl Iterator<Item = (String, String)>,
+) -> Result<Vec<String>, String> {
+    let mut dated = snapshots
+        .map(|(name, created)| {
+            chrono::DateTime::parse_from_rfc3339(&created)
+                .map(|time| (time, name))
+                .map_err(|_| "invalid Incus snapshot creation time".to_owned())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    dated.sort_by_key(|(time, _)| *time);
+    Ok(dated.into_iter().map(|(_, name)| name).collect())
 }
 
 /// What [`instance`] answers of a container that is there.

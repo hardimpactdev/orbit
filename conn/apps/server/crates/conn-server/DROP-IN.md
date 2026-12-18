@@ -265,7 +265,7 @@ either server, never both at once.
 | `engine.sqlite`, `auth.json`, `auth.lock`, `projects.json`                                                                                                         | —                                                                                                           | **Conn Server only**: event store, sessions and links, projects added with `project add`                                                                                                |
 
 Switching back to the T3 server: settings, keybindings and the environment id carry over;
-threads, sessions, pairings, peer links and scheduled-task changes made on the Conn Server do
+threads, sessions, pairings and scheduled-task changes made on the Conn Server do
 not. A session revoked on the Conn Server is live again under the T3 server.
 
 **Thread-history import (built, 2026-11-21).** `serve` imports it itself, before it listens,
@@ -289,7 +289,8 @@ no "not supported" error on the paths users take; memory is measured in the cont
 **Selection:** the agent bundle's `bin/t3` points at `conn-server` instead of the T3 tarball
 (the recipe's `instances.agent.t3` entry). Orbit needs no other change; rolling back is the
 recipe entry again. Moving an existing container keeps its settings, identity, threads,
-sessions, peer links and scheduled tasks (section 5).
+sessions and scheduled tasks (section 5). T3's peer links are not carried: Orbit grants the
+access.
 
 **(b) Conn desktop's local backend.** Ready when: everything a desktop user reaches from the
 chat view and Settings works (terminals, files, VCS, diffs, previews, attachments); the
