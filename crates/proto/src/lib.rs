@@ -642,7 +642,7 @@ pub mod action {
     pub const INSTANCE_SPLIT_WEB_DEPLOY: &str = "instance.split_web_deploy";
     /// Runs on a split production Instance's `worker_node` to coordinate cutover phases around
     /// [`INSTANCE_SPLIT_WEB_DEPLOY`]: `quiesce_previous`, `rollback_prepare`,
-    /// `activate_candidate`, and `abort_candidate`.
+    /// `activate_candidate`, and `abort_candidate`; a split web transfer adds `restore_quiesced`.
     pub const INSTANCE_SPLIT_WORKER_CUTOVER: &str = "instance.split_worker_cutover";
     /// Runs one bounded GitHub Actions Scale Set job with a sealed one-use JIT config
     /// ([`super::scaleset::RunAssignment`]: Linux Incus [`super::scaleset::RunRequest`] or native
