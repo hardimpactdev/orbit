@@ -611,6 +611,15 @@ fn a_log_tail_keeps_whole_lines_of_the_end_and_redacts_credentials() {
     assert_eq!(tail, "export GITHUB_TOKEN=[REDACTED]\nerror: lint failed\n");
     // A log shorter than the tail is kept whole.
     assert_eq!(log_tail(b"ok\n", 60, 3), "ok\n");
+    // Redaction that lengthens the text still keeps it within the bound, ending on the last line.
+    let tokens = "TOKEN=x\n".repeat(512) + "error: last line\n";
+    let tail = log_tail(tokens.as_bytes(), 4096, tokens.len());
+    assert!(tail.len() <= 4096, "{}", tail.len());
+    assert!(tail.starts_with("TOKEN=[REDACTED]\n") && tail.ends_with("error: last line\n"));
+    // A last line longer than the bound keeps its end, on a character boundary.
+    let long = "ü".repeat(100);
+    let tail = log_tail(long.as_bytes(), 21, long.len());
+    assert!(tail.len() <= 21 && tail.chars().all(|c| c == 'ü'), "{tail}");
     // Bytes cut mid-character are read lossily, never as an error.
     let cut = "ü\nend\n".as_bytes();
     assert_eq!(log_tail(&cut[1..], 60, cut.len()), "end\n");

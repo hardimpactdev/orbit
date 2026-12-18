@@ -6,7 +6,7 @@ use orbit_extension::{
     Host, HostResult,
     task_merge::{
         FeedbackAdmission, FeedbackSource, GitHubFeedback, TRUSTED_REVIEWERS_ENV,
-        TaskPublicationMatch,
+        TaskPublicationMatch, TaskReviews,
     },
 };
 use orbit_proto::instance_check::Commit;
@@ -91,6 +91,8 @@ pub(super) struct RedCi<'a> {
     pub task: i64,
     pub number: u64,
     pub head: &'a Commit,
+    /// The pull request's head branch.
+    pub head_branch: &'a str,
     /// The branch the pull request targets.
     pub base_branch: &'a str,
     pub repository: &'a Repository,
@@ -150,9 +152,11 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
         location: None,
         commit: Some(red.head.clone()),
     };
-    // Shared repairs and job logs cost GitHub reads: only red CI the task would act on pays for them.
+    // Shared repairs and job logs cost GitHub reads: only red CI on the task's own publication that the task would act
+    // on pays for them.
     let lock = host.lock(TASKS, &red.task.to_string()).await?;
-    let admits = reviews.admits_feedback(red.task, &feedback).await?;
+    let admits = published(&*host, &*reviews, &red).await?
+        && reviews.admits_feedback(red.task, &feedback).await?;
     drop(lock);
     if !admits {
         return Ok(Red::Round(false));
@@ -177,6 +181,25 @@ pub(super) async fn checks(red: RedCi<'_>) -> HostResult<Red> {
     handle(red.repository.project, red.number, feedback)
         .await
         .map(Red::Round)
+}
+
+/// Whether `red` was read on the task's publication: its pull request, on the task's branch, at the published head.
+async fn published(
+    host: &dyn Host,
+    reviews: &dyn TaskReviews,
+    red: &RedCi<'_>,
+) -> HostResult<bool> {
+    let project = red.repository.project;
+    let branch = reviews.branch(host, red.task).await?;
+    let publication = reviews
+        .merge_target(red.task)
+        .await?
+        .filter(|target| target.project == project)
+        .and_then(|target| target.pull_request);
+    Ok(
+        branch.is_some_and(|branch| branch.project == project && branch.name == red.head_branch)
+            && publication.is_some_and(|pr| pr.number == red.number && pr.commit == *red.head),
+    )
 }
 
 /// The failing checks, once every GitHub Actions run and commit status settled and one failed. On an evicted merge

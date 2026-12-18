@@ -473,7 +473,7 @@ async fn reconcile_task(
     Ok(admit_task(host, reviews, project, task, pull, ci).await? || acted)
 }
 
-/// Red CI on the task's published head, or, when the head is green, on the merge group GitHub evicted it from for
+/// Red CI on the task's published head, or, when the head is settled green, on the merge group GitHub evicted it from for
 /// `CI_FAILURE` or `CI_TIMEOUT`.
 async fn red_ci(
     repository: &Repository,
@@ -483,7 +483,8 @@ async fn red_ci(
     ci: &Ci,
 ) -> HostResult<Red> {
     let group = match recorded.evicted_group(&ci.head) {
-        Some(group) if ci.failure().is_none() => Some(Ci::read(repository, commit(group)?).await?),
+        // Only a settled green head: a rerun still running may yet fail on the head itself.
+        Some(group) if ci.green() => Some(Ci::read(repository, commit(group)?).await?),
         _ => None,
     };
     let (checked, read) = match &group {
@@ -495,6 +496,7 @@ async fn red_ci(
         task,
         number: pull.number,
         head: &ci.head,
+        head_branch: &pull.head.name,
         base_branch: &pull.base.name,
         repository,
         repository_id: pull.base.repo.as_ref().map(|repo| repo.id),

@@ -291,6 +291,8 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
             let mut github = github.lock().unwrap();
             github.commits.insert(GROUP, vec![failure("lint"), ("test", "in_progress", None)]);
             github.logs = BTreeMap::from([("lint", Ok("error: lint failed in the group\n".into()))]);
+            // A rerun on the head itself still runs.
+            github.actions = vec![("rerun", "in_progress", None)];
         }
         let dequeued = json!({"action": "dequeued", "reason": "CI_FAILURE",
             "pull_request": {"number": 61, "head": {"sha": HEAD}}});
@@ -301,7 +303,13 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
         deliver_signed(&s, "pull_request", &dequeued).await;
         deliver_signed(&s, "merge_group", &destroyed).await;
         rounds_settled(&app, &[task]).await;
+        // The head is not green yet: its own rerun may still fail, so the group's failure starts nothing.
+        assert!(subtasks(&s, task).await.is_empty());
 
+        // Once the head settled green, the group's failure starts the head's round.
+        github.lock().unwrap().actions.clear();
+        tick().await;
+        rounds_settled(&app, &[task]).await;
         let work = subtasks(&s, task).await;
         assert_eq!(work.len(), 1);
         let brief = work[0]["brief"].as_str().unwrap();
@@ -315,6 +323,34 @@ async fn a_merge_group_eviction_of_a_green_head_starts_one_round_from_the_group_
         rounds_settled(&app, &[task]).await;
         assert_eq!(subtasks(&s, task).await.len(), 1);
         assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn red_ci_on_a_head_the_task_did_not_publish_opens_no_shared_repair() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), repair_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let tasks = feedback_group(&s, &github).await.map(|(task, _)| task);
+        // Each task published MOVED; GitHub shows its pull request at HEAD, red as main is.
+        for (number, &task) in (61..).zip(&tasks) {
+            publication(task, number, MOVED).await;
+        }
+        {
+            let mut github = github.lock().unwrap();
+            github.actions = vec![failure("lint")];
+            github.commits.insert(BASE, vec![failure("lint")]);
+        }
+        tick().await;
+        crate::extensions::settle_background().await;
+        assert!(repairs().await.is_empty());
+        assert!(operations("tasks.main_repair").await.is_empty());
+        for &task in &tasks {
+            assert!(subtasks(&s, task).await.is_empty());
+            assert_ne!(admission_refusal(&s, task).await, MAIN_RED);
+        }
     })
     .await;
 }

@@ -518,8 +518,11 @@ impl ActionsClient {
     }
 }
 
-/// The redacted end of a log of which `kept` is the last part of the `read` bytes read: at most `max` bytes, from the
-/// first whole line when the log was cut.
+/// The notice that opens a tail of a log the read stopped at [`LOG_DOWNLOAD_LIMIT`].
+const LOG_LIMIT_NOTICE: &str = "[The log passed 8 MiB: this is the end of its first 8 MiB.]\n";
+
+/// The redacted end of a log of which `kept` is the last part of the `read` bytes read: at most `max` bytes once
+/// redacted, from the first whole line when the log was cut.
 fn log_tail(kept: &[u8], max: usize, read: usize) -> String {
     let start = kept.len().saturating_sub(max);
     let mut tail = &kept[start..];
@@ -528,14 +531,29 @@ fn log_tail(kept: &[u8], max: usize, read: usize) -> String {
     {
         tail = &tail[newline + 1..];
     }
-    let mut text = orbit_redact::redact_credentials(&String::from_utf8_lossy(tail));
-    if read >= LOG_DOWNLOAD_LIMIT {
-        text.insert_str(
-            0,
-            "[The log passed 8 MiB: this is the end of its first 8 MiB.]\n",
-        );
+    // Redaction and lossy decoding can lengthen the text, so the bound applies to what is returned.
+    let text = orbit_redact::redact_credentials(&String::from_utf8_lossy(tail));
+    let notice = if read >= LOG_DOWNLOAD_LIMIT && LOG_LIMIT_NOTICE.len() <= max {
+        LOG_LIMIT_NOTICE
+    } else {
+        ""
+    };
+    format!("{notice}{}", text_end(&text, max - notice.len()))
+}
+
+/// The last `max` bytes of `text` on a character boundary, from its first whole line when there is one to start on.
+fn text_end(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
     }
-    text
+    let start = (text.len() - max..=text.len())
+        .find(|index| text.is_char_boundary(*index))
+        .unwrap_or(text.len());
+    let end = &text[start..];
+    match end.find('\n') {
+        Some(newline) if newline + 1 < end.len() => &end[newline + 1..],
+        _ => end,
+    }
 }
 
 /// The redacted end of job `job_id`'s log on `repository`, whose GitHub repository ID is `repository_id`, read with an
