@@ -134,8 +134,8 @@ pub fn observe(s: &Settings, node: &str, key: &SessionKey) -> NodeState {
 }
 
 /// Truthfully reports the active Station identity digest only when `<state>/station.json` holds
-/// a valid identity AND `<runtime_root>/conn-server/current` resolves to that exact commit on disk
-/// with all required Station files present.
+/// a valid identity AND `<runtime_root>/conn-server/current` resolves to that identity's archive digest
+/// folder on disk with all required Station files present.
 pub(crate) fn observed_station(s: &Settings) -> Option<String> {
     observed_station_at(Path::new(&roles::runtime::root(s)), s.station.as_ref())
 }
@@ -149,7 +149,7 @@ fn observed_station_at(
         return None;
     }
     let (active_id, _) = roles::runtime::active_station(runtime_root)?;
-    (active_id == identity.commit).then(|| identity.digest())
+    (active_id == identity.sha256).then(|| identity.digest())
 }
 
 fn instance_power(s: &Settings) -> Result<BTreeMap<u64, orbit_proto::PowerState>, String> {
@@ -639,18 +639,18 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("opt/orbit-runtime");
-        let commit = "a".repeat(40);
+        let digest = "b".repeat(64);
         let identity = orbit_proto::station::StationIdentity {
-            commit: commit.clone(),
-            sha256: "b".repeat(64),
+            commit: "a".repeat(40),
+            sha256: digest.clone(),
             bytes: 2048,
         };
 
         // Nothing installed on disk -> None even if station.json has an identity.
         assert_eq!(observed_station_at(&root, Some(&identity)), None);
 
-        // Install complete Station tree under `<root>/conn-server/<commit>`.
-        let dir = root.join("conn-server").join(&commit);
+        // Install complete Station tree under `<root>/conn-server/<sha256>`.
+        let dir = root.join("conn-server").join(&digest);
         for (rel, exec) in [
             ("conn-server", true),
             ("chrome.json", false),
@@ -669,18 +669,18 @@ mod tests {
             }
         }
 
-        // Still None until `current` symlink points to `commit`.
+        // Still None until `current` symlink points to the digest folder.
         assert_eq!(observed_station_at(&root, Some(&identity)), None);
 
-        symlink(&commit, root.join("conn-server/current")).unwrap();
+        symlink(&digest, root.join("conn-server/current")).unwrap();
         assert_eq!(
             observed_station_at(&root, Some(&identity)),
             Some(identity.digest())
         );
 
-        // If `station.json` names a different commit than `current`, report None (drift!).
+        // If `station.json` names a different archive than `current`, report None (drift!).
         let other = orbit_proto::station::StationIdentity {
-            commit: "c".repeat(40),
+            sha256: "c".repeat(64),
             ..identity.clone()
         };
         assert_eq!(observed_station_at(&root, Some(&other)), None);

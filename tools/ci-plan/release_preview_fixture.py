@@ -67,11 +67,21 @@ def caddy_pin(old: bytes) -> bytes:
                         hashlib.sha256(b"synthetic caddy 2.12.0").hexdigest().encode()))
 
 
+CONN_SERVER_PIN = re.compile(
+    rb'(\n  conn-server:\n(?:    .*\n)*?    version: ")([^"]+)("\n(?:    .*\n)*?'
+    rb'        url: \S*?conn-server-v)\2(/conn-server-)\2(-\S*\n        sha256: )([0-9a-f]{64})')
+
+
 def conn_server_pin(old: bytes) -> bytes:
-    return (old.replace(b'version: "0.7.3"', b'version: "0.7.4"')
-               .replace(b"conn-server-v0.7.3/conn-server-0.7.3-", b"conn-server-v0.7.4/conn-server-0.7.4-")
-               .replace(b"9191c6445cf1c6e17b4557d176139294a154e5b076964f0933cf80ec70433d08",
-                        hashlib.sha256(b"synthetic conn-server 0.7.4").hexdigest().encode()))
+    """Bump whichever conn-server release the base pins to the next patch, with a synthetic digest."""
+    match = CONN_SERVER_PIN.search(old)
+    assert match, "conn-server pin"
+    head, pinned, mid, sep, tail, _ = match.groups()
+    major, minor, patch = pinned.split(b".")
+    new = b"%s.%s.%d" % (major, minor, int(patch) + 1)
+    digest = hashlib.sha256(b"synthetic conn-server " + new).hexdigest().encode()
+    return (old[:match.start()] + head + new + mid + new + sep + new + tail + digest
+            + old[match.end():])
 
 
 GATEWAY_MANIFEST = "crates/gateway/Cargo.toml"
