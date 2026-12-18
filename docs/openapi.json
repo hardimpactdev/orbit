@@ -19538,11 +19538,11 @@
     "/api/v1/instances/{instance}/transfer": {
       "post": {
         "operationId": "instance-transfer",
-        "summary": "Move a development Instance to another app-dev node",
+        "summary": "Move an Instance to another node",
         "tags": [
           "Instances"
         ],
-        "description": "Starts an `instance.transfer` Operation: export on the source, import on the destination, wait until it serves, move the Routes, then delete the source container. A failure before the move finished restores the Instance on the source.",
+        "description": "Starts an `instance.transfer` Operation. A development Instance moves its container to another app-dev node. A production Instance moves its live release to another app-prod node: a single-node one with its Processes and Schedules, a split one (with a `worker_node`) only its web release, while its worker release, worker Processes and Schedules stay on `worker_node`. The source exports, the destination imports and serves, the Routes move, then the source is deleted. A failure before the move finished restores the Instance on the source.",
         "parameters": [
           {
             "$ref": "#/components/parameters/InstanceId"
@@ -19564,7 +19564,7 @@
                 "properties": {
                   "node": {
                     "type": "string",
-                    "description": "The destination node's name: an online node with an active app-dev role, not the Instance's own."
+                    "description": "The destination node's name: an online node with an active app-dev role for a development Instance or an active app-prod role for a production Instance, not the Instance's own and, for a split production Instance, not its `worker_node`."
                   }
                 }
               }
@@ -19589,7 +19589,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`) or is offline (`instance.node_inactive`), the destination is not opted in to host Linux task Instances for a restricted task copy (`instance.no_eligible_task_node`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), an attached database server is transferring (`database.server_busy`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
+            "description": "The destination is the source (`instance.same_node`), a node has no active app-dev role (`instance.node_not_app_dev`), a production Instance's source, destination or worker node has no active app-prod role (`instance.host_unavailable`) or a node is offline (`instance.node_inactive`), a node is being removed (`node.removing`), the destination hosts a production Instance of the same Project (`instance.production_exists`), the destination is a split production Instance's `worker_node` (`instance.transfer_split_unsupported`), the destination and the retained worker node have no LAN or WireGuard route to each other (`deployment.peer_unreachable`), the destination is not opted in to host Linux task Instances for a restricted task copy (`instance.no_eligible_task_node`), a default still has copies (`instance.default_has_copies`), stored environment configuration is missing (`env.configuration_missing`), an attached WebSocket app has no active listener (`websocket.runtime_unavailable`), an attached database server is transferring (`database.server_busy`), the destination has no free Conn Server port (`conn.port_unavailable`), the Instance is busy with another lifecycle Operation (`instance.lifecycle_busy`) or is not active (`instance.lifecycle_conflict`), or the `Idempotency-Key` belongs to another request (`operation.idempotency_conflict`).",
             "content": {
               "application/json": {
                 "schema": {
