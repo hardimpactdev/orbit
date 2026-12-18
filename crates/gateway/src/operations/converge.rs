@@ -860,16 +860,9 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
         .input
         .get("deferred_agent_pin")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
-    let claim = if state.locks.has_queued_operation(op.id) {
-        None
-    } else {
-        Some(
-            state
-                .locks
-                .try_claim_all(crate::locks::ResourceKind::Node, &names)
-                .ok()?,
-        )
-    };
+    if names.iter().any(|n| state.locks.has_node_claim(n)) {
+        return None;
+    }
     let state = state.clone();
     let job: Job = Box::pin(async move {
         let mut targets = Vec::new();
@@ -886,10 +879,7 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
         }
         run_with_pin(state, targets, full, deferred_pin).await
     });
-    Some(match claim {
-        Some(claim) => Resumed::held(claim, job),
-        None => Resumed::from(job),
-    })
+    Some(Resumed::from(job))
 }
 
 /// Applies a deferred fleet agent rollout pin once exclusive Hub FIFO ownership of every target

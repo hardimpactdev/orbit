@@ -141,10 +141,10 @@ async fn load(id: i64) -> Result<Tool, String> {
         .ok_or_else(|| format!("tool {id} was removed"))
 }
 
-/// Update intent deferred while a `tool.update` Operation waits in Hub FIFO behind earlier shared
-/// work on the node, so rollout pins and `updating` status are never written before ownership is
-/// acquired.
-#[derive(Clone, Debug)]
+/// Update intent deferred while a `tool.update` Operation waits in Hub FIFO behind earlier work
+/// on the node, so rollout pins and `updating` status are never written before ownership is
+/// acquired. Non-secret only (URL, SHA-256, source, version, repository id, pin flag).
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct DeferredUpdate {
     pub tool_id: i64,
     pub desired: Option<String>,
@@ -154,7 +154,7 @@ pub struct DeferredUpdate {
 }
 
 /// Applies `update` after the `tool.update` Operation has acquired exclusive Hub FIFO ownership
-/// of its node, returning the updated Tool record ready for dispatch.
+/// of its node, revalidating fresh Tool and repository state before mutating pins or status.
 pub async fn apply_deferred_update(update: &DeferredUpdate) -> Result<Tool, JobError> {
     let tool = db::transaction(async |_| {
         let Some(tool) = tdb::get(update.tool_id).await? else {
@@ -163,7 +163,13 @@ pub async fn apply_deferred_update(update: &DeferredUpdate) -> Result<Tool, JobE
                 update.tool_id
             ))));
         };
-        if matches!(tool.status.as_str(), "updating" | "installing" | "removing") {
+        let valid_state = match tool.status.as_str() {
+            "installed" => tool.owned,
+            "failed" if tool.is_core() => true,
+            "failed" => tool.owned && tool.failed_operation.as_deref() == Some("update"),
+            _ => false,
+        };
+        if !valid_state {
             return Ok(Err(JobError::coded(
                 "tool.state_invalid",
                 format!(
@@ -171,6 +177,20 @@ pub async fn apply_deferred_update(update: &DeferredUpdate) -> Result<Tool, JobE
                     tool.id, tool.status
                 ),
             )));
+        }
+        if let Some(repo_id) = update.repository_id {
+            let Some(repo) = tdb::get_repository(repo_id).await? else {
+                return Ok(Err(JobError::coded(
+                    "tool.repository_not_ready",
+                    format!("apt repository {repo_id} was removed before update started"),
+                )));
+            };
+            if repo.status != "ready" {
+                return Ok(Err(JobError::coded(
+                    "tool.repository_not_ready",
+                    format!("apt repository {} is {}", repo.name, repo.status),
+                )));
+            }
         }
         if let Some(pinned) = update.pinned {
             tdb::set_pinned(tool.id, pinned).await?;
@@ -199,19 +219,22 @@ pub async fn apply_deferred_update(update: &DeferredUpdate) -> Result<Tool, JobE
 
 /// Records `tool`'s `tool.update` Operation in Hub FIFO order inside the caller's transaction.
 /// When the node is immediately free (`Status::Running`), applies `pinned` and `set_intent` right
-/// inside the transaction; when earlier shared work holds the node (`Status::Queued`), leaves the
-/// Tool's stored pin and status untouched until the job acquires exclusive ownership.
-pub async fn record_update_exclusive(
+/// inside the transaction; when earlier work holds the node (`Status::Queued`), leaves the Tool's
+/// stored pin and status untouched until exclusive ownership is acquired, and when
+/// `persist_deferred` is true persists the non-secret [`DeferredUpdate`] in `operations.params` so
+/// a queued manual agent update resumes in its original FIFO place across a Gateway restart.
+pub async fn record_update(
     tool: &Tool,
     desired: Option<&str>,
     repository: Option<(i64, &str)>,
     release: Option<&tdb::Release>,
     pinned: Option<bool>,
-) -> std::result::Result<crate::db::Operation, crate::db::InsertOperationError> {
-    let input = json!({"tool_id": tool.id, "manager": tool.manager, "package": tool.package,
+    persist_deferred: bool,
+) -> crate::db::Result<crate::db::Operation> {
+    let mut input = json!({"tool_id": tool.id, "manager": tool.manager, "package": tool.package,
         "desired_version": desired, "repository": repository.map(|(_, name)| name),
         "previous": tool.rollback_intent()});
-    let op = crate::operations::record_exclusive(&tool.node, UPDATE, input).await?;
+    let mut op = crate::operations::record(&tool.node, UPDATE, input.clone()).await?;
     if op.status == crate::db::Status::Running {
         if let Some(pinned) = pinned {
             tdb::set_pinned(tool.id, pinned).await?;
@@ -225,31 +248,23 @@ pub async fn record_update_exclusive(
             Utc::now(),
         )
         .await?;
+    } else if persist_deferred {
+        let deferred = DeferredUpdate {
+            tool_id: tool.id,
+            desired: desired.map(str::to_owned),
+            repository_id: repository.map(|(id, _)| id),
+            release: release.cloned(),
+            pinned,
+        };
+        input["deferred_update"] = json!(deferred);
+        db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")?
+            .bind(op.id.to_string())
+            .bind(input.to_string())
+            .update()
+            .await?;
+        op.input = input;
     }
     Ok(op)
-}
-
-/// Records `tool`'s new intent as `updating` and the `tool.update` Operation that writes it.
-/// The caller owns the transaction and holds the node; start [`write`] once it commits.
-pub async fn record_update(
-    tool: &Tool,
-    desired: Option<&str>,
-    repository: Option<(i64, &str)>,
-    release: Option<&tdb::Release>,
-) -> crate::db::Result<crate::db::Operation> {
-    tdb::set_intent(
-        tool.id,
-        desired,
-        repository.map(|(id, _)| id),
-        release,
-        "updating",
-        Utc::now(),
-    )
-    .await?;
-    let input = json!({"tool_id": tool.id, "manager": tool.manager, "package": tool.package,
-        "desired_version": desired, "repository": repository.map(|(_, name)| name),
-        "previous": tool.rollback_intent()});
-    crate::operations::record(&tool.node, UPDATE, input).await
 }
 
 /// Runs a `tool.update` whose pin/intent mutation was deferred while waiting in Hub FIFO.

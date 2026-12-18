@@ -726,14 +726,14 @@ async fn retry_targets(
 }
 
 /// During a deferred rollout, watch the same lock map Operations wake as they finish.
+/// Only waits on synchronous node Claims or incompatible node lifecycle/role/converge Operations —
+/// never stalls waiting for Shared readers to vanish so the rollout can enqueue in Hub FIFO behind them.
 pub(super) async fn wait_until_available(gateway: &AppState, names: &[String]) -> Result<()> {
     let mut releases = gateway.locks.releases(None);
     loop {
         let mut busy = false;
         for name in names {
-            if gateway.locks.held(&Key::new(ResourceKind::Node, name))
-                || db::has_running_node_operation(name).await?
-            {
+            if gateway.locks.has_node_claim(name) || db::has_running_node_operation(name).await? {
                 busy = true;
                 break;
             }
@@ -744,9 +744,9 @@ pub(super) async fn wait_until_available(gateway: &AppState, names: &[String]) -
     }
 }
 
-/// Waits without polling for a deferred macOS rollout: wakes as soon as any blocking lock or
-/// active CI/signing/Polar/update operation clears on `nodes`, or any tracked macOS node changes
-/// presence/heartbeat posture.
+/// Waits without polling for a deferred macOS rollout: wakes as soon as any exclusive or non-FIFO
+/// blocking lock or active CI/signing/Polar/update operation clears on `nodes`, or any tracked
+/// macOS node changes presence/heartbeat posture. Shared Hub FIFO work does not hold back waking.
 pub(super) async fn wait_until_macos_ready(
     gateway: &AppState,
     nodes: &[String],
@@ -763,7 +763,15 @@ pub(super) async fn wait_until_macos_ready(
         }
         let mut any_busy = false;
         for name in nodes {
-            if macos_node_busy(gateway, name, NodeLockCheck::Include).await? {
+            if macos_node_busy_with(
+                gateway,
+                name,
+                NodeLockCheck::Include,
+                None,
+                MacosBusyScope::ExclusiveOnly,
+            )
+            .await?
+            {
                 any_busy = true;
                 break;
             }
@@ -823,8 +831,17 @@ pub(crate) enum NodeLockCheck {
     AlreadyHeld,
 }
 
-/// Returns `true` when `node` currently has any active node/tool operation, swap, CI Scale Set
-/// job, macOS signing run, actively locked Polar dispatch, or other open operation targeting `node`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MacosBusyScope {
+    /// Any exclusive/non-FIFO blocker or open non-Polar operation (health and app-delivery checks).
+    AnyOpen,
+    /// Only exclusive or non-FIFO blockers; Shared Hub FIFO work may be queued behind instead.
+    ExclusiveOnly,
+}
+
+/// Returns `true` when `node` currently has an exclusive node/tool lock or operation, swap, CI
+/// Scale Set job, macOS signing run, actively locked Polar dispatch, or other open non-Polar
+/// operation targeting `node`.
 ///
 /// Open `macos.polar_release` Operations intentionally release `polar_lock_key()` and
 /// `polar_node_lock_key()` between retries/phases so `nick` can update `orbit-agent` without
@@ -834,81 +851,17 @@ pub(crate) async fn macos_node_busy(
     node: &str,
     lock_check: NodeLockCheck,
 ) -> Result<bool> {
-    if (lock_check == NodeLockCheck::Include
-        && gateway.locks.held(&Key::new(ResourceKind::Node, node)))
-        || gateway
-            .locks
-            .held(&Key::new(ResourceKind::MacosSigning, node))
-        || gateway
-            .locks
-            .held(&Key::new(ResourceKind::CiScaleSet, format!("node:{node}")))
-        || (node == CANARY_MAC_HOST && gateway.locks.held(&polar_lock_key()))
-    {
-        return Ok(true);
-    }
-    if gateway
-        .presence
-        .online_heartbeat(node)
-        .and_then(|hb| hb.install)
-        .is_some_and(|install| install.outcome == InstallOutcome::Swapping)
-    {
-        return Ok(true);
-    }
-    if db::has_running_node_operation(node).await? {
-        return Ok(true);
-    }
-    let open_op: Option<i64> = db::sql(
-        "SELECT 1
-         FROM operations
-         WHERE node = ?1
-           AND status IN ('queued', 'running')
-           AND kind != ?2
-         LIMIT 1",
-    )?
-    .bind(node)
-    .bind(operations::kinds::MACOS_POLAR_RELEASE)
-    .scalar()
-    .await?;
-    if open_op.is_some() {
-        return Ok(true);
-    }
-    let active_ci_assignment: Option<i64> = db::sql(
-        "SELECT 1
-         FROM ci_scaleset_macos_assignments
-         WHERE node = ?1
-           AND phase NOT IN ('cleaned', 'quarantined')
-         LIMIT 1",
-    )?
-    .bind(node)
-    .scalar()
-    .await?;
-    if active_ci_assignment.is_some() {
-        return Ok(true);
-    }
-    let active_ci_set: Option<i64> = db::sql(
-        "SELECT 1
-         FROM ci_scaleset_macos_sets
-         WHERE node = ?1
-           AND phase NOT IN ('cleaned', 'quarantined')
-         LIMIT 1",
-    )?
-    .bind(node)
-    .scalar()
-    .await?;
-    Ok(active_ci_set.is_some())
+    macos_node_busy_with(gateway, node, lock_check, None, MacosBusyScope::AnyOpen).await
 }
 
-/// Returns `true` when `node` has an exclusive or non-FIFO blocker (another exclusive lock or
-/// exclusive node/tool operation, macOS signing, CI Scale Set, Polar dispatch, active swap, or
-/// non-FIFO open operation). Shared Hub FIFO readers (e.g. `instance.create`, `instance.deploy`)
-/// return `false` so `update_macos` admits its `tool.update` into Hub FIFO (`Status::Queued`)
-/// behind them and defers the Tool pin until exclusive ownership is acquired.
-async fn macos_node_exclusive_blocker(
+async fn macos_node_busy_with(
     gateway: &AppState,
     node: &str,
+    lock_check: NodeLockCheck,
     except_op: Option<Uuid>,
+    scope: MacosBusyScope,
 ) -> Result<bool> {
-    if gateway.locks.has_exclusive_node(node, except_op)
+    if (lock_check == NodeLockCheck::Include && gateway.locks.has_exclusive_node(node, except_op))
         || gateway
             .locks
             .held(&Key::new(ResourceKind::MacosSigning, node))
@@ -937,7 +890,13 @@ async fn macos_node_exclusive_blocker(
             {
                 return Ok(true);
             }
-            Some((crate::locks::Mode::Shared, _)) | Some((crate::locks::Mode::Exclusive, _)) => {}
+            Some((crate::locks::Mode::Shared, nodes))
+                if scope == MacosBusyScope::AnyOpen
+                    && nodes.iter().any(|target| target == node) =>
+            {
+                return Ok(true);
+            }
+            Some(_) => {}
             None if op.node == node => return Ok(true),
             None => {}
         }
@@ -1306,7 +1265,14 @@ async fn plan_macos_node_action(
     binary_sha256: &str,
     migration_eligibility: MigrationEligibility,
 ) -> Result<MacosNodeAction> {
-    if macos_node_exclusive_blocker(gateway, &tool.node, None).await?
+    if macos_node_busy_with(
+        gateway,
+        &tool.node,
+        NodeLockCheck::Include,
+        None,
+        MacosBusyScope::ExclusiveOnly,
+    )
+    .await?
         || matches!(tool.status.as_str(), "updating" | "installing")
     {
         return Ok(MacosNodeAction::Busy);
@@ -1796,7 +1762,14 @@ where
                 let release_pin = pin.release.clone();
                 let admitted = api::transaction(async || {
                     if !gate.open().await?
-                        || macos_node_exclusive_blocker(gateway, &agent.node, None).await?
+                        || macos_node_busy_with(
+                            gateway,
+                            &agent.node,
+                            NodeLockCheck::Include,
+                            None,
+                            MacosBusyScope::ExclusiveOnly,
+                        )
+                        .await?
                     {
                         return Ok(None);
                     }
@@ -1820,21 +1793,15 @@ where
                         }
                     }
                     let repository = tool.apt_repository_id.zip(tool.repository.as_deref());
-                    let op = operations::tools::record_update_exclusive(
+                    let op = operations::tools::record_update(
                         &tool,
                         Some(sha),
                         repository,
                         Some(&release_pin),
                         None,
+                        false,
                     )
-                    .await
-                    .map_err(|err| match err {
-                        db::InsertOperationError::ExclusiveBusy(node) => ApiError::conflict(
-                            "node.busy",
-                            format!("node {node} already has an exclusive operation"),
-                        ),
-                        db::InsertOperationError::Db(err) => err.into(),
-                    })?;
+                    .await?;
                     let deferred = (op.status == db::Status::Queued).then(|| {
                         operations::tools::DeferredUpdate {
                             tool_id: tool.id,
@@ -1857,9 +1824,15 @@ where
                             let expected_tarball = pin.release.sha256.clone();
                             let expected_binary = expected_binary_sha256.to_owned();
                             operations::run(gateway, op, move |s| async move {
-                                if macos_node_exclusive_blocker(&s, &node_name, Some(op_id))
-                                    .await
-                                    .map_err(|err| operations::JobError::from(err.to_string()))?
+                                if macos_node_busy_with(
+                                    &s,
+                                    &node_name,
+                                    NodeLockCheck::Include,
+                                    Some(op_id),
+                                    MacosBusyScope::ExclusiveOnly,
+                                )
+                                .await
+                                .map_err(|err| operations::JobError::from(err.to_string()))?
                                 {
                                     return Err(operations::JobError::coded(
                                         "tool.agent_update_busy",
@@ -2030,7 +2003,10 @@ where
             }
             Some(Err(err)) => {
                 // Preserve `operation.target_busy` precedence before reporting a pin error.
-                crate::api::nodes::ensure_no_exclusive_node_operation(gateway, &rollout.nodes)?;
+                crate::api::nodes::ensure_no_node_claim(gateway, &rollout.nodes)?;
+                for node in &rollout.nodes {
+                    crate::api::nodes::ensure_no_running_node_operation(node).await?;
+                }
                 return Err(err);
             }
             None => None,

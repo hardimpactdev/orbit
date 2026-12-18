@@ -303,6 +303,22 @@ impl Locks {
             || state.queues.get(key).is_some_and(|q| !q.is_empty())
     }
 
+    /// Whether a synchronous in-memory [`Claim`] currently holds `key`.
+    pub fn has_claim(&self, key: &Key) -> bool {
+        self.0
+            .state
+            .lock()
+            .expect("locks")
+            .held
+            .get(key)
+            .is_some_and(|holders| holders.iter().any(|h| matches!(h, Holder::Claim(_))))
+    }
+
+    /// Whether a synchronous in-memory [`Claim`] currently holds `node`.
+    pub fn has_node_claim(&self, node: &str) -> bool {
+        self.has_claim(&Key::new(ResourceKind::Node, node))
+    }
+
     /// Whether an exclusive [`Claim`] or exclusive FIFO Operation (other than `except`) owns or waits on `key`.
     pub fn has_exclusive(&self, key: &Key, except: Option<Uuid>) -> bool {
         let state = self.0.state.lock().expect("locks");
@@ -323,30 +339,6 @@ impl Locks {
     /// Whether an exclusive [`Claim`] or exclusive FIFO Operation (other than `except`) owns or waits on `node`.
     pub fn has_exclusive_node(&self, node: &str, except: Option<Uuid>) -> bool {
         self.has_exclusive(&Key::new(ResourceKind::Node, node), except)
-    }
-
-    /// Returns the first node (in sorted order) that already has an exclusive holder or waiter other than `except`.
-    pub fn first_exclusive_node(&self, nodes: &[String], except: Option<Uuid>) -> Option<String> {
-        let mut sorted: Vec<&str> = nodes.iter().map(String::as_str).collect();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let state = self.0.state.lock().expect("locks");
-        sorted
-            .into_iter()
-            .find(|node| {
-                let key = Key::new(ResourceKind::Node, *node);
-                let claim_held = state
-                    .held
-                    .get(&key)
-                    .is_some_and(|holders| holders.iter().any(|h| matches!(h, Holder::Claim(_))));
-                claim_held
-                    || state.queues.get(&key).is_some_and(|queue| {
-                        queue
-                            .iter()
-                            .any(|entry| entry.mode == Mode::Exclusive && Some(entry.id) != except)
-                    })
-            })
-            .map(str::to_owned)
     }
 
     /// Whether a running Operation other than `except` holds or waits on `key`.
@@ -416,15 +408,8 @@ impl Locks {
     /// Registers an Operation's per-resource holds (`resource_keys`) and FIFO node ownership (`fifo_keys`, `mode`)
     /// atomically under the lock map mutex, ordered by `seq` (SQLite `operations.rowid` when persisted).
     ///
-    /// When `reject_existing_exclusive` is true and `mode` is [`Mode::Exclusive`], refuses with the first busy key
-    /// (sorted) if any [`Claim`] or other exclusive FIFO Operation already owns or waits on a key in `fifo_keys`.
-    ///
-    /// Returns `Ok(true)` when every key in `fifo_keys` is immediately granted (or `fifo_keys` is empty), and
-    /// `Ok(false)` when the Operation is queued waiting for earlier holders/waiters to finish.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "atomic registration of per-resource holds and FIFO node ownership"
-    )]
+    /// Returns `true` when every key in `fifo_keys` is immediately granted (or `fifo_keys` is empty), and
+    /// `false` when the Operation is queued waiting for earlier holders/waiters to finish.
     pub fn enqueue_operation(
         &self,
         id: Uuid,
@@ -433,27 +418,11 @@ impl Locks {
         mode: Mode,
         fifo_keys: &[Key],
         resource_keys: &[Key],
-        reject_existing_exclusive: bool,
-    ) -> Result<bool, Key> {
+    ) -> bool {
         let mut fifo_keys = fifo_keys.to_vec();
         fifo_keys.sort();
         fifo_keys.dedup();
         let mut state = self.0.state.lock().expect("locks");
-        if reject_existing_exclusive
-            && mode == Mode::Exclusive
-            && let Some(busy) = fifo_keys.iter().find(|k| {
-                state
-                    .held
-                    .get(*k)
-                    .is_some_and(|h| h.iter().any(|holder| matches!(holder, Holder::Claim(_))))
-                    || state.queues.get(*k).is_some_and(|q| {
-                        q.iter()
-                            .any(|entry| entry.mode == Mode::Exclusive && entry.id != id)
-                    })
-            })
-        {
-            return Err(busy.clone());
-        }
         for k in resource_keys {
             let holders = state.held.entry(k.clone()).or_default();
             if !holders
@@ -467,10 +436,10 @@ impl Locks {
             }
         }
         if fifo_keys.is_empty() {
-            return Ok(true);
+            return true;
         }
         if let Some(existing) = state.queued_ops.get(&id) {
-            return Ok(existing.granted);
+            return existing.granted;
         }
         let entry_seq = match seq {
             Some(seq) => {
@@ -506,7 +475,7 @@ impl Locks {
             },
         );
         promote_waiters(&mut state);
-        Ok(state.queued_ops.get(&id).is_some_and(|op| op.granted))
+        state.queued_ops.get(&id).is_some_and(|op| op.granted)
     }
 
     /// Waits without polling until Operation `id` is granted all of its FIFO keys. Never call inside a transaction.
@@ -845,62 +814,45 @@ mod tests {
         let n = [node("beast")];
 
         // Two compatible readers at front together.
-        assert!(
-            locks
-                .enqueue_operation(r1, "instance.deploy", Some(1), Mode::Shared, &n, &[], false)
-                .unwrap()
-        );
-        assert!(
-            locks
-                .enqueue_operation(r2, "instance.create", Some(2), Mode::Shared, &n, &[], false)
-                .unwrap()
-        );
+        assert!(locks.enqueue_operation(r1, "instance.deploy", Some(1), Mode::Shared, &n, &[]));
+        assert!(locks.enqueue_operation(r2, "instance.create", Some(2), Mode::Shared, &n, &[]));
         assert!(locks.operation_granted(r1));
         assert!(locks.operation_granted(r2));
         assert!(!locks.has_exclusive_node("beast", None));
 
-        // Exclusive writer queues behind R1 and R2.
-        assert!(
-            !locks
-                .enqueue_operation(w1, "node.converge", Some(3), Mode::Exclusive, &n, &[], true)
-                .unwrap()
-        );
+        // Two distinct exclusive writers queue in FIFO order behind R1 and R2.
+        assert!(!locks.enqueue_operation(w1, "node.converge", Some(3), Mode::Exclusive, &n, &[]));
         assert!(!locks.operation_granted(w1));
         assert!(locks.has_exclusive_node("beast", None));
-        // A second exclusive is rejected while W1 holds or waits.
         let w2 = Uuid::new_v4();
-        assert_eq!(
-            locks
-                .enqueue_operation(w2, "tool.update", Some(4), Mode::Exclusive, &n, &[], true)
-                .unwrap_err(),
-            node("beast")
-        );
+        assert!(!locks.enqueue_operation(w2, "tool.update", Some(4), Mode::Exclusive, &n, &[]));
+        assert!(!locks.operation_granted(w2));
 
-        // Later readers MUST NOT overtake waiting exclusive W1.
-        assert!(
-            !locks
-                .enqueue_operation(r3, "instance.deploy", Some(5), Mode::Shared, &n, &[], false)
-                .unwrap()
-        );
-        assert!(
-            !locks
-                .enqueue_operation(r4, "instance.create", Some(6), Mode::Shared, &n, &[], false)
-                .unwrap()
-        );
+        // Later readers MUST NOT overtake waiting exclusives W1 and W2.
+        assert!(!locks.enqueue_operation(r3, "instance.deploy", Some(5), Mode::Shared, &n, &[]));
+        assert!(!locks.enqueue_operation(r4, "instance.create", Some(6), Mode::Shared, &n, &[]));
 
         // Releasing R1 alone does not grant W1 while R2 still runs.
         locks.release(r1);
         assert!(!locks.operation_granted(w1));
+        assert!(!locks.operation_granted(w2));
         assert!(!locks.operation_granted(r3));
 
-        // Releasing R2 grants W1 alone; R3 and R4 remain blocked behind W1.
+        // Releasing R2 grants W1 alone; W2, R3 and R4 remain blocked behind W1.
         locks.release(r2);
         assert!(locks.operation_granted(w1));
+        assert!(!locks.operation_granted(w2));
         assert!(!locks.operation_granted(r3));
         assert!(!locks.operation_granted(r4));
 
-        // Releasing W1 grants compatible readers R3 and R4 together!
+        // Releasing W1 grants W2 alone; R3 and R4 remain blocked behind W2.
         locks.release(w1);
+        assert!(locks.operation_granted(w2));
+        assert!(!locks.operation_granted(r3));
+        assert!(!locks.operation_granted(r4));
+
+        // Releasing W2 grants compatible readers R3 and R4 together!
+        locks.release(w2);
         assert!(locks.operation_granted(r3));
         assert!(locks.operation_granted(r4));
         locks.release(r3);
@@ -917,61 +869,41 @@ mod tests {
         let r_c = Uuid::new_v4();
 
         // R_A holds A shared.
-        assert!(
-            locks
-                .enqueue_operation(
-                    r_a,
-                    "instance.deploy",
-                    Some(10),
-                    Mode::Shared,
-                    &[node("a")],
-                    &[],
-                    false
-                )
-                .unwrap()
-        );
+        assert!(locks.enqueue_operation(
+            r_a,
+            "instance.deploy",
+            Some(10),
+            Mode::Shared,
+            &[node("a")],
+            &[],
+        ));
         // W_AB wants {A, B} exclusive: waits on A, acquires NONE yet, retains place on both A and B.
-        assert!(
-            !locks
-                .enqueue_operation(
-                    w_ab,
-                    "node.converge",
-                    Some(11),
-                    Mode::Exclusive,
-                    &[node("a"), node("b")],
-                    &[],
-                    true
-                )
-                .unwrap()
-        );
+        assert!(!locks.enqueue_operation(
+            w_ab,
+            "node.converge",
+            Some(11),
+            Mode::Exclusive,
+            &[node("a"), node("b")],
+            &[],
+        ));
         // Later reader on B cannot overtake W_AB on B!
-        assert!(
-            !locks
-                .enqueue_operation(
-                    r_b,
-                    "instance.deploy",
-                    Some(12),
-                    Mode::Shared,
-                    &[node("b")],
-                    &[],
-                    false
-                )
-                .unwrap()
-        );
+        assert!(!locks.enqueue_operation(
+            r_b,
+            "instance.deploy",
+            Some(12),
+            Mode::Shared,
+            &[node("b")],
+            &[],
+        ));
         // Unrelated node C proceeds immediately!
-        assert!(
-            locks
-                .enqueue_operation(
-                    r_c,
-                    "instance.deploy",
-                    Some(13),
-                    Mode::Shared,
-                    &[node("c")],
-                    &[],
-                    false
-                )
-                .unwrap()
-        );
+        assert!(locks.enqueue_operation(
+            r_c,
+            "instance.deploy",
+            Some(13),
+            Mode::Shared,
+            &[node("c")],
+            &[],
+        ));
 
         // Once R_A finishes, W_AB acquires both A and B atomically; R_B still waits.
         locks.release(r_a);
@@ -994,60 +926,40 @@ mod tests {
         let t_ba2 = Uuid::new_v4();
 
         // Opposite shared transfers A->B and B->A run concurrently.
-        assert!(
-            locks
-                .enqueue_operation(
-                    t_ab,
-                    "instance.transfer",
-                    Some(1),
-                    Mode::Shared,
-                    &[node("a"), node("b")],
-                    &[],
-                    false
-                )
-                .unwrap()
-        );
-        assert!(
-            locks
-                .enqueue_operation(
-                    t_ba,
-                    "instance.transfer",
-                    Some(2),
-                    Mode::Shared,
-                    &[node("b"), node("a")],
-                    &[],
-                    false
-                )
-                .unwrap()
-        );
+        assert!(locks.enqueue_operation(
+            t_ab,
+            "instance.transfer",
+            Some(1),
+            Mode::Shared,
+            &[node("a"), node("b")],
+            &[],
+        ));
+        assert!(locks.enqueue_operation(
+            t_ba,
+            "instance.transfer",
+            Some(2),
+            Mode::Shared,
+            &[node("b"), node("a")],
+            &[],
+        ));
 
         // Writer on A queues behind both transfers; later B->A transfer queues behind writer.
-        assert!(
-            !locks
-                .enqueue_operation(
-                    w_a,
-                    "node.converge",
-                    Some(3),
-                    Mode::Exclusive,
-                    &[node("a")],
-                    &[],
-                    true
-                )
-                .unwrap()
-        );
-        assert!(
-            !locks
-                .enqueue_operation(
-                    t_ba2,
-                    "instance.transfer",
-                    Some(4),
-                    Mode::Shared,
-                    &[node("b"), node("a")],
-                    &[],
-                    false
-                )
-                .unwrap()
-        );
+        assert!(!locks.enqueue_operation(
+            w_a,
+            "node.converge",
+            Some(3),
+            Mode::Exclusive,
+            &[node("a")],
+            &[],
+        ));
+        assert!(!locks.enqueue_operation(
+            t_ba2,
+            "instance.transfer",
+            Some(4),
+            Mode::Shared,
+            &[node("b"), node("a")],
+            &[],
+        ));
 
         // Cancelling waiting exclusive W_A immediately promotes T_BA2 alongside T_AB and T_BA!
         locks.release(w_a);
@@ -1062,19 +974,14 @@ mod tests {
         let locks = Locks::default();
         let claim = locks.try_claim([node("n1")]).unwrap();
         let op = Uuid::new_v4();
-        assert!(
-            !locks
-                .enqueue_operation(
-                    op,
-                    "instance.deploy",
-                    Some(1),
-                    Mode::Shared,
-                    &[node("n1")],
-                    &[],
-                    false
-                )
-                .unwrap()
-        );
+        assert!(!locks.enqueue_operation(
+            op,
+            "instance.deploy",
+            Some(1),
+            Mode::Shared,
+            &[node("n1")],
+            &[],
+        ));
         let waiter = {
             let locks = locks.clone();
             tokio::spawn(async move {

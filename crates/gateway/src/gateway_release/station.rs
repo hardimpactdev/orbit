@@ -1085,7 +1085,7 @@ where
             continue;
         }
 
-        if gateway.locks.has_exclusive_node(&node.name, None) {
+        if gateway.locks.has_node_claim(&node.name) {
             report.skipped_busy.push(node.name);
             merge_retry(&mut report.retry_after, BUSY_RETRY_DELAY);
             continue;

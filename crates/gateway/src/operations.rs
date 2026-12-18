@@ -27,24 +27,32 @@ fn resumable(state: &AppState, op: &Operation) -> Option<Resumed> {
     Some(match op.kind.as_str() {
         kind::NODE_ADD => {
             let target: Target = serde_json::from_value(op.input.clone()).ok()?;
+            if state.locks.has_node_claim(&op.node) {
+                return None;
+            }
             let started = op.created_at;
             let check_in_deadline = started + state.node_add_timeout;
             let job: Job = Box::pin(node_add(s, target, started, check_in_deadline));
-            if state.locks.has_queued_operation(op.id) {
-                Resumed::from(job)
-            } else {
-                let claim = state
-                    .locks
-                    .try_claim_all(
-                        crate::locks::ResourceKind::Node,
-                        std::slice::from_ref(&op.node),
-                    )
-                    .ok()?;
-                Resumed::held(claim, job)
-            }
+            Resumed::from(job)
         }
         kind::NODE_CONVERGE => return converge::resume(state, op),
         relocate::KIND => return relocate::resume(state, op),
+        kinds::tools::UPDATE
+            if op.status == db::Status::Queued
+                && op.input["manager"].as_str() == Some(db::tools::AGENT_MANAGER)
+                && op.input.get("deferred_update").is_some() =>
+        {
+            if state.locks.has_node_claim(&op.node) {
+                return None;
+            }
+            let deferred: tools::DeferredUpdate =
+                serde_json::from_value(op.input["deferred_update"].clone()).ok()?;
+            let held = vec![crate::locks::Key::new(
+                crate::locks::ResourceKind::Node,
+                &op.node,
+            )];
+            Resumed::from(Box::pin(tools::write_deferred_update(s, deferred, held)) as Job)
+        }
         crate::gateway_release::KIND => crate::gateway_release::job(&s, op).into(),
         kinds::CI_SCALESET_PROOF => {
             let job: orbit_gateway_core::operations::Job = Box::pin(

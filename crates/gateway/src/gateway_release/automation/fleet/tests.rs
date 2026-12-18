@@ -3535,3 +3535,108 @@ async fn fleet_macos_update_queues_in_fifo_behind_shared_reader_and_defers_pin_u
         "later reader must be promoted once macOS update finishes"
     );
 }
+
+/// Finding 1 regression: after an exclusive busy claim A clears on a node that still has a long
+/// Shared operation B running, `wait_until_available` wakes immediately (never stalling for B to
+/// vanish), fleet rollout queues in Hub FIFO behind B without mutating pins, and a later Shared
+/// reader C cannot overtake the queued fleet rollout.
+#[laravel::test(app = testing)]
+async fn fleet_wait_until_available_wakes_when_exclusive_clears_and_queues_behind_long_shared(
+    app: Application,
+) {
+    let base = gateway_state(&app).await;
+    let scripts = script(&[]);
+    let gateway = scripted(&base, &scripts);
+    record_serving().await;
+    change(Change::Enable).await.unwrap();
+    db::sql("UPDATE gateway_fleet_rollout SET last_rolled_out_gateway_sha = ?1 WHERE id = 1")
+        .unwrap()
+        .bind(GATEWAY)
+        .update()
+        .await
+        .unwrap();
+    node(&gateway, "beast", &["app-dev"], true).await;
+
+    // 1. Exclusive Claim A holds `beast` -> fleet rollout returns `Work::Busy`.
+    let claim_a = gateway
+        .locks
+        .try_claim([Key::new(ResourceKind::Node, "beast")])
+        .unwrap();
+    let busy = agent_tick(&gateway, AGENT).await;
+    let Work::Busy(nodes) = busy else {
+        panic!("expected Work::Busy while exclusive Claim A holds beast, got {busy:?}");
+    };
+    assert_eq!(nodes, vec!["beast".to_owned()]);
+
+    // 2. Long Shared operation B arrives behind Claim A (queued until A drops).
+    let shared_b = operations::record(
+        "beast",
+        operations::kinds::instances::DEPLOY,
+        json!({"instance_id": 106, "commit": GATEWAY}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shared_b.status, db::Status::Queued);
+
+    // 3. Start `wait_until_available`, then drop Claim A while Shared B stays open and running!
+    let wait_gw = gateway.clone();
+    let wait_nodes = nodes.clone();
+    let waiter =
+        laravel::task::spawn(async move { wait_until_available(&wait_gw, &wait_nodes).await });
+    tokio::task::yield_now().await;
+    assert!(!waiter.is_finished(), "must wait while Claim A is held");
+
+    drop(claim_a);
+    assert!(
+        gateway.locks.operation_granted(shared_b.id),
+        "Shared B should be granted immediately when Claim A drops"
+    );
+    tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("wait_until_available must wake when Claim A clears even while Shared B runs")
+        .unwrap()
+        .unwrap();
+
+    // 4. Fleet rollout now admits into Hub FIFO (`status: "queued"`) behind Shared B without pins!
+    let work = agent_tick(&gateway, AGENT).await;
+    let Work::Fleet(admitted) = work else {
+        panic!("expected Work::Fleet queued behind Shared B, got {work:?}");
+    };
+    assert_eq!(admitted.operation.status, db::Status::Queued);
+    assert!(
+        tool("beast").await.release.is_none(),
+        "fleet pin must remain deferred while queued behind Shared B"
+    );
+    let fleet_op_id = admitted.operation.id;
+    admitted.start(&gateway);
+
+    // 5. Later Shared reader C arrives and MUST NOT pass the queued fleet rollout.
+    let shared_c = operations::record(
+        "beast",
+        operations::kinds::instances::DEPLOY,
+        json!({"instance_id": 107, "commit": GATEWAY}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        shared_c.status,
+        db::Status::Queued,
+        "later Shared reader C must queue behind waiting fleet rollout"
+    );
+    assert!(!gateway.locks.operation_granted(shared_c.id));
+
+    // 6. Finish Shared B -> fleet converge acquires Exclusive and completes -> Shared C promotes!
+    let mut done_b = shared_b;
+    done_b.status = db::Status::Succeeded;
+    done_b.finished_at = Some(Utc::now());
+    db::finish_operation(&done_b).await.unwrap();
+
+    let settled = operations::wait_settled(&gateway, fleet_op_id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(settled.status, db::Status::Succeeded, "{settled:?}");
+    assert!(
+        gateway.locks.operation_granted(shared_c.id),
+        "Shared C must promote once fleet rollout finishes"
+    );
+}

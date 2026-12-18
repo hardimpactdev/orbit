@@ -491,31 +491,6 @@ pub async fn record_queued_deploy(node: &str, input: Value) -> crate::db::Result
     record_with_status(node, kinds::instances::DEPLOY, input, Status::Queued).await
 }
 
-/// Records an exclusive node Operation inside the caller's transaction, rejecting with
-/// [`db::InsertOperationError::ExclusiveBusy`] if another exclusive Claim or exclusive Operation
-/// already owns or waits on any target node. When only shared readers hold a target node, records
-/// the Operation with [`Status::Queued`] in Hub FIFO order; when free, records [`Status::Running`].
-pub async fn record_exclusive(
-    node: &str,
-    kind: &str,
-    input: Value,
-) -> std::result::Result<Operation, db::InsertOperationError> {
-    let mut op = Operation {
-        id: Uuid::new_v4(),
-        node: node.into(),
-        kind: kind.into(),
-        input,
-        status: Status::Running,
-        result: None,
-        error: None,
-        error_code: None,
-        created_at: Utc::now(),
-        finished_at: None,
-    };
-    db::insert_operation_admitted(&mut op, true).await?;
-    Ok(op)
-}
-
 async fn record_with_status(
     node: &str,
     kind: &str,
@@ -534,14 +509,7 @@ async fn record_with_status(
         created_at: Utc::now(),
         finished_at: None,
     };
-    db::insert_operation_admitted(&mut op, false)
-        .await
-        .map_err(|err| match err {
-            db::InsertOperationError::Db(err) => err,
-            db::InsertOperationError::ExclusiveBusy(node) => {
-                laravel::Error::msg(format!("node {node} is exclusively busy"))
-            }
-        })?;
+    db::insert_operation_admitted(&mut op).await?;
     Ok(op)
 }
 
@@ -616,15 +584,6 @@ pub fn node_ownership(op: &Operation) -> Option<(crate::locks::Mode, Vec<String>
             }
             (Mode::Shared, nodes)
         }
-        kinds::instances::DEPLOY
-        | kinds::instances::DESTROY
-        | kinds::INSTANCE_ROLLBACK
-        | kinds::ENV_SYNC => {
-            let mut nodes = Vec::new();
-            push_opt(&mut nodes, Some(op.node.as_str()));
-            push_opt(&mut nodes, op.input["worker_node"].as_str());
-            (Mode::Shared, nodes)
-        }
         kinds::INSTANCE_CLONE => {
             let mut nodes = Vec::new();
             push_opt(&mut nodes, Some(op.node.as_str()));
@@ -633,6 +592,10 @@ pub fn node_ownership(op: &Operation) -> Option<(crate::locks::Mode, Vec<String>
             (Mode::Shared, nodes)
         }
         kinds::instances::CREATE
+        | kinds::instances::DEPLOY
+        | kinds::instances::DESTROY
+        | kinds::INSTANCE_ROLLBACK
+        | kinds::ENV_SYNC
         | kinds::INSTANCE_SETUP
         | kinds::INSTANCE_SLEEP
         | kinds::INSTANCE_WAKE
@@ -656,6 +619,7 @@ pub fn node_ownership(op: &Operation) -> Option<(crate::locks::Mode, Vec<String>
         | kinds::databases::TEST_POOL_CLEANUP => {
             let mut nodes = Vec::new();
             push_opt(&mut nodes, Some(op.node.as_str()));
+            push_opt(&mut nodes, op.input["worker_node"].as_str());
             (Mode::Shared, nodes)
         }
         _ => return None,
@@ -721,11 +685,7 @@ pub fn held_keys(kind: &str, input: &Value) -> Vec<crate::locks::Key> {
 ///
 /// Returns `Ok(true)` when all FIFO node keys are immediately granted (or `op` has none), and
 /// `Ok(false)` when `op` must wait in FIFO order.
-pub async fn hold_at(
-    op: &Operation,
-    rowid: i64,
-    reject_existing_exclusive: bool,
-) -> std::result::Result<bool, db::InsertOperationError> {
+pub(crate) async fn hold_at(op: &Operation, rowid: i64) -> crate::db::Result<bool> {
     if !op.status.is_open() {
         return Ok(true);
     }
@@ -747,16 +707,7 @@ pub async fn hold_at(
                 .collect();
             state
                 .locks
-                .enqueue_operation(
-                    op.id,
-                    &op.kind,
-                    seq,
-                    mode,
-                    &fifo_keys,
-                    &resource_keys,
-                    reject_existing_exclusive,
-                )
-                .map_err(|busy| db::InsertOperationError::ExclusiveBusy(busy.1))?
+                .enqueue_operation(op.id, &op.kind, seq, mode, &fifo_keys, &resource_keys)
         }
         None => {
             state.locks.hold(op.id, &op.kind, &resource_keys);
@@ -775,21 +726,6 @@ pub async fn hold_at(
     })
     .await?;
     Ok(granted)
-}
-
-/// Registers what running `op` holds ([`held_keys`]) in the lock map, right away so the next
-/// admission sees them. A rollback of the transaction that records `op` drops them; its end releases them
-/// ([`db::finish_operation`]).
-pub async fn hold(op: &Operation) -> crate::db::Result<()> {
-    hold_at(op, 0, false)
-        .await
-        .map(|_| ())
-        .map_err(|err| match err {
-            db::InsertOperationError::Db(err) => err,
-            db::InsertOperationError::ExclusiveBusy(node) => {
-                laravel::Error::msg(format!("node {node} is exclusively busy"))
-            }
-        })
 }
 
 /// The holds of an Operation whose record has not committed yet: dropped unkept (the transaction rolled back and
@@ -1161,7 +1097,6 @@ pub async fn resume(
                 mode,
                 &fifo_keys,
                 &resource_keys,
-                false,
             );
         } else if !resource_keys.is_empty() {
             state.locks.hold(op.id, &op.kind, &resource_keys);
@@ -1174,7 +1109,14 @@ pub async fn resume(
             tracing::info!(id = %op.id, kind = %op.kind, node = %op.node, "operation stays queued behind copies");
             continue;
         }
-        let job = if DURABLE.contains(&op.kind.as_str()) {
+        // Only a queued, never-dispatched agent `tool.update` carrying persisted non-secret
+        // `deferred_update` resumes in its original FIFO place; a `running` `tool.update` may
+        // already have sent an order and never blindly replays.
+        let resumable_queued_agent_update = op.kind == kinds::tools::UPDATE
+            && op.status == Status::Queued
+            && op.input["manager"].as_str() == Some(db::tools::AGENT_MANAGER)
+            && op.input.get("deferred_update").is_some();
+        let job = if DURABLE.contains(&op.kind.as_str()) || resumable_queued_agent_update {
             resumable(state, &op)
         } else {
             None

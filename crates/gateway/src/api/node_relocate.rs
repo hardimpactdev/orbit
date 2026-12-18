@@ -8,8 +8,7 @@ use super::{
     ApiError, ApiResult, accepted,
     nodes::{
         assigned_role_conflict, check_managed_node_eligible, check_role, check_role_mutable,
-        ensure_no_exclusive_node_operation, ensure_no_running_node_operation, find_node,
-        record_exclusive_node_operation,
+        ensure_no_node_claim, ensure_no_running_node_operation, find_node,
     },
 };
 use crate::{
@@ -130,9 +129,9 @@ async fn relocate(
             ),
         ));
     }
-    ensure_no_exclusive_node_operation(&state, &[source.clone(), node.clone()])?;
+    ensure_no_node_claim(&state, &[source.clone(), node.clone()])?;
     let op = super::transaction(async || {
-        ensure_no_exclusive_node_operation(&state, &[source.clone(), node.clone()])?;
+        ensure_no_node_claim(&state, &[source.clone(), node.clone()])?;
         ensure_no_running_node_operation(&source).await?;
         ensure_no_running_node_operation(&node).await?;
         let current_source = find_node(&source).await?;
@@ -170,7 +169,7 @@ async fn relocate(
                 ),
             ));
         }
-        let input = relocate::input(
+        let mut input = relocate::input(
             playbook,
             relocate::Admission {
                 state: &state,
@@ -179,7 +178,10 @@ async fn relocate(
             },
         )
         .await?;
-        let op = record_exclusive_node_operation(&node, relocate::KIND, input).await?;
+        if continuing {
+            input["continued"] = serde_json::json!(true);
+        }
+        let op = operations::record(&node, relocate::KIND, input).await?;
         if op.status == db::Status::Running {
             if continuing {
                 relocate::record_continued(&op).await?;
@@ -190,24 +192,8 @@ async fn relocate(
         Ok(op)
     })
     .await?;
-    let deferred = op.status == db::Status::Queued;
     let job = op.clone();
-    let (target_node, role_name) = (node.clone(), role.clone());
-    operations::run(&state, op.clone(), move |s| async move {
-        if deferred {
-            super::transaction(async || {
-                if continuation {
-                    relocate::record_continued(&job).await?;
-                } else {
-                    db::set_role(&target_node, &role_name, "pending", chrono::Utc::now()).await?;
-                }
-                Ok(())
-            })
-            .await
-            .map_err(|e| operations::JobError::coded(e.code, e.message))?;
-        }
-        relocate::job(s, job).await
-    });
+    operations::run(&state, op.clone(), move |s| relocate::job(s, job));
     Ok(accepted(op))
 }
 

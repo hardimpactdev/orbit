@@ -15,8 +15,8 @@ use serde_json::json;
 use super::{
     ApiError, ApiResult, accepted,
     nodes::{
-        check_managed_node_eligible, check_role, ensure_no_exclusive_node_operation,
-        ensure_no_running_node_operation, record_exclusive_node_operation,
+        check_managed_node_eligible, check_role, ensure_no_node_claim,
+        ensure_no_running_node_operation,
     },
     optional_json,
 };
@@ -221,7 +221,7 @@ async fn admit_operation(
     full: bool,
     deferred_agent_pin: Option<DeferredAgentPin>,
 ) -> ApiResult<Admitted> {
-    ensure_no_exclusive_node_operation(state, names)?;
+    ensure_no_node_claim(state, names)?;
     let mut targets = Vec::with_capacity(names.len());
     let mut batch_singletons = HashMap::new();
     for name in names {
@@ -232,7 +232,7 @@ async fn admit_operation(
         validate_scope(&n, scope)?;
         targets.push(admit(&n, scope, &mut batch_singletons).await?);
     }
-    let operation = record_exclusive_node_operation(op_node, kind::NODE_CONVERGE, input).await?;
+    let operation = operations::record(op_node, kind::NODE_CONVERGE, input).await?;
     Ok(Admitted {
         operation,
         targets,

@@ -870,7 +870,7 @@ async fn cancel_queued_exclusive_and_tx_rollback_release_slot_without_mutating_p
 
     // Admission transaction rollback must drop the in-memory FIFO registration cleanly.
     let rollback_err: laravel::Result<()> = db::transaction(async |_| {
-        let _ = crate::operations::record_exclusive(
+        let _ = crate::operations::record(
             "shark",
             crate::operations::kind::NODE_CONVERGE,
             json!({"full": false}),
@@ -1067,4 +1067,651 @@ async fn database_import_and_opposite_server_transfers_follow_shared_exclusive_f
     imp_done.finished_at = Some(Utc::now());
     db::finish_operation(&imp_done).await.unwrap();
     assert_eq!(finished(&s, &c1_id).await["status"], "succeeded");
+}
+
+/// Finding 2 regression: split `instance.database_add` records `worker_node` in its Operation
+/// input and holds Shared FIFO ownership on BOTH web and worker nodes, blocking exclusive
+/// `node.converge` on the worker host until the attachment finishes.
+#[laravel::test(app = fifo_app)]
+async fn split_database_add_holds_worker_node_and_blocks_worker_converge(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_node(&s, "web", "10.44.0.40", &["app-prod"], None).await;
+    setup_node(&s, "worker", "10.44.0.41", &["app-prod"], None).await;
+    let _db_id = orbit_gateway_test_support::databases::active_database().await;
+    db::record_seal_key("db", &agent.seal_key("db"))
+        .await
+        .unwrap();
+
+    let now = Utc::now();
+    let project = pdb::insert_project(
+        &pdb::ProjectFields {
+            name: "splitdb".into(),
+            slug: "splitdb".into(),
+            code: "SPLITDB".into(),
+            kind: "laravel-app".into(),
+            repository_url: Some("https://github.com/org/splitdb.git".into()),
+            repository_identity: None,
+            source_access: "public".into(),
+            default_branch: Some("main".into()),
+            root: None,
+            node: None,
+            instructions: None,
+            mail: Default::default(),
+            php_version: None,
+            bun_version: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let inst = idb::insert(
+        &idb::NewInstance {
+            project_id: project.id,
+            node: "web".into(),
+            worker_node: Some("worker".into()),
+            name: "production".into(),
+            branch: Some("main".into()),
+            root: None,
+            domain: Some("splitdb.example.com".into()),
+            source_instance_id: None,
+            environment: Default::default(),
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    idb::set_status(inst.id, idb::status::ACTIVE, now)
+        .await
+        .unwrap();
+
+    agent.hold_kind(action::INSTANCE_CONNECTION_ENVIRONMENT);
+    let (st, attach_body) = call(
+        &s,
+        Method::PUT,
+        &format!("/api/v1/instances/{}/database-connections/shop", inst.id),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{attach_body}");
+    assert_eq!(attach_body["data"]["status"], "running", "{attach_body}");
+    assert_eq!(attach_body["data"]["input"]["worker_node"], "worker");
+    let attach_op_id = attach_body["data"]["id"].as_str().unwrap().to_owned();
+    wait_for_order(&s, "web", action::INSTANCE_CONNECTION_ENVIRONMENT).await;
+
+    // Exclusive converge on `worker` MUST queue behind the split `instance.database_add`.
+    let (st, conv_body) = call(&s, Method::POST, "/api/v1/nodes/worker/converge", None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{conv_body}");
+    assert_eq!(
+        conv_body["data"]["status"], "queued",
+        "worker converge must queue behind split database_add: {conv_body}"
+    );
+    let conv_id = conv_body["data"]["id"].as_str().unwrap().to_owned();
+
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !agent
+            .runs()
+            .iter()
+            .any(|r| r.node == "worker" && r.kind == action::NODE_CONVERGE)
+    );
+
+    s.bus.release_held();
+    assert_eq!(finished(&s, &attach_op_id).await["status"], "succeeded");
+    assert_eq!(finished(&s, &conv_id).await["status"], "succeeded");
+    assert!(
+        agent
+            .runs()
+            .iter()
+            .any(|r| r.node == "worker" && r.kind == action::NODE_CONVERGE)
+    );
+}
+
+/// Finding 3 regression: `node.remove` admits first with zero `drop(claim)` handoff gap. A
+/// concurrent Claim (PKI/maintenance) leaves zero partial state (grants and removal claim
+/// untouched), and once admitted `node.remove` blocks any concurrent Claim while waiting/running.
+#[laravel::test(app = fifo_app)]
+async fn node_remove_under_concurrent_claim_leaves_no_partial_state(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_node(&s, "beast", "10.44.0.10", &["app-dev"], None).await;
+    setup_node(&s, "shark", "10.44.0.11", &["app-dev"], None).await;
+    let now = Utc::now();
+    db::access::add_grant("beast", "shark", now).await.unwrap();
+
+    // 1. Concurrent Claim (PKI/maintenance) holds `beast`: DELETE refuses cleanly with ZERO partial state.
+    let pki_claim = s
+        .locks
+        .try_claim_all(crate::locks::ResourceKind::Node, &["beast".into()])
+        .unwrap();
+    let (st, refused) = call(
+        &s,
+        Method::DELETE,
+        "/api/v1/nodes/beast",
+        Some(json!({"force": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], "operation.target_busy");
+    assert!(
+        db::access::has_grant("beast", "shark").await.unwrap(),
+        "grant must remain intact when node.remove is refused"
+    );
+    assert!(!db::node_removal::claimed("beast").await.unwrap());
+    assert!(db::get_node("beast").await.unwrap().is_some());
+    drop(pki_claim);
+
+    // 2. While a Shared deploy holds `beast`, DELETE admits queued without revoking grants yet,
+    //    AND blocks any concurrent PKI/maintenance Claim from sneaking in!
+    let inst = setup_default_instance("beast", "rmapp", "10.253.0.70").await;
+    agent.hold_kind(action::INSTANCE_DEPLOY);
+    let (st, deploy_body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{inst}/deploy"),
+        Some(json!({"commit": COMMIT_B})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{deploy_body}");
+    let deploy_id = deploy_body["data"]["id"].as_str().unwrap().to_owned();
+    wait_for_order(&s, "beast", action::INSTANCE_DEPLOY).await;
+
+    // Delete instance first so refusal_for passes? Use `offline: true, force: true` on a clean node
+    // or verify `node_remove` queues when no instances remain — remove `inst` row after deploy is held?
+    // Even cleaner: finish deploy later after creating a fresh removable node `temp` with a Shared op!
+    setup_node(&s, "temp", "10.44.0.12", &[], None).await;
+    db::access::add_grant("temp", "shark", now).await.unwrap();
+    let shared_op = crate::operations::record(
+        "temp",
+        crate::operations::kinds::instances::DEPLOY,
+        json!({"instance_id": 999, "commit": COMMIT_B}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shared_op.status, db::Status::Running);
+
+    let (st, rm_body) = call(
+        &s,
+        Method::DELETE,
+        "/api/v1/nodes/temp",
+        Some(json!({"offline": true, "force": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{rm_body}");
+    assert_eq!(rm_body["data"]["status"], "queued", "{rm_body}");
+    let rm_id = rm_body["data"]["id"].as_str().unwrap().to_owned();
+
+    // Grants & removal claim stay intact while queued, AND concurrent PKI Claim cannot sneak in!
+    assert!(db::access::has_grant("temp", "shark").await.unwrap());
+    assert!(!db::node_removal::claimed("temp").await.unwrap());
+    assert!(
+        s.locks
+            .try_claim_all(crate::locks::ResourceKind::Node, &["temp".into()])
+            .is_err(),
+        "concurrent PKI/maintenance Claim must be refused while node.remove is queued"
+    );
+
+    // Finish Shared op on `temp`: `node.remove` acquires Exclusive, revokes grants, and removes `temp`.
+    let mut done_shared = shared_op;
+    done_shared.status = db::Status::Succeeded;
+    done_shared.finished_at = Some(Utc::now());
+    db::finish_operation(&done_shared).await.unwrap();
+    assert_eq!(finished(&s, &rm_id).await["status"], "succeeded");
+    assert!(db::get_node("temp").await.unwrap().is_none());
+
+    s.bus.release_held();
+    assert_eq!(finished(&s, &deploy_id).await["status"], "succeeded");
+}
+
+/// Finding 4 regression: a persisted queued `node.role_relocate` continuation (`continued: true`)
+/// resumed after a Gateway restart ONLY retires the source and never repeats `prepare`/`cutover`.
+#[laravel::test(app = fifo_app)]
+async fn queued_relocate_continuation_survives_restart_and_only_retires(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_node(&s, "src", "10.44.0.50", &["app-dev"], None).await;
+    setup_node(&s, "dst", "10.44.0.51", &["app-dev"], None).await;
+    let now = Utc::now();
+
+    // Seed an earlier failed relocation + a persisted queued continuation (no `cutover` step yet!).
+    let cont_id = uuid::Uuid::new_v4();
+    db::sql(
+        "INSERT INTO operations (id, node, kind, params, status, created_at)
+         VALUES (?1, 'dst', 'node.role_relocate', ?2, 'queued', ?3)",
+    )
+    .unwrap()
+    .bind(cont_id.to_string())
+    .bind(
+        json!({
+            "role": "app-dev",
+            "from": "src",
+            "instance_ids": [],
+            "continued": true,
+        })
+        .to_string(),
+    )
+    .bind(db::ts(now))
+    .statement()
+    .await
+    .unwrap();
+
+    crate::operations::resume(&s).await.unwrap();
+    let done = finished(&s, &cont_id.to_string()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["result"]["continued"], true, "{done}");
+    assert_eq!(db::get_role("src", "app-dev").await.unwrap(), None);
+    assert_eq!(
+        db::get_role("dst", "app-dev")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "active"
+    );
+    let runs = agent.runs();
+    assert!(
+        runs.iter()
+            .any(|r| r.node == "src" && r.kind == action::ROLE_REMOVE),
+        "continuation must retire source: {runs:?}"
+    );
+    assert!(
+        !runs.iter().any(|r| r.kind == action::ROLE_ADD),
+        "restarted queued continuation must never repeat prepare/cutover ROLE_ADD: {runs:?}"
+    );
+}
+
+/// Finding 5 regression: two competing non-rename `PATCH /nodes/{node}/settings` requests while a
+/// Shared `instance.create` is in flight serialize cleanly and BOTH mutations persist with no lost
+/// update.
+#[laravel::test(app = fifo_app)]
+async fn competing_non_rename_settings_patches_serialize_and_both_persist_during_shared_create(
+    app: Application,
+) {
+    let s = state(&app).await;
+    setup_node(&s, "beast", "10.44.0.10", &["app-dev"], None).await;
+
+    // Hold a Shared `instance.create` on `beast`.
+    let shared_create = crate::operations::record(
+        "beast",
+        crate::operations::kinds::instances::CREATE,
+        json!({"instance_id": 501}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(shared_create.status, db::Status::Running);
+
+    let ((st1, b1), (st2, b2)) = tokio::join!(
+        call(
+            &s,
+            Method::PATCH,
+            "/api/v1/nodes/beast/settings",
+            Some(json!({"task_instances": true, "task_slots": 4})),
+        ),
+        call(
+            &s,
+            Method::PATCH,
+            "/api/v1/nodes/beast/settings",
+            Some(json!({"caddy_http_port": 8080})),
+        ),
+    );
+    assert_eq!(st1, StatusCode::OK, "{b1}");
+    assert_eq!(st2, StatusCode::OK, "{b2}");
+
+    let node = db::get_node("beast").await.unwrap().unwrap();
+    assert_eq!(node.settings.task_instances, Some(true));
+    assert_eq!(node.settings.task_slots, Some(4));
+    assert_eq!(node.settings.caddy_http_port, Some(8080));
+
+    let mut done = shared_create;
+    done.status = db::Status::Succeeded;
+    done.finished_at = Some(Utc::now());
+    db::finish_operation(&done).await.unwrap();
+}
+
+/// Multi-writer FIFO + idempotency regression: two distinct valid exclusive writers
+/// (`node.converge` then manual agent `tool.update` with `Idempotency-Key`) both queue in strict
+/// FIFO behind an active reader `R1` and ahead of a later reader `R2`, preserving idempotency and
+/// pin deferral until each writer runs alone in turn: `R1 -> W1 -> W2 -> R2`.
+#[laravel::test(app = fifo_app)]
+async fn two_distinct_valid_writers_queue_fifo_behind_reader_and_block_later_reader(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_node(&s, "beast", "10.44.0.10", &["app-dev"], None).await;
+    let inst1 = setup_default_instance("beast", "mw1", "10.253.0.80").await;
+    let inst2 = setup_default_instance("beast", "mw2", "10.253.0.81").await;
+    let agent_tool = tdb::find("beast", tdb::AGENT_MANAGER, tdb::AGENT_PACKAGE)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 1. Reader R1 runs and holds its receipt.
+    agent.hold_kind(action::INSTANCE_DEPLOY);
+    let (st, r1_body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{inst1}/deploy"),
+        Some(json!({"commit": COMMIT_B})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{r1_body}");
+    let r1_id = r1_body["data"]["id"].as_str().unwrap().to_owned();
+    wait_for_order(&s, "beast", action::INSTANCE_DEPLOY).await;
+
+    // 2. Writer W1 (`node.converge`) queues behind R1.
+    let (st, w1_body) = call(&s, Method::POST, "/api/v1/nodes/beast/converge", None).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{w1_body}");
+    assert_eq!(w1_body["data"]["status"], "queued", "{w1_body}");
+    let w1_id = w1_body["data"]["id"].as_str().unwrap().to_owned();
+
+    // 3. Writer W2 (manual agent `tool.update` with Idempotency-Key) ALSO queues behind W1!
+    let update_payload = json!({
+        "desired_version": COMMIT_B,
+        "release": {
+            "url": "https://releases.example.com/orbit-agent.tar.gz",
+            "sha256": SHA_NEW,
+            "source": "orbit-agent"
+        }
+    });
+    let update_uri = format!("/api/v1/tools/{}/update", agent_tool.id);
+    let w2_req = || {
+        use orbit_gateway_core::testing::GatewayRequests as _;
+        app.post(&update_uri)
+            .header("Idempotency-Key", "fifo-writer-2-key")
+            .json(&update_payload)
+    };
+    let w2_res = w2_req().await;
+    assert_eq!(w2_res.status(), StatusCode::ACCEPTED, "{}", w2_res.text());
+    let w2_body: Value = w2_res.json();
+    assert_eq!(
+        w2_body["data"]["status"], "queued",
+        "second valid independent writer must queue in FIFO behind first writer: {w2_body}"
+    );
+    let w2_id = w2_body["data"]["id"].as_str().unwrap().to_owned();
+
+    // Idempotency replay returns the exact same queued Operation ID!
+    let replay_res = w2_req().await;
+    assert_eq!(replay_res.status(), StatusCode::ACCEPTED);
+    let replay_body: Value = replay_res.json();
+    assert_eq!(replay_body["data"]["id"], w2_id);
+
+    // Tool pin stays untouched while W2 waits behind W1.
+    let tool_waiting = tdb::get(agent_tool.id).await.unwrap().unwrap();
+    assert_eq!(tool_waiting.status, "installed");
+    assert_eq!(tool_waiting.desired_version, None);
+
+    // 4. Later reader R2 queues behind W2 and cannot overtake either writer.
+    let (st, r2_body) = call(
+        &s,
+        Method::POST,
+        &format!("/api/v1/instances/{inst2}/deploy"),
+        Some(json!({"commit": COMMIT_B})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{r2_body}");
+    assert_eq!(r2_body["data"]["status"], "queued", "{r2_body}");
+    let r2_id = r2_body["data"]["id"].as_str().unwrap().to_owned();
+
+    // Release R1, holding NODE_CONVERGE: W1 runs ALONE while W2 (pin untouched) and R2 wait.
+    s.bus.release_held();
+    agent.hold_kind(action::NODE_CONVERGE);
+    assert_eq!(finished(&s, &r1_id).await["status"], "succeeded");
+    wait_for_order(&s, "beast", action::NODE_CONVERGE).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        tdb::get(agent_tool.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .desired_version,
+        None,
+        "W2 pin must still be untouched while W1 executes"
+    );
+    assert!(!agent.runs().iter().any(|r| r.kind == action::TOOL_UPDATE));
+
+    // Release W1, holding TOOL_UPDATE: W2 acquires Exclusive, applies pin, runs ALONE while R2 waits.
+    s.bus.release_held();
+    agent.hold_kind(action::TOOL_UPDATE);
+    assert_eq!(finished(&s, &w1_id).await["status"], "succeeded");
+    wait_for_order(&s, "beast", action::TOOL_UPDATE).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        agent
+            .runs()
+            .iter()
+            .filter(|r| r.node == "beast" && r.kind == action::INSTANCE_DEPLOY)
+            .count(),
+        1,
+        "R2 must still wait while W2 executes exclusively"
+    );
+
+    // Release W2: W2 settles, then R2 runs and settles.
+    s.bus.release_held();
+    assert_eq!(finished(&s, &w2_id).await["status"], "succeeded");
+    assert_eq!(finished(&s, &r2_id).await["status"], "succeeded");
+
+    // Verify exact order on beast: R1 -> W1 -> W2 -> R2.
+    let runs = agent.runs();
+    let beast_kinds: Vec<&str> = runs
+        .iter()
+        .filter(|r| r.node == "beast")
+        .map(|r| r.kind.as_str())
+        .collect();
+    let pos_r1 = beast_kinds
+        .iter()
+        .position(|k| *k == action::INSTANCE_DEPLOY)
+        .unwrap();
+    let pos_w1 = beast_kinds
+        .iter()
+        .position(|k| *k == action::NODE_CONVERGE)
+        .unwrap();
+    let pos_w2 = beast_kinds
+        .iter()
+        .position(|k| *k == action::TOOL_UPDATE)
+        .unwrap();
+    let pos_r2 = beast_kinds
+        .iter()
+        .rposition(|k| *k == action::INSTANCE_DEPLOY)
+        .unwrap();
+    assert!(
+        pos_r1 < pos_w1 && pos_w1 < pos_w2 && pos_w2 < pos_r2,
+        "expected R1 < W1 < W2 < R2, got {beast_kinds:?}"
+    );
+}
+
+/// Restart persistence regression for queued manual agent `tool.update`:
+/// - A queued, never-dispatched manual agent `tool.update` persists non-secret `deferred_update`
+///   and resumes in its original `rowid` FIFO place between W1 and W3.
+/// - A `running` (already-dispatched) `tool.update` NEVER blindly replays on restart; it settles
+///   `failed` (`operation.interrupted`) without dispatching a second order.
+#[laravel::test(app = fifo_app)]
+async fn queued_manual_agent_update_resumes_in_original_fifo_place_while_running_does_not_replay(
+    app: Application,
+) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap();
+    setup_node(&s, "beast", "10.44.0.10", &["app-dev"], None).await;
+    setup_node(&s, "shark", "10.44.0.11", &["app-dev"], None).await;
+    let beast_tool = tdb::find("beast", tdb::AGENT_MANAGER, tdb::AGENT_PACKAGE)
+        .await
+        .unwrap()
+        .unwrap();
+    let shark_tool = tdb::find("shark", tdb::AGENT_MANAGER, tdb::AGENT_PACKAGE)
+        .await
+        .unwrap()
+        .unwrap();
+    let now = Utc::now();
+
+    let w1_id = uuid::Uuid::new_v4();
+    let w2_id = uuid::Uuid::new_v4();
+    let w3_id = uuid::Uuid::new_v4();
+    let running_update_id = uuid::Uuid::new_v4();
+
+    // rowid 1: W1 (`node.converge` on beast, Running)
+    db::sql(
+        "INSERT INTO operations (id, node, kind, params, status, created_at)
+         VALUES (?1, 'beast', 'node.converge', ?2, 'running', ?3)",
+    )
+    .unwrap()
+    .bind(w1_id.to_string())
+    .bind(json!({"roles": null, "full": false}).to_string())
+    .bind(db::ts(now))
+    .statement()
+    .await
+    .unwrap();
+
+    // rowid 2: W2 (manual agent `tool.update` on beast, Queued, with persisted deferred_update)
+    let deferred = crate::operations::tools::DeferredUpdate {
+        tool_id: beast_tool.id,
+        desired: Some(COMMIT_B.into()),
+        repository_id: None,
+        release: Some(tdb::Release {
+            url: "https://releases.example.com/orbit-agent.tar.gz".into(),
+            sha256: SHA_NEW.into(),
+            source: "orbit-agent".into(),
+            unit: None,
+        }),
+        pinned: None,
+    };
+    db::sql(
+        "INSERT INTO operations (id, node, kind, params, status, created_at)
+         VALUES (?1, 'beast', 'tool.update', ?2, 'queued', ?3)",
+    )
+    .unwrap()
+    .bind(w2_id.to_string())
+    .bind(
+        json!({
+            "tool_id": beast_tool.id,
+            "manager": tdb::AGENT_MANAGER,
+            "package": tdb::AGENT_PACKAGE,
+            "desired_version": COMMIT_B,
+            "repository": null,
+            "previous": null,
+            "deferred_update": deferred,
+        })
+        .to_string(),
+    )
+    .bind(db::ts(now))
+    .statement()
+    .await
+    .unwrap();
+
+    // rowid 3: W3 (`node.converge` on [beast, shark], Queued behind W2)
+    db::sql(
+        "INSERT INTO operations (id, node, kind, params, status, created_at)
+         VALUES (?1, '*', 'node.converge', ?2, 'queued', ?3)",
+    )
+    .unwrap()
+    .bind(w3_id.to_string())
+    .bind(json!({"nodes": ["beast", "shark"], "full": false}).to_string())
+    .bind(db::ts(now))
+    .statement()
+    .await
+    .unwrap();
+
+    // Negative control: an already-Running `tool.update` on `shark` MUST NOT replay!
+    db::sql(
+        "INSERT INTO operations (id, node, kind, params, status, created_at)
+         VALUES (?1, 'shark', 'tool.update', ?2, 'running', ?3)",
+    )
+    .unwrap()
+    .bind(running_update_id.to_string())
+    .bind(
+        json!({
+            "tool_id": shark_tool.id,
+            "manager": tdb::AGENT_MANAGER,
+            "package": tdb::AGENT_PACKAGE,
+            "desired_version": COMMIT_B,
+            "repository": null,
+            "previous": null,
+        })
+        .to_string(),
+    )
+    .bind(db::ts(now))
+    .statement()
+    .await
+    .unwrap();
+
+    agent.hold_kind(action::NODE_CONVERGE);
+    crate::operations::resume(&s).await.unwrap();
+    wait_for_order(&s, "beast", action::NODE_CONVERGE).await;
+
+    // Negative control: running `tool.update` on `shark` was interrupted, NEVER replayed!
+    let interrupted = db::get_operation(running_update_id).await.unwrap().unwrap();
+    assert_eq!(interrupted.status, db::Status::Failed);
+    assert_eq!(
+        interrupted.error_code.as_deref(),
+        Some("operation.interrupted")
+    );
+    assert!(
+        !agent
+            .runs()
+            .iter()
+            .any(|r| r.node == "shark" && r.kind == action::TOOL_UPDATE)
+    );
+
+    // While W1 executes, W2 stays queued with pin untouched, and W3 stays queued!
+    assert_eq!(
+        db::get_operation(w2_id).await.unwrap().unwrap().status,
+        db::Status::Queued
+    );
+    assert_eq!(
+        tdb::get(beast_tool.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .desired_version,
+        None
+    );
+    assert_eq!(
+        db::get_operation(w3_id).await.unwrap().unwrap().status,
+        db::Status::Queued
+    );
+
+    // Release W1, holding TOOL_UPDATE: W2 resumes in its original rowid 2 place BEFORE W3!
+    s.bus.release_held();
+    agent.hold_kind(action::TOOL_UPDATE);
+    assert_eq!(
+        finished(&s, &w1_id.to_string()).await["status"],
+        "succeeded"
+    );
+    wait_for_order(&s, "beast", action::TOOL_UPDATE).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        db::get_operation(w3_id).await.unwrap().unwrap().status,
+        db::Status::Queued,
+        "W3 must wait until resumed W2 completes"
+    );
+    assert!(
+        !agent
+            .runs()
+            .iter()
+            .any(|r| r.node == "shark" && r.kind == action::NODE_CONVERGE)
+    );
+
+    // Release W2: W2 settles, THEN W3 acquires [beast, shark] and settles.
+    s.bus.release_held();
+    assert_eq!(
+        finished(&s, &w2_id.to_string()).await["status"],
+        "succeeded"
+    );
+    assert_eq!(
+        finished(&s, &w3_id.to_string()).await["status"],
+        "succeeded"
+    );
+    assert!(
+        agent
+            .runs()
+            .iter()
+            .any(|r| r.node == "shark" && r.kind == action::NODE_CONVERGE)
+    );
 }

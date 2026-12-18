@@ -473,20 +473,29 @@ async fn add(
     // A struct of strings, numbers and booleans always serializes.
     let input = serde_json::to_value(&target).expect("node.add input serializes");
     let name = target.name.clone();
-    let mut claim = Some(claim_node_operation(&state, std::slice::from_ref(&name))?);
+    ensure_no_node_claim(&state, std::slice::from_ref(&name))?;
     // node.add issues the node's NATS key and installs its seed over SSH. A node that never
     // checked in (no heartbeat, seal key, or version, no active role, no WireGuard key, Linux
     // platform) can be re-enrolled in place (ported from Orbit's `ProvisionNodeRequest`).
-    let _access_claim = state.locks.claim_revoking([name.as_str()]).await?;
-    if let Some(existing) = check_enrollment(&state, &name, &wireguard_ip, &target.roles).await?
-        && existing.wireguard_ip.as_deref() != Some(&wireguard_ip)
-    {
-        access::revoke_identity(&state, &name, access::Revocation::Identity).await?;
-    }
-    let op = super::transaction(async || {
+    let (op, revoke_old_identity) = super::transaction(async || {
+        ensure_no_node_claim(&state, std::slice::from_ref(&name))?;
         let existing = check_enrollment(&state, &name, &wireguard_ip, &target.roles).await?;
-        if existing.is_some() {
-            db::reenroll_node_with_settings(
+        let revoke_old = existing
+            .as_ref()
+            .is_some_and(|e| e.wireguard_ip.as_deref() != Some(&wireguard_ip));
+        let op = operations::record(&name, kind::NODE_ADD, input.clone()).await?;
+        if !revoke_old {
+            if existing.is_some() {
+                db::reenroll_node_with_settings(
+                    &name,
+                    host,
+                    &target.roles,
+                    &target.settings,
+                    Some(&wireguard_ip),
+                    now,
+                )
+                .await?;
+            } else if !db::insert_node_with_settings(
                 &name,
                 host,
                 &target.roles,
@@ -494,34 +503,85 @@ async fn add(
                 Some(&wireguard_ip),
                 now,
             )
-            .await?;
-        } else if !db::insert_node_with_settings(
-            &name,
-            host,
-            &target.roles,
-            &target.settings,
-            Some(&wireguard_ip),
-            now,
-        )
-        .await?
-        {
-            return Err(ApiError::conflict(
-                "node.exists",
-                format!("node {name} already exists"),
-            ));
+            .await?
+            {
+                return Err(ApiError::conflict(
+                    "node.exists",
+                    format!("node {name} already exists"),
+                ));
+            }
+            if let Some(lan_ip) = lan_ip {
+                db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
+            }
         }
-        if let Some(lan_ip) = lan_ip {
-            db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
-        }
-        // Release the temporary admission claim inside the serialized transaction right before
-        // `op.id` takes exclusive Hub FIFO ownership of `name`.
-        drop(claim.take());
-        record_exclusive_node_operation(&name, kind::NODE_ADD, input.clone()).await
+        Ok((op, revoke_old))
     })
     .await?;
-    operations::run(&state, op.clone(), move |s| async move {
-        operations::node_add(s, target, now, deadline).await
-    });
+    if revoke_old_identity && op.status == db::Status::Running {
+        let result: ApiResult<()> = async {
+            let _access_claim = state.locks.claim_revoking([name.as_str()]).await?;
+            access::revoke_identity(&state, &name, access::Revocation::Identity).await?;
+            super::transaction(async || {
+                db::reenroll_node_with_settings(
+                    &name,
+                    host,
+                    &target.roles,
+                    &target.settings,
+                    Some(&wireguard_ip),
+                    now,
+                )
+                .await?;
+                if let Some(lan_ip) = lan_ip {
+                    db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
+                }
+                Ok(())
+            })
+            .await
+        }
+        .await;
+        if let Err(error) = result {
+            abort_unstarted_operation(&state, op.id).await;
+            return Err(error);
+        }
+        operations::run(&state, op.clone(), move |s| async move {
+            operations::node_add(s, target, now, deadline).await
+        });
+    } else if revoke_old_identity {
+        let host_owned = host.to_owned();
+        let wg_ip = wireguard_ip.clone();
+        operations::run(&state, op.clone(), move |s| async move {
+            let _access_claim = s
+                .locks
+                .claim_revoking([name.as_str()])
+                .await
+                .map_err(|e| operations::JobError::coded(e.code, e.message))?;
+            access::revoke_identity(&s, &name, access::Revocation::Identity)
+                .await
+                .map_err(|e| operations::JobError::coded(e.code, e.message))?;
+            super::transaction(async || {
+                db::reenroll_node_with_settings(
+                    &name,
+                    &host_owned,
+                    &target.roles,
+                    &target.settings,
+                    Some(&wg_ip),
+                    now,
+                )
+                .await?;
+                if let Some(lan_ip) = lan_ip {
+                    db::node_settings::set_lan_ip(&name, Some(lan_ip)).await?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| operations::JobError::coded(e.code, e.message))?;
+            operations::node_add(s, target, now, deadline).await
+        });
+    } else {
+        operations::run(&state, op.clone(), move |s| async move {
+            operations::node_add(s, target, now, deadline).await
+        });
+    }
     Ok(accepted(op))
 }
 
@@ -959,9 +1019,92 @@ fn removal(body: &[u8]) -> Result<Removal, ApiError> {
     Ok(removal)
 }
 
+/// Deletes an admitted Operation (and any idempotency receipt) and releases its lock when
+/// synchronous pre-dispatch revocation fails before the job starts.
+async fn abort_unstarted_operation(state: &AppState, op_id: uuid::Uuid) {
+    let _ = db::transaction(async |_| {
+        db::sql("DELETE FROM operation_idempotency_keys WHERE operation_id = ?1")?
+            .bind(op_id.to_string())
+            .delete()
+            .await?;
+        db::sql("DELETE FROM operations WHERE id = ?1")?
+            .bind(op_id.to_string())
+            .delete()
+            .await?;
+        Ok(())
+    })
+    .await;
+    state.locks.release(op_id);
+}
+
+async fn validate_removal_target(
+    state: &AppState,
+    node: &str,
+    offline: bool,
+    force: bool,
+) -> ApiResult<()> {
+    let n = find_node(node).await?;
+    if !n.roles.is_empty() && !force {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "node.confirmation_required",
+            "Offline or role-shedding removal requires explicit force confirmation.",
+        ));
+    }
+    if let Some(refused) = db::node_removal::refusal_for(node, offline).await? {
+        return Err(ApiError::conflict(refused.code, refused.message));
+    }
+    if !offline && (!n.agent || n.platform != "linux") {
+        return Err(ApiError::conflict(
+            "node.executor_unavailable",
+            "This Node runs no agent that can remove Orbit from it. Remove it with offline and force.",
+        ));
+    }
+    if !offline {
+        super::require_online_at_request(state, &n, || {
+            ApiError::conflict(
+                "node.unreachable",
+                "The Node does not answer. Remove it with offline and force.",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Claims removal, removes the node's grants, and revokes its identity once the `node.remove`
+/// Operation owns exclusive Hub FIFO access to `name`. Releases the removal claim on revocation
+/// failure so the node stays usable and retries cleanly.
+async fn prepare_removal(
+    state: &AppState,
+    name: &str,
+    offline: bool,
+    force: bool,
+) -> ApiResult<()> {
+    let _access_claim = state.locks.claim_revoking([name]).await?;
+    super::transaction(async || {
+        validate_removal_target(state, name, offline, force).await?;
+        if let Some(refused) = db::node_removal::claim(name, offline, Utc::now()).await? {
+            return Err(ApiError::conflict(refused.code, refused.message));
+        }
+        db::access::remove_node_grants(name).await?;
+        Ok(())
+    })
+    .await?;
+    if let Err(error) =
+        access::revoke_identity(state, name, access::Revocation::Removal { offline }).await
+    {
+        if let Err(release) = db::node_removal::release(name).await {
+            tracing::warn!(%name, %release, "releasing the node removal claim failed");
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Orbit's node removal admission: consent, then the records the node still owns, then whether its agent can be
 /// reached. A node with roles needs `force`, since its removal sheds them; a node that does not answer needs
-/// `offline` and `force`. The Operation checks the records again before it contacts the node.
+/// `offline` and `force`. Admits the Operation first so no concurrent claim can race between revocation and
+/// Operation insertion, then revokes grants and identity once exclusive ownership is held.
 async fn remove(
     state: Inject<AppState>,
     Path(node): Path<String>,
@@ -975,160 +1118,38 @@ async fn remove(
     }
     let Removal { offline, force } = removal(&body)?;
     find_node(&node).await?;
-    ensure_no_exclusive_node_operation(&state, std::slice::from_ref(&node))?;
-    let node_key = crate::locks::Key::new(crate::locks::ResourceKind::Node, &node);
-    if state.locks.held(&node_key) {
-        // Shared readers are executing on `node`: enqueue `node.remove` in Hub FIFO without
-        // revoking credentials or deleting grants while earlier work still runs.
-        let op = super::transaction(async || {
-            ensure_no_exclusive_node_operation(&state, std::slice::from_ref(&node))?;
-            ensure_no_running_node_operation(&node).await?;
-            let n = find_node(&node).await?;
-            if !n.roles.is_empty() && !force {
-                return Err(ApiError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "node.confirmation_required",
-                    "Offline or role-shedding removal requires explicit force confirmation.",
-                ));
-            }
-            if let Some(refused) = db::node_removal::refusal_for(&node, offline).await? {
-                return Err(ApiError::conflict(refused.code, refused.message));
-            }
-            if !offline && (!n.agent || n.platform != "linux") {
-                return Err(ApiError::conflict(
-                    "node.executor_unavailable",
-                    "This Node runs no agent that can remove Orbit from it. Remove it with offline and force.",
-                ));
-            }
-            if !offline {
-                super::require_online_at_request(&state, &n, || {
-                    ApiError::conflict(
-                        "node.unreachable",
-                        "The Node does not answer. Remove it with offline and force.",
-                    )
-                })?;
-            }
-            record_exclusive_node_operation(
-                &node,
-                kind::NODE_REMOVE,
-                json!({"offline": offline, "force": force}),
-            )
-            .await
-        })
-        .await?;
-        let name = node.clone();
-        operations::run(&state, op.clone(), move |s| async move {
-            let _access_claim = s
-                .locks
-                .claim_revoking([name.as_str()])
-                .await
-                .map_err(|e| operations::JobError::coded(e.code, e.message))?;
-            super::transaction(async || {
-                let n = find_node(&name).await?;
-                if !n.roles.is_empty() && !force {
-                    return Err(ApiError::new(
-                        StatusCode::UNPROCESSABLE_ENTITY,
-                        "node.confirmation_required",
-                        "Offline or role-shedding removal requires explicit force confirmation.",
-                    ));
-                }
-                if let Some(refused) = db::node_removal::refusal_for(&name, offline).await? {
-                    return Err(ApiError::conflict(refused.code, refused.message));
-                }
-                if !offline && (!n.agent || n.platform != "linux") {
-                    return Err(ApiError::conflict(
-                        "node.executor_unavailable",
-                        "This Node runs no agent that can remove Orbit from it. Remove it with offline and force.",
-                    ));
-                }
-                if !offline {
-                    super::require_online_at_request(&s, &n, || {
-                        ApiError::conflict(
-                            "node.unreachable",
-                            "The Node does not answer. Remove it with offline and force.",
-                        )
-                    })?;
-                }
-                if let Some(refused) = db::node_removal::claim(&name, offline, Utc::now()).await? {
-                    return Err(ApiError::conflict(refused.code, refused.message));
-                }
-                db::access::remove_node_grants(&name).await?;
-                Ok(())
-            })
-            .await
-            .map_err(|e| operations::JobError::coded(e.code, e.message))?;
-            if let Err(error) =
-                access::revoke_identity(&s, &name, access::Revocation::Removal { offline }).await
-            {
-                if let Err(release) = db::node_removal::release(&name).await {
-                    tracing::warn!(%name, %release, "releasing the node removal claim failed");
-                }
-                return Err(operations::JobError::coded(error.code, error.message));
-            }
-            operations::node_remove(s, name, offline).await
-        });
-        return Ok(accepted(op));
-    }
-    let mut claim = Some(claim_node_operation(&state, std::slice::from_ref(&node))?);
-    let _access_claim = state.locks.claim_revoking([node.as_str()]).await?;
-    super::transaction(async || {
-        ensure_no_running_node_operation(&node).await?;
-        let n = find_node(&node).await?;
-        if !n.roles.is_empty() && !force {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "node.confirmation_required",
-                "Offline or role-shedding removal requires explicit force confirmation.",
-            ));
-        }
-        if let Some(refused) = db::node_removal::refusal_for(&node, offline).await? {
-            return Err(ApiError::conflict(refused.code, refused.message));
-        }
-        if !offline && (!n.agent || n.platform != "linux") {
-            return Err(ApiError::conflict(
-                "node.executor_unavailable",
-                "This Node runs no agent that can remove Orbit from it. Remove it with offline and force.",
-            ));
-        }
-        if !offline {
-            super::require_online_at_request(&state, &n, || {
-                ApiError::conflict(
-                    "node.unreachable",
-                    "The Node does not answer. Remove it with offline and force.",
-                )
-            })?;
-        }
-        if let Some(refused) = db::node_removal::claim(&node, offline, Utc::now()).await? {
-            return Err(ApiError::conflict(refused.code, refused.message));
-        }
-        db::access::remove_node_grants(&node).await?;
-        Ok(())
-    })
-    .await?;
-    // The removal claim keeps records off the node. A revocation that fails before the removal Operation starts
-    // ends this request, so it releases the claim: the node stays usable and a repeat starts over.
-    if let Err(error) =
-        access::revoke_identity(&state, &node, access::Revocation::Removal { offline }).await
-    {
-        if let Err(release) = db::node_removal::release(&node).await {
-            tracing::warn!(%node, %release, "releasing the node removal claim failed");
-        }
-        return Err(error);
-    }
+    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
     let op = super::transaction(async || {
-        drop(claim.take());
-        record_exclusive_node_operation(
+        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        ensure_no_running_node_operation(&node).await?;
+        validate_removal_target(&state, &node, offline, force).await?;
+        Ok(operations::record(
             &node,
             kind::NODE_REMOVE,
             json!({"offline": offline, "force": force}),
         )
-        .await
+        .await?)
     })
     .await?;
     let name = node.clone();
-    operations::run(&state, op.clone(), move |s| async move {
-        operations::node_remove(s, name, offline).await
-    });
+    if op.status == db::Status::Running {
+        // Exclusive ownership is already held by `op.id` (no claim handoff gap): revoke now so a
+        // revocation failure answers synchronously without leaving an orphaned Operation or lock.
+        if let Err(error) = prepare_removal(&state, &node, offline, force).await {
+            abort_unstarted_operation(&state, op.id).await;
+            return Err(error);
+        }
+        operations::run(&state, op.clone(), move |s| async move {
+            operations::node_remove(s, name, offline).await
+        });
+    } else {
+        operations::run(&state, op.clone(), move |s| async move {
+            prepare_removal(&s, &name, offline, force)
+                .await
+                .map_err(|e| operations::JobError::coded(e.code, e.message))?;
+            operations::node_remove(s, name, offline).await
+        });
+    }
     Ok(accepted(op))
 }
 
@@ -1174,12 +1195,12 @@ async fn role_add(
             format!("node {node} already has role {role}"),
         ));
     }
-    ensure_no_exclusive_node_operation(&state, std::slice::from_ref(&node))?;
-    // Re-check under the node lock and transaction so concurrent node Operations, platform edits,
+    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+    // Re-check under the transaction so concurrent node Operations, platform edits,
     // or cross-node singleton claims cannot race past admission.
     let settings_patch = body.settings.clone();
     let op = super::transaction(async || {
-        ensure_no_exclusive_node_operation(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
         ensure_no_running_node_operation(&node).await?;
         let current_node = find_node(&node).await?;
         check_managed_node_eligible(
@@ -1188,8 +1209,7 @@ async fn role_add(
         )?;
         check_role_add_singleton(&node, &role).await?;
         check_role_add_state(&node, &role, &current_node.roles)?;
-        let op =
-            record_exclusive_node_operation(&node, kind::ROLE_ADD, json!({"role": role})).await?;
+        let op = operations::record(&node, kind::ROLE_ADD, json!({"role": role})).await?;
         if op.status == db::Status::Running {
             if let Some(patch) = &body.settings {
                 let next = super::node_settings::apply_settings_patch(
@@ -1338,9 +1358,9 @@ async fn role_remove(
     if let Some(refused) = db::node_removal::role_refusal(&node, &role).await? {
         return Err(ApiError::conflict(refused.code, refused.message));
     }
-    ensure_no_exclusive_node_operation(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
     let (op, previous) = super::transaction(async || {
-        ensure_no_exclusive_node_operation(&state, std::slice::from_ref(&node))?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
         ensure_no_running_node_operation(&node).await?;
         let current_node = find_node(&node).await?;
         check_managed_node_eligible(&current_node, "Role removal requires a managed Linux Node.")?;
@@ -1355,7 +1375,7 @@ async fn role_remove(
         if let Some(refused) = db::node_removal::role_refusal(&node, &role).await? {
             return Err(ApiError::conflict(refused.code, refused.message));
         }
-        let op = record_exclusive_node_operation(
+        let op = operations::record(
             &node,
             kind::ROLE_REMOVE,
             json!({"role": role, "purge_data": purge, "previous": current.status}),
@@ -1427,18 +1447,23 @@ async fn pool_expand(
     let size = body.size;
     let n = find_node(&node).await?;
     check_managed_node_eligible(&n, "Pool expansion requires a managed Linux Node.")?;
-    ensure_no_exclusive_node_operation(&state, std::slice::from_ref(&node))?;
+    ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
     let op = super::transaction(async || {
-        ensure_no_exclusive_node_operation(&state, std::slice::from_ref(&node))?;
-        ensure_no_running_node_operation(&node).await?;
+        ensure_no_node_claim(&state, std::slice::from_ref(&node))?;
+        if db::has_open_node_lifecycle_operation(&node).await? {
+            return Err(ApiError::conflict(
+                "operation.target_busy",
+                "Another Operation owns this target.",
+            ));
+        }
         let current = find_node(&node).await?;
         check_managed_node_eligible(&current, "Pool expansion requires a managed Linux Node.")?;
-        record_exclusive_node_operation(
+        Ok(operations::record(
             &node,
             kind::NODE_POOL_EXPAND,
             json!({"pool": pool, "size": size}),
         )
-        .await
+        .await?)
     })
     .await?;
     let (n2, p2) = (node.clone(), pool.clone());
@@ -1448,8 +1473,8 @@ async fn pool_expand(
     Ok(accepted(op))
 }
 
-/// Holds every node in `nodes` for a non-Operation node claim (settings, credentials, cluster
-/// membership), matching Orbit's per-node `OperationStore::lockKey('node', id)`
+/// Holds every node in `nodes` for a non-Operation node claim (settings rename, credentials,
+/// cluster membership), matching Orbit's per-node `OperationStore::lockKey('node', id)`
 /// (`409 operation.target_busy`).
 pub fn claim_node_operation(state: &AppState, nodes: &[String]) -> ApiResult<crate::locks::Claim> {
     state
@@ -1463,35 +1488,16 @@ pub fn claim_node_operation(state: &AppState, nodes: &[String]) -> ApiResult<cra
         })
 }
 
-/// Refuses an exclusive node Operation when another exclusive Claim or exclusive Operation already
-/// owns or waits on any node in `nodes` (`409 operation.target_busy`). Shared readers are allowed
-/// so the new exclusive Operation can enqueue behind them in Hub FIFO order.
-pub fn ensure_no_exclusive_node_operation(state: &AppState, nodes: &[String]) -> ApiResult<()> {
-    if state.locks.first_exclusive_node(nodes, None).is_some() {
+/// Refuses an admission when a synchronous in-memory [`Claim`] (such as PKI, cluster mutation, or
+/// node rename) currently holds any node in `nodes` (`409 operation.target_busy`).
+pub fn ensure_no_node_claim(state: &AppState, nodes: &[String]) -> ApiResult<()> {
+    if nodes.iter().any(|n| state.locks.has_node_claim(n)) {
         return Err(ApiError::conflict(
             "operation.target_busy",
             "Another Operation owns this target.",
         ));
     }
     Ok(())
-}
-
-/// Records an exclusive node Operation in Hub FIFO order inside the caller's transaction, mapping
-/// an exclusive conflict to `409 operation.target_busy`.
-pub async fn record_exclusive_node_operation(
-    node: &str,
-    kind: &str,
-    input: Value,
-) -> ApiResult<db::Operation> {
-    operations::record_exclusive(node, kind, input)
-        .await
-        .map_err(|err| match err {
-            db::InsertOperationError::ExclusiveBusy(_) => ApiError::conflict(
-                "operation.target_busy",
-                "Another Operation owns this target.",
-            ),
-            db::InsertOperationError::Db(err) => err.into(),
-        })
 }
 
 /// Refuses a node Operation when SQLite already records a running node lifecycle, role, or

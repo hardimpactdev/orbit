@@ -547,7 +547,7 @@ pub async fn other_role_holder(role: &str, exclude_node: &str) -> Result<Option<
     .await
 }
 
-/// Whether an open (queued or running) exclusive node lifecycle, role, converge, or Tool Operation
+/// Whether an open (queued or running) node lifecycle, role, converge, or pool Operation
 /// already owns or waits on `node` (as its target, as a `node.role_relocate` source, or inside a
 /// multi-node `node.converge` batch).
 pub async fn has_running_node_operation(node: &str) -> Result<bool> {
@@ -556,9 +556,7 @@ pub async fn has_running_node_operation(node: &str) -> Result<bool> {
            AND (
              (kind IN (
                  'node.add', 'node.remove', 'node.role_add', 'node.role_remove',
-                 'node.role_relocate', 'node.converge', 'node.pool_expand',
-                 'tool.install', 'tool.update', 'tool.remove', 'tool.converge',
-                 'tool.apt_repository_add', 'tool.apt_repository_remove'
+                 'node.role_relocate', 'node.converge', 'node.pool_expand'
                )
               AND node = ?1)
              OR (kind = 'node.role_relocate' AND json_extract(params, '$.from') = ?1)
@@ -567,6 +565,49 @@ pub async fn has_running_node_operation(node: &str) -> Result<bool> {
            )
          LIMIT 1")?
     .bind(node)
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
+/// Whether an open (queued or running) `node.add` or `node.remove` Operation targets `node`.
+pub async fn has_open_node_lifecycle_operation(node: &str) -> Result<bool> {
+    Ok(sql("SELECT 1 FROM operations
+         WHERE status IN ('queued', 'running')
+           AND kind IN ('node.add', 'node.remove')
+           AND node = ?1
+         LIMIT 1")?
+    .bind(node)
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
+/// Whether an open (queued or running) Tool write Operation already targets `tool_id`.
+pub async fn has_open_tool_operation(tool_id: i64) -> Result<bool> {
+    Ok(sql("SELECT 1 FROM operations
+         WHERE status IN ('queued', 'running')
+           AND (
+             (kind IN ('tool.install', 'tool.update', 'tool.remove')
+              AND json_extract(params, '$.tool_id') = ?1)
+             OR (kind = 'tool.converge'
+                 AND EXISTS (SELECT 1 FROM json_each(params, '$.tool_ids') WHERE value = ?1))
+           )
+         LIMIT 1")?
+    .bind(tool_id)
+    .scalar::<i64>()
+    .await?
+    .is_some())
+}
+
+/// Whether an open (queued or running) apt repository write Operation already targets `repo_id`.
+pub async fn has_open_apt_repository_operation(repo_id: i64) -> Result<bool> {
+    Ok(sql("SELECT 1 FROM operations
+         WHERE status IN ('queued', 'running')
+           AND kind IN ('tool.apt_repository_add', 'tool.apt_repository_remove')
+           AND json_extract(params, '$.repository_id') = ?1
+         LIMIT 1")?
+    .bind(repo_id)
     .scalar::<i64>()
     .await?
     .is_some())
@@ -802,10 +843,7 @@ pub struct Operation {
 /// Inserts `op`, registers its holds and FIFO node ownership atomically inside a transaction
 /// before commit, and flips `op.status` to [`Status::Queued`] when earlier Hub FIFO entries precede
 /// it. Never commits the SQLite row before the lock map knows about it.
-pub async fn insert_operation_admitted(
-    op: &mut Operation,
-    reject_existing_exclusive: bool,
-) -> std::result::Result<(), InsertOperationError> {
+pub async fn insert_operation_admitted(op: &mut Operation) -> Result<()> {
     Box::pin(async move {
         if !crate::locks::in_transaction() {
             // Ensure the AppState singleton is initialized before opening the SQLite write
@@ -813,58 +851,23 @@ pub async fn insert_operation_admitted(
             // this transaction.
             let _ = laravel::container::resolve::<crate::AppState>().await;
             let mut owned = op.clone();
-            let res = transaction(async |_| {
-                match insert_operation_in_tx(&mut owned, reject_existing_exclusive).await {
-                    Ok(()) => Ok(Ok(owned.status)),
-                    Err(InsertOperationError::ExclusiveBusy(node)) => {
-                        Err(laravel::Error::msg(format!("__exclusive_busy__:{node}")))
-                    }
-                    Err(InsertOperationError::Db(err)) => Err(err),
-                }
+            let status = transaction(async |_| {
+                insert_operation_in_tx(&mut owned).await?;
+                Ok(owned.status)
             })
-            .await;
-            match res {
-                Ok(Ok(status)) => {
-                    op.status = status;
-                    Ok(())
-                }
-                Ok(Err(())) => unreachable!(),
-                Err(err) => {
-                    if let Some(node) = err.to_string().strip_prefix("__exclusive_busy__:") {
-                        Err(InsertOperationError::ExclusiveBusy(node.to_owned()))
-                    } else {
-                        Err(InsertOperationError::Db(err))
-                    }
-                }
-            }
+            .await?;
+            op.status = status;
+            Ok(())
         } else {
-            insert_operation_in_tx(op, reject_existing_exclusive).await
+            insert_operation_in_tx(op).await
         }
     })
     .await
 }
 
-/// Failure when inserting an admitted Operation.
-#[derive(Debug)]
-pub enum InsertOperationError {
-    /// Another exclusive Claim or exclusive Operation already owns or waits on this node.
-    ExclusiveBusy(String),
-    /// Database error.
-    Db(laravel::Error),
-}
-
-impl From<laravel::Error> for InsertOperationError {
-    fn from(err: laravel::Error) -> Self {
-        Self::Db(err)
-    }
-}
-
-async fn insert_operation_in_tx(
-    op: &mut Operation,
-    reject_existing_exclusive: bool,
-) -> std::result::Result<(), InsertOperationError> {
+async fn insert_operation_in_tx(op: &mut Operation) -> Result<()> {
     let rowid = store_operation(op).await?;
-    let granted = crate::operations::hold_at(op, rowid, reject_existing_exclusive).await?;
+    let granted = crate::operations::hold_at(op, rowid).await?;
     if !granted && op.status == Status::Running {
         op.status = Status::Queued;
         sql("UPDATE operations SET status = 'queued' WHERE id = ?1")?
@@ -878,14 +881,7 @@ async fn insert_operation_in_tx(
 
 pub async fn insert_operation(op: &Operation) -> Result<()> {
     let mut copy = op.clone();
-    insert_operation_admitted(&mut copy, false)
-        .await
-        .map_err(|err| match err {
-            InsertOperationError::Db(err) => err,
-            InsertOperationError::ExclusiveBusy(node) => {
-                laravel::Error::msg(format!("node {node} is exclusively busy"))
-            }
-        })
+    insert_operation_admitted(&mut copy).await
 }
 
 /// The Operation's record and, for a keyed request, its Idempotency-Key ([`idempotency::admitting`]).
