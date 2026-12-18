@@ -74,8 +74,12 @@ pub use profile::{
     to_gateway_form, workspace_matches_project,
 };
 pub use projects::{
-    OrbitInstanceRoute, OrbitProject, OrbitProjectsClient, decode_instance_routes, decode_projects,
-    find_project, find_project_by_name, find_project_by_slug,
+    OrbitInstanceRoute, OrbitProject, OrbitProjectIcon, OrbitProjectSync, OrbitProjectsClient,
+    PROJECT_SYNC_PATH, ProjectIconChange, ProjectIconColor, ProjectSyncChanges, ProjectSyncFiling,
+    ProjectSyncInvalid, ProjectSyncLimits, ProjectSyncOutcome, ProjectSyncProject,
+    ProjectSyncSnapshot, SyncedThread, ThreadFiling, ThreadReassignment, decode_instance_routes,
+    decode_project_sync, decode_projects, find_project, find_project_by_name, find_project_by_slug,
+    reconcile_project_sync,
 };
 pub use pull_requests::{
     HubGitHubAuthStatus, HubGitHubOAuthStart, HubPullRequestEntry, HubPullRequestListResponse,

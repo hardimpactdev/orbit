@@ -123,3 +123,27 @@ cases:
           expect: {status: 403, code: gateway.agent_asset_forbidden, request: none}
     expect:
       - unchanged: {since: act, what: [operations]}
+
+  - id: dns-binary-download-grant-refused
+    batch: fresh-fleet
+    read_only: true
+    covers: [refused, agent-assets]
+    summary: >-
+      GET /api/v1/gateway/agent-assets/{commit}/download?binary=orbit-dns serves the orbit-dns build only
+      to the dns role owner its signed grant names: an unbound or forged grant is refused with 403
+      gateway.agent_asset_forbidden and an unknown binary with 403, without starting Operations.
+    act:
+      - api:
+          method: GET
+          path: gateway/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?binary=orbit-dns&expires=9999999999&sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&signature=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          expect: {status: 403, code: gateway.agent_asset_forbidden, request: none}
+      - api:
+          method: GET
+          path: gateway/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?binary=orbit-dns&node=gateway&expires=9999999999&sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&signature=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          expect: {status: 403, code: gateway.agent_asset_forbidden, request: none}
+      - api:
+          method: GET
+          path: gateway/agent-assets/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/download?binary=orbit-relay&node=gateway&expires=9999999999&sha256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&signature=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+          expect: {status: 403, code: gateway.agent_asset_forbidden, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}

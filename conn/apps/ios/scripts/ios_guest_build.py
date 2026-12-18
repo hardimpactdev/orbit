@@ -76,9 +76,44 @@ LC_BUILD_VERSION = 0x32
 PLATFORM_IOS = 2
 
 TOOL_TIMEOUT_QUICK = 120
+TOOL_TIMEOUT_XCRESULT_DIAG = 30
 TOOL_TIMEOUT_RUST = 20 * 60
 TOOL_TIMEOUT_TEST = 20 * 60
 TOOL_TIMEOUT_ARCHIVE = 20 * 60
+
+# Fits cleanly inside polar_release.rs's MAX_GUEST_ERROR_MESSAGE_BYTES (240) and
+# app_sign.rs's MAX_DIAGNOSTIC_BYTES (256) after the host error prefix.
+MAX_TEST_FAILURE_DETAIL_BYTES = 180
+MAX_DIAG_SCAN_BYTES = 512 * 1024
+MAX_DIAG_ITEMS = 3
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])")
+CONTROL_OR_WS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\s]+")
+SECRET_URL_CRED_RE = re.compile(r"(https?://)[^/\s:@]+:[^/\s@]+@")
+_SECRET_VAL = r"(?:\\\"[^\"]*\\\"|\\'[^']*\\'|\"[^\"]*\"|'[^']*'|[^\s,;\"')]+)"
+SECRET_COOKIE_RE = re.compile(
+    rf"(?i)\b((?:set-)?cookie\s*:\s*)"
+    rf"(?:[A-Za-z0-9_.-]+=(?:{_SECRET_VAL})?(?:\s*;\s*(?:[A-Za-z0-9_.-]+=(?:{_SECRET_VAL})?|[A-Za-z0-9_-]+))*|{_SECRET_VAL})"
+)
+SECRET_AUTH_RE = re.compile(
+    rf"(?i)\b(authorization\s*:\s*(?:(?:bearer|basic|token|digest)\s+)?|bearer\s+|basic\s+){_SECRET_VAL}"
+)
+SECRET_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})\b")
+SECRET_PEM_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)"
+)
+SECRET_KV_RE = re.compile(
+    rf"(?i)\b([A-Za-z0-9_.-]*(?:token|secret|password|passwd|cookie|api[_-]?key|access[_-]?key|"
+    rf"private[_-]?key|session[_-]?id|credential)s?(?:\\?[\"'])?\s*[:=]\s*){_SECRET_VAL}"
+)
+WORK_PREFIX_RE = re.compile(r"/(?:[^\s:/]+/)*?(?:conn/apps/ios/|workspace/|design-kit/)")
+LONG_ABS_SRC_RE = re.compile(r"/(?:[^\s:/]+/){2,}([^\s:/]+/[^\s:/]+:\d+(?::\d+)?:)")
+ENV_NOISE_RE = re.compile(r"^(?:export\s+|setenv\s+|[A-Z][A-Z0-9_]{2,}=)")
+COMPILER_ERROR_RE = re.compile(r"(?:^|:\s*)(?:fatal\s+)?error:\s*\S", re.IGNORECASE)
+LINKER_ERROR_RE = re.compile(r"^(?:ld:\s*(?!warning:)\S|undefined symbols for architecture\b|duplicate symbol\b)", re.IGNORECASE)
+UNDEFINED_SYM_HEADER_RE = re.compile(r"^undefined symbols for architecture\b", re.IGNORECASE)
+REFERENCED_SYM_RE = re.compile(r'^"([^"]+)"\s*,\s*referenced from\b')
+COMMAND_FAILED_RE = re.compile(r"^Command\s+\S.*\s+failed\b", re.IGNORECASE)
 
 SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 XCODEGEN_CANDIDATES = (
@@ -527,6 +562,197 @@ def select_simulator_target(deployment_target: str, rt: GuestRuntime, tmpdir: Pa
     return device_type, runtime_id, rescanned
 
 
+def _normalize_utf8_text(text: str) -> str:
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    text = _normalize_utf8_text(text)
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    suffix = "..."
+    if max_bytes <= len(suffix):
+        return suffix[:max_bytes]
+    budget = max_bytes - len(suffix)
+    out: List[str] = []
+    used = 0
+    for ch in text:
+        clen = len(ch.encode("utf-8"))
+        if used + clen > budget:
+            break
+        out.append(ch)
+        used += clen
+    return "".join(out).rstrip() + suffix
+
+
+def _sanitize_diagnostic_text(raw: str) -> str:
+    text = _normalize_utf8_text(raw)
+    text = ANSI_ESCAPE_RE.sub("", text)
+    text = SECRET_PEM_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+
+    cleaned_lines: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or ENV_NOISE_RE.match(line):
+            continue
+        line = SECRET_URL_CRED_RE.sub(r"\1[REDACTED]@", line)
+        line = SECRET_COOKIE_RE.sub(r"\1[REDACTED]", line)
+        line = SECRET_AUTH_RE.sub(r"\1[REDACTED]", line)
+        line = SECRET_TOKEN_RE.sub("[REDACTED]", line)
+        line = SECRET_KV_RE.sub(r"\1[REDACTED]", line)
+        line = WORK_PREFIX_RE.sub("", line)
+        line = LONG_ABS_SRC_RE.sub(r"\1", line)
+        line = CONTROL_OR_WS_RE.sub(" ", line).strip()
+        if line:
+            cleaned_lines.append(line)
+
+    if not cleaned_lines:
+        return ""
+    return CONTROL_OR_WS_RE.sub(" ", " ".join(cleaned_lines)).strip()
+
+
+def _decode_bounded_tail(data: Optional[bytes]) -> str:
+    if not data:
+        return ""
+    if len(data) > MAX_DIAG_SCAN_BYTES:
+        data = data[-MAX_DIAG_SCAN_BYTES:]
+    return data.decode("utf-8", "replace")
+
+
+def _extract_compiler_errors(stdout: Optional[bytes], stderr: Optional[bytes]) -> List[str]:
+    primary: List[str] = []
+    secondary: List[str] = []
+    seen = set()
+
+    for blob in (stdout, stderr):
+        text = _decode_bounded_tail(blob)
+        if not text:
+            continue
+        lines = text.splitlines()
+        idx = 0
+        while idx < len(lines):
+            raw_line = ANSI_ESCAPE_RE.sub("", lines[idx]).strip()
+            idx += 1
+            if not raw_line or ENV_NOISE_RE.match(raw_line):
+                continue
+
+            if COMPILER_ERROR_RE.search(raw_line) or LINKER_ERROR_RE.match(raw_line):
+                combined = raw_line
+                if UNDEFINED_SYM_HEADER_RE.match(raw_line) and idx < len(lines):
+                    next_line = ANSI_ESCAPE_RE.sub("", lines[idx]).strip()
+                    sym_match = REFERENCED_SYM_RE.match(next_line)
+                    if sym_match:
+                        combined = f"{raw_line} {sym_match.group(1)}"
+                        idx += 1
+                clean = _sanitize_diagnostic_text(combined)
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    primary.append(clean)
+                    if len(primary) >= MAX_DIAG_ITEMS:
+                        return primary
+            elif COMMAND_FAILED_RE.match(raw_line):
+                clean = _sanitize_diagnostic_text(raw_line)
+                if clean and clean not in seen and len(secondary) < MAX_DIAG_ITEMS:
+                    seen.add(clean)
+                    secondary.append(clean)
+
+    return primary if primary else secondary
+
+
+def _extract_xcresult_test_failures(
+    xcresult_path: Path,
+    rt: GuestRuntime,
+    tmpdir: Path,
+) -> List[str]:
+    if not xcresult_path.exists():
+        return []
+    try:
+        sum_res = run_cmd(
+            [str(rt.xcrun_bin), "xcresulttool", "get", "test-results", "summary", "--path", str(xcresult_path)],
+            rt,
+            tmpdir=tmpdir,
+            timeout=TOOL_TIMEOUT_XCRESULT_DIAG,
+        )
+    except Exception:
+        return []
+    if sum_res.returncode != 0 or not sum_res.stdout:
+        return []
+    try:
+        summary = json.loads(sum_res.stdout.decode("utf-8", "replace"))
+    except Exception:
+        return []
+    if not isinstance(summary, dict):
+        return []
+
+    raw_failures = summary.get("testFailures")
+    if not isinstance(raw_failures, list):
+        return []
+
+    items: List[str] = []
+    seen = set()
+    for entry in raw_failures:
+        if not isinstance(entry, dict):
+            continue
+        ident = entry.get("testIdentifierString")
+        target = entry.get("targetName")
+        test_name = entry.get("testName")
+        name = ""
+        if isinstance(ident, str) and ident.strip():
+            name = ident.strip()
+        elif isinstance(test_name, str) and test_name.strip():
+            if isinstance(target, str) and target.strip():
+                name = f"{target.strip()}/{test_name.strip()}"
+            else:
+                name = test_name.strip()
+
+        msg = entry.get("failureText")
+        if not isinstance(msg, str) or not msg.strip():
+            msg = entry.get("message")
+        name_clean = _sanitize_diagnostic_text(name) if name else ""
+        msg_clean = _sanitize_diagnostic_text(msg) if isinstance(msg, str) and msg.strip() else ""
+
+        if name_clean and msg_clean:
+            item = f"{name_clean}: {msg_clean}"
+        elif name_clean:
+            item = name_clean
+        elif msg_clean:
+            item = msg_clean
+        else:
+            continue
+
+        if item not in seen:
+            seen.add(item)
+            items.append(item)
+            if len(items) >= MAX_DIAG_ITEMS:
+                break
+    return items
+
+
+def format_xcodebuild_test_failure(
+    test_res: subprocess.CompletedProcess,
+    xcresult_path: Path,
+    rt: GuestRuntime,
+    tmpdir: Path,
+) -> str:
+    """Build a bounded, sanitized diagnostic summary for a failed `xcodebuild test` run."""
+    test_failures = _extract_xcresult_test_failures(xcresult_path, rt, tmpdir)
+    compiler_errors = _extract_compiler_errors(test_res.stdout, test_res.stderr)
+
+    if test_failures and compiler_errors:
+        detail = f"xcodebuild test failed: tests: {'; '.join(test_failures)}; errors: {'; '.join(compiler_errors)}"
+    elif test_failures:
+        detail = f"xcodebuild test failed: failed tests: {'; '.join(test_failures)}"
+    elif compiler_errors:
+        detail = f"xcodebuild test failed: {'; '.join(compiler_errors)}"
+    elif test_res.returncode != 0:
+        detail = f"xcodebuild test -scheme Conn failed (exit {test_res.returncode})"
+    else:
+        detail = "xcodebuild test -scheme Conn failed"
+
+    return _truncate_utf8_bytes(detail, MAX_TEST_FAILURE_DETAIL_BYTES)
+
+
 def verify_xcresult_tests(
     summary_raw: bytes,
     nodes_raw: bytes,
@@ -841,7 +1067,8 @@ def _execute_guest_build_inner(
             timeout=TOOL_TIMEOUT_TEST,
         )
         if test_res.returncode != 0 or not xcresult_path.exists():
-            raise GuestBuildError("tests_failed", "xcodebuild test -scheme Conn failed")
+            detail = format_xcodebuild_test_failure(test_res, xcresult_path, rt, tmpdir)
+            raise GuestBuildError("tests_failed", detail)
 
         sum_res = run_cmd(
             [str(rt.xcrun_bin), "xcresulttool", "get", "test-results", "summary", "--path", str(xcresult_path)],

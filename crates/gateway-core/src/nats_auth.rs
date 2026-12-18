@@ -762,15 +762,31 @@ impl access::AccessRemovalHook for AccessRemoval {
         state: &'a AppState,
         node: &'a str,
         change: access::Revocation<'a>,
-    ) -> access::HookFuture<'a> {
+    ) -> access::RevokeFuture<'a> {
         Box::pin(async move {
-            tokio::time::timeout(
+            let serving = match change {
+                access::Revocation::Grant { serving } => serving,
+                access::Revocation::Identity | access::Revocation::Removal { .. } => node,
+            };
+            let code = match tokio::time::timeout(
                 std::time::Duration::from_secs(60),
                 disconnect(state, &revoked_users(node, change)),
             )
             .await
-            .map_err(|_| laravel::Error::msg("NATS revocation timed out"))?
-            .map_err(|err| laravel::Error::msg(err.to_string()))
+            {
+                Ok(Ok(())) => return Ok(()),
+                Ok(Err(error)) => {
+                    tracing::warn!(%node, %error, "NATS revocation failed");
+                    access::RevokeFailureCode::Unreachable
+                }
+                Err(_) => access::RevokeFailureCode::Timeout,
+            };
+            Err(vec![access::RevokeFailure::new(
+                access::RevokeTargetKind::Nats,
+                serving,
+                None,
+                code,
+            )])
         })
     }
 }
@@ -1060,6 +1076,10 @@ pub mod tests {
 mod unit_tests {
     use super::tests::{Live, SEED, keys};
     use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
     use std::time::Duration;
 
     #[tokio::test]
@@ -1902,5 +1922,261 @@ mod unit_tests {
         let plain = auth_request(json!({"auth_token": valid}), "n0nce");
         let response = answer(&plain, &node).await;
         assert_eq!(response["nats"]["error"], "nats.connection_refused");
+    }
+
+    /// A Hub auth callout responder the test owns: aborting its handle stops the callout while `nats-server` keeps
+    /// running, and spawning another restores it. It admits node `node` with `key`, and its user JWTs expire
+    /// `lifetime` seconds from now. It also answers the `exp` of the last user JWT it signed.
+    async fn hub_callout(
+        live: &Live,
+        node: &str,
+        key: &KeyPair,
+        lifetime: i64,
+    ) -> (tokio::task::JoinHandle<()>, Arc<AtomicI64>) {
+        let mut requests = subscribe(&live.gateway)
+            .await
+            .expect("subscribe the test Hub callout");
+        let answers = live.gateway.clone();
+        let (known, node) = (key.public_key(), node.to_owned());
+        let signed_exp = Arc::new(AtomicI64::new(0));
+        let exp = Arc::clone(&signed_exp);
+        let responder = tokio::spawn(async move {
+            while let Some(msg) = requests.next().await {
+                let Some(reply) = msg.reply else { continue };
+                let Some(req) = request(&msg.payload) else {
+                    continue;
+                };
+                // A JWT lives LIFETIME_SECS from `now`: backdate it so this one expires `lifetime` from now.
+                let now = chrono::Utc::now().timestamp() - LIFETIME_SECS + lifetime;
+                exp.store(now + LIFETIME_SECS, Ordering::SeqCst);
+                let answer = authorize(
+                    &keys(),
+                    "alt",
+                    &req,
+                    now,
+                    async |k| (k == known).then(|| (node.clone(), false)),
+                    async |_| true,
+                )
+                .await;
+                let _ = answers.publish(reply, answer.into()).await;
+            }
+        });
+        gateway_synced(live).await;
+        (responder, signed_exp)
+    }
+
+    /// The latest [`tokio::time::Instant`] that is not after the whole-second JWT `exp` `exp_secs`, from one reading
+    /// of both clocks. Read `now_inst` before `now_sys`: the time between them only moves the deadline earlier.
+    fn exp_deadline(
+        exp_secs: i64,
+        now_sys: std::time::SystemTime,
+        now_inst: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        let exp = std::time::UNIX_EPOCH + Duration::from_secs(u64::try_from(exp_secs).unwrap_or(0));
+        now_inst + exp.duration_since(now_sys).unwrap_or_default()
+    }
+
+    #[test]
+    fn exp_deadline_never_overestimates_a_whole_second_exp() {
+        let inst = tokio::time::Instant::now();
+        let at = |millis| std::time::UNIX_EPOCH + Duration::from_millis(millis);
+        // Minted at 100.999s with a 6s lifetime: `exp` is 106, 5.001s away, not 6s.
+        assert_eq!(
+            exp_deadline(106, at(100_999), inst),
+            inst + Duration::from_millis(5_001)
+        );
+        assert_eq!(
+            exp_deadline(106, at(100_000), inst),
+            inst + Duration::from_secs(6)
+        );
+        // An `exp` already passed is now, never later.
+        assert_eq!(exp_deadline(106, at(106_500), inst), inst);
+    }
+
+    /// Waits until the server has handled everything the Gateway connection sent so far.
+    async fn gateway_synced(live: &Live) {
+        live.gateway
+            .request("$JS.API.INFO", Default::default())
+            .await
+            .expect("nats-server answers a JetStream API request");
+    }
+
+    /// Node `a` connecting with `key`, once, as its agent does.
+    async fn connect_a(
+        live: &Live,
+        key: &KeyPair,
+    ) -> Result<async_nats::Client, async_nats::ConnectError> {
+        async_nats::ConnectOptions::with_nkey(key.seed().unwrap())
+            .custom_inbox_prefix(subject::inbox("a"))
+            .connect(&live.url)
+            .await
+    }
+
+    /// One round trip of node `a`'s own traffic: the Gateway's call reaches `a`, and `a`'s receipt reaches the Gateway.
+    async fn exchange(
+        live: &Live,
+        node: &async_nats::Client,
+        calls: &mut async_nats::Subscriber,
+        receipts: &mut async_nats::Subscriber,
+    ) -> anyhow::Result<()> {
+        let wait = Duration::from_secs(1);
+        live.gateway
+            .publish(subject::rpc("alt", "a"), "call".into())
+            .await?;
+        let call = tokio::time::timeout(wait, calls.next())
+            .await?
+            .context("the call subscription ended")?;
+        anyhow::ensure!(call.payload.as_ref() == b"call");
+        node.publish(subject::receipts("alt", "a"), "receipt".into())
+            .await?;
+        let receipt = tokio::time::timeout(wait, receipts.next())
+            .await?
+            .context("the receipt subscription ended")?;
+        anyhow::ensure!(receipt.payload.as_ref() == b"receipt");
+        Ok(())
+    }
+
+    /// Through a real `nats-server`, with only the Hub's auth callout responder stopped: a fresh credential and an
+    /// expired one are refused, the established session keeps its permitted traffic until its JWT expires, the server
+    /// then disconnects it and refuses its reconnect, and a restarted responder admits fresh connections again.
+    #[tokio::test]
+    #[ignore = "requires ORBIT_TEST_NATS_SERVER"]
+    async fn live_nats_a_hub_callout_outage_refuses_new_connections_and_ends_sessions_at_expiry() {
+        // Long enough to outlast the broker's 2s callout timeout below with room to spare, even when the JWT's
+        // whole-second `exp` loses almost a second.
+        const SESSION_SECS: i64 = 6;
+        let key = KeyPair::new_user();
+        let live = Live::boot().await;
+        let mut receipts = live
+            .gateway
+            .subscribe(subject::receipts("alt", "a"))
+            .await
+            .unwrap();
+        gateway_synced(&live).await;
+
+        // 1. A short-lived session connects and exchanges its permitted traffic.
+        let (hub, signed_exp) = hub_callout(&live, "a", &key, SESSION_SECS).await;
+        let (events_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        // `max_reconnects(0)` means no limit: allow the one reconnect attempt the outage must refuse.
+        let session = async_nats::ConnectOptions::with_nkey(key.seed().unwrap())
+            .custom_inbox_prefix(subject::inbox("a"))
+            .max_reconnects(1)
+            .event_callback(move |event| {
+                let events_tx = events_tx.clone();
+                async move {
+                    let _ = events_tx.send(event);
+                }
+            })
+            .connect(&live.url)
+            .await
+            .expect("the authorized session connects");
+        // The deadline comes from the `exp` the callout actually signed, never from when `connect` returned.
+        let now_inst = tokio::time::Instant::now();
+        let expires_at = exp_deadline(
+            signed_exp.load(Ordering::SeqCst),
+            std::time::SystemTime::now(),
+            now_inst,
+        );
+        let mut calls = session.subscribe(subject::rpc("alt", "a")).await.unwrap();
+        Live::node_synced(&session, "a").await;
+        exchange(&live, &session, &mut calls, &mut receipts)
+            .await
+            .expect("the session exchanges permitted traffic");
+
+        // 2. Only the Hub's responder stops; the broker keeps running.
+        hub.abort();
+        assert!(hub.await.unwrap_err().is_cancelled());
+        gateway_synced(&live).await;
+
+        // 5. The established session keeps its permitted traffic during the outage.
+        exchange(&live, &session, &mut calls, &mut receipts)
+            .await
+            .expect("the established session outlives the callout outage");
+
+        // 3 and 4. A fresh valid credential and an expired realtime grant are both refused.
+        let (expired, _) = keys().mint_realtime_grant(
+            "a",
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            "alt",
+            chrono::Utc::now().timestamp() - REALTIME_GRANT_SECS - 60,
+            None,
+            None,
+        );
+        let (fresh, expired) = tokio::join!(
+            connect_a(&live, &key),
+            async_nats::ConnectOptions::with_token(expired).connect(&live.websocket_url),
+        );
+        assert!(
+            fresh.is_err(),
+            "a fresh credential connected without the callout"
+        );
+        assert!(
+            expired.is_err(),
+            "an expired grant connected without the callout"
+        );
+
+        // 5. Until it expires, the session still exchanges its traffic. The refusals wait out the broker's callout
+        // timeout (2s), which leaves at least two seconds.
+        assert!(
+            tokio::time::Instant::now() + Duration::from_millis(500) < expires_at,
+            "the callout outage left no time before the session's JWT expires"
+        );
+        exchange(&live, &session, &mut calls, &mut receipts)
+            .await
+            .expect("the session keeps its traffic until expiry");
+
+        // 6. At expiry the broker disconnects the session, and its one reconnect is refused.
+        let deadline = expires_at + Duration::from_secs(5);
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("the broker disconnects the session at expiry")
+                .unwrap();
+            if matches!(event, async_nats::Event::Disconnected) {
+                break;
+            }
+        }
+        // A JWT's `exp` is whole seconds.
+        assert!(
+            tokio::time::Instant::now() + Duration::from_secs(1) >= expires_at,
+            "the session ended before its JWT expired"
+        );
+        let refused = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await {
+                    Some(async_nats::Event::Connected) => return false,
+                    Some(async_nats::Event::ClientError(
+                        async_nats::ClientError::MaxReconnects,
+                    ))
+                    | Some(async_nats::Event::Closed)
+                    | None => return true,
+                    Some(_) => {}
+                }
+            }
+        })
+        .await
+        .expect("the reconnect attempt ends");
+        assert!(
+            refused,
+            "the expired session reconnected without the callout"
+        );
+        assert!(
+            exchange(&live, &session, &mut calls, &mut receipts)
+                .await
+                .is_err(),
+            "the expired session still exchanges traffic"
+        );
+
+        // 7. A new responder restores authorization.
+        let (hub, _) = hub_callout(&live, "a", &key, LIFETIME_SECS).await;
+        let restored = connect_a(&live, &key)
+            .await
+            .expect("a fresh credential connects once the callout is back");
+        let mut calls = restored.subscribe(subject::rpc("alt", "a")).await.unwrap();
+        Live::node_synced(&restored, "a").await;
+        exchange(&live, &restored, &mut calls, &mut receipts)
+            .await
+            .expect("the restored session exchanges permitted traffic");
+        hub.abort();
     }
 }

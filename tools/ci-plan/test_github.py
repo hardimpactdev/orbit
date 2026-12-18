@@ -712,6 +712,76 @@ class GitHubTests(unittest.TestCase):
         linux_only = [asset for asset in rows if "darwin" not in asset["name"]]
         self.assertEqual(len(list(github.prunable_builds(linux_only, f"{github.KEEP_BUILDS:040x}"))), 1)
 
+    def test_stale_starter_and_prunable_builds_orphan_starter_pruning(self):
+        base_ts = github.calendar.timegm((2026, 12, 16, 12, 0, 0))
+        now = base_ts + github.ORPHAN_STARTER_SECONDS
+        stale_ts = "2026-12-16T11:59:59Z"  # age = 3601s > 1h
+        boundary_ts = "2026-12-16T12:00:00Z"  # age = 3600s == 1h (kept)
+        fresh_ts = "2026-12-16T12:00:01Z"  # age = 3599s < 1h (kept)
+
+        self.assertTrue(github.stale_starter({"state": "starter", "created_at": stale_ts}, now))
+        self.assertFalse(github.stale_starter({"state": "starter", "created_at": boundary_ts}, now))
+        self.assertFalse(github.stale_starter({"state": "starter", "created_at": fresh_ts}, now))
+        self.assertFalse(github.stale_starter({"state": "starter", "created_at": "2026-12-16T14:00:00Z"}, now))
+        for non_starter in ("uploaded", None, "", "STARTER"):
+            with self.subTest(state=non_starter):
+                self.assertFalse(github.stale_starter({"state": non_starter, "created_at": stale_ts}, now))
+        self.assertFalse(github.stale_starter({"created_at": stale_ts}, now))
+        self.assertFalse(github.stale_starter(None, now))
+        for bad_created in (
+            None,
+            1700000000,
+            ["2026-12-16T11:59:59Z"],
+            "",
+            "2026-12-16",
+            "2026-12-16T11:59:59+00:00",
+            "2026-12-16T11:59:59.000Z",
+            "2026-12-16T11:59:59z",
+            "2026-12-16 11:59:59Z",
+            "2026-1-2T03:04:05Z",
+            "2026-02-30T11:59:59Z",
+            "2026-12-16T11:59:60Z",
+            "2026-12-16T11:59:61Z",
+            "2026-01-01T00:00:60Z",
+            "2026-01-01T00:00:61Z",
+            "2026-12-16T11:59:59Z\n",
+            "not-a-date",
+        ):
+            with self.subTest(created_at=bad_created):
+                self.assertFalse(github.stale_starter({"state": "starter", "created_at": bad_created}, now))
+        self.assertFalse(github.stale_starter({"state": "starter"}, now))
+
+        published = "a" * 40
+        other = "b" * 40
+        stale_gateway = {"id": 1, "name": f"orbit-gateway-{other}-linux-x86_64", "state": "starter", "created_at": stale_ts}
+        stale_agent_sig = {"id": 2, "name": f"orbit-agent-{other}-linux-x86_64.tar.gz.sha256", "state": "starter", "created_at": stale_ts}
+        stale_dns = {"id": 3, "name": f"orbit-dns-{other}-linux-x86_64", "state": "starter", "created_at": stale_ts}
+        boundary_starter = {"id": 4, "name": f"orbit-gateway-{'c' * 40}-linux-x86_64", "state": "starter", "created_at": boundary_ts}
+        fresh_starter = {"id": 5, "name": f"orbit-gateway-{'d' * 40}-linux-x86_64", "state": "starter", "created_at": fresh_ts}
+        published_starter = {"id": 6, "name": f"orbit-gateway-{published}-linux-x86_64", "state": "starter", "created_at": stale_ts}
+        missing_ts = {"id": 7, "name": f"orbit-dns-{'e' * 40}-linux-x86_64", "state": "starter"}
+        date_only_ts = {"id": 8, "name": f"orbit-dns-{'f' * 40}-linux-x86_64", "state": "starter", "created_at": "2026-12-01"}
+        station_starter = {"id": 9, "name": github.station_names(other)[0], "state": "starter", "created_at": stale_ts}
+        lock_starter = {"id": 10, "name": github.STATION_LOCK, "state": "starter", "created_at": stale_ts}
+        unrelated_starter = {"id": 11, "name": "notes.txt", "state": "starter", "created_at": stale_ts}
+        darwin_gw_starter = {"id": 12, "name": f"orbit-gateway-{other}-darwin-arm64", "state": "starter", "created_at": stale_ts}
+
+        rows = [
+            stale_gateway, stale_agent_sig, stale_dns, boundary_starter, fresh_starter,
+            published_starter, missing_ts, date_only_ts, station_starter, lock_starter,
+            unrelated_starter, darwin_gw_starter,
+        ]
+        self.assertEqual(
+            list(github.prunable_builds(rows, published, now=now)),
+            [[stale_gateway], [stale_agent_sig], [stale_dns]],
+        )
+        # Default now=None uses time.time() in UTC epoch seconds.
+        with patch.object(github.time, "time", return_value=now):
+            self.assertEqual(
+                list(github.prunable_builds(rows, published)),
+                [[stale_gateway], [stale_agent_sig], [stale_dns]],
+            )
+
     def publish_directory(self, directory, sha, names):
         for name in names:
             payload = f"bytes:{name}".encode()
@@ -1313,6 +1383,54 @@ class StationPublisherTests(unittest.TestCase):
         self.assertNotIn(github.STATION_LOCK, release.names())
         self.assertEqual(release.writes[0], ("lock", "900-1-prune"))
 
+    def test_station_prunable_prunes_only_stale_unprotected_station_starters(self):
+        base_ts = github.calendar.timegm((2026, 12, 16, 12, 0, 0))
+        now = base_ts + github.ORPHAN_STARTER_SECONDS
+        stale_ts = "2026-12-16T11:59:59Z"  # age = 3601s > 1h
+        boundary_ts = "2026-12-16T12:00:00Z"  # age = 3600s == 1h (kept)
+        fresh_ts = "2026-12-16T12:00:01Z"  # age = 3599s < 1h (kept)
+
+        protected_sha = "1" * 40
+        in_history_sha = "2" * 40
+        off_history_sha = "3" * 40
+        boundary_sha = "4" * 40
+        fresh_sha = "5" * 40
+        bad_ts_sha = "6" * 40
+        history = [protected_sha, in_history_sha, boundary_sha, fresh_sha, bad_ts_sha]
+
+        stale_archive = {"id": 1, "name": github.station_names(in_history_sha)[0], "state": "starter", "created_at": stale_ts}
+        stale_sidecar = {"id": 2, "name": github.station_names(off_history_sha)[1], "state": "starter", "created_at": stale_ts}
+        boundary_starter = {"id": 3, "name": github.station_names(boundary_sha)[0], "state": "starter", "created_at": boundary_ts}
+        fresh_starter = {"id": 4, "name": github.station_names(fresh_sha)[0], "state": "starter", "created_at": fresh_ts}
+        protected_starter = {"id": 5, "name": github.station_names(protected_sha)[0], "state": "starter", "created_at": stale_ts}
+        missing_ts = {"id": 6, "name": github.station_names(bad_ts_sha)[0], "state": "starter"}
+        none_ts = {"id": 7, "name": github.station_names(bad_ts_sha)[1], "state": "starter", "created_at": None}
+        int_ts = {"id": 8, "name": github.station_names("7" * 40)[0], "state": "starter", "created_at": base_ts - 10}
+        date_only_ts = {"id": 9, "name": github.station_names("8" * 40)[0], "state": "starter", "created_at": "2026-12-01"}
+        malformed_ts = {"id": 10, "name": github.station_names("9" * 40)[0], "state": "starter", "created_at": "2026-12-16T11:59:59+00:00"}
+        # Product boundaries: ASSET, STATION_LOCK, and non-matching names are never touched.
+        gateway_starter = {"id": 11, "name": f"orbit-gateway-{in_history_sha}-linux-x86_64", "state": "starter", "created_at": stale_ts}
+        agent_starter = {"id": 12, "name": f"orbit-agent-{in_history_sha}-linux-x86_64.tar.gz", "state": "starter", "created_at": stale_ts}
+        lock_starter = {"id": 13, "name": github.STATION_LOCK, "state": "starter", "created_at": stale_ts}
+        darwin_station = {"id": 14, "name": f"orbit-station-{in_history_sha}-darwin-arm64.tar.gz", "state": "starter", "created_at": stale_ts}
+        unrelated = {"id": 15, "name": "notes.txt", "state": "starter", "created_at": stale_ts}
+
+        rows = [
+            stale_archive, stale_sidecar, boundary_starter, fresh_starter, protected_starter,
+            missing_ts, none_ts, int_ts, date_only_ts, malformed_ts,
+            gateway_starter, agent_starter, lock_starter, darwin_station, unrelated,
+        ]
+        self.assertEqual(
+            list(github.station_prunable(rows, history, {protected_sha}, now=now)),
+            [[stale_archive], [stale_sidecar]],
+        )
+        # Default now=None uses time.time() in UTC epoch seconds.
+        with patch.object(github.time, "time", return_value=now):
+            self.assertEqual(
+                list(github.station_prunable(rows, history, {protected_sha})),
+                [[stale_archive], [stale_sidecar]],
+            )
+
 
 MAIN_SHA = "7" * 40  # the final main commit
 GROUP_SHA = "6" * 40  # a merge group commit GitHub recorded under another SHA
@@ -1520,6 +1638,60 @@ class StationProtectedChecksTests(unittest.TestCase):
                     queue = self.queue()
                     queue.group(800, head, **options)
                     self.refuses(queue)
+
+    def test_in_progress_merge_group_run_is_polled_until_completed(self):
+        """A batched ancestor merge-group run that is still in_progress when main pushes is polled
+        until completion; it succeeds if it concludes success and fails closed on timeout or failure."""
+        queue = self.queue()
+        queue.group(810, MAIN_SHA, status="in_progress", conclusion=None)
+        calls = [0]
+        orig_api = queue.api
+
+        def advancing_api(route):
+            res = orig_api(route)
+            if route == "actions/runs/810":
+                calls[0] += 1
+                if calls[0] >= 3:
+                    res = dict(res, status="completed", conclusion="success")
+            return res
+
+        clock = [0]
+        polls = []
+
+        def sleep(seconds):
+            polls.append(seconds)
+            clock[0] += seconds
+
+        with (patch.dict(os.environ, self.ENV), patch.object(github, "api", side_effect=advancing_api),
+              patch.object(github, "pages", side_effect=queue.pages)):
+            result = github.station_protected_checks(
+                MAIN_SHA, wait=github.CHECKS_POLL_SECONDS * 5, sleep=sleep, now=lambda: clock[0])
+        self.assertEqual(result["merge_group"], {"run_id": 810, "run_attempt": 1, "head_sha": MAIN_SHA})
+        self.assertEqual(polls, [github.CHECKS_POLL_SECONDS, github.CHECKS_POLL_SECONDS])
+
+        # Fails closed if the deadline expires while still in_progress.
+        clock = [0]
+        self.refuses(queue, "not completed/success", wait=github.CHECKS_POLL_SECONDS, clock=clock)
+
+        # Fails closed immediately once the polled run finishes with failure.
+        calls[0] = 0
+
+        def failing_api(route):
+            res = orig_api(route)
+            if route == "actions/runs/810":
+                calls[0] += 1
+                if calls[0] >= 2:
+                    res = dict(res, status="completed", conclusion="failure")
+            return res
+
+        clock = [0]
+        polls.clear()
+        with (patch.dict(os.environ, self.ENV), patch.object(github, "api", side_effect=failing_api),
+              patch.object(github, "pages", side_effect=queue.pages)):
+            with self.assertRaisesRegex(github.StationError, "completed/failure"):
+                github.station_protected_checks(
+                    MAIN_SHA, wait=github.CHECKS_POLL_SECONDS * 5, sleep=sleep, now=lambda: clock[0])
+        self.assertEqual(polls, [github.CHECKS_POLL_SECONDS])
 
     def test_the_group_must_have_run_trusted_workflows_at_its_own_commit(self):
         cases = {

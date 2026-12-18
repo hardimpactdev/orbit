@@ -546,14 +546,13 @@ async fn wake_and_resume(
             }
             Err(error) => {
                 // A failed publication keeps its flag, so the next wake or start still retries it.
-                let (reason, retry) =
-                    if workflow::publication_retry(&tasks::find(task).await?).await? {
-                        (AttentionReason::PublishFailed, "task:wake to retry it")
-                    } else {
-                        (AttentionReason::WakeFailed, "task:start to retry")
-                    };
+                let reason = if workflow::publication_retry(&tasks::find(task).await?).await? {
+                    AttentionReason::PublishFailed
+                } else {
+                    AttentionReason::WakeFailed
+                };
                 let message = format!(
-                    "The task instance could not be woken: {} Use {retry}.",
+                    "The task instance could not be woken: {} Use task:start to retry.",
                     error.message.trim_end()
                 );
                 store::flag(task, reason, Some(&message), Utc::now()).await?;
@@ -572,11 +571,13 @@ async fn wake_and_resume(
         tracing::warn!(task, code = error.code, "Could not wake the task instance");
         return Err(error);
     }
-    workflow::resume(host, task).await?;
+    // A step that fails, such as a publication retry that fails again, still lets the waiting task park below.
+    let resumed = workflow::resume(host, task).await;
     let waiting = tasks::status_of(&tasks::find(task).await?)? == TaskStatus::WaitingForReview;
     drop(lock);
     // The resumed steps ran above, a conflict round's included; the merge queue looks at the task's pull request again.
     if waiting
+        && resumed.is_ok()
         && let Ok(queue) = laravel::resolve::<dyn TaskMergeQueue>().await
         && let Err(error) = queue.task_published(task).await
     {
@@ -594,6 +595,7 @@ async fn wake_and_resume(
             "Could not look at parking the woken task"
         );
     }
+    resumed?;
     output()
 }
 

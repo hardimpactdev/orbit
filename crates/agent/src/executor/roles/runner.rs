@@ -123,6 +123,11 @@ impl Run {
         self
     }
 
+    /// Records a problem a role met that does not fail it, for the role's outcome.
+    pub fn problem(&mut self, problem: String) {
+        self.problems.push(problem);
+    }
+
     /// The problems steps met since the last call, which did not fail them.
     pub fn take_problems(&mut self) -> Vec<String> {
         std::mem::take(&mut self.problems)

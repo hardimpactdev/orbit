@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use conn_client::environments::{EnvironmentEvent, EnvironmentSet, EnvironmentTarget};
-use conn_client::{ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig};
+use conn_client::{
+    ClientEvent, Connection, ConnectionStatus, Credential, ServerConfig, StartOptions,
+};
 use conn_desktop::orbit::linked::{
     LINKED_PAIRING_RETRY_MS, LinkedPlanInput, plan_linked_environments,
 };
@@ -211,6 +213,10 @@ pub(super) struct LinkedEnvironments {
     pair_attempted_at_ms: HashMap<String, i64>,
     /// Environments whose last pairings failed, for their backoff ([`PairFailure`]).
     pair_failures: HashMap<String, PairFailure>,
+    /// Environments whose active connection came from `pair_linked` and has not yet reached
+    /// [`ConnectionStatus::Connected`]. If such a freshly-paired bearer is immediately rejected,
+    /// we back off via [`PairFailure`] instead of re-pairing in a hot-loop.
+    freshly_paired: HashSet<String>,
     /// Where each linked environment answers, for the chat's per-environment draft key.
     urls: HashMap<String, String>,
     opened_thread: Option<OpenedThread>,
@@ -322,11 +328,6 @@ fn machine_kind(config: &conn_contract::ServerConfig) -> Option<String> {
         .as_ref()
         .and_then(serde_json::Value::as_str);
     chosen.or(platform).map(str::to_owned)
-}
-
-fn is_auth_failure(message: &str) -> bool {
-    let lower = message.to_ascii_lowercase();
-    message.contains("401") || lower.contains("auth") || lower.contains("unauthorized")
 }
 
 impl LinkedEnvironments {
@@ -1802,6 +1803,7 @@ impl ConnApp {
                 self.stop_engine(environment_id);
             }
             self.linked.statuses.remove(environment_id);
+            self.linked.freshly_paired.remove(environment_id);
             self.forget_connection(Some(environment_id));
             self.linked.shells.remove(environment_id);
         }
@@ -1866,6 +1868,7 @@ impl ConnApp {
             environment_id.to_owned(),
             environment_id.to_owned(),
             config,
+            false,
             cx,
         );
     }
@@ -2116,6 +2119,7 @@ impl ConnApp {
         // Another primary connection is another route to Orbit: pairings start over.
         self.linked.pair_failures.clear();
         self.linked.pair_attempted_at_ms.clear();
+        self.linked.freshly_paired.clear();
         self.invalidate_thread_directory();
         self.linked.urls.clear();
         self.linked.machines.clear();
@@ -2164,6 +2168,7 @@ impl ConnApp {
             }
             changed |= self.linked.shells.remove(environment_id);
             self.linked.statuses.remove(environment_id);
+            self.linked.freshly_paired.remove(environment_id);
             self.forget_connection(Some(environment_id));
             self.linked.dirty.remove(environment_id);
             self.linked.saved_at.remove(environment_id);
@@ -2171,6 +2176,7 @@ impl ConnApp {
             self.linked.settings.instances.remove(environment_id);
             self.linked.pair_failures.remove(environment_id);
             self.linked.pairing.remove(environment_id);
+            self.linked.freshly_paired.remove(environment_id);
             if let Some(store) = &self.linked.store {
                 store.remove_shell(environment_id);
             }
@@ -2253,6 +2259,7 @@ impl ConnApp {
                 self.stop_engine(environment_id);
             }
             self.linked.statuses.remove(environment_id);
+            self.linked.freshly_paired.remove(environment_id);
             self.forget_connection(Some(environment_id));
             // An asleep or unreachable environment keeps listing its saved threads; one the user
             // switched off does not list at all.
@@ -2338,6 +2345,8 @@ impl ConnApp {
         let connected = matches!(status, ConnectionStatus::Connected);
         if connected {
             self.linked.pair_failures.remove(&environment_id);
+            self.linked.pair_attempted_at_ms.remove(&environment_id);
+            self.linked.freshly_paired.remove(&environment_id);
         }
         self.watch_linked_status(&environment_id, &status, cx);
         self.linked.statuses.insert(environment_id.clone(), status);
@@ -2406,7 +2415,6 @@ impl ConnApp {
                         return;
                     }
                 };
-                app.linked.pair_failures.remove(&environment_id);
                 app.orbit.sessions.record_linked_bearer(
                     environment_id.clone(),
                     http_base_url.to_string(),
@@ -2437,6 +2445,7 @@ impl ConnApp {
                         http_base_url,
                         credential: Credential::Bearer(bearer),
                     },
+                    true,
                     cx,
                 );
                 app.remerge_linked_shells();
@@ -2594,11 +2603,39 @@ impl ConnApp {
         Ok(())
     }
 
+    fn can_pair_linked(&self, environment_id: &str) -> bool {
+        #[cfg(test)]
+        if crate::orbit_sync::held_session_gateway::has_script(environment_id) {
+            return true;
+        }
+        let _ = environment_id;
+        self.linking_enabled()
+    }
+
+    /// Re-plans and immediately pairs `environment_id` after its cached bearer was evicted by an
+    /// auth rejection, rather than leaving it disconnected until the next fleet change.
+    fn repair_linked_environment(&mut self, environment_id: &str, cx: &mut Context<'_, Self>) {
+        if !self.can_pair_linked(environment_id) {
+            return;
+        }
+        let saved: HashSet<String> = self.orbit.sessions.sessions.keys().cloned().collect();
+        let targets = self.linked_targets();
+        let plan = self.linked_plan(&targets, &self.primary_environment_id(), &saved, now_ms());
+        if !plan.pair.iter().any(|id| id == environment_id) {
+            return;
+        }
+        let Some(target) = targets.into_iter().find(|t| t.server_id == environment_id) else {
+            return;
+        };
+        self.pair_linked(target.server_id, target.label, cx);
+    }
+
     fn connect_linked(
         &mut self,
         environment_id: String,
         label: String,
         config: ServerConfig,
+        freshly_paired: bool,
         cx: &mut Context<'_, Self>,
     ) {
         if self.linked.set.is_none() {
@@ -2607,6 +2644,11 @@ impl ConnApp {
             self.linked.set_epoch += 1;
             let owner = self.linked_pump_owner();
             self.pump_linked_events(events, owner, cx);
+        }
+        if freshly_paired {
+            self.linked.freshly_paired.insert(environment_id.clone());
+        } else {
+            self.linked.freshly_paired.remove(&environment_id);
         }
         self.linked
             .urls
@@ -2618,11 +2660,19 @@ impl ConnApp {
         };
         // Its threads' agents drive their panels here too (`startAgentPanelRequests`
         // follows every connected environment).
-        let connection = set.connect(EnvironmentTarget {
-            environment_id: environment_id.clone(),
-            label,
-            config,
-        });
+        // Stop on 401/403 handshakes so a revoked bearer ends with Failed and triggers re-pairing
+        // instead of retrying the dead bearer indefinitely.
+        let connection = set.connect_with_options(
+            EnvironmentTarget {
+                environment_id: environment_id.clone(),
+                label,
+                config,
+            },
+            StartOptions {
+                stop_on_auth_rejection: true,
+                ..StartOptions::default()
+            },
+        );
         connection.set_hosts_agent_tabs(crate::runtime_warmup::hosts_agent_tabs());
         connection.subscribe_panel_requests(Some(device_name));
         self.start_engine(&environment_id, connection, cx);
@@ -3040,18 +3090,43 @@ impl ConnApp {
                         );
                     }
                 }
+                let mut repair_after_auth_failure = false;
                 if let ConnectionStatus::Failed(message) = &status
-                    && is_auth_failure(message)
+                    && super::connection::is_auth_failure(
+                        self.linked_connection(&environment_id).as_ref(),
+                        message,
+                    )
                 {
-                    // The stored token no longer works: the next fleet change pairs again.
+                    // The stored token no longer works: evict it and drop the rejected connection.
                     self.orbit.sessions.remove_bearer(&environment_id);
                     self.orbit.persist_sessions();
+                    let was_freshly_paired = self.linked.freshly_paired.remove(&environment_id);
                     if let Some(set) = self.linked.set.as_mut() {
                         set.disconnect(&environment_id);
                         self.stop_engine(&environment_id);
                     }
+                    if was_freshly_paired {
+                        // The freshly-paired bearer itself was rejected before connecting: back
+                        // off exponentially instead of hot-looping against a rejecting server.
+                        let label = self
+                            .linked
+                            .shells
+                            .label(&environment_id)
+                            .unwrap_or(&environment_id)
+                            .to_owned();
+                        self.pairing_failed(&environment_id, &label, message, cx);
+                    } else {
+                        // A cached or previously-connected bearer was rejected: clear any old
+                        // retry cooldown and re-pair immediately if still wanted.
+                        self.linked.pair_attempted_at_ms.remove(&environment_id);
+                        self.linked.pair_failures.remove(&environment_id);
+                        repair_after_auth_failure = true;
+                    }
                 }
-                self.linked_status_changed(environment_id, status, cx);
+                self.linked_status_changed(environment_id.clone(), status, cx);
+                if repair_after_auth_failure {
+                    self.repair_linked_environment(&environment_id, cx);
+                }
             }
             ClientEvent::BearerIssued(token) => {
                 let url = self

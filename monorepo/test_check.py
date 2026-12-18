@@ -509,26 +509,39 @@ class SelectorOnRealGraphs(unittest.TestCase):
     def test_the_shared_operations_crate_selects_hub_and_clients(self):
         """contracts/gateway-operations is a path package of Orbit's Gateway and Agent (via
         orbit-proto) and of conn-gateway-api (so conn-orbit, conn-ffi, Desktop and Server), and the
-        source of the document's derived slots: its sources and tests run every user's checks, the
-        contracts workspace, the Gateway API contract and the TypeScript bridge's check. Only its
-        library releases, and only the Gateway and Agent. Its PROVENANCE.md is prose: no check
-        beyond Swamp's, no release."""
+        source of the document's derived slots: its library sources and manifest run every user's
+        checks, the contracts workspace, the Gateway API contract and the TypeScript bridge's check.
+        Its tests/ build in the contracts workspace alone (a path dependency compiles only the
+        library), so they run the contracts workspace, the API contract (which runs them by name)
+        and the TypeScript check, plus the own check of a Conn crate that reads one of their
+        fixtures, never the users' builds. Only its library releases, and only the Gateway and
+        Agent. Its PROVENANCE.md is prose: no check beyond Swamp's, no release."""
         users = {"conn-checks", "conn-gpui", "conn-server-checks", "conn-server-ci", "conn-ios"}
         self.assertTrue({"conn/apps/server/crates/conn-gateway-api"} <= GRAPHS.normal[SHARED_OPERATIONS])
         files = sorted(str(p.relative_to(ROOT)) for p in (ROOT / SHARED_OPERATIONS).rglob("*") if p.is_file())
         self.assertIn(f"{SHARED_OPERATIONS}/Cargo.toml", files)
         provenance = f"{SHARED_OPERATIONS}/PROVENANCE.md"
         self.assertIn(provenance, files)
+        tests = [p for p in files if p.startswith(f"{SHARED_OPERATIONS}/tests/")]
+        self.assertTrue(any(p.endswith(".rs") for p in tests))
+        # conn-orbit's tests read the wake's fixture (include_str!): its own check, not its users'.
+        fixture_readers = {f"{SHARED_OPERATIONS}/tests/instance-wake.json": {"conn-orbit"}}
         for path in files:
             if path == provenance:
                 continue
             with self.subTest(path):
                 result = select(path)
-                self.assertEqual(heavy(result), users)
-                self.assertTrue(result.contracts and result.gateway_api and result.typescript
-                                and result.server and result.gpui and result.ios)
-                self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core)
+                self.assertTrue(result.contracts and result.gateway_api and result.typescript)
                 self.assertFalse(result.full or result.unknown)
+                if path in tests:
+                    readers = fixture_readers.get(path, set())
+                    self.assertEqual(result.core, readers)
+                    self.assertEqual(heavy(result), {"conn-checks"} | ({"conn-gpui"} if readers else set()))
+                    self.assertFalse(result.server or result.ios or result.server_release)
+                    continue
+                self.assertEqual(heavy(result), users)
+                self.assertTrue(result.server and result.gpui and result.ios)
+                self.assertTrue({"conn-orbit", "conn-ffi"} <= result.core)
         sources = [p for p in files if "/src/" in p]
         orbit, conn = check.selection(sources)
         self.assertTrue(

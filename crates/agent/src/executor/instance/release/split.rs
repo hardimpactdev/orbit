@@ -631,6 +631,46 @@ fn install_exposed_services(
     Ok(())
 }
 
+/// Whether `next` is `current` with only its peer addresses changed: the same services, units and ports, in order.
+fn same_service_ports(current: &[ExposedService], next: &[ExposedService]) -> bool {
+    current.len() == next.len()
+        && current.iter().zip(next).all(|(a, b)| {
+            a.kind == b.kind
+                && a.unit_name == b.unit_name
+                && a.host_port == b.host_port
+                && a.container_port == b.container_port
+        })
+}
+
+/// Rebinds the exposed services of the retained live worker release `sha` to the node its web release serves from: a
+/// split web transfer sends the release's own services with the listen and web peer addresses of the new web node.
+/// Ports never change. The proxy devices, the LAN firewall rules (keyed by port, so the new web peer replaces the
+/// old) and the release record follow, so a later rollback of this release reinstalls the moved peer.
+fn rebind_exposed_services(
+    node: &mut Node<'_>,
+    sha: &str,
+    services: &[ExposedService],
+) -> Result<(), ActionError> {
+    let mut record = node.record(sha)?.ok_or_else(|| {
+        ActionError::coded(
+            "deployment.selection_invalid",
+            "the worker's live release has no record",
+        )
+    })?;
+    if !same_service_ports(&record.exposed_services, services) {
+        return Err(ActionError::coded(
+            "deployment.selection_invalid",
+            "the exposed services differ from the worker's live release beyond their peer addresses",
+        ));
+    }
+    install_exposed_services(node, &node.name(sha), services)?;
+    if record.exposed_services != services {
+        record.exposed_services = services.to_vec();
+        node.save_record(sha, &record)?;
+    }
+    Ok(())
+}
+
 fn prewarm_exposed_services(
     project: &str,
     container: &str,
@@ -1449,6 +1489,9 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
                     &prev,
                     &prev_exposed,
                 )?;
+                if !p.exposed_services.is_empty() {
+                    rebind_exposed_services(&mut node, &prev, &p.exposed_services)?;
+                }
                 return Ok(json!({"previous_work": previous_work}));
             }
             node.thaw_if_frozen(&prev)?;
@@ -1473,6 +1516,9 @@ pub fn split_worker_cutover(ctx: &Context, params: &Value) -> Result<Value, Acti
                 ));
             }
             node.thaw_if_frozen(&p.commit)?;
+            if !p.exposed_services.is_empty() {
+                rebind_exposed_services(&mut node, &p.commit, &p.exposed_services)?;
+            }
             let restored =
                 super::transfer::restore_retained_worker(&mut node, transfer, &p.commit)?;
             Ok(json!({"restored_work": restored}))
@@ -1743,6 +1789,32 @@ mod tests {
         assert!(cutover("quiesce_previous", Some("../x")).is_err());
         assert!(cutover("activate_candidate", Some("op-transfer-1")).is_err());
         cutover("activate_candidate", None).unwrap();
+    }
+
+    /// A split web transfer rebinds only the peer addresses of the worker's services: their units and ports stay.
+    #[test]
+    fn a_transfer_rebinds_only_peer_addresses() {
+        let svc = |listen: [u8; 4], port: u16, web: [u8; 4]| ExposedService {
+            kind: ExposedServiceKind::Ssr,
+            unit_name: "orbit-process-1-ssr.service".into(),
+            listen_ip: Ipv4Addr::from(listen),
+            host_port: port,
+            container_port: 13_714,
+            web_peer_ip: Some(Ipv4Addr::from(web)),
+        };
+        let current = [svc([192, 168, 6, 10], 20_002, [192, 168, 6, 12])];
+        assert!(same_service_ports(
+            &current,
+            &[svc([10, 8, 0, 10], 20_002, [10, 8, 0, 13])]
+        ));
+        assert!(!same_service_ports(
+            &current,
+            &[svc([192, 168, 6, 10], 20_003, [192, 168, 6, 13])]
+        ));
+        assert!(!same_service_ports(&current, &[]));
+        let mut renamed = current[0].clone();
+        renamed.unit_name = "orbit-process-2-ssr.service".into();
+        assert!(!same_service_ports(&current, &[renamed]));
     }
 
     #[test]

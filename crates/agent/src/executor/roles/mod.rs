@@ -12,11 +12,13 @@ mod app_prod;
 pub mod caddy;
 pub mod check;
 pub mod database;
+pub mod dns;
 pub mod egress;
 mod instance_image;
 pub mod instances;
 pub mod mailpit;
 pub mod nats;
+pub mod nats_transfer;
 pub mod pins;
 mod prerequisites;
 pub(crate) mod runner;
@@ -742,6 +744,8 @@ pub fn install(role: &str, s: &Settings) -> Vec<Step> {
         // The hub itself comes with `vpn.converge`, which holds the peer list and zone. It drives the kernel's
         // WireGuard over netlink, so the role installs no package.
         "vpn" => Vec::new(),
+        // `<prefix>-dns.service`, which takes port 53 from the agent's in-process server through `dns::handover`.
+        "dns" => dns::install(s),
         // The fleet's broker from the Hub's sealed config, adopted in place when one already runs.
         "nats" => nats::install(s),
         // The gateway node runs the Gateway from its own bootstrap; the role installs nothing.
@@ -799,6 +803,7 @@ pub fn uninstall(role: &str, remaining: &[String], purge: bool, s: &Settings) ->
     steps.extend(match role {
         "database" => database::uninstall(s, purge),
         "websocket" => websocket::uninstall(s),
+        "dns" => dns::uninstall(s),
         _ => Vec::new(),
     });
     for part in going {

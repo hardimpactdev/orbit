@@ -309,6 +309,7 @@ async fn a_handoff_on_a_shared_codex_process_keeps_and_reuses_the_credential() {
         settings: None,
         pull_requests: None,
         clone_repository: None,
+        thread_filings: None,
         features: Features {
             preview: Some(conn_preview::tabs::Preview::new(state_dir.clone())),
             tool_results: Some(conn_provider::McpToolResults::default()),

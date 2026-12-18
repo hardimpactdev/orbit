@@ -4011,6 +4011,11 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
     func githubAuthStatusJson() async throws  -> String
     
     /**
+     * The last snapshot [`Self::sync_projects`] applied, or `None` before the first success.
+     */
+    func lastProjectSync()  -> FfiOrbitProjectSyncSnapshot?
+    
+    /**
      * Lists projected pull requests from Orbit Hub (`GET /api/v1/pull-requests`), returning
      * the serialized `HubPullRequestListResponse` JSON object.
      *
@@ -4193,6 +4198,18 @@ public protocol OrbitCoreProtocol: AnyObject, Sendable {
      * Stops the active Orbit NATS realtime follower, if any. Safe to call more than once.
      */
     func stopRealtime() 
+    
+    /**
+     * Reads one bulk snapshot of the Projects, icons and General-thread filings this device
+     * reaches (`GET /api/v1/project-sync`) in a single request, validates it whole, applies it
+     * and reports what changed against the last applied snapshot.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`]. The last valid
+     * snapshot stays applied, readable with [`Self::last_project_sync`].
+     */
+    func syncProjects() async throws  -> FfiOrbitProjectSync
     
     /**
      * Reads full detail for one Orbit Task (`GET /api/v1/conn/tasks/{task_id}`), including
@@ -4467,6 +4484,18 @@ open func githubAuthStatusJson()async throws  -> String  {
             liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeFfiError_lift
         )
+}
+    
+    /**
+     * The last snapshot [`Self::sync_projects`] applied, or `None` before the first success.
+     */
+open func lastProjectSync() -> FfiOrbitProjectSyncSnapshot?  {
+    return try!  FfiConverterOptionTypeFfiOrbitProjectSyncSnapshot.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_conn_ffi_fn_method_orbitcore_last_project_sync(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -4902,6 +4931,32 @@ open func stopRealtime()  {try! rustCall() {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Reads one bulk snapshot of the Projects, icons and General-thread filings this device
+     * reaches (`GET /api/v1/project-sync`) in a single request, validates it whole, applies it
+     * and reports what changed against the last applied snapshot.
+     *
+     * # Errors
+     *
+     * Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`]. The last valid
+     * snapshot stays applied, readable with [`Self::last_project_sync`].
+     */
+open func syncProjects()async throws  -> FfiOrbitProjectSync  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_conn_ffi_fn_method_orbitcore_sync_projects(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_conn_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_conn_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_conn_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeFfiOrbitProjectSync_lift,
+            errorHandler: FfiConverterTypeFfiError_lift
+        )
 }
     
     /**
@@ -8948,6 +9003,267 @@ public func FfiConverterTypeFfiOrbitProjectCheck_lower(_ value: FfiOrbitProjectC
 
 
 /**
+ * A Project whose icon changed; `icon` is `None` when it was cleared.
+ */
+public struct FfiOrbitProjectIconChange: Equatable, Hashable {
+    public var projectId: Int64
+    public var icon: FfiOrbitProjectIcon?
+    public var iconRevision: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(projectId: Int64, icon: FfiOrbitProjectIcon?, iconRevision: Int64) {
+        self.projectId = projectId
+        self.icon = icon
+        self.iconRevision = iconRevision
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitProjectIconChange: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitProjectIconChange: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitProjectIconChange {
+        return
+            try FfiOrbitProjectIconChange(
+                projectId: FfiConverterInt64.read(from: &buf), 
+                icon: FfiConverterOptionTypeFfiOrbitProjectIcon.read(from: &buf), 
+                iconRevision: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitProjectIconChange, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.projectId, into: &buf)
+        FfiConverterOptionTypeFfiOrbitProjectIcon.write(value.icon, into: &buf)
+        FfiConverterInt64.write(value.iconRevision, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectIconChange_lift(_ buf: RustBuffer) throws -> FfiOrbitProjectIconChange {
+    return try FfiConverterTypeFfiOrbitProjectIconChange.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectIconChange_lower(_ value: FfiOrbitProjectIconChange) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitProjectIconChange.lower(value)
+}
+
+
+/**
+ * The result of [`OrbitCore::sync_projects`]: the applied snapshot and what it changed.
+ */
+public struct FfiOrbitProjectSync: Equatable, Hashable {
+    public var snapshot: FfiOrbitProjectSyncSnapshot
+    public var changes: FfiOrbitProjectSyncChanges
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(snapshot: FfiOrbitProjectSyncSnapshot, changes: FfiOrbitProjectSyncChanges) {
+        self.snapshot = snapshot
+        self.changes = changes
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitProjectSync: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitProjectSync: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitProjectSync {
+        return
+            try FfiOrbitProjectSync(
+                snapshot: FfiConverterTypeFfiOrbitProjectSyncSnapshot.read(from: &buf), 
+                changes: FfiConverterTypeFfiOrbitProjectSyncChanges.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitProjectSync, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiOrbitProjectSyncSnapshot.write(value.snapshot, into: &buf)
+        FfiConverterTypeFfiOrbitProjectSyncChanges.write(value.changes, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectSync_lift(_ buf: RustBuffer) throws -> FfiOrbitProjectSync {
+    return try FfiConverterTypeFfiOrbitProjectSync.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectSync_lower(_ value: FfiOrbitProjectSync) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitProjectSync.lower(value)
+}
+
+
+/**
+ * What a bulk sync changed against the last applied snapshot.
+ */
+public struct FfiOrbitProjectSyncChanges: Equatable, Hashable {
+    public var filed: [FfiOrbitThreadFiled]
+    public var reassigned: [FfiOrbitThreadReassignment]
+    public var unfiled: [FfiOrbitSyncedThread]
+    public var icons: [FfiOrbitProjectIconChange]
+    public var addedProjects: [Int64]
+    public var removedProjects: [Int64]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(filed: [FfiOrbitThreadFiled], reassigned: [FfiOrbitThreadReassignment], unfiled: [FfiOrbitSyncedThread], icons: [FfiOrbitProjectIconChange], addedProjects: [Int64], removedProjects: [Int64]) {
+        self.filed = filed
+        self.reassigned = reassigned
+        self.unfiled = unfiled
+        self.icons = icons
+        self.addedProjects = addedProjects
+        self.removedProjects = removedProjects
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitProjectSyncChanges: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitProjectSyncChanges: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitProjectSyncChanges {
+        return
+            try FfiOrbitProjectSyncChanges(
+                filed: FfiConverterSequenceTypeFfiOrbitThreadFiled.read(from: &buf), 
+                reassigned: FfiConverterSequenceTypeFfiOrbitThreadReassignment.read(from: &buf), 
+                unfiled: FfiConverterSequenceTypeFfiOrbitSyncedThread.read(from: &buf), 
+                icons: FfiConverterSequenceTypeFfiOrbitProjectIconChange.read(from: &buf), 
+                addedProjects: FfiConverterSequenceInt64.read(from: &buf), 
+                removedProjects: FfiConverterSequenceInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitProjectSyncChanges, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeFfiOrbitThreadFiled.write(value.filed, into: &buf)
+        FfiConverterSequenceTypeFfiOrbitThreadReassignment.write(value.reassigned, into: &buf)
+        FfiConverterSequenceTypeFfiOrbitSyncedThread.write(value.unfiled, into: &buf)
+        FfiConverterSequenceTypeFfiOrbitProjectIconChange.write(value.icons, into: &buf)
+        FfiConverterSequenceInt64.write(value.addedProjects, into: &buf)
+        FfiConverterSequenceInt64.write(value.removedProjects, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectSyncChanges_lift(_ buf: RustBuffer) throws -> FfiOrbitProjectSyncChanges {
+    return try FfiConverterTypeFfiOrbitProjectSyncChanges.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectSyncChanges_lower(_ value: FfiOrbitProjectSyncChanges) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitProjectSyncChanges.lower(value)
+}
+
+
+/**
+ * One validated, authoritative snapshot. A thread in a listed `environments` entry with no
+ * filing is unfiled; an unlisted environment says nothing about its threads.
+ */
+public struct FfiOrbitProjectSyncSnapshot: Equatable, Hashable {
+    public var environments: [String]
+    public var projects: [FfiOrbitSyncProject]
+    public var filings: [FfiOrbitThreadFiling]
+    public var maxProjects: UInt64
+    public var maxFilings: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(environments: [String], projects: [FfiOrbitSyncProject], filings: [FfiOrbitThreadFiling], maxProjects: UInt64, maxFilings: UInt64) {
+        self.environments = environments
+        self.projects = projects
+        self.filings = filings
+        self.maxProjects = maxProjects
+        self.maxFilings = maxFilings
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitProjectSyncSnapshot: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitProjectSyncSnapshot: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitProjectSyncSnapshot {
+        return
+            try FfiOrbitProjectSyncSnapshot(
+                environments: FfiConverterSequenceString.read(from: &buf), 
+                projects: FfiConverterSequenceTypeFfiOrbitSyncProject.read(from: &buf), 
+                filings: FfiConverterSequenceTypeFfiOrbitThreadFiling.read(from: &buf), 
+                maxProjects: FfiConverterUInt64.read(from: &buf), 
+                maxFilings: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitProjectSyncSnapshot, into buf: inout [UInt8]) {
+        FfiConverterSequenceString.write(value.environments, into: &buf)
+        FfiConverterSequenceTypeFfiOrbitSyncProject.write(value.projects, into: &buf)
+        FfiConverterSequenceTypeFfiOrbitThreadFiling.write(value.filings, into: &buf)
+        FfiConverterUInt64.write(value.maxProjects, into: &buf)
+        FfiConverterUInt64.write(value.maxFilings, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectSyncSnapshot_lift(_ buf: RustBuffer) throws -> FfiOrbitProjectSyncSnapshot {
+    return try FfiConverterTypeFfiOrbitProjectSyncSnapshot.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectSyncSnapshot_lower(_ value: FfiOrbitProjectSyncSnapshot) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitProjectSyncSnapshot.lower(value)
+}
+
+
+/**
  * Pre-warmed clone reservation returned by [`OrbitCore::reserve_project`] / [`OrbitCore::get_reservation`].
  */
 public struct FfiOrbitReservation: Equatable, Hashable {
@@ -9090,6 +9406,133 @@ public func FfiConverterTypeFfiOrbitSession_lower(_ value: FfiOrbitSession) -> R
 
 
 /**
+ * A Project in a bulk sync snapshot. `icon` is `None` when the Project has no icon or it was
+ * cleared; `icon_revision` is what an icon write names as `expected_icon_revision`.
+ */
+public struct FfiOrbitSyncProject: Equatable, Hashable {
+    public var id: Int64
+    public var slug: String
+    public var name: String
+    public var icon: FfiOrbitProjectIcon?
+    public var iconRevision: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: Int64, slug: String, name: String, icon: FfiOrbitProjectIcon?, iconRevision: Int64) {
+        self.id = id
+        self.slug = slug
+        self.name = name
+        self.icon = icon
+        self.iconRevision = iconRevision
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitSyncProject: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitSyncProject: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitSyncProject {
+        return
+            try FfiOrbitSyncProject(
+                id: FfiConverterInt64.read(from: &buf), 
+                slug: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                icon: FfiConverterOptionTypeFfiOrbitProjectIcon.read(from: &buf), 
+                iconRevision: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitSyncProject, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.id, into: &buf)
+        FfiConverterString.write(value.slug, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterOptionTypeFfiOrbitProjectIcon.write(value.icon, into: &buf)
+        FfiConverterInt64.write(value.iconRevision, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitSyncProject_lift(_ buf: RustBuffer) throws -> FfiOrbitSyncProject {
+    return try FfiConverterTypeFfiOrbitSyncProject.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitSyncProject_lower(_ value: FfiOrbitSyncProject) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitSyncProject.lower(value)
+}
+
+
+/**
+ * A General thread, by environment and thread id.
+ */
+public struct FfiOrbitSyncedThread: Equatable, Hashable {
+    public var environmentId: String
+    public var threadId: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(environmentId: String, threadId: String) {
+        self.environmentId = environmentId
+        self.threadId = threadId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitSyncedThread: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitSyncedThread: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitSyncedThread {
+        return
+            try FfiOrbitSyncedThread(
+                environmentId: FfiConverterString.read(from: &buf), 
+                threadId: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitSyncedThread, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.environmentId, into: &buf)
+        FfiConverterString.write(value.threadId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitSyncedThread_lift(_ buf: RustBuffer) throws -> FfiOrbitSyncedThread {
+    return try FfiConverterTypeFfiOrbitSyncedThread.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitSyncedThread_lower(_ value: FfiOrbitSyncedThread) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitSyncedThread.lower(value)
+}
+
+
+/**
  * One theme slot (`themes.light` or `themes.dark`) from the Orbit profile `appearance` section.
  */
 public struct FfiOrbitThemeSlot: Equatable, Hashable {
@@ -9159,6 +9602,189 @@ public func FfiConverterTypeFfiOrbitThemeSlot_lift(_ buf: RustBuffer) throws -> 
 #endif
 public func FfiConverterTypeFfiOrbitThemeSlot_lower(_ value: FfiOrbitThemeSlot) -> RustBuffer {
     return FfiConverterTypeFfiOrbitThemeSlot.lower(value)
+}
+
+
+/**
+ * A thread newly filed into `project_id`.
+ */
+public struct FfiOrbitThreadFiled: Equatable, Hashable {
+    public var thread: FfiOrbitSyncedThread
+    public var projectId: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(thread: FfiOrbitSyncedThread, projectId: Int64) {
+        self.thread = thread
+        self.projectId = projectId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitThreadFiled: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitThreadFiled: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitThreadFiled {
+        return
+            try FfiOrbitThreadFiled(
+                thread: FfiConverterTypeFfiOrbitSyncedThread.read(from: &buf), 
+                projectId: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitThreadFiled, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiOrbitSyncedThread.write(value.thread, into: &buf)
+        FfiConverterInt64.write(value.projectId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitThreadFiled_lift(_ buf: RustBuffer) throws -> FfiOrbitThreadFiled {
+    return try FfiConverterTypeFfiOrbitThreadFiled.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitThreadFiled_lower(_ value: FfiOrbitThreadFiled) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitThreadFiled.lower(value)
+}
+
+
+/**
+ * A General thread filed into a Project.
+ */
+public struct FfiOrbitThreadFiling: Equatable, Hashable {
+    public var environmentId: String
+    public var threadId: String
+    public var projectId: Int64
+    public var updatedAt: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(environmentId: String, threadId: String, projectId: Int64, updatedAt: String) {
+        self.environmentId = environmentId
+        self.threadId = threadId
+        self.projectId = projectId
+        self.updatedAt = updatedAt
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitThreadFiling: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitThreadFiling: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitThreadFiling {
+        return
+            try FfiOrbitThreadFiling(
+                environmentId: FfiConverterString.read(from: &buf), 
+                threadId: FfiConverterString.read(from: &buf), 
+                projectId: FfiConverterInt64.read(from: &buf), 
+                updatedAt: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitThreadFiling, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.environmentId, into: &buf)
+        FfiConverterString.write(value.threadId, into: &buf)
+        FfiConverterInt64.write(value.projectId, into: &buf)
+        FfiConverterString.write(value.updatedAt, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitThreadFiling_lift(_ buf: RustBuffer) throws -> FfiOrbitThreadFiling {
+    return try FfiConverterTypeFfiOrbitThreadFiling.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitThreadFiling_lower(_ value: FfiOrbitThreadFiling) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitThreadFiling.lower(value)
+}
+
+
+/**
+ * A thread moved from one Project to another.
+ */
+public struct FfiOrbitThreadReassignment: Equatable, Hashable {
+    public var thread: FfiOrbitSyncedThread
+    public var fromProjectId: Int64
+    public var toProjectId: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(thread: FfiOrbitSyncedThread, fromProjectId: Int64, toProjectId: Int64) {
+        self.thread = thread
+        self.fromProjectId = fromProjectId
+        self.toProjectId = toProjectId
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension FfiOrbitThreadReassignment: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitThreadReassignment: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitThreadReassignment {
+        return
+            try FfiOrbitThreadReassignment(
+                thread: FfiConverterTypeFfiOrbitSyncedThread.read(from: &buf), 
+                fromProjectId: FfiConverterInt64.read(from: &buf), 
+                toProjectId: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiOrbitThreadReassignment, into buf: inout [UInt8]) {
+        FfiConverterTypeFfiOrbitSyncedThread.write(value.thread, into: &buf)
+        FfiConverterInt64.write(value.fromProjectId, into: &buf)
+        FfiConverterInt64.write(value.toProjectId, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitThreadReassignment_lift(_ buf: RustBuffer) throws -> FfiOrbitThreadReassignment {
+    return try FfiConverterTypeFfiOrbitThreadReassignment.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitThreadReassignment_lower(_ value: FfiOrbitThreadReassignment) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitThreadReassignment.lower(value)
 }
 
 
@@ -16891,6 +17517,274 @@ public func FfiConverterTypeFfiOrbitProjectCheckStatus_lower(_ value: FfiOrbitPr
 
 
 /**
+ * A Project's shared icon, exactly as Orbit stores it (mirrors [`OrbitProjectIcon`]).
+ */
+
+public enum FfiOrbitProjectIcon: Equatable, Hashable {
+    
+    case lucide(name: String, color: FfiOrbitProjectIconColor
+    )
+    case emoji(emoji: String
+    )
+    case monogram(text: String, color: FfiOrbitProjectIconColor
+    )
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiOrbitProjectIcon: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitProjectIcon: FfiConverterRustBuffer {
+    typealias SwiftType = FfiOrbitProjectIcon
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitProjectIcon {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .lucide(name: try FfiConverterString.read(from: &buf), color: try FfiConverterTypeFfiOrbitProjectIconColor.read(from: &buf)
+        )
+        
+        case 2: return .emoji(emoji: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 3: return .monogram(text: try FfiConverterString.read(from: &buf), color: try FfiConverterTypeFfiOrbitProjectIconColor.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiOrbitProjectIcon, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .lucide(name,color):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(name, into: &buf)
+            FfiConverterTypeFfiOrbitProjectIconColor.write(color, into: &buf)
+            
+        
+        case let .emoji(emoji):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(emoji, into: &buf)
+            
+        
+        case let .monogram(text,color):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(text, into: &buf)
+            FfiConverterTypeFfiOrbitProjectIconColor.write(color, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectIcon_lift(_ buf: RustBuffer) throws -> FfiOrbitProjectIcon {
+    return try FfiConverterTypeFfiOrbitProjectIcon.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectIcon_lower(_ value: FfiOrbitProjectIcon) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitProjectIcon.lower(value)
+}
+
+
+
+/**
+ * The color of a `lucide` or `monogram` Project icon (mirrors [`ProjectIconColor`]).
+ */
+
+public enum FfiOrbitProjectIconColor: Equatable, Hashable {
+    
+    case gray
+    case red
+    case orange
+    case amber
+    case yellow
+    case lime
+    case green
+    case emerald
+    case teal
+    case cyan
+    case sky
+    case blue
+    case indigo
+    case violet
+    case purple
+    case fuchsia
+    case pink
+    case rose
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension FfiOrbitProjectIconColor: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiOrbitProjectIconColor: FfiConverterRustBuffer {
+    typealias SwiftType = FfiOrbitProjectIconColor
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiOrbitProjectIconColor {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .gray
+        
+        case 2: return .red
+        
+        case 3: return .orange
+        
+        case 4: return .amber
+        
+        case 5: return .yellow
+        
+        case 6: return .lime
+        
+        case 7: return .green
+        
+        case 8: return .emerald
+        
+        case 9: return .teal
+        
+        case 10: return .cyan
+        
+        case 11: return .sky
+        
+        case 12: return .blue
+        
+        case 13: return .indigo
+        
+        case 14: return .violet
+        
+        case 15: return .purple
+        
+        case 16: return .fuchsia
+        
+        case 17: return .pink
+        
+        case 18: return .rose
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: FfiOrbitProjectIconColor, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .gray:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .red:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .orange:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .amber:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .yellow:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .lime:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .green:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .emerald:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .teal:
+            writeInt(&buf, Int32(9))
+        
+        
+        case .cyan:
+            writeInt(&buf, Int32(10))
+        
+        
+        case .sky:
+            writeInt(&buf, Int32(11))
+        
+        
+        case .blue:
+            writeInt(&buf, Int32(12))
+        
+        
+        case .indigo:
+            writeInt(&buf, Int32(13))
+        
+        
+        case .violet:
+            writeInt(&buf, Int32(14))
+        
+        
+        case .purple:
+            writeInt(&buf, Int32(15))
+        
+        
+        case .fuchsia:
+            writeInt(&buf, Int32(16))
+        
+        
+        case .pink:
+            writeInt(&buf, Int32(17))
+        
+        
+        case .rose:
+            writeInt(&buf, Int32(18))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectIconColor_lift(_ buf: RustBuffer) throws -> FfiOrbitProjectIconColor {
+    return try FfiConverterTypeFfiOrbitProjectIconColor.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiOrbitProjectIconColor_lower(_ value: FfiOrbitProjectIconColor) -> RustBuffer {
+    return FfiConverterTypeFfiOrbitProjectIconColor.lower(value)
+}
+
+
+
+/**
  * Target for [`OrbitCore::start_project_thread`]: either a new clone Instance (optionally
  * finalizing a pre-warmed reservation) or an existing Orbit Instance environment.
  */
@@ -20432,6 +21326,30 @@ fileprivate struct FfiConverterOptionTypeFfiOrbitProfile: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiOrbitProjectSyncSnapshot: FfiConverterRustBuffer {
+    typealias SwiftType = FfiOrbitProjectSyncSnapshot?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiOrbitProjectSyncSnapshot.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiOrbitProjectSyncSnapshot.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiOrbitSession: FfiConverterRustBuffer {
     typealias SwiftType = FfiOrbitSession?
 
@@ -20952,6 +21870,30 @@ fileprivate struct FfiConverterOptionTypeFfiOrbitPowerState: FfiConverterRustBuf
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiOrbitPowerState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiOrbitProjectIcon: FfiConverterRustBuffer {
+    typealias SwiftType = FfiOrbitProjectIcon?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiOrbitProjectIcon.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiOrbitProjectIcon.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -21695,6 +22637,156 @@ fileprivate struct FfiConverterSequenceTypeFfiOrbitProjectCheck: FfiConverterRus
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiOrbitProjectCheck.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiOrbitProjectIconChange: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiOrbitProjectIconChange]
+
+    public static func write(_ value: [FfiOrbitProjectIconChange], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiOrbitProjectIconChange.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiOrbitProjectIconChange] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiOrbitProjectIconChange]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiOrbitProjectIconChange.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiOrbitSyncProject: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiOrbitSyncProject]
+
+    public static func write(_ value: [FfiOrbitSyncProject], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiOrbitSyncProject.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiOrbitSyncProject] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiOrbitSyncProject]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiOrbitSyncProject.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiOrbitSyncedThread: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiOrbitSyncedThread]
+
+    public static func write(_ value: [FfiOrbitSyncedThread], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiOrbitSyncedThread.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiOrbitSyncedThread] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiOrbitSyncedThread]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiOrbitSyncedThread.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiOrbitThreadFiled: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiOrbitThreadFiled]
+
+    public static func write(_ value: [FfiOrbitThreadFiled], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiOrbitThreadFiled.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiOrbitThreadFiled] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiOrbitThreadFiled]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiOrbitThreadFiled.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiOrbitThreadFiling: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiOrbitThreadFiling]
+
+    public static func write(_ value: [FfiOrbitThreadFiling], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiOrbitThreadFiling.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiOrbitThreadFiling] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiOrbitThreadFiling]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiOrbitThreadFiling.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiOrbitThreadReassignment: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiOrbitThreadReassignment]
+
+    public static func write(_ value: [FfiOrbitThreadReassignment], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiOrbitThreadReassignment.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiOrbitThreadReassignment] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiOrbitThreadReassignment]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiOrbitThreadReassignment.read(from: &buf))
         }
         return seq
     }
@@ -23307,6 +24399,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_conn_ffi_checksum_method_orbitcore_github_auth_status_json() != 40747) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_last_project_sync() != 42680) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_conn_ffi_checksum_method_orbitcore_list_pull_requests_json() != 6161) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -23362,6 +24457,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_stop_realtime() != 47588) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_conn_ffi_checksum_method_orbitcore_sync_projects() != 52374) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_conn_ffi_checksum_method_orbitcore_task_detail() != 49359) {

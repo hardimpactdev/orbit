@@ -36,7 +36,7 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
             "Remove the Node Database servers first.",
         )));
     }
-    // Protected roles (`gateway`, `vpn`) forbid removal when the role is `active` or the node has
+    // Protected roles (`gateway`, `vpn` and the `dns` next to it) forbid removal when the role is `active` or the node has
     // ever checked in (`Node::has_checked_in`). A failed enrollment on a node that never checked in
     // can still be cleaned up with `offline` and `force`.
     if owns(
@@ -60,7 +60,7 @@ pub async fn refusal_for(node: &str, offline: bool) -> Result<Option<Refusal>> {
     if owns(
         "SELECT EXISTS (
              SELECT 1 FROM node_roles r JOIN nodes n ON n.name = r.node
-             WHERE r.node = ?1 AND r.role = 'vpn'
+             WHERE r.node = ?1 AND r.role IN ('vpn', 'dns')
                AND (
                  r.status = 'active'
                  OR n.seal_key IS NOT NULL

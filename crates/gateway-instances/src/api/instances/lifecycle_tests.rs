@@ -2628,8 +2628,9 @@ async fn production_transfer_admission_refuses_split_conflicts_and_busy_instance
     )
     .await;
 
-    // A split worker_node production Instance is refused until its transfer is built.
-    idb::set_worker_node(id, Some("p2"), Utc::now())
+    // A split production Instance moves only its web release: never onto its worker node (no consolidation), and
+    // only while the retained worker is an online app-prod node that reaches the destination.
+    idb::set_worker_node(id, Some("p3"), Utc::now())
         .await
         .unwrap();
     refuse(
@@ -2637,6 +2638,32 @@ async fn production_transfer_admission_refuses_split_conflicts_and_busy_instance
         "p3",
         StatusCode::CONFLICT,
         "instance.transfer_split_unsupported",
+    )
+    .await;
+    idb::set_worker_node(id, Some("off"), Utc::now())
+        .await
+        .unwrap();
+    refuse(&uri, "p3", StatusCode::CONFLICT, "instance.node_inactive").await;
+    idb::set_worker_node(id, Some("dev"), Utc::now())
+        .await
+        .unwrap();
+    refuse(
+        &uri,
+        "p3",
+        StatusCode::CONFLICT,
+        "instance.host_unavailable",
+    )
+    .await;
+    // p2 hosts no LAN or WireGuard address p3 could reach.
+    let split_shop = production_on("p1", "split-shop").await;
+    idb::set_worker_node(split_shop, Some("p2"), Utc::now())
+        .await
+        .unwrap();
+    refuse(
+        &format!("/api/v1/instances/{split_shop}/transfer"),
+        "p3",
+        StatusCode::CONFLICT,
+        "deployment.peer_unreachable",
     )
     .await;
     idb::set_worker_node(id, None, Utc::now()).await.unwrap();
@@ -2902,6 +2929,7 @@ async fn a_failed_production_transfer_restores_the_source_release(app: Applicati
         production: Some(Production {
             commit: LIVE.into(),
             artifact: artifact(),
+            worker_node: None,
         }),
     };
     let op = operations::record("p1", TRANSFER, plan.input())
@@ -2966,4 +2994,375 @@ async fn a_failed_production_transfer_restores_the_source_release(app: Applicati
             .iter()
             .all(|r| r.node == "p1")
     );
+}
+
+const SRC_LAN: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 168, 6, 11);
+const DEST_LAN: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 168, 6, 12);
+const WORKER_LAN: std::net::Ipv4Addr = std::net::Ipv4Addr::new(192, 168, 6, 10);
+
+/// The retained worker's SSR service as its live release records it, bound to web node `web`.
+fn worker_ssr(web: std::net::Ipv4Addr) -> Value {
+    json!({"kind": "ssr", "unit_name": "orbit-process-9-ssr.service", "listen_ip": WORKER_LAN.to_string(),
+        "host_port": 20_002, "container_port": 13_714, "web_peer_ip": web.to_string()})
+}
+
+/// How many `restore_quiesced` orders a `fail-restore` transfer's worker refused.
+static REFUSED_RESTORES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The production transfer agent, with a retained worker that serves `LIVE` and an SSR service bound to the source web
+/// node, and Incus peer trust. A `fail-restore` transfer's worker refuses its first `restore_quiesced`.
+fn split_transfer_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    let transfer = params["transfer"].as_str().unwrap_or_default();
+    match kind {
+        action::INSTANCE_RELEASE_READ => Ok(json!({
+            "live": LIVE, "old": OLD, "artifact": artifact(), "exposed_services": [worker_ssr(SRC_LAN)],
+        })),
+        action::INCUS_PEER_CLIENT_IDENTITY => Ok(json!({
+            "certificate_pem": "-----BEGIN CERTIFICATE-----\nWORKER\n-----END CERTIFICATE-----\n",
+        })),
+        action::INCUS_PEER_TRUST_ENSURE => Ok(json!({
+            "server_cert_pem": "-----BEGIN CERTIFICATE-----\nWEB\n-----END CERTIFICATE-----\n",
+            "server_cert_fingerprint": "b".repeat(64),
+        })),
+        action::INSTANCE_SPLIT_WORKER_CUTOVER
+            if params["phase"] == "restore_quiesced"
+                && transfer.starts_with("fail-restore")
+                && REFUSED_RESTORES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 =>
+        {
+            Err(orbit_proto::ActionError::coded(
+                "deployment.not_ready",
+                "the worker did not answer",
+            ))
+        }
+        _ => production_transfer_answer(kind, params),
+    }
+}
+
+fn split_transfer_app() -> Application {
+    crate::app::testing_with(|s| {
+        let agent = Agent::new(split_transfer_answer);
+        s.bus = std::sync::Arc::new(Bus::new(s.nats.clone(), &s.subject_prefix).with_agent(agent));
+    })
+}
+
+/// Three app-prod nodes on one LAN: source web `p1`, destination `p2` and worker `w1`; a split production Instance
+/// on `p1` with its worker on `w1`, a worker Process and a Schedule. Answers the Instance's id and its Process id.
+async fn split_production(agent: &Agent) -> (i64, i64) {
+    for (node, lan) in [("p1", SRC_LAN), ("p2", DEST_LAN), ("w1", WORKER_LAN)] {
+        prod_node(node, &lan.to_string(), true, agent).await;
+        db::node_settings::set_lan_ip(node, Some(lan))
+            .await
+            .unwrap();
+    }
+    let id = production_on("p1", "shop").await;
+    idb::set_worker_node(id, Some("w1"), Utc::now())
+        .await
+        .unwrap();
+    let process = db::processes::insert_process(
+        &db::processes::NewProcess {
+            node: "w1".into(),
+            instance_id: Some(id),
+            project_process_id: None,
+            name: "horizon".into(),
+            runtime: "systemd".into(),
+            spec: json!({"command": ["php", "artisan", "horizon"]})
+                .as_object()
+                .unwrap()
+                .clone(),
+            desired_state: "running".into(),
+        },
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let now = Utc::now();
+    db::schedules::save(&db::schedules::Schedule {
+        id: uuid::Uuid::new_v4().to_string(),
+        instance_id: Some(id),
+        node: None,
+        working_directory: None,
+        user: None,
+        project_schedule_id: None,
+        name: "scheduler".into(),
+        calendar: "minutely".into(),
+        command: "php artisan schedule:run".into(),
+        timeout_seconds: 60,
+        desired_timer_state: db::schedules::desired::ENABLED.into(),
+        status: db::schedules::status::ACTIVE.into(),
+        failed_step: None,
+        error_code: None,
+        last_run: db::schedules::LastRun::default(),
+        created_at: now,
+        updated_at: now,
+    })
+    .await
+    .unwrap();
+    (id, process.id)
+}
+
+/// The orders of Operation `op`: node, kind and params, in the order they ran.
+fn orders_of(agent: &Agent, op: &db::Operation) -> Vec<(String, String, Value)> {
+    agent
+        .runs()
+        .into_iter()
+        .filter(|r| r.order.starts_with(&op.id.to_string()))
+        .map(|r| (r.node, r.kind, r.params))
+        .collect()
+}
+
+/// The position of the first order matching `node`, `kind` and `pred` in `orders`.
+fn position(
+    orders: &[(String, String, Value)],
+    node: &str,
+    kind: &str,
+    pred: impl Fn(&Value) -> bool,
+) -> usize {
+    orders
+        .iter()
+        .position(|(n, k, p)| n == node && k == kind && pred(p))
+        .unwrap_or_else(|| panic!("{node} {kind}: {orders:?}"))
+}
+
+/// A split production transfer moves only the web release: the retained worker is checked, trusts the destination,
+/// quiesces before the export, rebinds its services to the destination (same ports) before the import, and restores its
+/// work after the destination publishes the Routes. The import carries no Processes or Schedules; the worker's
+/// Processes and Schedules stay on `worker_node`, and no `old` remains for a paired rollback.
+#[laravel::test(app = split_transfer_app)]
+async fn a_split_production_transfer_moves_only_the_web_release(app: Application) {
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (id, worker_process) = split_production(&agent).await;
+
+    let (status, res) = post(
+        &s,
+        &format!("/api/v1/instances/{id}/transfer"),
+        Some(json!({"node": "p2"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["input"]["worker_node"], "w1");
+    super::tests::settle(&s, &res["data"]).await;
+    let op = db::get_operation(res["data"]["id"].as_str().unwrap().parse().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(op.status, db::Status::Succeeded, "{:?}", op.error);
+    let result = op.result.clone().unwrap();
+    assert_eq!(result["worker_node"], "w1");
+
+    let orders = orders_of(&agent, &op);
+    let any = |_: &Value| true;
+    let phase = |want: &'static str| move |p: &Value| p["phase"] == want;
+    let read = position(&orders, "w1", action::INSTANCE_RELEASE_READ, any);
+    let identity = position(&orders, "w1", action::INCUS_PEER_CLIENT_IDENTITY, any);
+    let trust = position(&orders, "p2", action::INCUS_PEER_TRUST_ENSURE, any);
+    let cutover = action::INSTANCE_SPLIT_WORKER_CUTOVER;
+    let quiesce = position(&orders, "w1", cutover, |p| {
+        p["phase"] == "quiesce_previous" && p.get("exposed_services").is_none()
+    });
+    let export = position(&orders, "p1", action::INSTANCE_TRANSFER_EXPORT, any);
+    let rebind = position(&orders, "w1", cutover, |p| {
+        p["phase"] == "quiesce_previous" && p.get("exposed_services").is_some()
+    });
+    let import = position(&orders, "p2", action::INSTANCE_TRANSFER_IMPORT, any);
+    let publish = position(&orders, "p2", action::ROUTE_CADDY_CONVERGE, any);
+    let withdraw = position(&orders, "p1", action::ROUTE_CADDY_CONVERGE, any);
+    let restore = position(&orders, "w1", cutover, phase("restore_quiesced"));
+    let destroy = position(&orders, "p1", action::INSTANCE_DESTROY, any);
+    assert!(
+        read < identity
+            && identity < trust
+            && trust < quiesce
+            && quiesce < export
+            && export < rebind
+            && rebind < import
+            && import < publish
+            && publish < withdraw
+            && withdraw < restore
+            && restore < destroy,
+        "{orders:?}"
+    );
+    // Nothing leaves, is imported on or is destroyed on the worker; the source restores nothing.
+    for (n, k, _) in &orders {
+        assert!(
+            !(n == "w1"
+                && [
+                    action::INSTANCE_TRANSFER_EXPORT,
+                    action::INSTANCE_TRANSFER_IMPORT,
+                    action::INSTANCE_DESTROY
+                ]
+                .contains(&k.as_str())),
+            "{orders:?}"
+        );
+        assert_ne!(k, action::INSTANCE_TRANSFER_RESTORE, "{orders:?}");
+    }
+    assert_eq!(orders[quiesce].2["transfer"], orders[export].2["transfer"]);
+    assert_eq!(orders[quiesce].2["commit"], LIVE);
+    assert_eq!(orders[export].2["split_web"], true);
+    assert_eq!(
+        orders[trust].2["peer_source_ip"],
+        WORKER_LAN.to_string(),
+        "the destination trusts the worker"
+    );
+    // The worker keeps its port and admits only the destination.
+    let rebound = &orders[rebind].2["exposed_services"];
+    assert_eq!(rebound, &json!([worker_ssr(DEST_LAN)]));
+    assert_eq!(orders[restore].2["exposed_services"], *rebound);
+    let import = &orders[import].2;
+    assert_eq!(import["split_web"], true);
+    assert_eq!(import["processes"], json!([]));
+    assert_eq!(import["schedules"], json!([]));
+    let env = import["environment"].as_str().unwrap();
+    assert!(
+        env.contains(&format!("worker-{id}.")) && env.contains(":20002"),
+        "{env}"
+    );
+    let access = import["access"].to_string();
+    assert!(
+        access.contains(&WORKER_LAN.to_string()) && access.contains("20002"),
+        "{access}"
+    );
+
+    let moved = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(moved.node, "p2");
+    assert_eq!(moved.worker_node.as_deref(), Some("w1"));
+    assert_eq!(moved.release_live.as_deref(), Some(LIVE));
+    assert_eq!(moved.release_old, None, "no old release for either half");
+    assert_eq!(moved.address.as_deref(), Some("10.253.1.9"));
+    assert!(
+        rdb::for_instance(id)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.node == "p2")
+    );
+    let process = db::processes::get_process(worker_process)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(process.node, "w1");
+    let schedules = db::schedules::for_instance(id).await.unwrap();
+    assert!(!schedules.is_empty());
+    assert!(schedules.iter().all(|s| s.node.is_none()), "{schedules:?}");
+}
+
+/// A split transfer that fails before cutover destroys the destination's import, restarts the source web release,
+/// then binds the worker's services to the source again and restores the worker's quiesced work: everything stays.
+#[laravel::test(app = split_transfer_app)]
+async fn a_failed_split_production_transfer_restores_the_source_and_the_worker(app: Application) {
+    use crate::operations::transfer::{Plan, Production, TRANSFER, transfer};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (id, worker_process) = split_production(&agent).await;
+    let plan = Plan {
+        instance_id: id,
+        source: "p1".into(),
+        destination: "p2".into(),
+        transfer: "fail-import-split-1".into(),
+        container: "instance-1-111111111111".into(),
+        address: "10.253.0.9".into(),
+        conn_from: None,
+        conn_to: None,
+        production: Some(Production {
+            commit: LIVE.into(),
+            artifact: artifact(),
+            worker_node: Some("w1".into()),
+        }),
+    };
+    let op = operations::record("p1", TRANSFER, plan.input())
+        .await
+        .unwrap();
+    operations::run(&s, op.clone(), move |st| transfer(st, plan));
+    super::tests::settle(&s, &json!({"id": op.id.to_string()})).await;
+    let done = db::get_operation(op.id).await.unwrap().unwrap();
+    assert_eq!(done.status, db::Status::Failed);
+    assert_eq!(done.error_code.as_deref(), Some("deployment.not_ready"));
+
+    let orders = orders_of(&agent, &done);
+    let any = |_: &Value| true;
+    let import = position(&orders, "p2", action::INSTANCE_TRANSFER_IMPORT, any);
+    let destroy = position(&orders, "p2", action::INSTANCE_DESTROY, any);
+    let source = position(&orders, "p1", action::INSTANCE_TRANSFER_RESTORE, any);
+    let worker = position(&orders, "w1", action::INSTANCE_SPLIT_WORKER_CUTOVER, |p| {
+        p["phase"] == "restore_quiesced"
+    });
+    assert!(
+        import < destroy && destroy < source && source < worker,
+        "{orders:?}"
+    );
+    assert_eq!(
+        orders[worker].2["exposed_services"],
+        json!([worker_ssr(SRC_LAN)]),
+        "the worker admits the source web node again"
+    );
+    assert_eq!(orders[worker].2["transfer"], "fail-import-split-1");
+    assert!(
+        orders
+            .iter()
+            .all(|(n, k, _)| !(n == "w1" && k == action::INSTANCE_DESTROY)),
+        "{orders:?}"
+    );
+    let kept = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(kept.node, "p1");
+    assert_eq!(kept.worker_node.as_deref(), Some("w1"));
+    assert_eq!(kept.release_old.as_deref(), Some(OLD));
+    let process = db::processes::get_process(worker_process)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(process.node, "w1");
+}
+
+/// After cutover a split transfer only goes forward: a refused worker restore is tried again with a fresh order, and
+/// the source web release is never restored.
+#[laravel::test(app = split_transfer_app)]
+async fn a_split_production_transfer_rolls_the_worker_restore_forward(app: Application) {
+    use crate::operations::transfer::{Plan, Production, TRANSFER, transfer};
+
+    let s = state(&app).await;
+    let agent = s.bus.agent().unwrap().clone();
+    let (id, _) = split_production(&agent).await;
+    let plan = Plan {
+        instance_id: id,
+        source: "p1".into(),
+        destination: "p2".into(),
+        transfer: "fail-restore-split-1".into(),
+        container: "instance-1-111111111111".into(),
+        address: "10.253.0.9".into(),
+        conn_from: None,
+        conn_to: None,
+        production: Some(Production {
+            commit: LIVE.into(),
+            artifact: artifact(),
+            worker_node: Some("w1".into()),
+        }),
+    };
+    let op = operations::record("p1", TRANSFER, plan.input())
+        .await
+        .unwrap();
+    operations::run(&s, op.clone(), move |st| transfer(st, plan));
+    super::tests::settle(&s, &json!({"id": op.id.to_string()})).await;
+    let done = db::get_operation(op.id).await.unwrap().unwrap();
+    assert_eq!(done.status, db::Status::Succeeded, "{:?}", done.error);
+
+    let orders = orders_of(&agent, &done);
+    let restores = orders
+        .iter()
+        .filter(|(n, k, p)| {
+            n == "w1"
+                && k == action::INSTANCE_SPLIT_WORKER_CUTOVER
+                && p["phase"] == "restore_quiesced"
+        })
+        .count();
+    assert_eq!(restores, 2, "{orders:?}");
+    assert!(
+        orders
+            .iter()
+            .all(|(_, k, _)| k != action::INSTANCE_TRANSFER_RESTORE),
+        "{orders:?}"
+    );
+    let moved = idb::get(id).await.unwrap().unwrap();
+    assert_eq!(moved.node, "p2");
+    assert_eq!(moved.worker_node.as_deref(), Some("w1"));
 }

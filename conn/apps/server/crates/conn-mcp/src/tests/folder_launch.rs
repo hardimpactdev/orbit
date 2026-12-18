@@ -68,6 +68,7 @@ fn rig_linked(
     let panels = super::feature_ports::FakePanelsPort::default();
     let test_logins = super::feature_ports::FakeTestLoginsPort::default();
     let secrets = super::feature_ports::FakeSecretsPort::new(&dir, engine.clone());
+    let filings = crate::filings::fake::FakeFilings::with_projects(&[(84, "nick")]);
     let service = McpService::new(McpConfig {
         listen_address: "0.0.0.0:4711".parse().unwrap(),
         refresh_provider: None,
@@ -85,6 +86,7 @@ fn rig_linked(
         settings: None,
         pull_requests: None,
         clone_repository: None,
+        thread_filings: Some(Arc::new(filings.clone())),
         features: crate::Features {
             preview: Some(conn_preview::tabs::Preview::new(dir.clone())),
             panels: Some(Arc::new(panels.clone())),
@@ -113,6 +115,7 @@ fn rig_linked(
             test_logins: Some(test_logins),
             annotations: None,
             sqlite: engine,
+            filings,
         },
         provider,
     }

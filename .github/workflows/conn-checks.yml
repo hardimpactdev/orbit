@@ -307,14 +307,14 @@ jobs:
           fi
       - name: Rust cache
         if: ${{ !inputs.cold && runner.environment == 'github-hosted' }}
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: |
             . -> target
             contracts -> target
             conn -> target
             conn/apps/server/crates/conn-gateway-api -> target
-          shared-key: conn-gateway-api-v1
+          shared-key: conn-gateway-api-v2
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The inventory (2b, api-drift) reads Swamp's cases with the proof runner's YAML loader.
       - name: Ensure PyYAML is available
@@ -404,7 +404,7 @@ jobs:
           fi
       - name: Rust cache
         if: ${{ !inputs.cold }}
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: |
             contracts -> ../target/gateway-negative/contracts-export
@@ -610,7 +610,7 @@ jobs:
           fi
       - name: Rust cache
         if: ${{ !inputs.cold && runner.environment == 'github-hosted' }}
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           workspaces: contracts -> target
           shared-key: conn-contracts-v1

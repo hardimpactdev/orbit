@@ -5,6 +5,8 @@
 //!   `cleanup_failed`, and the end runs once the hold is over;
 //! - a teardown that fails flags `cleanup_failed`, and `task:complete` retries only the cleanup;
 //! - Gateway start ends a task whose merge was recorded and whose end never ran;
+//! - a pull request merged into another branch than the default records nothing, with or without Factory, also across a
+//!   Gateway start;
 //! - a task still at work when its pull request merges is not stopped: the merge is held, flagged, and ends with
 //!   `task:complete`;
 //! - a macOS task frees its VM slot, and the host's oldest queued start asks for its copy.
@@ -339,7 +341,7 @@ async fn a_merged_pull_request_ends_its_task_whoever_merged_it_and_at_any_head(a
     assert_eq!(show(&s, &json!(task)).await["status"], "completed");
 }
 
-/// The same with Factory on: its merge queue records the merge too, and the task still ends once.
+/// The same with Factory on: the task still ends once.
 #[laravel::test(app = app)]
 async fn a_merged_pull_request_ends_its_task_with_factory_on(app: Application) {
     let (s, project) = gateway(&app, true).await;
@@ -484,6 +486,35 @@ async fn task_complete_on_a_merged_task_never_publishes(app: Application) {
     }
 }
 
+/// `task:show` offers `start` on an approval flagged `publish_failed`, which `task:start` retries; a conflict round's
+/// `publish_failed`, which only `task:resolve-conflicts` retries, offers no `start` and `task:start` refuses it.
+#[laravel::test(app = app)]
+async fn publish_failed_offers_start_outside_a_conflict_round(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    let (task, _) = published(project, "waiting_for_review", APPROVED).await;
+    flag(task, "publish_failed", "tasks.pr_ready failed.").await;
+    let actions = |shown: &Value| shown["hub"]["available_actions"].clone();
+    let shown = show(&s, &json!(task)).await;
+    assert_eq!(
+        actions(&shown),
+        json!(["start", "complete", "cancel"]),
+        "{shown}"
+    );
+
+    db::sql("UPDATE task_workflows SET state = json_set(state, '$.merge_round', json(?2)) WHERE task_id = ?1")
+        .unwrap()
+        .bind(task)
+        .bind(json!({"head": RECORDED, "base": MERGED, "base_branch": "main"}).to_string())
+        .statement()
+        .await
+        .unwrap();
+    let shown = show(&s, &json!(task)).await;
+    assert_eq!(actions(&shown), json!(["complete", "cancel"]), "{shown}");
+    let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/start"), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "tasks.not_ready", "{body}");
+}
+
 /// Gateway start ends a task whose merge was recorded but whose end never ran (the Gateway stopped in between).
 #[laravel::test(app = app)]
 async fn gateway_start_ends_a_task_whose_merge_was_recorded(app: Application) {
@@ -578,25 +609,45 @@ async fn gateway_start_ends_a_held_task_whose_agents_finished(app: Application) 
 }
 
 /// A pull request merged into another branch than the Project's default (its base was retargeted) leaves the task as it
-/// is; the same pull request merged into the default branch ends it.
-#[laravel::test(app = app)]
-async fn a_pull_request_merged_into_another_branch_leaves_the_task_open(app: Application) {
-    let (s, project) = gateway(&app, false).await;
+/// is, with or without Factory, also across a Gateway start; the same pull request merged into the default branch ends
+/// it once.
+async fn merged_into_another_branch_leaves_the_task_open(app: &Application, factory: bool) {
+    let (s, project) = gateway(app, factory).await;
     branch_from_main().await;
     let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
 
     merged_into(&s, MERGED, Some("release")).await;
     crate::extensions::settle_background().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(merged_at(task).await.is_none());
+    // Gateway start ends every open task with a recorded merge: this one has none, so it only parks.
+    parked(&s, instance).await;
+    crate::extensions::settle_background().await;
     let shown = show(&s, &json!(task)).await;
     assert_eq!(shown["status"], "waiting_for_review", "{shown}");
     assert_eq!(shown["attention"], Value::Null, "{shown}");
     assert_eq!(shown["pull_request"]["number"], PR, "{shown}");
     assert!(merged_at(task).await.is_none());
     assert!(instances::get(instance).await.unwrap().is_some());
+    assert!(operations("tasks.complete").await.is_empty());
 
     merged_into(&s, MERGED, Some("main")).await;
     completed(&s, task).await;
+    assert!(merged_at(task).await.is_some());
+    assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
+}
+
+#[laravel::test(app = app)]
+async fn a_pull_request_merged_into_another_branch_leaves_the_task_open(app: Application) {
+    merged_into_another_branch_leaves_the_task_open(&app, false).await;
+}
+
+/// Factory's merge queue records no merge of its own, so it cannot pass a retargeted merge the Tasks check refused.
+#[laravel::test(app = app)]
+async fn a_pull_request_merged_into_another_branch_leaves_the_task_open_with_factory_on(
+    app: Application,
+) {
+    merged_into_another_branch_leaves_the_task_open(&app, true).await;
 }
 
 /// The macOS node answers every clone; a merged task's end frees its VM slot.

@@ -1276,6 +1276,24 @@ fn stale_runtime_files(prefix: &str) -> &'static [&'static str] {
     }
 }
 
+/// Brings running container `name`'s runtime environment and apt proxy ([`instances::node_bound_files`]) up to this
+/// node's, as `node.converge` does for every running development container. A wake that resumes a frozen container
+/// runs it: the converge skipped that container, so its files may predate the node's runtime folder (such as
+/// `ORBIT_TEST_NATS_SERVER`). Restarts nothing. Answers whether a file changed.
+pub(super) fn refresh_running_runtime_env(
+    ctx: &Context,
+    project: &str,
+    name: &str,
+) -> Result<bool, String> {
+    let s = ctx.roles.effective();
+    let gateway = bridge_gateway(&s)?;
+    let pkg_cache = super::dev_pkg_cache(&s, &orbit_incus::Local::default(), project)?;
+    let rt = super::runtime(project, name)?;
+    let files =
+        instances::node_bound_files(&s, &rt, &egress::origin(&gateway), pkg_cache, super::FLAVOR);
+    instances::push_runtime_env(project, name, files, true)
+}
+
 /// Writes this node's [`files`] into container `name`.
 pub fn rewrite(ctx: &Context, project: &str, name: &str, web: Option<&Web>) -> Result<(), String> {
     let s = ctx.roles.effective();

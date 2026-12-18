@@ -1119,11 +1119,23 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three
         assert!(subtasks(&s, task).await.is_empty());
         assert!(operations("tasks.feedback_dispatch").await.is_empty());
 
-        // An interactive task takes no automatic red CI round.
+        // An interactive task still being edited before `task:finish`, or with no interactive state yet, takes no
+        // automatic red CI round, and its queued pull request stays queued.
+        github.lock().unwrap().queued = vec![61];
         set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1").await;
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        set("UPDATE task_workflows SET state = json_set(state, '$.interactive', json('{\"turns\": 1}')) WHERE task_id = ?1").await;
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        set("UPDATE task_workflows SET state = json_remove(state, '$.interactive') WHERE task_id = ?1").await;
         set("UPDATE tasks SET mode = NULL WHERE id = ?1").await;
         assert!(subtasks(&s, task).await.is_empty());
+        assert_eq!(github.lock().unwrap().queued, vec![61]);
+        // Neither does a task under an operator hold, whose queued pull request also stays queued.
+        set("UPDATE tasks SET attention_reason = 'publish_failed', attention_since = '2026-12-18 00:00:00+00:00' WHERE id = ?1").await;
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        set("UPDATE tasks SET attention_reason = NULL, attention_since = NULL WHERE id = ?1").await;
+        assert_eq!(github.lock().unwrap().queued, vec![61]);
+        github.lock().unwrap().queued.clear();
 
         // GitHub refuses to take the queued pull request out of the queue: nothing is recorded, and a later event
         // starts the round once the withdrawal works.
@@ -1161,6 +1173,69 @@ async fn red_ci_starts_nothing_on_a_held_task_and_flags_check_failed_after_three
             db::sql("INSERT INTO task_feedback_fixups (task_id, source, subtask_id) VALUES (?1, ?2, ?3)")
                 .unwrap().bind(task).bind(format!("checks:{head}")).bind(subtask).statement().await.unwrap();
         }
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["attention"]["reason"], "check_failed", "{shown}");
+        assert!(shown["data"]["attention"]["message"].as_str().unwrap().contains("lint (failure)"));
+        assert_eq!(subtasks(&s, task).await.len(), 3);
+        assert_eq!(operations("tasks.feedback_dispatch").await.len(), 1);
+    }).await;
+}
+
+#[tokio::test]
+async fn red_ci_on_a_finished_interactive_task_runs_the_automated_round_and_flags_check_failed_after_three_rounds()
+ {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), red_ci_node_order, Some(TRUSTED));
+    app.scope(async || {
+        let s = state(&app).await;
+        let task = red_ci_task(&s, &github).await;
+        github.lock().unwrap().actions = vec![("lint", "completed", Some("failure"))];
+        let set = |sql: &'static str| async move {
+            db::sql(sql).unwrap().bind(task).statement().await.unwrap();
+        };
+        // `task:finish` handed the interactive candidate to delivery: it is delivered exactly as an automated task.
+        set("UPDATE tasks SET mode = 'interactive' WHERE id = ?1").await;
+        db::sql("UPDATE task_workflows SET state = json_set(state, '$.interactive', json(?2)) WHERE task_id = ?1")
+            .unwrap().bind(task).bind(json!({"turns": 1, "finished_commit": HEAD}).to_string())
+            .statement().await.unwrap();
+
+        // Red CI leaves the merge queue and starts one fix-up round on the published head.
+        github.lock().unwrap().queued = vec![61];
+        accepted(&s, "check_run", &check_run(HEAD, "failure"), "scheduled").await;
+        assert!(github.lock().unwrap().queued.is_empty());
+        for op in operations("tasks.feedback_dispatch").await {
+            assert_eq!(settled(&app, op.id, task).await.status, db::Status::Succeeded);
+        }
+        let work = subtasks(&s, task).await;
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0]["title"], "Fix red CI");
+        assert_eq!(runs(&s, rpc::kind::TASK_TURN).len(), 1);
+        let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
+        assert_eq!(shown["data"]["status"], "running", "{shown}");
+        assert_eq!(shown["data"]["mode"], "interactive", "{shown}");
+        // The round keeps the finished interactive state, so its later rounds are not mistaken for editing.
+        let finished = db::sql("SELECT json_extract(state, '$.interactive.finished_commit') FROM task_workflows WHERE task_id = ?1")
+            .unwrap().bind(task).scalar::<String>().await.unwrap();
+        assert_eq!(finished.as_deref(), Some(HEAD));
+
+        // Start over on the same head with three earlier red CI rounds on other heads.
+        set("DELETE FROM task_feedback_fixups WHERE task_id = ?1").await;
+        set("DELETE FROM tasks WHERE parent_id = ?1").await;
+        set("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1").await;
+        db::sql("UPDATE task_workflows SET state = json_set(state, '$.step', json(?2)) WHERE task_id = ?1")
+            .unwrap().bind(task).bind(json!({"Approved": HEAD}).to_string())
+            .statement().await.unwrap();
+        for (position, head) in [(1, PENDING), (2, WRONG_CHECK), (3, BASE)] {
+            let subtask: i64 = db::sql(
+                "INSERT INTO tasks (project_id, parent_id, position, title, brief, status, created_at, updated_at)
+                 SELECT project_id, id, ?2, 'Fix red CI', 'Red CI', 'completed', created_at, updated_at FROM tasks WHERE id = ?1
+                 RETURNING id",
+            ).unwrap().bind(task).bind(position).scalar().await.unwrap().unwrap();
+            db::sql("INSERT INTO task_feedback_fixups (task_id, source, subtask_id) VALUES (?1, ?2, ?3)")
+                .unwrap().bind(task).bind(format!("checks:{head}")).bind(subtask).statement().await.unwrap();
+        }
+        // The next red head flags check_failed instead of a fourth round, as on an automated task.
         accepted(&s, "check_run", &check_run(HEAD, "failure"), "ignored").await;
         let (_, shown) = call(&s, Method::GET, &format!("/api/v1/tasks/{task}"), None).await;
         assert_eq!(shown["data"]["attention"]["reason"], "check_failed", "{shown}");

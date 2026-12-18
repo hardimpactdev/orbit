@@ -1021,6 +1021,10 @@ impl Host for Fake {
 struct MergeQueue {
     /// The live pull request `conflict_pull` answers with, if a test sets one.
     live: Mutex<Option<orbit_extension::task_merge::LivePullRequest>>,
+    /// Answers `conflict_pull` gives first, in order, before `live`.
+    answers: Mutex<std::collections::VecDeque<orbit_extension::task_merge::LivePullRequest>>,
+    /// How many times `conflict_pull` read the pull request.
+    reads: Mutex<usize>,
     /// Each task the queue was told was published, in order.
     published: Mutex<Vec<i64>>,
 }
@@ -1047,10 +1051,10 @@ impl TaskMergeQueue for MergeQueue {
         _number: u64,
     ) -> BoxFuture<'_, HostResult<orbit_extension::task_merge::LivePullRequest>> {
         Box::pin(async move {
-            self.live
-                .lock()
-                .unwrap()
-                .clone()
+            *self.reads.lock().unwrap() += 1;
+            let answer = self.answers.lock().unwrap().pop_front();
+            answer
+                .or_else(|| self.live.lock().unwrap().clone())
                 .ok_or_else(|| Refusal::new(503, "github.unavailable", "No live pull request."))
         })
     }
@@ -1315,7 +1319,7 @@ async fn a_failed_wake_flags_wake_failed_keeps_the_round_and_task_start_resumes_
         &store::workflow(group.id).await.unwrap().unwrap()
     ));
     let task = tasks::find(group.id).await.unwrap();
-    lifecycle::check_start(&task, Some(INSTANCE)).unwrap();
+    lifecycle::check_start(&task, Some(INSTANCE)).await.unwrap();
     // A Gateway restart leaves the round to task:start instead of waking on its own.
     assert_eq!(
         recovery(
@@ -1511,7 +1515,7 @@ async fn republication_after_a_failed_wake_wakes_then_publishes(_app: Applicatio
         tasks::status_of(&task).unwrap(),
         TaskStatus::WaitingForReview
     );
-    lifecycle::check_start(&task, Some(INSTANCE)).unwrap();
+    lifecycle::check_start(&task, Some(INSTANCE)).await.unwrap();
 
     let fake = fake("asleep").await;
     start(&fake.host(), group.id, None).await.unwrap();
@@ -3376,6 +3380,9 @@ mod park_tests;
 #[path = "publication_tests.rs"]
 mod publication_tests;
 
+#[path = "conflict_tests.rs"]
+mod conflict_tests;
+
 /// A `task:wake` wake whose task instance was replaced after the request was accepted and before its job ran sends
 /// nothing to the node and fails with `tasks.instance_unavailable`; the task keeps no running wake.
 #[laravel::test(app = app)]
@@ -4003,7 +4010,7 @@ async fn a_failed_wake_keeps_publish_failed_and_the_next_task_wake_publishes(_ap
     assert_eq!(attention(&task), Some(AttentionReason::PublishFailed));
     let message = task.attention.unwrap().message.unwrap();
     assert!(
-        message.contains("The node is offline.") && message.ends_with("Use task:wake to retry it."),
+        message.contains("The node is offline.") && message.ends_with("Use task:start to retry."),
         "{message}"
     );
 
@@ -4348,4 +4355,95 @@ async fn the_watchdog_buffers_no_stale_settle_for_a_turn_left_pending(_app: Appl
         "{:?}",
         workflow.step
     );
+}
+
+/// `group` waits for review on an unpublished approval flagged `publish_failed`.
+async fn publish_failed(group: &Row) {
+    approved_unpublished(group, None, None).await;
+    tasks_store::flag(
+        group.id,
+        AttentionReason::PublishFailed,
+        Some("GitHub refused."),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+}
+
+/// `task:start` on a sleeping task flagged `publish_failed` answers `tasks.instance_waking` and wakes it; the wake's end
+/// publishes and clears the flag.
+#[laravel::test(app = app)]
+async fn task_start_on_an_asleep_publish_failed_task_wakes_it_and_publishes(_app: Application) {
+    let group = task_with_instance().await;
+    publish_failed(&group).await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+
+    let refused = start(&host, group.id, None).await.unwrap_err();
+    assert_eq!(refused.code, "tasks.instance_waking", "{refused:?}");
+    woken(&fake).await;
+
+    let calls = fake.calls();
+    assert_eq!(
+        calls[..4],
+        [
+            "instance_wake",
+            PUBLICATION[0],
+            PUBLICATION[1],
+            PUBLICATION[2]
+        ],
+        "{calls:?}"
+    );
+    assert!(
+        publish::already_published(group.id, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+}
+
+/// A conflict round's `publish_failed` is retried by `task:resolve-conflicts`, never by `task:start`: the start is
+/// refused before it can send the round's turn, as is a waiting task with no flag a start retries.
+#[laravel::test(app = app)]
+async fn task_start_refuses_a_conflict_round_publish_failed_and_an_unflagged_waiting_task(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    approved_unpublished(&group, None, None).await;
+    let fake = fake("awake").await;
+    let not_ready = || async {
+        let task = tasks::find(group.id).await.unwrap();
+        let refused = lifecycle::check_start(&task, Some(INSTANCE))
+            .await
+            .unwrap_err();
+        assert_eq!((refused.status, refused.code), (409, "tasks.not_ready"));
+        let refused = lifecycle::start(fake.host(), group.id, lifecycle::Start::default())
+            .await
+            .unwrap_err();
+        assert_eq!((refused.status, refused.code), (409, "tasks.not_ready"));
+    };
+    not_ready().await;
+
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    workflow.merge_round = Some(MergeRound {
+        head: commit(HEAD),
+        base: commit(BASE),
+        base_branch: "main".into(),
+    });
+    store::save(group.id, &workflow).await.unwrap();
+    tasks_store::flag(
+        group.id,
+        AttentionReason::PublishFailed,
+        Some(PUBLISH_CONFLICT_RETRY),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        !publication_retry(&tasks::find(group.id).await.unwrap())
+            .await
+            .unwrap()
+    );
+    not_ready().await;
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
 }

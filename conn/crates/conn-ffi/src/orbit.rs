@@ -33,11 +33,13 @@ use conn_orbit::{
     OrbitBranchInstance, OrbitBranchPullRequest, OrbitBranchSelection, OrbitBranches,
     OrbitConnProject, OrbitConnProjectCheck, OrbitConnProjectCheckStatus, OrbitFleetClient,
     OrbitGateway, OrbitInstanceNameCheck, OrbitInstanceNameReason, OrbitNode, OrbitProfile,
-    OrbitProfileClient, OrbitProfileSettings, OrbitPullRequestsClient, OrbitRealtimeEvent,
-    OrbitReservation, OrbitReservationState, OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus,
-    OrbitTasksClient, OrbitThreadStartClient, OrbitWorkspace, ProfileAppearance,
-    ProfileAppearanceMode, ProfileCustomTheme, ProfileThemeAppearance, ProfileThemeSlot,
-    PullRequestViewKind, PullRequestViewQuery, PullRequestsListQuery, TasksFollower,
+    OrbitProfileClient, OrbitProfileSettings, OrbitProjectIcon, OrbitProjectSync,
+    OrbitPullRequestsClient, OrbitRealtimeEvent, OrbitReservation, OrbitReservationState,
+    OrbitServerTarget, OrbitTargetKind, OrbitTargetStatus, OrbitTasksClient,
+    OrbitThreadStartClient, OrbitWorkspace, ProfileAppearance, ProfileAppearanceMode,
+    ProfileCustomTheme, ProfileThemeAppearance, ProfileThemeSlot, ProjectIconColor,
+    ProjectSyncChanges, ProjectSyncFiling, ProjectSyncProject, ProjectSyncSnapshot,
+    PullRequestViewKind, PullRequestViewQuery, PullRequestsListQuery, SyncedThread, TasksFollower,
     TasksInvalidation, TasksLiveStatus, ThemeSlotSource, extract_section, follow_orbit_tasks,
     orbit_thread_instance_name, parse_profile_appearance, select_primary_agent_node,
     workspace_matches_project,
@@ -1799,6 +1801,250 @@ impl From<&TaskDetail> for FfiTaskDetail {
 }
 
 // ---------------------------------------------------------------------------
+// Bulk Project, icon and filing sync (`GET /api/v1/project-sync`)
+// ---------------------------------------------------------------------------
+
+/// The color of a `lucide` or `monogram` Project icon (mirrors [`ProjectIconColor`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, uniffi::Enum)]
+pub enum FfiOrbitProjectIconColor {
+    Gray,
+    Red,
+    Orange,
+    Amber,
+    Yellow,
+    Lime,
+    Green,
+    Emerald,
+    Teal,
+    Cyan,
+    Sky,
+    Blue,
+    Indigo,
+    Violet,
+    Purple,
+    Fuchsia,
+    Pink,
+    Rose,
+}
+
+impl From<ProjectIconColor> for FfiOrbitProjectIconColor {
+    fn from(color: ProjectIconColor) -> Self {
+        match color {
+            ProjectIconColor::Gray => Self::Gray,
+            ProjectIconColor::Red => Self::Red,
+            ProjectIconColor::Orange => Self::Orange,
+            ProjectIconColor::Amber => Self::Amber,
+            ProjectIconColor::Yellow => Self::Yellow,
+            ProjectIconColor::Lime => Self::Lime,
+            ProjectIconColor::Green => Self::Green,
+            ProjectIconColor::Emerald => Self::Emerald,
+            ProjectIconColor::Teal => Self::Teal,
+            ProjectIconColor::Cyan => Self::Cyan,
+            ProjectIconColor::Sky => Self::Sky,
+            ProjectIconColor::Blue => Self::Blue,
+            ProjectIconColor::Indigo => Self::Indigo,
+            ProjectIconColor::Violet => Self::Violet,
+            ProjectIconColor::Purple => Self::Purple,
+            ProjectIconColor::Fuchsia => Self::Fuchsia,
+            ProjectIconColor::Pink => Self::Pink,
+            ProjectIconColor::Rose => Self::Rose,
+        }
+    }
+}
+
+/// A Project's shared icon, exactly as Orbit stores it (mirrors [`OrbitProjectIcon`]).
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiOrbitProjectIcon {
+    Lucide {
+        name: String,
+        color: FfiOrbitProjectIconColor,
+    },
+    Emoji {
+        emoji: String,
+    },
+    Monogram {
+        text: String,
+        color: FfiOrbitProjectIconColor,
+    },
+}
+
+impl From<OrbitProjectIcon> for FfiOrbitProjectIcon {
+    fn from(icon: OrbitProjectIcon) -> Self {
+        match icon {
+            OrbitProjectIcon::Lucide { name, color } => Self::Lucide {
+                name,
+                color: color.into(),
+            },
+            OrbitProjectIcon::Emoji { emoji } => Self::Emoji { emoji },
+            OrbitProjectIcon::Monogram { text, color } => Self::Monogram {
+                text,
+                color: color.into(),
+            },
+        }
+    }
+}
+
+/// A Project in a bulk sync snapshot. `icon` is `None` when the Project has no icon or it was
+/// cleared; `icon_revision` is what an icon write names as `expected_icon_revision`.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOrbitSyncProject {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub icon: Option<FfiOrbitProjectIcon>,
+    pub icon_revision: i64,
+}
+
+impl From<ProjectSyncProject> for FfiOrbitSyncProject {
+    fn from(project: ProjectSyncProject) -> Self {
+        Self {
+            id: project.id,
+            slug: project.slug,
+            name: project.name,
+            icon: project.icon.map(Into::into),
+            icon_revision: project.icon_revision,
+        }
+    }
+}
+
+/// A General thread filed into a Project.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOrbitThreadFiling {
+    pub environment_id: String,
+    pub thread_id: String,
+    pub project_id: i64,
+    pub updated_at: String,
+}
+
+impl From<ProjectSyncFiling> for FfiOrbitThreadFiling {
+    fn from(filing: ProjectSyncFiling) -> Self {
+        Self {
+            environment_id: filing.environment_id,
+            thread_id: filing.thread_id,
+            project_id: filing.project_id,
+            updated_at: filing.updated_at,
+        }
+    }
+}
+
+/// A General thread, by environment and thread id.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, uniffi::Record)]
+pub struct FfiOrbitSyncedThread {
+    pub environment_id: String,
+    pub thread_id: String,
+}
+
+impl From<SyncedThread> for FfiOrbitSyncedThread {
+    fn from(thread: SyncedThread) -> Self {
+        Self {
+            environment_id: thread.environment_id,
+            thread_id: thread.thread_id,
+        }
+    }
+}
+
+/// A thread newly filed into `project_id`.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOrbitThreadFiled {
+    pub thread: FfiOrbitSyncedThread,
+    pub project_id: i64,
+}
+
+/// A thread moved from one Project to another.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOrbitThreadReassignment {
+    pub thread: FfiOrbitSyncedThread,
+    pub from_project_id: i64,
+    pub to_project_id: i64,
+}
+
+/// A Project whose icon changed; `icon` is `None` when it was cleared.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOrbitProjectIconChange {
+    pub project_id: i64,
+    pub icon: Option<FfiOrbitProjectIcon>,
+    pub icon_revision: i64,
+}
+
+/// What a bulk sync changed against the last applied snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOrbitProjectSyncChanges {
+    pub filed: Vec<FfiOrbitThreadFiled>,
+    pub reassigned: Vec<FfiOrbitThreadReassignment>,
+    pub unfiled: Vec<FfiOrbitSyncedThread>,
+    pub icons: Vec<FfiOrbitProjectIconChange>,
+    pub added_projects: Vec<i64>,
+    pub removed_projects: Vec<i64>,
+}
+
+impl From<ProjectSyncChanges> for FfiOrbitProjectSyncChanges {
+    fn from(changes: ProjectSyncChanges) -> Self {
+        Self {
+            filed: changes
+                .filed
+                .into_iter()
+                .map(|(thread, project_id)| FfiOrbitThreadFiled {
+                    thread: thread.into(),
+                    project_id,
+                })
+                .collect(),
+            reassigned: changes
+                .reassigned
+                .into_iter()
+                .map(|r| FfiOrbitThreadReassignment {
+                    thread: r.thread.into(),
+                    from_project_id: r.from_project_id,
+                    to_project_id: r.to_project_id,
+                })
+                .collect(),
+            unfiled: changes.unfiled.into_iter().map(Into::into).collect(),
+            icons: changes
+                .icons
+                .into_iter()
+                .map(|c| FfiOrbitProjectIconChange {
+                    project_id: c.project_id,
+                    icon: c.icon.map(Into::into),
+                    icon_revision: c.icon_revision,
+                })
+                .collect(),
+            added_projects: changes.added_projects,
+            removed_projects: changes.removed_projects,
+        }
+    }
+}
+
+/// One validated, authoritative snapshot. A thread in a listed `environments` entry with no
+/// filing is unfiled; an unlisted environment says nothing about its threads.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOrbitProjectSyncSnapshot {
+    pub environments: Vec<String>,
+    pub projects: Vec<FfiOrbitSyncProject>,
+    pub filings: Vec<FfiOrbitThreadFiling>,
+    pub max_projects: u64,
+    pub max_filings: u64,
+}
+
+impl From<&ProjectSyncSnapshot> for FfiOrbitProjectSyncSnapshot {
+    fn from(snapshot: &ProjectSyncSnapshot) -> Self {
+        let snapshot = snapshot.clone();
+        Self {
+            environments: snapshot.environments,
+            projects: snapshot.projects.into_iter().map(Into::into).collect(),
+            filings: snapshot.filings.into_iter().map(Into::into).collect(),
+            max_projects: snapshot.limits.projects as u64,
+            max_filings: snapshot.limits.filings as u64,
+        }
+    }
+}
+
+/// The result of [`OrbitCore::sync_projects`]: the applied snapshot and what it changed.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct FfiOrbitProjectSync {
+    pub snapshot: FfiOrbitProjectSyncSnapshot,
+    pub changes: FfiOrbitProjectSyncChanges,
+}
+
+// ---------------------------------------------------------------------------
 // Top-level pure FFI helpers
 // ---------------------------------------------------------------------------
 
@@ -1908,6 +2154,8 @@ pub struct OrbitCore {
     transport: Arc<dyn GatewayTransport>,
     realtime: Mutex<Option<RealtimeHandle>>,
     profile_channels: Arc<ProfileChannelFeed>,
+    /// Holds the last valid bulk Project sync snapshot across [`OrbitCore::sync_projects`] calls.
+    project_sync: OrbitProjectSync,
 }
 
 impl fmt::Debug for OrbitCore {
@@ -1950,6 +2198,7 @@ impl OrbitCore {
         let runtime_handle = crate::shared_runtime()?.handle().clone();
         Ok(Arc::new(Self {
             runtime_handle,
+            project_sync: OrbitProjectSync::new(Arc::clone(&transport)),
             transport,
             realtime: Mutex::new(None),
             profile_channels: Arc::default(),
@@ -2219,9 +2468,11 @@ impl OrbitCore {
             None => OrbitGateway::new()?,
         };
         let runtime_handle = crate::shared_runtime()?.handle().clone();
+        let transport: Arc<dyn GatewayTransport> = Arc::new(gateway);
         Ok(Arc::new(Self {
             runtime_handle,
-            transport: Arc::new(gateway),
+            project_sync: OrbitProjectSync::new(Arc::clone(&transport)),
+            transport,
             realtime: Mutex::new(None),
             profile_channels: Arc::default(),
         }))
@@ -2381,6 +2632,34 @@ impl OrbitCore {
             }))
         })
         .await
+    }
+
+    /// Reads one bulk snapshot of the Projects, icons and General-thread filings this device
+    /// reaches (`GET /api/v1/project-sync`) in a single request, validates it whole, applies it
+    /// and reports what changed against the last applied snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::Orbit`] with the mapped [`FfiOrbitErrorReason`]. The last valid
+    /// snapshot stays applied, readable with [`Self::last_project_sync`].
+    pub async fn sync_projects(&self) -> Result<FfiOrbitProjectSync, FfiError> {
+        let sync = self.project_sync.clone();
+        self.spawn_on_rt(async move {
+            let outcome = sync.sync().await.map_err(FfiError::from)?;
+            Ok(FfiOrbitProjectSync {
+                snapshot: outcome.snapshot.as_ref().into(),
+                changes: outcome.changes.into(),
+            })
+        })
+        .await
+    }
+
+    /// The last snapshot [`Self::sync_projects`] applied, or `None` before the first success.
+    #[must_use]
+    pub fn last_project_sync(&self) -> Option<FfiOrbitProjectSyncSnapshot> {
+        self.project_sync
+            .last_snapshot()
+            .map(|snapshot| snapshot.as_ref().into())
     }
 
     /// Lists startable Orbit Projects (`GET /api/v1/conn/projects`), matching `OrbitThreadStartScreen`.
@@ -3026,6 +3305,101 @@ pub(crate) mod tests {
             let res = (self.handler.lock().unwrap_or_else(|e| e.into_inner()))(request);
             Box::pin(async move { res })
         }
+    }
+
+    #[test]
+    fn project_sync_maps_the_snapshot_and_keeps_it_on_errors() {
+        let snapshot = |thread_project: i64, icon: Value| {
+            json!({"data": {
+                "environments": ["env-a"],
+                "projects": [
+                    {"id": 1, "slug": "acme", "name": "Acme", "icon": icon, "icon_revision": 3},
+                    {"id": 2, "slug": "orbit", "name": "Orbit", "icon": null, "icon_revision": 0}
+                ],
+                "filings": [{"environment_id": "env-a", "thread_id": "t1",
+                             "project_id": thread_project, "updated_at": "2026-01-01T00:00:00Z"}],
+                "limits": {"projects": 5000, "filings": 50000}
+            }})
+            .to_string()
+        };
+        let mut replies = vec![
+            Ok(snapshot(
+                1,
+                json!({"kind": "monogram", "text": "AC", "color": "rose"}),
+            )),
+            Err(GatewayError::Timeout),
+            Ok(snapshot(7, Value::Null)),
+            Ok(snapshot(2, Value::Null)),
+        ]
+        .into_iter();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let transport = MockGateway::new(move |req| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(
+                (req.method, req.path.as_str(), req.root),
+                (GatewayMethod::Get, "/project-sync", true)
+            );
+            replies
+                .next()
+                .expect("one request per sync")
+                .map(|body| GatewayResponse { status: 200, body })
+        });
+        let orbit = OrbitCore::with_transport(transport).expect("OrbitCore");
+        assert_eq!(orbit.last_project_sync(), None);
+
+        let first = futures::executor::block_on(orbit.sync_projects()).expect("first sync");
+        assert_eq!(
+            first.snapshot.projects[0].icon,
+            Some(FfiOrbitProjectIcon::Monogram {
+                text: "AC".to_owned(),
+                color: FfiOrbitProjectIconColor::Rose,
+            })
+        );
+        assert_eq!(first.snapshot.projects[0].icon_revision, 3);
+        assert_eq!(first.snapshot.max_filings, 50_000);
+        assert_eq!(first.changes.filed.len(), 1);
+        assert_eq!(first.changes.added_projects, [1, 2]);
+
+        let unreachable = futures::executor::block_on(orbit.sync_projects());
+        assert!(matches!(
+            unreachable,
+            Err(FfiError::Orbit {
+                reason: FfiOrbitErrorReason::Unreachable,
+                ..
+            })
+        ));
+        let invalid = futures::executor::block_on(orbit.sync_projects());
+        assert!(matches!(
+            invalid,
+            Err(FfiError::Orbit {
+                reason: FfiOrbitErrorReason::InvalidResponse,
+                ..
+            })
+        ));
+        assert_eq!(orbit.last_project_sync(), Some(first.snapshot));
+
+        let moved = futures::executor::block_on(orbit.sync_projects()).expect("moved");
+        assert_eq!(
+            moved.changes.reassigned,
+            [FfiOrbitThreadReassignment {
+                thread: FfiOrbitSyncedThread {
+                    environment_id: "env-a".to_owned(),
+                    thread_id: "t1".to_owned(),
+                },
+                from_project_id: 1,
+                to_project_id: 2,
+            }]
+        );
+        assert_eq!(
+            moved.changes.icons,
+            [FfiOrbitProjectIconChange {
+                project_id: 1,
+                icon: None,
+                icon_revision: 3
+            }]
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
     #[derive(Default)]

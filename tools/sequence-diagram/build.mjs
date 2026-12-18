@@ -34,27 +34,32 @@ const docsTarget = (dir) => ({
   ],
 });
 
+// The full target ships sequence and flowchart charts. Conn Desktop's Files panel embeds its own
+// byte-identical copy, so conn/ builds without the repository root.
+const fullTarget = (dir) => ({
+  dir,
+  jsFile: 'diagram.js',
+  cssFile: 'diagram.css',
+  modules: [...sequenceModules, ...flowchartModules],
+  stylesheets: ['flow.css', 'flowchart.css'],
+  apiEntries: [
+    '  ARROWS: Object.freeze(ARROWS),',
+    '  ICONS: Object.freeze(ICON_NAMES),',
+    '  LIMITS: DEFAULT_LIMITS,',
+    '  FLOWCHART_LIMITS: DEFAULT_FLOWCHART_LIMITS,',
+    '  parse: parseSequenceDiagram,',
+    '  renderSvg: renderSequenceDiagramSvg,',
+    '  createChart: createSequenceDiagramElement,',
+    '  parseFlowchart,',
+    '  renderFlowchartSvg,',
+  ],
+});
+
 const targets = [
   docsTarget('docs'),
   docsTarget('conn/docs'),
-  {
-    dir: 'tools/sequence-diagram/dist',
-    jsFile: 'diagram.js',
-    cssFile: 'diagram.css',
-    modules: [...sequenceModules, ...flowchartModules],
-    stylesheets: ['flow.css', 'flowchart.css'],
-    apiEntries: [
-      '  ARROWS: Object.freeze(ARROWS),',
-      '  ICONS: Object.freeze(ICON_NAMES),',
-      '  LIMITS: DEFAULT_LIMITS,',
-      '  FLOWCHART_LIMITS: DEFAULT_FLOWCHART_LIMITS,',
-      '  parse: parseSequenceDiagram,',
-      '  renderSvg: renderSequenceDiagramSvg,',
-      '  createChart: createSequenceDiagramElement,',
-      '  parseFlowchart,',
-      '  renderFlowchartSvg,',
-    ],
-  },
+  fullTarget('tools/sequence-diagram/dist'),
+  fullTarget('conn/apps/gpui/crates/conn-panel-files/assets'),
 ];
 
 function source(name) {

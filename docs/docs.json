@@ -157,6 +157,7 @@
               "api/cluster/node-add",
               "api/cluster/node-remove",
               "api/cluster/router-set",
+              "api/cluster/mode-set",
               "api/cluster/router-unset"
             ]
           },
@@ -193,6 +194,7 @@
               "api/project/destroy",
               "api/project/source",
               "api/project/resolve-destination",
+              "api/project/sync",
               "api/project/dev-deploy-step-list",
               "api/project/dev-deploy-step-create",
               "api/project/dev-deploy-step-update",

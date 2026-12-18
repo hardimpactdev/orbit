@@ -93,6 +93,16 @@ pub fn public_input(op: &Operation) -> Value {
     {
         map.remove("consumer_identity");
     }
+    if op.kind == crate::operations::kind::NODE_CONVERGE
+        && let Some(map) = input.as_object_mut()
+    {
+        map.remove("deferred_agent_pin");
+    }
+    if op.kind == crate::operations::kinds::tools::UPDATE
+        && let Some(map) = input.as_object_mut()
+    {
+        map.remove("deferred_update");
+    }
     redact_text_values(&mut input);
     input
 }

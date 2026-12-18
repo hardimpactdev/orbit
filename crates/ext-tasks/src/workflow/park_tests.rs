@@ -39,7 +39,7 @@ async fn stays_awake(fake: &Arc<Fake>, task: i64) {
 }
 
 /// `group` approved `HEAD` with its reviewer's receipt, in `pr_when_done` mode, and has not published it yet.
-async fn approved(group: &Row) {
+pub(super) async fn approved(group: &Row) {
     let mut workflow = queue(
         group,
         group,
@@ -1202,4 +1202,86 @@ async fn a_blocked_review_parks_and_task_start_with_evidence_reviews_the_same_co
     let workflow = store::workflow(group.id).await.unwrap().unwrap();
     assert!(!workflow.review.held);
     assert!(attention(&tasks::find(group.id).await.unwrap()).is_none());
+}
+
+/// `task:start` on an awake task flagged `publish_failed` retries the publication at once. Once the start lets go of
+/// the task lock, the task parks whether the retry failed again, keeping its error, or published; only a publication
+/// tells the merge queue, as a retried head may bring no new GitHub event.
+#[laravel::test(app = app)]
+async fn an_awake_publish_failed_retry_parks_either_way_and_tells_the_merge_queue_once_published(
+    _app: Application,
+) {
+    let group = task_with_instance().await;
+    publish_failed(&group).await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let queue = laravel::container::resolve::<MergeQueue>().await.unwrap();
+
+    *fake.publish_refusal.lock().unwrap() =
+        Some(Refusal::conflict("github.refused", "GitHub refused again."));
+    let refused = start(&host, group.id, None).await.unwrap_err();
+    assert_eq!(refused.code, "github.refused", "{refused:?}");
+    parked(&fake).await;
+    assert_eq!(fake.calls()[..3], PUBLICATION);
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::PublishFailed));
+    assert!(
+        task.attention
+            .unwrap()
+            .message
+            .is_some_and(|message| message.contains("GitHub refused again."))
+    );
+    assert!(queue.published.lock().unwrap().is_empty());
+
+    *fake.publish_refusal.lock().unwrap() = None;
+    *fake.power.lock().unwrap() = "awake";
+    start(&host, group.id, None).await.unwrap();
+    parked(&fake).await;
+    assert!(!fake.calls().contains(&"instance_wake"));
+    assert!(
+        publish::already_published(group.id, &commit(HEAD))
+            .await
+            .unwrap()
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    assert_eq!(*queue.published.lock().unwrap(), [group.id]);
+}
+
+/// `task:start` on a sleeping task flagged `publish_failed` whose wake succeeds but whose publication fails again keeps
+/// the flag with the new error and still parks the idle task instance; the merge queue is not told.
+#[laravel::test(app = app)]
+async fn an_asleep_publish_failed_retry_that_fails_again_still_parks(_app: Application) {
+    let group = task_with_instance().await;
+    publish_failed(&group).await;
+    let fake = fake("asleep").await;
+    let host = fake.host();
+    let queue = laravel::container::resolve::<MergeQueue>().await.unwrap();
+
+    *fake.publish_refusal.lock().unwrap() =
+        Some(Refusal::conflict("github.refused", "GitHub refused again."));
+    let refused = start(&host, group.id, None).await.unwrap_err();
+    assert_eq!(refused.code, "tasks.instance_waking", "{refused:?}");
+    woken(&fake).await;
+    parked(&fake).await;
+    let calls = fake.calls();
+    assert_eq!(
+        calls[..4],
+        [
+            "instance_wake",
+            PUBLICATION[0],
+            PUBLICATION[1],
+            PUBLICATION[2]
+        ],
+        "{calls:?}"
+    );
+    assert!(calls.contains(&"instance_sleep_frozen"), "{calls:?}");
+    let task = tasks::find(group.id).await.unwrap();
+    assert_eq!(attention(&task), Some(AttentionReason::PublishFailed));
+    assert!(
+        task.attention
+            .unwrap()
+            .message
+            .is_some_and(|message| message.contains("GitHub refused again."))
+    );
+    assert!(queue.published.lock().unwrap().is_empty());
 }

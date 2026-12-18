@@ -9,7 +9,10 @@ use chrono::Utc;
 use laravel::Application;
 use serde_json::{Value, json};
 
-use crate::access::{self, AccessRemovalHook, HookFuture, Revocation, Scope};
+use crate::access::{
+    self, AccessRemovalHook, HookFuture, Revocation, RevokeFailure, RevokeFailureCode,
+    RevokeFuture, RevokeTargetKind, Scope,
+};
 use crate::api::tests::{SERVING_NODE, call, record_serving, state};
 use crate::{AppState, db};
 
@@ -791,7 +794,7 @@ impl AccessRemovalHook for Recording {
         state: &'a AppState,
         consumer: &'a str,
         change: Revocation<'a>,
-    ) -> HookFuture<'a> {
+    ) -> RevokeFuture<'a> {
         Box::pin(async move {
             assert!(!crate::locks::in_transaction());
             let Revocation::Grant { serving } = change else {
@@ -812,7 +815,7 @@ impl AccessRemovalHook for Recording {
                 let key = crate::locks::Key::new(crate::locks::ResourceKind::NodeAccess, node);
                 assert!(state.locks.held(&key), "re-grants must wait for the revoke");
             }
-            assert!(!db::access::has_grant(consumer, serving).await?);
+            assert!(!db::access::has_grant(consumer, serving).await.unwrap());
             let mut seen = SEEN.lock().unwrap();
             let seen = seen.as_mut().unwrap();
             seen.revoked.push((consumer.into(), serving.into()));
@@ -828,15 +831,39 @@ impl AccessRemovalHook for FailingRevoke {
         Box::pin(std::future::ready(Ok(())))
     }
 
-    fn revoke<'a>(&'a self, _: &'a AppState, _: &'a str, _: Revocation<'a>) -> HookFuture<'a> {
-        Box::pin(async {
+    fn revoke<'a>(
+        &'a self,
+        _: &'a AppState,
+        node: &'a str,
+        change: Revocation<'a>,
+    ) -> RevokeFuture<'a> {
+        Box::pin(async move {
             if SEEN.lock().unwrap().as_ref().unwrap().fail_revoke {
-                Err(laravel::Error::msg("server unreachable"))
+                let serving = match change {
+                    Revocation::Grant { serving } => serving,
+                    _ => node,
+                };
+                Err(vec![RevokeFailure::new(
+                    RevokeTargetKind::Nats,
+                    serving,
+                    None,
+                    RevokeFailureCode::Unreachable,
+                )])
             } else {
                 Ok(())
             }
         })
     }
+}
+
+/// The one failure [`FailingRevoke`] reports, for a revocation of `serving`'s credentials.
+fn failing_revoke(serving: &str) -> serde_json::Value {
+    json!([RevokeFailure::new(
+        RevokeTargetKind::Nats,
+        serving,
+        None,
+        RevokeFailureCode::Unreachable,
+    )])
 }
 
 fn with_hook(s: &mut AppState) {
@@ -876,7 +903,24 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
     let (status, body) = call(&s, Method::DELETE, uri, None).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(body["error"]["code"], "node_access.revoke_failed");
+    // The grant's two nodes sit next to the hooks' failures; neither replaces the other.
+    assert_eq!(
+        body["error"]["details"],
+        json!({
+            "consumer_node": {"name": "nick"},
+            "serving_node": {"name": "sabre"},
+            "failures": failing_revoke("sabre"),
+        })
+    );
     assert!(!db::access::has_grant("nick", "sabre").await.unwrap());
+
+    // A repeat that fails again for the already absent grant still names the failed target.
+    let (status, body) = call(&s, Method::DELETE, uri, None).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        body["error"]["details"]["failures"],
+        failing_revoke("sabre")
+    );
 
     // Running it again revokes again, though the grant is absent; `removed` does not run for an absent grant.
     SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = false;
@@ -907,9 +951,20 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
         ),
     ] {
         SEEN.lock().unwrap().as_mut().unwrap().fail_revoke = true;
+        // Re-enrolling sabre revokes sabre's identity; the rest revoke nick's.
+        let revoked = if method == Method::POST {
+            "sabre"
+        } else {
+            "nick"
+        };
         let (status, body) = call(&s, method, uri, Some(request)).await;
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
         assert_eq!(body["error"]["code"], "node_access.revoke_failed");
+        assert_eq!(
+            body["error"]["details"],
+            json!({"failures": failing_revoke(revoked)}),
+            "{body}"
+        );
         assert!(db::get_node("new-nick").await.unwrap().is_none());
         assert_eq!(
             db::get_node("nick")
@@ -943,7 +998,7 @@ async fn a_removal_runs_its_hooks_in_the_transaction_and_revokes_after(app: Appl
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     let seen = SEEN.lock().unwrap().take().unwrap();
     assert_eq!(seen.removed, vec![pair.clone(), pair.clone()]);
-    assert_eq!(seen.revoked, vec![pair.clone(), pair]);
+    assert_eq!(seen.revoked, vec![pair.clone(), pair.clone(), pair]);
     assert_eq!(
         seen.revoked_identities,
         ["nick", "nick", "sabre", "nick", "nick"]
@@ -1374,6 +1429,10 @@ async fn rotating_a_wireguard_key_revokes_the_node_identity(app: Application) {
     let (status, refused) = call(&s, Method::PATCH, "/api/v1/nodes/nick", Some(body.clone())).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{refused}");
     assert_eq!(refused["error"]["code"], "node_access.revoke_failed");
+    assert_eq!(
+        refused["error"]["details"],
+        json!({"failures": failing_revoke("nick")})
+    );
     assert_ne!(
         db::get_node("nick")
             .await

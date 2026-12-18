@@ -103,12 +103,11 @@ async fn update(
             after.insert(key.clone(), Value::String(value.clone()));
             environment::validate(&after).map_err(|e| invalid(&e))?;
             idb::put_environment(i.id, &key, &after[&key]).await?;
-            let op = operations::record(
-                &i.node,
-                production::ENV_SYNC,
-                serde_json::json!({"instance_id": i.id}),
-            )
-            .await?;
+            let mut env_input = serde_json::json!({"instance_id": i.id});
+            if let Some(worker) = &i.worker_node {
+                env_input["worker_node"] = serde_json::json!(worker);
+            }
+            let op = operations::record(&i.node, production::ENV_SYNC, env_input).await?;
             Ok((i.id, op))
         })
         .await?;
@@ -160,12 +159,11 @@ async fn sync(
         let (instance_id, op) = crate::api::transaction(async || {
             let i = find(&id).await?;
             production_ready(&i).await?;
-            let op = operations::record(
-                &i.node,
-                production::ENV_SYNC,
-                serde_json::json!({"instance_id": i.id}),
-            )
-            .await?;
+            let mut env_input = serde_json::json!({"instance_id": i.id});
+            if let Some(worker) = &i.worker_node {
+                env_input["worker_node"] = serde_json::json!(worker);
+            }
+            let op = operations::record(&i.node, production::ENV_SYNC, env_input).await?;
             Ok((i.id, op))
         })
         .await?;

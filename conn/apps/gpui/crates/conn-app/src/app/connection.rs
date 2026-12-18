@@ -1,10 +1,27 @@
 //! Connecting to a server: direct servers, Orbit targets and the environment reset between them.
 
-use conn_client::{ClientEvent, Connection, ConnectionStatus, ServerConfig};
+use conn_client::{ClientEvent, Connection, ConnectionStatus, ServerConfig, StartOptions};
 use conn_state::ShellState;
 use gpui_kit::Context;
 
 use super::{ConnApp, default_device_name};
+
+/// Whether a [`ConnectionStatus::Failed`] status represents an authentication/authorization
+/// refusal from `conn-server` (or a rejected pairing token exchange).
+///
+/// Checks [`Connection::auth_rejected`] and [`conn_client::AUTH_REJECTED_MESSAGE`] first so
+/// structured 401/403 handshake rejections from `conn-client` are always recognized, while
+/// preserving matching for legacy/HTTP error messages (`401`, `auth`, `unauthorized`).
+pub(super) fn is_auth_failure(connection: Option<&Connection>, message: &str) -> bool {
+    if connection.is_some_and(Connection::auth_rejected) {
+        return true;
+    }
+    if message == conn_client::AUTH_REJECTED_MESSAGE {
+        return true;
+    }
+    let lower = message.to_ascii_lowercase();
+    message.contains("401") || lower.contains("auth") || lower.contains("unauthorized")
+}
 
 impl ConnApp {
     /// Display name advertised to `conn-server` on the `panels.requests` stream.
@@ -18,11 +35,23 @@ impl ConnApp {
 
     /// Opens a connection with every app-wide stream: the shell, the server config (the provider
     /// catalog) and panel requests. The launch and a server switch both connect through here.
+    ///
+    /// Orbit sessions pass `stop_on_auth_rejection = true` so a 401/403 handshake ends with
+    /// [`ConnectionStatus::Failed`] instead of retrying a revoked bearer forever, allowing the app
+    /// to evict the stale bearer and re-pair through Orbit Gateway.
     pub(super) fn start_connection(
         config: ServerConfig,
         device_name: String,
+        stop_on_auth_rejection: bool,
     ) -> (Connection, tokio::sync::mpsc::Receiver<ClientEvent>) {
-        let (connection, events) = Connection::start(config, crate::live::RT.handle());
+        let (connection, events) = Connection::start_with_options(
+            config,
+            crate::live::RT.handle(),
+            StartOptions {
+                stop_on_auth_rejection,
+                ..StartOptions::default()
+            },
+        );
         connection.subscribe_shell_with_idle_subagents();
         connection.subscribe_server_config();
         connection.set_hosts_agent_tabs(crate::runtime_warmup::hosts_agent_tabs());
@@ -60,6 +89,7 @@ impl ConnApp {
         config: ServerConfig,
         orbit_server_id: Option<String>,
         label: Option<String>,
+        allow_auth_repair: bool,
         cx: &mut Context<'_, Self>,
     ) {
         // This connection replaces any target read still out: stop it.
@@ -74,6 +104,7 @@ impl ConnApp {
         self.watch_primary_status(&ConnectionStatus::Connecting, cx);
         self.orbit.active_server_id = orbit_server_id.clone();
         self.orbit.connecting_server_id = orbit_server_id.clone();
+        self.orbit.primary_can_repair_auth = allow_auth_repair && orbit_server_id.is_some();
         self.orbit.notice = None;
         // Switching away from an already-connected server forgets any launch-time restore target
         // from the previous server; initial auto-connect from the demo fixture keeps it intact.
@@ -83,7 +114,8 @@ impl ConnApp {
         }
         self.reset_environment_state();
 
-        let (connection, events) = Self::start_connection(config, self.device_name());
+        let (connection, events) =
+            Self::start_connection(config, self.device_name(), orbit_server_id.is_some());
         Self::pump_events(generation, orbit_server_id, events, cx);
 
         self.connection = Some(connection.clone());
@@ -165,13 +197,24 @@ impl ConnApp {
             },
             None,
             label,
+            false,
             cx,
         );
     }
 
+    /// Whether an automatic Orbit held-session re-pair may run for `server_id`.
+    pub(super) fn can_repair_orbit_target(&self, server_id: &str) -> bool {
+        #[cfg(test)]
+        if crate::orbit_sync::held_session_gateway::has_script(server_id) {
+            return true;
+        }
+        let _ = server_id;
+        crate::orbit_sync::orbit_sync_enabled_by_env()
+    }
+
     /// Connects to an Orbit Node or running Orbit Instance once the Hub confirms its held session
-    /// (`conn_orbit::OrbitFleetClient::held_session`). A saved bearer never opens the connection:
-    /// a target the fleet no longer lists, or one the Hub refuses, stays closed.
+    /// ([`crate::orbit_sync::orbit_confirmed_connect`]). A saved bearer never opens the
+    /// connection: a target the fleet no longer lists, or one the Hub refuses, stays closed.
     pub(crate) fn connect_orbit_target(&mut self, server_id: String, cx: &mut Context<'_, Self>) {
         let Some(target) = self.orbit.fleet.find_by_server_id(&server_id).cloned() else {
             self.orbit.notice = Some(format!("Orbit target {server_id} was not found."));
@@ -179,12 +222,23 @@ impl ConnApp {
             return;
         };
 
+        self.fetch_and_connect_orbit_target(server_id, target.display_title(), cx);
+    }
+
+    /// Fetches a held session for `server_id` from Orbit Gateway and connects as the primary
+    /// server once the Hub confirms it. Does not require `self.orbit.fleet` to be populated yet
+    /// (e.g. cold-launch auth rejection recovery before the initial fleet fetch finishes).
+    pub(super) fn fetch_and_connect_orbit_target(
+        &mut self,
+        server_id: String,
+        target_title: String,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.orbit.connecting_server_id = Some(server_id.clone());
-        self.orbit.notice = Some(format!("Connecting to {}…", target.display_title()));
+        self.orbit.notice = Some(format!("Connecting to {target_title}…"));
         self.refresh_settings_orbit_info(cx);
         cx.notify();
 
-        let target_title = target.display_title();
         // The read can take up to 60 s. A later choice of primary, another target read or any
         // connection, replaces it; its answer then changes nothing. Each also stops it, so no
         // replaced read keeps polling the Gateway.
@@ -217,21 +271,27 @@ impl ConnApp {
                         target_title.clone(),
                         bearer,
                     );
-                    if app
-                        .orbit
-                        .fleet
-                        .find_by_server_id(&server_id)
-                        .is_some_and(conn_desktop::orbit::OrbitServerTarget::is_instance)
-                    {
-                        app.orbit
-                            .sessions
-                            .instance_server_ids
-                            .insert(server_id.clone());
-                    } else {
-                        app.orbit.sessions.instance_server_ids.remove(&server_id);
+                    if let Some(target) = app.orbit.fleet.find_by_server_id(&server_id) {
+                        if target.is_instance() {
+                            app.orbit
+                                .sessions
+                                .instance_server_ids
+                                .insert(server_id.clone());
+                        } else {
+                            app.orbit.sessions.instance_server_ids.remove(&server_id);
+                        }
                     }
                     app.orbit.persist_sessions();
-                    app.connect_to_server_config(config, Some(server_id), Some(target_title), cx);
+                    // A freshly-paired bearer must reach Connected before another automatic
+                    // auth-rejection re-pair is allowed, preventing hot-loops against a server
+                    // rejecting even the Gateway's current held session.
+                    app.connect_to_server_config(
+                        config,
+                        Some(server_id),
+                        Some(target_title),
+                        false,
+                        cx,
+                    );
                 }
                 Err(err) => {
                     app.orbit.target_read = None;

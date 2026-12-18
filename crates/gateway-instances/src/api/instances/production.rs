@@ -273,6 +273,7 @@ async fn update(
             if let Some(worker) = normalized.as_deref() {
                 crate::api::require_access(&state, &caller, &Scope::Nodes(&[worker])).await?;
                 validate_production_node("worker_node", worker).await?;
+                crate::api::refuse_app_prod_relocation(worker).await?;
             }
             idb::set_worker_node(i.id, normalized.as_deref(), Utc::now()).await?;
         }
@@ -399,8 +400,10 @@ async fn clone(
             ));
         }
         let n = validate_production_node("node", &node).await?;
+        crate::api::refuse_app_prod_relocation(&n.name).await?;
         if let Some(worker) = worker_node.as_deref() {
             validate_production_node("worker_node", worker).await?;
+            crate::api::refuse_app_prod_relocation(worker).await?;
         }
         if idb::production_on(p.id, &n.name).await?.is_some() {
             return Err(ApiError::conflict(
@@ -474,7 +477,15 @@ async fn clone(
             return Err(crate::api::routes::domain_conflict(&domain));
         }
         // The candidate holds until the clone ends: its lock map hold and idb::clone_candidate match this id.
-        let input = json!({"instance_id": i.id, "candidate_instance_id": c.id, "name": i.name});
+        let mut input = json!({
+            "instance_id": i.id,
+            "candidate_instance_id": c.id,
+            "candidate_node": c.node,
+            "name": i.name,
+        });
+        if let Some(worker) = &i.worker_node {
+            input["worker_node"] = json!(worker);
+        }
         let op = operations::record(&i.node, ops::CLONE, input).await?;
         Ok((i, op))
     })
@@ -516,7 +527,11 @@ async fn rollback(state: Inject<AppState>, Path(id): Path<String>) -> ApiResult<
                 format!("instance {} has no retained release", i.id),
             ));
         }
-        let op = operations::record(&i.node, ops::ROLLBACK, json!({"instance_id": i.id})).await?;
+        let mut rollback_input = json!({"instance_id": i.id});
+        if let Some(worker) = &i.worker_node {
+            rollback_input["worker_node"] = json!(worker);
+        }
+        let op = operations::record(&i.node, ops::ROLLBACK, rollback_input).await?;
         let now = op.created_at;
         if let Some(mut queued) = queued {
             queued.status = db::Status::Cancelled;

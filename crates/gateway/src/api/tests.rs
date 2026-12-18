@@ -755,7 +755,7 @@ async fn node_remove_refuses_while_the_node_owns_records(app: Application) {
           VALUES (1, 'p', 'p', 'PPP', 'laravel', 'public', 't', 't')",
     )
     .await;
-    let guards: [(&str, &'static str, &'static str); 7] = [
+    let guards: [(&str, &'static str, &'static str); 8] = [
         (
             "node.has_instances",
             "INSERT INTO instances (project_id, node, name, status, created_at, updated_at)
@@ -776,6 +776,11 @@ async fn node_remove_refuses_while_the_node_owns_records(app: Application) {
         (
             "node.vpn_removal_forbidden",
             "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'vpn', 'active', '2026-12-07 00:00:00+00:00')",
+            "DELETE FROM node_roles",
+        ),
+        (
+            "node.vpn_removal_forbidden",
+            "INSERT INTO node_roles (node, role, status, created_at) VALUES ('n', 'dns', 'active', '2026-12-07 00:00:00+00:00')",
             "DELETE FROM node_roles",
         ),
         (
@@ -2055,6 +2060,119 @@ async fn node_add_refuses_singleton_role_held_by_another_node(app: Application) 
     }
 }
 
+/// The `dns` adoption migration puts the singleton `dns` role on the one active `vpn` owner and does nothing on any
+/// other fleet: none or several active `vpn` owners, or a `dns` row already anywhere.
+#[laravel::test(app = crate::app::testing)]
+async fn dns_singleton_role_adopts_only_the_sole_active_vpn_owner(app: Application) {
+    let _state = state(&app).await;
+    async fn adopt() {
+        db::transaction(async |tx| orbit_gateway_core::app::dns_role_migration::migrate(tx).await)
+            .await
+            .unwrap();
+    }
+    async fn dns_rows() -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        for node in ["hub", "other"] {
+            if let Some(role) = db::get_role(node, "dns").await.unwrap() {
+                rows.push((node.to_owned(), role.status));
+            }
+        }
+        rows
+    }
+    let now = Utc::now();
+    for (name, host) in [("hub", "10.0.0.40"), ("other", "10.0.0.41")] {
+        db::insert_node(name, host, &[], now).await.unwrap();
+    }
+
+    // No `vpn` owner, or only a pending one: nothing to adopt.
+    adopt().await;
+    assert!(dns_rows().await.is_empty());
+    db::set_role("hub", "vpn", "pending", now).await.unwrap();
+    adopt().await;
+    assert!(dns_rows().await.is_empty());
+
+    // Two active `vpn` rows: ambiguous, so nothing changes.
+    db::set_role("hub", "vpn", "active", now).await.unwrap();
+    db::set_role("other", "vpn", "active", now).await.unwrap();
+    adopt().await;
+    assert!(dns_rows().await.is_empty());
+    db::delete_role("other", "vpn").await.unwrap();
+
+    // A `dns` row in any status elsewhere keeps the fleet as it is.
+    db::set_role("other", "dns", "failed", now).await.unwrap();
+    adopt().await;
+    assert_eq!(
+        dns_rows().await,
+        [("other".to_owned(), "failed".to_owned())]
+    );
+    db::delete_role("other", "dns").await.unwrap();
+
+    // Exactly one active `vpn` owner and no `dns`: it adopts `dns` as active, once.
+    adopt().await;
+    assert_eq!(dns_rows().await, [("hub".to_owned(), "active".to_owned())]);
+    adopt().await;
+    assert_eq!(dns_rows().await, [("hub".to_owned(), "active".to_owned())]);
+    assert_eq!(db::list_roles("hub").await.unwrap().len(), 2);
+}
+
+/// A `node:add` that asks for `dns` records `vpn` next to it (and `vpn` brings `dns`, see `co_locate_dns`).
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_co_locates_the_dns_singleton_role_with_vpn(app: Application) {
+    let state = state(&app).await;
+    let (status, res) = call(
+        &state,
+        Method::POST,
+        "/api/v1/nodes",
+        Some(json!({
+            "name": "hub",
+            "host": "10.0.0.50",
+            "wireguard_ip": "10.44.0.50",
+            "ssh_host_fingerprint": FP,
+            "roles": ["dns"],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+    assert_eq!(res["data"]["input"]["roles"], json!(["dns", "vpn"]));
+    let mut roles: Vec<String> = db::list_roles("hub")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.role)
+        .collect();
+    roles.sort();
+    assert_eq!(roles, ["dns", "vpn"]);
+}
+
+/// The role `node:add` adds next to `dns` or `vpn` is checked for conflicts like a requested one: `database` cannot
+/// share a node with `vpn`, so asking for `database` and `dns` is refused and records nothing.
+#[laravel::test(app = crate::app::testing)]
+async fn node_add_refuses_a_role_conflicting_with_the_co_located_vpn(app: Application) {
+    let state = state(&app).await;
+    for roles in [json!(["database", "dns"]), json!(["database", "vpn"])] {
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            "/api/v1/nodes",
+            Some(json!({
+                "name": "hub",
+                "host": "10.0.0.51",
+                "wireguard_ip": "10.44.0.51",
+                "ssh_host_fingerprint": FP,
+                "roles": roles,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{roles}: {res}");
+        assert_eq!(res["error"]["code"], "node.role_conflict", "{roles}");
+        assert_eq!(
+            res["error"]["message"], "Role [database] conflicts with requested role [vpn].",
+            "{roles}"
+        );
+        assert!(db::get_node("hub").await.unwrap().is_none(), "{roles}");
+    }
+}
+
 #[laravel::test(app = crate::app::testing)]
 async fn role_add_and_remove_refuse_immutable_roles_after_enrollment(app: Application) {
     let state = state(&app).await;
@@ -2098,7 +2216,8 @@ async fn role_add_and_remove_refuse_immutable_roles_after_enrollment(app: Applic
         );
         db::delete_role("n1", role).await.unwrap();
 
-        // Enrollment (node:add) still allows the role when no other node holds it.
+        // Enrollment (node:add) still allows the role when no other node holds it. `dns` came with `vpn` on
+        // `enrolled-0`, so enrolling it again elsewhere names that node.
         let (status, res) = call(
             &state,
             Method::POST,
@@ -2112,7 +2231,15 @@ async fn role_add_and_remove_refuse_immutable_roles_after_enrollment(app: Applic
             })),
         )
         .await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{role}: {res}");
+        if role == "dns" {
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{role}: {res}");
+            assert_eq!(
+                res["error"]["message"],
+                "Role [dns] is already assigned to node [enrolled-0]."
+            );
+        } else {
+            assert_eq!(status, StatusCode::ACCEPTED, "{role}: {res}");
+        }
     }
 
     let (status, res) = call(
@@ -3038,9 +3165,14 @@ fn failed_never_checked_in_vpn_node_can_be_reenrolled() {
         assert_eq!(done1["status"], "failed", "{done1}");
         let failed_node = db::get_node("hub").await.unwrap().unwrap();
         assert!(!failed_node.has_checked_in());
-        assert_eq!(failed_node.roles.len(), 1);
-        assert_eq!(failed_node.roles[0].role, "vpn");
-        assert_eq!(failed_node.roles[0].status, "failed");
+        // `dns` is enrolled next to `vpn` and fails with it.
+        let mut roles: Vec<_> = failed_node
+            .roles
+            .iter()
+            .map(|r| (r.role.as_str(), r.status.as_str()))
+            .collect();
+        roles.sort_unstable();
+        assert_eq!(roles, [("dns", "failed"), ("vpn", "failed")]);
     }));
 
     // 2. Re-enrolling the never-checked-in vpn node succeeds and updates its host.

@@ -15,14 +15,18 @@ use serde_json::json;
 use super::{
     ApiError, ApiResult, accepted,
     nodes::{
-        check_managed_node_eligible, check_role, claim_node_operation,
+        check_managed_node_eligible, check_role, ensure_no_node_claim,
         ensure_no_running_node_operation,
     },
     optional_json,
 };
 use crate::{
     AppState, db,
-    operations::{self, converge::Target, kind},
+    operations::{
+        self,
+        converge::{DeferredAgentPin, Target},
+        kind,
+    },
 };
 
 pub use orbit_gateway_core::operations::kinds::CONVERGE_MANY as MANY;
@@ -110,19 +114,19 @@ async fn admit(
     Ok(target)
 }
 
-/// A recorded converge and its exclusive claim. Start it only after admission commits.
+/// A recorded converge and its exclusive Hub FIFO ownership. Start it only after admission commits.
 #[derive(Debug)]
 pub(crate) struct Admitted {
     pub operation: db::Operation,
     targets: Vec<Target>,
     full: bool,
-    claim: crate::locks::Claim,
+    deferred_agent_pin: Option<DeferredAgentPin>,
 }
 
 impl Admitted {
     pub fn start(self, state: &AppState) {
-        operations::run_held(state, self.operation, self.claim, move |s| {
-            operations::converge::run(s, self.targets, self.full)
+        operations::run(state, self.operation, move |s| {
+            operations::converge::run_with_pin(s, self.targets, self.full, self.deferred_agent_pin)
         });
     }
 }
@@ -140,8 +144,51 @@ pub(crate) async fn admit_many(
         names,
         None,
         full,
+        None,
     )
     .await
+}
+
+/// Shares batch admission with fleet release automation. When all target nodes are immediately
+/// free (`Status::Running`), applies `repin` pins inside the caller's admission transaction; when
+/// earlier shared work holds any target node (`Status::Queued`), defers the pins until exclusive
+/// Hub FIFO ownership of every target node is acquired.
+pub(crate) async fn admit_many_with_pin(
+    state: &AppState,
+    names: &[String],
+    full: bool,
+    repin: &[db::tools::Tool],
+    agent_pin: Option<DeferredAgentPin>,
+) -> ApiResult<Admitted> {
+    let mut input = json!({"nodes": names, "full": full});
+    let mut admitted = admit_operation(state, MANY, input.clone(), names, None, full, None).await?;
+    if let Some(pin) = agent_pin {
+        if admitted.operation.status == db::Status::Running {
+            let now = chrono::Utc::now();
+            for tool in repin {
+                db::tools::set_intent(
+                    tool.id,
+                    Some(&pin.sha),
+                    tool.apt_repository_id,
+                    Some(&pin.release),
+                    &tool.status,
+                    now,
+                )
+                .await?;
+            }
+        } else {
+            // Persist the deferred pin in `operations.params` so a restart while queued preserves it.
+            input["deferred_agent_pin"] = json!(pin);
+            db::sql("UPDATE operations SET params = ?2 WHERE id = ?1")?
+                .bind(admitted.operation.id.to_string())
+                .bind(input.to_string())
+                .update()
+                .await?;
+            admitted.operation.input = input;
+            admitted.deferred_agent_pin = Some(pin);
+        }
+    }
+    Ok(admitted)
 }
 
 /// Shares single-node (optionally role-scoped) admission with automation. The caller owns the
@@ -160,6 +207,7 @@ pub(crate) async fn admit_node(
         &names,
         roles,
         full,
+        None,
     )
     .await
 }
@@ -171,8 +219,9 @@ async fn admit_operation(
     names: &[String],
     scope: Option<&[String]>,
     full: bool,
+    deferred_agent_pin: Option<DeferredAgentPin>,
 ) -> ApiResult<Admitted> {
-    let claim = claim_node_operation(state, names)?;
+    ensure_no_node_claim(state, names)?;
     let mut targets = Vec::with_capacity(names.len());
     let mut batch_singletons = HashMap::new();
     for name in names {
@@ -188,7 +237,7 @@ async fn admit_operation(
         operation,
         targets,
         full,
-        claim,
+        deferred_agent_pin,
     })
 }
 
@@ -217,6 +266,7 @@ async fn node_converge(
             std::slice::from_ref(&node),
             b.roles.as_deref(),
             b.full,
+            None,
         )
         .await
     })
@@ -271,6 +321,20 @@ mod tests {
     use crate::db;
 
     /// A node with `roles` at the given statuses.
+    /// A second node's `nats` row, even a `failed` one, is refused by the database itself.
+    async fn nats_fixture_is_refused() {
+        node("nats-held", &[("nats", "failed")]).await;
+        db::insert_node("nats-other", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        assert!(
+            db::set_role("nats-other", "nats", "failed", Utc::now())
+                .await
+                .is_err()
+        );
+        db::delete_role("nats-held", "nats").await.unwrap();
+    }
+
     async fn node(name: &str, roles: &[(&str, &str)]) {
         db::insert_node(name, "h", &[], Utc::now()).await.unwrap();
         for (role, status) in roles {
@@ -677,6 +741,186 @@ mod tests {
         })
     }
 
+    const DNS_COMMIT: &str = "4444444444444444444444444444444444444444";
+    const DNS_BINARY: &[u8] = b"orbit-dns-binary";
+
+    /// The fake GitHub's listener, bound before the Gateway state so its URL can be the state's `github_api`.
+    static FAKE_GITHUB: std::sync::Mutex<Option<std::net::TcpListener>> =
+        std::sync::Mutex::new(None);
+
+    /// A Gateway with a release origin, a release service and a fake GitHub that publishes one green `orbit-dns`
+    /// build, and an agent that answers every order.
+    fn with_dns_release() -> Application {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        *FAKE_GITHUB.lock().unwrap() = Some(listener);
+        let database = tempfile::tempdir().unwrap().keep().join("orbit.db");
+        let database = database.to_string_lossy().into_owned();
+        crate::app::testing_builder(move |state| {
+            state.github_api = api.as_str().into();
+            let agent = crate::bus::fake::Agent::new(|_, _| Ok(json!({"roles": {}})));
+            state.bus = std::sync::Arc::new(
+                crate::bus::Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent),
+            );
+        })
+        .with_config(|config, _| {
+            config.set(
+                orbit_gateway_core::release_assets::AssetOrigin::parse("https://gateway.orbit")
+                    .unwrap(),
+            );
+        })
+        .with_services(move |services| {
+            let database = database.clone();
+            services.singleton(move |_| {
+                let database = database.clone();
+                async move {
+                    Ok(crate::gateway_release::Service {
+                        settings: crate::gateway_release::Settings::from_config(
+                            &database,
+                            "127.0.0.1:8080",
+                            3,
+                        )
+                        .expect("valid test release settings"),
+                        source: crate::github::release::Settings::new(
+                            crate::github::release::DEFAULT_REPOSITORY,
+                            crate::github::release::DEFAULT_CHECK.into(),
+                        )
+                        .expect("valid test release source"),
+                        wake: Default::default(),
+                    })
+                }
+            });
+        })
+        .create()
+    }
+
+    /// Serves the fake GitHub bound by [`with_dns_release`].
+    async fn serve_dns_release() -> String {
+        use axum::{Json, Router, routing::get, routing::post};
+        use sha2::{Digest as _, Sha256};
+
+        orbit_gateway_test_support::github::store_app(orbit_gateway_test_support::github::TEST_KEY)
+            .await;
+        let asset = format!("orbit-dns-{DNS_COMMIT}-linux-x86_64");
+        let line = format!("{:x}  {asset}\n", Sha256::digest(DNS_BINARY));
+        let repo = "/repos/hardimpactdev/orbit";
+        let routes = Router::new()
+            .route(
+                &format!("{repo}/installation"),
+                get(async || Json(json!({"id": 5}))),
+            )
+            .route(
+                "/app/installations/5/access_tokens",
+                post(async |Json(body): Json<Value>| {
+                    Json(json!({
+                        "token": "fixture",
+                        "permissions": body["permissions"],
+                        "expires_at": (Utc::now() + chrono::TimeDelta::minutes(55)).to_rfc3339()
+                    }))
+                }),
+            )
+            .route(
+                &format!("{repo}/commits"),
+                get(async || Json(json!([{"sha": DNS_COMMIT, "parents": []}]))),
+            )
+            .route(
+                &format!("{repo}/commits/{DNS_COMMIT}/check-runs"),
+                get(async || {
+                    Json(json!({"total_count": 1, "check_runs": [{
+                        "name": crate::github::release::DEFAULT_CHECK,
+                        "app": {"slug": "github-actions"},
+                        "head_sha": DNS_COMMIT,
+                        "status": "completed",
+                        "conclusion": "success"
+                    }]}))
+                }),
+            )
+            .route(
+                &format!("{repo}/releases/tags/builds-main"),
+                get(async || Json(json!({"id": 1}))),
+            )
+            .route(
+                &format!("{repo}/releases/1/assets"),
+                get(move || {
+                    let asset = asset.clone();
+                    async move {
+                        Json(json!([
+                            {"id": 1, "name": asset, "size": DNS_BINARY.len(), "state": "uploaded"},
+                            {"id": 2, "name": format!("{asset}.sha256"), "size": 140, "state": "uploaded"},
+                        ]))
+                    }
+                }),
+            )
+            .route(
+                &format!("{repo}/releases/assets/2"),
+                get(move || {
+                    let line = line.clone();
+                    async move { line }
+                }),
+            );
+        let listener = FAKE_GITHUB.lock().unwrap().take().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        format!("{:x}", Sha256::digest(DNS_BINARY))
+    }
+
+    /// The VPN hub the migration adopted holds an active `dns` row but only a `vpn` mark. An agent from before `dns`
+    /// (no `known_roles`) keeps converging without it; an agent that says it knows `dns` gets the role with its
+    /// verified, node-bound `orbit-dns` pin.
+    #[laravel::test(app = with_dns_release)]
+    async fn the_adopted_hub_gets_dns_and_its_pin_once_its_agent_knows_the_role(app: Application) {
+        use orbit_proto::{action, state::KnownRoles};
+
+        let state = state(&app).await;
+        let digest = serve_dns_release().await;
+        let agent = state.bus.agent().unwrap();
+        node("hub", &[("vpn", "active"), ("dns", "active")]).await;
+        db::record_seal_key("hub", &agent.seal_key("hub"))
+            .await
+            .unwrap();
+        crate::presence::test_heartbeat("hub", Utc::now())
+            .await
+            .unwrap();
+        let converge = async || {
+            report(&state, "hub", &[("vpn", false)]).await;
+            let (status, body) = post(&state, "/api/v1/nodes/hub/converge", None).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+            let done = finished(&state, body["data"]["id"].as_str().unwrap()).await;
+            assert_eq!(done["status"], "succeeded", "{done}");
+            agent
+                .runs()
+                .into_iter()
+                .rfind(|run| run.kind == action::NODE_CONVERGE)
+                .expect("a node.converge order")
+                .params
+        };
+
+        // An agent from before `dns` announces nothing: `vpn` converges, `dns` stays back, and no pin is minted.
+        let old = converge().await;
+        assert_eq!(old["roles"], json!(["vpn"]), "{old}");
+        assert!(old.get("dns").is_none(), "{old}");
+
+        // An agent built with `dns` in its roles says so in every report.
+        state.node_states.record_known_roles(
+            "hub",
+            KnownRoles {
+                known_roles: Some(orbit_proto::ROLES.iter().map(|&r| r.to_owned()).collect()),
+            },
+        );
+        let new = converge().await;
+        assert_eq!(new["roles"], json!(["vpn", "dns"]), "{new}");
+        assert_eq!(new["dns"]["commit"], DNS_COMMIT, "{new}");
+        assert_eq!(new["dns"]["sha256"], digest, "{new}");
+        let url = new["dns"]["url"].as_str().unwrap();
+        assert!(
+            url.starts_with(&format!(
+                "https://gateway.orbit/api/v1/gateway/agent-assets/{DNS_COMMIT}/download?binary=orbit-dns&node=hub&"
+            )),
+            "{url}"
+        );
+    }
+
     #[laravel::test(app = with_converge_agent)]
     async fn changed_ports_send_node_configuration_without_reapplying_roles(app: Application) {
         use orbit_proto::action;
@@ -1019,12 +1263,18 @@ mod tests {
     }
 
     /// Round-4 Finding 1b: node and fleet converge refuse to activate or converge a singleton role
-    /// (`vpn`, `gateway`, `websocket`, `nats`) while another node holds it (`db::other_role_holder`), with
+    /// (`vpn`, `dns`, `gateway`, `websocket`, `nats`) while another node holds it (`db::other_role_holder`), with
     /// Orbit's `node.role_conflict` code — both at admission and during execution/resume.
     #[laravel::test(app = crate::app::testing)]
     async fn converge_refuses_singleton_role_held_by_another_node(app: Application) {
         let state = state(&app).await;
-        for singleton in orbit_proto::SINGLETON_ROLES.iter().copied() {
+        // SQLite keeps one `nats` row at most (`node_roles_single_nats`), so two nodes cannot hold it at all.
+        nats_fixture_is_refused().await;
+        for singleton in orbit_proto::SINGLETON_ROLES
+            .iter()
+            .copied()
+            .filter(|role| *role != "nats")
+        {
             let first = format!("{singleton}-1");
             let second = format!("{singleton}-2");
             // `first` failed without checking in; `second` holds the active singleton.
@@ -1145,7 +1395,8 @@ mod tests {
         let state = state(&app).await;
         // Neither node checked in, so neither blocks the other via `other_role_holder`, yet
         // converging both in one batch must refuse with `node.role_conflict`.
-        for singleton in ["vpn", "nats"] {
+        nats_fixture_is_refused().await;
+        for singleton in ["vpn"] {
             let (a, b) = (format!("{singleton}-a"), format!("{singleton}-b"));
             node(&a, &[(singleton, "failed")]).await;
             node(&b, &[(singleton, "failed")]).await;
