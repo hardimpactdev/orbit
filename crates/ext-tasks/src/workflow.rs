@@ -116,6 +116,9 @@ pub(crate) struct Agent {
     created_at: String,
     usage: Option<Usage>,
     line_diff: Option<LineDiff>,
+    /// The attention or failure reason the agent holds, with its safe plain-language message.
+    attention_reason: Option<String>,
+    attention_message: Option<String>,
 }
 
 impl Agent {
@@ -139,6 +142,8 @@ impl Agent {
             created_at: row.try_get(10).map_err(db)?,
             usage: store::metric(row, 11)?,
             line_diff: store::metric(row, 12)?,
+            attention_reason: row.try_get(14).map_err(db)?,
+            attention_message: row.try_get(15).map_err(db)?,
         })
     }
 
@@ -166,6 +171,8 @@ impl Agent {
             "usage": self.usage,
             "line_diff": self.line_diff,
             "conn": conn,
+            "attention_reason": self.attention_reason,
+            "attention_message": self.attention_message,
             "created_at": self.created_at,
         })
     }
@@ -671,7 +678,7 @@ impl ActiveAgent {
             | Event::Approval {
                 request_id,
                 run_id: observed,
-            } if !*terminal && observed.as_ref().is_none_or(|id| id == run_id) => {
+            } if !*terminal && matches_run(observed.as_deref(), run_id) => {
                 if requests.iter().any(|request| request.id == *request_id) {
                     return Transition::Ignore;
                 }
@@ -1778,12 +1785,12 @@ fn dispatch_inner<'a>(
                             crate::retries::done(task, crate::retries::RetryKind::TurnDispatch)
                                 .await?;
                         }
-                        store::state(agent_id, AgentState::Failed).await?;
-                        tasks_store::flag(
+                        flag_agent(
                             task,
+                            agent_id,
+                            AgentState::Failed,
                             AttentionReason::TurnFailed,
-                            Some(message),
-                            Utc::now(),
+                            message,
                         )
                         .await?;
                         changed(task).await
@@ -1881,7 +1888,7 @@ fn dispatch_inner<'a>(
                                 crate::roles::TurnState::Accepted,
                             )
                             .await?;
-                            tasks_store::clear(task, Utc::now()).await?;
+                            recompute_attention(task).await?;
                             crate::retries::done(task, crate::retries::RetryKind::TurnDispatch)
                                 .await?;
                             store::save(task, &workflow).await?;
@@ -2019,6 +2026,12 @@ async fn buffer_pending_observation(task: i64, observation: &Observation) -> Hos
     {
         return Ok(false);
     }
+    // A request without a run can never match the run this turn is accepted with.
+    if let Event::Input { run_id, .. } | Event::Approval { run_id, .. } = &observation.event
+        && !has_run(run_id.as_deref())
+    {
+        return Ok(false);
+    }
     let Turn::Pending { buffered, .. } = &mut active.turn else {
         return Ok(false);
     };
@@ -2107,10 +2120,10 @@ async fn observe_with(
             // `TurnFinished` (`Transition::Ended`) means Conn is about to send `WorkSettled`: never
             // trigger a spurious attention park (and extra `Pull::Checkpoint`) between them.
             let park_attention = !matches!(turn.transition, Transition::Ended);
-            tasks::transaction(async {
+            Box::pin(tasks::transaction(async {
                 advance(task, observation, turn).await?;
                 changed(task).await
-            })
+            }))
             .await?;
             (true, park_attention)
         } else {
@@ -2259,18 +2272,18 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
         Transition::Ignore => return Ok(()),
         Transition::Attention(reason) => attention(task, active.id, reason).await?,
         Transition::Resume => {
-            tasks_store::clear(task, Utc::now()).await?;
             store::state(active.id, AgentState::Working).await?;
+            recompute_attention(task).await?;
         }
         // Saved below: a later settle decides on the receipt.
         Transition::Ended => {}
         Transition::Refused(message) => {
-            store::state(active.id, AgentState::Failed).await?;
-            tasks_store::flag(
+            flag_agent(
                 task,
+                active.id,
+                AgentState::Failed,
                 AttentionReason::TurnFailed,
-                Some(&message),
-                Utc::now(),
+                &message,
             )
             .await?;
         }
@@ -2292,12 +2305,12 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 "{}: {diagnosis}.",
                 MISSING_RECEIPT_MESSAGE.trim_end_matches('.')
             );
-            store::state(active.id, AgentState::Failed).await?;
-            tasks_store::flag(
+            flag_agent(
                 task,
+                active.id,
+                AgentState::Failed,
                 AttentionReason::MissingReceipt,
-                Some(&message),
-                Utc::now(),
+                &message,
             )
             .await?;
         }
@@ -2343,7 +2356,7 @@ async fn advance(task: i64, observation: &Observation, turn: ObservedTurn) -> Ho
                 None
             };
             store::state(agent_id, AgentState::Idle).await?;
-            tasks_store::clear(task, Utc::now()).await?;
+            recompute_attention(task).await?;
             if let Some(interactive) = &mut workflow.interactive {
                 interactive.turns = interactive.turns.saturating_add(1);
                 interactive.last_run_id = Some(run_id.clone());
@@ -2445,15 +2458,49 @@ async fn attention(task: i64, agent: i64, reason: AttentionReason) -> HostResult
         // Flagged by the active-turn probe, never by an agent's event.
         AttentionReason::NodeOffline => (AgentState::Failed, crate::retries::NODE_OFFLINE_MESSAGE),
     };
-    store::state(agent, state).await?;
+    flag_agent(task, agent, state, reason, message).await
+}
+
+/// Flags the task with `reason` and `message`, held by `agent` in `state` until the agent moves on.
+async fn flag_agent(
+    task: i64,
+    agent: i64,
+    state: AgentState,
+    reason: AttentionReason,
+    message: &str,
+) -> HostResult<()> {
+    store::attend(agent, state, reason, Some(message)).await?;
     tasks_store::flag(task, reason, Some(message), Utc::now()).await?;
     Ok(())
 }
 
+/// The task's attention after one of its agents moved on: the reason another agent still holds, else none. An agent's
+/// finished or resumed turn never hides a sibling's question, approval or failure.
+async fn recompute_attention(task: i64) -> HostResult<()> {
+    match store::agent_attention(task).await? {
+        Some((reason, message)) => {
+            tasks_store::flag(task, reason, message.as_deref(), Utc::now()).await?;
+        }
+        None => {
+            tasks_store::clear(task, Utc::now()).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether an observed request's run is the accepted run. A missing or blank run matches none.
+fn matches_run(observed: Option<&str>, run_id: &str) -> bool {
+    has_run(observed) && observed == Some(run_id)
+}
+
+/// Whether an observed request names a run: present and not blank.
+fn has_run(observed: Option<&str>) -> bool {
+    observed.is_some_and(|id| !id.trim().is_empty())
+}
+
 async fn finish_turn(task: i64, agent: i64) -> HostResult<()> {
     store::state(agent, AgentState::Done).await?;
-    tasks_store::clear(task, Utc::now()).await?;
-    Ok(())
+    recompute_attention(task).await
 }
 
 fn findings_list(findings: &[Finding]) -> String {
@@ -2916,7 +2963,7 @@ pub(crate) async fn begin_correction(
     next.interactive = store::workflow(task)
         .await?
         .and_then(|workflow| workflow.interactive);
-    tasks_store::clear(task, Utc::now()).await?;
+    recompute_attention(task).await?;
     store::save(task, &next).await?;
     changed(task).await
 }
@@ -3185,8 +3232,14 @@ async fn fail_active_turn(task: i64, agent_id: i64, message: &str) -> HostResult
         {
             *terminal = true;
         }
-        store::state(agent_id, AgentState::Failed).await?;
-        tasks_store::flag(task, AttentionReason::TurnFailed, Some(message), Utc::now()).await?;
+        flag_agent(
+            task,
+            agent_id,
+            AgentState::Failed,
+            AttentionReason::TurnFailed,
+            message,
+        )
+        .await?;
         store::save(task, &workflow).await?;
         changed(task).await
     })
@@ -4731,7 +4784,7 @@ pub(crate) async fn interactive_turn(
                     },
                 });
                 store::state(agent_id, AgentState::Working).await?;
-                tasks_store::clear(task, Utc::now()).await?;
+                recompute_attention(task).await?;
                 store::save(task, &workflow).await?;
                 changed(task).await
             })
@@ -4773,6 +4826,12 @@ fn check_buffered_activity(buffered: &[BufferedObservation]) -> HostResult<()> {
     let mut threads: std::collections::BTreeMap<&str, ThreadState<'_>> =
         std::collections::BTreeMap::new();
     for item in buffered {
+        // A request without a run matches no run: it opens no wait, as in [`ActiveAgent::observe`].
+        if let Event::Input { run_id, .. } | Event::Approval { run_id, .. } = &item.event
+            && !has_run(run_id.as_deref())
+        {
+            continue;
+        }
         let state = threads.entry(item.thread_id.as_str()).or_default();
         match &item.event {
             Event::Input { request_id, .. } | Event::Approval { request_id, .. } => {
@@ -5348,7 +5407,7 @@ pub(crate) async fn interactive_finish(
                     operation: None,
                 };
                 store::state(plan.agent_id, AgentState::Done).await?;
-                tasks_store::clear(task, Utc::now()).await?;
+                recompute_attention(task).await?;
                 store::save(task, &workflow).await?;
                 changed(task).await?;
                 Ok(RecoveryCommit::Committed)
@@ -5413,7 +5472,7 @@ pub(crate) async fn interactive_finish(
                     operation: None,
                 };
                 store::state(agent_id, AgentState::Done).await?;
-                tasks_store::clear(task, Utc::now()).await?;
+                recompute_attention(task).await?;
                 store::save(task, &workflow).await?;
                 changed(task).await
             })

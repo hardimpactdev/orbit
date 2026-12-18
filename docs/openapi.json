@@ -22610,6 +22610,8 @@
                           "usage",
                           "line_diff",
                           "conn",
+                          "attention_reason",
+                          "attention_message",
                           "created_at",
                           "turns",
                           "conversations",
@@ -22698,6 +22700,36 @@
                                 "format": "uri"
                               }
                             }
+                          },
+                          "attention_reason": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "enum": [
+                              "agent_question",
+                              "approval",
+                              "missing_receipt",
+                              "turn_failed",
+                              "check_failed",
+                              "publish_failed",
+                              "start_failed",
+                              "wake_failed",
+                              "review_limit",
+                              "review_blocked",
+                              "cleanup_failed",
+                              "pull_request_merged",
+                              "node_offline",
+                              null
+                            ],
+                            "description": "Why this agent needs attention or failed, while it does; else null. It clears when the agent moves on, and the task's own attention then follows the reason another agent still holds."
+                          },
+                          "attention_message": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "The plain-language message for `attention_reason`, the same safe text the task's attention shows; never a raw provider error. Null when the agent needs no attention."
                           },
                           "created_at": {
                             "type": "string"
