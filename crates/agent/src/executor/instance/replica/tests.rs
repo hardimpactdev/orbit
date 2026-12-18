@@ -241,6 +241,7 @@ fn replica_stopped_pair_in_isolated_project() {
     let project = format!("proof-{}", p.generation.simple());
     let store = Store {
         local: Local::default(),
+        socket: None,
         project: project.clone(),
         pool: "inner".into(),
     };
@@ -301,8 +302,8 @@ fn replica_stopped_pair_in_isolated_project() {
             .unwrap();
         let before = store.source(&p).unwrap();
         assert!(before.complete(true));
-        let name = replica::container(p.generation);
-        store.stage(&ctx, &p, &before).unwrap();
+        let name = store.stage_root(&p, &before, None).unwrap();
+        store.scrub_stage(&ctx, &p, &name).unwrap();
         let staged = store.read(Part::Container, &name, &p.snapshot).unwrap();
         store.isolated(&staged).unwrap();
         assert!(incus::pull_file(&project, &name, path).unwrap().is_none());
@@ -683,9 +684,139 @@ fn sealed_ticket_and_pull_must_agree_on_the_inner_protocol() {
 fn stage_store(fake: &orbit_incus::fake::Fake) -> Store {
     Store {
         local: Local::at(&fake.socket()),
+        socket: Some(fake.socket()),
         pool: "pool".into(),
         project: "nested".into(),
     }
+}
+
+// The fake records the clone request but does not populate container status or snapshot lists.
+pub(super) fn staged_instance(
+    store: &Store,
+    name: &str,
+) -> Result<Option<incus::Present>, ActionError> {
+    let path = format!("/1.0/instances/{name}?project={}", store.project);
+    let meta = store
+        .local
+        .query_optional::<Value>(&path, deadline(5))
+        .map_err(incus_error)?;
+    Ok(meta.map(|c| incus::Present {
+        status: "Stopped".into(),
+        config: serde_json::from_value(c["config"].clone()).unwrap(),
+        snapshots: vec![],
+    }))
+}
+
+fn source_pair(fake: &orbit_incus::fake::Fake, p: &Plan) -> (Store, Identity) {
+    let store = stage_store(fake);
+    fake.insert(
+        "/1.0/storage-pools/pool",
+        json!({"name":"pool","driver":"btrfs","config":{}}),
+    );
+    let seed = json!({"name":p.snapshot, "created_at":"2026-01-01T00:00:00Z", "config":{}});
+    fake.insert(
+        &store.path(Part::Inner, "inner-1", &p.snapshot),
+        seed.clone(),
+    );
+    let mut root = seed;
+    root["stateful"] = json!(false);
+    root["devices"] = json!({(nested_fleet::DEVICE):{"pool":"pool","path":nested_fleet::MOUNT,"source":"inner-1"}});
+    fake.insert(
+        &store.path(Part::Container, "instance-1", &p.snapshot),
+        root,
+    );
+    let before = store.source(p).unwrap();
+    (store, before)
+}
+
+#[test]
+fn refresh_root_checks_the_pair_and_cleanup_removes_only_the_container() {
+    let fake = orbit_incus::fake::Fake::new();
+    let p = plan();
+    let (store, before) = source_pair(&fake, &p);
+    let mode = Some(InnerTransfer::ZfsRefresh);
+    let mut stale = before.clone();
+    stale.inner = Some("0".repeat(64));
+    assert_eq!(
+        store.stage_root(&p, &stale, mode).unwrap_err().code(),
+        INVALID
+    );
+    let name = store.stage_root(&p, &before, mode).unwrap();
+    let root = format!("/1.0/instances/{name}?project=nested");
+    assert!(fake.doc(&root).is_some());
+    assert!(
+        fake.doc(&volume_path(&replica::volume(p.generation)))
+            .is_none()
+    );
+    store.cleanup(&p, None).unwrap();
+    store.cleanup(&p, None).unwrap();
+    assert!(fake.doc(&root).is_none());
+    assert!(
+        fake.calls()
+            .iter()
+            .all(|c| c.method == "GET" || !c.target.contains("/volumes/"))
+    );
+}
+
+#[test]
+fn snapshot_only_root_stages_the_inner_seed_eagerly() {
+    let fake = orbit_incus::fake::Fake::new();
+    let p = plan();
+    let (store, before) = source_pair(&fake, &p);
+    store.stage_root(&p, &before, None).unwrap();
+    let name = replica::volume(p.generation);
+    assert!(
+        fake.doc(&store.path(Part::Inner, &name, &p.snapshot))
+            .is_some()
+    );
+    // An older Gateway can still request refresh on the inner offer.
+    let refresh = Some((InnerTransfer::ZfsRefresh, None));
+    assert_eq!(
+        store.inner_offer(&p, &before, refresh).unwrap(),
+        (name, None)
+    );
+}
+
+#[test]
+fn inner_fallback_rechecks_both_halves_before_cloning_the_seed() {
+    let fake = orbit_incus::fake::Fake::new();
+    let p = plan();
+    let (store, before) = source_pair(&fake, &p);
+    let mode = InnerTransfer::ZfsRefresh;
+    store.stage_root(&p, &before, Some(mode)).unwrap();
+    let offer = || store.inner_offer(&p, &before, Some((mode, None)));
+    let name = replica::volume(p.generation);
+    for (part, source) in [(Part::Container, "instance-1"), (Part::Inner, "inner-1")] {
+        let path = store.path(part, source, &p.snapshot);
+        let seed = fake.doc(&path).unwrap();
+        let mut retake = seed.clone();
+        retake["created_at"] = json!("2026-01-02T00:00:00Z");
+        fake.insert(&path, retake);
+        assert_eq!(offer().unwrap_err().code(), INVALID);
+        assert!(fake.doc(&volume_path(&name)).is_none());
+        fake.insert(&path, seed);
+    }
+    let path = store.path(Part::Inner, "inner-1", &p.snapshot);
+    let seed = fake.doc(&path).unwrap();
+    store
+        .local
+        .change::<Value>("DELETE", &path, None, None, deadline(5))
+        .unwrap();
+    assert_eq!(
+        offer().unwrap_err().code(),
+        "instance.default_seed_unpaired"
+    );
+    assert!(fake.doc(&volume_path(&name)).is_none());
+    fake.insert(&path, seed);
+    assert_eq!(offer().unwrap(), (name.clone(), None));
+    let volume = fake.doc(&volume_path(&name)).unwrap();
+    assert_eq!(volume["source"]["name"], format!("inner-1/{}", p.snapshot));
+    assert_eq!(volume["config"][MARK], p.generation.to_string());
+    assert_eq!(volume["config"]["security.shifted"], "true");
+    assert!(
+        fake.doc(&store.path(Part::Inner, &name, &p.snapshot))
+            .is_some()
+    );
 }
 
 fn volume_path(name: &str) -> String {

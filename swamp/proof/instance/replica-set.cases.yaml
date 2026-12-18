@@ -216,6 +216,9 @@ cases:
             assert "seed-${seeded}" in paired and len(paired) <= 5
             names = [s["name"] for s in json.load(sys.stdin)]
             assert "seed-${seeded}" in names and len(names) <= 2 and set(names) <= paired
+            volumes = json.loads(subprocess.check_output(["incus", "query", "/1.0/storage-pools/orbit-instances/volumes/custom?project=orbit-nested&recursion=1"]))
+            temporary = {"inner-" + g.replace("-", "") for g in ["${first}", "${second}"]}
+            assert temporary.isdisjoint(v["name"] for v in volumes)
             print("source sanitized")'
           contains: ["source sanitized"]
       - node_sh:
