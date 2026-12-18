@@ -1588,10 +1588,20 @@ async fn tasks_reconcile_interrupted_check_and_publication(app: Application) {
             None,
             Some("check_failed"),
         ),
+        // An automatic publication the restart cut off runs again instead of being flagged. This fixture has no review
+        // receipt, so the replay stops before it publishes or flags anything.
         (
             "waiting_for_review",
             json!({"Approved": commit}),
             Some("pr_when_done"),
+            Some(publish.id),
+            None,
+        ),
+        // A release only `task:complete` started is not replayed: it is flagged, and `task:wake` retries it.
+        (
+            "waiting_for_review",
+            json!({"Approved": commit}),
+            Some("review_before_pr"),
             Some(publish.id),
             Some("publish_failed"),
         ),

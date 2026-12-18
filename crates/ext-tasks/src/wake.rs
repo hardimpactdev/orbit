@@ -915,8 +915,9 @@ async fn answer_without_wake(
 }
 
 /// `task:wake`: wakes task `id`'s sleeping task instance on request, sharing the task's one `tasks.wake` Operation, and
-/// never advances the task. Every condition, the task instance's identity included, is read again under the task lock;
-/// a refusal records nothing. The request is bound to its Operation before anything is dispatched.
+/// advances the task only to retry a `publish_failed` publication at the wake's end. Every condition, the task
+/// instance's identity included, is read again under the task lock; a refusal records nothing. The request is bound to
+/// its Operation before anything is dispatched.
 pub(crate) async fn explicit(
     host: Arc<dyn Host>,
     caller: &Caller,
@@ -957,13 +958,22 @@ pub(crate) async fn explicit(
         return Err(unavailable());
     }
     let request = input.request();
+    // A failed publication is retried at the wake's end, as a step waiting for the wake is, also on an awake task
+    // instance; the task instance is kept.
+    let retry = workflow::publication_retry(&task).await?;
     let start = host.lock(SLUG, &start_key(id)).await?;
     let operation = if let Some(running) = running(&*host, id).await? {
-        tasks::transaction(async { request.record(id, running).await }).await?;
+        tasks::transaction(async {
+            if retry {
+                store::request_wake(id, Utc::now()).await?;
+            }
+            request.record(id, running).await
+        })
+        .await?;
         running
-    } else if binding.host.is_some() {
+    } else if binding.host.is_some() && !retry {
         answer_without_wake(&host, id, request, Outcome::NeverSleeps).await?
-    } else if store::wake_requested(id).await? || !(facts.busy || facts.power == "awake") {
+    } else if retry || store::wake_requested(id).await? || !(facts.busy || facts.power == "awake") {
         // A step waits for a wake that has not started yet, or the task instance sleeps. A step's own start that holds
         // the wake key waits behind this claim and then finds this wake running. Waking a sleeping Linux task instance
         // takes one of its node's task slots, as Orbit's own wake does; a full node refuses the request and records
@@ -972,6 +982,9 @@ pub(crate) async fn explicit(
             SlotAdmission::Ready(slot) => slot,
             SlotAdmission::Deferred => return Err(capacity_reached()),
         };
+        if retry {
+            tasks::transaction(async { Ok(store::request_wake(id, Utc::now()).await?) }).await?;
+        }
         let wake = host
             .try_lock(SLUG, &format!("wake:{id}"))
             .unwrap_or_else(|_| HostLock::new(()));
