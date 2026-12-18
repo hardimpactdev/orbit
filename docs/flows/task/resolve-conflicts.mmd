@@ -105,7 +105,7 @@ sequenceDiagram
   else no saved round for this conflict
     G->>D: Check the task<br/>status · approval · holds · Instance
     %%> Checks:
-    %%> - the task is `waiting_for_review` with an approved commit and a recorded publication whose commit is that approved commit (`409 tasks.merge_round_unavailable`)
+    %%> - the task is `waiting_for_review` with an approved commit and a recorded publication whose commit is that approved commit, and is not an interactive task still edited before `task:finish` (`409 tasks.merge_round_unavailable`); after `task:finish` an interactive task takes rounds as an automated one
     %%> - no operator hold: no `needs_attention` flag, no trusted feedback waiting, no red CI, feedback or correction round running (`409 tasks.repair_held`)
     %%> - the task's own active Instance in the task's Project (`409 tasks.instance_unavailable`), on an online node (`409 tasks.capacity_unavailable`); a sleeping or busy task instance is accepted and woken once the round is recorded
     G->>GH: Read the pull request and its base branch<br/>state · draft · author · head · base · mergeable

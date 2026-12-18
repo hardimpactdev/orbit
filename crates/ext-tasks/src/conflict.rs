@@ -394,7 +394,10 @@ async fn admissible(
     task: &Row,
     number: Option<u64>,
 ) -> HostResult<Result<Plan, LivePullRequest>> {
-    if task.mode.is_interactive() || tasks::status_of(task)? != TaskStatus::WaitingForReview {
+    // An interactive task takes a round only once `task:finish` handed its candidate to delivery.
+    if tasks::status_of(task)? != TaskStatus::WaitingForReview
+        || workflow::interactive_editing(task).await?
+    {
         return Err(unavailable());
     }
     let view = workflow::conflict_view(task.id)
@@ -405,7 +408,7 @@ async fn admissible(
         .await?
         .filter(|pr| pr.commit == approved)
         .ok_or_else(unavailable)?;
-    if number.is_some_and(|number| number != publication.number) || view.interactive {
+    if number.is_some_and(|number| number != publication.number) {
         return Err(unavailable());
     }
     // Only a verified approving receipt makes the published commit the current approval.
