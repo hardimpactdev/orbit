@@ -320,3 +320,25 @@ pub trait TaskMergeQueue: Send + Sync + 'static {
     /// Invoke again on a relevant GitHub event to advance the group.
     fn start_dependency_merge(&self, tasks: Vec<i64>) -> BoxFuture<'_, HostResult<OperationFacts>>;
 }
+
+/// The merge queue policy the Factory owns: whether a Project admits pull requests to GitHub's merge queue
+/// (`auto_merge`) and the declared order of task dependency groups. Tasks reads it to admit a pull request; while the
+/// Factory is disabled or not installed, no Project admits one and no group is declared.
+pub trait TaskMergePolicy: Send + Sync + 'static {
+    /// Whether Project `project` has `auto_merge` on.
+    fn auto_merge(&self, project: i64) -> BoxFuture<'_, HostResult<bool>>;
+
+    /// Every Project with `auto_merge` on, in ID order.
+    fn auto_merge_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
+
+    /// The dependency group `task` belongs to in Project `project`, in merge order; empty when it belongs to none.
+    fn dependency_group(&self, project: i64, task: i64) -> BoxFuture<'_, HostResult<Vec<i64>>>;
+
+    /// Records `tasks` as one dependency group in merge order. Recording the same group again changes nothing; a group
+    /// that overlaps another is refused with `tasks.dependency_merge.invalid_group`.
+    fn register_dependency_group(
+        &self,
+        project: i64,
+        tasks: Vec<i64>,
+    ) -> BoxFuture<'_, HostResult<()>>;
+}

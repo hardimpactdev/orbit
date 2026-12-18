@@ -4,7 +4,6 @@ mod advisories;
 mod dependencies;
 mod dependency;
 mod feedback;
-pub mod github;
 mod insights;
 mod merge;
 mod observe;
@@ -14,13 +13,18 @@ mod runners;
 mod settings;
 mod updates;
 
+use orbit_github_repository as github;
+
 use std::{sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
 use laravel::{container::Registrar, db::Migrations};
 use orbit_extension::{
-    Api, Extension, Host, HostResult, Refusal, Registry, ScheduledWork, ci_places::CiPlaces,
-    task_groups::TaskGroupFinished, task_insights::TaskInsights, task_merge::TaskMergeQueue,
+    Api, Extension, Host, HostResult, Refusal, Registry, ScheduledWork,
+    ci_places::CiPlaces,
+    task_groups::TaskGroupFinished,
+    task_insights::TaskInsights,
+    task_merge::{TaskMergePolicy, TaskMergeQueue},
 };
 use serde_json::{Map, Value};
 
@@ -110,6 +114,7 @@ impl Extension for Factory {
         services.instance_as::<dyn CiPlaces>(Arc::new(runners::Pool));
         services.instance_as::<dyn TaskInsights>(Arc::new(insights::Summarizer));
         services.instance_as::<dyn TaskMergeQueue>(Arc::new(merge::Queue));
+        services.instance_as::<dyn TaskMergePolicy>(Arc::new(settings::Policy));
         services.instance_as::<dyn TaskGroupFinished>(Arc::new(GroupFinished));
     }
 

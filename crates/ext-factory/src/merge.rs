@@ -584,22 +584,4 @@ mod tests {
             &[]
         ));
     }
-
-    #[test]
-    fn workflow_runs_are_read_from_actions_details_urls() {
-        use crate::github::workflow_run;
-        assert_eq!(
-            workflow_run("https://github.com/o/r/actions/runs/123/job/456"),
-            Some(123)
-        );
-        assert_eq!(
-            workflow_run("https://github.com/o/r/actions/runs/123?pr=1"),
-            Some(123)
-        );
-        assert_eq!(workflow_run("https://ci.example/build/123"), None);
-        assert_eq!(
-            workflow_run("https://github.com/o/r/actions/runs/x/job/1"),
-            None
-        );
-    }
 }

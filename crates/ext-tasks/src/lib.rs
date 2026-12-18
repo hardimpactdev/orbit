@@ -32,6 +32,7 @@ mod model;
 mod park;
 mod pricing;
 mod publish;
+mod pulls;
 mod queue;
 mod receipt;
 mod relay;
@@ -59,6 +60,9 @@ use orbit_extension::{Api, Caller, Extension, Host, HostResult, Refusal, Registr
 use serde_json::{Map, Value, json};
 
 pub use model::{AgentScope, AttentionReason, TaskMode, TaskOrchestration};
+pub use pulls::PullRequestReactions;
+
+use orbit_github_repository as github;
 
 const SLUG: &str = "tasks";
 
@@ -78,6 +82,10 @@ impl Extension for Tasks {
 
     fn dependencies(&self) -> &'static [&'static str] {
         &["ai-router"]
+    }
+
+    fn configure(&self, config: &mut laravel::config::Config, env: &laravel::config::Env) {
+        config.set(pulls::TrustedReviewers::from_env(env));
     }
 
     fn live_event_types(&self) -> orbit_extension::live::EventTypes {
