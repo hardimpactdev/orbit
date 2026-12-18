@@ -623,6 +623,65 @@ pub(crate) async fn record_wake_request(
     Ok(())
 }
 
+/// The end (`cancel` or `complete`) whose teardown waits for its one safety wake, if any.
+pub(crate) async fn teardown(task: i64) -> Result<Option<String>> {
+    Ok(
+        sql("SELECT teardown_end FROM task_instances WHERE task_id = ?1")?
+            .bind(task)
+            .scalar::<Option<String>>()
+            .await?
+            .flatten(),
+    )
+}
+
+/// Records, in the caller's transaction, that `end`'s teardown waits for the safety wake it spends now: the end, the
+/// spent wake and the wake request. Answers `false`, recording nothing, when `end`'s one safety wake was spent before.
+pub(crate) async fn request_safety_wake(task: i64, end: &str, now: DateTime<Utc>) -> Result<bool> {
+    let statement = match safety_wake_end(end)? {
+        SafetyWake::Cancel => {
+            "UPDATE task_instances SET teardown_end = ?2, safety_wake_cancel_at = ?3,
+                 wake_requested_at = COALESCE(wake_requested_at, ?3)
+             WHERE task_id = ?1 AND safety_wake_cancel_at IS NULL"
+        }
+        SafetyWake::Complete => {
+            "UPDATE task_instances SET teardown_end = ?2, safety_wake_complete_at = ?3,
+                 wake_requested_at = COALESCE(wake_requested_at, ?3)
+             WHERE task_id = ?1 AND safety_wake_complete_at IS NULL"
+        }
+    };
+    let recorded = sql(statement)?
+        .bind(task)
+        .bind(end)
+        .bind(ts(now))
+        .update()
+        .await?;
+    Ok(recorded > 0)
+}
+
+/// The teardown that waited for its safety wake runs now, or was held: it waits no more. The spent wake stays.
+pub(crate) async fn clear_teardown(task: i64) -> Result<()> {
+    sql("UPDATE task_instances SET teardown_end = NULL WHERE task_id = ?1")?
+        .bind(task)
+        .statement()
+        .await?;
+    Ok(())
+}
+
+enum SafetyWake {
+    Cancel,
+    Complete,
+}
+
+fn safety_wake_end(end: &str) -> Result<SafetyWake> {
+    match end {
+        "cancel" => Ok(SafetyWake::Cancel),
+        "complete" => Ok(SafetyWake::Complete),
+        _ => Err(Error(laravel::Error::msg(format!(
+            "unknown teardown end {end:?}"
+        )))),
+    }
+}
+
 /// The tasks whose steps wait for a wake, for the Gateway's start.
 pub(crate) async fn requested_wakes() -> Result<Vec<i64>> {
     sql("SELECT task_id FROM task_instances WHERE wake_requested_at IS NOT NULL ORDER BY task_id")?

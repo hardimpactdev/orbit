@@ -118,6 +118,61 @@ pub(super) struct Fake {
     pub(super) receipt_refusal: Mutex<Option<Refusal>>,
     /// While set, the next receipt read answers only once it is notified, as a slow node does.
     receipt_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// What Station's unsaved-work read answers, while set; otherwise the task checkout is clean.
+    pub(super) work_reply: Mutex<Option<HostResult<orbit_proto::conn::Work>>>,
+    /// How many unsaved-work reads were made, and the power of the task instance at each.
+    pub(super) work_reads: Mutex<Vec<String>>,
+    /// The result of each internal Operation whose job succeeded, by ID.
+    pub(super) outputs: Arc<Mutex<HashMap<Uuid, Value>>>,
+}
+
+/// Station's unsaved-work answer with `rows`, in `state`, every checkout read.
+pub(super) fn station_work(state: &str, rows: &[serde_json::Value]) -> orbit_proto::conn::Work {
+    serde_json::from_value(json!({
+        "readAt": "2026-12-18T10:00:00.000Z",
+        "state": state,
+        "checkouts": rows,
+        "truncated": false,
+    }))
+    .unwrap()
+}
+
+/// [`station_work`] with checkouts Station left unread.
+pub(super) fn truncated_work(state: &str, rows: &[serde_json::Value]) -> orbit_proto::conn::Work {
+    orbit_proto::conn::Work {
+        truncated: true,
+        ..station_work(state, rows)
+    }
+}
+
+/// One checkout row of Station's unsaved-work answer at `path`, with `uncommitted` changed paths, `unpushed` commits
+/// and `stashes`; Station reads it `dirty` when any is set.
+pub(super) fn checkout_row(
+    path: &str,
+    uncommitted: &[&str],
+    unpushed: u64,
+    stashes: u64,
+) -> serde_json::Value {
+    let dirty = !uncommitted.is_empty() || unpushed > 0 || stashes > 0;
+    json!({
+        "path": path, "projectId": "p1", "threadIds": [], "reason": null,
+        "work": {
+            "state": if dirty { "dirty" } else { "clean" }, "branch": "task-1", "headCommit": HEAD,
+            "hasRemote": true, "hasUpstream": true, "aheadOfUpstream": unpushed, "behindUpstream": 0,
+            "stashes": stashes,
+            "unpushed": {"count": unpushed, "head": unpushed, "branches": [], "commits": [], "truncated": false},
+            "uncommitted": {"files": uncommitted.len(), "insertions": 0, "deletions": 0,
+                            "paths": uncommitted, "truncated": false}
+        }
+    })
+}
+
+/// Station's answer for a clean task checkout.
+pub(super) fn clean_work() -> orbit_proto::conn::Work {
+    station_work(
+        "clean",
+        &[checkout_row(orbit_proto::INSTANCE_WORKSPACE, &[], 0, 0)],
+    )
 }
 
 /// A task lock the Fake counts while it is held; it does not exclude anyone.
@@ -588,6 +643,24 @@ impl Host for Fake {
         })
     }
 
+    fn task_work(
+        &self,
+        call: orbit_proto::rpc::TaskWork,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::conn::Work>> {
+        Box::pin(async move {
+            assert_eq!(call.instance_id, u64::try_from(INSTANCE).unwrap());
+            self.called("task_work");
+            self.work_reads.lock().unwrap().push(self.power());
+            // As the Gateway's: only an awake task instance has a Conn session to read.
+            self.awake("conn.instance_unavailable")?;
+            self.work_reply
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| Ok(clean_work()))
+        })
+    }
+
     fn task_turn_status<'a>(
         &'a self,
         _instance_id: i64,
@@ -924,15 +997,19 @@ impl Host for Fake {
         lock: HostLock,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<OperationFacts>> {
-        // The Operation holds its lock until its job ends; a Fake keeps no results.
+        // The Operation holds its lock until its job ends; a Fake keeps only the results tests read.
+        let id = Uuid::new_v4();
+        let outputs = Arc::clone(&self.outputs);
         let job = Box::pin(async move {
-            let result = job.await.map(drop);
+            let result = job.await.map(|output| {
+                outputs.lock().unwrap().insert(id, output.into_json());
+            });
             drop(lock);
             result
         });
         Box::pin(async move {
             let facts = OperationFacts {
-                id: Uuid::new_v4(),
+                id,
                 kind: kind.into(),
                 node: "dev".into(),
                 status: OperationStatus::Running,
@@ -3428,6 +3505,9 @@ fn is_eligible_linux_task_node_matches_unconfigured_fleet_fallback() {
 
 #[path = "park_tests.rs"]
 mod park_tests;
+
+#[path = "task_teardown_safety.rs"]
+mod task_teardown_safety;
 
 #[path = "publication_tests.rs"]
 mod publication_tests;

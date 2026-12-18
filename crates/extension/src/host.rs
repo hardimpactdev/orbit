@@ -782,6 +782,13 @@ pub trait Host: Transactions {
         &self,
         call: orbit_proto::rpc::TaskReceipt,
     ) -> BoxFuture<'_, HostResult<orbit_proto::conn::ReceiptFile>>;
+    /// Reads Station's unsaved-work snapshot (`GET /api/orbit/work`) of an awake restricted Instance, from its node.
+    /// Never wakes the Instance. Fails when the node or Station does not answer, so the caller never mistakes that for
+    /// clean work.
+    fn task_work(
+        &self,
+        call: orbit_proto::rpc::TaskWork,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::conn::Work>>;
     /// Inspects the live state of an accepted Conn agent turn during startup or periodic
     /// reconciliation.
     fn task_turn_status<'a>(

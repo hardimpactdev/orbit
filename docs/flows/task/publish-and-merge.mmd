@@ -198,10 +198,14 @@ sequenceDiagram
       %%> - open point for the owner: this chart earlier ended the task at once, the round's work dying with the Instance
     end
     %% not built yet: `merged_at` and a `completing` phase on `task:show`; today the flag carries the state
-    G->>I: Destroy the task Instance and model guard<br/>instance.destroy · a parked Instance is not woken
+    G->>I: Read the Instance's unsaved work first<br/>task.work · one bounded safety wake · see task/complete
     %%> What it does:
-    %%> - takes a last usage reading for every agent, then destroys the Instance; core's destroy removes the task's AI Router key, so the model guard goes with it
-    %%> - a parked Instance was read when it parked and is destroyed asleep; core's destroy wakes it only to run the Project's teardown steps (see `task/park-and-wake`)
+    %%> - the same check as `task:complete`: the Instance is destroyed only when its task checkout is reported and clean and no other checkout holds work
+    %%> - a parked Instance is woken once, without the task lock and within 60 s, only for this read; the wake's end runs the end again, and no retry, Gateway start or second delivery wakes it again
+    %%> - unsaved, unknown or unreadable work, or a wake that fails or times out, keeps the Instance and flags `needs_attention` `unsaved_work`; `task:complete` or `task:cancel` with `force: true` removes it anyway
+    G->>I: Destroy the task Instance and model guard<br/>instance.destroy
+    %%> What it does:
+    %%> - takes a last usage reading for every agent of an awake Instance, then destroys the Instance; core's destroy removes the task's AI Router key, so the model guard goes with it
     alt Instance destroyed
       I-->>G: Instance gone
       G->>D: Mark completed<br/>ended_at · workflow stopped · reservation and slot released
@@ -226,7 +230,7 @@ sequenceDiagram
     %%> - nothing is recorded on a task; a refusal is only logged
   else pull request closed without merging
     GH-)G: pull_request closed · not merged
-    G->>I: Destroy the task Instance and model guard<br/>same teardown as task:cancel · a parked Instance is not woken
+    G->>I: Destroy the task Instance and model guard<br/>same teardown as task:cancel · unsaved-work check first
     G->>D: Mark cancelled<br/>ended_at · open subtasks cancelled · slot released
     %%> What it does:
     %%> - reopening the pull request later does not restart the task; create a new task for the work

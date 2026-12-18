@@ -874,4 +874,4 @@ async fn a_published_approval_is_offered_while_asleep_and_refused_while_ineligib
 }
 
 #[path = "tasks_merged_held_tests.rs"]
-mod merged_held;
+mod tasks_merged_held_tests;

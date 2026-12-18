@@ -1,8 +1,9 @@
 //! A merged pull request ends its task (`task/publish-and-merge`), over the signed GitHub webhook with a fake node:
 //! - whoever merged it, at a head other than the recorded publication, with Factory off, and only once when GitHub
 //!   delivers the event twice; nothing is published, and a `publish_failed` flag is cleared by the end;
-//! - a parked task instance is destroyed without a wake; a park or a wake in flight holds the end off, flags
-//!   `cleanup_failed`, and the end runs once the hold is over;
+//! - a parked task instance is woken once, only to read its unsaved work, then destroyed; unsaved work keeps the
+//!   Instance and flags `unsaved_work` until `task:complete` with `force: true`; a park or a wake in flight holds the end
+//!   off, and the end runs once the hold is over;
 //! - a teardown that fails flags `cleanup_failed`, and `task:complete` retries only the cleanup;
 //! - Gateway start ends a task whose merge was recorded and whose end never ran;
 //! - a pull request merged into another branch than the default records nothing, with or without Factory, also across a
@@ -45,8 +46,36 @@ const MERGED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const APPROVED: &str = "cccccccccccccccccccccccccccccccccccccccc";
 const PR: u64 = 304;
 
+/// Station's unsaved-work answer for a task checkout with an untracked file and an unpushed commit.
+fn dirty_work() -> Value {
+    json!({
+        "readAt": "2026-12-18T10:00:00.000Z", "state": "dirty", "truncated": false,
+        "checkouts": [{
+            "path": orbit_proto::INSTANCE_WORKSPACE, "projectId": "p1", "threadIds": [], "reason": null,
+            "work": {
+                "state": "dirty", "branch": "task", "headCommit": MERGED, "hasRemote": true,
+                "hasUpstream": true, "aheadOfUpstream": 1, "behindUpstream": 0, "stashes": 0,
+                "unpushed": {"count": 1, "head": 1, "branches": [{"name": "task", "count": 1}],
+                             "commits": [{"sha": MERGED, "subject": "wip"}], "truncated": false},
+                "uncommitted": {"files": 1, "insertions": 0, "deletions": 0,
+                                "paths": ["notes.txt"], "truncated": false}
+            }
+        }]
+    })
+}
+
 fn order(destroy_fails: &AtomicBool, kind: &str) -> Result<Value, ActionError> {
+    order_with(destroy_fails, &AtomicBool::new(false), kind)
+}
+
+/// [`order`], with Station reporting unsaved work in the task checkout while `dirty` is set.
+fn order_with(
+    destroy_fails: &AtomicBool,
+    dirty: &AtomicBool,
+    kind: &str,
+) -> Result<Value, ActionError> {
     match kind {
+        rpc::kind::TASK_WORK if dirty.load(Ordering::SeqCst) => Ok(dirty_work()),
         action::INSTANCE_DESTROY if destroy_fails.load(Ordering::SeqCst) => Err(
             ActionError::from_parts("the container is still there".into(), None, None),
         ),
@@ -72,6 +101,15 @@ fn app_with(destroy_fails: Arc<AtomicBool>) -> Application {
 
 fn app() -> Application {
     app_with(Arc::default())
+}
+
+/// A test Gateway whose Station reports unsaved work in the task checkout while `dirty` is set.
+fn app_dirty(dirty: Arc<AtomicBool>) -> Application {
+    crate::app::testing_mcp_with(move |state| {
+        let dirty = Arc::clone(&dirty);
+        let agent = Agent::new(move |kind, _| order_with(&AtomicBool::new(false), &dirty, kind));
+        state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
+    })
 }
 
 /// Delivers a signed `pull_request` `closed` event for [`PR`], merged at `head`.
@@ -351,21 +389,126 @@ async fn a_merged_pull_request_ends_its_task_with_factory_on(app: Application) {
     assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
 }
 
-/// A parked task instance is destroyed asleep: nothing wakes it for the end.
+/// A parked task instance is woken once, only to read its unsaved work, and destroyed once it is clean. Reading the
+/// task never wakes it, and nothing wakes it a second time.
 #[laravel::test(app = app)]
-async fn a_merge_ends_a_parked_task_without_waking_its_task_instance(app: Application) {
+async fn a_merge_wakes_a_parked_task_once_to_check_its_work_before_removing_it(app: Application) {
     let (s, project) = gateway(&app, false).await;
     let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
     parked(&s, instance).await;
+    for _ in 0..3 {
+        show(&s, &json!(task)).await;
+    }
+    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
 
     merged(&s, MERGED).await;
     completed(&s, task).await;
     assert!(instances::get(instance).await.unwrap().is_none());
-    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
+    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 1);
+    assert_eq!(node_runs(&s, rpc::kind::TASK_WORK), 1);
+    assert_eq!(operations("tasks.wake").await, [db::Status::Succeeded]);
+    // The merge's first end waited for the safety wake; the wake's end ran it again.
+    let ends = operations("tasks.complete").await;
+    assert_eq!(ends.last(), Some(&db::Status::Succeeded), "{ends:?}");
+    // Gateway start finds the task ended: no second wake.
+    crate::extensions::reconcile_runtime("tasks").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 1);
 }
 
-/// A merge that comes while the node freezes the task instance is answered at once; the sleep holds the Instance, so
-/// the end is flagged `cleanup_failed`, and it runs again when the sleep ends.
+/// Unsaved work in the task checkout keeps the Instance and flags `unsaved_work`; `task:complete` with `force: true`
+/// removes it, records `force` in its Operation's input and warns in its result. An empty body stays valid.
+#[tokio::test]
+async fn a_merge_keeps_a_task_instance_with_unsaved_work() {
+    let dirty = Arc::new(AtomicBool::new(true));
+    let app = app_dirty(Arc::clone(&dirty));
+    app.scope(async || {
+        let (s, project) = gateway(&app, false).await;
+        let (task, instance) = published(project, "waiting_for_review", RECORDED).await;
+        merged(&s, MERGED).await;
+        let shown = attention(&s, task, "unsaved_work").await;
+        assert_eq!(shown["status"], "waiting_for_review", "{shown}");
+        assert_eq!(shown["needs_attention"], true, "{shown}");
+        let message = shown["attention"]["message"].as_str().unwrap();
+        for needle in ["notes.txt", "1 unpushed commit(s)", "force: true"] {
+            assert!(message.contains(needle), "{needle:?} in {message}");
+        }
+        assert!(instances::get(instance).await.unwrap().is_some());
+        assert_eq!(node_runs(&s, action::INSTANCE_DESTROY), 0);
+        assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
+        assert_eq!(operations("tasks.complete").await, [db::Status::Failed]);
+
+        // An empty body runs the same check: still held.
+        let (status, body) = call(&s, Method::POST, &format!("{T}/{task}/complete"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        assert_eq!(
+            done.status,
+            orbit_extension::OperationStatus::Failed,
+            "{done:?}"
+        );
+        assert_eq!(
+            done.error_code.as_deref(),
+            Some("tasks.unsaved_work"),
+            "{done:?}"
+        );
+        assert!(instances::get(instance).await.unwrap().is_some());
+
+        // A body other than an optional boolean force is refused before anything starts.
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task}/complete"),
+            Some(json!({"force": "yes"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+
+        let (status, body) = call(
+            &s,
+            Method::POST,
+            &format!("{T}/{task}/complete"),
+            Some(json!({"force": true})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        let id = body["data"]["id"].as_str().unwrap().to_owned();
+        let done = lifecycle_done(&app, &body["data"], "tasks.cancel").await;
+        assert_eq!(
+            done.status,
+            orbit_extension::OperationStatus::Succeeded,
+            "{done:?}"
+        );
+        completed(&s, task).await;
+        assert!(instances::get(instance).await.unwrap().is_none());
+        let (params, result): (String, Option<String>) = {
+            let row = db::sql("SELECT params, result FROM operations WHERE id = ?1")
+                .unwrap()
+                .bind(&id)
+                .select_one()
+                .await
+                .unwrap()
+                .unwrap();
+            (row.try_get(0).unwrap(), row.try_get(1).unwrap())
+        };
+        let params: Value = serde_json::from_str(&params).unwrap();
+        assert_eq!(params["force"], true, "{params}");
+        let result: Value = serde_json::from_str(&result.unwrap()).unwrap();
+        assert_eq!(result["force"], true, "{result}");
+        assert!(
+            result["warning"]
+                .as_str()
+                .unwrap()
+                .contains("unsaved-work check"),
+            "{result}"
+        );
+    })
+    .await;
+}
+
+/// A merge that comes while the node freezes the task instance is answered at once. The sleep holds the Instance, so
+/// its work cannot be read: the end asks for its one safety wake, which waits for the sleep, wakes the task instance,
+/// reads its work and ends the task. The end of the park waits for that wake and wakes nothing more.
 #[laravel::test(app = app)]
 async fn a_merge_during_a_park_ends_the_task_once_the_sleep_ends(app: Application) {
     let (s, project) = gateway(&app, false).await;
@@ -376,24 +519,19 @@ async fn a_merge_during_a_park_ends_the_task_once_the_sleep_ends(app: Applicatio
     agent.wait_for_held_receipt().await;
 
     merged(&s, MERGED).await;
-    let shown = attention(&s, task, "cleanup_failed").await;
+    let shown = shown_until(&s, task, |shown| shown["hub"]["instance_state"] == "waking").await;
     assert_eq!(shown["status"], "waiting_for_review", "{shown}");
-    assert!(
-        shown["attention"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Use task:complete to retry."),
-        "{shown}"
-    );
+    assert_eq!(shown["attention"], Value::Null, "{shown}");
 
     s.bus.release_held();
     completed(&s, task).await;
     assert!(instances::get(instance).await.unwrap().is_none());
-    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 0);
+    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 1);
+    assert_eq!(node_runs(&s, rpc::kind::TASK_WORK), 1);
 }
 
-/// A merge that comes while a wake holds the task instance: the wake resumes nothing for the merged task, and the end
-/// runs once the wake is over.
+/// A merge that comes while a wake holds the task instance: the end waits for that wake instead of starting its own,
+/// and the wake's end runs it, reading the awake task instance's work. One wake runs in all.
 #[laravel::test(app = app)]
 async fn a_merge_during_a_wake_ends_the_task_once_the_wake_ends(app: Application) {
     let (s, project) = gateway(&app, false).await;
@@ -413,12 +551,15 @@ async fn a_merge_during_a_wake_ends_the_task_once_the_wake_ends(app: Application
     agent.wait_for_held_receipt().await;
 
     merged(&s, MERGED).await;
-    attention(&s, task, "cleanup_failed").await;
+    let shown = shown_until(&s, task, |shown| shown["hub"]["instance_state"] == "waking").await;
+    assert_eq!(shown["attention"], Value::Null, "{shown}");
+    assert!(merged_at(task).await.is_some());
 
     s.bus.release_held();
     completed(&s, task).await;
     assert!(instances::get(instance).await.unwrap().is_none());
     assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 1);
+    assert_eq!(node_runs(&s, rpc::kind::TASK_WORK), 1);
 }
 
 /// A teardown that fails keeps the task with its merge and flags `cleanup_failed`; `task:complete` retries only the
@@ -667,7 +808,12 @@ async fn merged_into_another_branch_leaves_the_task_open(app: &Application, fact
     merged_into(&s, MERGED, Some("main")).await;
     completed(&s, task).await;
     assert!(merged_at(task).await.is_some());
-    assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
+    // The task parked: the first end waited for its one safety wake, whose end ran it again.
+    assert_eq!(
+        operations("tasks.complete").await,
+        [db::Status::Failed, db::Status::Succeeded]
+    );
+    assert_eq!(node_runs(&s, action::INSTANCE_WAKE), 1);
 }
 
 #[laravel::test(app = app)]

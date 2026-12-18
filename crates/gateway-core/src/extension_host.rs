@@ -867,6 +867,16 @@ impl<S: Resources> Host for GatewayHost<S> {
         })
     }
 
+    fn task_work(
+        &self,
+        call: orbit_proto::rpc::TaskWork,
+    ) -> BoxFuture<'_, HostResult<orbit_proto::conn::Work>> {
+        Box::pin(async move {
+            outside_transaction()?;
+            crate::conn_relay::work(&self.state, &call).await
+        })
+    }
+
     fn task_turn_status<'a>(
         &'a self,
         instance_id: i64,

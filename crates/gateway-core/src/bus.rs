@@ -736,6 +736,24 @@ pub mod fake {
             kind::DATABASE_QUERY => {
                 serde_json::json!({"columns": [], "row_count": 0, "rows": [], "truncated": false})
             }
+            // A Station whose task checkout is clean: a test that ends a task reads no unsaved work unless it says so.
+            kind::TASK_WORK => serde_json::json!({
+                "readAt": "2026-01-01T00:00:00.000Z",
+                "state": "clean",
+                "truncated": false,
+                "checkouts": [{
+                    "path": orbit_proto::INSTANCE_WORKSPACE,
+                    "projectId": "conn-project",
+                    "threadIds": [],
+                    "reason": null,
+                    "work": {
+                        "state": "clean", "branch": "task", "headCommit": null, "hasRemote": true,
+                        "hasUpstream": false, "aheadOfUpstream": 0, "behindUpstream": 0, "stashes": 0,
+                        "unpushed": {"count": 0, "head": 0, "branches": [], "commits": [], "truncated": false},
+                        "uncommitted": {"files": 0, "insertions": 0, "deletions": 0, "paths": [], "truncated": false}
+                    }
+                }]
+            }),
             _ => serde_json::json!({"tables": []}),
         }
     }
