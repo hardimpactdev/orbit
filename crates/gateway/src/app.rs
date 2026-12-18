@@ -1107,6 +1107,7 @@ mod tests {
             "DROP TABLE task_project_runners".to_owned(),
             "DROP TABLE task_project_checks".to_owned(),
             "DROP TABLE task_project_settings".to_owned(),
+            "DROP TABLE factory_pull_state".to_owned(),
             "DROP TABLE factory_maintenance_rounds".to_owned(),
             "DROP TABLE factory_ci_places".to_owned(),
             "DROP TABLE factory_project_observations".to_owned(),

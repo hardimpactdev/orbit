@@ -7,13 +7,18 @@
 //! - `GET /api/orbit/threads/{threadId}/usage`: tokens by provider and model.
 //! - `GET /api/orbit/threads/{threadId}/line-diff`: lines added and removed by the thread.
 //! - `GET /api/orbit/work`: unpushed work in every checkout this server knows.
+//! - `GET /api/orbit/threads/{threadId}/export`: the task history export, one redacted page
+//!   of the thread's own conversation ([`conn_engine::task_history`]).
+//! - `GET /api/orbit/threads/{threadId}/children`: the threads it delegated to.
 //!
 //! Every route needs a bearer session with `orchestration:read`, as the orchestration
 //! snapshot routes do. Answers hold counts, IDs, model names, branch names, paths and commit
-//! subjects; never message text, thread titles, error messages or credentials.
+//! subjects; never message text, thread titles, error messages or credentials. The one
+//! exception is the task history export: it holds user and assistant message text, so it and
+//! `/children` also need the Orbit agent's observer session ([`OBSERVER_SUBJECT`]).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     convert::Infallible,
     pin::Pin,
     sync::Arc,
@@ -24,13 +29,16 @@ use std::{
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State, rejection::QueryRejection},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
 use conn_contract::{SubscribeShellInput, from_json, to_json};
-use conn_engine::Engine;
+use conn_engine::{
+    Engine,
+    task_history::{TASK_HISTORY_DEFAULT_LIMIT, TASK_HISTORY_MAX_LIMIT, TaskHistoryPage},
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -41,6 +49,9 @@ use crate::{
 
 /// The scope every route here needs.
 const SCOPE: &str = "orchestration:read";
+/// The only session subject that may read the task history export and children: the Orbit
+/// agent's read-only relay session (`orbit-agent`'s `relay_args(Access::Observe)`).
+const OBSERVER_SUBJECT: &str = "orbit-agent-conn-observe";
 /// A comment line this often keeps proxies and the reader's idle timer from closing the stream.
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
 /// Checkouts `GET /api/orbit/work` reads, at most.
@@ -52,6 +63,8 @@ pub(super) fn router() -> Router<AppState> {
         .route("/api/orbit/threads/{thread_id}/usage", get(usage))
         .route("/api/orbit/threads/{thread_id}/line-diff", get(line_diff))
         .route("/api/orbit/work", get(work))
+        .route("/api/orbit/threads/{thread_id}/export", get(export))
+        .route("/api/orbit/threads/{thread_id}/children", get(children))
 }
 
 /// The session behind the request, checked off the runtime thread (the auth store may read
@@ -65,6 +78,32 @@ async fn authorize(state: &AppState, headers: &HeaderMap) -> Result<(), Response
     .await
     {
         Ok(Ok(())) => Ok(()),
+        Ok(Err(response)) => Err(*response),
+        Err(error) => {
+            eprintln!("conn-server: orbit route auth task failed: {error}");
+            Err(crate::http::internal_reason("auth_verification_failed"))
+        }
+    }
+}
+
+/// [`authorize`], and the session must be the Orbit agent's observer session. Any other
+/// session, whatever its scopes, is refused with `403`.
+async fn authorize_observer(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    let state = state.clone();
+    let headers = headers.clone();
+    match tokio::task::spawn_blocking(move || {
+        crate::http::require_scope_blocking(&state, &headers, SCOPE)
+            .map(|principal| principal.subject == OBSERVER_SUBJECT)
+    })
+    .await
+    {
+        Ok(Ok(true)) => Ok(()),
+        Ok(Ok(false)) => Err(crate::http::error(
+            StatusCode::FORBIDDEN,
+            "OrbitObserverRequiredError",
+            "forbidden",
+            "observer_required",
+        )),
         Ok(Err(response)) => Err(*response),
         Err(error) => {
             eprintln!("conn-server: orbit route auth task failed: {error}");
@@ -133,6 +172,101 @@ async fn line_diff(
         Ok(None) => thread_not_found(),
         Err(error) => failed("orbit_line_diff_failed", &error),
     }
+}
+
+fn invalid(reason: &str) -> Response {
+    crate::http::error(
+        StatusCode::BAD_REQUEST,
+        "EnvironmentRequestInvalidError",
+        "invalid_request",
+        reason,
+    )
+}
+
+/// The `cursor` and `limit` of a task history page: the limit is 1 to
+/// [`TASK_HISTORY_MAX_LIMIT`], [`TASK_HISTORY_DEFAULT_LIMIT`] when absent.
+fn page_query(
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+) -> Result<(Option<String>, usize), Response> {
+    let Ok(Query(query)) = query else {
+        return Err(invalid("invalid_query"));
+    };
+    let limit = match query.get("limit") {
+        None => TASK_HISTORY_DEFAULT_LIMIT,
+        Some(text) => match text.parse::<usize>() {
+            Ok(limit) if (1..=TASK_HISTORY_MAX_LIMIT).contains(&limit) => limit,
+            _ => return Err(invalid("invalid_limit")),
+        },
+    };
+    let cursor = query.get("cursor").cloned();
+    if cursor.as_deref() == Some("") {
+        return Err(invalid("invalid_cursor"));
+    }
+    Ok((cursor, limit))
+}
+
+fn history_page(page: Result<TaskHistoryPage, String>, reason: &str) -> Response {
+    match page {
+        Ok(TaskHistoryPage::Page(page)) => Json(page).into_response(),
+        Ok(TaskHistoryPage::NotFound) => thread_not_found(),
+        Ok(TaskHistoryPage::InvalidCursor) => invalid("invalid_cursor"),
+        Err(error) => failed(reason, &error),
+    }
+}
+
+/// `GET /api/orbit/threads/{threadId}/export?cursor=&limit=`.
+async fn export(
+    State(state): State<AppState>,
+    Path(thread_id): Path<String>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_observer(&state, &headers).await {
+        return response;
+    }
+    let (cursor, limit) = match page_query(query) {
+        Ok(query) => query,
+        Err(response) => return response,
+    };
+    let engine = match engine(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    history_page(
+        engine.task_history_export(&thread_id, cursor, limit).await,
+        "orbit_export_failed",
+    )
+}
+
+/// `GET /api/orbit/threads/{threadId}/children?cursor=&limit=`: threads whose
+/// `delegatedFrom` is this server's environment and this thread.
+async fn children(
+    State(state): State<AppState>,
+    Path(thread_id): Path<String>,
+    query: Result<Query<HashMap<String, String>>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_observer(&state, &headers).await {
+        return response;
+    }
+    let (cursor, limit) = match page_query(query) {
+        Ok(query) => query,
+        Err(response) => return response,
+    };
+    let engine = match engine(&state) {
+        Ok(engine) => engine,
+        Err(response) => return response,
+    };
+    let environment_id = state.descriptor.borrow()["environmentId"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    history_page(
+        engine
+            .task_history_children(&thread_id, &environment_id, cursor, limit)
+            .await,
+        "orbit_children_failed",
+    )
 }
 
 /// One checkout to read: a project's root or a thread's worktree.

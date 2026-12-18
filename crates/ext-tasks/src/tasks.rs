@@ -174,6 +174,7 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "pr_mode": publish::mode(r).await?,
         "runner": runner::view(runner.as_ref()),
         "pull_request": publish::pull_request(r.id).await?,
+        "last_admission_refusal": r.admission_refusal,
         "needs_attention": r.attention.is_some(),
         "attention": r.attention.as_ref().map(|a| json!({
             "reason": a.reason,

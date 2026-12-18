@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use orbit_extension::{
-    task_merge::{FeedbackSource, GitHubFeedback, MergeEvent, TaskMergeQueue},
+    task_merge::{FailedCheck, FeedbackSource, GitHubFeedback, MergeEvent, TaskMergeQueue},
     task_pull_requests::TaskPullRequests,
 };
 use orbit_proto::instance_check::Commit;
@@ -37,6 +37,11 @@ struct Delivery {
     check_run: Option<Check>,
     sha: Option<Commit>,
     state: Option<String>,
+    /// A commit status's context.
+    context: Option<String>,
+    target_url: Option<String>,
+    /// Why GitHub dequeued a pull request or destroyed a merge group.
+    reason: Option<String>,
     #[serde(default)]
     branches: Vec<BranchName>,
     pull_request: Option<Pull>,
@@ -63,6 +68,24 @@ struct Check {
     conclusion: Option<String>,
     #[serde(default)]
     pull_requests: Vec<PullNumber>,
+    /// A check run's ID; a check suite's is not kept.
+    #[serde(default)]
+    id: Option<u64>,
+    /// A check run's name.
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    details_url: Option<String>,
+}
+
+/// The workflow run ID in a GitHub Actions URL such as `.../actions/runs/{run_id}/job/{job_id}`.
+fn workflow_run(url: &str) -> Option<u64> {
+    let (_, rest) = url.split_once("/actions/runs/")?;
+    rest.split(['/', '?', '#'])
+        .next()?
+        .parse()
+        .ok()
+        .filter(|id| *id != 0)
 }
 
 #[derive(Deserialize)]
@@ -164,6 +187,9 @@ struct Head {
 struct MergeGroup {
     head_ref: String,
     base_ref: String,
+    /// The synthetic merge group commit.
+    #[serde(default)]
+    head_sha: Option<Commit>,
 }
 
 impl MergeGroup {
@@ -188,12 +214,34 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
             } else {
                 delivery.check_run?
             };
-            // A red check is only a reason to read the pull request for a conflict, never for the queue.
+            // A red check is a reason to read the pull request for a conflict and red CI, never for the queue.
             let green = matches!(
                 check.conclusion.as_deref(),
                 Some("success" | "neutral" | "skipped")
             );
+            // A red check run is named, so its first failure is kept even if a rerun turns it green before the read.
+            let failed = (kind == "check_run"
+                && matches!(
+                    check.conclusion.as_deref(),
+                    Some(
+                        "failure"
+                            | "timed_out"
+                            | "cancelled"
+                            | "action_required"
+                            | "startup_failure"
+                            | "stale"
+                    )
+                ))
+            .then(|| {
+                check.name.clone().map(|name| FailedCheck {
+                    name,
+                    id: check.id,
+                    run: check.details_url.as_deref().and_then(workflow_run),
+                })
+            })
+            .flatten();
             Some(MergeEvent::Checks {
+                failed,
                 head: check.head_sha,
                 pulls: check
                     .pull_requests
@@ -210,8 +258,14 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
                 Some("success" | "failure" | "error")
             ) =>
         {
+            let green = delivery.state.as_deref() == Some("success");
             Some(MergeEvent::Checks {
-                green: delivery.state.as_deref() == Some("success"),
+                green,
+                failed: delivery.context.filter(|_| !green).map(|name| FailedCheck {
+                    name,
+                    id: None,
+                    run: delivery.target_url.as_deref().and_then(workflow_run),
+                }),
                 head: delivery.sha?,
                 pulls: Vec::new(),
                 branches: delivery
@@ -234,13 +288,34 @@ fn signal(kind: &str, delivery: Delivery) -> Option<MergeEvent> {
             Some(MergeEvent::PullRequest {
                 number: pull.number,
                 head: pull.head.sha,
+                reopened: false,
             })
         }
-        ("pull_request", Some("opened" | "reopened" | "ready_for_review" | "synchronize")) => {
+        (
+            "pull_request",
+            Some(action @ ("opened" | "reopened" | "ready_for_review" | "synchronize")),
+        ) => {
             let pull = delivery.pull_request?;
             Some(MergeEvent::PullRequest {
                 number: pull.number,
                 head: pull.head.sha,
+                reopened: action == "reopened",
+            })
+        }
+        ("pull_request", Some("dequeued")) => {
+            let pull = delivery.pull_request?;
+            Some(MergeEvent::Dequeued {
+                number: pull.number,
+                head: pull.head.sha,
+                reason: delivery.reason,
+            })
+        }
+        ("merge_group", Some("destroyed")) => {
+            let group = delivery.merge_group?;
+            Some(MergeEvent::MergeGroupDestroyed {
+                number: group.pull_number()?,
+                group: group.head_sha,
+                reason: delivery.reason,
             })
         }
         ("pull_request", Some("closed")) => {
@@ -305,7 +380,9 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
     // does not stop the Factory's handling of the same delivery; the delivery still answers with it afterwards.
     let mut tasks_failed = None;
     if let MergeEvent::Merged {
-        number, merged_at, ..
+        number,
+        head,
+        merged_at,
     } = &event
         && let Ok(tasks) = laravel::resolve::<dyn TaskPullRequests>().await
     {
@@ -318,6 +395,7 @@ pub(super) async fn handle(kind: &str, body: &[u8]) -> ApiResult<usize> {
                     project,
                     *number,
                     base.clone(),
+                    Some(head.clone()),
                     merged_at.unwrap_or_else(Utc::now),
                 )
                 .await
@@ -416,6 +494,57 @@ mod tests {
         assert!(matches!(
             retargeted,
             Some(MergeEvent::PullRequest { number: 7, .. })
+        ));
+        let named = parse(
+            "check_run",
+            json!({"action": "completed", "check_run": {
+                "head_sha": SHA, "conclusion": "timed_out", "id": 11, "name": "Required checks",
+                "details_url": "https://github.com/acme/shop/actions/runs/123/job/456"
+            }}),
+        );
+        assert!(
+            matches!(&named, Some(MergeEvent::Checks { failed: Some(failed), .. })
+                if failed.name == "Required checks" && failed.id == Some(11) && failed.run == Some(123)),
+            "{named:?}"
+        );
+        assert!(matches!(
+            check("failure"),
+            Some(MergeEvent::Checks { failed: None, .. })
+        ));
+
+        let dequeued = parse(
+            "pull_request",
+            json!({"action": "dequeued", "pull_request": pull, "reason": "MANUAL"}),
+        );
+        assert!(
+            matches!(&dequeued, Some(MergeEvent::Dequeued { number: 7, head, reason: Some(reason) })
+                if head.as_str() == SHA && reason == "MANUAL"),
+            "{dequeued:?}"
+        );
+        let destroyed = parse(
+            "merge_group",
+            json!({"action": "destroyed", "reason": "invalidated", "merge_group": {
+                "head_ref": "refs/heads/gh-readonly-queue/main/pr-7-0123", "base_ref": "refs/heads/main",
+                "head_sha": SHA
+            }}),
+        );
+        assert!(
+            matches!(&destroyed, Some(MergeEvent::MergeGroupDestroyed { number: 7, group: Some(group), reason: Some(reason) })
+                if group.as_str() == SHA && reason == "invalidated"),
+            "{destroyed:?}"
+        );
+
+        let reopened = parse(
+            "pull_request",
+            json!({"action": "reopened", "pull_request": pull}),
+        );
+        assert!(matches!(
+            reopened,
+            Some(MergeEvent::PullRequest {
+                number: 7,
+                reopened: true,
+                ..
+            })
         ));
         let retitled = parse(
             "pull_request",

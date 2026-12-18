@@ -117,7 +117,7 @@ sequenceDiagram
     alt mergeable unknown
       G--xC: 409 tasks.mergeability_unknown<br/>retryable · no round
       %%> Errors:
-      %%> - GitHub often answers `null` on the first read while it computes mergeability, and may send no event when it is done. Call Resolve conflicts again, or a later relevant event checks again
+      %%> - GitHub often answers `null` on the first read while it computes mergeability, and may send no event when it is done. Call Resolve conflicts again, or a later relevant event or the Factory's reconciliation tick, every two minutes, checks again; an event that finds it unknown starts nothing and keeps no timer
       %%> - an event that gets this answer checks again in the background after 2, 4 and 8 seconds, each time under the task lock, and stops at the first other answer; it reads GitHub and runs no CI. A pull request still unknown after the fourth check is logged as a warning for investigation, and nothing else changes
     else mergeable true
       G--xC: 409 tasks.no_conflict<br/>no round

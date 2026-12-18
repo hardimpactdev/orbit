@@ -14,9 +14,22 @@ use crate::{
 };
 
 mod reactive;
+mod state;
+
+pub(super) use reactive::reconcile_tick;
 
 const FACTORY: &str = "factory";
 pub(super) const TASKS: &str = "tasks";
+
+/// The GitHub account whose own same-repository pull requests to the default branch count as reviewed: Orbit's owner,
+/// `nckrtl`, matched by the stable account ID of the pull request's author, never by a commit email or display name.
+pub(super) const TRUSTED_AUTHOR_ID: u64 = 18_613_261;
+
+/// GitHub Actions' App ID: the only App whose `Required checks` run counts.
+const GITHUB_ACTIONS_APP_ID: u64 = 15_368;
+
+/// The aggregate job a repository's GitHub Actions CI reports last, when it has one.
+const REQUIRED_CHECKS: &str = "Required checks";
 
 pub(super) struct Queue;
 
@@ -250,8 +263,20 @@ pub(super) async fn connected_repository(host: &dyn Host, project: i64) -> HostR
     })
 }
 
+/// Who opened a pull request, read from its live author only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Author {
+    /// The Project's GitHub App bot.
+    App,
+    /// [`TRUSTED_AUTHOR_ID`], a GitHub user.
+    Trusted,
+    /// Anyone else.
+    Other,
+}
+
 impl Repository {
-    pub(super) async fn pull(&self, number: u64) -> HostResult<PullRequest> {
+    /// Reads a pull request whose head and base are both in the Project's repository, whoever opened it.
+    pub(super) async fn pull_any(&self, number: u64) -> HostResult<PullRequest> {
         let pull = self
             .github
             .pull_request(number)
@@ -260,23 +285,49 @@ impl Repository {
         if !same_repository(&pull, &self.name) {
             return Err(outside_task());
         }
-        let bot_login = format!("{}[bot]", self.app_slug);
-        if pull.user.kind != "Bot"
-            || !pull.user.login.eq_ignore_ascii_case(&bot_login)
-            || self
-                .github
-                .app_bot(&self.app_slug)
-                .await
-                .map_err(github_error)?
-                .id
-                != pull.user.id
-        {
+        Ok(pull)
+    }
+
+    /// [`Self::pull_any`], refused unless the Orbit GitHub App opened it.
+    pub(super) async fn pull(&self, number: u64) -> HostResult<PullRequest> {
+        let pull = self.pull_any(number).await?;
+        if self.author(&pull).await? != Author::App {
             return Err(Refusal::conflict(
                 "tasks.pr_merge.outside_author",
                 "The Orbit GitHub App did not open this pull request.",
             ));
         }
         Ok(pull)
+    }
+
+    /// Classifies the pull request's author. Only an author that looks like the App bot costs a read, to confirm the
+    /// bot's account ID.
+    pub(super) async fn author(&self, pull: &PullRequest) -> HostResult<Author> {
+        if pull.user.kind == "User" && pull.user.id == TRUSTED_AUTHOR_ID {
+            return Ok(Author::Trusted);
+        }
+        if !self.looks_like_app(pull) {
+            return Ok(Author::Other);
+        }
+        let bot = self
+            .github
+            .app_bot(&self.app_slug)
+            .await
+            .map_err(github_error)?;
+        Ok(if bot.id == pull.user.id {
+            Author::App
+        } else {
+            Author::Other
+        })
+    }
+
+    /// Whether the author's type and login are the App bot's, before its ID is checked.
+    pub(super) fn looks_like_app(&self, pull: &PullRequest) -> bool {
+        pull.user.kind == "Bot"
+            && pull
+                .user
+                .login
+                .eq_ignore_ascii_case(&format!("{}[bot]", self.app_slug))
     }
 }
 
@@ -288,14 +339,17 @@ async fn admit(
     pull: &PullRequest,
 ) -> HostResult<()> {
     let head = reviewed_head(reviews, task, pull).await?;
+    if let Some(hold) = state::read(repository.project, pull.number)
+        .await?
+        .hold(&head)
+    {
+        return Err(hold);
+    }
     if pull.mergeable == Some(false) {
         return Err(conflicted(pull.number));
     }
     if !ci_green(repository, &head).await? {
-        return Err(Refusal::conflict(
-            "tasks.pr_merge.ci_not_green",
-            "CI has not passed on the pull request head.",
-        ));
+        return Err(ci_not_green());
     }
     if queued(repository, pull, &head).await? {
         return Ok(());
@@ -403,13 +457,29 @@ fn same_repository(pull: &PullRequest, repository: &str) -> bool {
     }
 }
 
+fn ci_not_green() -> Refusal {
+    Refusal::conflict(
+        "tasks.pr_merge.ci_not_green",
+        "CI has not passed on the pull request head.",
+    )
+}
+
+/// Green CI on a head: every check run completed as `success`, `neutral` or `skipped`, every commit status `success`,
+/// and at least one of them a `success`. When a run is named `Required checks`, the aggregate job of the repository's
+/// GitHub Actions CI, only a successful one that GitHub Actions itself reported counts: another App's run of that name
+/// never satisfies it.
 fn green_ci(runs: &[CheckRun], statuses: &[CommitStatus]) -> bool {
+    let required_from_actions = runs
+        .iter()
+        .filter(|run| run.name == REQUIRED_CHECKS)
+        .all(|run| run.app.as_ref().map(|app| app.id) == Some(GITHUB_ACTIONS_APP_ID));
     // GitHub accepts neutral and skipped jobs for branch protection. Still require a successful
     // check or status so an untested commit cannot pass on an empty or entirely skipped CI run.
-    (runs
-        .iter()
-        .any(|run| run.conclusion.as_deref() == Some("success"))
-        || !statuses.is_empty())
+    required_from_actions
+        && (runs
+            .iter()
+            .any(|run| run.conclusion.as_deref() == Some("success"))
+            || !statuses.is_empty())
         && runs.iter().all(|run| {
             run.status == "completed"
                 && matches!(
@@ -470,6 +540,8 @@ mod tests {
             status: "completed".into(),
             conclusion: Some("skipped".into()),
             app: None,
+            id: None,
+            details_url: None,
         };
         let mut status = CommitStatus {
             context: "build".into(),
@@ -491,5 +563,43 @@ mod tests {
         ));
         run.status = "in_progress".into();
         assert!(!green_ci(&[run], &[]));
+    }
+
+    #[test]
+    fn required_checks_count_only_from_github_actions() {
+        let required = |app: Option<u64>| CheckRun {
+            name: REQUIRED_CHECKS.into(),
+            head_sha: "a".repeat(40),
+            status: "completed".into(),
+            conclusion: Some("success".into()),
+            app: app.map(|id| crate::github::CheckApp { id, slug: None }),
+            id: Some(1),
+            details_url: None,
+        };
+        assert!(green_ci(&[required(Some(GITHUB_ACTIONS_APP_ID))], &[]));
+        assert!(!green_ci(&[required(Some(42))], &[]));
+        assert!(!green_ci(&[required(None)], &[]));
+        assert!(!green_ci(
+            &[required(Some(GITHUB_ACTIONS_APP_ID)), required(Some(42))],
+            &[]
+        ));
+    }
+
+    #[test]
+    fn workflow_runs_are_read_from_actions_details_urls() {
+        use crate::github::workflow_run;
+        assert_eq!(
+            workflow_run("https://github.com/o/r/actions/runs/123/job/456"),
+            Some(123)
+        );
+        assert_eq!(
+            workflow_run("https://github.com/o/r/actions/runs/123?pr=1"),
+            Some(123)
+        );
+        assert_eq!(workflow_run("https://ci.example/build/123"), None);
+        assert_eq!(
+            workflow_run("https://github.com/o/r/actions/runs/x/job/1"),
+            None
+        );
     }
 }

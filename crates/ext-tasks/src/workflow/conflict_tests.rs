@@ -1,15 +1,12 @@
-//! A signed event that finds GitHub's mergeability unknown checks again in the background a bounded number of times
-//! (`task/resolve-conflicts`), while `task:resolve-conflicts` answers the refusal to its caller and checks nothing
-//! again. The checks run against the wake tests' fake Host and merge queue, with no real delays.
-
-use std::time::Duration;
+//! A signed event or the Factory's periodic reconciliation that finds GitHub's mergeability unknown starts nothing and
+//! keeps no timer: the next read decides (`task/resolve-conflicts`), while `task:resolve-conflicts` answers the refusal
+//! to its caller. The checks run against the wake tests' fake Host and merge queue.
 
 use orbit_extension::task_merge::{ConflictCheck, LivePullRequest};
 
 use super::{park_tests::approved, *};
 use crate::conflict;
 
-const NO_DELAYS: &[Duration] = &[Duration::ZERO; 3];
 /// A target commit older than `BASE`, the target's tip.
 const OLD: &str = "0123456789abcdef0123456789abcdef01234569";
 
@@ -105,20 +102,13 @@ async fn rounds(task: i64) -> i64 {
         .unwrap_or(0)
 }
 
-/// Runs the event with no delays: answers the event's own answer and how many checks its re-check ran.
-async fn event(fake: &Arc<Fake>, task: i64) -> (ConflictCheck, Option<usize>) {
-    let (check, recheck) = conflict::rechecked(fake.host(), task, 7, NO_DELAYS)
-        .await
-        .unwrap();
-    let attempts = match recheck {
-        Some(recheck) => Some(recheck.await.unwrap()),
-        None => None,
-    };
-    (check, attempts)
+/// One event, as a webhook or a reconciliation tick sends it.
+async fn event(fake: &Arc<Fake>, task: i64) -> ConflictCheck {
+    conflict::event(fake.host(), task, 7).await.unwrap()
 }
 
 #[laravel::test(app = app)]
-async fn an_event_that_finds_mergeability_unknown_starts_the_round_once_github_reports_the_conflict(
+async fn an_unknown_mergeability_starts_nothing_and_a_later_read_starts_the_round(
     _app: Application,
 ) {
     let group = published_for_a_round().await;
@@ -130,53 +120,27 @@ async fn an_event_that_finds_mergeability_unknown_starts_the_round_once_github_r
     )
     .await;
 
-    let (check, recheck) = conflict::rechecked(fake.host(), group.id, 7, NO_DELAYS)
-        .await
-        .unwrap();
-    // The event answers at once, having started nothing.
-    assert_eq!(check, ConflictCheck::None);
+    // Each read answers at once, starts nothing and leaves nothing running in the background.
+    assert_eq!(event(&fake, group.id).await, ConflictCheck::None);
+    tokio::task::yield_now().await;
+    assert_eq!(reads(&queue), 1);
+    assert_eq!(event(&fake, group.id).await, ConflictCheck::None);
+    assert_eq!(reads(&queue), 2);
     assert_eq!(rounds(group.id).await, 0);
 
-    assert_eq!(recheck.expect("a re-check").await.unwrap(), 3);
+    // The reconciler's next read finds the conflict.
+    assert_eq!(event(&fake, group.id).await, ConflictCheck::Started);
     assert_eq!(reads(&queue), 3);
     assert_eq!(rounds(group.id).await, 1);
 }
 
 #[laravel::test(app = app)]
-async fn a_mergeability_that_stays_unknown_ends_after_three_more_checks(_app: Application) {
-    let group = published_for_a_round().await;
-    let fake = fake("awake").await;
-    let queue = github(Vec::new(), live(None, BASE)).await;
-
-    assert_eq!(event(&fake, group.id).await, (ConflictCheck::None, Some(4)));
-    assert_eq!(reads(&queue), 4);
-    assert_eq!(rounds(group.id).await, 0);
-}
-
-#[laravel::test(app = app)]
-async fn a_clean_answer_or_another_refusal_stops_the_recheck(_app: Application) {
-    let group = published_for_a_round().await;
-    let fake = fake("awake").await;
-    let queue = github(vec![live(None, BASE)], live(Some(true), BASE)).await;
-    assert_eq!(event(&fake, group.id).await, (ConflictCheck::None, Some(2)));
-    assert_eq!(reads(&queue), 2);
-
-    // The pull request's head moved: `tasks.publication_moved` is no unknown mergeability either.
-    let mut moved = live(None, BASE);
-    moved.head = commit(OLD);
-    let queue = github(vec![live(None, BASE)], moved).await;
-    assert_eq!(event(&fake, group.id).await, (ConflictCheck::None, Some(2)));
-    assert_eq!(reads(&queue), 2);
-    assert_eq!(rounds(group.id).await, 0);
-}
-
-#[laravel::test(app = app)]
-async fn an_event_that_github_answers_at_once_starts_no_recheck(_app: Application) {
+async fn an_event_that_github_answers_at_once_starts_the_round(_app: Application) {
     let group = published_for_a_round().await;
     let fake = fake("awake").await;
     let queue = github(Vec::new(), live(Some(false), BASE)).await;
 
-    assert_eq!(event(&fake, group.id).await, (ConflictCheck::Started, None));
+    assert_eq!(event(&fake, group.id).await, ConflictCheck::Started);
     assert_eq!(reads(&queue), 1);
 }
 
@@ -190,7 +154,7 @@ async fn resolve_conflicts_answers_unknown_mergeability_and_checks_nothing_again
 
     let refused = conflict::request(fake.host(), group.id).await.unwrap_err();
     assert_eq!(refused.code, "tasks.mergeability_unknown", "{refused:?}");
-    // `request` returns the refusal itself; only `event` starts a re-check, so nothing reads GitHub again.
+    // `request` returns the refusal itself and nothing reads GitHub again.
     tokio::task::yield_now().await;
     assert_eq!(reads(&queue), 1);
     assert_eq!(rounds(group.id).await, 0);

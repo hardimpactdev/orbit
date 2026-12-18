@@ -8,7 +8,7 @@
 //! - a pull request merged into another branch than the default records nothing, with or without Factory, also across a
 //!   Gateway start;
 //! - a task still at work when its pull request merges is not stopped: the merge is held, flagged, and ends with
-//!   `task:complete`;
+//!   `task:complete`; merged into the default branch at its recorded publication, it ends at once;
 //! - a macOS task frees its VM slot, and the host's oldest queued start asks for its copy.
 
 use std::sync::{
@@ -569,6 +569,39 @@ async fn a_merge_while_the_task_runs_is_held_for_the_operator(app: Application) 
         "{done:?}"
     );
     completed(&s, task).await;
+}
+
+/// A pull request merged into the default branch at the task's recorded publication while the task is still at work
+/// ends it at once: the reviewed commit is what landed, so nothing is left for its round to publish.
+#[laravel::test(app = app)]
+async fn a_merge_of_the_published_head_ends_a_task_still_at_work(app: Application) {
+    let (s, project) = gateway(&app, false).await;
+    branch_from_main().await;
+    let (task, instance) = published(project, "running", RECORDED).await;
+
+    merged_into(&s, RECORDED, Some("main")).await;
+    completed(&s, task).await;
+    assert!(merged_at(task).await.is_some());
+    assert!(instances::get(instance).await.unwrap().is_none());
+    assert_eq!(operations("tasks.complete").await, [db::Status::Succeeded]);
+}
+
+/// Merged into the default branch at a head other than the recorded publication, a task still at work keeps the hold.
+#[laravel::test(app = app)]
+async fn a_merge_of_another_head_into_the_default_branch_holds_a_task_still_at_work(
+    app: Application,
+) {
+    let (s, project) = gateway(&app, false).await;
+    branch_from_main().await;
+    let (task, instance) = published(project, "reviewing", RECORDED).await;
+
+    merged_into(&s, MERGED, Some("main")).await;
+    let shown = attention(&s, task, "pull_request_merged").await;
+    assert_eq!(shown["status"], "reviewing", "{shown}");
+    assert!(merged_at(task).await.is_some());
+    crate::extensions::settle_background().await;
+    assert!(instances::get(instance).await.unwrap().is_some());
+    assert!(operations("tasks.complete").await.is_empty());
 }
 
 /// A Gateway restart after a held task's agents finished (its approval recorded, the end not run yet) ends it at start,

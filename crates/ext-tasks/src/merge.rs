@@ -126,6 +126,48 @@ impl TaskReviews for Reviews {
         })
     }
 
+    fn published_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+        Box::pin(async move {
+            store::sql(
+                "SELECT DISTINCT t.project_id FROM task_publications p JOIN tasks t ON t.id = p.task_id
+                 WHERE t.parent_id IS NULL AND t.ended_at IS NULL ORDER BY t.project_id",
+            )?
+            .select()
+            .await
+            .map_err(database_error)?
+            .iter()
+            .map(|row| row.try_get(0))
+            .collect::<laravel::Result<_>>()
+            .map_err(database_error)
+        })
+    }
+
+    fn set_admission_refusal(
+        &self,
+        task: i64,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, HostResult<()>> {
+        Box::pin(async move {
+            crate::tasks::transaction(async {
+                let changed = store::sql(
+                    "UPDATE tasks SET admission_refusal = ?2
+                     WHERE id = ?1 AND parent_id IS NULL AND ended_at IS NULL
+                       AND admission_refusal IS NOT ?2",
+                )?
+                .bind(task)
+                .bind(reason.as_deref())
+                .update()
+                .await
+                .map_err(database_error)?;
+                if changed > 0 {
+                    workflow::changed(task).await?;
+                }
+                Ok(())
+            })
+            .await
+        })
+    }
+
     fn conflict_event(
         &self,
         host: Arc<dyn Host>,

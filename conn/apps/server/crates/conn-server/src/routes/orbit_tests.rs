@@ -54,12 +54,15 @@ struct Server {
     root: PathBuf,
     addr: std::net::SocketAddr,
     engine: Arc<SqliteEngine>,
+    auth: Arc<auth::AuthStore>,
     /// The engine's one provider: a test sends its sessions typed provider events.
     fake: Arc<conn_engine::fake::FakeProvider>,
     /// A session with every standard scope.
     token: String,
     /// A session without `orchestration:read`.
     narrow: String,
+    /// The Orbit agent's observer session: `orchestration:read` and the observer subject.
+    observer: String,
 }
 
 async fn serve() -> Server {
@@ -88,16 +91,21 @@ async fn serve_in(dir: TempDir, root: PathBuf) -> Server {
     config.checkpoints = true;
     let engine = Arc::new(SqliteEngine::open(config).unwrap());
     let auth = auth::AuthStore::in_memory();
-    let issue = |scopes: Vec<String>| {
+    let issue_as = |scopes: Vec<String>, subject: Option<&str>| {
         auth.issue_session(auth::SessionRequest {
             scopes,
             label: None,
-            subject: None,
+            subject: subject.map(str::to_owned),
             ttl_ms: auth::SESSION_TTL_MS,
         })
         .unwrap()
         .token
     };
+    let issue = |scopes: Vec<String>| issue_as(scopes, None);
+    let observer = issue_as(
+        vec!["orchestration:read".into()],
+        Some("orbit-agent-conn-observe"),
+    );
     let token = issue(
         auth::STANDARD_SCOPES
             .iter()
@@ -125,6 +133,8 @@ async fn serve_in(dir: TempDir, root: PathBuf) -> Server {
         fake,
         token,
         narrow,
+        observer,
+        auth,
     }
 }
 
@@ -212,6 +222,8 @@ async fn every_route_needs_a_session_with_orchestration_read() {
         "/api/orbit/threads/t1/usage",
         "/api/orbit/threads/t1/line-diff",
         "/api/orbit/work",
+        "/api/orbit/threads/t1/export",
+        "/api/orbit/threads/t1/children",
     ] {
         let (status, body) = server.get(path, None).await;
         assert_eq!(status, 401, "{path}");
@@ -495,3 +507,228 @@ async fn events_give_the_current_state_then_live_turns() {
 
 #[path = "open_requests.rs"]
 mod open_requests;
+
+/// Every page of `/export` for `thread`, following cursors with `limit`.
+async fn export_pages(server: &Server, thread: &str, limit: usize) -> (Vec<Value>, Vec<String>) {
+    let (mut items, mut bodies) = (vec![], vec![]);
+    let mut cursor: Option<String> = None;
+    for _ in 0..200 {
+        let query = cursor
+            .as_ref()
+            .map_or(String::new(), |c| format!("&cursor={c}"));
+        let path = format!("/api/orbit/threads/{thread}/export?limit={limit}{query}");
+        let (status, page) = server.get(&path, Some(&server.observer)).await;
+        assert_eq!(status, 200, "{page}");
+        items.extend(page["items"].as_array().unwrap().iter().cloned());
+        bodies.push(page.to_string());
+        if page["hasMore"] == false {
+            return (items, bodies);
+        }
+        cursor = Some(page["nextCursor"].as_str().unwrap().to_owned());
+    }
+    panic!("paging never ended");
+}
+
+/// Only the observer session reads the export and children: a session with every scope, or
+/// read-scoped under another subject, is refused.
+#[tokio::test(flavor = "current_thread")]
+async fn orbit_task_history_needs_the_observer_session() {
+    let server = serve().await;
+    server.create("t1").await;
+    let auth = server.auth.clone();
+    let other_reader = auth
+        .issue_session(auth::SessionRequest {
+            scopes: vec!["orchestration:read".into()],
+            label: None,
+            subject: Some("orbit-agent-conn-prompt".into()),
+            ttl_ms: auth::SESSION_TTL_MS,
+        })
+        .unwrap()
+        .token;
+    let observer_without_scope = auth
+        .issue_session(auth::SessionRequest {
+            scopes: vec!["terminal:read".into()],
+            label: None,
+            subject: Some("orbit-agent-conn-observe".into()),
+            ttl_ms: auth::SESSION_TTL_MS,
+        })
+        .unwrap()
+        .token;
+    for path in [
+        "/api/orbit/threads/t1/export",
+        "/api/orbit/threads/t1/children",
+    ] {
+        for token in [&server.token, &other_reader] {
+            let (status, body) = server.get(path, Some(token)).await;
+            assert_eq!(status, 403, "{path}: {body}");
+            assert_eq!(body["reason"], "observer_required");
+            assert!(body.get("items").is_none() && body.get("children").is_none());
+        }
+        let (status, body) = server.get(path, Some(&observer_without_scope)).await;
+        assert_eq!(status, 403, "{path}");
+        assert_eq!(body["requiredPermission"], "orchestration:read");
+        let (status, body) = server.get(path, Some(&server.observer)).await;
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    // The observer still reads the other routes; they keep their generic read rule.
+    let (status, _) = server
+        .get("/api/orbit/threads/t1/usage", Some(&server.observer))
+        .await;
+    assert_eq!(status, 200);
+    let (status, _) = server
+        .get("/api/orbit/threads/t1/usage", Some(&other_reader))
+        .await;
+    assert_eq!(status, 200);
+}
+
+/// The export over HTTP: the thread's own messages in order, redacted, paged; errors for an
+/// unknown thread, a bad limit and a bad cursor.
+#[tokio::test(flavor = "current_thread")]
+async fn orbit_task_history_exports_redacted_pages() {
+    let server = serve().await;
+    server.create("t1").await;
+    server.send("t1", 1, "first prompt").await;
+    server.wait_turns("t1", 1).await;
+    server.send("t1", 2, "second prompt").await;
+    server.wait_turns("t1", 2).await;
+
+    let (items, bodies) = export_pages(&server, "t1", 1).await;
+    let (all, _) = export_pages(&server, "t1", 500).await;
+    assert_eq!(items, all);
+    assert!(bodies.len() >= 4, "{bodies:?}");
+    let users: Vec<&str> = items
+        .iter()
+        .filter(|e| e["role"] == "user")
+        .map(|e| e["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(users, ["first prompt", "second prompt"]);
+    assert!(items.iter().any(|e| e["type"] == "assistant_message"));
+    let allowed = [
+        "itemId",
+        "runId",
+        "type",
+        "role",
+        "status",
+        "startedAt",
+        "completedAt",
+        "updatedAt",
+        "text",
+        "textOmitted",
+        "createdBy",
+        "inputIntent",
+        "phase",
+        "attachmentCount",
+        "streaming",
+    ];
+    for entry in &items {
+        for key in entry.as_object().unwrap().keys() {
+            assert!(allowed.contains(&key.as_str()), "{key} in {entry}");
+        }
+    }
+    for body in &bodies {
+        assert!(!body.contains("Secret title"), "{body}");
+    }
+    let (_, page) = server
+        .get("/api/orbit/threads/t1/export", Some(&server.observer))
+        .await;
+    assert_eq!(page["version"], 1);
+    assert_eq!(page["threadId"], "t1");
+    assert_eq!(page["delegatedFrom"], Value::Null);
+    assert_eq!(page["hasMore"], false);
+
+    for (path, status, reason) in [
+        ("/api/orbit/threads/nope/export", 404, "thread_not_found"),
+        ("/api/orbit/threads/nope/children", 404, "thread_not_found"),
+        ("/api/orbit/threads/t1/export?limit=0", 400, "invalid_limit"),
+        (
+            "/api/orbit/threads/t1/export?limit=501",
+            400,
+            "invalid_limit",
+        ),
+        ("/api/orbit/threads/t1/export?limit=x", 400, "invalid_limit"),
+        (
+            "/api/orbit/threads/t1/export?cursor=",
+            400,
+            "invalid_cursor",
+        ),
+        (
+            "/api/orbit/threads/t1/export?cursor=bogus",
+            400,
+            "invalid_cursor",
+        ),
+        (
+            "/api/orbit/threads/t1/children?cursor=bogus",
+            400,
+            "invalid_cursor",
+        ),
+    ] {
+        let (got, body) = server.get(path, Some(&server.observer)).await;
+        assert_eq!(
+            (got, &body["reason"]),
+            (status, &json!(reason)),
+            "{path}: {body}"
+        );
+    }
+}
+
+/// `/children` lists the threads delegated from this environment's thread, paged by id.
+#[tokio::test(flavor = "current_thread")]
+async fn orbit_delegated_children_are_listed_by_parent() {
+    let server = serve().await;
+    server.create("parent").await;
+    for (id, environment) in [
+        ("child-2", "env-test"),
+        ("child-1", "env-test"),
+        ("foreign", "env-other"),
+    ] {
+        let input = json!({
+            "commandId": id, "threadId": id, "projectId": server.project_id(),
+            "title": "Child", "runtimeMode": "full-access", "interactionMode": "default",
+            "modelSelection": {"instanceId": "claudeAgent", "model": "claude-haiku-4-5"},
+            "workspaceStrategy": {"type": "root"},
+            "delegatedFrom": {"environmentId": environment, "threadId": "parent",
+                "title": "Secret title"},
+        });
+        server.engine.launch_thread(input).await.unwrap();
+    }
+    let (status, page) = server
+        .get(
+            "/api/orbit/threads/parent/children?limit=1",
+            Some(&server.observer),
+        )
+        .await;
+    assert_eq!(status, 200, "{page}");
+    assert!(!page.to_string().contains("Secret"), "{page}");
+    assert_eq!(page["environmentId"], "env-test");
+    assert_eq!(page["children"][0]["threadId"], "child-1");
+    assert_eq!(
+        page["children"][0]["delegatedFrom"],
+        json!({"environmentId": "env-test", "threadId": "parent"})
+    );
+    assert_eq!(page["hasMore"], true);
+    let cursor = page["nextCursor"].as_str().unwrap();
+    let (_, rest) = server
+        .get(
+            &format!("/api/orbit/threads/parent/children?limit=1&cursor={cursor}"),
+            Some(&server.observer),
+        )
+        .await;
+    assert_eq!(rest["children"].as_array().unwrap().len(), 1, "{rest}");
+    assert_eq!(rest["children"][0]["threadId"], "child-2");
+    assert_eq!(rest["hasMore"], false);
+    // A child's export names its parent; a child has no children.
+    let (_, child) = server
+        .get("/api/orbit/threads/child-1/export", Some(&server.observer))
+        .await;
+    assert_eq!(
+        child["delegatedFrom"],
+        json!({"environmentId": "env-test", "threadId": "parent"})
+    );
+    let (_, none) = server
+        .get(
+            "/api/orbit/threads/child-1/children",
+            Some(&server.observer),
+        )
+        .await;
+    assert_eq!(none["children"], json!([]));
+}
