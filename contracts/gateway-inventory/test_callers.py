@@ -109,9 +109,9 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (37, 84, 0))
-        self.assertEqual(counts["served_ids_called"], 54)
-        self.assertEqual(counts["served_ids_called_by"], {"conn": 50, "orbit": 4, "orbit_local": 2})
+                          counts["use_records_test_only"]), (38, 85, 0))
+        self.assertEqual(counts["served_ids_called"], 55)
+        self.assertEqual(counts["served_ids_called_by"], {"conn": 51, "orbit": 4, "orbit_local": 2})
         # 3H-5a: Station files threads and reads their filings on the Hub, all three served.
         filings = sorted((c["method"], c["id"]) for c in self.calls
                          if c["client"] == "conn-server thread_filings")
@@ -138,7 +138,7 @@ class RealTree(unittest.TestCase):
         self.assertNotIn("test-only", {s for s, _ in state.values()})
         self.assertEqual([o for o in self.other if o["kind"] == "classified"], [])
         arms = [c for c in self.calls if c["kind"] == "allowlist"]
-        self.assertEqual(len(arms), 37)
+        self.assertEqual(len(arms), 38)
         self.assertTrue(all(c["status"] == "supported" and c["id"] for c in arms))
 
 

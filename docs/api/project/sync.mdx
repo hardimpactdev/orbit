@@ -1,0 +1,49 @@
+---
+title: "project:sync"
+sidebarTitle: "project:sync"
+openapi: "/openapi.json GET /api/v1/project-sync"
+description: "Read one consistent snapshot of the Projects, Project icons and General-thread filings the caller reaches."
+---
+
+Read everything a Commander client needs to reconcile its Project sidebar in one request: the Projects you reach with their shared icons, and the General-thread filings in the Conn environments you reach. The Gateway reads the whole snapshot in one database transaction, so every filing names a Project in the same snapshot.
+
+```bash
+curl -s "$GATEWAY/api/v1/project-sync"
+```
+
+```json
+{"data":{"environments":["env-acme-dev"],"projects":[{"id":1,"slug":"acme","name":"Acme","icon":{"kind":"lucide","name":"rocket","color":"sky"},"icon_revision":1}],"filings":[{"environment_id":"env-acme-dev","thread_id":"thread-1","project_id":1,"updated_at":"2026-01-01T00:00:00Z"}],"limits":{"projects":5000,"filings":50000}}}
+```
+
+Over MCP, call the read-only tool `project-sync` without arguments.
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity and the browser origin check (see [Authentication](/api/overview#authentication)). The Gateway then filters every row by the caller's own node and node access grants. MCP callers get the same filter. No profile or environment identity in the request counts as access.
+- **Environments**: `environments` lists each Conn environment, of an Orbit Instance or a host Node, whose serving node is the caller or a node the caller holds a direct grant to. Gateway authority alone does not reach another node's environment.
+- **Projects**: The Projects the caller reaches (Gateway authority, or being or holding a grant to the Project's own node or a node hosting one of its Instances), plus every Project filed in a listed environment, ordered by `id`.
+- **Filings**: Every filing in a listed environment, ordered by environment, then thread ID.
+- **Reconciling**: A thread in a listed environment with no filing is unfiled. A filing whose `project_id` changed was moved. An `icon` of `null` means the Project has no icon or it was cleared. An environment that is not listed says nothing about its threads.
+- **Row caps**: A snapshot over 5,000 Projects or 50,000 filings returns `422 project_sync.too_large`. The Gateway never returns part of a snapshot.
+- **No side effects**: The read changes nothing, makes no node contact and starts no Operation.
+
+## Response fields
+
+| Field | Description |
+| --- | --- |
+| `environments` | The Conn environment IDs whose filings the snapshot holds in full. |
+| `projects[]` | `id`, `slug`, `name`, `icon` (see [`project:update`](/api/project/update)) or `null`, and `icon_revision`, the revision an icon write names as `expected_icon_revision`. |
+| `filings[]` | `environment_id`, `thread_id`, `project_id` and `updated_at`, when the thread was last filed or moved. |
+| `limits` | The row caps: `projects` (5,000) and `filings` (50,000). |
+
+## Flow
+
+<div className="flow-at" data-chart="project/sync"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden` | Unknown WireGuard peer or forbidden cross-origin browser request. |
+| `422` | `project_sync.too_large` | The snapshot exceeds a row cap. `details.kind` is `projects` or `filings` and `details.limit` is the cap. |
+| `500` | `internal` | Internal database error. |

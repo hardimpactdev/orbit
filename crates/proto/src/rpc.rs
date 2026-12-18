@@ -323,6 +323,62 @@ impl Call for DatabaseQuery {
     type Reply = QueryRows;
 }
 
+/// `nats.inspect`: a read-only look at the `nats` role's broker on the node, for the Hub's installed-broker probe.
+/// The agent reads the unit, its main process, its effective config and the store, and changes nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerInspect {
+    /// The ports the broker should listen on; another process holding one is reported in
+    /// [`BrokerInspection::foreign`].
+    pub ports: Vec<u16>,
+}
+
+impl Call for BrokerInspect {
+    const KIND: &'static str = kind::BROKER_INSPECT;
+    type Reply = BrokerInspection;
+}
+
+/// What `nats.inspect` reads. Public facts only: SHA-256 digests stand for files, the PEM and any secret-bearing
+/// argument never leave the node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerInspection {
+    /// The systemd unit read, `nats-server.service`.
+    pub unit: String,
+    /// The program the unit file's `ExecStart=` runs, `None` without a unit file.
+    pub exec_start: Option<String>,
+    /// [`Self::exec_start`] with every symlink resolved on the node (a legacy unit runs
+    /// `/opt/orbit-runtime/current/bin/nats-server`, and `current` names a release), `None` when it does not resolve.
+    #[serde(default)]
+    pub exec_start_resolved: Option<String>,
+    /// The unit's live main process.
+    pub main_pid: Option<u32>,
+    /// The main process's executable path and SHA-256.
+    pub executable: Option<String>,
+    pub executable_sha256: Option<String>,
+    /// The main process's arguments; values of secret-bearing flags read `[REDACTED]`.
+    pub args: Vec<String>,
+    /// The config file the main process reads (`-c`/`--config`).
+    pub config_path: Option<String>,
+    /// SHA-256 of the effective config at the role's path, includes expanded.
+    pub config_sha256: Option<String>,
+    pub server_name: Option<String>,
+    pub jetstream: bool,
+    /// The JetStream store the config names.
+    pub store_dir: Option<String>,
+    /// The owner of the role's store folder (`nats`, or `uid N`), `None` when it is missing.
+    pub store_owner: Option<String>,
+    /// The auth callout issuer the config names.
+    pub issuer: Option<String>,
+    /// The nkey users (public keys) the config names.
+    pub users: Vec<String>,
+    /// The WebSocket TLS certificate file the config names, and the SHA-256 of its first certificate (never the key).
+    pub websocket_cert_file: Option<String>,
+    pub websocket_certificate_sha256: Option<String>,
+    /// The main process's TCP listeners.
+    pub listeners: Vec<std::net::SocketAddr>,
+    /// Listeners on [`BrokerInspect::ports`] held by another process.
+    pub foreign: Vec<std::net::SocketAddr>,
+}
+
 /// `firewall.list`: reads the node's saved rules and its live nftables table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FirewallList {}
@@ -476,6 +532,7 @@ pub mod kind {
     pub const DATABASE_TABLES: &str = "database.tables";
     pub const DATABASE_SCHEMA: &str = "database.schema";
     pub const DATABASE_QUERY: &str = "database.query";
+    pub const BROKER_INSPECT: &str = "nats.inspect";
 
     /// Every call kind.
     pub const ALL: &[&str] = &[
@@ -493,6 +550,7 @@ pub mod kind {
         DATABASE_TABLES,
         DATABASE_SCHEMA,
         DATABASE_QUERY,
+        BROKER_INSPECT,
     ];
 }
 
@@ -551,6 +609,9 @@ pub trait Handler: Send + Sync + 'static {
     }
 
     fn tool_scan(&self, call: ToolScan) -> Result<ToolScanReply, String>;
+    fn broker_inspect(&self, _: BrokerInspect) -> Result<BrokerInspection, String> {
+        Err("rpc.unknown: no nats.inspect handler".into())
+    }
     fn database_tables(&self, call: DatabaseTables) -> Result<TableNames, String>;
     fn database_schema(&self, call: DatabaseSchema) -> Result<SchemaTables, String>;
     fn database_query(&self, call: DatabaseQuery) -> Result<QueryRows, String>;
@@ -661,6 +722,7 @@ async fn answer<H: Handler>(node: &str, key: &SealKey, handler: Arc<H>, payload:
         kind::DATABASE_TABLES => run!(DatabaseTables, database_tables),
         kind::DATABASE_SCHEMA => run!(DatabaseSchema, database_schema),
         kind::DATABASE_QUERY => run!(DatabaseQuery, database_query),
+        kind::BROKER_INSPECT => run!(BrokerInspect, broker_inspect),
         other => refused(&format!("rpc.unknown: no call {other}")),
     }
 }

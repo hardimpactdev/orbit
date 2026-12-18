@@ -39,7 +39,7 @@ async fn stays_awake(fake: &Arc<Fake>, task: i64) {
 }
 
 /// `group` approved `HEAD` with its reviewer's receipt, in `pr_when_done` mode, and has not published it yet.
-async fn approved(group: &Row) {
+pub(super) async fn approved(group: &Row) {
     let mut workflow = queue(
         group,
         group,

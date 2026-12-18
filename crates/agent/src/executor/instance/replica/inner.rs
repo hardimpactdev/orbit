@@ -186,7 +186,7 @@ impl<'a> Stage<'a> {
         self.update(&self.name, &meta, &tag)
     }
 
-    fn sanitize(&self) -> Result<(), ActionError> {
+    fn sanitize(&self, base_snapshot: Option<&str>) -> Result<(), ActionError> {
         self.owned()?.ok_or_else(invalid)?;
         let seed = &self.plan.snapshot;
         let snapshots = self.snapshots(&self.name)?;
@@ -203,8 +203,10 @@ impl<'a> Stage<'a> {
         for name in &snapshots {
             if name != seed && super::super::valid_seed(name) {
                 let time = created(name)?;
-                if time < cutoff && previous.is_none_or(|(t, _)| time > t) {
-                    previous = Some((time, name));
+                // Rank only valid, earlier snapshots from this stage. A match outranks recency.
+                let rank = (base_snapshot == Some(name.as_str()), time);
+                if time < cutoff && previous.is_none_or(|(best, _)| rank > best) {
+                    previous = Some((rank, name));
                 }
             }
         }
@@ -227,7 +229,11 @@ impl<'a> Stage<'a> {
         self.finish()
     }
 
-    pub(super) fn source(&self, expected: &str) -> Result<bool, ActionError> {
+    pub(super) fn source(
+        &self,
+        expected: &str,
+        base_snapshot: Option<&str>,
+    ) -> Result<bool, ActionError> {
         if self.store.driver()? != "zfs" {
             return Ok(false);
         }
@@ -246,7 +252,7 @@ impl<'a> Stage<'a> {
         }
         // No instance lock during a potentially full local copy. Gateway rechecks both halves.
         let until = deadline(7000);
-        self.copy_local(|body| {
+        self.copy_local(base_snapshot, |body| {
             self.store.local.migrate_volume(
                 &self.store.project,
                 &self.store.pool,
@@ -260,6 +266,7 @@ impl<'a> Stage<'a> {
 
     pub(super) fn copy_local(
         &self,
+        base_snapshot: Option<&str>,
         mut migrate: impl FnMut(&Value) -> Result<(), orbit_incus::Failure>,
     ) -> Result<(), ActionError> {
         let refresh = self.prepare()?;
@@ -270,7 +277,7 @@ impl<'a> Stage<'a> {
             }
             result => result.map_err(incus_error)?,
         }
-        self.sanitize()
+        self.sanitize(base_snapshot)
     }
 
     pub(super) fn pull(&self, ticket: &Ticket) -> Result<(), ActionError> {
