@@ -10085,6 +10085,195 @@ async fn antigravity_mid_reply_steer_boundary_orders_steer_after_prior_answer() 
     );
 }
 
+/// Live report (run 591): agy took a mid-reply steer and answered it in the same reply,
+/// which ended with `usage_update` and no further output. No reply boundary released the
+/// steer, so it stayed `pending`, and the engine queued it again as a duplicate run. A normal
+/// completion of a turn that accepted the steer marks it read before `turn.terminal`.
+#[tokio::test(start_paused = true)]
+async fn antigravity_accepted_steer_without_reply_boundary_completes_with_the_turn() {
+    let mut harness = MockAgyHarness::open("1.5.25").await;
+    harness
+        .session
+        .start_turn(harness.turn_input("initial prompt", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+    tokio::task::yield_now().await;
+    let turn_id = harness.current_provider_turn_id();
+    let session_id = harness.session_id.clone();
+    let chunk = |text: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": text}
+                }
+            }
+        })
+    };
+    harness.emit(chunk("Working on it.")).await;
+    tokio::task::yield_now().await;
+
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "steer-read", "delegated result", Vec::new()))
+        .await
+        .expect("steer dispatches");
+    let p2 = harness.next_outbound().await;
+    harness.drain().await;
+    assert!(
+        crate::lock(&harness.events).iter().any(|e| {
+            e["type"] == "steer.updated"
+                && e["messageId"] == "steer-read"
+                && e["status"] == "pending"
+        }),
+        "mid-reply steer must be deferred"
+    );
+
+    // agy reads the steer and answers it in the same reply, then ends the turn.
+    harness.emit(chunk(" The delegated result is in.")).await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {"sessionUpdate": "usage_update", "used": 100, "size": 1000}
+            }
+        }))
+        .await;
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    harness.drain().await;
+    assert!(!harness.session.has_turn().await);
+
+    let events = crate::lock(&harness.events).clone();
+    let completed_at = events
+        .iter()
+        .position(|e| {
+            e["type"] == "steer.updated"
+                && e["messageId"] == "steer-read"
+                && e["status"] == "completed"
+        })
+        .expect("an accepted steer must complete with the turn");
+    let terminal_at = events
+        .iter()
+        .position(|e| e["type"] == "turn.terminal")
+        .expect("turn.terminal");
+    assert_eq!(events[terminal_at]["status"], "completed");
+    assert!(
+        completed_at < terminal_at,
+        "steer must complete before turn.terminal"
+    );
+    assert!(declined_steers(&harness).is_empty());
+}
+
+/// Two mid-reply steers: the second queues behind the first. agy answers the first steer's
+/// prompt `cancelled` without a local Stop, which still dispatches the second; the second
+/// ends `end_turn` after crossing a reply boundary. Only the second was read: neither the
+/// boundary nor the completion marks the first, which stays `pending`, so the engine queues it
+/// after the run instead of losing it.
+#[tokio::test(start_paused = true)]
+async fn antigravity_cancelled_steer_prompt_stays_unread_when_a_later_steer_completes_the_turn() {
+    let mut harness = MockAgyHarness::open("1.5.25").await;
+    harness
+        .session
+        .start_turn(harness.turn_input("initial prompt", Vec::new()))
+        .await
+        .expect("start_turn");
+    let p1 = harness.next_outbound().await;
+    tokio::task::yield_now().await;
+    let turn_id = harness.current_provider_turn_id();
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Working on it."}
+                }
+            }
+        }))
+        .await;
+    tokio::task::yield_now().await;
+
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "steer-cancelled", "first", Vec::new()))
+        .await
+        .expect("first steer dispatches");
+    let p2 = harness.next_outbound().await;
+    harness
+        .session
+        .steer_turn(harness.steer_input(&turn_id, "steer-read", "second", Vec::new()))
+        .await
+        .expect("second steer queues");
+
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p1["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p2["id"], "result": {"stopReason": "cancelled"}}))
+        .await;
+    let p3 = harness.next_outbound().await;
+    assert_eq!(p3["method"], "session/prompt");
+    // The second steer's reply crosses a reply boundary, which releases deferred steers.
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {"sessionUpdate": "usage_update", "used": 100, "size": 1000}
+            }
+        }))
+        .await;
+    harness
+        .emit(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": harness.session_id,
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "Answering the second."}
+                }
+            }
+        }))
+        .await;
+    harness
+        .emit(json!({"jsonrpc": "2.0", "id": p3["id"], "result": {"stopReason": "end_turn"}}))
+        .await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    harness.drain().await;
+    assert!(!harness.session.has_turn().await);
+
+    let events = crate::lock(&harness.events).clone();
+    let terminal = events
+        .iter()
+        .find(|e| e["type"] == "turn.terminal")
+        .expect("turn.terminal");
+    assert_eq!(terminal["status"], "completed");
+    let completed: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "steer.updated" && e["status"] == "completed")
+        .map(|e| e["messageId"].as_str().unwrap_or_default())
+        .collect();
+    assert_eq!(completed, ["steer-read"]);
+}
+
 fn declined_steers(harness: &MockAgyHarness) -> Vec<String> {
     crate::lock(&harness.events)
         .iter()

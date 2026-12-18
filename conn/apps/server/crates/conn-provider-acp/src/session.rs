@@ -2549,6 +2549,9 @@ impl Inner {
         state.mapper.resume_deferred_turn();
         state.active_prompt = Some((state.generation, String::new()));
         state.set_delivery(steer.request, std::mem::take(&mut steer.delivery));
+        state
+            .mapper
+            .mark_steer_accepted(&steer.message_id, steer.request);
         self.arm_inactivity(state);
         if let Some(accepted) = steer.accepted.take() {
             let _ = accepted.send(Ok(()));
@@ -4158,6 +4161,11 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                     if state.generation != generation {
                         continue;
                     }
+                    // A steer accepted earlier whose prompt now ends without `end_turn` is
+                    // unread, before any later reply boundary could release it.
+                    if !prompt_finished(&result) {
+                        state.mapper.steer_prompt_unfinished(id);
+                    }
                     let (id, result) = if let Some(mut steer) =
                         state.pending_steer.take_if(|steer| steer.request == id)
                     {
@@ -4304,7 +4312,13 @@ async fn drive(inner: Weak<Inner>, mut incoming: mpsc::Receiver<Incoming>, gener
                                 let has_queued = !state.queued_steers.is_empty()
                                     && !state.closed
                                     && !state.mapper.turn_interrupted();
+                                let request = steer.request;
                                 inner.accept_steer(&mut state, steer, !has_queued);
+                                // A reply such as `cancelled` admits the steer prompt but does
+                                // not prove the steer read.
+                                if !reply_finished(&reply) {
+                                    state.mapper.steer_prompt_unfinished(request);
+                                }
                                 if has_queued {
                                     // Keep the turn open while the next FIFO queued steer
                                     // dispatches, carrying this reply as `previous_reply` so a
@@ -4557,6 +4571,16 @@ async fn handle_read_text_file(inner: &Arc<Inner>, generation: u64, id: RequestI
                 .await;
         }
     }
+}
+
+/// Only an `end_turn` reply proves a steer prompt read. Any other outcome (cancelled, refusal,
+/// error, max_tokens, max_turn_requests, or an RPC error) leaves the steer unread.
+fn prompt_finished(result: &Result<Value, CallError>) -> bool {
+    result.as_ref().is_ok_and(reply_finished)
+}
+
+fn reply_finished(reply: &Value) -> bool {
+    reply["stopReason"].as_str().unwrap_or("end_turn") == "end_turn"
 }
 
 /// `handleRequestPermission`: an immediate allow or deny under the policy, or a request the
