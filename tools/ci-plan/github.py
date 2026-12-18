@@ -3,6 +3,7 @@
 import argparse
 import calendar
 from collections import defaultdict
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -74,6 +75,8 @@ ASSET = re.compile(
 )
 PUBLIC_PLATFORMS = frozenset({"linux-x86_64"})
 KEEP_BUILDS = 20
+ORPHAN_STARTER_SECONDS = 60 * 60
+_UTC_STAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
 def gh(*args, input_text=None):
@@ -444,14 +447,38 @@ def assets(release_id):
     return [asset for page in pages(f"releases/{release_id}/assets?per_page=100") for asset in page]
 
 
-def prunable_builds(rows, published_commit):
-    """Keep the newest complete binary and checksum pairs for each package and platform."""
+def stale_starter(asset, now, *, max_age=ORPHAN_STARTER_SECONDS):
+    """Whether `asset` is an orphaned unfinished upload (`state == 'starter'`) older than `max_age`.
+
+    Fails closed (False) on missing, non-string, or non-strict `%Y-%m-%dT%H:%M:%SZ` timestamps."""
+    if not isinstance(asset, dict) or asset.get("state") != "starter":
+        return False
+    created = asset.get("created_at")
+    if not (isinstance(created, str) and _UTC_STAMP.fullmatch(created)):
+        return False
+    try:
+        stamp = datetime.strptime(created, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return False
+    return now - stamp > max_age
+
+
+def prunable_builds(rows, published_commit, *, now=None):
+    """Keep the newest complete binary and checksum pairs for each package and platform,
+    and prune stale orphaned `starter` assets for other commits."""
+    if now is None:
+        now = time.time()
     builds = defaultdict(dict)
+    stale_starters = []
     for asset in rows:
-        match = ASSET.fullmatch(asset["name"])
-        if match and asset["state"] == "uploaded":
+        match = ASSET.fullmatch(text(asset, "name"))
+        if not match:
+            continue
+        if asset.get("state") == "uploaded":
             pair = builds[match["binary"], match["platform"]].setdefault(match["commit"], {})
             pair[asset["name"]] = asset
+        elif match["commit"] != published_commit and stale_starter(asset, now):
+            stale_starters.append(asset)
     for commits in builds.values():
         complete = []
         for commit, pair in commits.items():
@@ -465,6 +492,8 @@ def prunable_builds(rows, published_commit):
         for commit, pair in complete[KEEP_BUILDS:]:
             if commit != published_commit:
                 yield pair
+    for asset in stale_starters:
+        yield [asset]
 
 
 NOTES = ("Commit-keyed Orbit Gateway, agent and DNS builds, and Linux Agent Station archives, from main. "
@@ -1023,15 +1052,23 @@ def station_publish(directory, sha, *, expected=None, environ=None):
     return digest
 
 
-def station_prunable(rows, history, protected):
+def station_prunable(rows, history, protected, *, now=None):
     """The Station pairs past the newest KEEP_BUILDS complete ones by main's first-parent history,
-    sidecar first. `history` is newest first. A commit not in it (a later push, or history this run
-    cannot see) and every `protected` commit is never pruned; neither is an incomplete pair."""
+    sidecar first, plus stale orphaned `starter` Station assets for unprotected commits. `history`
+    is newest first. A commit not in it (a later push, or history this run cannot see) and every
+    `protected` commit is never pruned as a complete pair."""
+    if now is None:
+        now = time.time()
     pairs = defaultdict(dict)
+    stale_starters = []
     for asset in rows:
-        match = STATION_ASSET.fullmatch(asset.get("name", ""))
-        if match and asset.get("state") == "uploaded":
+        match = STATION_ASSET.fullmatch(text(asset, "name"))
+        if not match:
+            continue
+        if asset.get("state") == "uploaded":
             pairs[match["commit"]][asset["name"]] = asset
+        elif match["commit"] not in protected and stale_starter(asset, now):
+            stale_starters.append(asset)
     rank = {commit: index for index, commit in enumerate(history)}
     complete = sorted((commit for commit, pair in pairs.items()
                        if set(pair) == set(station_names(commit)) and commit in rank), key=rank.get)
@@ -1039,6 +1076,8 @@ def station_prunable(rows, history, protected):
         if commit not in protected:
             archive, sidecar = station_names(commit)
             yield [pairs[commit][sidecar], pairs[commit][archive]]
+    for asset in stale_starters:
+        yield [asset]
 
 
 def first_parent_history(sha):
