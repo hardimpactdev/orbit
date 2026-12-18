@@ -239,6 +239,11 @@ pub fn dispatch(ctx: &Context, req: &ActionRequest) -> ActionResult {
         action::CONN_SESSION_REVOKE => {
             instance::session_revoke(ctx, &req.params).map_err(ActionError::from)
         }
+        action::CONN_HOST_SESSION_ISSUE => orbit_agent::conn_guest::host::session_issue_action(
+            &orbit_agent::conn_guest::host::LiveHost::default(),
+            &req.params,
+        )
+        .map_err(orbit_agent::conn_guest::host::action_error),
         action::INSTANCE_CONNECTION_ENVIRONMENT => {
             instance::connection_environment(ctx, &req.params)
         }

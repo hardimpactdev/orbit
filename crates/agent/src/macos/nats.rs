@@ -710,6 +710,12 @@ fn dispatch_order_with(
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
         },
+        action::CONN_HOST_SESSION_ISSUE => match conn_host_session_issue(ctx, params) {
+            Ok(output) => ActionResult::success(run_id, output),
+            Err(err) => {
+                ActionResult::failure(run_id, orbit_agent::conn_guest::host::action_error(err))
+            }
+        },
         action::CONN_SESSION_REVOKE => match vmpal::session_revoke(&conn_guest(ctx), params) {
             Ok(output) => ActionResult::success(run_id, output),
             Err(err) => ActionResult::failure(run_id, ActionError::from(err)),
@@ -944,6 +950,15 @@ fn conn_session_issue(ctx: &MacContext, params: &Value) -> Result<Value, String>
     p.check()?;
     let guest = conn_guest(ctx);
     orbit_agent::conn_guest::session_issue(&|args| guest.cli(p.instance_id, args), &p)
+}
+
+/// `conn.host_session_issue`: a session of the Mac's own Conn Server, the launchd job of the `primary_user` (or a
+/// daemon), sealed to the key the order names.
+fn conn_host_session_issue(ctx: &MacContext, params: &Value) -> Result<Value, String> {
+    let host = orbit_agent::conn_guest::host::LiveHost {
+        user: ctx.primary_user.clone(),
+    };
+    orbit_agent::conn_guest::host::session_issue_action(&host, params)
 }
 
 /// Runs a VMPal lifecycle order as the `primary_user` and turns its outcome into the order's result. The clone's AI

@@ -582,6 +582,12 @@ pub mod action {
     /// lasts until revoked; a session an earlier run left under `subject` goes first. Answers `{"session_id", "sealed"}`,
     /// `sealed` holding `{"token"}` sealed to `seal_to`.
     pub const CONN_SESSION_ISSUE: &str = "conn.session_issue";
+    /// Params `{"environment_id", "subject", "label", "seal_to"}`: no Instance, the target is the host Node's own Conn
+    /// Server. Finds the Conn Server installed on the host (its systemd unit or launchd job), refuses one whose state
+    /// folder names another `environment_id`, and issues through its CLI, as its account, one session that lasts until
+    /// revoked under `subject` (`orbit-held-<32 lowercase hex>`); a session an earlier run left under `subject` goes
+    /// first. Answers `{"session_id", "sealed"}`, `sealed` holding `{"token"}` sealed to `seal_to`.
+    pub const CONN_HOST_SESSION_ISSUE: &str = "conn.host_session_issue";
     /// Params `{"instance_id", "subjects"}`. Revokes the sessions under the subjects on the Instance's Conn Server through its HTTP API, which
     /// closes their sockets at once. Answers `{"revoked", "absent"}`.
     pub const CONN_SESSION_REVOKE: &str = "conn.session_revoke";
@@ -792,6 +798,7 @@ pub mod action {
         INSTANCE_CONNECTION_ENVIRONMENT,
         INSTANCE_SYNC_ENVIRONMENT,
         CONN_SESSION_ISSUE,
+        CONN_HOST_SESSION_ISSUE,
         CONN_SESSION_REVOKE,
         FIREWALL_ALLOW,
         FIREWALL_DENY,
