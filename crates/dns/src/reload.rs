@@ -4,10 +4,15 @@
 //!
 //! - A missing file (the moment of a rename, or before the first zone) changes nothing: the last zone keeps serving.
 //! - An unreadable, malformed or invalid file is logged once and changes nothing; the next change is read again.
-//! - Before the first valid zone the server does not listen. It listens on `--listen`, else the file's `listen`, and
-//!   moves when a later file names another address.
+//! - Before the first valid zone the server does not listen. It listens on every address of the file: the
+//!   `WireGuard` `listen` (or `--listen` in its place) and the optional `lan` address, each on `--port`.
+//! - A new file binds the addresses not yet served before anything changes. When any bind fails, the listeners just
+//!   bound are stopped and the last valid zone and listeners keep serving; the bind is tried again on the next change
+//!   of the file, not on every poll. When all succeed, the zone is swapped in and listeners for addresses the file no
+//!   longer names are retired.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     net::SocketAddr,
@@ -18,11 +23,10 @@ use std::{
 };
 
 use orbit_vpn_zone::Published;
-use tokio::task::JoinHandle;
 
 use crate::{
     Options,
-    server::{self, Handler, Shared, Upstreams},
+    server::{self, Handler, Listener, Locals, Shared, Upstreams},
 };
 
 /// How often the zone file is checked by default.
@@ -65,22 +69,24 @@ pub(crate) fn load(path: &Path) -> Result<Published, String> {
     Ok(published)
 }
 
-/// The listener and the address it serves.
-struct Listening {
-    asked: SocketAddr,
-    task: JoinHandle<()>,
-}
-
 /// Serves the zone file until the process ends.
 pub(crate) async fn run(options: Options) {
     let zone: Shared = Arc::new(RwLock::new(Arc::default()));
+    let locals: Locals = Arc::default();
     let upstreams = if options.upstreams.is_empty() {
         Upstreams::ResolvConf(options.resolv_conf.clone())
     } else {
         Upstreams::Fixed(options.upstreams.clone())
     };
+    let handler = Handler {
+        zone: Arc::clone(&zone),
+        locals: Arc::clone(&locals),
+        upstreams,
+        timeout: options.upstream_timeout,
+    };
     let mut seen: Option<Stamp> = None;
-    let mut listening: Option<Listening> = None;
+    // Keyed by the address asked for: with port 0 the bound port differs.
+    let mut listening: BTreeMap<SocketAddr, Listener> = BTreeMap::new();
     let mut ticks = tokio::time::interval(options.poll);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -105,40 +111,71 @@ pub(crate) async fn run(options: Options) {
             continue;
         }
         seen = Some(stamp);
-        let published = match load(&options.zone) {
+        let mut published = match load(&options.zone) {
             Ok(published) => published,
             Err(err) => {
                 tracing::error!(%err, "zone refused: keeping the last valid zone");
                 continue;
             }
         };
+        if let Some(listen) = options.listen {
+            published.listen = listen;
+        }
+        let desired: BTreeSet<SocketAddr> = published
+            .listeners()
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, options.port))
+            .collect();
+
+        let mut fresh = Vec::new();
+        let mut failed = None;
+        for &asked in &desired {
+            if listening.get(&asked).is_some_and(|l| !l.is_finished()) {
+                continue;
+            }
+            match server::serve(asked, handler.clone()) {
+                Ok(listener) => fresh.push((asked, listener)),
+                Err(err) => {
+                    failed = Some((asked, err));
+                    break;
+                }
+            }
+        }
+        if let Some((asked, err)) = failed {
+            for (_, listener) in fresh {
+                listener.stop().await;
+            }
+            tracing::error!(%err, address = %asked, "private DNS listen failed: keeping the last valid config");
+            continue;
+        }
+
         let records = published.zone.records.len();
         let suffixes = published.zone.suffixes.len();
         *zone.write().expect("zone lock") = Arc::new(published.zone);
         tracing::info!(records, suffixes, "zone loaded");
-
-        let asked = SocketAddr::new(options.listen.unwrap_or(published.listen), options.port);
-        if listening
-            .as_ref()
-            .is_some_and(|current| current.asked == asked && !current.task.is_finished())
-        {
-            continue;
-        }
-        let handler = Handler {
-            zone: Arc::clone(&zone),
-            listen: asked,
-            upstreams: upstreams.clone(),
-            timeout: options.upstream_timeout,
-        };
-        match server::serve(asked, handler) {
-            Ok((task, bound)) => {
-                if let Some(previous) = listening.replace(Listening { asked, task }) {
-                    previous.task.abort();
-                }
-                tracing::info!(address = %bound, "private DNS serving");
+        for (asked, listener) in fresh {
+            tracing::info!(address = %listener.bound(), "private DNS serving");
+            // A listener that stopped on its own is replaced.
+            if let Some(previous) = listening.insert(asked, listener) {
+                previous.stop().await;
             }
-            // The previous listener, if any, keeps serving the new zone.
-            Err(err) => tracing::error!(%err, address = %asked, "private DNS listen failed"),
+        }
+        let retired: Vec<SocketAddr> = listening
+            .keys()
+            .filter(|asked| !desired.contains(asked))
+            .copied()
+            .collect();
+        *locals.write().expect("locals lock") = listening
+            .iter()
+            .filter(|(asked, _)| desired.contains(asked))
+            .map(|(_, listener)| listener.bound())
+            .collect();
+        for asked in retired {
+            if let Some(listener) = listening.remove(&asked) {
+                let bound = listener.bound();
+                listener.stop().await;
+                tracing::info!(address = %bound, "private DNS retired");
+            }
         }
     }
 }

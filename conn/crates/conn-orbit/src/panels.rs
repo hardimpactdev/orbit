@@ -4,6 +4,8 @@
 //! schemas in `ConnApp`. A panel is desktop-only unless its row opts in to `mobile` and names the
 //! numeric `orbitProjectId` of its source Orbit Project.
 
+pub mod bridge_guard;
+
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};

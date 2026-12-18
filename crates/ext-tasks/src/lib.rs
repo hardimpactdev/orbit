@@ -3,6 +3,8 @@
 //!
 //! - Routes, relative to `/api/v1`: `GET /tasks` (`task:list`), `POST /tasks` (`task:create`), `GET /tasks/{task}`
 //!   (`task:show`), `PATCH /tasks/{task}` (`task:update`) and `DELETE /tasks/{task}` (`task:destroy`).
+//! - Archive: `POST /tasks/{task}/archive` (`task:archive`) deletes an ended task's temporary conversation history and
+//!   keeps its results; see [`archive`].
 //! - Agents: `GET /tasks/{task}/agents` (`task:agent:list`).
 //! - Role models: `PUT /tasks/{task}/models/{role}` (`task:model-set`); see [`roles`].
 //! - Lifecycle: `POST /tasks/{task}/start`, `/cancel`, `/complete`, `/request-changes` (`task:request-changes`),
@@ -12,6 +14,7 @@
 //! - A Project with tasks that have not ended cannot be destroyed (`project.has_task_groups`); otherwise its task
 //!   history goes with it.
 
+mod archive;
 mod brief;
 mod check;
 mod conflict;
@@ -91,6 +94,7 @@ impl Extension for Tasks {
         route.get("task:agent:list", "/tasks/{task}/agents", agents_route);
         route.patch("task:update", "/tasks/{task}", update_route);
         route.delete("task:destroy", "/tasks/{task}", destroy_route);
+        route.post("task:archive", "/tasks/{task}/archive", archive_route);
         route.post("task:start", "/tasks/{task}/start", start_route);
         route.post("task:turn", "/tasks/{task}/turns", turn_route);
         route.post("task:finish", "/tasks/{task}/finish", finish_route);
@@ -144,6 +148,17 @@ impl Extension for Tasks {
                 lifecycle::flag_stranded(&*host).await?;
                 // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
                 merged::reconcile().await?;
+                // A release that settled while no Gateway listened (`gateway.release` swaps this very process) verifies
+                // or flags the merged tasks it concerns now, in the background: it asks GitHub.
+                let deployments = std::sync::Arc::clone(&host);
+                laravel::task::spawn(async move {
+                    if let Err(error) = merged::reconcile_deployments(&*deployments).await {
+                        tracing::warn!(
+                            code = error.code,
+                            "Could not reconcile merged tasks with settled releases"
+                        );
+                    }
+                });
                 // A task that entered `todo` just before a restart, before its start was queued, queues now.
                 lifecycle::queue_unqueued(&*host).await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
@@ -241,6 +256,19 @@ impl Extension for Tasks {
                 retries::tick_for_node(&host, node).await?;
             }
             Ok(())
+        })
+    }
+
+    fn deployment_settled<'a>(
+        &'a self,
+        event: &'a orbit_extension::DeploymentSettled,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?
+                .into();
+            merged::deployment_settled(&*host, event).await
         })
     }
 
@@ -529,6 +557,26 @@ async fn update_route(
 
 async fn destroy_route(Path(task): Path<String>) -> Result<Json<Value>, Refusal> {
     Ok(data(tasks::destroy(tasks::task_id(&json!(task))?).await?))
+}
+
+/// `task:archive` answers the archived task as `task:show` does.
+async fn archive_route(
+    RequestExtension(caller): RequestExtension<Caller>,
+    host: Inject<dyn Host>,
+    Path(task): Path<String>,
+) -> HostResult<Json<Value>> {
+    let id = tasks::task_id(&json!(task))?;
+    archive::archive(&*host, id).await?;
+    Ok(data(
+        tasks::read(
+            tasks::Reader {
+                host: &*host,
+                caller: &caller,
+            },
+            id,
+        )
+        .await?,
+    ))
 }
 
 async fn start_route(

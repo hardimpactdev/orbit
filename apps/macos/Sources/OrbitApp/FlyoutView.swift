@@ -144,7 +144,7 @@ struct FlyoutView: View {
             openWindow(id: "onboarding")
             NSApp.activate(ignoringOtherApps: true)
         }
-        Text("Orbit Agent \(state.status?.version ?? "offline")")
+        Text("Technician \(state.status?.version ?? "offline")")
         Button("Quit Orbit") {
             NSApp.terminate(nil)
         }
@@ -325,9 +325,9 @@ struct FlyoutView: View {
     private var toolsContent: some View {
         if state.tools.isEmpty {
             if !state.daemonRunning {
-                emptyLine("Start the Orbit daemon to view tools.")
+                emptyLine("Start the Technician to view tools.")
             } else if !state.isOnline {
-                emptyLine("Connecting to Gateway…")
+                emptyLine("Connecting to the Hub…")
             } else {
                 emptyLine("No adopted tools yet.")
             }
@@ -379,9 +379,9 @@ struct FlyoutView: View {
     private var processesContent: some View {
         if state.processes.isEmpty {
             if !state.daemonRunning {
-                emptyLine("Start the Orbit daemon to view processes.")
+                emptyLine("Start the Technician to view processes.")
             } else if !state.isOnline {
-                emptyLine("Connecting to Gateway…")
+                emptyLine("Connecting to the Hub…")
             } else {
                 emptyLine("No adopted processes yet.")
             }
