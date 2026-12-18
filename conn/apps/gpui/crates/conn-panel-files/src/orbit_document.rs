@@ -522,6 +522,43 @@ impl FilesPanel {
             None => (None, None),
         };
         let label = conn_state::orbit_document_header(&state.reference, path, revision);
+        // `project · path · rev N`, where only the path shrinks: a long path ends in an
+        // ellipsis while the project and the revision always stay visible.
+        let shown_path = path
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map_or_else(|| format!("#{}", state.reference.entry()), str::to_owned);
+        let fixed = |text: String| div().flex_shrink_0().whitespace_nowrap().child(text);
+        let mut title = h_flex()
+            .id("files-orbit-title")
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .overflow_hidden()
+            .text_size(px(UI_TEXT_PX))
+            .text_color(fg)
+            .child(fixed(format!("{} \u{b7}\u{a0}", state.reference.project())))
+            .child(
+                div()
+                    .id("files-orbit-path")
+                    .a11y_group("panel.files.orbit-document.path", shown_path.clone())
+                    .test_support()
+                    .min_w_0()
+                    .flex_shrink(1.0)
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(shown_path),
+            );
+        if let Some(revision) = revision {
+            let rev = format!("rev {revision}");
+            title = title.child(
+                fixed(format!("\u{a0}\u{b7} {rev}"))
+                    .id("files-orbit-revision")
+                    .a11y_group("panel.files.orbit-document.revision", rev)
+                    .test_support(),
+            );
+        }
         let badge = div()
             .id("files-orbit-readonly")
             .a11y_group("panel.files.orbit-document.read-only", "Read-only")
@@ -569,7 +606,7 @@ impl FilesPanel {
         Some(
             h_flex()
                 .id("files-orbit-header")
-                .a11y_group("panel.files.orbit-document.header", label.clone())
+                .a11y_group("panel.files.orbit-document.header", label)
                 .test_support()
                 .flex_1()
                 .min_w_0()
@@ -577,18 +614,7 @@ impl FilesPanel {
                 .gap(px(8.0))
                 .items_center()
                 .px(px(4.0))
-                .child(
-                    div()
-                        .id("files-orbit-title")
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(UI_TEXT_PX))
-                        .text_color(fg)
-                        .child(label),
-                )
+                .child(title)
                 .child(badge)
                 .child(refresh)
                 .into_any_element(),
@@ -938,10 +964,18 @@ mod panel_tests {
         cx: &mut TestAppContext,
         hub: Option<Rc<Hub>>,
     ) -> (gpui_kit::AnyWindowHandle, Entity<FilesPanel>) {
+        open_with(cx, hub, Default::default())
+    }
+
+    fn open_with(
+        cx: &mut TestAppContext,
+        hub: Option<Rc<Hub>>,
+        options: gpui_kit::WindowOptions,
+    ) -> (gpui_kit::AnyWindowHandle, Entity<FilesPanel>) {
         cx.update(|cx| {
             gpui_kit::init(cx);
             let tokens = Tokens::derive(&conn_theme::theme_by_id("dark-ocean").expect("theme"));
-            gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| {
                     let mut files = FilesPanel::new(tokens, None, window, cx);
                     // Toggling the Markdown view must not touch the user's saved choices.
@@ -966,6 +1000,48 @@ mod panel_tests {
             .detach();
         });
         seen
+    }
+
+    #[gpui_kit::test]
+    fn a_long_path_ends_in_an_ellipsis_but_the_revision_stays_visible(cx: &mut TestAppContext) {
+        use gpui_kit::{Bounds, Point, WindowBounds, px, size};
+        let hub = Rc::new(Hub::default());
+        let path = "Orbit - Hub and Commander implementation plan/Migration orchestrator guide.md";
+        hub.answers.borrow_mut().insert(
+            341,
+            text("Migration orchestrator guide.md", path, 1, "# Guide\n"),
+        );
+        // A panel as narrow as the right panel's default width.
+        let (window, files) = open_with(
+            cx,
+            Some(hub),
+            gpui_kit::WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    Point::default(),
+                    size(px(420.0), px(700.0)),
+                ))),
+                ..Default::default()
+            },
+        );
+        files.update(cx, |files, cx| files.show_orbit_document(doc(341), cx));
+        cx.run_until_parked();
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let header = window.find("files-orbit-header").bounds();
+            let shown = window.find_by_label(path).bounds();
+            let rev = window.find_by_label("rev 1").bounds();
+            assert!(header.size.width <= px(420.0), "{header:?}");
+            assert!(rev.size.width > px(0.0), "the revision is drawn");
+            // The path gave up width (it would need far more than the header has) ...
+            assert!(shown.size.width < px(300.0), "the path shrinks: {shown:?}");
+            // ... and the revision follows it, whole and inside the header.
+            assert!(rev.origin.x >= shown.origin.x + shown.size.width - px(0.5));
+            assert!(
+                rev.origin.x + rev.size.width <= header.origin.x + header.size.width,
+                "the revision is not cut off: {rev:?} in {header:?}"
+            );
+        })
+        .expect("window");
     }
 
     #[gpui_kit::test]

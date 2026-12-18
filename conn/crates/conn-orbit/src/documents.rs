@@ -27,6 +27,16 @@ pub const MAX_TEXT_BYTES: u64 = 1024 * 1024;
 /// The largest image document the Files viewer downloads: Hub's own 10 MiB limit.
 pub const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
 /// How long an image download may take.
+/// The media types Hub's `…/content` serves (matched exactly, as Hub does). Hub answers any
+/// other type with 422 `not_editable`, so other text, such as an uploaded `main.rs` Hub stored as
+/// `application/octet-stream`, is downloaded instead.
+pub const HUB_INLINE_TYPES: [&str; 5] = [
+    "text/plain",
+    "text/markdown",
+    "application/json",
+    "application/yaml",
+    "text/csv",
+];
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The image types the Files viewer draws, by extension, with the media type each decodes as.
@@ -133,7 +143,8 @@ impl std::fmt::Debug for OrbitDocumentBytes {
 /// How the Files viewer shows a document file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OrbitDocumentFormat {
-    /// Text, code or Markdown: read through `…/content`.
+    /// Text, code or Markdown: read through `…/content` when Hub serves the media type inline
+    /// ([`HUB_INLINE_TYPES`]), otherwise downloaded through `…/download` and read as UTF-8.
     Text,
     /// An image of this media type: downloaded through `…/download`.
     Image(&'static str),
@@ -265,17 +276,31 @@ pub fn classify(
         .is_some_and(|ext| TEXT_EXTENSIONS.contains(&ext));
     if !(text_media || (generic && text_ext)) {
         return Err(OrbitDocumentError::Unsupported {
-            media_type: if media.is_empty() {
-                "unknown type".to_owned()
-            } else {
-                media
-            },
+            media_type: unsupported_label(&media),
         });
     }
     if size_bytes > MAX_TEXT_BYTES {
         return Err(OrbitDocumentError::TooLarge { size_bytes });
     }
     Ok(OrbitDocumentFormat::Text)
+}
+
+/// The media type an unsupported-type message names.
+fn unsupported_label(media_type: &str) -> String {
+    let media = bare_media_type(media_type);
+    if media.is_empty() {
+        "unknown type".to_owned()
+    } else {
+        media
+    }
+}
+
+/// Downloaded bytes as text: valid UTF-8 without a NUL byte, else `None` (binary).
+fn text_of(bytes: Vec<u8>) -> Option<String> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
 }
 
 /// Reads Orbit Project documents over [`GatewayTransport`].
@@ -402,8 +427,38 @@ impl OrbitDocumentsClient {
             found.path
         };
         match classify(&found.name, &version.media_type, version.size_bytes)? {
+            OrbitDocumentFormat::Text
+                if !HUB_INLINE_TYPES.contains(&version.media_type.as_str()) =>
+            {
+                let bytes = self.download(project, entry).await?;
+                let media_type = bytes.version.media_type;
+                let text = text_of(bytes.bytes).ok_or_else(|| OrbitDocumentError::Unsupported {
+                    media_type: unsupported_label(&media_type),
+                })?;
+                Ok(OrbitDocument {
+                    entry_id: found.id,
+                    name: found.name,
+                    path,
+                    revision: bytes.revision,
+                    media_type,
+                    size_bytes: bytes.version.size_bytes,
+                    body: OrbitDocumentBody::Text(text),
+                })
+            }
             OrbitDocumentFormat::Text => {
-                let text = self.content(project, entry).await?;
+                // Hub refuses inline text it cannot read (a NUL byte, invalid UTF-8) with 422
+                // `not_editable`; in a read-only viewer that is an unsupported document.
+                let text = self
+                    .content(project, entry)
+                    .await
+                    .map_err(|error| match error {
+                        OrbitDocumentError::Gateway { status: 422, .. } => {
+                            OrbitDocumentError::Unsupported {
+                                media_type: unsupported_label(&version.media_type),
+                            }
+                        }
+                        error => error,
+                    })?;
                 Ok(OrbitDocument {
                     entry_id: found.id,
                     name: found.name,
@@ -785,6 +840,98 @@ mod tests {
         );
         // Debug output never carries the text.
         assert!(!format!("{document:?}").contains("Hello"));
+    }
+
+    #[tokio::test]
+    async fn downloads_text_hub_does_not_serve_inline() {
+        // Hub stores an uploaded `main.rs` as application/octet-stream and answers its
+        // `…/content` with 422, so the reader downloads it and reads the bytes as UTF-8.
+        let gateway = Scripted::new(|request| match request.path.as_str() {
+            "/projects/orbit/documents/12" => ok(entry(
+                "main.rs",
+                "src/main.rs",
+                "application/octet-stream",
+                12,
+            )),
+            "/projects/orbit/documents/12/download" => ok(json!({"data": {
+                "entry_id": 12, "revision": 2, "link": "x",
+                "version": version("application/octet-stream", 12),
+                // "fn main() {}"
+                "content_base64": "Zm4gbWFpbigpIHt9"
+            }})),
+            "/projects/orbit/documents/12/content" => status(
+                422,
+                r#"{"error":{"code":"project_documents.not_editable","message":"Document cannot be edited inline."}}"#,
+            ),
+            other => panic!("unexpected {other}"),
+        });
+        let client = OrbitDocumentsClient::new(gateway.clone());
+        let document = client.load("orbit", 12).await.expect("loaded");
+        assert_eq!(document.revision, 2);
+        assert_eq!(
+            document.body,
+            OrbitDocumentBody::Text("fn main() {}".into())
+        );
+        assert_eq!(
+            gateway.seen(),
+            [
+                "/projects/orbit/documents/12",
+                "/projects/orbit/documents/12/download"
+            ]
+        );
+
+        // Bytes that are not text (a NUL byte) are unsupported, not garbled.
+        let binary = Scripted::new(|request| match request.path.as_str() {
+            "/projects/orbit/documents/13" => {
+                ok(entry("data.py", "data.py", "application/octet-stream", 3))
+            }
+            "/projects/orbit/documents/13/download" => ok(json!({"data": {
+                "entry_id": 13, "revision": 1, "link": "x",
+                "version": version("application/octet-stream", 3), "content_base64": "YQBi"
+            }})),
+            other => panic!("unexpected {other}"),
+        });
+        assert_eq!(
+            OrbitDocumentsClient::new(binary).load("orbit", 13).await,
+            Err(OrbitDocumentError::Unsupported {
+                media_type: "application/octet-stream".to_owned()
+            })
+        );
+
+        // Other text types Hub does not serve inline, such as XML, download too.
+        let xml = Scripted::new(|request| match request.path.as_str() {
+            "/projects/orbit/documents/14" => {
+                ok(entry("feed.xml", "feed.xml", "application/xml", 4))
+            }
+            "/projects/orbit/documents/14/download" => ok(json!({"data": {
+                "entry_id": 14, "revision": 1, "link": "x",
+                "version": version("application/xml", 4), "content_base64": "PGEvPg=="
+            }})),
+            other => panic!("unexpected {other}"),
+        });
+        assert_eq!(
+            OrbitDocumentsClient::new(xml)
+                .load("orbit", 14)
+                .await
+                .map(|d| d.body),
+            Ok(OrbitDocumentBody::Text("<a/>".into()))
+        );
+
+        // Inline text Hub still refuses (422) reads as unsupported, never as an edit error.
+        let refused = Scripted::new(|request| match request.path.as_str() {
+            "/projects/orbit/documents/15" => ok(entry("notes.md", "notes.md", "text/markdown", 3)),
+            "/projects/orbit/documents/15/content" => status(
+                422,
+                r#"{"error":{"code":"project_documents.not_editable","message":"Document cannot be edited inline."}}"#,
+            ),
+            other => panic!("unexpected {other}"),
+        });
+        assert_eq!(
+            OrbitDocumentsClient::new(refused).load("orbit", 15).await,
+            Err(OrbitDocumentError::Unsupported {
+                media_type: "text/markdown".to_owned()
+            })
+        );
     }
 
     #[tokio::test]
