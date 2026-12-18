@@ -713,13 +713,17 @@ def _station_inputs_match(tree, expected, entries):
     return all(object_at(tree, path, entries) == sha for path, sha in expected.items())
 
 
-def _verify_station_merge_group(sha):
+def _verify_station_merge_group(sha, *, deadline=None, sleep=None, now=None):
     """Inspect the latest canonical merge-group ci.yml run for commit `sha` (or its tree).
 
     Always requires a completed, successful canonical merge-group run that called only trusted
-    workflows at its own commit and passed `Required checks` and `Checks verdict`. Raises
-    `StationError` immediately if any Station check ran and failed/cancelled. Returns whether
-    all `STATION_CHECKS` also passed on this commit (with `station_error` if they were omitted)."""
+    workflows at its own commit and passed `Required checks` and `Checks verdict`. When the
+    latest canonical run is still queued/in-progress (for example, a batched Station ancestor PR
+    finishing right after a faster downstream PR landed), polls until `deadline` before failing
+    closed. Raises `StationError` immediately if a completed run failed/cancelled or if any
+    Station check ran and failed/cancelled. Returns whether all `STATION_CHECKS` also passed on
+    this commit (with `station_error` if they were omitted)."""
+    sleep, now = sleep or time.sleep, now or time.time
     repo = STATION_REPOSITORY
     workflow = WORKFLOW.rsplit("/", 1)[1]
     released = api(f"git/commits/{sha}")
@@ -761,13 +765,17 @@ def _verify_station_merge_group(sha):
                            "the merge queue is not published")
     listed_run = max(candidates, key=lambda run: run["run_number"])
     head = listed_run["head_sha"]
-    run = api(f"actions/runs/{listed_run['id']}")
-    attempt = field(run, "run_attempt")
-    if not (canonical(run) and run["id"] == listed_run["id"] and run["head_sha"] == head
-            and type(attempt) is int and attempt >= 1):
-        raise StationError(f"{WORKFLOW} run {listed_run['id']} is not the merge-group run it was listed as")
-    if head != sha and commit_tree(head) != tree:
-        raise StationError(f"merge group commit {head} does not have {sha}'s tree {tree}")
+    while True:
+        run = api(f"actions/runs/{listed_run['id']}")
+        attempt = field(run, "run_attempt")
+        if not (canonical(run) and run["id"] == listed_run["id"] and run["head_sha"] == head
+                and type(attempt) is int and attempt >= 1):
+            raise StationError(f"{WORKFLOW} run {listed_run['id']} is not the merge-group run it was listed as")
+        if head != sha and commit_tree(head) != tree:
+            raise StationError(f"merge group commit {head} does not have {sha}'s tree {tree}")
+        if field(run, "status") == "completed" or deadline is None or now() >= deadline:
+            break
+        sleep(CHECKS_POLL_SECONDS)
     if field(run, "status") != "completed" or field(run, "conclusion") != "success":
         raise StationError(f"the latest merge-group {WORKFLOW} run {run['id']} attempt {attempt} for {sha} is "
                            f"{field(run, 'status')}/{field(run, 'conclusion')}, not completed/success")
@@ -812,7 +820,7 @@ def _verify_station_merge_group(sha):
             "tree": tree, "first_parent": first_parent, "station_verified": False, "station_error": err}
 
 
-def station_merge_group(sha):
+def station_merge_group(sha, *, wait=CHECKS_WAIT_SECONDS, sleep=None, now=None):
     """The protected merge-group ci.yml run that validated the Linux Station bytes of main commit `sha`.
 
     Checks `sha`'s own canonical merge-group run first. When a mixed merge-queue batch landed a
@@ -820,7 +828,9 @@ def station_merge_group(sha):
     most `MAX_BATCH_STEPS` first-parent batch commits, requiring every step along the chain to pass
     a canonical merge-group run and carry bit-for-bit identical `STATION_INPUT_PATHS` trees until
     reaching the ancestor whose canonical merge-group run passed all `STATION_CHECKS`."""
-    current = _verify_station_merge_group(sha)
+    sleep, now = sleep or time.sleep, now or time.time
+    deadline = now() + wait
+    current = _verify_station_merge_group(sha, deadline=deadline, sleep=sleep, now=now)
     if current["station_verified"]:
         return {"run_id": current["run_id"], "run_attempt": current["run_attempt"], "head_sha": current["head_sha"]}
     first_parent = current["first_parent"]
@@ -832,7 +842,7 @@ def station_merge_group(sha):
         raise StationError(current["station_error"])
     step_sha = first_parent
     for _ in range(MAX_BATCH_STEPS - 1):
-        step = _verify_station_merge_group(step_sha)
+        step = _verify_station_merge_group(step_sha, deadline=deadline, sleep=sleep, now=now)
         if not _station_inputs_match(step["tree"], expected_inputs, entries):
             raise StationError(f"{current['station_error']} (Station inputs changed between {step_sha} and {sha})")
         if step["station_verified"]:
@@ -848,7 +858,7 @@ def station_protected_checks(sha, *, environ=None, wait=CHECKS_WAIT_SECONDS, sle
     group that validated exactly `sha` (station_merge_group) and ci.yml's own main push run of `sha`
     (main_push_checks). Read only: `actions: read`."""
     station_trusted_run(sha, environ)
-    group = station_merge_group(sha)
+    group = station_merge_group(sha, wait=wait, sleep=sleep, now=now)
     main_run = main_push_checks(sha, wait=wait, sleep=sleep, now=now)
     return {"main": main_run, "merge_group": group}
 

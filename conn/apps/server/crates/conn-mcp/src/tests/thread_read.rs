@@ -91,6 +91,7 @@ fn read_from_full_projection(
         projection,
         &crate::time::now_iso(),
         page_kind,
+        None,
     );
     let asked = |request: &Value| {
         request["kind"] != "user_input"

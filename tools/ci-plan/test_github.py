@@ -1521,6 +1521,60 @@ class StationProtectedChecksTests(unittest.TestCase):
                     queue.group(800, head, **options)
                     self.refuses(queue)
 
+    def test_in_progress_merge_group_run_is_polled_until_completed(self):
+        """A batched ancestor merge-group run that is still in_progress when main pushes is polled
+        until completion; it succeeds if it concludes success and fails closed on timeout or failure."""
+        queue = self.queue()
+        queue.group(810, MAIN_SHA, status="in_progress", conclusion=None)
+        calls = [0]
+        orig_api = queue.api
+
+        def advancing_api(route):
+            res = orig_api(route)
+            if route == "actions/runs/810":
+                calls[0] += 1
+                if calls[0] >= 3:
+                    res = dict(res, status="completed", conclusion="success")
+            return res
+
+        clock = [0]
+        polls = []
+
+        def sleep(seconds):
+            polls.append(seconds)
+            clock[0] += seconds
+
+        with (patch.dict(os.environ, self.ENV), patch.object(github, "api", side_effect=advancing_api),
+              patch.object(github, "pages", side_effect=queue.pages)):
+            result = github.station_protected_checks(
+                MAIN_SHA, wait=github.CHECKS_POLL_SECONDS * 5, sleep=sleep, now=lambda: clock[0])
+        self.assertEqual(result["merge_group"], {"run_id": 810, "run_attempt": 1, "head_sha": MAIN_SHA})
+        self.assertEqual(polls, [github.CHECKS_POLL_SECONDS, github.CHECKS_POLL_SECONDS])
+
+        # Fails closed if the deadline expires while still in_progress.
+        clock = [0]
+        self.refuses(queue, "not completed/success", wait=github.CHECKS_POLL_SECONDS, clock=clock)
+
+        # Fails closed immediately once the polled run finishes with failure.
+        calls[0] = 0
+
+        def failing_api(route):
+            res = orig_api(route)
+            if route == "actions/runs/810":
+                calls[0] += 1
+                if calls[0] >= 2:
+                    res = dict(res, status="completed", conclusion="failure")
+            return res
+
+        clock = [0]
+        polls.clear()
+        with (patch.dict(os.environ, self.ENV), patch.object(github, "api", side_effect=failing_api),
+              patch.object(github, "pages", side_effect=queue.pages)):
+            with self.assertRaisesRegex(github.StationError, "completed/failure"):
+                github.station_protected_checks(
+                    MAIN_SHA, wait=github.CHECKS_POLL_SECONDS * 5, sleep=sleep, now=lambda: clock[0])
+        self.assertEqual(polls, [github.CHECKS_POLL_SECONDS])
+
     def test_the_group_must_have_run_trusted_workflows_at_its_own_commit(self):
         cases = {
             "station build not called": [{"path": f"{REPO}/.github/workflows/conn-server-checks.yml@{MAIN_SHA}",

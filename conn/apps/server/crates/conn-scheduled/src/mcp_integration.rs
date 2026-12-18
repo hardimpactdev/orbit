@@ -92,6 +92,7 @@ async fn boot_rig(name: &str, provider: Arc<dyn conn_provider::Provider>) -> Rig
         settings: None,
         pull_requests: None,
         clone_repository: None,
+        thread_filings: None,
         features: Features {
             scheduled_tasks: Some(Arc::new(tasks.clone()) as Arc<dyn ScheduledTasksPort>),
             secrets: Some(Arc::new(secrets.clone()) as Arc<dyn SecretsPort>),

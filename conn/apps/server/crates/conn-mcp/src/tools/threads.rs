@@ -78,7 +78,7 @@ pub(super) async fn accept_attachment(cx: &Cx<'_>, args: &Args) -> ToolResult {
     .map_err(|e| fail("orchestration_error", e))?;
     let projection = cx.projection(&id).await?;
     Ok(
-        json!({"thread": view::thread_detail(cx.config(), cx.caller, &projection, &now_iso(), view::Page::First)}),
+        json!({"thread": view::thread_detail(cx.config(), cx.caller, &projection, &now_iso(), view::Page::First, None)}),
     )
 }
 
@@ -149,11 +149,17 @@ pub(super) async fn list(cx: &Cx<'_>, args: &Args) -> ToolResult {
     let cursor = u64_arg(args, "cursor").unwrap_or(0) as usize;
     // `clampedPositiveInt(100)`: a larger limit is clamped, not refused.
     let limit = u64_arg(args, "limit").map_or(DEFAULT_LIST_LIMIT, |l| l.min(100) as usize);
+    // One Hub read of this environment's filings for the whole page, never one per thread.
+    let filings = if threads.len() > cursor && limit > 0 {
+        crate::filings::index(cx.config()).await
+    } else {
+        None
+    };
     let page: Vec<Value> = threads
         .iter()
         .skip(cursor)
         .take(limit)
-        .map(|t| view::list_item(cx.config(), cx.caller, t, &now))
+        .map(|t| view::list_item(cx.config(), cx.caller, t, &now, filings.as_ref()))
         .collect();
     let end = cursor + page.len();
     Ok(json!({
@@ -253,8 +259,16 @@ pub(super) async fn read(cx: &Cx<'_>, args: &Args) -> ToolResult {
     } else {
         view::Page::Later
     };
-    let thread =
-        view::thread_detail_from_read(cx.config(), cx.caller, &page, &now_iso(), page_kind);
+    // The same one-call environment read as the list, looked up for this thread.
+    let filings = crate::filings::index(cx.config()).await;
+    let thread = view::thread_detail_from_read(
+        cx.config(),
+        cx.caller,
+        &page,
+        &now_iso(),
+        page_kind,
+        filings.as_ref(),
+    );
     // Format items, enforce the byte budget and drop the materialized page off the reactor.
     tokio::task::spawn_blocking(move || {
         let recent_runs: Vec<Value> = page

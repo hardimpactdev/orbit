@@ -90,6 +90,7 @@ pub fn service(deps: &Deps, listen_address: SocketAddr) -> Option<Arc<McpService
         settings: Some(settings_port(environment.clone())),
         pull_requests: crate::methods::pull_requests::mcp_host(deps),
         clone_repository: Some(crate::methods::source_control::clone_host(deps)),
+        thread_filings: deps.thread_filings.clone(),
     }))
 }
 

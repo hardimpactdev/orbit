@@ -40,6 +40,7 @@ pub mod systemd_socket;
 pub mod t3_carry;
 pub mod table;
 pub use conn_text_generation as text_generation;
+pub mod thread_filings;
 pub mod trace_diagnostics;
 mod workflow_script;
 pub mod worktree_cleanup;

@@ -8,6 +8,7 @@ use crate::executor::{
 };
 use futures::{Sink, SinkExt, Stream, StreamExt};
 use orbit_firewall::policy::LanPeerPort;
+use orbit_incus::Failure;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,7 +16,7 @@ use std::{
     net::{Ipv4Addr, TcpListener},
     num::NonZeroU16,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -33,6 +34,174 @@ struct Session {
 }
 
 static ACTIVE: Mutex<BTreeMap<Uuid, Session>> = Mutex::new(BTreeMap::new());
+
+/// The longest a source relay, and the wait on its Incus operation, may last.
+pub(super) const TRANSFER: Duration = Duration::from_secs(7200);
+/// A result outlives Inner's 1800s copy timeout, so an active copy never loses it.
+const RETAIN: Duration = Duration::from_secs(3600);
+const MAX_WAITERS: usize = 256;
+
+type Outcome = Result<(), Failure>;
+type Shared = Arc<(Mutex<WaitState>, Condvar)>;
+
+enum WaitState {
+    Pending,
+    Done {
+        result: Outcome,
+        finished_at: Instant,
+    },
+}
+
+/// The wait on a source operation, opened with its relay. Incus deletes an operation 5 seconds
+/// after it ends and only a wait already open receives its result, so a Finish that arrives
+/// after the destination's own checks reads it here. Kept apart from `ACTIVE`, so the end of
+/// the streams still releases the listener, grant and swap protection at once.
+pub(super) struct WaitEntry {
+    operation: String,
+    started: Instant,
+    state: Shared,
+}
+
+impl WaitEntry {
+    fn finished_at(&self) -> Option<Instant> {
+        match *lock(&self.state.0) {
+            WaitState::Pending => None,
+            WaitState::Done { finished_at, .. } => Some(finished_at),
+        }
+    }
+}
+
+#[cfg(test)]
+impl WaitEntry {
+    /// An entry finished at `finished_at`, or still pending.
+    pub(super) fn test(operation: &str, finished_at: Option<Instant>, started: Instant) -> Self {
+        let state = finished_at.map_or(WaitState::Pending, |finished_at| WaitState::Done {
+            result: Ok(()),
+            finished_at,
+        });
+        Self {
+            operation: operation.into(),
+            started,
+            state: Arc::new((Mutex::new(state), Condvar::new())),
+        }
+    }
+}
+
+// Lock order: `WAITERS`, then an entry's state. Never held together with `ACTIVE`.
+static WAITERS: Mutex<BTreeMap<Uuid, WaitEntry>> = Mutex::new(BTreeMap::new());
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Drops results older than [`RETAIN`], then the oldest entries beyond [`MAX_WAITERS`] to make
+/// room for one more: finished ones first.
+pub(super) fn prune(waiters: &mut BTreeMap<Uuid, WaitEntry>, now: Instant) {
+    waiters.retain(|_, e| {
+        e.finished_at()
+            .is_none_or(|at| now.saturating_duration_since(at) < RETAIN)
+    });
+    while waiters.len() >= MAX_WAITERS {
+        let done = waiters
+            .iter()
+            .filter_map(|(id, e)| e.finished_at().map(|at| (at, *id)))
+            .min();
+        let Some((_, id)) = done.or_else(|| {
+            let oldest = waiters.iter().map(|(id, e)| (e.started, *id)).min();
+            if let Some((_, id)) = oldest {
+                tracing::warn!(generation=%id, "evicting a pending replica source wait");
+            }
+            oldest
+        }) else {
+            return;
+        };
+        waiters.remove(&id);
+    }
+}
+
+/// Starts waiting on the source operation an open relay serves. `wait` runs on its own thread
+/// and must end by the transfer deadline.
+pub(super) fn watch(id: Uuid, operation: &str, wait: impl FnOnce() -> Outcome + Send + 'static) {
+    let state: Shared = Arc::new((Mutex::new(WaitState::Pending), Condvar::new()));
+    {
+        let mut waiters = lock(&WAITERS);
+        waiters.remove(&id);
+        prune(&mut waiters, Instant::now());
+        waiters.insert(
+            id,
+            WaitEntry {
+                operation: operation.into(),
+                started: Instant::now(),
+                state: Arc::clone(&state),
+            },
+        );
+    }
+    let shared = Arc::clone(&state);
+    let spawned = std::thread::Builder::new()
+        .name("replica-wait".into())
+        .spawn(move || {
+            let result = wait();
+            let (done, changed) = &*shared;
+            *lock(done) = WaitState::Done {
+                result,
+                finished_at: Instant::now(),
+            };
+            changed.notify_all();
+        });
+    if spawned.is_err() {
+        // Without the thread a Finish waits on Incus itself.
+        Receipt { id, state }.consume();
+    }
+}
+
+/// What a Finish found for its source operation.
+pub(super) enum Source {
+    /// No wait was opened in this agent process, as after a restart.
+    Unwatched,
+    /// Incus did not finish in time. The wait stays for a later Finish.
+    Running,
+    /// Incus finished. The receipt forgets the result once the Finish is done.
+    Finished(Outcome, Receipt),
+}
+
+pub(super) struct Receipt {
+    id: Uuid,
+    state: Shared,
+}
+
+impl Receipt {
+    pub(super) fn consume(self) {
+        let mut waiters = lock(&WAITERS);
+        if waiters
+            .get(&self.id)
+            .is_some_and(|e| Arc::ptr_eq(&e.state, &self.state))
+        {
+            waiters.remove(&self.id);
+        }
+    }
+}
+
+/// Waits up to `wait` for the source operation of `id`. A different operation is refused, as
+/// [`close`] refuses it, and its wait stays.
+pub(super) fn settled(id: Uuid, operation: &str, wait: Duration) -> Result<Source, ActionError> {
+    let state = match lock(&WAITERS).get(&id) {
+        None => return Ok(Source::Unwatched),
+        Some(e) if e.operation != operation => return Err(invalid()),
+        Some(e) => Arc::clone(&e.state),
+    };
+    let (done, changed) = &*state;
+    let (guard, _) = changed
+        .wait_timeout_while(lock(done), wait, |s| matches!(s, WaitState::Pending))
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let WaitState::Done { result, .. } = &*guard else {
+        return Ok(Source::Running);
+    };
+    let result = result.clone();
+    drop(guard);
+    Ok(Source::Finished(result, Receipt { id, state }))
+}
 
 /// A relay thread's own lifetime. Built first in the thread, so its end by completion, error,
 /// cancellation, timeout or panic removes this thread's session (never a later one for the same
@@ -110,7 +279,8 @@ impl Drop for Permit {
     }
 }
 
-/// A finish must match the specific part's operation. Terminal cleanup may stop either part.
+/// A finish must match the specific part's operation. Terminal cleanup may stop either part
+/// and also forgets its source wait; a finish leaves that to its own receipt.
 /// Answers whether a relay session was still open and had to be stopped.
 pub(super) fn close(
     roles: &Settings,
@@ -131,6 +301,13 @@ pub(super) fn close(
     if let Some(session) = session {
         let _ = session.stop.send(());
         let _ = session.thread.join();
+    }
+    {
+        let mut waiters = lock(&WAITERS);
+        if operation.is_none() {
+            waiters.remove(&id);
+        }
+        prune(&mut waiters, Instant::now());
     }
     firewall::remove_lan_peer(roles, &grant(id))?;
     Ok(was_active)
@@ -206,7 +383,7 @@ pub(super) fn open(
                 );
                 tokio::select! {
                     _ = cancelled => {},
-                    _ = tokio::time::timeout(Duration::from_secs(7200),session) => {},
+                    _ = tokio::time::timeout(TRANSFER, session) => {},
                 }
             });
         })

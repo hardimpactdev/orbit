@@ -523,6 +523,9 @@ impl Follower {
             tracing::warn!(key = %entry.key, node = %observed.node, "state node does not match its key");
             return;
         }
+        // The same bytes say which roles the agent accepts; an older agent says nothing.
+        let known_roles = serde_json::from_slice::<orbit_proto::state::KnownRoles>(&entry.value)
+            .unwrap_or_default();
         let node_record = match db::get_node(&observed.node).await {
             Ok(Some(n)) if n.nats_key.is_some() => n,
             Ok(_) => return,
@@ -565,6 +568,9 @@ impl Follower {
                 }
             });
         }
+        self.state
+            .node_states
+            .record_known_roles(&node_record.name, known_roles);
         record_state(&self.state, &node_record, observed, at, queue_events).await;
     }
 
