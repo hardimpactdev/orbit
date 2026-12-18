@@ -2567,6 +2567,18 @@ mod tests {
             .await;
         let (_, res) = post_route(&s, json!({"domain": "b.orbit", "instance_id": id})).await;
         assert_eq!(res["error"]["code"], "route.target_conflict");
+        // A monorepo Instance that inherits the checkout root `.` serves no web pages either.
+        let id = orbit_gateway_test_support::instance_on("web", "mono", "monorepo", "active").await;
+        crate::db::sql(
+            "UPDATE projects SET root = '.' WHERE id = (SELECT project_id FROM instances WHERE id = ?1)",
+        )
+        .unwrap()
+        .bind(id)
+        .update()
+        .await
+        .unwrap();
+        let (_, res) = post_route(&s, json!({"domain": "m.orbit", "instance_id": id})).await;
+        assert_eq!(res["error"]["code"], "route.target_conflict", "{res}");
         let id =
             orbit_gateway_test_support::instance_on("web", "app", "laravel-app", "active").await;
         let (status, res) = post_route(

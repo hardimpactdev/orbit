@@ -173,6 +173,11 @@ pub struct TransportPorts {
     pub realtime: Option<NonZeroU16>,
     /// The WireGuard UDP listener.
     pub wireguard: Option<NonZeroU16>,
+    /// Whether the broker runs apart from the Hub's host (its owner is `external`), as after a `nats` relocation's
+    /// cutover. The `gateway` role then keeps only the client `nats` port: the agent and WebSocket broker ports are the
+    /// `nats` node's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub broker_external: bool,
 }
 
 impl TransportPorts {
@@ -183,6 +188,7 @@ impl TransportPorts {
             agent_nats,
             realtime: None,
             wireguard: None,
+            broker_external: false,
         }
     }
 }

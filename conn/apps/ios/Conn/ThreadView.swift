@@ -80,15 +80,32 @@ struct ThreadView: View {
         return store.coveredThread?.threadId == threadId ? store.coveredThread : nil
     }
 
-    private var pendingApprovals: [FfiPendingApproval] {
-        !readingHistory && store.status == .connected ? snapshot?.pendingApprovals ?? [] : []
+    private var offered: (approvals: [FfiPendingApproval], question: FfiPendingQuestion?) {
+        Self.offeredRequests(open: store.openThread?.threadId == threadId ? store.openThread : nil,
+                             shown: snapshot, interactive: !readingHistory && store.status == .connected)
     }
-    private var pendingQuestion: FfiPendingQuestion? {
-        // A retained feed is for display while returning to its thread.
-        guard !readingHistory, store.status == .connected,
-              let current = store.openThread, current.threadId == threadId,
-              current.pendingApprovals.isEmpty else { return nil }
-        return current.pendingQuestion
+    private var pendingApprovals: [FfiPendingApproval] { offered.approvals }
+    private var pendingQuestion: FfiPendingQuestion? { offered.question }
+
+    /// The approvals and the question the composer offers: only while `interactive` (live, at
+    /// the tail), a question only from the open thread's own snapshot (a retained, covered feed
+    /// is for display) and only without an approval, and never a card the core lists as stale
+    /// (`openState.staleRequestEntryIds`: a cached or recovering timeline the shell does not
+    /// confirm). A stale card's draft stays; it comes back once the core confirms it.
+    static func offeredRequests(open: FfiThreadSnapshot?, shown: FfiThreadSnapshot?,
+                                interactive: Bool) -> (approvals: [FfiPendingApproval], question: FfiPendingQuestion?) {
+        guard interactive, let shown else { return ([], nil) }
+        let approvals = shown.pendingApprovals.filter { !shown.openState.staleRequestEntryIds.contains($0.entryId) }
+        guard approvals.isEmpty, let open, let question = open.pendingQuestion,
+              !open.openState.staleRequestEntryIds.contains(question.entryId) else { return (approvals, nil) }
+        return (approvals, question)
+    }
+
+    /// The open thread's goal and activity as the core decided them.
+    private var openState: OpenThreadPresentation? {
+        guard let snapshot else { return nil }
+        let presentation = OpenThreadPresentation(snapshot.openState)
+        return presentation.isVisible ? presentation : nil
     }
 
 
@@ -466,6 +483,7 @@ struct ThreadView: View {
             Int(viewSize.height.rounded()),
             modelPicker?.selectedDriver,
             modelPicker?.selectedLabel ?? snapshot?.modelLabel,
+            openState,
             theme.themeId
         )
     }
@@ -475,6 +493,16 @@ struct ThreadView: View {
     }
 
     private var composerArea: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let openState, !readingHistory {
+                OpenThreadStripView(presentation: openState)
+                    .padding(.horizontal, 12)
+            }
+            threadComposer
+        }
+    }
+
+    private var threadComposer: some View {
         ThreadComposerArea(
             store: store,
             threadId: threadId,
