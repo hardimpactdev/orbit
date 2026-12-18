@@ -34398,6 +34398,13 @@
               "$ref": "#/components/schemas/TaskCorrection"
             }
           },
+          "last_admission_refusal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the Factory merge queue last refused to admit the task's published pull request, as a refusal code such as `tasks.pr_merge.ci_not_green`, `tasks.pr_merge.failed_check`, `tasks.pr_merge.manually_dequeued`, `tasks.pr_merge.review_required`, `tasks.pr_merge.conflict` or `tasks.pr_merge.auto_merge_off`; null before any refusal and once the pull request is queued."
+          },
           "hub": {
             "type": "object",
             "required": [

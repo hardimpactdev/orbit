@@ -4,8 +4,10 @@
 //! The merged webhook records `merged_at` on the open task that published the pull request, then ends the task in the
 //! background through the same end as `task:complete` ([`lifecycle::close`]), as the internal Operation
 //! `tasks.complete` under the task lock. A task that only waits for review ends at once; nothing is published, and a
-//! `publish_failed` flag does not stop it. A task still at work (`running` or `reviewing`) is not stopped: its merge is
-//! held and flagged `pull_request_merged`, and `task:complete` or `task:cancel` ends it.
+//! `publish_failed` flag does not stop it. A task still at work (`running` or `reviewing`) ends at once too when the
+//! pull request merged into the default branch at its recorded publication: that commit was reviewed and is now on the
+//! default branch, so the round's work has nothing left to land. Merged at another head, or with no head or base known,
+//! it is not stopped: its merge is held and flagged `pull_request_merged`, and `task:complete` or `task:cancel` ends it.
 //!
 //! The end is looked at again whenever something that may have stopped it is over: at Gateway start for every open
 //! task with `merged_at`, and when a park or a wake that held the task instance ends. An end whose Instance could not
@@ -18,6 +20,7 @@ use futures::future::BoxFuture;
 use orbit_extension::{
     Host, HostResult, OperationOutput, Refusal, task_pull_requests::TaskPullRequests,
 };
+use orbit_proto::instance_check::Commit;
 
 use crate::{
     SLUG,
@@ -40,9 +43,10 @@ impl TaskPullRequests for PullRequests {
         project: i64,
         number: u64,
         base: Option<String>,
+        head: Option<Commit>,
         merged_at: DateTime<Utc>,
     ) -> BoxFuture<'_, HostResult<usize>> {
-        Box::pin(merged(project, number, base, merged_at))
+        Box::pin(merged(project, number, base, head, merged_at))
     }
 }
 
@@ -56,38 +60,56 @@ async fn host() -> HostResult<Arc<dyn Host>> {
 /// Records the merge on each open task that published pull request `number` into the Project's default branch, and
 /// starts its end. A pull request merged into another branch (its base was retargeted) changes nothing: the work is not
 /// on the default branch. A Project with no recorded default branch, or a delivery without its base, is not checked.
+/// A merge known to be into the default branch at a task's recorded publication `head` ends that task even while it is
+/// still at work.
 async fn merged(
     project: i64,
     number: u64,
     base: Option<String>,
+    head: Option<Commit>,
     merged_at: DateTime<Utc>,
 ) -> HostResult<usize> {
     let host = host().await?;
     if !host.extension_enabled(SLUG).await? {
         return Ok(0);
     }
-    if let Some(base) = base
-        && let Some(default) = host
-            .project_by_id(project)
-            .await?
-            .and_then(|project| project.default_branch)
+    let default = host
+        .project_by_id(project)
+        .await?
+        .and_then(|project| project.default_branch);
+    if let (Some(base), Some(default)) = (&base, &default)
         && base != default
     {
         return Ok(0);
     }
+    let into_default = base.is_some() && base == default;
     let Ok(number) = i64::try_from(number) else {
         return Ok(0);
     };
-    let open = ids(store::sql(
-        "SELECT t.id FROM task_publications p JOIN tasks t ON t.id = p.task_id
+    let rows = store::sql(
+        "SELECT t.id, json_extract(p.pull_request, '$.commit') = ?3
+         FROM task_publications p JOIN tasks t ON t.id = p.task_id
          WHERE t.project_id = ?1 AND t.parent_id IS NULL AND t.ended_at IS NULL
            AND json_extract(p.pull_request, '$.number') = ?2
          ORDER BY t.id",
     )?
     .bind(project)
-    .bind(number))
-    .await?;
-    for &task in &open {
+    .bind(number)
+    .bind(head.as_ref().map(Commit::as_str))
+    .select()
+    .await
+    .map_err(crate::database_error)?;
+    let open = rows
+        .iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<i64>(0)?,
+                row.try_get::<Option<bool>>(1)?.unwrap_or(false),
+            ))
+        })
+        .collect::<laravel::Result<Vec<_>>>()
+        .map_err(crate::database_error)?;
+    for &(task, published) in &open {
         tasks::transaction(async {
             let recorded = store::sql(
                 "UPDATE tasks SET merged_at = ?2, updated_at = ?3 WHERE id = ?1 AND merged_at IS NULL",
@@ -104,7 +126,14 @@ async fn merged(
             Ok(())
         })
         .await?;
-        schedule(task);
+        spawn(
+            task,
+            if into_default && published {
+                MergedHead::Published
+            } else {
+                MergedHead::Unknown
+            },
+        );
     }
     Ok(open.len())
 }
@@ -134,10 +163,24 @@ pub(crate) async fn after_hold(task: i64) -> HostResult<()> {
     Ok(())
 }
 
+/// What merged, as far as the end of a task still at work is concerned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MergedHead {
+    /// The task's recorded publication, into the Project's default branch.
+    Published,
+    /// Another head, or a head or base the delivery did not name.
+    Unknown,
+}
+
 /// Looks at ending merged task `task` in the background, once the task lock is free.
 pub(crate) fn schedule(task: i64) {
+    spawn(task, MergedHead::Unknown);
+}
+
+/// [`schedule`], ending a task still at work too when its recorded publication merged into the default branch.
+fn spawn(task: i64, merged: MergedHead) {
     laravel::task::spawn(async move {
-        if let Err(error) = run(task).await {
+        if let Err(error) = run(task, merged).await {
             tracing::warn!(
                 task,
                 code = error.code,
@@ -147,7 +190,7 @@ pub(crate) fn schedule(task: i64) {
     });
 }
 
-async fn run(task: i64) -> HostResult<()> {
+async fn run(task: i64, merged: MergedHead) -> HostResult<()> {
     let host = host().await?;
     // Waits for any start, publication, round step or other end that holds the task; none waits on a node with it.
     let lock = host.lock(SLUG, &task.to_string()).await?;
@@ -162,8 +205,11 @@ async fn run(task: i64) -> HostResult<()> {
     };
     let status = tasks::status_of(&row)?;
     let held = held(task).await?;
-    // A task that only waits ends, also one whose merge was held while its agents finished their round.
-    if status == TaskStatus::WaitingForReview {
+    // A task that only waits ends, also one whose merge was held while its agents finished their round. A task still at
+    // work ends too when its reviewed publication is what merged into the default branch.
+    if status == TaskStatus::WaitingForReview
+        || (status.active() && merged == MergedHead::Published)
+    {
         let worker = Arc::clone(&host);
         host.start_internal_operation_with_input(
             KIND,

@@ -153,6 +153,9 @@ pub enum MergeEvent {
         branches: Vec<String>,
         /// Whether the check passed. A red check only makes the Gateway read the pull request for a conflict.
         green: bool,
+        /// The check that concluded red, when the delivery names one. It is recorded at once as the head's first
+        /// failure, so a rerun that turns it green before the next read cannot hide it.
+        failed: Option<FailedCheck>,
     },
     /// A branch moved. A push to a Project's default branch makes its task pull requests worth reading for a conflict.
     Push {
@@ -182,6 +185,24 @@ pub enum MergeEvent {
         /// The pull request identified in the merge queue ref.
         number: u64,
     },
+    /// GitHub took a pull request out of its merge queue.
+    Dequeued {
+        /// Number in the Project's repository.
+        number: u64,
+        /// The pull request head at delivery time.
+        head: Commit,
+        /// GitHub's reason, such as `MERGE_CONFLICT`, `CI_FAILURE`, `CI_TIMEOUT` or `MANUAL`.
+        reason: Option<String>,
+    },
+    /// GitHub destroyed a merge group that included this pull request.
+    MergeGroupDestroyed {
+        /// The pull request identified in the merge queue ref.
+        number: u64,
+        /// The synthetic merge group commit.
+        group: Option<Commit>,
+        /// GitHub's reason, such as `merged`, `invalidated` or `dequeued`.
+        reason: Option<String>,
+    },
     /// Actionable feedback on a pull request.
     Feedback {
         /// Number in the Project's repository.
@@ -189,6 +210,17 @@ pub enum MergeEvent {
         /// The request and its GitHub provenance.
         feedback: GitHubFeedback,
     },
+}
+
+/// A check that concluded red on a commit, as a webhook names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedCheck {
+    /// The check run's name, or the commit status context.
+    pub name: String,
+    /// The check run ID, when GitHub supplies one.
+    pub id: Option<u64>,
+    /// The GitHub Actions workflow run ID, read from the check run's details URL.
+    pub run: Option<u64>,
 }
 
 /// Facts owned by the Tasks extension.
@@ -212,6 +244,17 @@ pub trait TaskReviews: Send + Sync + 'static {
         project: i64,
         matching: TaskPublicationMatch,
     ) -> BoxFuture<'_, HostResult<Vec<(i64, u64)>>>;
+
+    /// The Projects with an open top-level task that published a pull request.
+    fn published_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
+
+    /// Records why the task's pull request is not in the merge queue, or clears it with `None`. `task:show` shows it as
+    /// `last_admission_refusal`. Changes nothing when the stored reason is the same.
+    fn set_admission_refusal(
+        &self,
+        task: i64,
+        reason: Option<String>,
+    ) -> BoxFuture<'_, HostResult<()>>;
 
     /// Considers a signed GitHub event that may show a conflict on the task's published pull request. Takes the task
     /// lock itself, so call it without holding it. Every refusal is silent: the task stays as it is.

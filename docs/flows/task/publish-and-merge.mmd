@@ -6,7 +6,9 @@ sequenceDiagram
   %% not built yet: folding the `factory` extension into `tasks`: one `tasks` extension owns every reaction to its own open pull requests (merged, closed without merging, red CI, trusted feedback and merge conflicts), and `auto_merge` and `maintenance` stay separate per-Project settings of that extension; today these GitHub events reach the task through Factory's merge queue (`TaskMergeQueue`), so trusted feedback and merge rounds need the `factory` extension on, and merge rounds also need `auto_merge`; the merged webhook is read by `tasks` alone, which is the only writer of `merged_at`
   %% internal: red CI is read on any signed check event for a published head, green or red, so a failed run that ends before a passing one still counts; a round is recorded as the fix-up source `checks:<head>` in `task_feedback_fixups`, which also counts the task's red CI rounds
   %% not built yet: cancellation on close; today `pull_request` `closed` is passed on only when merged
-  %% not built yet: finding a merge whose webhook never arrived by reading GitHub when `tasks.pr_merge` or `tasks.dependency_merge` ends and at Gateway start, and matching a merged pull request by the task's branch when no publication was recorded; built: the merged webhook ends the task whoever merged it and whatever its merged head, with or without Factory (`crates/ext-tasks/src/merged.rs`), and Gateway start ends every open task whose merge is already recorded
+  %% not built yet: reading GitHub when `tasks.pr_merge` or `tasks.dependency_merge` ends and at Gateway start, and matching a merged pull request by the task's branch when no publication was recorded; built: the merged webhook ends the task whoever merged it and whatever its merged head, with or without Factory (`crates/ext-tasks/src/merged.rs`), Gateway start ends every open task whose merge is already recorded, and with Factory on the reconciliation tick every two minutes finds a merge into the default branch whose webhook never arrived
+  %% internal: with Factory on, one level-triggered reconciliation of each pull request (`crates/ext-factory/src/merge/reactive.rs`) reads GitHub's live pull request and acts on what it shows now; every signed delivery and the task's own publication only start it early, and the Factory's scheduled tick runs it every two minutes for every open task publication and, with `auto_merge` on, every open pull request of the Project, so a dropped webhook or a mergeability GitHub computed later is found without a timer; a tick still running makes the next skip, and a failed GitHub read skips that pull request until the next tick
+  %% internal: `factory_pull_state` keeps, per pull request and always for one head, the first red check (`failed_sha`, `failed_check`, its check run and workflow run IDs) and GitHub's last dequeue (`dequeued_sha`, `dequeued_reason`, `dequeued_group_sha`); a new head clears both, a merged or closed pull request drops its row
   %% not built yet: the pushed commit becomes the publication's commit as soon as `tasks.publish` succeeds, and `tasks.pr_ready` waits for GitHub's pull request head to show it before it refuses `tasks.pull_request_head_mismatch`; today the publication is recorded only after all three steps succeed (`crates/ext-tasks/src/publish.rs:158`), so a round whose push landed but whose `tasks.pr_ready` read an older head keeps the earlier commit as the record and flags `publish_failed`
   autonumber
   %% lane I icon=server pill=instance tone=amber
@@ -57,8 +59,12 @@ sequenceDiagram
         G->>GH: Queue the merge when CI is green<br/>tasks.pr_merge · approved head
         %%> Checks:
         %%> - the merge queue touches only pull requests the Orbit GitHub App opened (`tasks.pr_merge.outside_author`) on the task's branch (`tasks.pr_merge.outside_task`), open and ready (`tasks.pr_merge.not_ready`), whose head has an approved review receipt (`tasks.pr_merge.review_required`) and green CI (`tasks.pr_merge.ci_not_green`); a pending fixup round blocks it
+        %%> - a head whose first red check was recorded stays out (`tasks.pr_merge.failed_check`), also once a rerun of that check is green: only a new commit clears it; GitHub evicting the head for `CI_FAILURE` or `CI_TIMEOUT` records the same veto, and a `MANUAL` dequeue keeps that head out until a new commit (`tasks.pr_merge.manually_dequeued`)
+        %%> - green CI: every check run completed as `success`, `neutral` or `skipped`, every commit status `success`, at least one `success`; a run named `Required checks` counts only from GitHub Actions (App 15368)
+        %%> - a task of a dependency group waits for the earlier pull requests of its group (`tasks.pr_merge.dependency_waiting`)
         %%> What it does:
-        %%> - `tasks.pr_merge` succeeds once GitHub accepts the merge into its queue or auto-merge; GitHub merges later, and that merge ends the task below
+        %%> - `tasks.pr_merge` succeeds once GitHub accepts the merge into its queue or auto-merge, with the head it checked as `expectedHeadOid`; GitHub merges later, and that merge ends the task below
+        %%> - every refusal is recorded on the task: `task:show` shows its code as `last_admission_refusal` until the pull request is queued
       end
     end
   end
@@ -89,7 +95,7 @@ sequenceDiagram
     else confirmed merge conflict with the default branch
       GH-)G: A later relevant signed event<br/>default-branch push · pull_request · check · publication
       %%> What it does:
-      %%> - GitHub sends no pull request event when the default branch moves and may send none when it finishes computing mergeability, so a signed `push` to the default branch considers every eligible publication of the Project, a `pull_request` or check event and the task's own publication consider their pull request; `task:resolve-conflicts` runs the same checks on request; nothing polls, apart from an event's three re-checks of a mergeability GitHub has not computed yet (see `task/resolve-conflicts`), and it works the same with `auto_merge` off
+      %%> - GitHub sends no pull request event when the default branch moves and may send none when it finishes computing mergeability, so a signed `push` to the default branch considers every eligible publication of the Project, a `pull_request`, check or `pull_request` `dequeued` event (a `MERGE_CONFLICT` eviction among them) and the task's own publication consider their pull request, and the reconciliation tick reads every open task publication every two minutes; `task:resolve-conflicts` runs the same checks on request; a mergeability GitHub has not computed yet starts nothing and keeps no timer: the next event or tick reads it again (see `task/resolve-conflicts`), and it works the same with `auto_merge` off
       G->>GH: Read the task's pull request<br/>state · head · base · mergeable
       GH-->>G: mergeable false<br/>for the published, approved head
       %%> Checks:
@@ -149,6 +155,11 @@ sequenceDiagram
       GH-)G: pull_request closed · merged<br/>merged_at · merged head
       %%> What it does:
       %%> - read by the tasks extension whether or not Factory is on
+    else reconciliation tick
+      G->>GH: Read each open task's pull request<br/>every two minutes · Factory on
+      GH-->>G: state · merged · merged_at · base · head
+      %%> What it does:
+      %%> - a pull request GitHub shows merged into the Project's default branch reaches Tasks as the webhook would, with its base and merged head; one merged into another branch, or with no recorded default branch, never does
     else the merge step ends
       G->>GH: Read the pull request<br/>end of tasks.pr_merge · tasks.dependency_merge
       GH-->>G: state · merged · merged_at · head
@@ -171,7 +182,10 @@ sequenceDiagram
     G->>D: Record merged_at<br/>nothing more is published to the branch
     %%> What it does:
     %%> - the task ends at once when it only waits (`waiting_for_review`)
-    alt the task is still at work: running or reviewing
+    alt the task is still at work: running or reviewing · merged into the default branch at its recorded publication
+      %%> What it does:
+      %%> - the reviewed commit is what landed: the task ends at once, as when it only waits, and its round's agents stop with its Instance
+    else the task is still at work: running or reviewing · another head, or no head or base known
       G->>D: Hold the merge and flag it<br/>needs_attention pull_request_merged
       %%> What it does:
       %%> - a merge that comes while a fixup, merge or correction round runs does not stop its agents: the task keeps its status, Instance and agents, nothing more is published, and the flag says "The pull request merged while the task was still at work. … the task ends once they finish. Use task:complete to end it now and remove its Instance, or task:cancel."
@@ -195,6 +209,16 @@ sequenceDiagram
       %%> - `task:complete` retries the cleanup (see `task/complete`), and so does the next Gateway start
       %%> - `task:show` shows the flag with the message "The pull request merged, but the task Instance could not be removed: …. Use task:complete to retry." and offers only `complete`
     end
+  else no task published the pull request · auto_merge on
+    GH-)G: pull_request · check · dequeued · merge_group<br/>or the reconciliation tick lists open pull requests
+    %%> Checks:
+    %%> - only a same-repository pull request to the Project's default branch, open and ready, is read further; its live author decides, never a commit email, the webhook sender or a display name
+    %%> - opened by `nckrtl` (GitHub account 18613261, a `User`): it counts as reviewed, and no GitHub approval is posted
+    %%> - opened by the Project's GitHub App: a trusted reviewer (`ORBIT_TASKS_GITHUB_REVIEWERS`, or 18613261) must have approved exactly its head as their latest deciding review, and no trusted reviewer's latest review requests changes
+    %%> - any other author is ignored without reading CI; otherwise the same veto, manual dequeue, `mergeable` and green CI checks as a task's apply, and a queued pull request is left alone
+    G->>GH: Queue the pull request<br/>expectedHeadOid · one at a time per pull request
+    %%> What it does:
+    %%> - nothing is recorded on a task; a refusal is only logged
   else pull request closed without merging
     GH-)G: pull_request closed · not merged
     G->>I: Destroy the task Instance and model guard<br/>same teardown as task:cancel · a parked Instance is not woken
