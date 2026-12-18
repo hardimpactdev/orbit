@@ -718,6 +718,23 @@ pub trait Host: Transactions {
         job: u64,
         max_bytes: usize,
     ) -> BoxFuture<'_, HostResult<String>>;
+    /// Whether commit `ancestor` is `descendant` or one of its ancestors in the Project's GitHub App repository.
+    /// `Some(false)` only when GitHub answers that it is not; `None` when it cannot tell (no App, the repository is not
+    /// read through it, GitHub did not answer), so a caller never acts on a failed lookup.
+    fn commit_is_ancestor<'a>(
+        &'a self,
+        project: i64,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<bool>>>;
+    /// The Projects on the Gateway's configured release repository (`ORBIT_GATEWAY_RELEASE_REPOSITORY`): their live
+    /// release is the Gateway itself, so a `gateway.release`, not their default Instance, deploys their commits.
+    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
+    /// The latest settled live releases, oldest first: of the Gateway, and of each Project's live Instance (see
+    /// [`crate::DeploymentSource`]). For each, the latest verified one too when a later one failed or rolled back.
+    fn recent_settled_deployments(
+        &self,
+    ) -> BoxFuture<'_, HostResult<Vec<crate::DeploymentSettled>>>;
     /// Mints an uncached, short-lived registration token for a private GitHub repository.
     fn github_runner_registration<'a>(
         &'a self,
