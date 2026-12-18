@@ -7,6 +7,7 @@
 //! Recorded steps, in order: `target.preparing`, the playbook's own steps, `cutover` (or `target.rollback` when the
 //! preparation failed), the playbook's fence steps, then `source.removed`.
 
+mod app_dev;
 mod ingress;
 mod websocket;
 
@@ -16,8 +17,9 @@ use orbit_proto::action;
 use serde_json::{Map, Value, json};
 
 use super::{
-    JobError, JobResult, Resumed, cancel, db_err, install_role, load_step, record_step,
-    require_online, role_remove_params, role_remove_unchanged_refusal, send_step,
+    JobError, JobResult, Resumed, app_role_added, app_role_removed, cancel, db_err, install_role,
+    load_step, rebind_bridge_into, record_step, require_online, role_remove_params,
+    role_remove_unchanged_refusal, send_step,
 };
 use crate::{
     AppState,
@@ -30,7 +32,12 @@ pub use orbit_gateway_core::operations::kinds::ROLE_RELOCATE as KIND;
 
 /// Every role a relocation knows, one line per playbook. A role whose playbook [admits](Playbook::admits) nothing only
 /// finishes relocations admitted before.
-static PLAYBOOKS: &[&dyn Playbook] = &[&websocket::Websocket, &ingress::Ingress, &Hub];
+static PLAYBOOKS: &[&dyn Playbook] = &[
+    &websocket::Websocket,
+    &ingress::Ingress,
+    &app_dev::AppDev,
+    &Hub,
+];
 
 const CUTOVER: &str = "cutover";
 const PREPARING: &str = "target.preparing";
@@ -53,6 +60,12 @@ pub(crate) trait Playbook: Sync {
     /// before.
     fn admits(&self) -> bool {
         true
+    }
+
+    /// Whether a new request may continue a relocation of this role that failed after its cutover: the target keeps
+    /// the role and the request moves what is still on the source, then retires it.
+    fn continues(&self) -> bool {
+        false
     }
 
     /// Checks the role-specific preconditions inside the admission transaction and answers the fields it adds to the
@@ -151,6 +164,36 @@ pub(crate) async fn input(
     Ok(input)
 }
 
+/// The step a continuing relocation starts from: its target took the role in an earlier relocation's cutover.
+const CONTINUED: &str = "continued";
+
+/// Whether a request to move `role` from `source` to `target`, which already holds it `active`, continues an earlier
+/// relocation: its playbook [continues](Playbook::continues) and the last relocation between the two nodes failed. A
+/// relocation that fails before its cutover takes the role off the target again (or leaves it `failed`), so an `active`
+/// target means it failed after the cutover: the target serves the role while the source still holds it.
+pub(crate) async fn continuing(
+    playbook: &'static dyn Playbook,
+    source: &str,
+    target: &str,
+) -> ApiResult<bool> {
+    if !playbook.continues() {
+        return Ok(false);
+    }
+    let Some(last) = db::last_role_relocation(source, target, playbook.role()).await? else {
+        return Ok(false);
+    };
+    Ok(last.status == db::Status::Failed)
+}
+
+/// Records, with a continuing relocation's Operation, that its target already took the role: the job starts from the
+/// source's retirement and never adds the role again nor rolls the target back.
+pub(crate) async fn record_continued(op: &Operation) -> laravel::Result<()> {
+    let now = Utc::now();
+    let result = json!({"role": op.input["role"], "from": op.input["from"], "to": op.node, "continued": true});
+    db::put_operation_step(op.id, CONTINUED, &json!({}), now).await?;
+    db::put_operation_step(op.id, CUTOVER, &result, now).await
+}
+
 /// Another Operation owns what the relocation would move.
 pub(crate) fn busy() -> ApiError {
     ApiError::conflict(
@@ -246,6 +289,7 @@ impl Movement {
         record_step(PREPARING, &json!({})).await?;
         let mut target = install_role(state, to, role).await?;
         orbit_redact::redact_command_output(action::ROLE_ADD, &mut target);
+        app_role_added(state, to, role, &mut target).await?;
         let registry = self.playbook.transfer(self).await?;
         let watch = self.playbook.verify(self).await?;
         let mut result =
@@ -263,6 +307,9 @@ impl Movement {
         })
         .await
         .map_err(db_err)?;
+        if *role == "app-dev" {
+            orbit_gateway_core::extensions::reconcile_enabled_runtimes().await;
+        }
         Ok(result)
     }
 
@@ -272,7 +319,7 @@ impl Movement {
                 return Ok(());
             }
             self.playbook.rollback(self).await?;
-            send_step(
+            let mut out = send_step(
                 &self.state,
                 &self.to,
                 action::ROLE_REMOVE,
@@ -280,6 +327,8 @@ impl Movement {
                 role_remove_params(self.role, false),
             )
             .await?;
+            app_role_removed(&self.state, &self.to, self.role, &out).await?;
+            rebind_bridge_into(&self.state, &self.to, self.role, &mut out).await?;
             Ok::<(), JobError>(())
         })
         .await;
@@ -354,6 +403,7 @@ impl Movement {
             }
         };
         orbit_redact::redact_command_output(action::ROLE_REMOVE, &mut out);
+        app_role_removed(state, from, role, &out).await?;
         db::transaction(async |_| {
             db::delete_role(from, role).await?;
             record_step(REMOVED, &out)
@@ -362,6 +412,8 @@ impl Movement {
         })
         .await
         .map_err(db_err)?;
+        // The source's bridge may be gone: its services stop binding an address that no longer exists.
+        rebind_bridge_into(state, from, role, &mut out).await?;
         Ok(out)
     }
 }
