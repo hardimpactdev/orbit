@@ -1645,6 +1645,128 @@ mod tests {
         );
     }
 
+    /// A guest whose observe session reaches the Conn at `origin`.
+    struct Observing(String);
+
+    impl Instances for Observing {
+        async fn session(&self, _: u64, access: Access) -> Result<Session, String> {
+            assert!(matches!(access, Access::Observe));
+            Ok(Session::new(
+                self.0.clone(),
+                zeroize::Zeroizing::new("observe-1".into()),
+            ))
+        }
+
+        async fn receipt(&self, _: u64, _: &str) -> ReceiptFile {
+            unreachable!("reading metrics reads no receipt")
+        }
+    }
+
+    /// A Conn that answers both metric routes and, when `mcp` is on, the read-only thread tools.
+    async fn metrics_conn(mcp: bool, work_settled: bool) -> String {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse as _, routing::get};
+        use serde_json::{Value, json};
+
+        let usage = || async {
+            Json(json!({
+                "threadId": "t1",
+                "totals": {"inputTokens": 1, "cachedInputTokens": 0, "cacheCreationTokens": 0,
+                           "outputTokens": 0, "reasoningTokens": 0, "otherInputTokens": 0,
+                           "otherOutputTokens": 0, "turns": 0},
+                "models": [], "turnsWithoutUsage": 1, "costUsd": null, "costSource": "unreported"
+            }))
+        };
+        let diff = || async {
+            Json(json!({"threadId": "t1", "turns": 0, "files": 0, "additions": 0, "deletions": 0}))
+        };
+        let tools = move |Json(request): Json<Value>| async move {
+            if !mcp {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            let content = match (
+                request["method"].as_str(),
+                request["params"]["name"].as_str(),
+            ) {
+                (Some("initialize"), _) => {
+                    return axum::response::Response::builder()
+                        .header("mcp-session-id", "metrics-mcp")
+                        .body(axum::body::Body::empty())
+                        .unwrap();
+                }
+                (Some("notifications/initialized"), _) => {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                (_, Some("conn_thread_read")) => {
+                    assert_eq!(request["params"]["arguments"]["limit"], 1);
+                    json!({"thread": {"threadId": "t1", "status": "running",
+                        "activeRunId": "run:t1:1", "runCount": 1, "itemCount": 193,
+                        "updatedAt": "2026-12-17T22:57:00.000Z", "pendingBackgroundTasks": []},
+                        "items": []})
+                }
+                (_, Some("conn_thread_wait")) => {
+                    let arguments = &request["params"]["arguments"];
+                    assert_eq!(arguments["untilDelegatedWorkSettled"], true);
+                    assert_eq!(arguments["timeoutMs"], 1);
+                    json!({"threadId": "t1", "runId": "run:t1:1", "status": "running",
+                           "timedOut": !work_settled})
+                }
+                other => panic!("unexpected MCP call {other:?}"),
+            };
+            Json(json!({"jsonrpc": "2.0", "id": 1,
+                        "result": {"isError": false, "structuredContent": content}}))
+            .into_response()
+        };
+        let router = Router::new()
+            .route("/api/orbit/threads/t1/usage", get(usage))
+            .route("/api/orbit/threads/t1/line-diff", get(diff))
+            .route(
+                "/mcp",
+                axum::routing::post(tools).delete(|| async { StatusCode::NO_CONTENT }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        origin
+    }
+
+    /// A metrics call also reads the thread's live activity: its items inside a run that is still
+    /// going, and whether Conn still holds its delegated work.
+    #[tokio::test]
+    async fn a_metrics_call_reads_the_threads_live_activity() {
+        let call = || TaskMetrics {
+            instance_id: 7,
+            thread_id: "t1".into(),
+        };
+        let relay =
+            Relay::new(Observing(metrics_conn(true, false).await), "/srv/workspace").unwrap();
+        let reply = relay.task_metrics(call()).await.unwrap();
+        assert_eq!(reply.usage.unwrap().turns_without_usage, 1);
+        assert_eq!(reply.line_diff.unwrap().files, 0);
+        let activity = reply.activity.unwrap();
+        assert_eq!(activity.item_count, 193);
+        assert_eq!(activity.run_count, 1);
+        assert_eq!(activity.active_run_id.as_deref(), Some("run:t1:1"));
+        assert_eq!(activity.status.as_deref(), Some("running"));
+        assert_eq!(
+            activity.updated_at.as_deref(),
+            Some("2026-12-17T22:57:00.000Z")
+        );
+        assert_eq!(activity.work_settled, Some(false));
+        assert!(activity.busy());
+
+        let relay =
+            Relay::new(Observing(metrics_conn(true, true).await), "/srv/workspace").unwrap();
+        let activity = relay.task_metrics(call()).await.unwrap().activity.unwrap();
+        assert_eq!(activity.work_settled, Some(true));
+
+        // A Conn without the tools still answers the metrics, without activity.
+        let relay =
+            Relay::new(Observing(metrics_conn(false, true).await), "/srv/workspace").unwrap();
+        let reply = relay.task_metrics(call()).await.unwrap();
+        assert!(reply.usage.is_ok());
+        assert!(reply.activity.is_none());
+    }
+
     #[test]
     fn the_connection_generation_advances_only_when_the_state_changes() {
         let (state, seen) = watch::channel((0, false));
