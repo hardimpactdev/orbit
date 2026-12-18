@@ -72,7 +72,7 @@ impl Extension for Factory {
     }
 
     fn scheduled_work(&self) -> &'static [ScheduledWork] {
-        static WORK: [ScheduledWork; 2] = [
+        static WORK: [ScheduledWork; 3] = [
             ScheduledWork {
                 period: Duration::from_hours(1),
                 tick: || Box::pin(observe::tick()),
@@ -81,6 +81,12 @@ impl Extension for Factory {
                 // Check the durable week slot on the same cadence as observation.
                 period: Duration::from_hours(1),
                 tick: || Box::pin(routine::tick()),
+            },
+            ScheduledWork {
+                // Read every open task pull request, and with `auto_merge` every open pull request, again: a dropped
+                // webhook or a mergeability GitHub computed later is picked up within two minutes.
+                period: Duration::from_secs(120),
+                tick: || Box::pin(merge::reconcile_tick()),
             },
         ];
         &WORK

@@ -57,7 +57,7 @@ impl TrustedReviewers {
         Self(repositories)
     }
 
-    fn allows(&self, repository: &str, reviewer: u64) -> bool {
+    pub(super) fn allows(&self, repository: &str, reviewer: u64) -> bool {
         self.0
             .get(&repository.to_ascii_lowercase())
             .and_then(Option::as_ref)
@@ -65,20 +65,21 @@ impl TrustedReviewers {
     }
 }
 
-/// Red CI on task pull request `number`, published at `head`: once every GitHub Actions run and commit status on the
-/// head settled and one failed, the failing checks start a fix-up round, as trusted feedback does. A head that is
+/// Red CI on task pull request `number`, published at `head`, as `runs` and `statuses` read it: once every GitHub Actions
+/// run and commit status on the head settled and one failed, the failing checks start a fix-up round, as trusted feedback does. A head that is
 /// still being checked, is green or already had its round starts nothing.
-pub(super) async fn checks(project: i64, number: u64, head: &Commit) -> HostResult<bool> {
-    let (host, _) = resolve_services().await?;
-    let repository = connected_repository(&*host, project).await?;
-    let (runs, statuses) = futures::try_join!(
-        repository.github.check_runs(head.as_str()),
-        repository.github.commit_statuses(head.as_str()),
-    )
-    .map_err(github_error)?;
-    let Some(failing) = red(&runs, &statuses) else {
+pub(super) async fn checks(
+    project: i64,
+    number: u64,
+    head: &Commit,
+    runs: &[CheckRun],
+    statuses: &[CommitStatus],
+) -> HostResult<bool> {
+    let Some(failing) = red(runs, statuses) else {
         return Ok(false);
     };
+    let (host, _) = resolve_services().await?;
+    let repository = connected_repository(&*host, project).await?;
     let feedback = GitHubFeedback {
         url: format!(
             "https://github.com/{}/pull/{number}/checks",
@@ -265,6 +266,8 @@ mod tests {
                 id: 1,
                 slug: Some(slug.into()),
             }),
+            id: None,
+            details_url: None,
         }
     }
 

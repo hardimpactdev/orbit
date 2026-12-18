@@ -24,6 +24,22 @@ folder before it makes, claims or rebinds a thread. `engine_tests::existing_work
 
 `panel_list_tools` forwards the Desktop catalog’s panel sources and applied Orbit section version.
 
+**Withdrawn access is told apart from a dropped connection (2026-12-18, plan 227, 2B-8).**
+Revoking or expiring a session now closes its open `/ws` sockets (v2 and binary v3) with
+`1008 access revoked`. Before this, the socket was just dropped. Revocation closes the session's
+gate (`RevocationGate` in `http.rs`), so the session drops its calls and queued frames before
+the bounded close, as QUIC already did. `conn-client` treats exactly that close, `1008` with the
+reason `access revoked`, as a refused sign-in when `stop_on_auth_rejection` is set. It reports
+`Failed` with `AUTH_REJECTED_MESSAGE`, fails the calls in flight and makes no further attempt.
+Any other `1008`, and every other close, stays an ordinary disconnect and is retried. Proofs:
+`incoming_access_withdraws_revoked_hub_sessions_and_their_tickets` keeps two Hub sessions open,
+revokes A, sees A's `1008 access revoked`, and sees B's open socket keep answering. On the
+paused clock, `conn-client`'s `auth_rejection` and `reconnect` tests and `conn-orbit`'s
+`restored_remote` tests run Orbit's reauthorization policy: held-session read, then connect with
+`stop_on_auth_rejection`. They show that repeated 401s recover while the Hub still authorizes,
+that `403 node_access.required` or `1008 access revoked` ends all attempts, both on a live
+session and during backoff, and that drops and `1012` restarts recover.
+
 **Incoming access requires Hub authorization (2026-12-17, plan 227, 2B-4).** Station refuses
 two kinds of session on every incoming route: `/mcp`, native HTTP, `/ws` (bearer or ticket, v2
 and binary v3), the preview, tunnel and device-hub sockets, ticket issue and use, and the QUIC
@@ -122,6 +138,14 @@ events, derived from the shell stream with the attention rules. `GET
 lines a thread changed from its checkpoints; `GET /api/orbit/work` lists unpushed commits,
 uncommitted changes and stashes per checkout. All need `orchestration:read`. Contract:
 [`orbit-sidecar.md`](orbit-sidecar.md). Not yet proven against a running orbit-agent.
+
+**Task history export (2026-12-18, plan 224, 4C-2):** `GET /api/orbit/threads/{id}/export`
+pages one redacted copy of a thread's own conversation: user and assistant messages and
+proposed plans, built from an output allowlist; every other item is omitted and counted. No
+fork inheritance; the page budget counts projected bytes, so a large omitted tool payload
+cannot stall paging. `.../children` lists threads whose `delegatedFrom` is this environment
+and thread. Both answer only the observer session (`orbit-agent-conn-observe`). Proven by
+engine and route tests; not yet read by orbit-agent (`task.history`, 4C-4).
 
 **Simultaneous requests in sidecar events (2026-12-17):** each open question, approval and
 waiting secret has its own `waiting_for_input` and one `input_resolved`, also when another

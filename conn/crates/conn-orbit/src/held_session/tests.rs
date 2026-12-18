@@ -594,6 +594,39 @@ async fn refusals_keep_their_status_and_code_and_are_not_retried() {
     assert!(!shown(&error).contains(CANARY));
 }
 
+/// Access withdrawn while the read waits out a `409 conn.session_pending`: the next read gets
+/// `403 node_access.required` and the read ends there. No later request goes out however long
+/// fake time runs, unlike a transient answer, which the read retries.
+#[tokio::test(start_paused = true)]
+async fn withdrawal_during_pending_backoff_ends_the_read_for_good() {
+    let contract = contract();
+    let script = Script::new([
+        (SESSION.to_owned(), case(&contract, "session_pending")),
+        (
+            SESSION.to_owned(),
+            answer(403, &error_answer("node_access.required", CANARY)),
+        ),
+        // A grant the read must never reach.
+        (SESSION.to_owned(), held("t")),
+    ]);
+    let error = read(&script, req()).await.expect_err("withdrawn");
+    assert_eq!(error.code(), "node_access.required");
+    assert_eq!(error.status(), Some(403));
+    assert_eq!(
+        ProfileError::from(error.clone()).reason(),
+        OrbitErrorReason::AccessRequired
+    );
+    assert!(!shown(&error).contains(CANARY));
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    let at: Vec<_> = script.seen().iter().map(|s| s.at).collect();
+    assert_eq!(
+        at,
+        [0, 2100].map(Duration::from_millis),
+        "one retry after the pending answer, none after the refusal"
+    );
+    assert_eq!(script.left(), 1, "the later grant was never read");
+}
+
 #[tokio::test(start_paused = true)]
 async fn native_destination_and_expiry_checks_hold() {
     let one = |url: &str, expires: Value| {

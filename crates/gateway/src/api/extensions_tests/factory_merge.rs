@@ -32,6 +32,9 @@ mod webhook;
 #[path = "factory_merge/conflict.rs"]
 mod conflict;
 
+#[path = "factory_merge/reconcile.rs"]
+mod reconcile;
+
 const HEAD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const MOVED: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PENDING: &str = "cccccccccccccccccccccccccccccccccccccccc";
@@ -55,6 +58,8 @@ struct GitHub {
     ci_reads: usize,
     /// The live tip of `main`, when it moved past [`BASE`].
     tip: Option<&'static str>,
+    /// Submitted reviews by pull request number.
+    reviews: HashMap<u64, Value>,
 }
 
 type MockGitHub = Arc<Mutex<GitHub>>;
@@ -81,7 +86,12 @@ fn factory_app_with(
             }),
         )
         .route("/app/installations/5/access_tokens", post(mint))
+        .route("/repos/acme/probe-project/pulls", get(open_pulls))
         .route("/repos/acme/probe-project/pulls/{number}", get(pull))
+        .route(
+            "/repos/acme/probe-project/pulls/{number}/reviews",
+            get(pull_reviews),
+        )
         .route("/users/{login}", get(bot))
         .route("/repos/acme/probe-project/commits/{reference}", get(tip))
         .route(
@@ -189,6 +199,37 @@ async fn pull(
     Json(pr)
 }
 
+/// Every open pull request the fixture serves from [`GitHub::pulls`].
+async fn open_pulls(State(github): State<MockGitHub>, headers: HeaderMap) -> Json<Value> {
+    token_auth(&headers);
+    let github = github.lock().unwrap();
+    let mut open: Vec<_> = github
+        .pulls
+        .values()
+        .filter(|pull| pull["state"] == "open")
+        .cloned()
+        .collect();
+    open.sort_by_key(|pull| pull["number"].as_u64());
+    Json(Value::Array(open))
+}
+
+async fn pull_reviews(
+    State(github): State<MockGitHub>,
+    Path(number): Path<u64>,
+    headers: HeaderMap,
+) -> Json<Value> {
+    token_auth(&headers);
+    Json(
+        github
+            .lock()
+            .unwrap()
+            .reviews
+            .get(&number)
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    )
+}
+
 /// The live tip of the default branch, which a conflict round compares with the base GitHub computed against.
 async fn tip(
     State(github): State<MockGitHub>,
@@ -285,7 +326,7 @@ async fn graphql(
     match number {
         42 => assert_eq!(input["expectedHeadOid"], HEAD),
         49 => return Json(json!({"errors":[{"message":"head changed before enqueue"}]})),
-        61..=63 => {
+        61..=63 | 70..=79 => {
             let pull = &github.pulls[&number];
             assert_ne!(pull["mergeable"], false);
             assert_eq!(input["expectedHeadOid"], pull["head"]["sha"]);
@@ -358,23 +399,28 @@ async fn task(project: i64, branch: &str, node: &str) -> (i64, i64) {
     .await
     .unwrap();
     for head in [HEAD, PENDING, WRONG_CHECK] {
-        db::sql(
-            "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
-             VALUES (?1, ?1, ?1, ?2, 'review', ?2, ?3, ?4)",
-        )
-        .unwrap()
-        .bind(task)
-        .bind(head)
-        .bind(json!({
-            "verdict": "approved", "commit": head, "blocking_findings": [],
-            "title": "Ready", "body": "Reviewed"
-        }).to_string())
-        .bind(db::ts(now))
-        .statement()
-        .await
-        .unwrap();
+        approve(task, head).await;
     }
     (task, instance.id)
+}
+
+/// Records the task reviewer's approval of `head`.
+async fn approve(task: i64, head: &str) {
+    db::sql(
+        "INSERT INTO task_handoffs (task_id, work_id, agent_id, run_id, kind, commit_sha, receipt, created_at)
+         VALUES (?1, ?1, ?1, ?2, 'review', ?2, ?3, ?4)",
+    )
+    .unwrap()
+    .bind(task)
+    .bind(head)
+    .bind(json!({
+        "verdict": "approved", "commit": head, "blocking_findings": [],
+        "title": "Ready", "body": "Reviewed"
+    }).to_string())
+    .bind(db::ts(Utc::now()))
+    .statement()
+    .await
+    .unwrap();
 }
 
 async fn run(app: &Application, queue: &dyn TaskMergeQueue, task: i64, pr: u64) -> db::Operation {

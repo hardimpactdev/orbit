@@ -8,8 +8,13 @@
 //!   which development Instances' live NATS tests run (`ORBIT_TEST_NATS_SERVER`); no broker runs from it
 //! - `actionlint/<version>/{actionlint,LICENSE.txt,README.md,docs,man}`, the pinned `actionlint` release
 //!   ([`super::ACTIONLINT`]), which development Instances' task checks lint workflows with, as CI does
+//! - `chrome-headless-shell/<version>/{chrome-headless-shell,*.so,*.pak,locales,...}`, the pinned Chrome for Testing
+//!   `chrome-headless-shell` release ([`super::CHROME_HEADLESS_SHELL`]) without its top folder, which development
+//!   Instances' annotation overlay browser tests run (`CONN_OVERLAY_TEST_CHROME`). It is never run on the node: it
+//!   needs graphics and accessibility libraries only a development image installs, so the archive's pinned digest
+//!   proves its version and the unpack proves an ELF executable `chrome-headless-shell`
 //!
-//! Composer, Node.js, `vp`, `nats-server` and `actionlint` unpack under a sibling staging name and are renamed into place last ([`super::stage`]),
+//! Composer, Node.js, `vp`, `nats-server`, `actionlint` and `chrome-headless-shell` unpack under a sibling staging name and are renamed into place last ([`super::stage`]),
 //! so a version folder that exists is complete and a failure leaves the live one as it was.
 //!
 //! The Vite+ home is `vp`'s own setup from the pinned release archive: it installs `vite-plus` from the archive's
@@ -33,6 +38,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use orbit_agent_tools::tarball::{self, Compression, Symlinks};
+use orbit_agent_tools::zip;
 use orbit_command::BoundedCommand;
 
 use super::Inspect;
@@ -44,6 +50,8 @@ const SETUP_LIMIT: Duration = Duration::from_secs(900);
 const CHECK_LIMIT: Duration = Duration::from_secs(120);
 /// The `PATH` every vendor command runs with: system folders only, never the runtime's own.
 const TOOL_PATH: &str = "/usr/bin:/bin";
+/// The most bytes the `chrome-headless-shell` release may unpack to; 157.0.8103.78 unpacks to about 276 MiB.
+const MAX_CHROME_BYTES: u64 = 1024 * 1024 * 1024;
 /// The marker the Vite+ home writes last, once it is whole.
 const COMPLETE: &str = ".complete";
 
@@ -91,6 +99,13 @@ pub enum Tool {
         version: String,
         archive: String,
     },
+    /// The `chrome-headless-shell` release `.zip` ([`super::CHROME_HEADLESS_SHELL`]) unpacked at
+    /// `<root>/chrome-headless-shell/<version>` without its top folder, with an executable ELF `chrome-headless-shell`.
+    ChromeHeadlessShell {
+        root: String,
+        version: String,
+        archive: String,
+    },
 }
 
 impl Tool {
@@ -103,6 +118,9 @@ impl Tool {
             Self::ViteHome { id, .. } => format!("runtime vite-plus home {id}"),
             Self::NatsServer { version, .. } => format!("runtime nats-server {version}"),
             Self::Actionlint { version, .. } => format!("runtime actionlint {version}"),
+            Self::ChromeHeadlessShell { version, .. } => {
+                format!("runtime chrome-headless-shell {version}")
+            }
         }
     }
 
@@ -113,7 +131,8 @@ impl Tool {
             Self::Node { root, archive, .. }
             | Self::Vp { root, archive, .. }
             | Self::NatsServer { root, archive, .. }
-            | Self::Actionlint { root, archive, .. } => [root, archive],
+            | Self::Actionlint { root, archive, .. }
+            | Self::ChromeHeadlessShell { root, archive, .. } => [root, archive],
             Self::ViteHome {
                 root, node_archive, ..
             } => [root, node_archive],
@@ -173,6 +192,11 @@ pub(super) fn install_with(tool: &Tool, inspect: &Inspect) -> Result<bool, Strin
             version,
             archive,
         } => actionlint(Path::new(root), version, Path::new(archive)),
+        Tool::ChromeHeadlessShell {
+            root,
+            version,
+            archive,
+        } => chrome_headless_shell(Path::new(root), version, Path::new(archive)),
     }
 }
 
@@ -375,6 +399,48 @@ fn actionlint(root: &Path, version: &str, archive: &Path) -> Result<bool, String
         return Err(format!("the actionlint {version} archive holds {got}"));
     }
     publish(stage, LABEL, version)
+}
+
+/// Unpacks the `chrome-headless-shell` release `archive` without its top folder and proves it holds an executable
+/// x86-64 ELF `chrome-headless-shell`. It does not run it: the node has none of the graphics and accessibility
+/// libraries it loads, which only a development image installs. The fetch already matched the archive to its pinned
+/// digest, which fixes the version.
+fn chrome_headless_shell(root: &Path, version: &str, archive: &Path) -> Result<bool, String> {
+    const LABEL: &str = "chrome-headless-shell";
+    let Some(dir) = version_dir(root, LABEL, LABEL, version)? else {
+        return Ok(false);
+    };
+    let stage = Staged::new(&dir).map_err(io_error(LABEL, version, "stage"))?;
+    zip::extract_tree_under(
+        archive,
+        "chrome-headless-shell-linux64",
+        stage.path(),
+        MAX_CHROME_BYTES,
+    )
+    .map_err(|e| format!("the chrome-headless-shell {version} archive does not unpack: {e}"))?;
+    let binary = stage.path().join(LABEL);
+    if !fs::symlink_metadata(&binary)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        || !elf_x86_64(&binary)
+    {
+        return Err(format!(
+            "the chrome-headless-shell {version} archive has no executable x86-64 chrome-headless-shell"
+        ));
+    }
+    publish(stage, LABEL, version)
+}
+
+/// Whether `path` starts with the header of a little-endian 64-bit ELF file for x86-64.
+fn elf_x86_64(path: &Path) -> bool {
+    let mut header = [0u8; 20];
+    fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .is_ok_and(|()| {
+            header[..4] == *b"\x7fELF"
+                && header[4] == 2
+                && header[5] == 1
+                && header[18..20] == 62u16.to_le_bytes()
+        })
 }
 
 /// Runs the executable regular file `<staged>/<label>` with `--version` in a scratch home on system folders only and

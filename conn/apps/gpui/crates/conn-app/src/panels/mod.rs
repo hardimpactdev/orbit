@@ -417,6 +417,8 @@ pub struct RightPanel {
     /// environment id, API requests scope, or MCP editor scope) changed since the last
     /// context sync.
     context_dirty: bool,
+    /// The shown thread is bound to a folder (valid or not): see [`Self::set_thread_folder`].
+    folder_bound: bool,
     /// The browser history's project key, and the host its environment runs on. Every browser tab
     /// reads and feeds the history under them.
     history_project: Option<String>,
@@ -642,6 +644,7 @@ impl RightPanel {
             owner: None,
             linked_environment: None,
             context_dirty: false,
+            folder_bound: false,
             history_project: None,
             history_hostname: None,
             annotations: None,
@@ -1604,7 +1607,10 @@ impl RightPanel {
             && self.linked_environment.is_none();
         web_panel::WebPanelMcpScope {
             project_key: self.mcp_project_key.clone(),
-            workspace_root: self.workspace_root.clone().filter(|_| local_project),
+            workspace_root: self
+                .workspace_root
+                .clone()
+                .filter(|_| local_project && !self.folder_bound),
         }
     }
 
@@ -2715,6 +2721,19 @@ impl RightPanel {
             self.requests_scope = scope;
             self.context_dirty = true;
         }
+    }
+
+    /// The shown thread's folder binding, set before [`Self::set_context`]. `bound` (valid or
+    /// not) keeps the bound folder out of the MCP scope, which only ever holds a project
+    /// workspace. `refused` (an invalid binding) makes Files say so instead of waiting for a
+    /// folder that never comes.
+    pub fn set_thread_folder(&mut self, bound: bool, refused: bool, cx: &mut Context<'_, Self>) {
+        if self.folder_bound != bound {
+            self.folder_bound = bound;
+            self.context_dirty = true;
+        }
+        self.files
+            .update(cx, |files, cx| files.set_folder_refused(refused, cx));
     }
 
     /// Updates the active project, workspace root, and thread context.
