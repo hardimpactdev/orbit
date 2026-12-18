@@ -267,6 +267,15 @@ pub trait Resources: Send + Sync + 'static {
         max_bytes: usize,
     ) -> BoxFuture<'_, HostResult<String>>;
 
+    fn commit_is_ancestor<'a>(
+        &'a self,
+        project: i64,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<bool>>>;
+
+    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>>;
+
     fn github_runner_registration<'a>(
         &'a self,
         repository: &'a str,
@@ -402,6 +411,32 @@ impl<S: Resources> Host for GatewayHost<S> {
     ) -> BoxFuture<'_, HostResult<String>> {
         self.resources
             .github_job_log_tail(project, repository_id, job, max_bytes)
+    }
+
+    fn commit_is_ancestor<'a>(
+        &'a self,
+        project: i64,
+        ancestor: &'a str,
+        descendant: &'a str,
+    ) -> BoxFuture<'a, HostResult<Option<bool>>> {
+        if ancestor == descendant {
+            return Box::pin(async { Ok(Some(true)) });
+        }
+        self.resources
+            .commit_is_ancestor(project, ancestor, descendant)
+    }
+
+    fn gateway_release_projects(&self) -> BoxFuture<'_, HostResult<Vec<i64>>> {
+        self.resources.gateway_release_projects()
+    }
+
+    fn recent_settled_deployments(
+        &self,
+    ) -> BoxFuture<'_, HostResult<Vec<orbit_extension::DeploymentSettled>>> {
+        Box::pin(async {
+            outside_transaction()?;
+            db::deployments::recent_settled().await.map_err(db_error)
+        })
     }
 
     fn github_runner_registration<'a>(

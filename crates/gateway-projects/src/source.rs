@@ -5,6 +5,8 @@
 //! - [`commits`]: up to 20 first-parent commits from the head back to a base, each with whether it descends from the
 //!   base (Orbit's `ReadDeploymentSourceAction::commits`).
 //! - [`checks`]: the newest check runs of one name on one commit (`ReadDeploymentSourceAction::checks`).
+//! - [`is_ancestor`]: whether one commit is contained in another (`GET /repos/{owner}/{name}/compare/{a}...{b}`), for
+//!   post-merge deployment verification; only with the App's token.
 //!
 //! Credentials follow Orbit's `RepositoryReadAccess`: a `github_app` Project reads with an installation token of the
 //! stored GitHub App when the App is installed on the repository, holding only the read permission the call needs;
@@ -297,6 +299,55 @@ pub async fn commits(
     Ok(out)
 }
 
+/// Whether commit `ancestor` is `descendant` or one of its ancestors in the Project's repository, by GitHub's compare
+/// of the two. `Some(false)` only when GitHub answers so: the compare is `behind` or `diverged`, or, read with the App's
+/// token, GitHub knows neither commit. `None` whenever it cannot tell: the Project is not read through the GitHub App, no
+/// token, or GitHub did not answer.
+pub async fn is_ancestor(
+    gateway: &AppState,
+    p: &Project,
+    ancestor: &str,
+    descendant: &str,
+) -> Option<bool> {
+    if !is_commit(ancestor) || !is_commit(descendant) {
+        return None;
+    }
+    if ancestor == descendant {
+        return Some(true);
+    }
+    let repository = repository(p).ok()?;
+    let token = contents_token(gateway, &repository).await?;
+    let path = format!(
+        "/repos/{}/{}/compare/{ancestor}...{descendant}",
+        repository.owner, repository.name
+    );
+    match get_query(
+        gateway,
+        &repository,
+        Some(&token),
+        &path,
+        &[("per_page", "1")],
+    )
+    .await
+    {
+        Ok((200, body)) => compare_contains(&body, ancestor),
+        Ok((404, _)) => Some(false),
+        _ => None,
+    }
+}
+
+/// A compare answer from `base`: `ahead` or `identical` contain it, `behind` or `diverged` do not.
+fn compare_contains(body: &Value, base: &str) -> Option<bool> {
+    if body["base_commit"]["sha"].as_str() != Some(base) {
+        return None;
+    }
+    match body["status"].as_str() {
+        Some("ahead" | "identical") => Some(true),
+        Some("behind" | "diverged") => Some(false),
+        _ => None,
+    }
+}
+
 /// What a commit's gate says: passed, still running (or not started), or failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
@@ -458,6 +509,24 @@ mod tests {
         assert_eq!(branch_path("a#b?c"), "a%23b%3Fc");
         assert_eq!(branch_path("a+b&c=d%e f"), "a%2Bb%26c%3Dd%25e%20f");
         assert_eq!(branch_path("ünï"), "%C3%BCn%C3%AF");
+    }
+
+    #[test]
+    fn a_compare_contains_its_base_only_when_ahead_or_identical() {
+        let base = "a".repeat(40);
+        let answer = |status: &str| json!({"status": status, "base_commit": {"sha": base}});
+        assert_eq!(compare_contains(&answer("ahead"), &base), Some(true));
+        assert_eq!(compare_contains(&answer("identical"), &base), Some(true));
+        assert_eq!(compare_contains(&answer("behind"), &base), Some(false));
+        assert_eq!(compare_contains(&answer("diverged"), &base), Some(false));
+        assert_eq!(compare_contains(&answer("unknown"), &base), None);
+        assert_eq!(
+            compare_contains(
+                &json!({"status": "ahead", "base_commit": {"sha": "b".repeat(40)}}),
+                &base
+            ),
+            None
+        );
     }
 
     #[test]

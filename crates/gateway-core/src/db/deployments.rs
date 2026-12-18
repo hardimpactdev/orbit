@@ -4,6 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use laravel::db::Row;
+use orbit_extension::{DeploymentOutcome, DeploymentSettled, DeploymentSource};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -268,6 +269,151 @@ pub async fn last_id(instance_id: i64) -> Result<i64> {
     )
 }
 
+/// Instance `i` serves its Project live: a production Instance, or the default of a Project with no production
+/// Instance. Only these releases are [`DeploymentSettled`] signals; a feature or task Instance never is.
+macro_rules! live_instance {
+    () => {
+        "(i.kind = 'production' OR (i.name = 'default' AND NOT EXISTS (
+            SELECT 1 FROM instances x WHERE x.project_id = i.project_id AND x.kind = 'production')))"
+    };
+}
+
+/// The columns [`instance_settled`] reads, in its order.
+macro_rules! instance_columns {
+    () => {
+        "SELECT d.id, i.project_id, d.kind, d.status, d.target_commit, d.from_commit, d.finished_at
+         FROM deployments d JOIN instances i ON i.id = d.instance_id"
+    };
+}
+
+/// The live release Operation `operation` of kind `kind` settled as, once its record was filled in: `None` for any
+/// other Operation, a release of a non-live Instance, or a run that changed nothing that serves.
+pub async fn settled(kind: &str, operation: &str) -> Result<Option<DeploymentSettled>> {
+    use crate::operations::kinds::{GATEWAY_RELEASE, INSTANCE_ROLLBACK, instances::DEPLOY};
+    match kind {
+        DEPLOY | INSTANCE_ROLLBACK => sql(concat!(
+            instance_columns!(),
+            " WHERE d.operation = ?1 AND ",
+            live_instance!()
+        ))?
+        .bind(operation)
+        .select_one()
+        .await?
+        .map(|r| instance_settled(&r))
+        .transpose()
+        .map(Option::flatten),
+        GATEWAY_RELEASE => sql("SELECT id, sha, trigger, previous, outcome, updated_at
+                                FROM gateway_releases WHERE operation_id = ?1")?
+        .bind(operation)
+        .select_one()
+        .await?
+        .map(|r| release_settled(&r))
+        .transpose()
+        .map(Option::flatten),
+        _ => Ok(None),
+    }
+}
+
+/// What a reader must replay after a restart to rebuild what each live release source serves now: of the Gateway, and of
+/// each live Instance. Per source, in `id` order: its latest verified deploy, every rollback after it (a Gateway release
+/// switched back counts), and the latest failed deploy after it; with no verified deploy yet, every rollback and the
+/// latest failed deploy. The Gateway's come first, then each Instance's: a Project follows Gateway releases or its
+/// live Instance, never both, so only the order within a source matters, and `id` decides it, not the clock.
+pub async fn recent_settled() -> Result<Vec<DeploymentSettled>> {
+    let mut out = Vec::new();
+    let releases = sql(
+        "WITH verified AS (
+             SELECT COALESCE(MAX(id), 0) AS id FROM gateway_releases WHERE trigger = 'deploy' AND outcome = 'verified')
+         SELECT g.id, g.sha, g.trigger, g.previous, g.outcome, g.updated_at FROM gateway_releases g, verified v
+         WHERE g.id = v.id
+            OR (g.id > v.id AND ((g.trigger = 'deploy' AND g.outcome = 'switched_back')
+                                 OR (g.trigger = 'rollback' AND g.outcome = 'verified')))
+            OR g.id = (SELECT MAX(f.id) FROM gateway_releases f
+                       WHERE f.trigger = 'deploy' AND f.outcome = 'failed' AND f.id > v.id)
+         ORDER BY g.id",
+    )?
+    .select()
+    .await?;
+    for r in &releases {
+        out.extend(release_settled(r)?);
+    }
+    let deployments = sql(concat!(
+        "WITH verified AS (
+             SELECT i.id AS instance_id, COALESCE(
+                 (SELECT MAX(x.id) FROM deployments x
+                  WHERE x.instance_id = i.id AND x.kind = 'deploy' AND x.status = 'succeeded'), 0) AS id
+             FROM instances i)
+         SELECT d.id, i.project_id, d.kind, d.status, d.target_commit, d.from_commit, d.finished_at
+         FROM deployments d JOIN instances i ON i.id = d.instance_id JOIN verified v ON v.instance_id = i.id
+         WHERE ",
+        live_instance!(),
+        " AND (d.id = v.id
+                OR (d.id > v.id AND d.kind = 'rollback' AND d.status = 'succeeded')
+                OR d.id = (SELECT MAX(f.id) FROM deployments f
+                           WHERE f.instance_id = i.id AND f.kind = 'deploy' AND f.status = 'failed' AND f.id > v.id))
+         ORDER BY i.id, d.id"
+    ))?
+    .select()
+    .await?;
+    for r in &deployments {
+        out.extend(instance_settled(r)?);
+    }
+    Ok(out)
+}
+
+fn instance_settled(r: &Row) -> Result<Option<DeploymentSettled>> {
+    let id: i64 = r.try_get(0)?;
+    let target: Option<String> = r.try_get(4)?;
+    let from: Option<String> = r.try_get(5)?;
+    let outcome = match (
+        r.try_get::<String>(2)?.as_str(),
+        r.try_get::<String>(3)?.as_str(),
+    ) {
+        (kind::DEPLOY, status::SUCCEEDED) => DeploymentOutcome::Verified,
+        (kind::DEPLOY, status::FAILED) => DeploymentOutcome::Failed,
+        (kind::ROLLBACK, status::SUCCEEDED) => DeploymentOutcome::RolledBack,
+        _ => return Ok(None),
+    };
+    Ok(Some(DeploymentSettled {
+        source: DeploymentSource::InstanceDeploy,
+        project_id: Some(r.try_get(1)?),
+        release_id: format!("deployment:{id}"),
+        outcome,
+        displaced_commit: (outcome != DeploymentOutcome::Verified)
+            .then_some(from)
+            .flatten(),
+        target_commit: target,
+        settled_at: opt_time(r, 6)?.unwrap_or_else(Utc::now),
+    }))
+}
+
+fn release_settled(r: &Row) -> Result<Option<DeploymentSettled>> {
+    let id: i64 = r.try_get(0)?;
+    let sha: String = r.try_get(1)?;
+    let previous: String = r.try_get(3)?;
+    let (outcome, target, displaced) = match (
+        r.try_get::<String>(2)?.as_str(),
+        r.try_get::<String>(4)?.as_str(),
+    ) {
+        ("deploy", "verified") => (DeploymentOutcome::Verified, sha, previous),
+        ("deploy", "failed") => (DeploymentOutcome::Failed, sha, previous),
+        // The new release failed its check and the Gateway switched back to `previous`.
+        ("deploy", "switched_back") => (DeploymentOutcome::RolledBack, previous, sha),
+        // A rollback to `sha` took `previous` out of service.
+        ("rollback", "verified") => (DeploymentOutcome::RolledBack, sha, previous),
+        _ => return Ok(None),
+    };
+    Ok(Some(DeploymentSettled {
+        source: DeploymentSource::GatewayRelease,
+        project_id: None,
+        release_id: format!("gateway_release:{id}"),
+        outcome,
+        target_commit: Some(target),
+        displaced_commit: Some(displaced),
+        settled_at: time(r, 5)?,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +473,339 @@ mod tests {
         assert_eq!(rows.len() as i64, KEEP + 1);
         assert!(rows.iter().any(|d| d.operation == "running"));
         assert!(!rows.iter().any(|d| d.operation == "op-0"));
+    }
+
+    async fn run(
+        instance: i64,
+        op: &str,
+        kind: &'static str,
+        succeeded: bool,
+        target: &str,
+        from: Option<&str>,
+    ) {
+        open(
+            &Start {
+                kind,
+                commit: Some(target),
+                from_commit: from,
+                ..start(instance, op)
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+        finish(
+            op,
+            &Finish {
+                succeeded,
+                ..Finish::default()
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn sibling(of: i64, name: &str) -> i64 {
+        let project = super::super::instances::get(of)
+            .await
+            .unwrap()
+            .unwrap()
+            .project_id;
+        super::super::instances::insert(
+            &super::super::instances::NewInstance {
+                project_id: project,
+                node: "n1".into(),
+                worker_node: None,
+                name: name.into(),
+                branch: Some("main".into()),
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: serde_json::Map::new(),
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_live_instance_release_settles_as_its_outcome() {
+        use crate::operations::kinds::{INSTANCE_ROLLBACK, instances::DEPLOY};
+        let (a, b, c) = ("a".repeat(40), "b".repeat(40), "c".repeat(40));
+        let production = instance("shop").await;
+        run(production, "deployed", kind::DEPLOY, true, &a, Some(&c)).await;
+        let verified = settled(DEPLOY, "deployed").await.unwrap().unwrap();
+        assert_eq!(verified.source, DeploymentSource::InstanceDeploy);
+        assert_eq!(verified.outcome, DeploymentOutcome::Verified);
+        assert_eq!(verified.target_commit.as_deref(), Some(a.as_str()));
+        assert_eq!(verified.displaced_commit, None);
+        assert!(verified.release_id.starts_with("deployment:"));
+        assert!(verified.project_id.is_some());
+
+        run(production, "broken", kind::DEPLOY, false, &b, Some(&a)).await;
+        let failed = settled(DEPLOY, "broken").await.unwrap().unwrap();
+        assert_eq!(failed.outcome, DeploymentOutcome::Failed);
+        assert_eq!(failed.target_commit.as_deref(), Some(b.as_str()));
+        assert_eq!(failed.displaced_commit.as_deref(), Some(a.as_str()));
+
+        run(production, "rolled", kind::ROLLBACK, true, &c, Some(&a)).await;
+        let rolled = settled(INSTANCE_ROLLBACK, "rolled").await.unwrap().unwrap();
+        assert_eq!(rolled.outcome, DeploymentOutcome::RolledBack);
+        assert_eq!(rolled.target_commit.as_deref(), Some(c.as_str()));
+        assert_eq!(rolled.displaced_commit.as_deref(), Some(a.as_str()));
+
+        // A failed rollback changed nothing that serves; another Operation kind is no release.
+        run(production, "unrolled", kind::ROLLBACK, false, &c, Some(&a)).await;
+        assert_eq!(settled(INSTANCE_ROLLBACK, "unrolled").await.unwrap(), None);
+        assert_eq!(settled("instance.create", "deployed").await.unwrap(), None);
+
+        // The replay at Gateway start: the latest verified run, then the failed run and the rollback after it.
+        let recent = recent_settled().await.unwrap();
+        let ids: Vec<_> = recent.iter().map(|e| e.release_id.clone()).collect();
+        assert_eq!(
+            ids,
+            [verified.release_id, failed.release_id, rolled.release_id]
+        );
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn only_a_live_instance_sends_a_release() {
+        use crate::operations::kinds::instances::DEPLOY;
+        let a = "a".repeat(40);
+        let production = instance("shop").await;
+        // A feature Instance, and the default of a Project that has a production Instance, are not live.
+        let feature = sibling(production, "feature-x").await;
+        run(feature, "feature", kind::DEPLOY, true, &a, None).await;
+        assert_eq!(settled(DEPLOY, "feature").await.unwrap(), None);
+        let default = sibling(production, "default").await;
+        run(default, "default", kind::DEPLOY, true, &a, None).await;
+        assert_eq!(settled(DEPLOY, "default").await.unwrap(), None);
+
+        // The default of a Project without one is.
+        let other = instance("blog").await;
+        demote(other).await;
+        let default = sibling(other, "default").await;
+        run(default, "blog-default", kind::DEPLOY, true, &a, None).await;
+        assert!(settled(DEPLOY, "blog-default").await.unwrap().is_some());
+    }
+
+    /// Turns Instance `id` into a plain development Instance.
+    async fn demote(id: i64) {
+        sql("UPDATE instances SET kind = 'development', name = 'staging' WHERE id = ?1")
+            .unwrap()
+            .bind(id)
+            .statement()
+            .await
+            .unwrap();
+    }
+
+    #[laravel::test(app = crate::testing::testing)]
+    async fn a_gateway_release_settles_as_its_outcome() {
+        use crate::operations::kinds::GATEWAY_RELEASE;
+        let (sha, previous) = ("a".repeat(40), "b".repeat(40));
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        for (trigger, outcome) in [
+            ("deploy", "verified"),
+            ("deploy", "switched_back"),
+            ("deploy", "failed"),
+            ("rollback", "verified"),
+            ("rollback", "failed"),
+        ] {
+            let op = crate::operations::record("n1", GATEWAY_RELEASE, json!({}))
+                .await
+                .unwrap();
+            sql("INSERT INTO gateway_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)")
+            .unwrap()
+            .bind(op.id.to_string())
+            .bind(&sha)
+            .bind(trigger)
+            .bind(&previous)
+            .bind(outcome)
+            .bind(ts(Utc::now()))
+            .statement()
+            .await
+            .unwrap();
+            events.push(settled(GATEWAY_RELEASE, &op.id.to_string()).await.unwrap());
+        }
+        let shape = |e: &Option<DeploymentSettled>| {
+            e.as_ref().map(|e| {
+                (
+                    e.source,
+                    e.outcome,
+                    e.target_commit.clone().unwrap(),
+                    e.displaced_commit.clone().unwrap(),
+                )
+            })
+        };
+        let release = DeploymentSource::GatewayRelease;
+        assert_eq!(
+            events.iter().map(shape).collect::<Vec<_>>(),
+            [
+                Some((
+                    release,
+                    DeploymentOutcome::Verified,
+                    sha.clone(),
+                    previous.clone()
+                )),
+                Some((
+                    release,
+                    DeploymentOutcome::RolledBack,
+                    previous.clone(),
+                    sha.clone()
+                )),
+                Some((
+                    release,
+                    DeploymentOutcome::Failed,
+                    sha.clone(),
+                    previous.clone()
+                )),
+                Some((
+                    release,
+                    DeploymentOutcome::RolledBack,
+                    sha.clone(),
+                    previous.clone()
+                )),
+                None,
+            ]
+        );
+        // The replay: the verified release, then in order the switch back, the failed deploy and the rollback after it.
+        let recent: Vec<_> = recent_settled()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| e.outcome)
+            .collect();
+        assert_eq!(
+            recent,
+            [
+                DeploymentOutcome::Verified,
+                DeploymentOutcome::RolledBack,
+                DeploymentOutcome::Failed,
+                DeploymentOutcome::RolledBack
+            ]
+        );
+    }
+
+    /// Records a settled Gateway release of `sha` over `previous`; answers its `release_id`.
+    async fn release(trigger: &str, outcome: &str, sha: &str, previous: &str) -> String {
+        let op =
+            crate::operations::record("n1", crate::operations::kinds::GATEWAY_RELEASE, json!({}))
+                .await
+                .unwrap();
+        let id: i64 = sql("INSERT INTO gateway_releases (operation_id, sha, trigger, previous, outcome, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6) RETURNING id")
+        .unwrap()
+        .bind(op.id.to_string())
+        .bind(sha)
+        .bind(trigger)
+        .bind(previous)
+        .bind(outcome)
+        .bind(ts(Utc::now()))
+        .scalar()
+        .await
+        .unwrap()
+        .unwrap();
+        format!("gateway_release:{id}")
+    }
+
+    /// `A` verified, `B` verified, `R` rolled `B` back to `A`, then `C` failed: the replay keeps the rollback, so a
+    /// reader does not leave `B`'s commits verified while `A` serves. Each rollback after the latest verified release
+    /// comes back, in `id` order, also several in a row.
+    #[laravel::test(app = crate::testing::testing)]
+    async fn the_replay_keeps_every_rollback_after_the_latest_verified_release() {
+        let (a, b, c, z) = (
+            "a".repeat(40),
+            "b".repeat(40),
+            "c".repeat(40),
+            "e".repeat(40),
+        );
+        crate::db::insert_node("n1", "h", &[], Utc::now())
+            .await
+            .unwrap();
+        release("deploy", "verified", &a, &z).await;
+        let verified_b = release("deploy", "verified", &b, &a).await;
+        let back_to_a = release("rollback", "verified", &a, &b).await;
+        let back_to_z = release("rollback", "verified", &z, &a).await;
+        release("deploy", "failed", &c, &z).await;
+        let failed_c = release("deploy", "failed", &c, &z).await;
+
+        let production = instance("shop").await;
+        run(production, "a", kind::DEPLOY, true, &a, None).await;
+        run(production, "b", kind::DEPLOY, true, &b, Some(&a)).await;
+        run(production, "r", kind::ROLLBACK, true, &a, Some(&b)).await;
+        run(production, "c", kind::DEPLOY, false, &c, Some(&a)).await;
+        let mut ids = Vec::new();
+        for op in ["b", "r", "c"] {
+            let id: i64 = sql("SELECT id FROM deployments WHERE operation = ?1")
+                .unwrap()
+                .bind(op)
+                .scalar()
+                .await
+                .unwrap()
+                .unwrap();
+            ids.push(format!("deployment:{id}"));
+        }
+        let [deployed_b, rolled_r, failed_run_c] = <[String; 3]>::try_from(ids).unwrap();
+
+        let replay: Vec<_> = recent_settled()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.release_id, e.outcome, e.target_commit, e.displaced_commit))
+            .collect();
+        assert_eq!(
+            replay,
+            [
+                (
+                    verified_b,
+                    DeploymentOutcome::Verified,
+                    Some(b.clone()),
+                    Some(a.clone())
+                ),
+                (
+                    back_to_a,
+                    DeploymentOutcome::RolledBack,
+                    Some(a.clone()),
+                    Some(b.clone())
+                ),
+                (
+                    back_to_z,
+                    DeploymentOutcome::RolledBack,
+                    Some(z.clone()),
+                    Some(a.clone())
+                ),
+                (
+                    failed_c,
+                    DeploymentOutcome::Failed,
+                    Some(c.clone()),
+                    Some(z.clone())
+                ),
+                (
+                    deployed_b,
+                    DeploymentOutcome::Verified,
+                    Some(b.clone()),
+                    None
+                ),
+                (
+                    rolled_r,
+                    DeploymentOutcome::RolledBack,
+                    Some(a.clone()),
+                    Some(b.clone())
+                ),
+                (
+                    failed_run_c,
+                    DeploymentOutcome::Failed,
+                    Some(c.clone()),
+                    Some(a.clone())
+                ),
+            ]
+        );
     }
 }

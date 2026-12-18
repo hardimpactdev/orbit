@@ -525,6 +525,7 @@ async fn merged(host: &dyn Host, project: i64, pull: &PullRequest) -> HostResult
                 pull.number,
                 Some(default),
                 Commit::parse(&pull.head.sha),
+                pull.merge_commit_sha.clone(),
                 merged_at,
             )
             .await?;

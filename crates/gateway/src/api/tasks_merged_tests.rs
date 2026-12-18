@@ -909,3 +909,123 @@ async fn a_merged_macos_task_frees_its_vm_slot_for_the_queued_start(app: Applica
     }
     assert_eq!(operations("tasks.provision").await.len(), 2);
 }
+
+/// The merge records GitHub's merge commit and still ends the task and removes its task Instance. Once the Project's
+/// live Instance (its default, as it has no production Instance) verifies a release of that commit, `task:show` shows
+/// the ended task deployed; a feature Instance deploying it changes nothing.
+#[laravel::test(app = app)]
+async fn a_live_release_of_the_merge_commit_shows_the_ended_task_deployed(app: Application) {
+    const MERGE_COMMIT: &str = "dddddddddddddddddddddddddddddddddddddddd";
+    let (s, project) = gateway(&app, false).await;
+    db::sql("UPDATE projects SET default_branch = 'main' WHERE id = ?1")
+        .unwrap()
+        .bind(project)
+        .statement()
+        .await
+        .unwrap();
+    let (task, _) = published(project, "waiting_for_review", RECORDED).await;
+    let body = json!({
+        "action": "closed",
+        "repository": {"full_name": "acme/shop"},
+        "pull_request": {
+            "number": PR, "head": {"sha": MERGED}, "base": {"ref": "main", "sha": RECORDED},
+            "merged": true, "merged_at": Utc::now(), "merge_commit_sha": MERGE_COMMIT,
+        },
+    })
+    .to_string();
+    let mut mac = Hmac::<Sha256>::new_from_slice(SECRET.as_bytes()).unwrap();
+    mac.update(body.as_bytes());
+    let signature = format!(
+        "sha256={}",
+        data_encoding::HEXLOWER.encode(&mac.finalize().into_bytes())
+    );
+    let response = s
+        .app
+        .request(Method::POST, "/api/v1/github/webhook")
+        .header("x-github-event", "pull_request")
+        .header("x-hub-signature-256", signature)
+        .header("content-type", "application/json")
+        .body(body)
+        .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::ACCEPTED,
+        "{}",
+        response.text()
+    );
+    let shown = completed(&s, task).await;
+    assert_eq!(shown["merge_commit_sha"], MERGE_COMMIT, "{shown}");
+    assert_eq!(shown["deployed_at"], Value::Null, "{shown}");
+    assert_eq!(shown["deploy_outcome"], Value::Null, "{shown}");
+
+    let deploy = async |name: &str| {
+        let now = Utc::now();
+        let instance = instances::insert(
+            &instances::NewInstance {
+                project_id: project,
+                node: NODE.into(),
+                worker_node: None,
+                name: name.into(),
+                branch: Some("main".into()),
+                root: None,
+                domain: None,
+                source_instance_id: None,
+                environment: Default::default(),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let mut op = orbit_gateway_core::operations::record(
+            NODE,
+            orbit_gateway_core::operations::kinds::instances::DEPLOY,
+            json!({"instance_id": instance.id}),
+        )
+        .await
+        .unwrap();
+        let operation = op.id.to_string();
+        db::deployments::open(
+            &db::deployments::Start {
+                instance_id: instance.id,
+                operation: &operation,
+                kind: db::deployments::kind::DEPLOY,
+                origin: db::deployments::origin::MANUAL,
+                branch: Some("main"),
+                commit: Some(MERGE_COMMIT),
+                from_commit: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        db::deployments::finish(
+            &operation,
+            &db::deployments::Finish {
+                succeeded: true,
+                ..Default::default()
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        op.status = db::Status::Succeeded;
+        op.finished_at = Some(now);
+        db::finish_operation(&op).await.unwrap();
+        db::deployments::last_id(instance.id).await.unwrap()
+    };
+
+    deploy("feature-x").await;
+    crate::api::tests::admission_signals_settled(&app).await;
+    assert_eq!(show(&s, &json!(task)).await["deploy_outcome"], Value::Null);
+
+    let release = deploy("default").await;
+    let shown = shown_until(&s, task, |shown| shown["deploy_outcome"] == "verified").await;
+    assert_eq!(shown["deploy_commit"], MERGE_COMMIT, "{shown}");
+    assert_eq!(
+        shown["deploy_release_id"],
+        format!("deployment:{release}"),
+        "{shown}"
+    );
+    assert!(shown["deployed_at"].is_string(), "{shown}");
+    assert_eq!(shown["instance_id"], Value::Null, "{shown}");
+}
