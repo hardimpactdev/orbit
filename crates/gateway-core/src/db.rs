@@ -41,6 +41,7 @@ pub mod scaleset_macos;
 pub mod schedules;
 pub mod secrets;
 pub mod steps;
+pub mod thread_filings;
 pub mod tools;
 pub mod vpn;
 pub mod websockets;
