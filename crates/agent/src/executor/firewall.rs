@@ -121,15 +121,18 @@ pub fn host_policy_for(
         bridge_input_ports.push(orbit_ai_forwarder::PORT);
     }
     let mut role_ports = Vec::new();
+    // `gateway` keeps the broker transport ports until the broker cutover and `nats` owns them, so a node
+    // holding both opens each port once.
+    let mut transport = BTreeSet::new();
     for installed in installed_roles {
         match installed.as_str() {
-            "gateway" => {
+            "gateway" | "nats" => {
                 for (label, port) in [
                     ("nats", Some(ports.nats)),
                     ("nats-agent", Some(ports.agent_nats)),
                     ("nats-realtime", ports.realtime),
                 ] {
-                    if let Some(port) = port {
+                    if let Some(port) = port.filter(|&p| transport.insert(p)) {
                         role_ports.push(ServicePort {
                             label: label.into(),
                             protocol: Protocol::Tcp,
@@ -1401,7 +1404,7 @@ Port invalid
         s.mailpit_smtp_port = 1125;
         let marks = s.role_marks();
         fs::create_dir_all(&marks).unwrap();
-        for r in ["gateway", "app-dev", "database", "vpn"] {
+        for r in ["gateway", "app-dev", "database", "vpn", "nats"] {
             fs::write(format!("{marks}/{r}"), "digest").unwrap();
         }
 
@@ -1461,5 +1464,30 @@ Port invalid
 
         let coexist = host_policy_for(&s, PolicyMode::Coexist, vec![22], test_ports());
         assert_eq!(coexist, HostPolicy::coexist());
+    }
+
+    #[test]
+    fn a_standalone_nats_node_opens_only_the_broker_transport_ports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = roles::tests::settings("orbit");
+        s.state = dir.path().to_string_lossy().into_owned();
+        let marks = s.role_marks();
+        fs::create_dir_all(&marks).unwrap();
+        fs::write(format!("{marks}/nats"), "digest").unwrap();
+
+        let policy = host_policy_for(&s, PolicyMode::Enforce, vec![22], test_ports());
+        let ports: Vec<_> = policy
+            .role_ports
+            .iter()
+            .map(|p| (p.label.as_str(), p.protocol, p.port))
+            .collect();
+        assert_eq!(
+            ports,
+            [
+                ("nats", Protocol::Tcp, 4252),
+                ("nats-agent", Protocol::Tcp, 4253),
+                ("nats-realtime", Protocol::Tcp, 4254),
+            ]
+        );
     }
 }

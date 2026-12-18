@@ -93,6 +93,7 @@ jobs:
       releases: ${{ steps.plan.outputs.releases }}
       gateway_changed: ${{ steps.plan.outputs.gateway_changed }}
       agent_changed: ${{ steps.plan.outputs.agent_changed }}
+      dns_changed: ${{ steps.plan.outputs.dns_changed }}
       apple_sign_station: ${{ steps.apple_signing_plan.outputs.apple_sign_station }}
       apple_sign_technician: ${{ steps.apple_signing_plan.outputs.apple_sign_technician }}
       apple_sign_commander: ${{ steps.apple_signing_plan.outputs.apple_sign_commander }}
@@ -1205,7 +1206,7 @@ jobs:
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success'
-      && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true')
+      && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true')
       && needs.plan.outputs.publish == 'true'
     # Dedicated isolated main-only release builder on Beast (`orbit-linux-release`, Ubuntu 24.04 /
     # GLIBC 2.39, never shared with PR jobs); falls back to hosted `ubuntu-24.04` otherwise.
@@ -1326,6 +1327,7 @@ jobs:
         env:
           RELEASES: ${{ needs.plan.outputs.releases }}
           ORBIT_GATEWAY_BUILD_COMMIT: ${{ github.sha }}
+          ORBIT_DNS_BUILD_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
@@ -1334,7 +1336,7 @@ jobs:
           cargo_args=()
           for binary in "${binaries[@]}"; do
             case "$binary" in
-              orbit-gateway|orbit-agent)
+              orbit-gateway|orbit-agent|orbit-dns)
                 cargo_args+=(-p "$binary" --bin "$binary")
                 ;;
               *)
@@ -1354,6 +1356,11 @@ jobs:
                 cp "$target_dir/release/orbit-gateway" assets/orbit-gateway
                 ./assets/orbit-gateway --version | grep -Fx "orbit-gateway $GITHUB_SHA"
                 mv assets/orbit-gateway "assets/$asset"
+                ;;
+              orbit-dns)
+                cp "$target_dir/release/orbit-dns" assets/orbit-dns
+                ./assets/orbit-dns --version | grep -Fx "orbit-dns $GITHUB_SHA"
+                mv assets/orbit-dns "assets/$asset"
                 ;;
               orbit-agent)
                 asset="$asset.tar.gz"
@@ -1655,7 +1662,7 @@ jobs:
     if: >-
       always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
       && needs.plan.result == 'success' && needs.verdict.result == 'success'
-      && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true')
+      && (needs.plan.outputs.gateway_changed == 'true' || needs.plan.outputs.agent_changed == 'true' || needs.plan.outputs.dns_changed == 'true')
       && needs.plan.outputs.publish == 'true'
       && needs.release-binaries.result == 'success'
       && (needs.release-agent-darwin.result == 'success' || needs.release-agent-darwin.result == 'skipped')
@@ -1747,6 +1754,7 @@ jobs:
           VERDICT_ATTEMPT: ${{ needs.verdict.outputs.run_attempt }}
           GATEWAY_CHANGED: ${{ needs.plan.outputs.gateway_changed }}
           AGENT_CHANGED: ${{ needs.plan.outputs.agent_changed }}
+          DNS_CHANGED: ${{ needs.plan.outputs.dns_changed }}
           PUBLISH: ${{ needs.plan.outputs.publish }}
           APPLE_SIGN_STATION: ${{ needs.plan.outputs.apple_sign_station }}
           APPLE_SIGN_TECHNICIAN: ${{ needs.plan.outputs.apple_sign_technician }}

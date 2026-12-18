@@ -31,12 +31,12 @@ def needs(selected, *, releases=(), apple_signing=(), **overrides):
     return out
 
 
-def check(results, selected, *, proved=False, event="pull_request", gateway=False, agent=False, publish=True,
-          ref="refs/heads/main", repo="hardimpactdev/orbit",
+def check(results, selected, *, proved=False, event="pull_request", gateway=False, agent=False, dns=False,
+          publish=True, ref="refs/heads/main", repo="hardimpactdev/orbit",
           station=False, technician=False, commander=False, orbit=False):
     """The release mechanics after a reviewed opt-in, unless `publish` says otherwise."""
     return verdict(results, selected, proved=proved, event=event, ref=ref, repo=repo,
-                   gateway_changed=gateway, agent_changed=agent, publish=publish,
+                   gateway_changed=gateway, agent_changed=agent, dns_changed=dns, publish=publish,
                    apple_sign_station=station, apple_sign_technician=technician,
                    apple_sign_commander=commander, apple_sign_orbit=orbit)
 
@@ -92,6 +92,29 @@ class GateTests(unittest.TestCase):
         # A publish that did not run fails the push.
         results = needs(selected, releases=("release-binaries",))
         self.assertTrue(check(results, selected, event="push", gateway=True))
+
+    def test_a_dns_only_merge_publishes_linux_without_the_macos_agent(self):
+        selected = ["rust", "rust-clippy"]
+        linux = needs(selected, releases=("release-binaries", "publish"))
+        self.assertEqual(check(linux, selected, event="push", dns=True), [])
+        # orbit-dns has no Darwin build: a macOS agent build that ran anyway fails the push.
+        self.assertEqual(check(needs(selected, releases=RELEASE_JOBS), selected, event="push", dns=True),
+                         ["release-agent-darwin: runs only for a main push that changed it while publishing is on, "
+                          "but it is success"])
+        # A DNS change must build and publish, and it publishes nothing with publishing off.
+        self.assertTrue(check(needs(selected), selected, event="push", dns=True))
+        self.assertTrue(check(needs(selected, releases=("release-binaries",)), selected, event="push", dns=True))
+        self.assertEqual(check(needs(selected), selected, event="push", dns=True, publish=False), [])
+        # With the agent as well, the macOS agent build is required again.
+        self.assertTrue(check(linux, selected, event="push", dns=True, agent=True))
+        self.assertTrue(check(linux, selected, event="pull_request", dns=True))
+        env = {**os.environ, "NEEDS": json.dumps(linux), "SELECTED": json.dumps(selected), "EVENT": "push",
+               "REF": "refs/heads/main", "PUBLISH": "true", "DNS_CHANGED": "true"}
+        self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py")], env=env,
+                                        capture_output=True).returncode, 0)
+        env["DNS_CHANGED"] = "false"
+        self.assertEqual(subprocess.run([sys.executable, str(HERE / "gate.py")], env=env,
+                                        capture_output=True).returncode, 1)
 
     def test_docs_and_conn_only_changes_never_release(self):
         for selected in (["docs"], ["conn-checks"], CONN):
