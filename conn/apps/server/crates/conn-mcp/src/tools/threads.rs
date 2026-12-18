@@ -9,8 +9,8 @@ use conn_engine::{
 use serde_json::{Value, json};
 
 use super::{
-    Args, Cx, TaskRefusal, ToolError, ToolResult, bool_arg, fail, interaction_rank, internal,
-    projects, runtime_rank, str_arg, u64_arg,
+    Args, Cx, SelectionRefused, TaskRefusal, ToolError, ToolResult, bool_arg, fail,
+    interaction_rank, internal, projects, runtime_rank, str_arg, u64_arg,
 };
 use crate::{Caller, ClientCaller, time::now_iso, view};
 
@@ -722,15 +722,36 @@ pub(crate) fn resolve_interaction_mode(
 pub(super) async fn launch_thread(cx: &Cx<'_>, input: Value) -> ToolResult {
     match cx.engine().launch_thread(input).await {
         Ok(result) => Ok(result["projection"].clone()),
-        Err(EngineError::Rejected(error)) => Err(fail(
-            "invalid_request",
-            error["message"]
-                .as_str()
-                .unwrap_or("The thread could not start.")
-                .to_owned(),
-        )),
+        Err(EngineError::Rejected(error)) => Err(match SelectionRefused::from_error(&error) {
+            Some(refused) => launch_refusal(&refused),
+            None => fail(
+                "invalid_request",
+                error["message"]
+                    .as_str()
+                    .unwrap_or("The thread could not start.")
+                    .to_owned(),
+            ),
+        }),
         Err(EngineError::Internal(message)) => Err(internal(message)),
     }
+}
+
+/// Where a selection refusal points the caller for the current choices.
+const CAPABILITIES_HINT: &str = "orchestrator_capabilities lists each model's current options.";
+
+/// The engine's refusal of a launch's selection, worded for a launch: an `invalid_request`
+/// with the typed `task_refusal` for a model or an effort, so a task can show why its launch
+/// failed. A refused model says how to find another and that the same request ID may retry.
+fn launch_refusal(refused: &SelectionRefused) -> ToolError {
+    let text = &refused.message;
+    let message = match refused.kind {
+        conn_engine::SelectionRefusalKind::Model => format!(
+            "{} (orchestrator_capabilities lists them). Then retry this launch with the same clientRequestId.",
+            text.strip_suffix('.').unwrap_or(text)
+        ),
+        _ => format!("{text} {CAPABILITIES_HINT}"),
+    };
+    refused.failure(message, true)
 }
 
 /// `delegate_task_launch`: another environment's `delegate_task` starts its child here, so the
@@ -872,17 +893,15 @@ pub(super) async fn launch(cx: &Cx<'_>, args: &Args) -> ToolResult {
             }
         }
     }
-    // A caller's own Codex or Claude effort must be one the model lists now, and a Claude model
-    // one the instance's CLI can run, before new work starts. A delegate launch keeps its own
-    // admission.
+    // The engine's provider admission hook checks the selection against the listing before
+    // anything is made ([`launch_refusal`] words its refusal). It leaves a Claude effort without
+    // a rank to the provider; a caller's own launch still needs one the model lists. Another
+    // environment's delegate launch meets only the engine's hook.
     if args.get("modelSelection").is_some()
         && !args.get("delegatedFrom").is_some_and(Value::is_object)
         && starts_new_work(cx, &command_id, str_arg(args, "message").is_some()).await?
     {
-        // Both refusals carry `task_refusal`, so a task can show why its launch failed.
-        check_codex_effort(cx, &model_selection)
-            .map_err(|e| e.task_refusal(TaskRefusal::Effort))?;
-        check_claude_launch_effort(cx, &model_selection)?;
+        check_claude_unranked_effort(cx, &model_selection)?;
     }
     let runtime_mode = resolve_runtime_mode(&limits.runtime_mode, str_arg(args, "runtimeMode"))?;
     let interaction_mode =
@@ -1046,78 +1065,9 @@ async fn starts_new_work(cx: &Cx<'_>, command_id: &str, message: bool) -> Result
     }
 }
 
-/// Codex's effort option, as its model descriptors name it (`mapCodexModelCapabilities`).
+/// Codex's and Grok's effort option, as their model descriptors name it
+/// (`mapCodexModelCapabilities`).
 const CODEX_EFFORT: &str = "reasoningEffort";
-
-/// The effort values a selection asks for, as the engine stores them: an option array as given;
-/// an option map with its keys and values trimmed. A blank or non-text value leaves the
-/// provider's default.
-fn requested_efforts(options: &Value) -> Vec<&str> {
-    match options {
-        Value::Array(list) => list
-            .iter()
-            .filter(|o| o["id"] == CODEX_EFFORT)
-            .filter_map(|o| o["value"].as_str())
-            .filter(|v| !v.trim().is_empty())
-            .collect(),
-        Value::Object(map) => map
-            .iter()
-            .filter(|(id, _)| id.trim() == CODEX_EFFORT)
-            .filter_map(|(_, v)| v.as_str())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// Refuses an effort that the selected Codex model does not list in the Station's current
-/// provider listing, the one `orchestrator_capabilities` reads. A model that is not listed, or
-/// whose descriptor has no effort choices, is left to the engine and the provider as before.
-pub(super) fn check_codex_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
-    let (Some(instance), Some(model)) = (
-        selection["instanceId"].as_str(),
-        selection["model"].as_str(),
-    ) else {
-        return Ok(());
-    };
-    let requested = requested_efforts(&selection["options"]);
-    if requested.is_empty() {
-        return Ok(());
-    }
-    let providers = (cx.config().providers)();
-    let Some(provider) = providers
-        .iter()
-        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
-        .filter(|p| p["driver"] == "codex")
-    else {
-        return Ok(());
-    };
-    let choices = provider["models"]
-        .as_array()
-        .and_then(|models| models.iter().find(|m| m["slug"] == model))
-        .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())
-        .and_then(|d| {
-            d.iter()
-                .find(|d| d["id"] == CODEX_EFFORT && d["type"] == "select")
-        })
-        .and_then(|d| d["options"].as_array())
-        .filter(|choices| !choices.is_empty());
-    let Some(choices) = choices else {
-        return Ok(());
-    };
-    let allowed: Vec<&str> = choices.iter().filter_map(|c| c["id"].as_str()).collect();
-    match requested.into_iter().find(|v| !allowed.contains(v)) {
-        Some(rejected) => Err(fail(
-            "invalid_request",
-            format!(
-                "Model {model} on Codex instance {instance} does not support {CODEX_EFFORT} \"{rejected}\". Choose one of: {}. orchestrator_capabilities lists each model's current options.",
-                allowed.join(", ")
-            ),
-        )),
-        None => Ok(()),
-    }
-}
 
 /// Claude's effort option, as its model descriptors name it.
 const CLAUDE_EFFORT: &str = "effort";
@@ -1141,45 +1091,13 @@ fn requested_claude_effort(options: &Value) -> Option<&str> {
     Some(value.as_str()?.trim()).filter(|v| !v.is_empty())
 }
 
-/// Refuses a launch's Claude model or effort that the Station's current provider listing, the
-/// one `orchestrator_capabilities` reads, rules out. Only an enabled `claudeAgent` instance is
-/// checked, from one read of its full entry. A model the instance says needs a newer Claude
-/// Code ([`update_required_refusal`]) is refused whatever the effort. Then a model listed
-/// under its exact slug with a populated effort select has its effort checked. The legacy
-/// `ultracode` effort passes where the model has the Ultracode toggle, which the provider
-/// turns it into.
-fn check_claude_launch_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
-    let (Some(instance), Some(model)) = (
-        selection["instanceId"].as_str(),
-        selection["model"].as_str(),
-    ) else {
-        return Ok(());
-    };
-    let providers = (cx.config().providers)();
-    let Some(provider) = providers
-        .iter()
-        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
-        .filter(|p| p["driver"] == "claudeAgent")
-    else {
-        return Ok(());
-    };
-    if let Some(refusal) = update_required_refusal(instance, provider, model) {
-        return Err(fail("invalid_request", refusal).task_refusal(TaskRefusal::Model));
-    }
-    let Some(requested) = requested_claude_effort(&selection["options"]) else {
-        return Ok(());
-    };
-    match claude_effort_refusal(instance, provider, model, requested) {
-        Some(refusal) => Err(fail("invalid_request", refusal).task_refusal(TaskRefusal::Effort)),
-        None => Ok(()),
-    }
-}
-
-/// Refuses an idle thread's new Claude effort that the Station's current listing rules out,
-/// for `conn_thread_configure`. Only an explicit ranked effort ([`CLAUDE_RANKED_EFFORTS`]) on
-/// an enabled `claudeAgent` instance is checked, as a launch checks it; every other effort,
-/// and a model the instance lists only as needing an update, is left as before.
-pub(super) fn check_claude_ranked_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
+/// Refuses a launch's Claude effort without a rank ([`CLAUDE_RANKED_EFFORTS`]) that the
+/// Station's current provider listing, the one `orchestrator_capabilities` reads, rules out. The
+/// engine's admission hook checks the model and a ranked effort on every path; it leaves other
+/// efforts to the provider. Only an enabled `claudeAgent` instance and a model listed under its
+/// exact slug with a populated effort select are checked. The legacy `ultracode` effort passes
+/// where the model has the Ultracode toggle, which the provider turns it into.
+fn check_claude_unranked_effort(cx: &Cx<'_>, selection: &Value) -> Result<(), ToolError> {
     let (Some(instance), Some(model)) = (
         selection["instanceId"].as_str(),
         selection["model"].as_str(),
@@ -1187,7 +1105,7 @@ pub(super) fn check_claude_ranked_effort(cx: &Cx<'_>, selection: &Value) -> Resu
         return Ok(());
     };
     let Some(requested) = requested_claude_effort(&selection["options"])
-        .filter(|effort| CLAUDE_RANKED_EFFORTS.contains(effort))
+        .filter(|effort| !CLAUDE_RANKED_EFFORTS.contains(effort))
     else {
         return Ok(());
     };
@@ -1200,7 +1118,7 @@ pub(super) fn check_claude_ranked_effort(cx: &Cx<'_>, selection: &Value) -> Resu
         return Ok(());
     };
     match claude_effort_refusal(instance, provider, model, requested) {
-        Some(refusal) => Err(fail("invalid_request", refusal)),
+        Some(refusal) => Err(fail("invalid_request", refusal).task_refusal(TaskRefusal::Effort)),
         None => Ok(()),
     }
 }
@@ -1408,49 +1326,6 @@ fn claude_effort_refusal(
     ))
 }
 
-/// The refusal for launching `model` on a Claude instance whose entry gives explicit evidence
-/// that its Claude Code is too old for it: no exact `models` entry for the nonblank slug, and
-/// one or more exact `updateRequiredModels` entries that all name the same nonblank
-/// `minVersion`. Anything less (an alias, an unlisted model, missing, blank, non-text or
-/// conflicting minimums, an entry without the list) is left alone, as the Claude provider's
-/// own model switch leaves it. Versions are not compared: the status probe did that.
-fn update_required_refusal(instance: &str, entry: &Value, model: &str) -> Option<String> {
-    if model.trim().is_empty() {
-        return None;
-    }
-    let listed = |key: &str| {
-        entry[key]
-            .as_array()
-            .map_or(&[][..], Vec::as_slice)
-            .iter()
-            .filter(move |m| m["slug"].as_str() == Some(model))
-    };
-    if listed("models").next().is_some() {
-        return None;
-    }
-    let mut minimum = None;
-    for required in listed("updateRequiredModels") {
-        let min = required["minVersion"]
-            .as_str()
-            .map(str::trim)
-            .filter(|m| !m.is_empty())?;
-        if minimum.is_some_and(|known| known != min) {
-            return None;
-        }
-        minimum = Some(min);
-    }
-    let minimum = minimum?;
-    let installed = entry["version"]
-        .as_str()
-        .map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(|v| format!(" The instance reports Claude Code {v}."))
-        .unwrap_or_default();
-    Some(format!(
-        "Model {model} on Claude instance {instance} requires Claude Code {minimum} or newer.{installed} Update Claude Code for this instance and refresh its provider status, or choose a model the instance lists as available (orchestrator_capabilities lists them). Then retry this launch with the same clientRequestId."
-    ))
-}
-
 /// TS `assertProjectWorktree`: an `existing_worktree` launch binds only one of the project's
 /// git worktrees (its root among them), never any folder on the host. The engine's launch
 /// applies the same rule for every client; this check answers first with the MCP hint.
@@ -1539,25 +1414,10 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
         ("queue", _) | (_, Some(_)) => json!({"type": "queue_after_active"}),
         _ => json!({"type": "start_immediately"}),
     };
-    if mode == "queue"
-        && !fresh
-        && let Some(selection) = first_send_selection(&projection, args)
-    {
-        // The Codex check comes first: Claude's reads only a Claude `effort`.
-        match check_codex_effort(cx, selection) {
-            Err(refusal) if !sent_before(cx, &command_id).await? => {
-                return Err(match refusal {
-                    ToolError::Failure { code, message } => {
-                        fail(code, format!("{message} {RETRY_FIRST_SEND}"))
-                    }
-                    other => other,
-                }
-                .task_refusal(TaskRefusal::Effort));
-            }
-            Err(_) => {}
-            Ok(()) => check_first_claude_effort(cx, selection, &command_id).await?,
-        }
-    }
+    // The engine checks a first run's saved selection against the current listing (its
+    // provider admission hook). An idle launch saves the selection before the first prompt, and
+    // the choices can change in between: a first queued send words that refusal for a task.
+    let first_send = mode == "queue" && !fresh && is_first_send(&projection, args);
     let sender = cx.caller_thread_id().map(str::to_owned);
     let mut command = json!({
         "type": "message.dispatch",
@@ -1590,7 +1450,9 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
     if mode == "auto" {
         command["deliveryIntent"] = json!("auto");
     }
-    cx.dispatch(command).await?;
+    if let Err(refused) = cx.dispatch_selection(command).await? {
+        return Err(send_refusal(&refused, first_send));
+    }
     let projection = cx.projection(id).await?;
     let message = projection["messages"]
         .as_array()
@@ -1629,116 +1491,48 @@ pub(super) async fn send(cx: &Cx<'_>, args: &Args) -> ToolResult {
     Ok(result)
 }
 
-/// Claude's ranked effort levels. Other effort IDs (custom IDs, prompt values, Ultracode) are
-/// not checked here.
+/// Claude's ranked effort levels, which the engine's admission hook checks. A launch checks the
+/// other effort IDs (custom IDs, prompt values, Ultracode) itself.
 const CLAUDE_RANKED_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 /// How a refused first send goes on once the caller has corrected the thread's selection.
 const RETRY_FIRST_SEND: &str = "Change the thread's effort with conn_thread_configure, then retry this send with the same clientRequestId.";
 
-/// The saved selection of an idle thread whose first queued send is checked against the
-/// Station's current listing, the one `orchestrator_capabilities` reads. An idle launch saves
-/// the selection before the first prompt, and the choices can change in between. A delegated
-/// child, a maintenance command and a thread with messages or runs are left alone (`None`).
-fn first_send_selection<'p>(projection: &'p Value, args: &Args) -> Option<&'p Value> {
+/// Whether a send is the first queued send of an idle thread, whose refusal for its saved
+/// selection is worded for a task ([`send_refusal`]). A delegated child, a maintenance command
+/// and a thread with messages or runs are not.
+fn is_first_send(projection: &Value, args: &Args) -> bool {
     let thread = &projection["thread"];
     let empty = |key: &str| projection[key].as_array().is_none_or(Vec::is_empty);
     let text = str_arg(args, "message").unwrap_or_default().trim();
-    let skipped = thread["delegatedFrom"].is_object()
+    !(thread["delegatedFrom"].is_object()
         || !empty("messages")
         || !empty("runs")
         || text.eq_ignore_ascii_case("/compact")
-        || text.eq_ignore_ascii_case("/logout");
-    (!skipped).then_some(&thread["modelSelection"])
+        || text.eq_ignore_ascii_case("/logout"))
 }
 
-/// Whether this send's command identity was handled before: it replays its recorded outcome,
-/// so a first-send check no longer applies to it.
-async fn sent_before(cx: &Cx<'_>, command_id: &str) -> Result<bool, ToolError> {
-    cx.engine().has_receipt(command_id).await.map_err(internal)
-}
-
-/// How a first send refused for a model that needs a newer Claude Code goes on: the launch's
-/// own retry sentence, which [`update_required_refusal`] ends with, does not apply to a send.
-const RETRY_UPDATE_REQUIRED_LAUNCH: &str = " Then retry this launch with the same clientRequestId.";
+/// How a first send refused for a model that needs a newer Claude Code, or one the instance
+/// does not list, goes on.
 const RETRY_UPDATE_REQUIRED_SEND: &str = " To choose an available model, change the thread's model with conn_thread_configure, then retry this send with the same clientRequestId.";
 
-/// Refuses the first queued send (see [`first_send_selection`]) of a Claude thread whose saved
-/// model the instance now says needs a newer Claude Code ([`update_required_refusal`], as a
-/// launch checks it), whatever the effort, or whose saved ranked effort its model no longer
-/// offers. Both read one current listing. A send this command identity already made replays
-/// as before; another driver, an unlisted model, and an effort descriptor that is not a
-/// populated select are left alone. The refusal comes before dispatch, so it records nothing
-/// and the same request ID can retry.
-async fn check_first_claude_effort(
-    cx: &Cx<'_>,
-    selection: &Value,
-    command_id: &str,
-) -> Result<(), ToolError> {
-    let (Some(instance), Some(model)) = (
-        selection["instanceId"].as_str(),
-        selection["model"].as_str(),
-    ) else {
-        return Ok(());
-    };
-    let providers = (cx.config().providers)();
-    let provider = providers
-        .iter()
-        .find(|p| p["instanceId"] == instance && p["enabled"] != false)
-        .filter(|p| p["driver"] == "claudeAgent");
-    if let Some(refusal) = provider.and_then(|p| update_required_refusal(instance, p, model))
-        && !sent_before(cx, command_id).await?
-    {
-        let refusal = refusal
-            .strip_suffix(RETRY_UPDATE_REQUIRED_LAUNCH)
-            .unwrap_or(&refusal);
-        return Err(fail(
-            "invalid_request",
-            format!("{refusal}{RETRY_UPDATE_REQUIRED_SEND}"),
-        )
-        .task_refusal(TaskRefusal::Model));
+/// The engine's refusal of a send's selection. A first queued send ([`is_first_send`])
+/// gets an `invalid_request` with the typed `task_refusal` and says how to retry; the refusal
+/// comes before anything is recorded, so the same request ID can retry. Any other send keeps
+/// the dispatch's own `orchestration_error`.
+fn send_refusal(refused: &SelectionRefused, first_send: bool) -> ToolError {
+    let text = &refused.message;
+    if !first_send {
+        return fail("orchestration_error", text.clone());
     }
-    let saved = match &selection["options"] {
-        Value::Array(options) => options
-            .iter()
-            .find(|o| o["id"] == "effort")
-            .and_then(|o| o["value"].as_str()),
-        Value::Object(options) => options.get("effort").and_then(Value::as_str),
-        _ => None,
-    };
-    let Some(effort) = saved
-        .map(str::trim)
-        .filter(|e| CLAUDE_RANKED_EFFORTS.contains(e))
-    else {
-        return Ok(());
-    };
-    let choices = provider
-        .and_then(|p| p["models"].as_array())
-        .and_then(|models| models.iter().find(|m| m["slug"] == model))
-        .and_then(|m| m["capabilities"]["optionDescriptors"].as_array())
-        .and_then(|d| d.iter().find(|d| d["id"] == "effort"))
-        .filter(|d| d["type"] == "select")
-        .and_then(|d| d["options"].as_array())
-        .filter(|choices| !choices.is_empty());
-    let Some(choices) = choices else {
-        return Ok(());
-    };
-    let offered: Vec<&str> = choices.iter().filter_map(|c| c["id"].as_str()).collect();
-    if offered.contains(&effort) {
-        return Ok(());
-    }
-    // Only a fresh send is checked: one this identity made replays its recorded outcome.
-    if sent_before(cx, command_id).await? {
-        return Ok(());
-    }
-    Err(fail(
-        "invalid_request",
-        format!(
-            "Model {model} on Claude instance {instance} no longer offers effort \"{effort}\". It offers: {}. {RETRY_FIRST_SEND} orchestrator_capabilities lists each model's current options.",
-            offered.join(", ")
+    let message = match refused.kind {
+        conn_engine::SelectionRefusalKind::Model => format!(
+            "{} (orchestrator_capabilities lists them).{RETRY_UPDATE_REQUIRED_SEND}",
+            text.strip_suffix('.').unwrap_or(text)
         ),
-    )
-    .task_refusal(TaskRefusal::Effort))
+        _ => format!("{text} {CAPABILITIES_HINT} {RETRY_FIRST_SEND}"),
+    };
+    refused.failure(message, true)
 }
 
 /// When a wait is over.

@@ -1,0 +1,59 @@
+---
+title: "project:destination:resolve"
+sidebarTitle: "project:destination:resolve"
+openapi: "/openapi.json GET /api/v1/project-destinations/resolve"
+description: "Find the Project and Instance that own a path in an Orbit Instance's Conn environment, for a caller allowed to read that Instance."
+---
+
+Find which Project a path belongs to, given the Conn environment it is in. Each Orbit Instance runs its own Conn environment and keeps its checkout at `/srv/workspace`, so the Gateway reads the Instance that holds the environment and answers with its Project and the Instance's effective root, if the caller may read that Instance now. Conn uses the answer to file a thread or show a Project's icon for a working directory.
+
+```bash
+curl -s "$GATEWAY/api/v1/project-destinations/resolve?environment_id=$ENV&path=/srv/workspace/app/Models"
+```
+
+```json
+{"data":{"project_id":12,"project_slug":"ludix","instance_id":263,"effective_root":"public"}}
+```
+
+Over MCP, call the read-only tool `project-destination-resolve` with the required arguments `environment_id` and `path`.
+
+## Behavior
+
+- **Authentication**: Authenticated by WireGuard peer identity, the browser origin check and node access grants, like every Instance read (see [Authentication](/api/overview#authentication)).
+- **Orbit Instance environments only**: The Gateway reads the one Instance whose Conn environment has this exact `environment_id`. A Conn environment on a linked Node or a host checkout gives no match.
+- **Access before matching**: The Gateway checks the caller's access to that Instance before it looks at `path`, with the same rule as [`instance:show`](/api/instance/show). When access is withdrawn, the next call returns `404`. The answer gives no lasting authority.
+- **Active Instances only**: The Instance must be `active`. A `creating`, `failed` or `destroying` Instance owns no destination. An `asleep` Instance answers `200` and stays asleep.
+- **Path matching**: The Gateway collapses repeated `/` and drops a trailing `/`. The path matches when it is `/srv/workspace` or lies under `/srv/workspace/`, which includes the effective root and every path under it. The Gateway never resolves `.`, `..` or symbolic links: a path with such a segment, a NUL byte, or no leading `/` matches nothing.
+- **Separate environments**: The same `/srv/workspace/...` path on two environments resolves to each environment's own Project and Instance.
+- **Response**: `data.project_id`, `data.project_slug`, `data.instance_id` and `data.effective_root` only. See [Response fields](#response-fields).
+- **No side effects**: The read creates no Project or other record, makes no node contact, reads no file, starts no Operation, sends no RPC, and uses no cache.
+- **Activity**: Activity records `project:destination:resolve` with the method and the literal path `/api/v1/project-destinations/resolve`. It never keeps `environment_id` or the queried `path`. Successful reads are sampled once per 60 seconds per command, caller and path. Every refusal is recorded with its error code.
+
+## Query parameters
+
+| Parameter | Description |
+| --- | --- |
+| `environment_id` | Required, once. The Conn environment ID of an Orbit Instance, as `conn.environment_id` on [`instance:show`](/api/instance/show) reports it. Not empty, at most 255 characters. |
+| `path` | Required, once. An absolute path in that environment, such as `/srv/workspace/app/Models`. Not empty, at most 4096 characters. A path that is relative, unsafe or outside `/srv/workspace` returns `404`, not `422`. |
+
+## Response fields
+
+| Field | Description |
+| --- | --- |
+| `project_id` | The numeric ID of the Instance's Project. |
+| `project_slug` | The Project's `slug`. |
+| `instance_id` | The numeric ID of the Instance that holds the environment. |
+| `effective_root` | The Instance's `root`, else the Project's `root`: a path relative to `/srv/workspace`, or `null` when neither sets one. |
+
+## Flow
+
+<div className="flow-at" data-chart="project/resolve-destination"></div>
+
+## Error codes
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or a caller with no node access at all. These refusals do not depend on `environment_id` or `path`. |
+| `404` | `not_found` | No active Instance the caller may read owns this path. The reply is the same when no Orbit Instance has the environment, the Instance is not active, the caller has no access to it, or the path is unsafe or outside `/srv/workspace`, so it never shows another tenant's environment or Project. |
+| `422` | `validation.failed` | `environment_id` or `path` is missing, repeated, empty, or too long. |
+| `500` | `internal` | Internal database error. |

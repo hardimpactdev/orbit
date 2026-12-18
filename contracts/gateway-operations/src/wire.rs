@@ -190,6 +190,22 @@ pub struct InstanceResolution {
     pub instance_id: i64,
 }
 
+/// The Project and Instance that own a path in an Orbit Instance's Conn environment, as `project:destination:resolve`
+/// answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ProjectDestination {
+    /// Numeric ID of the Instance's Project.
+    pub project_id: i64,
+    /// The Project's slug.
+    pub project_slug: String,
+    /// Numeric ID of the active Instance that holds the Conn environment.
+    pub instance_id: i64,
+    /// The Instance's root, else the Project's root: a path relative to `/srv/workspace`, or null when neither sets one.
+    #[serde(deserialize_with = "nullable")]
+    pub effective_root: Option<String>,
+}
+
 /// A Conn profile as a bound node sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema), schemars(inline))]

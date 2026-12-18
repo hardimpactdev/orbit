@@ -5,10 +5,14 @@
 //! name can claim it.
 //! The zone omits records and overrides already covered by the same answer from the most specific suffix.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::collections::BTreeSet;
+use std::net::{IpAddr, Ipv4Addr};
 
 use serde::Serialize;
+
+use orbit_vpn_zone::suffix_of;
+/// The zone's shape, names and lookup, shared with the hub's agent (`orbit-agent-vpn`).
+pub use orbit_vpn_zone::{Zone, normalize, valid_name};
 
 /// A role of a node with its status.
 pub type RoleStatus = (String, String);
@@ -66,15 +70,6 @@ pub struct Facts {
     pub serving: Option<Serving>,
 }
 
-/// The `dns` part of `vpn.converge`.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
-pub struct Zone {
-    pub records: BTreeMap<String, Ipv4Addr>,
-    pub suffixes: BTreeMap<String, Ipv4Addr>,
-    pub requesters: BTreeMap<Ipv4Addr, String>,
-    pub overrides: BTreeMap<String, BTreeMap<String, Ipv4Addr>>,
-}
-
 /// The Gateway's private name (Orbit's `ReservedPrivateHostname`), answered only by the serving host.
 pub const GATEWAY_NAME: &str = "gateway.orbit";
 
@@ -91,25 +86,7 @@ pub fn role_answer<'a>(node: &'a str, role: &str) -> Option<(&'static str, &'a s
     }
 }
 
-/// Lowercase, without the final dot.
-pub fn normalize(name: &str) -> String {
-    name.trim_end_matches('.').to_ascii_lowercase()
-}
-
-/// A DNS name the agent accepts (`net::valid_domain`): 1 to 253 bytes of lowercase labels of letters, digits and inner
-/// hyphens, each 1 to 63 bytes.
-pub fn valid_name(name: &str) -> bool {
-    (1..=253).contains(&name.len())
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-}
-
+/// The `dns` part of `vpn.converge`. Requesters are the IPv4 WireGuard addresses of nodes and hub peers.
 pub fn build(facts: &Facts) -> Zone {
     let mut zone = Zone::default();
     let address_of = |node: &str| {
@@ -121,11 +98,13 @@ pub fn build(facts: &Facts) -> Zone {
     };
     for n in &facts.nodes {
         if let Some(a) = n.address {
-            zone.requesters.insert(a, n.name.clone());
+            zone.requesters.insert(IpAddr::V4(a), n.name.clone());
         }
     }
     for (name, a) in &facts.peers {
-        zone.requesters.entry(*a).or_insert_with(|| name.clone());
+        zone.requesters
+            .entry(IpAddr::V4(*a))
+            .or_insert_with(|| name.clone());
     }
 
     for i in &facts.imported {
@@ -259,17 +238,6 @@ pub fn build(facts: &Facts) -> Zone {
     without_answered(zone)
 }
 
-/// The most specific suffix that is `name` or one of its parents.
-fn suffix_of<'a>(suffixes: &'a BTreeMap<String, Ipv4Addr>, name: &str) -> Option<&'a str> {
-    let mut candidate = name;
-    loop {
-        if let Some((key, _)) = suffixes.get_key_value(candidate) {
-            return Some(key);
-        }
-        candidate = candidate.split_once('.')?.1;
-    }
-}
-
 /// Leaves out a record every requester already gets from its suffix, then an override its requester already gets
 /// from its suffix override (Orbit's `withoutAnsweredRecords` and `withoutAnsweredOverrides`).
 fn without_answered(mut zone: Zone) -> Zone {
@@ -314,6 +282,8 @@ fn without_answered(mut zone: Zone) -> Zone {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     fn ip(s: &str) -> Ipv4Addr {
@@ -378,7 +348,7 @@ mod tests {
         assert!(!z.records.contains_key("fresh.orbit"));
         assert!(!z.records.contains_key("gone.alt"));
         // Every node and hub peer with an address is a requester.
-        assert_eq!(z.requesters[&ip("10.44.0.9")], "prod-1");
+        assert_eq!(z.requesters[&IpAddr::V4(ip("10.44.0.9"))], "prod-1");
         assert_eq!(z.requesters.len(), 5);
         assert_eq!(z.suffixes["dev"], ip("10.44.0.3"));
         assert!(z.overrides.is_empty());
@@ -578,13 +548,55 @@ mod tests {
 
     #[test]
     fn names_are_checked_as_the_agent_checks_them() {
+        // The Gateway's checks are the agent's own (`orbit_vpn_zone`), so a built zone always passes its validation.
+        for name in [
+            "shop.alt",
+            "_acme.example",
+            "-a.example",
+            "Shop.alt",
+            "a..b",
+            "",
+        ] {
+            assert_eq!(
+                valid_name(name),
+                orbit_vpn_zone::valid_name(name),
+                "{name:?}"
+            );
+            assert_eq!(
+                valid_name(name),
+                orbit_vpn_zone::valid_domain(name),
+                "{name:?}"
+            );
+        }
         assert!(valid_name("shop.alt"));
         assert!(!valid_name("_acme.example"));
-        assert!(!valid_name("-a.example"));
         assert!(!valid_name("Shop.alt"));
-        assert!(!valid_name("a..b"));
-        assert!(!valid_name(""));
         assert_eq!(normalize("Docs.Example.COM."), "docs.example.com");
+        assert_eq!(
+            normalize("Docs.Example.COM."),
+            orbit_vpn_zone::normalize("Docs.Example.COM.")
+        );
+    }
+
+    #[test]
+    fn the_built_zone_serializes_as_before_and_passes_the_agents_validation() {
+        // Captured from `build` before the zone moved to `orbit-vpn-zone` (91abb4f2): IPv4 requesters, same bytes.
+        let mut f = facts();
+        f.clusters.push(ClusterAnswer {
+            cluster_id: 3,
+            tld: Some("test".into()),
+            names: vec!["shop.example.net".into()],
+            router_address: ip("10.44.0.4"),
+            router_lan: Some(ip("192.168.6.20")),
+            lan_members: vec!["member".into()],
+        });
+        let z = build(&f);
+        assert_eq!(
+            serde_json::to_string(&z).unwrap(),
+            r#"{"records":{"dev.orbit":"10.44.0.3","docs.example.com":"10.44.0.3","gateway.orbit":"10.44.0.2","gw.orbit":"10.44.0.2","member.orbit":"10.44.0.5","reverb.orbit":"10.44.0.3","router.orbit":"10.44.0.4","shop.alt":"10.44.0.3","shop.example.net":"10.44.0.4"},"suffixes":{"dev":"10.44.0.3","member":"10.44.0.5","router":"10.44.0.4","test":"10.44.0.4"},"requesters":{"10.44.0.2":"gw","10.44.0.3":"dev","10.44.0.4":"router","10.44.0.5":"member","10.44.0.9":"prod-1"},"overrides":{"member":{"shop.example.net":"192.168.6.20","test":"192.168.6.20"}}}"#
+        );
+        assert!(z.validate().is_ok());
+        assert!(z.requesters.keys().all(IpAddr::is_ipv4));
     }
 
     #[test]

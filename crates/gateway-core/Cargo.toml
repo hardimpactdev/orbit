@@ -10,6 +10,7 @@ orbit-command = { path = "../command" }
 orbit-extension = { path = "../extension" }
 orbit-proto = { path = "../proto" }
 orbit-redact = { path = "../redact" }
+orbit-vpn-zone = { path = "../vpn-zone" }
 orbit-gateway-operations.workspace = true
 orbit-github-pr.workspace = true
 anyhow.workspace = true

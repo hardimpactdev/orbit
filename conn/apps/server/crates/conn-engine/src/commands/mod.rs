@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use crate::shell::{ACTIVE_RUN_STATUSES, LIVE_RUN_STATUSES};
 use crate::store::{Draft, StoreResult, Tx};
 
+mod acp_admission;
 mod message;
 mod organize;
 mod preparation;
@@ -172,6 +173,8 @@ pub(crate) enum CommandError {
     Rejected(String),
     /// A send to an archived thread: T3 `ThreadManagementThreadArchivedError`, with its message.
     ThreadArchived(String),
+    /// The provider admission hook refused a selection ([`admit_selection`]). Never recorded.
+    SelectionRefused(SelectionRefusal),
     /// The store failed. A defect.
     Store(String),
 }
@@ -461,6 +464,53 @@ pub(crate) const MAX_SELECTION_REFUSAL_BYTES: usize = 512;
 /// The longest model or instance name a selection refusal repeats, in characters.
 const MAX_REFUSAL_NAME_CHARS: usize = 96;
 
+/// Which part of a selection the provider admission hook refused. The public dispatch and
+/// launch name it in their error's `cause` ([`crate::SELECTION_REFUSED_ERROR`]), so `/mcp` can
+/// mark a task's refusal without checking the selection itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionRefusalKind {
+    /// The instance cannot run the model: not listed, or it needs a newer CLI.
+    Model,
+    /// The model does not offer the requested reasoning effort.
+    Effort,
+    /// The model does not offer another option or its value.
+    Option,
+}
+
+impl SelectionRefusalKind {
+    /// The kind's name in an error's `cause.refusal`.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Effort => "effort",
+            Self::Option => "option",
+        }
+    }
+
+    /// The kind a `cause.refusal` names, if any.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        [Self::Model, Self::Effort, Self::Option]
+            .into_iter()
+            .find(|kind| kind.tag() == tag)
+    }
+}
+
+/// One refusal of the provider admission hook: its kind and its bounded, one-line text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SelectionRefusal {
+    pub(crate) kind: SelectionRefusalKind,
+    pub(crate) message: String,
+}
+
+impl SelectionRefusal {
+    pub(crate) fn new(kind: SelectionRefusalKind, text: &str) -> Self {
+        Self {
+            kind,
+            message: selection_refusal(text),
+        }
+    }
+}
+
 /// Whether `command` can carry a model selection that [`admit_selection`] checks. The engine
 /// reads the provider listing only for these.
 pub(crate) fn names_selection(command: &Value) -> bool {
@@ -492,9 +542,7 @@ pub(crate) fn admit_selection(
     listing: &[Value],
 ) -> Result<(), CommandError> {
     for selection in selections_to_admit(tx, command)? {
-        if let Err(refusal) = check_selection(listing, &selection) {
-            return reject(refusal);
-        }
+        check_selection(listing, &selection).map_err(CommandError::SelectionRefused)?;
     }
     Ok(())
 }
@@ -544,7 +592,10 @@ fn selections_to_admit(tx: &Tx<'_>, command: &Value) -> StoreResult<Vec<Value>> 
 /// effort leaves the model's default. An instance that is not listed or not enabled there,
 /// a model it does not list, or a model with no effort choices is left to the dispatch
 /// admission (`provider_instance_enabled`) and the provider, as before.
-pub(crate) fn check_selection(listing: &[Value], selection: &Value) -> Result<(), String> {
+pub(crate) fn check_selection(
+    listing: &[Value],
+    selection: &Value,
+) -> Result<(), SelectionRefusal> {
     let (Some(instance), Some(model)) = (
         selection["instanceId"].as_str(),
         selection["model"].as_str(),
@@ -560,7 +611,9 @@ pub(crate) fn check_selection(listing: &[Value], selection: &Value) -> Result<()
     match entry["driver"].as_str() {
         Some("codex") => check_codex_selection(entry, instance, model, selection),
         Some("claudeAgent") => crate::claude_admission::check(entry, instance, model, selection),
-        // Claude moves here in 2E-21, ACP providers in 2E-22.
+        Some(acp_admission::GROK | acp_admission::ANTIGRAVITY) => {
+            acp_admission::check_acp_selection(entry, instance, model, selection)
+        }
         _ => Ok(()),
     }
 }
@@ -570,7 +623,7 @@ fn check_codex_selection(
     instance: &str,
     model: &str,
     selection: &Value,
-) -> Result<(), String> {
+) -> Result<(), SelectionRefusal> {
     let requested: Vec<&str> = selection["options"]
         .as_array()
         .into_iter()
@@ -597,17 +650,20 @@ fn check_codex_selection(
     };
     let allowed: Vec<&str> = choices.iter().filter_map(|c| c["id"].as_str()).collect();
     match requested.into_iter().find(|v| !allowed.contains(v)) {
-        Some(rejected) => Err(selection_refusal(&format!(
-            "Model {} on Codex instance {} does not support {CODEX_EFFORT} \"{}\". Choose one of: {}.",
-            refusal_name(model),
-            refusal_name(instance),
-            refusal_name(rejected),
-            allowed
-                .iter()
-                .map(|choice| refusal_name(choice))
-                .collect::<Vec<_>>()
-                .join(", "),
-        ))),
+        Some(rejected) => Err(SelectionRefusal::new(
+            SelectionRefusalKind::Effort,
+            &format!(
+                "Model {} on Codex instance {} does not support {CODEX_EFFORT} \"{}\". Choose one of: {}.",
+                refusal_name(model),
+                refusal_name(instance),
+                refusal_name(rejected),
+                allowed
+                    .iter()
+                    .map(|choice| refusal_name(choice))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        )),
         None => Ok(()),
     }
 }

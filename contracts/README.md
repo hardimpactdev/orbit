@@ -21,12 +21,15 @@ or worded per run: Orbit checks their form and compares every other field and ke
 
 ## Gateway operations defined in Rust
 
-Four Gateway operations are defined once, in Rust, and every side uses that definition directly:
+Six Gateway operations are defined once, in Rust, and every side uses that definition directly:
 `conn:environment:session` (`conn-environment-session`), `operation:show` (`operation-show`),
-`instance:wake` (`instance-wake`, a write, also an MCP tool) and `conn:me` (`conn-me`, also an MCP
-tool). In `docs/openapi.json` the exporter owns the four operations and their derived schemas
-`ConnHeldSession`, `ConnMe`, `Operation`, `OperationEnvelope`,
-`OperationStatus` and `ErrorResponse`.
+`instance:wake` (`instance-wake`, a write, also an MCP tool), `conn:me` (`conn-me`, also an MCP
+tool), `instance:resolve` (`instance-resolve`, a read with the required query parameter `domain`,
+also a read-only MCP tool) and `project:destination:resolve` (`project-destination-resolve`, a read
+with the required query parameters `environment_id` and `path`, also a read-only MCP tool). In
+`docs/openapi.json` the exporter owns the six operations and their derived schemas
+`ConnHeldSession`, `ConnMe`, `InstanceResolution`, `ProjectDestination`, `Operation`,
+`OperationEnvelope`, `OperationStatus` and `ErrorResponse`.
 
 The exporter also derives `KernelObservation` from the wire type in `gateway-operations`.
 `orbit_proto::state` re-exports that type for agent reports, Node snapshots and maintenance
@@ -40,8 +43,8 @@ omissions and unknown fields and that a partial observation writes unknown value
 | --- | --- |
 | Orbit, `gateway-operations` (`orbit-gateway-operations`) | The definitions: method, path, parameters, access, answers by status, error codes, fixed headers and the wire types. No HTTP client or server. Orbit owns this crate, like the rest of the Gateway API. |
 | Orbit, `gateway-openapi` (`orbit-gateway-openapi`) | The exporter. It writes the operations' path items and their wire types' component schemas into `docs/openapi.json` and leaves every other byte alone. No consumer depends on it. |
-| Orbit's Gateway (`crates/gateway`, `crates/gateway-core`, `crates/gateway-instances`, `crates/ext-conn`) | Registers the four routes at the definitions' method and path and builds their answers from the same types. It still serves `docs/openapi.json` as checked in. |
-| Conn, `conn-gateway-api` | Reads the held session and `operation-show` with the definitions in `src/held_session.rs`, and `src/contract.rs` gives `conn-orbit` the wake's and `conn-me`'s method, path and access. Nothing is generated for the four (`contract` lines in `operations.txt`). The generator still writes the other generated operations, and the `unsupported` lines keep release 2214's ids decided (`tests/release-2214.txt` is that frozen list; the active coverage is the [Gateway inventory](gateway-inventory/README.md)). `tests/contract.rs` checks the published document against every definition. |
+| Orbit's Gateway (`crates/gateway`, `crates/gateway-core`, `crates/gateway-instances`, `crates/gateway-projects`, `crates/ext-conn`) | Registers the six routes at the definitions' method and path and builds their answers from the same types. It still serves `docs/openapi.json` as checked in. |
+| Conn, `conn-gateway-api` | Reads the held session and `operation-show` with the definitions in `src/held_session.rs`, and `src/contract.rs` gives `conn-orbit` the wake's and `conn-me`'s method, path and access. Nothing is generated for the defined operations (`contract` lines in `operations.txt`). The generator still writes the other generated operations, and the `unsupported` lines keep release 2214's ids decided (`tests/release-2214.txt` is that frozen list; the active coverage is the [Gateway inventory](gateway-inventory/README.md)). `tests/contract.rs` checks the published document against every definition. |
 | Conn, `typescript/` | Exports `operation-show` for web panels from the published document. It does not read Rust. Its allowlist names `operation-show` alone: `conn-me` and the wake also publish `"x-orbit-http-only": false` but stay out, and its exporter refuses any write. |
 
 These are the inputs to a publication: the definitions and wire types in `gateway-operations`,
@@ -53,7 +56,7 @@ whose derived slots are emptied it writes the same bytes on every run, and runni
 output changes nothing.
 
 The published digest of `docs/openapi.json` at this tree is
-`c1c14e6d29ddc65088b6055f9e1d78daaa9403326b7efc44a3f0159d0782bb7f`. `openapi.source` and
+`01be9a0481aa9fcc5db1594e39af0165096970436642cf2bd62d523d570e2f49`. `openapi.source` and
 `typescript/gateway-bridge.export.ts` pin it, and the Gateway serves it in
 `X-Orbit-OpenAPI-SHA256`. Any later change to the document changes all four together.
 

@@ -3290,6 +3290,68 @@
         }
       }
     },
+    "/api/v1/project-destinations/resolve": {
+      "get": {
+        "operationId": "project-destination-resolve",
+        "summary": "Resolve an environment path to its Project",
+        "tags": [
+          "Projects"
+        ],
+        "description": "Returns the Project and Instance that own a path in an Orbit Instance's Conn environment, when the caller may read that Instance now (grants to its node and to its worker node when it has one, or Gateway authority). The Gateway reads the one Instance whose Conn environment has exactly this `environment_id`, checks access before it looks at `path`, and requires the Instance to be `active`. Repeated `/` collapse and a trailing `/` drops; `.`, `..` and symbolic links are never resolved. The path matches when it is `/srv/workspace` or lies under `/srv/workspace/`. A Conn environment on a linked Node or host checkout never matches. A sleeping Instance answers and stays asleep. No Project or record is created, and there is no node contact, Operation or cache. No match, an unsafe path, an unknown environment and no access all answer the same `404`. Activity never keeps `environment_id` or `path`.",
+        "parameters": [
+          {
+            "name": "environment_id",
+            "in": "query",
+            "required": true,
+            "description": "The Conn environment ID of an Orbit Instance, as `conn.environment_id` on `instance:show` reports it. Not empty, at most 255 characters. Sent once.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "env-01HZX3"
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "description": "An absolute path in that environment, such as `/srv/workspace/app/Models`. Not empty, at most 4096 characters. Sent once. A relative path, a `.` or `..` segment, a NUL byte or a path outside `/srv/workspace` answers `404`, not `422`.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "/srv/workspace/app/Models"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Project and Instance that own the path.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "data"
+                  ],
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/ProjectDestination"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/ValidationFailed"
+          }
+        },
+        "x-orbit-http-only": false
+      }
+    },
     "/api/v1/projects": {
       "get": {
         "operationId": "project-list",
@@ -30944,6 +31006,37 @@
           }
         },
         "description": "The Instance that serves an exact host name, as `instance:resolve` answers it: its ID and nothing else."
+      },
+      "ProjectDestination": {
+        "type": "object",
+        "required": [
+          "project_id",
+          "project_slug",
+          "instance_id",
+          "effective_root"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "integer",
+            "description": "Numeric ID of the Instance's Project."
+          },
+          "project_slug": {
+            "type": "string",
+            "description": "The Project's slug."
+          },
+          "instance_id": {
+            "type": "integer",
+            "description": "Numeric ID of the active Instance that holds the Conn environment."
+          },
+          "effective_root": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Instance's root, else the Project's root: a path relative to `/srv/workspace`, or null when neither sets one."
+          }
+        },
+        "description": "The Project and Instance that own a path in an Orbit Instance's Conn environment, as `project:destination:resolve` answers it."
       },
       "GitHubToken": {
         "type": "object",
