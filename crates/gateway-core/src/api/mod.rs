@@ -71,6 +71,19 @@ pub async fn require_named_node_online(
     })
 }
 
+/// Refuses a new development Instance placed on `node` while a running `app-dev` relocation moves that node's
+/// Instances (`409 operation.target_busy`): a create, clone, task copy or incoming transfer would land behind the
+/// relocation's inventory and strand on a node that loses its role.
+pub async fn refuse_app_dev_relocation(node: &str) -> ApiResult<()> {
+    if crate::db::role_relocation_running("app-dev", Some(node)).await? {
+        return Err(ApiError::conflict(
+            "operation.target_busy",
+            format!("An app-dev relocation moves the Instances of node {node}."),
+        ));
+    }
+    Ok(())
+}
+
 /// The node's private IPv4 address (its `host`), which the servers it runs for Instances publish on (Orbit's
 /// `Node::addresses`: "Database publication requires private IPv4 addresses").
 pub fn private_address(n: &crate::db::Node) -> ApiResult<std::net::Ipv4Addr> {

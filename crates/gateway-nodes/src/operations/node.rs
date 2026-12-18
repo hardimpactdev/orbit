@@ -363,23 +363,7 @@ async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDisp
                 None => out = json!({"role": out, "registry": registry}),
             }
         }
-        if BRIDGE_ROLES.contains(&role)
-            && let Some(rebind_bridge) = state.hooks.rebind_bridge
-        {
-            let rebound = rebind_bridge(state, node).await?;
-            match out.as_object_mut() {
-                Some(map) => {
-                    map.insert("bridge".into(), rebound);
-                }
-                None => out = json!({"role": out, "bridge": rebound}),
-            }
-        }
-        if role == "app-dev"
-            && let Some(publish_mailpit) = state.hooks.publish_mailpit
-        {
-            let record = load_node(node).await?.ok_or("node was removed")?;
-            publish_mailpit(state, &record).await?;
-        }
+        app_role_added(state, node, role, &mut out).await?;
         Ok(out)
     }
     .await;
@@ -391,6 +375,62 @@ async fn apply_role(state: &AppState, node: &str, role: &str, dispatch: RoleDisp
         orbit_gateway_core::extensions::reconcile_enabled_runtimes().await;
     }
     outcome
+}
+
+/// What every install of an app role does once the agent installed it on `node`: a role that makes the Instance bridge
+/// binds the node's services to it (`bridge` in `out`), and `app-dev` publishes the node's Mailpit.
+pub async fn app_role_added(
+    state: &AppState,
+    node: &str,
+    role: &str,
+    out: &mut Value,
+) -> Result<(), JobError> {
+    rebind_bridge_into(state, node, role, out).await?;
+    if role == "app-dev"
+        && let Some(publish_mailpit) = state.hooks.publish_mailpit
+    {
+        let record = load_node(node).await?.ok_or("node was removed")?;
+        publish_mailpit(state, &record).await?;
+    }
+    Ok(())
+}
+
+/// What every removal of an app role does once the agent removed it from `node`, before the role's record goes:
+/// `app-dev` withdraws the node's Mailpit.
+pub async fn app_role_removed(
+    state: &AppState,
+    node: &str,
+    role: &str,
+    out: &Value,
+) -> Result<(), JobError> {
+    if role == "app-dev"
+        && let Some(withdraw_mailpit) = state.hooks.withdraw_mailpit
+    {
+        withdraw_mailpit(state, node, out).await?;
+    }
+    Ok(())
+}
+
+/// For a role that makes the Instance bridge, binds the node's services to the bridge as it is now and adds what
+/// changed to `out` as `bridge`.
+pub async fn rebind_bridge_into(
+    state: &AppState,
+    node: &str,
+    role: &str,
+    out: &mut Value,
+) -> Result<(), JobError> {
+    if BRIDGE_ROLES.contains(&role)
+        && let Some(rebind_bridge) = state.hooks.rebind_bridge
+    {
+        let rebound = rebind_bridge(state, node).await?;
+        match out.as_object_mut() {
+            Some(map) => {
+                map.insert("bridge".into(), rebound);
+            }
+            None => *out = json!({"role": out.take(), "bridge": rebound}),
+        }
+    }
+    Ok(())
 }
 
 /// Installs the role with the destination node's settings and PKI.

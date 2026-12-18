@@ -483,13 +483,12 @@ async fn gateway(app: &Application) -> (TestState, i64) {
 
 /// A todo task that is ready to start.
 async fn todo(s: &TestState, project: i64, title: &str) -> Value {
-    let (status, reply) = create(
+    super::create_unqueued(
         s,
         json!({"project_id": project, "title": title, "status": "todo", "brief": READY, "deliverables": command()}),
     )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{reply}");
-    reply["data"]["id"].clone()
+    .await["id"]
+        .clone()
 }
 
 /// `task:start`, and its provisioning when accepted.
@@ -537,7 +536,14 @@ async fn a_task_choice_reaches_the_next_relay_request_of_its_role_and_survives_a
     let app = app(Arc::clone(&conn));
     app.scope(async || {
         let (s, project) = gateway(&app).await;
-        let task = todo(&s, project, "Fix").await;
+        // In backlog, so the restart's sweep of todo tasks does not start it.
+        let (status, reply) = create(
+            &s,
+            json!({"project_id": project, "title": "Fix", "brief": READY, "deliverables": command()}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{reply}");
+        let task = reply["data"]["id"].clone();
 
         let first = set(
             &s,
@@ -579,6 +585,7 @@ async fn a_task_choice_reaches_the_next_relay_request_of_its_role_and_survives_a
             "a duplicate is the same record, same updated_at"
         );
 
+        super::move_to_todo_unqueued(&task).await;
         let instance = started(&app, &s, project, &task).await;
         let turn = conn.last();
         assert_eq!(turn["target"]["type"], "new", "{turn}");

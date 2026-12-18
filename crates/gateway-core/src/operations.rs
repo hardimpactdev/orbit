@@ -370,6 +370,34 @@ struct Steps {
 
 tokio::task_local! {
     static STEPS: Steps;
+    /// The step scope of the sub-job the current job runs ([`in_step_scope`]).
+    static STEP_SCOPE: String;
+}
+
+/// Runs `job` in the step scope `scope` (letters, digits and `-`): its recorded steps ([`load_step`], [`record_step`])
+/// take the key `<scope>.<step>`, and its orders ([`step_order_id`], [`send_step`], [`send_action`]) the step
+/// `<scope>-<step>`, with a count of its own for each kind. A job that runs the same sub-job once per item, one after
+/// the other, gives each item its own scope: no item reads another's steps, and a resumed job sends each item's orders
+/// under the ids they had before a restart. A scope inside a scope joins both with `-`.
+pub async fn in_step_scope<F: Future>(scope: &str, job: F) -> F::Output {
+    debug_assert!(
+        !scope.is_empty()
+            && scope
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "invalid step scope {scope}"
+    );
+    let scope = STEP_SCOPE
+        .try_with(|outer| format!("{outer}-{scope}"))
+        .unwrap_or_else(|_| scope.to_owned());
+    STEP_SCOPE.scope(scope, job).await
+}
+
+/// The key `step` takes in the current step scope: `step` itself outside any scope.
+pub fn scoped_step(step: &str) -> String {
+    STEP_SCOPE
+        .try_with(|scope| format!("{scope}.{step}"))
+        .unwrap_or_else(|_| step.to_owned())
 }
 
 /// The Operation the current job runs for; none outside an Operation.
@@ -382,7 +410,7 @@ pub async fn load_step(step: &str) -> Result<Option<Value>, String> {
     let Some(op) = current_operation() else {
         return Ok(None);
     };
-    Ok(db::operation_step(op, step)
+    Ok(db::operation_step(op, &scoped_step(step))
         .await
         .map_err(db_err)?
         .map(|done| done.result))
@@ -392,7 +420,7 @@ pub async fn load_step(step: &str) -> Result<Option<Value>, String> {
 /// or continues an already-started rollback. Never pass secrets in `result`.
 pub async fn record_step(step: &str, result: &Value) -> Result<(), String> {
     if let Some(op) = current_operation() {
-        db::put_operation_step(op, step, result, Utc::now())
+        db::put_operation_step(op, &scoped_step(step), result, Utc::now())
             .await
             .map_err(db_err)?;
     }
@@ -400,18 +428,28 @@ pub async fn record_step(step: &str, result: &Value) -> Result<(), String> {
 }
 
 /// The order id of `kind`'s send named `step`, or of its next counted send; a random one outside an Operation.
+/// In a step scope both take the scope as a prefix, and the count is the scope's own.
 fn order_id(kind: &str, step: Option<&str>) -> String {
+    let scope = STEP_SCOPE.try_with(Clone::clone).ok();
     STEPS
         .try_with(|s| {
             let step = step.map_or_else(
                 || {
                     let mut sent = s.sent.lock().expect("sent orders");
-                    let n = sent.entry(kind.to_owned()).or_default();
+                    let counter = match &scope {
+                        Some(scope) => format!("{scope} {kind}"),
+                        None => kind.to_owned(),
+                    };
+                    let n = sent.entry(counter).or_default();
                     *n += 1;
                     (*n - 1).to_string()
                 },
                 str::to_owned,
             );
+            let step = match &scope {
+                Some(scope) => format!("{scope}-{step}"),
+                None => step,
+            };
             let id = format!("{}.{}.{step}", s.operation, kind.replace('_', "-"));
             debug_assert!(orbit_proto::is_order_id(&id), "invalid order id {id}");
             id
@@ -1790,6 +1828,52 @@ mod order_id_tests {
         assert_eq!(run(true).await, resumed);
         // Outside an Operation every order is new.
         assert_ne!(order_id("ping", None), order_id("ping", None));
+    }
+
+    #[tokio::test]
+    async fn a_step_scope_keeps_each_items_orders_and_steps_apart() {
+        let operation = Uuid::new_v4();
+        let ids = STEPS
+            .scope(
+                Steps {
+                    operation,
+                    sent: Mutex::default(),
+                    run: Default::default(),
+                },
+                async move {
+                    let mut ids = vec![order_id(action::INSTANCE_DESTROY, None)];
+                    for item in ["i7", "i9"] {
+                        ids.extend(
+                            in_step_scope(item, async {
+                                assert_eq!(
+                                    scoped_step("forward.export"),
+                                    format!("{item}.forward.export")
+                                );
+                                vec![
+                                    order_id(action::INSTANCE_DESTROY, None),
+                                    step_order_id(action::INSTANCE_TRANSFER_EXPORT, "export"),
+                                ]
+                            })
+                            .await,
+                        );
+                    }
+                    assert_eq!(scoped_step("cutover"), "cutover");
+                    ids.push(order_id(action::INSTANCE_DESTROY, None));
+                    ids
+                },
+            )
+            .await;
+        assert_eq!(
+            ids,
+            [
+                format!("{operation}.instance.destroy.0"),
+                format!("{operation}.instance.destroy.i7-0"),
+                format!("{operation}.instance.transfer-export.i7-export"),
+                format!("{operation}.instance.destroy.i9-0"),
+                format!("{operation}.instance.transfer-export.i9-export"),
+                format!("{operation}.instance.destroy.1"),
+            ]
+        );
     }
 
     #[test]

@@ -50,6 +50,8 @@ The hub answers from its zone:
 | A zone name asked for another type, such as `AAAA` | No records (NODATA). |
 | Any other name | The hub forwards the question to its own upstream resolvers. When none answers, the reply is `SERVFAIL`. |
 
+`gateway.orbit` answers with the Gateway's serving host (`ORBIT_SERVING_NODE`), at `ORBIT_SERVING_ADDRESS` or else that node's WireGuard address, even when it holds no role and runs no agent. No role, Route, imported answer or node name claims it, and without a serving host the zone has no `gateway.orbit`. `reverb.orbit` answers with the node holding the `websocket` role, an active holder before a pending one.
+
 Answers carry a TTL of 30 seconds and the authoritative flag. A requester is the WireGuard address the question comes from. A requester can have its own answers for a name or suffix: this is how members of a Cluster get their Router's LAN address while every other node gets its WireGuard address.
 
 ## Error codes

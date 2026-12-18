@@ -44,6 +44,10 @@
 //! step, the rollback start, and every rollback step are recorded in `operation_steps` with distinct step keys
 //! (`forward.*`, `rollback.*`), so a Gateway restart mid-rollback always finishes the rollback and a restart after
 //! cutover always goes forward.
+//!
+//! Every step key and order step goes through the job's step scope ([`super::in_step_scope`]): an `app-dev` role
+//! relocation runs one transfer per Instance in turn, each in its own scope, so their steps, order ids and order counts
+//! never meet.
 
 use crate::operations::JobError;
 
@@ -53,7 +57,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     JobResult, attach, conn, current_operation, db_err, instances, load_step, power, record_step,
-    require_online, send_step,
+    require_online, scoped_step, send_step,
 };
 use crate::{
     AppState,
@@ -763,12 +767,13 @@ async fn move_records(
             None => Vec::new(),
         };
         if let Some(op) = current_operation() {
-            db::put_operation_step(op, STEP_MOVE_INSTANCE, &json!({}), now).await?;
+            let step = |key| scoped_step(key);
+            db::put_operation_step(op, &step(STEP_MOVE_INSTANCE), &json!({}), now).await?;
             if conn_target.is_some() {
-                db::put_operation_step(op, STEP_CONN_REVOCATIONS, &json!(&revocations), now)
-                    .await?;
+                let revocations = json!(&revocations);
+                db::put_operation_step(op, &step(STEP_CONN_REVOCATIONS), &revocations, now).await?;
             }
-            db::put_operation_step(op, STEP_CUTOVER, &json!({}), now).await?;
+            db::put_operation_step(op, &step(STEP_CUTOVER), &json!({}), now).await?;
         }
         Ok(())
     })

@@ -48,9 +48,6 @@ fn check_length(value: &str, trimmed: bool, max: usize, field: &str) -> Result<(
     Ok(())
 }
 
-/// What Files calls itself in a refusal.
-const FILES: &str = "Files";
-
 /// Where the engine says projects and threads live. Empty without an engine.
 #[derive(Default)]
 pub(crate) struct Layout {
@@ -81,25 +78,44 @@ impl Layout {
             .map(str::to_owned)
     }
 
-    /// The thread's worktree, else its project's root; `Ok(None)` when the shell does not
-    /// hold the thread. A thread bound to its own folder is refused, never given the root.
-    pub(crate) fn thread_root(
+    /// The folder a thread's files are in: its bound folder, else its worktree, else its
+    /// project's root. A live thread comes from the shell; an archived one, which leaves the
+    /// shell, from its projection. `Ok(None)` when neither holds the thread. A bound folder
+    /// that is malformed, gone or retargeted is an `Err`, never the worktree or the root.
+    pub(crate) async fn thread_root(
         &self,
+        engine: Option<&Arc<dyn Engine>>,
         thread_id: &str,
-        what: &str,
     ) -> Result<Option<String>, String> {
-        let Some(thread) = self.shell["threads"]
+        if let Some(thread) = self.shell["threads"]
             .as_array()
             .and_then(|threads| threads.iter().find(|t| t["id"] == thread_id))
+        {
+            return self.root_of(thread).await;
+        }
+        let Some(engine) = engine else {
+            return Ok(None);
+        };
+        let Ok(projection) = engine
+            .get_thread_projection(ThreadId::from(thread_id.to_owned()))
+            .await
         else {
             return Ok(None);
         };
-        self.root_of(thread, what)
+        let thread = if projection["thread"].is_object() {
+            &projection["thread"]
+        } else {
+            &projection
+        };
+        self.root_of(thread).await
     }
 
-    /// Where a live or archived thread's files are, by the engine's directory resolver.
-    fn root_of(&self, thread: &Value, what: &str) -> Result<Option<String>, String> {
-        conn_engine::directory::refuse_bound(thread, what)?;
+    /// Where a live or archived thread's files are, by the engine's directory resolver: a
+    /// bound folder is checked on disk ([`conn_engine::directory::bound_folder`]).
+    async fn root_of(&self, thread: &Value) -> Result<Option<String>, String> {
+        if let Some(folder) = conn_engine::directory::bound_folder(thread).await? {
+            return Ok(Some(folder));
+        }
         let root = thread["projectId"]
             .as_str()
             .and_then(|project| self.project_root(project));
@@ -117,15 +133,17 @@ impl Layout {
         })
     }
 
-    fn known_workspaces(&self) -> (Vec<String>, Vec<(String, String)>) {
+    /// The roots `projects.writeFile` may write in: project roots, live threads' worktrees
+    /// with their projects, and live threads' bound folders as stored. A bound folder is
+    /// checked on disk before it counts ([`KnownRoots::resolve`]).
+    fn known_workspaces(&self) -> KnownRoots {
         let projects = self
             .projects()
             .filter_map(|p| p["workspaceRoot"].as_str().map(str::to_owned))
             .collect();
-        let worktrees = self.shell["threads"]
-            .as_array()
-            .into_iter()
-            .flatten()
+        let threads = || self.shell["threads"].as_array().into_iter().flatten();
+        let worktrees = threads()
+            .filter(|t| !conn_engine::directory::is_bound(t))
             .filter_map(|t| {
                 let worktree = t["worktreePath"].as_str()?;
                 Some((
@@ -134,7 +152,58 @@ impl Layout {
                 ))
             })
             .collect();
-        (projects, worktrees)
+        let folders = threads()
+            .filter_map(|t| match conn_engine::directory::resolve(t, None) {
+                Ok(conn_engine::directory::ThreadDirectory::Folder(path)) => Some(path),
+                _ => None,
+            })
+            .collect();
+        KnownRoots {
+            projects,
+            worktrees,
+            folders,
+        }
+    }
+}
+
+/// What [`Layout::known_workspaces`] reads from the shell, before any disk check.
+struct KnownRoots {
+    projects: Vec<String>,
+    worktrees: Vec<(String, String)>,
+    /// Bound folders, well formed but not yet checked on disk.
+    folders: Vec<String>,
+}
+
+impl KnownRoots {
+    /// Blocking: checks each bound folder on disk and drops one that is gone, retargeted or
+    /// a filesystem root.
+    fn resolve(&self, managed: &[std::path::PathBuf]) -> Known {
+        let folders = self
+            .folders
+            .iter()
+            .filter(|folder| conn_engine::directory::verify_folder(folder).is_ok())
+            .map(std::path::PathBuf::from)
+            .filter(|folder| folder.parent().is_some())
+            .collect();
+        Known {
+            workspaces: KnownWorkspaces::new(&self.projects, &self.worktrees).with_managed(managed),
+            folders,
+        }
+    }
+}
+
+/// The roots `projects.writeFile` may write in, checked on disk.
+struct Known {
+    workspaces: KnownWorkspaces,
+    /// Live threads' bound folders, canonical: [`conn_engine::directory::verify_folder`]
+    /// proved each resolves to exactly its stored path.
+    folders: Vec<std::path::PathBuf>,
+}
+
+impl Known {
+    /// `real` must be canonical.
+    fn contains(&self, real: &std::path::Path) -> bool {
+        self.workspaces.contains(real) || self.folders.iter().any(|f| real.starts_with(f))
     }
 }
 
@@ -146,27 +215,6 @@ fn resource_thread(resource: &AssetResource) -> Option<&str> {
         AssetResource::ToolOutputImage(r) => Some(&r.thread_id),
         _ => None,
     }
-}
-
-/// An archived thread is not in the shell snapshot; its projection still names its folder.
-async fn archived_thread_root(
-    engine: &Arc<dyn Engine>,
-    layout: &Layout,
-    thread_id: &str,
-    what: &str,
-) -> Result<Option<String>, String> {
-    let Ok(projection) = engine
-        .get_thread_projection(ThreadId::from(thread_id.to_owned()))
-        .await
-    else {
-        return Ok(None);
-    };
-    let thread = if projection["thread"].is_object() {
-        &projection["thread"]
-    } else {
-        &projection
-    };
-    layout.root_of(thread, what)
 }
 
 #[derive(Deserialize)]
@@ -206,13 +254,13 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
             async move {
                 check_length(&input.relative_path, false, PATH_MAX_LENGTH, "relativePath")?;
                 let layout = Layout::load(e.as_ref()).await;
-                let (projects, worktrees) = layout.known_workspaces();
+                let roots = layout.known_workspaces();
                 let managed = environment
                     .as_deref()
                     .map(crate::host::managed_worktree_dirs)
                     .unwrap_or_default();
                 blocking(move || {
-                    let known = KnownWorkspaces::new(&projects, &worktrees).with_managed(&managed);
+                    let known = roots.resolve(&managed);
                     workspace::write_file(&input, &|real| known.contains(real))
                         .map_err(|e| fail(e.into_write_error(&input.cwd, &input.relative_path)))
                 })
@@ -363,18 +411,10 @@ pub(super) fn register(table: &mut MethodTable, deps: &Deps) {
                 context.project_favicon_path = project["faviconPath"].as_str().map(str::to_owned);
             } else if let Some(thread_id) = resource_thread(&resource).filter(|_| !absolute_media) {
                 let layout = Layout::load(e.as_ref()).await;
-                context.workspace_root = match layout
-                    .thread_root(thread_id, FILES)
-                    .map_err(Failure::die)?
-                {
-                    Some(root) => Some(root),
-                    None => match &e {
-                        Some(engine) => archived_thread_root(engine, &layout, thread_id, FILES)
-                            .await
-                            .map_err(Failure::die)?,
-                        None => None,
-                    },
-                };
+                context.workspace_root = layout
+                    .thread_root(e.as_ref(), thread_id)
+                    .await
+                    .map_err(Failure::die)?;
                 if context.workspace_root.is_none() {
                     return Err(fail(assets::context_not_found(&resource)));
                 }

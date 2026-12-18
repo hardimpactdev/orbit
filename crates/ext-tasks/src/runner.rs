@@ -135,23 +135,18 @@ pub(crate) async fn check_set(field: &str, runner: &Runner) -> HostResult<()> {
     check_node(&*host, field, runner).await
 }
 
-/// What a start checks before it admits the task: the node exists and runs macOS (`422 validation.failed`) and is
-/// online (`503 node.unavailable`), and the Project names the `default_branch` the VM's checkout branches from
-/// (`422 validation.failed`).
+/// [`admit`]'s refusal for an offline runner node.
+pub(crate) const NODE_UNAVAILABLE: &str = "node.unavailable";
+
+/// What a start checks before it admits the task: the node exists and runs macOS (`422 validation.failed`), the
+/// Project names the `default_branch` the VM's checkout branches from (`422 validation.failed`), and, last, the node is
+/// online (`503 node.unavailable`).
 pub(crate) async fn admit(host: &dyn Host, runner: &Runner, project: i64) -> HostResult<()> {
     let node = host.node(&runner.node).await?.ok_or_else(|| {
         refusal(format!("runner.node: node {} does not exist", runner.node))
             .with_details(json!({"node": runner.node}))
     })?;
     require_macos("runner", &node)?;
-    if !node.online {
-        return Err(Refusal::new(
-            503,
-            "node.unavailable",
-            format!("Node {} is offline.", node.name),
-        )
-        .with_details(json!({"node": node.name})));
-    }
     let branch = host
         .project_by_id(project)
         .await?
@@ -162,6 +157,15 @@ pub(crate) async fn admit(host: &dyn Host, runner: &Runner, project: i64) -> Hos
             "project: a macOS runner checks out a branch from the Project's default_branch, and the Project has none",
         )
         .with_details(json!({"project": project})));
+    }
+    // Last: the only refusal here that a wait can fix.
+    if !node.online {
+        return Err(Refusal::new(
+            503,
+            NODE_UNAVAILABLE,
+            format!("Node {} is offline.", node.name),
+        )
+        .with_details(json!({"node": node.name})));
     }
     Ok(())
 }

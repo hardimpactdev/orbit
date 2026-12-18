@@ -77,15 +77,6 @@ pub async fn has_active_role(node: &str, role: &str) -> Result<bool> {
     )
 }
 
-/// The first node, by name, with an active `gateway` role.
-pub async fn gateway_node() -> Result<Option<String>> {
-    sql(
-        "SELECT node FROM node_roles WHERE role = 'gateway' AND status = 'active' ORDER BY node LIMIT 1",
-    )?
-    .scalar::<String>()
-    .await
-}
-
 /// Whether `consumer` holds a grant to `serving`.
 pub async fn has_grant(consumer: &str, serving: &str) -> Result<bool> {
     Ok(
