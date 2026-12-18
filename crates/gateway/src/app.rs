@@ -1087,6 +1087,8 @@ mod tests {
             "DROP TABLE ai_router_instance_credentials".to_owned(),
             "DROP TABLE ai_router_setups".to_owned(),
             "DROP TABLE task_checks".to_owned(),
+            "DROP TABLE task_conversation_child_exports".to_owned(),
+            "DROP TABLE task_conversation_exports".to_owned(),
             "DROP TABLE task_agent_conversations".to_owned(),
             "DROP TABLE task_agent_turns".to_owned(),
             "DROP TABLE task_role_models".to_owned(),

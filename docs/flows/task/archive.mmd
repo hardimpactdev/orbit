@@ -2,7 +2,7 @@ sequenceDiagram
   %% command: task:archive
   %% scope: an explicit request to archive one ended task. Orbit never archives a task by itself: completion, cancellation and a merged pull request leave its conversation history in place
   %% internal: Station's redacted conversation exports reach the Gateway on their own path; this chart shows only how an archived task refuses them
-  %% not built yet: the whole operation, its HTTP route, MCP tool and the database guard against late exports
+  %% not built yet: Station sending its redacted conversation exports to the Gateway; the database guard that refuses them once a task is archived is built
   autonumber
   %% lane C icon=terminal pill=caller tone=gray
   %% lane S icon=server pill=instance tone=amber

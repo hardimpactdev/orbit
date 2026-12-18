@@ -6,7 +6,7 @@ description: "Archive an ended task: permanently delete its temporary conversati
 
 Archive a task that has ended, once you no longer need its conversations for debugging. Archiving permanently deletes the temporary, redacted copy of every conversation the task's agents ran, and keeps everything else the task produced: its record, usage and costs, line diffs, receipts, findings, checks, pull request and retained revision.
 
-<Note>This endpoint is being built.</Note>
+<Note>Station does not send conversation exports to the Gateway yet. Until it does, a task has no temporary history, and archiving records `archived_at` only.</Note>
 
 <Warning>Archiving cannot be undone. The task's conversation history, including every message and tool call, is deleted for good. Live transcripts stay in Conn only as long as their task instance exists.</Warning>
 
