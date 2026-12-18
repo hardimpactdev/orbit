@@ -79,8 +79,15 @@ async fn relocate(
             }
             f.to_owned()
         }
-        None => match holders.as_slice() {
+        // A target that already holds the role (a continuing relocation) is no source.
+        None => match holders
+            .iter()
+            .filter(|(n, _)| *n != target.name)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
             [(only, _)] => only.clone(),
+            [] => holders[0].0.clone(),
             _ => {
                 return Err(ApiError::validation(
                     "from",
@@ -95,12 +102,7 @@ async fn relocate(
             "The source does not own this transfer: the role is already on this node.",
         ));
     }
-    if target.roles.iter().any(|r| r.role == role) {
-        return Err(ApiError::conflict(
-            "role.exists",
-            format!("node {node} already has role {role}"),
-        ));
-    }
+    let continuation = continues(playbook, &target, &source, &role).await?;
     if let Some(other) = assigned_role_conflict(&role, &target.roles) {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -118,7 +120,7 @@ async fn relocate(
         .iter()
         .find(|(n, _)| *n == source)
         .map(|(_, s)| s.as_str());
-    if status != Some("active") {
+    if !relocatable_from(status, continuation) {
         return Err(ApiError::validation(
             "role",
             format!(
@@ -141,11 +143,9 @@ async fn relocate(
             &current_target,
             "Role relocation requires two managed Linux Nodes.",
         )?;
-        if current_target.roles.iter().any(|r| r.role == role) {
-            return Err(ApiError::conflict(
-                "role.exists",
-                format!("node {node} already has role {role}"),
-            ));
+        let continuing = continues(playbook, &current_target, &source, &role).await?;
+        if continuing != continuation {
+            return Err(relocate::busy());
         }
         if let Some(other) = assigned_role_conflict(&role, &current_target.roles) {
             return Err(ApiError::new(
@@ -159,7 +159,7 @@ async fn relocate(
             .iter()
             .find(|r| r.role == role)
             .map(|r| r.status.as_str());
-        if source_status != Some("active") {
+        if !relocatable_from(source_status, continuing) {
             return Err(ApiError::validation(
                 "role",
                 format!(
@@ -177,6 +177,11 @@ async fn relocate(
             },
         )
         .await?;
+        if continuing {
+            let op = operations::record(&node, relocate::KIND, input).await?;
+            relocate::record_continued(&op).await?;
+            return Ok(op);
+        }
         db::set_role(&node, &role, "pending", chrono::Utc::now()).await?;
         Ok(operations::record(&node, relocate::KIND, input).await?)
     })
@@ -184,4 +189,32 @@ async fn relocate(
     let job = op.clone();
     operations::run_held(&state, op.clone(), claim, move |s| relocate::job(s, job));
     Ok(accepted(op))
+}
+
+/// Whether the request continues a relocation of `role` from `source` that failed after its cutover: `target` already
+/// holds the role `active` ([`relocate::continuing`]). A target holding the role otherwise refuses `409 role.exists`.
+async fn continues(
+    playbook: &'static dyn relocate::Playbook,
+    target: &db::Node,
+    source: &str,
+    role: &str,
+) -> ApiResult<bool> {
+    let Some(held) = target.roles.iter().find(|r| r.role == role) else {
+        return Ok(false);
+    };
+    if held.status == "active" && relocate::continuing(playbook, source, &target.name).await? {
+        return Ok(true);
+    }
+    Err(ApiError::conflict(
+        "role.exists",
+        format!("node {} already has role {role}", target.name),
+    ))
+}
+
+/// A relocation leaves an `active` source. A continuing one also leaves a source whose earlier retirement failed.
+fn relocatable_from(status: Option<&str>, continuing: bool) -> bool {
+    matches!(
+        (status, continuing),
+        (Some("active"), _) | (Some("failed"), true)
+    )
 }

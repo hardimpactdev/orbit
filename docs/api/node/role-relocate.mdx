@@ -2,7 +2,7 @@
 title: "node:role:relocate"
 sidebarTitle: "node:role:relocate"
 openapi: "/openapi.json POST /api/v1/nodes/{node}/roles/{role}/relocate"
-description: "Move a websocket or ingress role to another Node."
+description: "Move a websocket, ingress or app-dev role to another Node."
 ---
 
 Move a role to another Node. Orbit activates the destination before it retires the source.
@@ -18,6 +18,7 @@ The MCP tool is `node-role-relocate`. Set `force` to `true`. Give the source Nod
 | --- | --- |
 | `websocket` | The Reverb listener. Orbit loads the app registry on the destination and updates the attached Instances that use the source before withdrawing its listener. |
 | `ingress` | Active public proxy Routes. The destination uses its own Caddy ports and bind addresses. |
+| `app-dev` | Every development Instance on the source, one at a time. Production Instances stay, also when the source holds `app-prod`. |
 
 Hub (`gateway`) stays on its serving host. A request to relocate `gateway` returns `422 validation.failed`, even with `force: true`, the same refusal as any other role that cannot move. Orbit creates no Operation for it, and Hub keeps its address, grants, DNS, roles, and workloads.
 
@@ -26,6 +27,19 @@ Hub (`gateway`) stays on its serving host. A request to relocate `gateway` retur
 Use a destination that serves no public Route and runs no Instance targeted by a public Route. Each public Route on the source must proxy to an upstream the destination can reach. If the source keeps other Routes, it needs another active Caddy role.
 
 Start the Operation, then update your public DNS or load balancer to send HTTPS to the destination while both Nodes can serve. Orbit waits up to 10 minutes for each public hostname to answer from the destination before it transfers Route ownership and withdraws those Routes from the source. Orbit leaves your public DNS and load balancer settings under your control.
+
+## Move app-dev
+
+Orbit checks every development Instance on the source before it records the Operation. It refuses the move with no Operation when:
+
+- A copy of a default runs on a third Node. A default moves together with its copies, so they must all be on the source.
+- An Instance has a nested-fleet inner volume, seeds an enabled replica, is not active, or is busy with another Operation.
+- A task copy is awake: it is running a task's work. Wait until it sleeps.
+- The destination can't host the sleeping task copies. It must be a Linux Node opted in to task Instances, with enough free `task_slots` for all of them.
+
+The destination takes `app-dev` first, before any Instance moves. If that fails, Orbit removes the role from the destination and the source keeps serving. Then each Instance moves like an [`instance:transfer`](/api/instance/transfer): feature copies first, and each default after its copies. A sleeping Instance moves too and wakes on the destination. While the move runs, Orbit refuses new development Instances, task copies and incoming Instance transfers on either Node with `409 operation.target_busy`.
+
+If an Instance fails to move, the relocation stops there. An Instance that failed before it switched goes back to the source. One that failed after it switched stays on the destination. The Operation fails as `role.relocate_incomplete`, and its `result` names `moved_instance_ids`, `remaining_instance_ids`, `failed_instance_id` and `failed_error`. The destination keeps `app-dev` and every Instance that moved. Fix the cause, then send the same request again: Orbit continues the relocation, moves the remaining Instances and retires the source.
 
 ## Track the Operation
 
@@ -43,10 +57,16 @@ Pass an [`Idempotency-Key`](/concepts/operations#safe-retries) to replay the sam
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | The peer, origin, or access grant does not allow the request. |
 | `404` | `not_found` | The source or destination Node does not exist. |
-| `409` | `role.exists` | The destination already holds the role. |
-| `409` | `operation.target_busy` | Another Operation holds a Node or changes the Routes or attachments involved. |
+| `409` | `role.exists` | The destination already holds the role, and the request doesn't continue an `app-dev` relocation that failed after the destination took the role. |
+| `409` | `operation.target_busy` | Another Operation holds a Node or changes the Routes, attachments or Instances involved, or an `app-dev` task copy is awake. |
+| `409` | `instance.default_has_copies` | `app-dev`: a copy of a default on the source runs on a third Node. |
+| `409` | `instance.nested_fleet_transfer_unsupported` | `app-dev`: an Instance has a nested-fleet inner volume. |
+| `409` | `instance.transfer_replica_active` | `app-dev`: an Instance seeds an enabled replica. |
+| `409` | `instance.no_eligible_task_node` | `app-dev`: the destination isn't opted in to host the source's sleeping task copies. |
+| `409` | `instance.lifecycle_conflict`, `env.configuration_missing`, `websocket.runtime_unavailable` | `app-dev`: an Instance isn't active, has no stored environment configuration, or uses a WebSocket app with no active listener. |
 | `409` | `operation.idempotency_conflict` | The idempotency key belongs to a different request. |
 | `409` | `node.has_routes` | The source has other Routes that need an active Caddy role. |
 | `422` | `node.role_conflict` | The destination already has a conflicting role or runs the serving Gateway and is taking ingress. |
 | `422` | `operation.kind_unavailable` | One of the Nodes does not run a managed Linux agent. |
 | `422` | `validation.failed` | The role cannot be relocated (such as `gateway` or `vpn`, even with `force: true`), a request field is invalid, or the ingress source or destination failed validation. See `error.details`. |
+| `429` | `instance.task_capacity_reached` | `app-dev`: the destination's `task_slots` can't hold the source's sleeping task copies. |

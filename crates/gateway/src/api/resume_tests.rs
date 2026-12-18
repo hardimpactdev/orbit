@@ -62,6 +62,11 @@ fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError>
         action::INSTANCE_CONNECTION_ENVIRONMENT => {
             json!({"environment": {"status": "changed"}, "access": {"changed": true}})
         }
+        action::INSTANCE_TRANSFER_EXPORT => json!({"sha256": "a".repeat(64), "bytes": 4096}),
+        action::INSTANCE_TRANSFER_IMPORT => json!({
+            "container": format!("instance-{}", params["instance_id"]),
+            "address": format!("10.253.1.{}", params["instance_id"]),
+        }),
         action::DATABASE_TEST_CLEAN => json!({"cleaned": params["databases"]}),
         action::NODE_CONVERGE => {
             let roles: Map<String, Value> = params["roles"]
@@ -3209,6 +3214,92 @@ fn relocate_resumes_cleanly_after_prepare_cutover_and_rollback_interrupts() {
                         assert!(wdb::node_record("src").await.unwrap().is_none(), "{label}");
                     }
                 }
+            },
+        );
+    }
+}
+
+/// A Gateway restart while an `app-dev` relocation prepares the target, moves its first or second Instance (before and
+/// after that Instance's own cutover), and retires the source: the restarted Gateway goes on with the Instance it was
+/// moving under the same order ids, moves every Instance once and in order, and ends with all of them and the role on
+/// the target.
+#[test]
+fn relocate_resumes_cleanly_while_app_dev_instances_move() {
+    let cases = [
+        // Before the target's cutover.
+        (action::ROLE_ADD, 1),
+        // The first Instance before its cutover, then after it (its old container's cleanup).
+        (action::INSTANCE_TRANSFER_IMPORT, 1),
+        (action::INSTANCE_DESTROY, 1),
+        // The second Instance before and after its cutover.
+        (action::INSTANCE_WAKE, 2),
+        (action::INSTANCE_DESTROY, 2),
+        // The source's retirement.
+        (action::ROLE_REMOVE, 1),
+    ];
+    for held in cases {
+        let label = format!("{} #{}", held.0, held.1);
+        restart(
+            After::Resumed,
+            Some(held),
+            async |agent, _| {
+                let now = Utc::now();
+                for (node, host) in [("src", "10.0.0.10"), ("dst", "10.0.0.11")] {
+                    db::insert_node(node, host, &[], now).await.unwrap();
+                    db::record_seal_key(node, &agent.seal_key(node))
+                        .await
+                        .unwrap();
+                    crate::presence::test_seen(node, "0.1.0", now)
+                        .await
+                        .unwrap();
+                }
+                db::set_role("src", "app-dev", "active", now).await.unwrap();
+                for slug in ["shop", "blog"] {
+                    orbit_gateway_test_support::instance_on(
+                        "src",
+                        slug,
+                        "laravel-app",
+                        idb::status::ACTIVE,
+                    )
+                    .await;
+                }
+                (
+                    Method::POST,
+                    "/api/v1/nodes/dst/roles/app-dev/relocate".into(),
+                    Some(json!({"force": true})),
+                )
+            },
+            async |_| {
+                for node in ["src", "dst"] {
+                    crate::presence::test_seen(node, "0.1.0", Utc::now())
+                        .await
+                        .unwrap();
+                }
+            },
+            async |done, runs| {
+                assert_eq!(done["result"]["to"], "dst", "{label}: {done}");
+                for id in [1, 2] {
+                    assert_eq!(idb::get(id).await.unwrap().unwrap().node, "dst", "{label}");
+                }
+                assert_eq!(
+                    db::get_role("dst", "app-dev")
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .status,
+                    "active",
+                    "{label}"
+                );
+                assert!(
+                    db::get_role("src", "app-dev").await.unwrap().is_none(),
+                    "{label}"
+                );
+                let exports: Vec<&str> = runs
+                    .iter()
+                    .filter(|r| r.kind == action::INSTANCE_TRANSFER_EXPORT)
+                    .map(|r| r.order.rsplit('.').next().unwrap())
+                    .collect();
+                assert_eq!(exports, ["i1-export", "i2-export"], "{label}");
             },
         );
     }
