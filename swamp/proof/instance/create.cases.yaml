@@ -713,10 +713,10 @@ cases:
     batch: service-fleet
     exclusive: true
     pending: "not run: instance:promote needs a staged nested default, so this needs the same host-level app-dev node as nested-default-staged-promoted-two-copies-retry-and-teardown (not a fan-out clone, whose inner app-dev has 1,000,000 ids in all): 2,000,000-id host ranges and shifted mounts, settings.nested_fleet and settings.nested_memory_cap_gib=10 applied by node:converge, settings.nested_fleet_source naming the orbit-instances-nested/orbit-base matched pair made by the canonical fan-out tooling, GitHub read access to hardimpactdev/orbit for the Project. No implementer provider: AI Router's upstream is a stub that refuses model requests, which holds the task running. The pre-bind restart replay of the restricted create is not reachable through the public API and is proved only by the Gateway regression."
-    covers: [restricted-copy, promotion, record-reuse, retry, conflict, teardown, rollback]
+    covers: [restricted-copy, gated-seed, promotion, record-reuse, retry, conflict, teardown, rollback]
     timeout: 28800
     summary: >-
-      A task started on the plain default gets a restricted copy; a staged nested default is promoted; the copy keeps its
+      A restricted task copy starts at the plain default's seed commit with a merge check enabled. After promotion of a staged nested default, the copy keeps its
       ID, name, node, branch, root and source (the replaced default, now default-<id>), no instance.create starts for it,
       an unrestricted request under its reserved name is refused 409 instance.placement_conflict with no Operation, and
       cancelling the task destroys the copy before the plain default is promoted back.
@@ -767,6 +767,21 @@ cases:
                 status: 202
                 operation: [{path: status, equals: succeeded}]
           - api:
+              method: PUT
+              path: "instances/${plain}/auto-deploy/policy"
+              body: {merge_check: "Proof merge check"}
+              expect: {status: 200}
+          - api:
+              method: POST
+              path: "instances/${plain}/auto-deploy/enable"
+              save: {data.seed.commit: gated_seed}
+              expect:
+                status: 200
+                json:
+                  - {path: data.auto_deploy.enabled, equals: true}
+                  - {path: data.auto_deploy.merge_check, equals: "Proof merge check"}
+                  - {path: data.seed.commit, not_null: true}
+          - api:
               method: POST
               path: "tasks/${early.id}/start"
               operation_seconds: 5400
@@ -797,6 +812,11 @@ cases:
                   - {path: data.node, equals: app-dev}
                   - {path: data.source_instance_id, equals: "${plain}"}
                   - {path: data.status, equals: active}
+                  - {path: data.starting_commit, equals: "${gated_seed}"}
+          - api:
+              method: POST
+              path: "instances/${plain}/auto-deploy/disable"
+              expect: {status: 200}
           # The newest instance.create on the fleet is the copy's; nothing below may start another.
           - api:
               method: GET

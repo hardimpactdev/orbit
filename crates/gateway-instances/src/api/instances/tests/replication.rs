@@ -1098,6 +1098,19 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
     let (default_id, cluster) = fixture(&s).await;
     let project = idb::get(default_id).await.unwrap().unwrap().project_id;
 
+    // Replicate a gated seed, then inspect the order sent to the selected task node.
+    let commit = "ab12".repeat(10);
+    let snapshot = format!("seed-{commit}");
+    idb::set_seed(default_id, &snapshot, &commit, Utc::now())
+        .await
+        .unwrap();
+    idb::set_merge_check(default_id, Some("Required checks"), Utc::now())
+        .await
+        .unwrap();
+    idb::set_auto_deploy(default_id, true, 0, Utc::now())
+        .await
+        .unwrap();
+
     // Add a third Linux app-dev node `sabre` in the same cluster plus a non-Linux node with leftover settings.
     for (node, host) in [("sabre", "10.44.0.9"), ("nonlinux", "10.44.0.10")] {
         db::insert_node(node, host, &["app-dev".into()], Utc::now())
@@ -1190,6 +1203,8 @@ async fn linux_task_placement_spreads_to_ready_replica_ignores_ineligible_replic
         order.params["source"]["replica"]["generation"],
         remote_rep["id"]
     );
+    assert_eq!(order.params["source"]["snapshot"], snapshot);
+    assert_eq!(order.params.get("base_branch"), Some(&Value::Null));
     assert!(order.params["agent_home_files"].is_array());
 
     // 3. Stale/disabled replica check: disable `remote` and make `dev` full (2/2) -> 429 (never selects `sabre`, `broken`, `nonlinux`).
