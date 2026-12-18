@@ -1232,6 +1232,150 @@ cases:
                 - {path: rows.1.effort, equals: low}
                 - {path: rows.1.state, equals: accepted}
 
+  - id: a-refused-first-send-on-an-idle-launch-is-corrected-back-to-the-launch-choice
+    batch: web-task-model-set
+    exclusive: true
+    timeout: 5400
+    covers:
+      - "an idle task whose first send is refused (an unavailable model) and corrected to another refused choice (an unavailable effort) keeps one turn row for its one request: each retry resolves the refused row again to the current choice"
+      - "switching back to the built-in launch choice (claudeAgent, claude-opus-5-5, effort medium) resends the same request with that choice: the row is accepted on it and the scripted provider receives exactly one call, with that model and effort"
+      - "no refused choice reaches the provider and no duplicate provider call is made"
+    summary: >-
+      Set an unavailable model before the first send, see it refused, correct it to an unavailable effort, see that
+      refused, switch back to the built-in choice and see the same request reach the provider once with it.
+    setup:
+      - use: candidate-station
+      - use: scripted-web-task
+      - api:
+          method: PUT
+          path: "tasks/${web.id}/models/implementer"
+          body: {provider_instance_id: proof-absent-instance, model: proof-unavailable-model, expected_revision: 0}
+          expect: {status: 200, json: [{path: data.revision, equals: 1}]}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.status, equals: running}
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: turn_failed}
+                  - {path: data.attention.message, matches: "^model_refused [^\\s][^\\x00-\\x1f\\x7f]*$"}
+        expect:
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains: ['{"calls": []}']
+          - sqlite_facts:
+              query: >-
+                SELECT t.provider, t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 1}
+                - {path: rows.0.provider, equals: proof-absent-instance}
+                - {path: rows.0.model, equals: proof-unavailable-model}
+                - {path: rows.0.state, equals: refused}
+      # Corrected to an effort the Station does not advertise: the same request is refused again, still one row.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-sonnet-5-5, effort: proof-absent-effort, expected_revision: 1}
+              expect: {status: 200, json: [{path: data.revision, equals: 2}]}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 600
+              expect:
+                status: 200
+                json:
+                  - {path: data.needs_attention, equals: true}
+                  - {path: data.attention.reason, equals: turn_failed}
+                  - {path: data.attention.message, matches: "^effort_refused [^\\s][^\\x00-\\x1f\\x7f]*$"}
+        expect:
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains: ['{"calls": []}']
+          - sqlite_facts:
+              query: >-
+                SELECT t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 1}
+                - {path: rows.0.model, equals: claude-sonnet-5-5}
+                - {path: rows.0.effort, equals: proof-absent-effort}
+                - {path: rows.0.state, equals: refused}
+      # Back to the built-in launch choice: the same request goes out with it, is accepted, and reaches the provider once.
+      - act:
+          - api:
+              method: PUT
+              path: "tasks/${web.id}/models/implementer"
+              body: {provider_instance_id: claudeAgent, model: claude-opus-5-5, effort: medium, expected_revision: 2}
+              expect: {status: 200, json: [{path: data.revision, equals: 3}]}
+          - api:
+              method: POST
+              path: "tasks/${web.id}/start"
+              expect:
+                status: 202
+                operation:
+                  - {path: status, equals: succeeded}
+          - api:
+              method: GET
+              path: "tasks/${web.id}"
+              until_seconds: 900
+              expect:
+                status: 200
+                json:
+                  - {path: data.interactive.phase, equals: idle}
+                  - {path: data.interactive.turns, equals: 1}
+                  - {path: data.needs_attention, equals: false}
+                  - {path: data.attention, is_null: true}
+        expect:
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/models'
+              contains:
+                - '{"calls": [{"effort": "medium", "model": "claude-opus-5-5", "rule": "edit"}]}'
+          - node_sh:
+              on: gateway
+              cmd: curl -sf --noproxy '*' 'http://127.0.0.1:${model.port}/__stub/requests'
+              contains: ['"hits": {"edit": 1, "review": 0}']
+          - sqlite_facts:
+              query: >-
+                SELECT t.provider, t.model, t.effort, t.state FROM task_agent_turns t
+                JOIN task_agents a ON a.id = t.agent_id WHERE a.task_id = ${web.id} ORDER BY t.id
+              expect:
+                - {path: count, equals: 1}
+                - {path: rows.0.provider, equals: claudeAgent}
+                - {path: rows.0.model, equals: claude-opus-5-5}
+                - {path: rows.0.effort, equals: medium}
+                - {path: rows.0.state, equals: accepted}
+          - sqlite_facts:
+              query: "SELECT provider, model, effort, configure_unsettled FROM task_agents WHERE task_id = ${web.id}"
+              expect:
+                - {path: count, equals: 1}
+                - {path: rows.0.model, equals: claude-opus-5-5}
+                - {path: rows.0.effort, equals: medium}
+                - {path: rows.0.configure_unsettled, equals: 0}
+
   - id: custom-codex-driver-instance-effort-reaches-the-provider
     batch: web-task-model-set
     exclusive: true
