@@ -87,8 +87,8 @@ pub struct EngineConfig {
     /// does (`checkpoint.rs`). Off by default; the server turns it on.
     pub checkpoints: bool,
     /// Lets a new thread start bound to an existing folder (`existing_folder` launches and
-    /// batch children of a bound thread, Phase 2G-3). Off by default, and the server leaves
-    /// it off until activation (2G-8). Saved bindings resolve either way.
+    /// batch children of a bound thread, Phase 2G-3). On by default since activation (2G-8);
+    /// set it to `false` to refuse new bindings. Saved bindings resolve either way.
     pub folder_launch: bool,
     /// Laid over every turn's runtime policy, as T3's `RuntimePolicy.layerWithOverride`. The
     /// server sets none; the T3 fixture replay sets the fixture's policy.
@@ -183,7 +183,7 @@ impl EngineConfig {
             title_generator: None,
             turn_observer: None,
             checkpoints: false,
-            folder_launch: false,
+            folder_launch: true,
             runtime_policy_override: None,
             command_output_tap: None,
             clock: Arc::new(crate::SystemClock),
