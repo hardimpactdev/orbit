@@ -1071,6 +1071,9 @@ mod tests {
             )"
             .to_owned(),
             "CREATE INDEX capacity_reservations_node ON capacity_reservations (node)".to_owned(),
+            "DROP TRIGGER conn_environments_delete_thread_filings".to_owned(),
+            "DROP TRIGGER conn_environments_reid_thread_filings".to_owned(),
+            "DROP TABLE project_thread_filings".to_owned(),
             "DELETE FROM migrations".to_owned(),
             "DROP TABLE ai_router_guarded_instances".to_owned(),
             "DROP TABLE ai_router_instance_credentials".to_owned(),

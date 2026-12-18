@@ -608,7 +608,11 @@ pub fn scope(method: &Method, route: &str, params: &[(String, String)]) -> Scope
         }
         "conn/environments" if *method == Method::POST => Scope::Peer,
         "conn/environments/{environment}" if *method == Method::DELETE => Scope::Peer,
-        "conn/environments/{environment}/session" => param("environment")
+        // Thread filings act on one environment: admission needs its serving node, and the handler also checks the
+        // destination Project of a filing ([`thread_filing_access`]).
+        "conn/environments/{environment}/session"
+        | "conn/environments/{environment}/thread-filings"
+        | "conn/environments/{environment}/thread-filings/{thread}" => param("environment")
             .cloned()
             .map_or(Scope::Gateway, Scope::Conn),
         // Profiles sync one user's devices. Listing and creating them is fleet administration; a device reads its own
@@ -631,6 +635,58 @@ pub async fn allows(consumer: &str, serving: &str) -> db::Result<bool> {
         return Ok(true);
     }
     adb::has_grant(consumer, serving).await
+}
+
+/// Whether `consumer` may read or change the thread filings of Conn environment `environment`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum EnvironmentAccess {
+    /// No Instance or host Node registers `environment`: refused whoever asks.
+    Missing,
+    /// The environment exists; `consumer` lacks the direct grant to its serving node.
+    Refused { serving: String },
+    /// `consumer` is the serving node or holds a direct grant to it.
+    Allowed { serving: String },
+}
+
+/// The access a thread filing request has to its environment. The environment is resolved in both registries (an
+/// Instance's Conn Server and a host Node's), and the same direct access edge as a held session decides: Gateway
+/// authority alone does not reach another node's threads.
+pub async fn thread_filing_access(
+    consumer: &str,
+    environment: &str,
+) -> db::Result<EnvironmentAccess> {
+    let Some(serving) = db::conn::serving_node(environment).await? else {
+        return Ok(EnvironmentAccess::Missing);
+    };
+    Ok(if allows(consumer, &serving).await? {
+        EnvironmentAccess::Allowed { serving }
+    } else {
+        EnvironmentAccess::Refused { serving }
+    })
+}
+
+/// Whether `consumer` reaches Project `project_id`, the destination of a filing: Gateway authority, the project's own
+/// node, or a node hosting one of its Instances (being that node, or a direct grant to it). A Project with neither needs
+/// Gateway authority.
+pub async fn allows_project(state: &AppState, consumer: &str, project_id: i64) -> db::Result<bool> {
+    if has_gateway_authority(state, consumer).await? {
+        return Ok(true);
+    }
+    let allowed = db::sql(
+        "SELECT EXISTS (
+            SELECT 1 FROM (
+                SELECT node FROM instances WHERE project_id = ?1
+                UNION SELECT node FROM projects WHERE id = ?1 AND node IS NOT NULL
+            ) n
+            WHERE n.node = ?2
+               OR EXISTS (SELECT 1 FROM node_access a WHERE a.consumer = ?2 AND a.serving = n.node)
+        )",
+    )?
+    .bind(project_id)
+    .bind(consumer)
+    .scalar::<bool>()
+    .await?;
+    Ok(allowed.unwrap_or(false))
 }
 
 /// Why a caller may not go on: the node it acts as, and the serving node it lacks a grant to (none when the scope has no
