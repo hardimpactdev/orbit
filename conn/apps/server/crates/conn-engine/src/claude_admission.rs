@@ -17,12 +17,14 @@
 //!   effort, a custom or prompt effort (`ultrathink`, the legacy `ultracode`), an unlisted
 //!   model and a model without a populated `effort` select are left to the provider.
 //!
-//! A refusal starts with the same sentence MCP's Claude refusals start with (`conn-mcp`'s
-//! `claude_effort_refusal` and `update_required_refusal`), names the instance, the model, and
-//! the refused value with the allowed choices or the required version, never the prompt, and
-//! stays one line within the hook's public 512-byte bound.
+//! A refusal names the instance, the model, and the refused value with the allowed choices or
+//! the required version, never the prompt, and stays one line within the hook's public 512-byte
+//! bound. Its kind ([`SelectionRefusalKind`]) goes out in the error's cause: `/mcp` adds its
+//! tool hints to this text instead of checking the selection again (Phase 2E-23).
 
 use serde_json::Value;
+
+use crate::commands::{SelectionRefusal, SelectionRefusalKind};
 
 /// Claude's effort option, as its model descriptors name it.
 const EFFORT: &str = "effort";
@@ -44,12 +46,13 @@ pub(crate) fn check(
     instance: &str,
     model: &str,
     selection: &Value,
-) -> Result<(), String> {
+) -> Result<(), SelectionRefusal> {
+    let refused = |kind, message: String| SelectionRefusal { kind, message };
     if let Some(refusal) = update_required(entry, instance, model) {
-        return Err(refusal);
+        return Err(refused(SelectionRefusalKind::Model, refusal));
     }
     match unsupported_effort(entry, instance, model, selection) {
-        Some(refusal) => Err(refusal),
+        Some(refusal) => Err(refused(SelectionRefusalKind::Effort, refusal)),
         None => Ok(()),
     }
 }

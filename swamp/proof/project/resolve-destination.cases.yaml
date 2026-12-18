@@ -1,0 +1,238 @@
+# Swamp proof cases for `project:destination:resolve`.
+# GET /api/v1/project-destinations/resolve?environment_id=ENV&path=PATH reads the one active Orbit Instance whose Conn
+# environment has the exact ID and answers its Project and effective root for a path at or under /srv/workspace, for a
+# caller who may read that Instance now. Every miss, unsafe path, unknown environment and missing grant answers the
+# same 404. A read: no Operation, no wake, no record created.
+command: project:destination:resolve
+chart: project/resolve-destination
+target: app-dev
+sources: [gateway, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: refusals-without-an-instance
+    batch: fresh-fleet
+    covers: [refused, not-found, validation]
+    summary: >-
+      An unknown environment answers 404 not_found for the checkout path; a missing, repeated or empty environment_id
+      or path answers 422 validation.failed. Nothing starts.
+    act:
+      - api:
+          method: GET
+          path: project-destinations/resolve
+          query: {environment_id: env-unknown-destination-proof, path: /srv/workspace}
+          expect: {status: 404, code: not_found, request: none}
+      - api:
+          method: GET
+          path: project-destinations/resolve
+          query: {path: /srv/workspace}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: project-destinations/resolve
+          query: {environment_id: env-unknown-destination-proof}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: project-destinations/resolve
+          query: {environment_id: "", path: /srv/workspace}
+          expect: {status: 422, code: validation.failed, request: none}
+      - api:
+          method: GET
+          path: "project-destinations/resolve?environment_id=a&environment_id=b&path=/srv/workspace"
+          expect: {status: 422, code: validation.failed, request: none}
+    expect:
+      - unchanged: {since: act, what: [operations]}
+
+  - id: resolve-two-environments-misses-and-access
+    batch: no-grant
+    exclusive: true
+    timeout: 1800
+    covers: [main, read, no-operation, two-environments, not-found, unsafe-target, current-grant, refused, activity]
+    summary: >-
+      Two Projects each get an Instance on app-dev with its own Conn environment. The same /srv/workspace paths resolve
+      on each environment to that environment's own Project, Instance and effective root; a path outside the checkout,
+      a traversal, a relative path and an unknown environment answer the same 404 and create no Project. app-prod with
+      no node access is refused 403 before the parameters matter; with only an unrelated grant it gets the same 404,
+      with a grant to app-dev the answer, and after the grant is removed the 404 again. Activity keeps the literal
+      path and never the environment or the queried path.
+    setup:
+      - project_fixture: {as: alpha, type: laravel-app, root: public}
+      - project_fixture: {as: beta, type: laravel-app, root: web}
+      - instance_fixture: {as: ia, project: "${alpha.slug}", node: app-dev, name: default}
+      - instance_fixture: {as: ib, project: "${beta.slug}", node: app-dev, name: default}
+      - api:
+          method: GET
+          path: "instances/${ia.id}"
+          save: {data.conn.environment_id: env_a}
+          expect:
+            status: 200
+            json:
+              - {path: data.conn.environment_id, type: string, min_len: 1}
+      - api:
+          method: GET
+          path: "instances/${ib.id}"
+          save: {data.conn.environment_id: env_b}
+          expect:
+            status: 200
+            json:
+              - {path: data.conn.environment_id, type: string, min_len: 1}
+              - {path: data.conn.environment_id, not_equals: "${env_a}"}
+    stages:
+      - act:
+          # The checkout and paths under it, the same path on each environment.
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_a}", path: /srv/workspace}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, has_keys: [project_id, project_slug, instance_id, effective_root]}
+                  - {path: data.project_id, equals: "${alpha.id}"}
+                  - {path: data.project_slug, equals: "${alpha.slug}"}
+                  - {path: data.instance_id, equals: "${ia.id}"}
+                  - {path: data.effective_root, equals: public}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_a}", path: /srv/workspace/public/index.php}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.project_slug, equals: "${alpha.slug}"}
+                  - {path: data.instance_id, equals: "${ia.id}"}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_a}", path: /srv/workspace/app/Models}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.project_id, equals: "${alpha.id}"}
+                  - {path: data.project_slug, equals: "${alpha.slug}"}
+                  - {path: data.instance_id, equals: "${ia.id}"}
+                  - {path: data.effective_root, equals: public}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_b}", path: /srv/workspace/app/Models}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.project_id, equals: "${beta.id}"}
+                  - {path: data.project_slug, equals: "${beta.slug}"}
+                  - {path: data.instance_id, equals: "${ib.id}"}
+                  - {path: data.effective_root, equals: web}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_b}", path: "//srv//workspace/"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.instance_id, equals: "${ib.id}"}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          # Every miss answers the same 404 and starts nothing.
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_a}", path: /srv/workspace-other/app}
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_a}", path: /home/agent}
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_a}", path: /srv/workspace/../../etc/passwd}
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_b}", path: /srv/workspace/./app}
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_b}", path: srv/workspace/app}
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: env-unknown-destination-proof, path: /srv/workspace/app/Models}
+              expect: {status: 404, code: not_found, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+          # No Project was created after the fixtures.
+          - sqlite_facts:
+              query: "SELECT id FROM projects WHERE id > ${beta.id}"
+              expect: [{path: count, equals: 0}]
+      - act:
+          # app-prod without node access is refused before the parameters matter. With only an unrelated grant (to
+          # itself) admission passes and the Instance's own node decides: no grant to app-dev answers the same 404 as
+          # no match, the grant answers the Project, and its removal ends the answer at the very next read.
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_a}", path: /srv/workspace}
+              as: app-prod
+              expect: {status: 403, code: node_access.required, request: none}
+          - api: {method: PUT, path: nodes/app-prod/access/app-prod, expect: {status: 200, request: none}}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_a}", path: /srv/workspace}
+              as: app-prod
+              expect: {status: 404, code: not_found, request: none}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: env-unknown-destination-proof, path: /srv/workspace}
+              as: app-prod
+              expect: {status: 404, code: not_found, request: none}
+          - api: {method: PUT, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_a}", path: /srv/workspace}
+              as: app-prod
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.project_slug, equals: "${alpha.slug}"}
+                  - {path: data.instance_id, equals: "${ia.id}"}
+          - api: {method: DELETE, path: nodes/app-dev/access/app-prod, expect: {status: 200, request: none}}
+          - api:
+              method: GET
+              path: project-destinations/resolve
+              query: {environment_id: "${env_a}", path: /srv/workspace}
+              as: app-prod
+              expect: {status: 404, code: not_found, request: none}
+          - api: {method: DELETE, path: nodes/app-prod/access/app-prod, expect: {status: 200, request: none}}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+      - act:
+          - api:
+              method: GET
+              path: activities
+              query: {include_reads: "true", command: "project:destination:resolve"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array, min_len: 1}
+                  - {path: data.0.properties.path, equals: /api/v1/project-destinations/resolve}
+                  - {path: data.0.properties.environment_id, absent: true}
+        expect: []

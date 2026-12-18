@@ -524,6 +524,44 @@ refusal test passes on base. On base the bound-parent `delegate_task` was also r
 because the test project has no repository identity, with a different message. Installed
 multi-machine checks stay in 2Z and 2G-8.
 
+## MCP leaves selection checks to the engine (Phase 2E-23, 2026-12-18)
+
+The `/mcp` tools no longer check a model selection against the provider listing where the
+engine's admission hook (2E-4, 2E-21, 2E-22) checks the same thing. Removed from
+`conn-mcp/src/tools/`: the Codex effort check, the Claude launch model and effort check, the
+newer-Claude-Code check, the idle `conn_thread_configure` effort checks and the first queued
+send's Codex and Claude rechecks. `conn_thread_launch`, `delegate_task_launch`,
+`conn_thread_send` and `conn_thread_configure` now meet the hook once, through the engine.
+
+The engine names its refusal in the error's `cause`: `{"_tag": "ProviderSelectionRefusedError",
+"refusal": "model" | "effort" | "option"}`, on both the dispatch and the launch error. A
+launch's first message that the hook refuses keeps the kind too. The tools word that refusal
+for their path, as before. A launch and a first queued send are an `invalid_request` with the
+typed `task_refusal` and their retry text. An idle configure's refused effort is an
+`invalid_request` that says the saved selection stays, with no `task_refusal`. Every other
+refusal keeps the dispatch's `orchestration_error`. The refusal text is the engine's, with
+MCP's hints added. One sentence changed: a first send's stale Claude effort now reads "does
+not support effort" instead of "no longer offers effort".
+
+Kept, because the hook does not make the same check: a task selection's `exact` check and its
+neutral `effort` (`resolve_task_selection`), a launch's Claude effort without a rank (custom,
+`ultrathink`, the legacy `ultracode` without the toggle), and `delegate_task` and
+`create_threads` target resolution (`resolve_target`): driver and instance choice, health,
+refresh and retry, inheritance, and option checks for every driver. Remote routing
+(`remote_tasks.rs`, `projects.rs`) and provider refresh and discovery (`methods/provider.rs`,
+`methods/server.rs`) are unchanged.
+
+Behavior in a running server is unchanged: its engine already read the same provider
+snapshot. The `conn-mcp` fixtures used to give the engine no listing, so their controls
+expected a delegated child, a thread with work, a non-queued first send and an ordinary
+caller's unlisted Antigravity model to pass. The fixture host now gives the engine the
+listing `/mcp` reads, and those controls expect the engine's refusal with the dispatch's
+shape.
+
+Proof (synthetic, no model): `conn-mcp` (315 tests) and `conn-engine` (755 tests), with
+`engine_tests::codex_selection::codex_selection_refusal_names_its_cause` and the refusal kind
+tests in `claude_selection` and `acp_selection`.
+
 ## One provider admission check in the engine (Phase 2E-4, 2026-12-17)
 
 Station checks a command's model selection once, in `conn-engine`'s dispatch, before the
@@ -608,6 +646,46 @@ with MCP's refusal text and with the Codex refusal's public error fields. With t
 registration line removed, 9 of the 10 fail. The controls test passes both ways. The
 `conn-mcp` `idle_configure` (12) and `thread_send` (15) tests pass unchanged. Installed checks
 stay in 2Z and 2Z-2.
+
+## Grok and Antigravity in the provider admission check (Phase 2E-22, 2026-12-18)
+
+The engine's admission hook from 2E-4 now checks Grok CLI (`grok agent stdio`) and
+Antigravity selections too. The rule lives in `commands/acp_admission.rs`. `check_selection`
+picks it with one match arm by the listing entry's `driver` (`grok` or `antigravity`). The
+entry is found by the selection's `instanceId`, never by the model name. So the six paths of
+2E-4 are covered: thread create with its first message, a worktree launch before its worktree,
+`provider.switch`, `thread.model-selection.set` with or without a session, an idle thread's
+first run, and a message with a selection. Fork and restart are not checked: they carry a
+selection that was already accepted.
+
+An explicit model must be listed under its exact slug on the chosen instance. A tiered ID
+such as `gemini-3-pro-high` is checked as given and never mapped to another tier. A name in a
+listed model's `aliases` resolves to that model, as MCP's `advertised_model` reads it.
+Antigravity's `antigravity-default` keeps the session's own model, so it always passes. Its
+options are judged against the model that carries the alias, when one does. Each explicit
+option must be one that the model advertises. A select value must be one of its choices, and
+a boolean option must be a boolean. Nothing is normalized beyond 2E-4's object-form step,
+defaulted or substituted. The refusal has 2E-4's shape: one line of at most 512 bytes that
+names the instance, the model, the refused value and the allowed choices (models or option
+values), never the prompt. It is not recorded, and it leaves no thread, worktree, session,
+message or run.
+
+Behavior stays as before when the instance advertises no list: no `models`, an empty list, an
+entry whose status is not `ready` (Grok's fallback list from settings while its probe is
+pending or failed), a model with no option descriptors, or a select with no choices. An omitted
+model, an omitted option and a blank or `null` value pass. An accepted receipt replays after
+the listing changes. The `folder_launch` switch stays off. Claude (2E-21) and MCP's per-path
+checks (2E-23) are untouched.
+
+Proof (synthetic, no model): `engine_tests::acp_selection` (11 tests), for both drivers. They
+cover the six paths, a model on one CLI version's list and not on another's, an unlisted tier,
+invalid and unknown options, object-form options, absent and empty lists, a list that changes
+after the selection, omitted and blank choices, lookup by instance and driver (an instance with
+ID `antigravity` on the Grok driver, a Grok model name on a Codex instance), replay of accepted
+receipts (a worktree launch included), the refusal bound, and no provider work or leftover
+records on refusal. One test runs `antigravity-default` and an alias through every path; it
+fails on slug-only matching. With the match arm replaced by `Ok(())`, 9 of the first 10 fail.
+The absent-list control passes both ways. Installed checks stay in 2Z and 2Z-2.
 
 ## Launch in an existing folder (Phase 2G-3, 2026-12-17)
 

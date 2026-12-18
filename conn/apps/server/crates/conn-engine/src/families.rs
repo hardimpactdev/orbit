@@ -1071,7 +1071,11 @@ fn wake(
             }
         }
         Err(CommandError::Store(e)) => return Err(e),
-        Err(CommandError::Rejected(e) | CommandError::ThreadArchived(e)) => {
+        Err(
+            CommandError::Rejected(e)
+            | CommandError::ThreadArchived(e)
+            | CommandError::SelectionRefused(commands::SelectionRefusal { message: e, .. }),
+        ) => {
             eprintln!("conn-engine: could not wake {thread_id}: {e}")
         }
     }
@@ -1295,7 +1299,11 @@ fn wake_for_question(
     ) {
         Ok(effects) => Ok(effects),
         Err(CommandError::Store(e)) => Err(e),
-        Err(CommandError::Rejected(e) | CommandError::ThreadArchived(e)) => {
+        Err(
+            CommandError::Rejected(e)
+            | CommandError::ThreadArchived(e)
+            | CommandError::SelectionRefused(commands::SelectionRefusal { message: e, .. }),
+        ) => {
             eprintln!("conn-engine: could not wake {parent_id} for a question: {e}");
             Ok(vec![])
         }
@@ -1496,7 +1504,11 @@ fn wake_for_remote_request(
     ) {
         Ok(effects) => Ok(effects),
         Err(CommandError::Store(e)) => Err(e),
-        Err(CommandError::Rejected(e) | CommandError::ThreadArchived(e)) => {
+        Err(
+            CommandError::Rejected(e)
+            | CommandError::ThreadArchived(e)
+            | CommandError::SelectionRefused(commands::SelectionRefusal { message: e, .. }),
+        ) => {
             eprintln!("conn-engine: could not wake {parent_id} for a remote request: {e}");
             Ok(vec![])
         }
@@ -1558,7 +1570,11 @@ pub(crate) fn cancel_wake_run(
     ) {
         Ok(effects) => Ok(effects),
         Err(CommandError::Store(e)) => Err(e),
-        Err(CommandError::Rejected(e) | CommandError::ThreadArchived(e)) => {
+        Err(
+            CommandError::Rejected(e)
+            | CommandError::ThreadArchived(e)
+            | CommandError::SelectionRefused(commands::SelectionRefusal { message: e, .. }),
+        ) => {
             eprintln!("conn-engine: could not cancel a question wake in {parent_id}: {e}");
             Ok(vec![])
         }

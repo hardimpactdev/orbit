@@ -419,10 +419,11 @@ async fn ordinary_callers_are_not_checked_against_the_listing() {
     let s = station("task-selection-ordinary");
     let mut c = Client::open(&s.f.service, client(true)).await;
     for (n, selection) in [
+        // The engine leaves a Codex model it does not list to the provider. (It refuses an
+        // unlisted Antigravity model for every caller: `conn-engine`'s ACP admission.)
         json!({"instanceId": CODEX, "model": "gpt-unlisted"}),
-        json!({"instanceId": AGY, "model": "gemini-3-pro"}),
         // `exact: false` is an ordinary caller too, and the key never reaches the thread.
-        json!({"instanceId": AGY, "model": "gemini-3-pro", "exact": false}),
+        json!({"instanceId": CODEX, "model": "gpt-unlisted-2", "exact": false}),
     ]
     .into_iter()
     .enumerate()
