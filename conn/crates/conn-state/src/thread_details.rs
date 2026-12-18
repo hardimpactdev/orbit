@@ -1605,6 +1605,20 @@ mod tests {
             );
             assert_eq!(open_inner.goal(), open.goal());
             assert_eq!(open_inner.goal_field(), open.goal_field());
+            // The open-thread projection keeps the retained goal of an open-only thread, as a
+            // cached reopen shows it before the shell arrives.
+            let projected = crate::sidebar_rows::OpenThreadState::of_record(
+                Some(open),
+                Some(&timeline),
+                None,
+                true,
+            );
+            assert_eq!(
+                projected.goal.as_ref().map(|g| g.objective.as_str()),
+                open.goal().map(|g| g.objective.trim()),
+                "projected goal at seq {seq}"
+            );
+            assert!(!projected.unread, "an open-only thread is never unread");
 
             match expected_goal {
                 Some((obj, _, status)) => {
