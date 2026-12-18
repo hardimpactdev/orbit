@@ -1,7 +1,7 @@
 // Hub's authoritative task state in plain words: the instance evidence (`hub`), and the concrete
 // blockers a task reports (`todo_readiness`, `last_admission_refusal`, `start_waiting`,
-// attention). Read-only: nothing here offers or runs a lifecycle action, and opening a task wakes
-// nothing.
+// attention). Read-only: nothing here offers or runs a lifecycle action (lib/actions.ts does), and
+// opening a task wakes nothing.
 
 import type { HubInstanceState, HubTaskState, TaskSummary } from "@/types";
 import { attentionReasonText } from "./status";

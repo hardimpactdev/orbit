@@ -39,13 +39,13 @@ In a path shape, every templated segment is `{}`. A literal segment matches only
 
 ### Helpers and boundaries
 
-A tasks panel path takes its method from the function it is passed to, through the extractor's `helpers` map (`orbitGatewayGet`, `gatewayAnswer`, `gatewayJson`, `get`, `getJson`: all GET). A path passed to any other function is `?` and is reported with that function (`via orbitGatewayPost`). No row has `?` there, so an unknown helper always fails.
+A tasks panel path takes its method from the function it is passed to, through the extractor's `helpers` map. `gatewayAnswer`, `gatewayJson`, `get` and `getJson` are GET. The method-aware senders `orbitGatewaySend`, `gatewaySend` and `send` are `argument`: the site's method is the literal written before the path, so `` send("POST", `/tasks/${id}/start`, {}) `` records `POST` and a mutation row that says `GET` is stale. A variable method is `?`. A path passed to any other function is `?` and is reported with that function (`via orbitGatewayPost`). Only the `/api/v1` join in `gatewaySend` has a `?` row, and its row names that function, so an unknown helper or a second join always fails.
 
 Some calls are built at runtime behind one guard. `boundaries` pins each guard with a pattern and the number of times it occurs in the file's non-test code. When a guard changes, the check fails and asks for review. The guards are:
 
 - conn-orbit's HTTP send checks each request with `checked_url_with_base`, which starts with the allowlist. `contract_request` checks it too. A variable path such as `GatewayRequest::post(path)` can reach only the 18 arms. Retargeting it (`"/instances/batch"`) is refused at runtime, and the scanner does not need to see it;
 - the allowlist functions may call only the helpers in `allowlist_helpers`, which narrow id segments. They may name a method only inside a `(Method, Some([…]))` arm. A new helper such as `is_push_call(request)`, or a condition such as `request.method == Post && …`, fails;
-- the tasks panel's `bridge.ts` has one send (`/api/send`), and it sends `GET`;
+- the tasks panel's `bridge.ts` has one send (`/api/send`). It relays the method its caller names, and its method type allows only `GET`, `POST` and `PATCH`. `lib/loading.ts` `sendTaskAction` makes the panel's six task action sends, each with a literal method, and `App.tsx` `gatewaySend` forwards its caller's method;
 - orbit_link's `list()` pages with `GET`.
 - thread_filings builds its one path in `filings_url()` and sends `GET`, `PUT` and `DELETE` from it through one `call()`.
 
