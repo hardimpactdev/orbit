@@ -253,6 +253,7 @@ fn probe(domain: &str, address: &str, allowed_sources: &[std::net::IpAddr]) -> P
         domain: domain.replace("*.", "orbit-probe."),
         address: address.to_owned(),
         allowed_sources: allowed_sources.to_vec(),
+        access: None,
     }
 }
 
