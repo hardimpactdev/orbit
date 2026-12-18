@@ -1729,8 +1729,9 @@ final class ConnSpikeUITests: XCTestCase {
         try await step("session-revoke")
         app.launchArguments = []
         app.launch()
-        XCTAssertTrue(app.buttons["inbox.thread.old-primary"].waitForExistence(timeout: 15),
-                      "the saved manual primary still reconnects")
+        // The app restores the open linked thread. The Gateway refuses it, so it stays offline.
+        XCTAssertTrue(app.buttons["thread.offline"].waitForExistence(timeout: 15),
+                      "the restored linked thread stays offline while the Gateway refuses it")
         XCUIDevice.shared.system.open(link)
         let refused = try await proof("session-restore-refused")
         let revoked = try XCTUnwrap(refused.revoked)
