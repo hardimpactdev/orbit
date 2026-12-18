@@ -1838,3 +1838,367 @@ async fn future_skewed_delivered_at_treats_cooldown_as_expired(app: Application)
     };
     assert!(state.observe(C1, t0, extreme).is_none());
 }
+
+#[laravel::test(app = crate::app::testing)]
+async fn polar_wake_during_unavailable_backoff_does_not_dispatch_early(app: Application) {
+    record_serving().await;
+    change(Change::Enable).await.expect("enable");
+
+    let prep_calls = Arc::new(AtomicUsize::new(0));
+    let pc = Arc::clone(&prep_calls);
+    let first_prepare_seen = Arc::new(Notify::new());
+    let first_seen = Arc::clone(&first_prepare_seen);
+    let dispatch_times: Arc<Mutex<Vec<tokio::time::Instant>>> = Arc::default();
+    let dt = Arc::clone(&dispatch_times);
+
+    let agent = Agent::new(move |_kind, params| {
+        let order: PolarOrder = serde_json::from_value(params.clone()).expect("order");
+        match &order {
+            PolarOrder::Prepare { .. } => {
+                dt.lock().expect("lock").push(tokio::time::Instant::now());
+                let n = pc.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    first_seen.notify_one();
+                    Err(JobError::coded(
+                        error_code::UNAVAILABLE,
+                        "Polar iPhone unreachable",
+                    ))
+                } else {
+                    Ok(ok_prepare_receipt(&order, "160"))
+                }
+            }
+            PolarOrder::Deliver { .. } => {
+                Ok(ok_deliver_receipt(&order, "160", DeliveryStatus::Installed))
+            }
+        }
+    });
+    let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+    setup_nick(
+        &gateway,
+        &agent,
+        true,
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+        Some(AGENT_FRESH),
+    )
+    .await;
+
+    let candidate = verified_candidate(COMMIT_NEW, 920, 1);
+    let inspection = inspection_for(&[COMMIT_NEW], candidate.clone());
+    let input =
+        PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into())).expect("input");
+    let op = operations::record(
+        POLAR_HOST,
+        kinds::MACOS_POLAR_RELEASE,
+        serde_json::to_value(&input).expect("json"),
+    )
+    .await
+    .expect("record");
+
+    let op_id = op.id;
+    let wake = Arc::new(Notify::new());
+    let wake_job = Arc::clone(&wake);
+    let reval_after_prepare = Arc::new(Notify::new());
+    let reval_notify = Arc::clone(&reval_after_prepare);
+    let prep_for_reval = Arc::clone(&prep_calls);
+
+    let backoff = PolarBackoff {
+        initial: Duration::from_secs(30),
+        max: Duration::from_secs(900),
+        max_transient_attempts: 8,
+        max_uncertain_replays: 4,
+    };
+
+    tokio::time::pause();
+
+    let gw = gateway.clone();
+    let handle = laravel::task::spawn(async move {
+        operations::run_and_wait(&gw, op, move |state| async move {
+            run_polar_operation_with_wake(
+                state,
+                op_id,
+                input,
+                backoff,
+                &wake_job,
+                || async { Ok(true) },
+                move |_, _, _| {
+                    if prep_for_reval.load(Ordering::SeqCst) >= 1 {
+                        reval_notify.notify_one();
+                    }
+                    let insp = inspection.clone();
+                    async move { Ok(PolarRevalidation::Eligible(insp)) }
+                },
+            )
+            .await
+        })
+        .await
+    });
+
+    // Wait for `prepare-0` to return `polar.unavailable`, then trigger an immediate wake so we
+    // deterministically observe the job inside `wait_for_retry_or_return` with its 30s timer pinned.
+    first_prepare_seen.notified().await;
+    let t_start = dispatch_times.lock().expect("lock")[0];
+    wake.notify_one();
+    reval_after_prepare.notified().await;
+    assert_eq!(
+        prep_calls.load(Ordering::SeqCst),
+        1,
+        "initial wake during backoff must not dispatch prepare-1 early"
+    );
+
+    // Simulate repeated unrelated CI webhook wakes across 10s and 25s (< 30s backoff deadline).
+    tokio::time::advance(Duration::from_secs(10)).await;
+    wake.notify_one();
+    reval_after_prepare.notified().await;
+    assert_eq!(
+        prep_calls.load(Ordering::SeqCst),
+        1,
+        "wake at +10s must not bypass 30s polar.unavailable backoff"
+    );
+
+    tokio::time::advance(Duration::from_secs(15)).await;
+    wake.notify_one();
+    reval_after_prepare.notified().await;
+    assert_eq!(
+        prep_calls.load(Ordering::SeqCst),
+        1,
+        "wake at +25s must not bypass 30s polar.unavailable backoff"
+    );
+
+    // Advance past the 30s deadline; now `prepare-1` dispatches and the operation succeeds.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let finished = handle.await.expect("task join").expect("op join");
+    assert_eq!(finished.status, Status::Succeeded, "{finished:?}");
+    assert_eq!(prep_calls.load(Ordering::SeqCst), 2);
+    let times = dispatch_times.lock().expect("lock");
+    assert_eq!(times.len(), 2);
+    assert!(
+        times[1].saturating_duration_since(t_start) >= Duration::from_secs(30),
+        "prepare-1 must wait at least the full 30s backoff; elapsed={:?}",
+        times[1].saturating_duration_since(t_start)
+    );
+}
+
+#[laravel::test(app = crate::app::testing)]
+async fn supersession_and_cancellation_still_exit_promptly_during_backoff(app: Application) {
+    record_serving().await;
+    change(Change::Enable).await.expect("enable");
+
+    let backoff = PolarBackoff {
+        initial: Duration::from_secs(30),
+        max: Duration::from_secs(900),
+        max_transient_attempts: 8,
+        max_uncertain_replays: 4,
+    };
+
+    // 1. Supersession via `polar_wake()` during 30s backoff exits immediately without retrying.
+    {
+        let prep_calls = Arc::new(AtomicUsize::new(0));
+        let pc = Arc::clone(&prep_calls);
+        let first_prepare_seen = Arc::new(Notify::new());
+        let first_seen = Arc::clone(&first_prepare_seen);
+
+        let agent = Agent::new(move |_kind, params| {
+            let order: PolarOrder = serde_json::from_value(params.clone()).expect("order");
+            match &order {
+                PolarOrder::Prepare { .. } => {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    first_seen.notify_one();
+                    Err(JobError::coded(
+                        error_code::UNAVAILABLE,
+                        "Polar iPhone unreachable",
+                    ))
+                }
+                PolarOrder::Deliver { .. } => panic!("deliver must not run"),
+            }
+        });
+        let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+        setup_nick(
+            &gateway,
+            &agent,
+            true,
+            Some(AGENT_FRESH),
+            Some(AGENT_FRESH),
+            Some(AGENT_FRESH),
+        )
+        .await;
+
+        let candidate_old = verified_candidate(COMMIT_OLD, 921, 1);
+        let insp_old = inspection_for(&[COMMIT_OLD], candidate_old.clone());
+        let insp_new = inspection_for(
+            &[COMMIT_NEW, COMMIT_OLD],
+            verified_candidate(COMMIT_NEW, 922, 1),
+        );
+        let input = PolarOperationInput::from_candidate(&candidate_old, Some(AGENT_FRESH.into()))
+            .expect("input");
+        let op = operations::record(
+            POLAR_HOST,
+            kinds::MACOS_POLAR_RELEASE,
+            serde_json::to_value(&input).expect("json"),
+        )
+        .await
+        .expect("record");
+
+        let op_id = op.id;
+        let wake = Arc::new(Notify::new());
+        let wake_job = Arc::clone(&wake);
+        let superseded = Arc::new(AtomicBool::new(false));
+        let superseded_flag = Arc::clone(&superseded);
+        let reval_after_prepare = Arc::new(Notify::new());
+        let reval_notify = Arc::clone(&reval_after_prepare);
+        let prep_for_reval = Arc::clone(&prep_calls);
+
+        tokio::time::pause();
+
+        let gw = gateway.clone();
+        let handle = laravel::task::spawn(async move {
+            operations::run_and_wait(&gw, op, move |state| async move {
+                run_polar_operation_with_wake(
+                    state,
+                    op_id,
+                    input,
+                    backoff,
+                    &wake_job,
+                    || async { Ok(true) },
+                    move |_, _, _| {
+                        let is_superseded = superseded_flag.load(Ordering::SeqCst);
+                        if prep_for_reval.load(Ordering::SeqCst) >= 1 && !is_superseded {
+                            reval_notify.notify_one();
+                        }
+                        let insp_old = insp_old.clone();
+                        let insp_new = insp_new.clone();
+                        async move {
+                            if is_superseded {
+                                Ok(PolarRevalidation::Superseded {
+                                    newer_commit: COMMIT_NEW.into(),
+                                    inspection: insp_new,
+                                })
+                            } else {
+                                Ok(PolarRevalidation::Eligible(insp_old))
+                            }
+                        }
+                    },
+                )
+                .await
+            })
+            .await
+        });
+
+        first_prepare_seen.notified().await;
+        let t_backoff_start = tokio::time::Instant::now();
+        wake.notify_one();
+        reval_after_prepare.notified().await;
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        superseded.store(true, Ordering::SeqCst);
+        wake.notify_one();
+
+        let finished = handle.await.expect("task join").expect("op join");
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(t_backoff_start);
+        assert_eq!(finished.status, Status::Failed, "{finished:?}");
+        assert_eq!(finished.error_code.as_deref(), Some(ERROR_SUPERSEDED));
+        assert_eq!(prep_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "supersession must settle promptly during backoff; elapsed={elapsed:?}"
+        );
+    }
+
+    // 2. Cancellation during 30s backoff exits immediately without waiting for the deadline.
+    {
+        let prep_calls = Arc::new(AtomicUsize::new(0));
+        let pc = Arc::clone(&prep_calls);
+        let first_prepare_seen = Arc::new(Notify::new());
+        let first_seen = Arc::clone(&first_prepare_seen);
+
+        let agent = Agent::new(move |_kind, params| {
+            let order: PolarOrder = serde_json::from_value(params.clone()).expect("order");
+            match &order {
+                PolarOrder::Prepare { .. } => {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    first_seen.notify_one();
+                    Err(JobError::coded(
+                        error_code::UNAVAILABLE,
+                        "Polar iPhone unreachable",
+                    ))
+                }
+                PolarOrder::Deliver { .. } => panic!("deliver must not run"),
+            }
+        });
+        let gateway = gateway_with_agent(&app, Arc::clone(&agent)).await;
+        let seal_key = agent.seal_key(POLAR_HOST);
+        db::sql("UPDATE nodes SET seal_key = ?1 WHERE name = ?2")
+            .expect("sql")
+            .bind(&seal_key)
+            .bind(POLAR_HOST)
+            .update()
+            .await
+            .expect("update seal key");
+        let mut hb = orbit_gateway_core::presence::test_beat(POLAR_HOST);
+        hb.seal_key = seal_key;
+        hb.runtime_version = Some(AGENT_FRESH.into());
+        gateway.presence.test_put(hb, Utc::now());
+
+        let candidate = verified_candidate(COMMIT_NEW, 923, 1);
+        let inspection = inspection_for(&[COMMIT_NEW], candidate.clone());
+        let input = PolarOperationInput::from_candidate(&candidate, Some(AGENT_FRESH.into()))
+            .expect("input");
+        let op = operations::record(
+            POLAR_HOST,
+            kinds::MACOS_POLAR_RELEASE,
+            serde_json::to_value(&input).expect("json"),
+        )
+        .await
+        .expect("record");
+
+        let op_id = op.id;
+        let wake = Arc::new(Notify::new());
+        let wake_job = Arc::clone(&wake);
+        let reval_after_prepare = Arc::new(Notify::new());
+        let reval_notify = Arc::clone(&reval_after_prepare);
+        let prep_for_reval = Arc::clone(&prep_calls);
+
+        let gw = gateway.clone();
+        let handle = laravel::task::spawn(async move {
+            operations::run_and_wait(&gw, op, move |state| async move {
+                run_polar_operation_with_wake(
+                    state,
+                    op_id,
+                    input,
+                    backoff,
+                    &wake_job,
+                    || async { Ok(true) },
+                    move |_, _, _| {
+                        if prep_for_reval.load(Ordering::SeqCst) >= 1 {
+                            reval_notify.notify_one();
+                        }
+                        let insp = inspection.clone();
+                        async move { Ok(PolarRevalidation::Eligible(insp)) }
+                    },
+                )
+                .await
+            })
+            .await
+        });
+
+        first_prepare_seen.notified().await;
+        let t_backoff_start = tokio::time::Instant::now();
+        wake.notify_one();
+        reval_after_prepare.notified().await;
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(
+            gateway.operation_runs.request(op_id),
+            "cancel request must find active polar run"
+        );
+
+        let finished = handle.await.expect("task join").expect("op join");
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(t_backoff_start);
+        assert_eq!(finished.status, Status::Cancelled, "{finished:?}");
+        assert_eq!(prep_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            elapsed < Duration::from_secs(30),
+            "cancellation must exit promptly during backoff; elapsed={elapsed:?}"
+        );
+    }
+}

@@ -99,6 +99,10 @@ class GuestHarness:
         self.set_fake("bindings_rc", "0")
         self.set_fake("build_core_rc", "0")
         self.set_fake("test_rc", "0")
+        self.set_fake("test_stdout", "")
+        self.set_fake("test_stderr", "")
+        self.set_fake("test_create_xcresult_on_fail", "0")
+        self.set_fake("xcresult_summary_rc", "0")
         self.set_fake("archive_rc", "0")
         self.set_fake("archive_extra_forbidden", "")
         self.set_fake("archive_exe.bin", self.ios_macho)
@@ -296,8 +300,9 @@ if args[:2] == ["simctl", "shutdown"]:
 if args[:2] == ["simctl", "delete"]:
     sys.exit(int((f / "sim_delete_rc").read_text().strip()))
 if args[:4] == ["xcresulttool", "get", "test-results", "summary"]:
+    rc = int((f / "xcresult_summary_rc").read_text().strip())
     sys.stdout.write((f / "test_summary.json").read_text())
-    sys.exit(0)
+    sys.exit(rc)
 if args[:4] == ["xcresulttool", "get", "test-results", "tests"]:
     sys.stdout.write((f / "test_nodes.json").read_text())
     sys.exit(0)
@@ -313,7 +318,14 @@ ver = next((a.split("=", 1)[1] for a in args if a.startswith("MARKETING_VERSION=
 bld = next((a.split("=", 1)[1] for a in args if a.startswith("CURRENT_PROJECT_VERSION=")), "145")
 if "test" in args:
     rc = int((f / "test_rc").read_text().strip())
-    if rc == 0:
+    out = (f / "test_stdout").read_text()
+    err = (f / "test_stderr").read_text()
+    if out:
+        sys.stdout.write(out)
+    if err:
+        sys.stderr.write(err)
+    create_on_fail = (f / "test_create_xcresult_on_fail").read_text().strip() == "1"
+    if rc == 0 or create_on_fail:
         res_path = pathlib.Path(args[args.index("-resultBundlePath") + 1])
         res_path.mkdir(parents=True, exist_ok=True)
     sys.exit(rc)
@@ -954,6 +966,269 @@ class TestIosGuestBuild(unittest.TestCase):
         with self.assertRaises(G.GuestBuildError) as ctx:
             G.select_simulator_target("27.0", h.runtime(), tmpdir)
         self.assertEqual(ctx.exception.code, "simulator_unavailable")
+
+    def test_xcodebuild_test_failure_extracts_compiler_and_linker_errors(self) -> None:
+        h = self.make_harness()
+        h.set_fake("test_rc", "65")
+        h.set_fake(
+            "test_stdout",
+            "CompileSwift normal arm64\n"
+            "/Users/nick/polar-work-145/workspace/conn/apps/ios/Conn/App.swift:42:10: error: cannot find 'missingSymbol' in scope\n"
+            "/Users/nick/polar-work-145/workspace/conn/apps/ios/Conn/App.swift:42:10: error: cannot find 'missingSymbol' in scope\n"
+            "** TEST FAILED **\n",
+        )
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=h.runtime(),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tests_failed")
+        self.assertIn("Conn/App.swift:42:10: error: cannot find 'missingSymbol' in scope", res["message"])
+        self.assertNotIn("/Users/nick/polar-work-145/", res["message"])
+        self.assertEqual(res["message"].count("missingSymbol"), 1)
+        self.assertLessEqual(len(res["message"].encode("utf-8")), G.MAX_TEST_FAILURE_DETAIL_BYTES)
+
+        # Linker errors (Undefined symbols + ld:)
+        h.reset_fakes()
+        h.set_fake("test_rc", "65")
+        h.set_fake(
+            "test_stderr",
+            "Undefined symbols for architecture arm64:\n"
+            '  "_conn_missing_ffi", referenced from:\n'
+            "      Conn.App in App.o\n"
+            "ld: symbol(s) not found for architecture arm64\n",
+        )
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=h.runtime(),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tests_failed")
+        self.assertIn("Undefined symbols for architecture arm64: _conn_missing_ffi", res["message"])
+        self.assertIn("ld: symbol(s) not found for architecture arm64", res["message"])
+        self.assertLessEqual(len(res["message"].encode("utf-8")), G.MAX_TEST_FAILURE_DETAIL_BYTES)
+
+    def test_xcodebuild_test_failure_extracts_xcresulttool_failures_and_is_failsafe(self) -> None:
+        h = self.make_harness()
+        h.set_fake("test_rc", "65")
+        h.set_fake("test_create_xcresult_on_fail", "1")
+        h.set_fake(
+            "test_summary.json",
+            json.dumps({
+                "result": "Failed",
+                "totalTestCount": 54,
+                "passedTests": 53,
+                "failedTests": 1,
+                "skippedTests": 0,
+                "expectedFailures": 0,
+                "testFailures": [
+                    {
+                        "testIdentifierString": "ConnTests/ThreadStoreTests/testReconnect()",
+                        "targetName": "ConnTests",
+                        "testName": "testReconnect()",
+                        "failureText": 'XCTAssertEqual failed: ("idle") is not equal to ("ready")',
+                    }
+                ],
+            }),
+        )
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=h.runtime(),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tests_failed")
+        self.assertIn("ConnTests/ThreadStoreTests/testReconnect()", res["message"])
+        self.assertIn("XCTAssertEqual failed", res["message"])
+        self.assertLessEqual(len(res["message"].encode("utf-8")), G.MAX_TEST_FAILURE_DETAIL_BYTES)
+
+        # Fail-safe: xcresulttool exits non-zero -> falls back cleanly to compiler error or generic message
+        h.reset_fakes()
+        h.set_fake("test_rc", "65")
+        h.set_fake("test_create_xcresult_on_fail", "1")
+        h.set_fake("xcresult_summary_rc", "1")
+        h.set_fake("test_summary.json", "not valid json")
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=h.runtime(),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tests_failed")
+        self.assertEqual(res["message"], "xcodebuild test -scheme Conn failed (exit 65)")
+
+        # Fail-safe: xcresulttool returns malformed JSON with rc=0
+        h.reset_fakes()
+        h.set_fake("test_rc", "65")
+        h.set_fake("test_create_xcresult_on_fail", "1")
+        h.set_fake("xcresult_summary_rc", "0")
+        h.set_fake("test_summary.json", "{corrupt")
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=h.runtime(),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tests_failed")
+        self.assertEqual(res["message"], "xcodebuild test -scheme Conn failed (exit 65)")
+
+        # Fail-safe: xcresulttool times out (raises GuestBuildError("tool_timeout", ...))
+        tmpdir = h.root / "diag-timeout-tmp"
+        tmpdir.mkdir(mode=0o700)
+        fake_xcresult = h.root / "fake.xcresult"
+        fake_xcresult.mkdir(mode=0o700)
+        fake_proc = types.SimpleNamespace(returncode=65, stdout=b"", stderr=b"")
+        with mock.patch.object(G, "run_cmd", side_effect=G.GuestBuildError("tool_timeout", "timed out")):
+            detail = G.format_xcodebuild_test_failure(fake_proc, fake_xcresult, h.runtime(), tmpdir)
+        self.assertEqual(detail, "xcodebuild test -scheme Conn failed (exit 65)")
+
+    def test_xcodebuild_test_failure_sanitizes_and_bounds_detail_length(self) -> None:
+        h = self.make_harness()
+        h.set_fake("test_rc", "65")
+        secret_token = "ghp_1234567890abcdef1234567890abcdef"
+        h.set_fake(
+            "test_stdout",
+            "export API_TOKEN=error: should_not_leak_env_dump\n"
+            "SECRET_KEY=error: raw_env_line_ignored\n"
+            f"\x1b[31m/Users/nick/polar-work-145/workspace/conn/apps/ios/Conn/Net.swift:9:1:\x1b[0m\t"
+            f"error: failed with Bearer supersecretvalue123 and {secret_token} "
+            f"https://alice:hunter2@example.com/repo and " + ("x" * 400) + "\r\n",
+        )
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=h.runtime(),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tests_failed")
+        msg = res["message"]
+        self.assertLessEqual(len(msg.encode("utf-8")), G.MAX_TEST_FAILURE_DETAIL_BYTES)
+        self.assertTrue(msg.endswith("..."))
+        self.assertNotIn("\x1b", msg)
+        self.assertNotIn("\t", msg)
+        self.assertNotIn("\r", msg)
+        self.assertNotIn("\n", msg)
+        self.assertNotIn("should_not_leak_env_dump", msg)
+        self.assertNotIn("raw_env_line_ignored", msg)
+        self.assertNotIn("supersecretvalue123", msg)
+        self.assertNotIn(secret_token, msg)
+        self.assertNotIn("hunter2", msg)
+        self.assertIn("Conn/Net.swift:9:1: error:", msg)
+        self.assertIn("[REDACTED]", msg)
+
+        # Multi-byte UTF-8 boundary truncation must remain valid UTF-8 and <= limit
+        utf8_bounded = G._truncate_utf8_bytes("error: " + ("é" * 150), G.MAX_TEST_FAILURE_DETAIL_BYTES)
+        self.assertLessEqual(len(utf8_bounded.encode("utf-8")), G.MAX_TEST_FAILURE_DETAIL_BYTES)
+        self.assertTrue(utf8_bounded.endswith("..."))
+
+        # Cookies, quoted credentials, and multiline env exports are filtered/redacted in xcresulttool failures
+        h.reset_fakes()
+        h.set_fake("test_rc", "65")
+        h.set_fake("test_create_xcresult_on_fail", "1")
+        h.set_fake(
+            "test_summary.json",
+            json.dumps({
+                "result": "Failed",
+                "testFailures": [
+                    {
+                        "testIdentifierString": "ConnTests/AuthTests/testHeaders()",
+                        "failureText": (
+                            'Cookie: theme=; session=example-cookie; sid="multi-cookie"; HttpOnly\n'
+                            "export AUTH_COOKIE=example-private\n"
+                            'password="quoted-secret" api_key=\'single-secret\' '
+                            'token=\\"escaped-secret\\" {\\"password\\":\\"json-escaped-secret\\"}'
+                        ),
+                    }
+                ],
+            }),
+        )
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=h.runtime(),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tests_failed")
+        xc_msg = res["message"]
+        self.assertNotIn("example-cookie", xc_msg)
+        self.assertNotIn("multi-cookie", xc_msg)
+        self.assertNotIn("example-private", xc_msg)
+        self.assertNotIn("quoted-secret", xc_msg)
+        self.assertNotIn("single-secret", xc_msg)
+        self.assertNotIn("escaped-secret", xc_msg)
+        self.assertNotIn("json-escaped-secret", xc_msg)
+        self.assertIn("ConnTests/AuthTests/testHeaders()", xc_msg)
+        self.assertIn("Cookie: [REDACTED]", xc_msg)
+
+        # Cookies (including empty first pair) and escaped JSON credentials are also redacted in compiler errors
+        h.reset_fakes()
+        h.set_fake("test_rc", "65")
+        h.set_fake(
+            "test_stdout",
+            'Conn/Auth.swift:12:5: error: bad header Cookie: theme=; session=compiler-cookie '
+            'password="compiler-quoted" {\\"password\\":\\"compiler-json-escaped\\"}\n',
+        )
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=h.runtime(),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tests_failed")
+        self.assertNotIn("compiler-cookie", res["message"])
+        self.assertNotIn("compiler-quoted", res["message"])
+        self.assertNotIn("compiler-json-escaped", res["message"])
+        self.assertIn("Cookie: [REDACTED]", res["message"])
+
+        # Escaped unpaired surrogate (\ud800) in xcresult JSON must not crash with UnicodeEncodeError
+        h.reset_fakes()
+        h.set_fake("test_rc", "65")
+        h.set_fake("test_create_xcresult_on_fail", "1")
+        h.set_fake(
+            "test_summary.json",
+            '{"result":"Failed","testFailures":[{"testIdentifierString":"ConnTests/T/testUnicode()",'
+            '"failureText":"bad \\ud800 surrogate"}]}',
+        )
+        code, res = G.execute_guest_build(
+            orbit_archive_name="polar-orbit.tar.gz",
+            designkit_archive_name="polar-design-kit.tar.gz",
+            build_number="145",
+            output_zip_name="polar-unsigned.zip",
+            work_dir_name="polar-work-145",
+            rt=h.runtime(),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error_code"], "tests_failed")
+        self.assertIn("ConnTests/T/testUnicode()", res["message"])
+        self.assertIn("surrogate", res["message"])
+        # Encodes cleanly as strict UTF-8
+        res["message"].encode("utf-8")
 
 
 if __name__ == "__main__":
