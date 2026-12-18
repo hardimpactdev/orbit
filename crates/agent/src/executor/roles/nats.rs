@@ -35,6 +35,7 @@ use std::path::Path;
 
 use orbit_proto::ActionError;
 use orbit_proto::nats::{BrokerConfig, NATS_SERVER_VERSION, STORE_DIR, Secret, ServerBinary};
+use orbit_proto::rpc::{BrokerInspect, BrokerInspection};
 
 use super::{Owned, Settings, Step, prerequisites::conflict, render};
 
@@ -666,7 +667,7 @@ fn socket_owners(proc_root: &Path, wanted: &BTreeSet<u64>) -> std::io::Result<BT
 
 /// Reads the host as [`Observed`] from `proc_root`, given the unit's main process.
 fn observe_with(
-    config: &BrokerConfig,
+    ports: &BTreeSet<u16>,
     paths: &Paths,
     proc_root: &Path,
     main_pid: Option<u32>,
@@ -679,7 +680,6 @@ fn observe_with(
             Err(e) => return Err(format!("read {}: {e}", proc_root.join(file).display())),
         }
     }
-    let ports: BTreeSet<u16> = listeners(config).iter().map(SocketAddr::port).collect();
     let inodes = sockets.iter().map(|(_, inode)| *inode).collect();
     let owners = socket_owners(proc_root, &inodes).map_err(|e| format!("read sockets: {e}"))?;
     let mut observed = Observed {
@@ -709,13 +709,138 @@ fn observe_with(
     Ok(observed)
 }
 
+/// Answers the Hub's installed-broker probe ([`BrokerInspect`]): the same host read as [`Host::observe`], plus the
+/// running executable, its arguments and public config facts. Reads only; never signals, writes or starts anything.
+pub(crate) fn inspect(call: &BrokerInspect) -> Result<BrokerInspection, String> {
+    let main_pid = super::check::read_unit(UNIT).and_then(|u| u.main_pid);
+    inspect_with(call, &Paths::default(), Path::new("/proc"), main_pid)
+}
+
+fn inspect_with(
+    call: &BrokerInspect,
+    paths: &Paths,
+    proc_root: &Path,
+    main_pid: Option<u32>,
+) -> Result<BrokerInspection, String> {
+    let ports = call.ports.iter().copied().collect();
+    let o = observe_with(&ports, paths, proc_root, main_pid)?;
+    let process = |entry: &str| main_pid.map(|pid| proc_root.join(format!("{pid}/{entry}")));
+    let exe = process("exe");
+    let text = o.config.as_deref().unwrap_or("");
+    let websocket_cert_file = value_of(text, "cert_file");
+    let exec_start = o.unit_file.as_deref().and_then(exec_program);
+    Ok(BrokerInspection {
+        unit: UNIT.to_owned(),
+        exec_start_resolved: exec_start
+            .as_deref()
+            .and_then(|program| fs::canonicalize(program).ok())
+            .map(|path| path.display().to_string()),
+        exec_start,
+        main_pid,
+        executable: exe
+            .as_ref()
+            .and_then(|exe| fs::read_link(exe).ok())
+            .map(|path| path.display().to_string()),
+        executable_sha256: exe
+            .and_then(|exe| orbit_agent_tools::agent_install::runtime::sha256_file(&exe).ok()),
+        args: process("cmdline")
+            .and_then(|cmdline| fs::read(cmdline).ok())
+            .map(|cmdline| redacted_args(&cmdline))
+            .unwrap_or_default(),
+        config_path: o.config_arg,
+        config_sha256: o
+            .config
+            .as_deref()
+            .map(|text| orbit_proto::pki::sha256_hex(text.as_bytes())),
+        server_name: value_of(text, "server_name"),
+        jetstream: has_token(text, "jetstream"),
+        store_dir: store_dir(text),
+        store_owner: o.store_owner,
+        issuer: value_of(text, "issuer"),
+        users: nkey_users(text),
+        websocket_certificate_sha256: websocket_cert_file
+            .as_deref()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .and_then(|pem| {
+                first_certificate(&pem).map(|c| orbit_proto::pki::sha256_hex(c.as_bytes()))
+            }),
+        websocket_cert_file,
+        listeners: o.listeners.into_iter().collect(),
+        foreign: o.foreign.into_iter().map(|(addr, _)| addr).collect(),
+    })
+}
+
+/// The program a unit file's `ExecStart=` runs.
+fn exec_program(unit: &str) -> Option<String> {
+    unit.lines()
+        .filter_map(|line| line.trim().strip_prefix("ExecStart="))
+        .find_map(|exec| {
+            exec.trim_start_matches(['-', '@', '+', '!', ':'])
+                .split_whitespace()
+                .next()
+                .map(str::to_owned)
+        })
+}
+
+/// A NUL-separated command line with the value of each secret-bearing nats-server flag replaced.
+fn redacted_args(cmdline: &[u8]) -> Vec<String> {
+    const SECRET: &[&str] = &["--user", "--pass", "--auth", "--routes", "--cluster"];
+    let mut out = Vec::new();
+    let mut hide_next = false;
+    for arg in cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()) {
+        let arg = String::from_utf8_lossy(arg);
+        if std::mem::take(&mut hide_next) {
+            out.push(orbit_redact::REDACTED.to_owned());
+            continue;
+        }
+        let flag = arg.split_once('=').map_or(arg.as_ref(), |(flag, _)| flag);
+        let secret = SECRET.iter().any(|s| flag == *s || flag == &s[1..]);
+        match (secret, arg.split_once('=')) {
+            (true, Some((flag, _))) => out.push(format!("{flag}={}", orbit_redact::REDACTED)),
+            (true, None) => {
+                hide_next = true;
+                out.push(arg.into_owned());
+            }
+            (false, _) => out.push(orbit_redact::redact_credentials(&arg)),
+        }
+    }
+    out
+}
+
+/// The nkey user public keys a config names: 56-character base32 words starting with `U`.
+fn nkey_users(text: &str) -> Vec<String> {
+    let users: BTreeSet<String> = text
+        .lines()
+        .map(strip_comment)
+        .flat_map(|line| line.split(|c: char| !c.is_ascii_alphanumeric()))
+        .filter(|word| {
+            word.len() == 56
+                && word.starts_with('U')
+                && word
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(&b))
+        })
+        .map(str::to_owned)
+        .collect();
+    users.into_iter().collect()
+}
+
+/// The first certificate block of a PEM file that may also hold the key; the key is never returned.
+fn first_certificate(pem: &str) -> Option<&str> {
+    const END: &str = "-----END CERTIFICATE-----";
+    let start = pem.find("-----BEGIN CERTIFICATE-----")?;
+    let end = pem[start..].find(END)? + start + END.len();
+    Some(&pem[start..end])
+}
+
 /// The node.
 pub(crate) struct System;
 
 impl Host for System {
     fn observe(&self, config: &BrokerConfig, paths: &Paths) -> Result<Observed, String> {
         let main_pid = super::check::read_unit(UNIT).and_then(|u| u.main_pid);
-        observe_with(config, paths, Path::new("/proc"), main_pid)
+        let ports = listeners(config).iter().map(SocketAddr::port).collect();
+        observe_with(&ports, paths, Path::new("/proc"), main_pid)
     }
 
     fn ensure_user(&self) -> Result<bool, String> {
@@ -1415,7 +1540,7 @@ mod tests {
         c.websocket.as_mut().unwrap().listen = "10.44.0.9:4223".parse().unwrap();
         let missing = proc.path().join("missing").to_str().unwrap().to_owned();
         let o = observe_with(
-            &c,
+            &listeners(&c).iter().map(SocketAddr::port).collect(),
             &Paths {
                 etc: missing.clone(),
                 config: missing.clone(),
@@ -1436,5 +1561,142 @@ mod tests {
         );
         assert_eq!(o.foreign, vec![("0.0.0.0:4223".parse().unwrap(), Some(77))]);
         assert_eq!(o.store_owner, None);
+    }
+
+    #[test]
+    fn inspect_reports_public_facts_and_never_the_pem_key_or_secret_args() {
+        let root = tempfile::tempdir().unwrap();
+        let proc = root.path().join("proc");
+        fs::create_dir_all(proc.join("net")).unwrap();
+        fs::write(
+            proc.join("net/tcp"),
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: 09002C0A:107E 00000000:0000 0A 00000000:00000000 00:00000000 00000000   0 0 100 1\n",
+        )
+        .unwrap();
+        fs::create_dir_all(proc.join("41/fd")).unwrap();
+        std::os::unix::fs::symlink("socket:[100]", proc.join("41/fd/3")).unwrap();
+        let binary = root.path().join("nats-server");
+        fs::write(&binary, b"binary").unwrap();
+        std::os::unix::fs::symlink(&binary, proc.join("41/exe")).unwrap();
+        let conf = root.path().join("nats.conf");
+        let pem = root.path().join("ws.pem");
+        fs::write(
+            proc.join("41/cmdline"),
+            format!(
+                "nats-server\0-c\0{}\0--pass\0hunter2-secret\0--auth=tok-secret\0",
+                conf.display()
+            ),
+        )
+        .unwrap();
+        let cert = "-----BEGIN CERTIFICATE-----\nPUBLIC\n-----END CERTIFICATE-----";
+        fs::write(
+            &pem,
+            format!("{cert}\n-----BEGIN PRIVATE KEY-----\nKEYBYTES\n-----END PRIVATE KEY-----\n"),
+        )
+        .unwrap();
+        let mut c = config(true);
+        let gateway = "UA6KOMQ67XOE3FHE37W4OXADVXVYISBNLTBUT2LSY5VFKAIJ7CRDR2RZ";
+        c.authorization.gateway = gateway.into();
+        fs::write(
+            &conf,
+            config_text(&c, pem.to_str().unwrap(), Some("hub-broker")),
+        )
+        .unwrap();
+        let unit_file = root.path().join("nats-server.service");
+        fs::write(
+            &unit_file,
+            format!(
+                "[Service]\nExecStart={} -c {}\n",
+                binary.display(),
+                conf.display()
+            ),
+        )
+        .unwrap();
+        let paths = Paths {
+            config: conf.display().to_string(),
+            unit_file: unit_file.display().to_string(),
+            store: root.path().join("store").display().to_string(),
+            ..Paths::default()
+        };
+        let got = inspect_with(
+            &BrokerInspect {
+                ports: vec![4222, 4223],
+            },
+            &paths,
+            &proc,
+            Some(41),
+        )
+        .unwrap();
+        assert_eq!(got.exec_start.as_deref(), binary.to_str());
+        assert_eq!(got.executable.as_deref(), binary.to_str());
+        assert_eq!(
+            got.executable_sha256,
+            Some(orbit_proto::pki::sha256_hex(b"binary"))
+        );
+        assert_eq!(got.config_path.as_deref(), conf.to_str());
+        assert_eq!(got.server_name.as_deref(), Some("hub-broker"));
+        assert!(got.jetstream);
+        assert_eq!(got.store_dir.as_deref(), Some(STORE_DIR));
+        assert_eq!(got.issuer.as_deref(), Some("AISSUER"));
+        assert_eq!(got.users, vec![gateway.to_owned()]);
+        assert_eq!(got.websocket_cert_file.as_deref(), pem.to_str());
+        assert_eq!(
+            got.websocket_certificate_sha256,
+            Some(orbit_proto::pki::sha256_hex(cert.as_bytes()))
+        );
+        assert_eq!(got.listeners, vec!["10.44.0.9:4222".parse().unwrap()]);
+        assert!(got.foreign.is_empty());
+        let json = serde_json::to_string(&got).unwrap();
+        for secret in ["hunter2", "tok-secret", "KEYBYTES", "PRIVATE KEY", "PUBLIC"] {
+            assert!(!json.contains(secret), "{secret} leaked: {json}");
+        }
+        assert!(
+            got.args.contains(&"--auth=[REDACTED]".to_owned()),
+            "{:?}",
+            got.args
+        );
+    }
+
+    /// A legacy Hub's unit runs `<runtime>/current/bin/nats-server`, `current` being a symlink to a release: the
+    /// inspection resolves it as the kernel names the running executable.
+    #[test]
+    fn inspect_resolves_a_symlinked_runtime_release_in_exec_start() {
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("runtime/2026.12.1/bin");
+        fs::create_dir_all(&release).unwrap();
+        let binary = release.join("nats-server");
+        fs::write(&binary, b"binary").unwrap();
+        let current = root.path().join("runtime/current");
+        std::os::unix::fs::symlink(root.path().join("runtime/2026.12.1"), &current).unwrap();
+        let unit_file = root.path().join("nats-server.service");
+        let literal = current.join("bin/nats-server");
+        fs::write(
+            &unit_file,
+            format!("[Service]\nExecStart={} -c {CONFIG}\n", literal.display()),
+        )
+        .unwrap();
+        let proc = root.path().join("proc");
+        fs::create_dir_all(proc.join("net")).unwrap();
+        fs::write(proc.join("net/tcp"), "  sl  local_address\n").unwrap();
+        fs::create_dir_all(proc.join("41/fd")).unwrap();
+        std::os::unix::fs::symlink(&binary, proc.join("41/exe")).unwrap();
+        let paths = Paths {
+            unit_file: unit_file.display().to_string(),
+            config: root.path().join("absent.conf").display().to_string(),
+            store: root.path().join("store").display().to_string(),
+            ..Paths::default()
+        };
+        let got = inspect_with(
+            &BrokerInspect { ports: vec![4222] },
+            &paths,
+            &proc,
+            Some(41),
+        )
+        .unwrap();
+        let real = fs::canonicalize(&binary).unwrap().display().to_string();
+        assert_eq!(got.exec_start.as_deref(), literal.to_str());
+        assert_eq!(got.exec_start_resolved.as_deref(), Some(real.as_str()));
+        assert_eq!(got.executable, got.exec_start_resolved);
     }
 }
