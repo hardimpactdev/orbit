@@ -31,6 +31,7 @@ mod environment;
 mod fleet;
 pub(crate) mod github;
 pub(super) mod incus;
+pub(crate) use incus::running_since;
 mod machine;
 pub(super) mod mail;
 mod nested;
@@ -316,6 +317,7 @@ pub(super) fn reconcile_project_after_runtime(
                     project,
                     name,
                     station_outcome.as_ref().map_err(String::as_str),
+                    conn::container_run(project, name),
                 );
                 let station_restarted = matches!(
                     station_outcome?,

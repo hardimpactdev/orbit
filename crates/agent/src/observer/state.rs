@@ -185,13 +185,21 @@ fn observe_station_at(
 }
 
 /// Adds the reconciliation outcome of each running Instance's Conn Server, which only the running Technician knows,
-/// to `state`'s Station observation.
+/// to `state`'s Station observation. Only outcomes from a container run that is still current are reported.
 pub(crate) fn with_instance_stations(
-    mut state: NodeState,
+    state: NodeState,
     stations: &orbit_agent::conn_guest::DeferredStationSet,
 ) -> NodeState {
+    with_instance_stations_using(state, stations, crate::executor::instance::running_since)
+}
+
+pub(crate) fn with_instance_stations_using(
+    mut state: NodeState,
+    stations: &orbit_agent::conn_guest::DeferredStationSet,
+    running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
+) -> NodeState {
     if let Some(observation) = state.station_observation.as_mut() {
-        observation.instances = stations.observations();
+        observation.instances = stations.observations(running_since);
     }
     state
 }
@@ -784,16 +792,57 @@ mod tests {
     }
 
     #[test]
-    fn instance_station_outcomes_join_the_observed_station() {
+    fn instance_station_outcomes_join_the_observed_station_only_for_their_container_run() {
+        use orbit_proto::station::{InstanceStation, InstanceStationState};
+
         let stations = orbit_agent::conn_guest::DeferredStationSet::default();
+        let outcome = |state| {
+            Some(InstanceStation {
+                state,
+                target: Some("0.7.7".into()),
+            })
+        };
+        let run = |r: &str| Some(r.to_owned());
+        // 1: deferred in the run still current. 2: failed, then the container stopped (or hibernated).
+        // 3: failed, then the container restarted. 4: recorded when its run could not be read.
+        // 5: deferred, but the container cannot be read now.
+        stations.observe(
+            "p",
+            "instance-1",
+            outcome(InstanceStationState::DeferredBusy),
+            run("a"),
+        );
+        stations.observe(
+            "p",
+            "instance-2",
+            outcome(InstanceStationState::Failed),
+            run("a"),
+        );
         stations.observe(
             "p",
             "instance-3",
-            Some(orbit_proto::station::InstanceStation {
-                state: orbit_proto::station::InstanceStationState::DeferredBusy,
-                target: Some("0.7.7".into()),
-            }),
+            outcome(InstanceStationState::Failed),
+            run("a"),
         );
+        stations.observe(
+            "p",
+            "instance-4",
+            outcome(InstanceStationState::DeferredProbeFailed),
+            None,
+        );
+        stations.observe(
+            "p",
+            "instance-5",
+            outcome(InstanceStationState::DeferredBusy),
+            run("a"),
+        );
+        let containers = |_: &str, name: &str| match name {
+            "instance-1" | "instance-4" => Ok(run("a")),
+            "instance-2" => Ok(None),
+            "instance-3" => Ok(run("b")),
+            _ => Err("incus unreachable".to_owned()),
+        };
+
         let s = settings("stations");
         let state = observe(&s, "n1", &SessionKey::new().unwrap());
         // `observe` reads the host install only; the running Technician adds each Instance's outcome.
@@ -806,14 +855,24 @@ mod tests {
                 .is_empty()
         );
         let before = content(&state);
-        let state = with_instance_stations(state, &stations);
-        let observation = state.station_observation.as_ref().unwrap();
+        let state = with_instance_stations_using(state, &stations, containers);
+        let instances = &state.station_observation.as_ref().unwrap().instances;
+        let states: Vec<_> = instances.iter().map(|(id, o)| (*id, o.state)).collect();
         assert_eq!(
-            observation.instances[&3].state,
-            orbit_proto::station::InstanceStationState::DeferredBusy
+            states,
+            [
+                (1, InstanceStationState::DeferredBusy),
+                (4, InstanceStationState::DeferredProbeFailed),
+                // An unreadable container keeps its outcome: a failed read never hides a deferred Conn Server.
+                (5, InstanceStationState::DeferredBusy),
+            ]
         );
         // A changed outcome is a changed state, so the observer publishes it.
         assert_ne!(content(&state), before);
+
+        // The stale outcomes are gone for good, even once the container answers the old run again.
+        let again = stations.observations(|_, _| Ok(run("a")));
+        assert_eq!(again.keys().copied().collect::<Vec<_>>(), [1, 4, 5]);
         fs::remove_dir_all(&s.state).unwrap();
     }
 }

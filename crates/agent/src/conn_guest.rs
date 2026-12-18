@@ -922,8 +922,9 @@ pub struct DeferredStationSet {
 struct Entries {
     /// Containers the background sweep re-checks.
     deferred: BTreeSet<(String, String)>,
-    /// The last reconciliation outcome of each running container's Conn Server.
-    observed: BTreeMap<(String, String), InstanceStation>,
+    /// The last reconciliation outcome of each running container's Conn Server, with the container run it was
+    /// observed in (its start time; `None` when that could not be read).
+    observed: BTreeMap<(String, String), (InstanceStation, Option<String>)>,
 }
 
 impl DeferredStationSet {
@@ -950,14 +951,21 @@ impl DeferredStationSet {
         self.lock().deferred.remove(&key)
     }
 
-    /// Sets the reported Station outcome of `(project, instance_name)`, or clears it with `None`
-    /// (the Conn Server is not running, or the host has no Station to compare against).
-    pub fn observe(&self, project: &str, instance_name: &str, outcome: Option<InstanceStation>) {
+    /// Sets the reported Station outcome of `(project, instance_name)`, observed in the container run
+    /// `run` (see [`Self::observations`]), or clears it with `None` (the Conn Server is not running,
+    /// or the host has no Station to compare against).
+    pub fn observe(
+        &self,
+        project: &str,
+        instance_name: &str,
+        outcome: Option<InstanceStation>,
+        run: Option<String>,
+    ) {
         let key = (project.to_owned(), instance_name.to_owned());
         let mut entries = self.lock();
         match outcome {
             Some(outcome) => {
-                entries.observed.insert(key, outcome);
+                entries.observed.insert(key, (outcome, run));
             }
             None => {
                 entries.observed.remove(&key);
@@ -974,17 +982,48 @@ impl DeferredStationSet {
         entries.observed.remove(&key);
     }
 
-    /// The reported outcome of each development Instance (`instance-<id>`), by Instance ID.
-    #[must_use]
-    pub fn observations(&self) -> BTreeMap<u64, InstanceStation> {
-        self.lock()
+    /// The reported outcome of each development Instance (`instance-<id>`), by Instance ID, for the
+    /// container runs that are still current.
+    ///
+    /// `running_since(project, name)` answers the container's current run (`Some(start time)` while
+    /// it runs, `None` when it stopped, froze or is gone). An outcome recorded in another run, or for
+    /// a container that no longer runs, is dropped: it says nothing about the Conn Server running now.
+    /// When the run cannot be read, the outcome is kept, so a deferred or failed Conn Server is never
+    /// hidden by a failed read.
+    pub fn observations(
+        &self,
+        mut running_since: impl FnMut(&str, &str) -> Result<Option<String>, String>,
+    ) -> BTreeMap<u64, InstanceStation> {
+        let recorded: Vec<_> = self
+            .lock()
             .observed
             .iter()
-            .filter_map(|((_, name), outcome)| {
-                let id = name.strip_prefix("instance-")?.parse::<u64>().ok()?;
-                Some((id, outcome.clone()))
-            })
-            .collect()
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let mut report = BTreeMap::new();
+        for ((project, name), (outcome, run)) in recorded {
+            let current = match running_since(&project, &name) {
+                Ok(Some(now)) => run.as_ref().is_none_or(|run| *run == now),
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if !current {
+                let mut entries = self.lock();
+                let key = (project, name);
+                // Drop it unless it was re-recorded meanwhile.
+                if entries.observed.get(&key).is_some_and(|(_, r)| *r == run) {
+                    entries.observed.remove(&key);
+                }
+                continue;
+            }
+            if let Some(id) = name
+                .strip_prefix("instance-")
+                .and_then(|id| id.parse::<u64>().ok())
+            {
+                report.insert(id, outcome);
+            }
+        }
+        report
     }
 
     /// Returns a cloned snapshot of all currently deferred `(project, instance_name)` pairs without
