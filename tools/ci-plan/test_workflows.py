@@ -485,6 +485,46 @@ class WorkflowTests(unittest.TestCase):
                  for job in (load(path.name).get("jobs") or {}).values()]
         self.assertEqual(names.count(github.CHECK), 1)
 
+    def test_gate_jobs_check_out_without_sparse_checkout(self):
+        # A sparse checkout implies --filter=blob:none, whose promisor fetch at checkout time
+        # has no retry: one GitHub HTTPS blip then fails the gate.
+        for name in ("verdict", "required"):
+            for step in self.jobs[name]["steps"]:
+                if str(step.get("uses", "")).startswith("actions/checkout@"):
+                    self.assertNotIn("sparse-checkout", step.get("with", {}), name)
+                    self.assertNotIn("filter", step.get("with", {}), name)
+
+    def test_plan_and_gate_jobs_retry_checkout_with_backoff(self):
+        pinned = "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+        expected_with = {
+            "plan": {"fetch-depth": 2, "persist-credentials": False},
+            "verdict": {"persist-credentials": False},
+            "required": {"persist-credentials": False},
+        }
+        for name, with_ in expected_with.items():
+            with self.subTest(job=name):
+                steps = self.jobs[name]["steps"]
+                checkouts = [i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/checkout@")]
+                self.assertEqual(len(checkouts), 3)
+                # The attempts and their waits lead the job, before any step reads the tree.
+                self.assertEqual(checkouts, [0, 2, 4])
+                ids = [steps[i]["id"] for i in checkouts]
+                self.assertEqual(len(set(ids)), 3)
+                for i in checkouts:
+                    self.assertEqual(steps[i]["uses"], pinned)
+                    self.assertEqual(steps[i]["with"], with_)
+                first, second, third = (steps[i] for i in checkouts)
+                self.assertNotIn("if", first)
+                self.assertIs(first["continue-on-error"], True)
+                self.assertEqual(second["if"], f"steps.{ids[0]}.outcome == 'failure'")
+                self.assertIs(second["continue-on-error"], True)
+                self.assertEqual(third["if"], f"steps.{ids[1]}.outcome == 'failure'")
+                self.assertNotIn("continue-on-error", third)
+                for wait, previous, seconds in ((steps[1], ids[0], 30), (steps[3], ids[1], 60)):
+                    self.assertEqual(wait["if"], f"steps.{previous}.outcome == 'failure'")
+                    self.assertEqual(wait["run"], f"sleep {seconds}")
+                    self.assertNotIn("continue-on-error", wait)
+
     def test_only_the_plan_job_reads_pull_requests(self):
         # The proof lookup reads pull requests and their events (github.py proof); read access only.
         self.assertEqual(self.ci["permissions"], {"contents": "read"})

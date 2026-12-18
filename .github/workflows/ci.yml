@@ -117,7 +117,33 @@ jobs:
       runner_conn_gpui_core: ${{ steps.linux_lease.outputs.runner_conn_gpui_core }}
       runner_conn_ios_bindings: ${{ steps.linux_lease.outputs.runner_conn_ios_bindings }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # GitHub HTTPS outages can outlast actions/checkout's own ~36s of fetch retries, so
+      # retry the whole checkout twice more after 30s and 60s; the last attempt fails the job.
+      - name: Checkout (attempt 1)
+        id: plan_checkout_1
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Wait before checkout attempt 2
+        if: steps.plan_checkout_1.outcome == 'failure'
+        run: sleep 30
+      - name: Checkout (attempt 2)
+        id: plan_checkout_2
+        if: steps.plan_checkout_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Wait before checkout attempt 3
+        if: steps.plan_checkout_2.outcome == 'failure'
+        run: sleep 60
+      - name: Checkout (attempt 3)
+        id: plan_checkout_3
+        if: steps.plan_checkout_2.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 2
           persist-credentials: false
@@ -1186,10 +1212,33 @@ jobs:
     outputs:
       run_attempt: ${{ steps.verify_checks.outputs.run_attempt }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # GitHub HTTPS outages can outlast actions/checkout's own ~36s of fetch retries, so
+      # retry the whole checkout twice more after 30s and 60s; the last attempt fails the job.
+      - name: Checkout (attempt 1)
+        id: verdict_checkout_1
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: tools/ci-plan
+      - name: Wait before checkout attempt 2
+        if: steps.verdict_checkout_1.outcome == 'failure'
+        run: sleep 30
+      - name: Checkout (attempt 2)
+        id: verdict_checkout_2
+        if: steps.verdict_checkout_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Wait before checkout attempt 3
+        if: steps.verdict_checkout_2.outcome == 'failure'
+        run: sleep 60
+      - name: Checkout (attempt 3)
+        id: verdict_checkout_3
+        if: steps.verdict_checkout_2.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Verify every check
         id: verify_checks
         env:
@@ -1735,10 +1784,33 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # GitHub HTTPS outages can outlast actions/checkout's own ~36s of fetch retries, so
+      # retry the whole checkout twice more after 30s and 60s; the last attempt fails the job.
+      - name: Checkout (attempt 1)
+        id: required_checkout_1
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: tools/ci-plan
+      - name: Wait before checkout attempt 2
+        if: steps.required_checkout_1.outcome == 'failure'
+        run: sleep 30
+      - name: Checkout (attempt 2)
+        id: required_checkout_2
+        if: steps.required_checkout_1.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Wait before checkout attempt 3
+        if: steps.required_checkout_2.outcome == 'failure'
+        run: sleep 60
+      - name: Checkout (attempt 3)
+        id: required_checkout_3
+        if: steps.required_checkout_2.outcome == 'failure'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       # Every selected job succeeded and every other job was skipped: a failed, cancelled,
       # skipped or absent selected job fails, and so does a job that ran unselected. Checks
       # verdict must have passed, and the release and Apple signing-input jobs ran exactly when
