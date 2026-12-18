@@ -38,6 +38,7 @@ pub mod converge;
 pub mod db;
 pub mod extension_host;
 pub mod firewall;
+pub mod hub_backup;
 pub mod lan;
 pub mod locks;
 pub mod logs;
