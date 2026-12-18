@@ -543,7 +543,10 @@ async fn vpn_tools_use_the_same_access_and_dispatch_as_http(app: Application) {
 fn split_topology_agent() -> Application {
     crate::app::testing_with(|state| {
         state.domain_suffix = "mesh".into();
-        state.agent_nats_url = "nats://10.44.0.7:4222".into();
+        state.broker = Arc::new(orbit_gateway_core::EffectiveBroker::from_env_values(
+            None,
+            Some("nats://10.44.0.7:4222".into()),
+        ));
         state.realtime_url = Some("wss://control.mesh:4223".into());
         let agent = Agent::new(|kind, _| match kind {
             action::VPN_CONVERGE => Ok(json!({
@@ -745,7 +748,7 @@ async fn split_topology_separates_serving_access_ordinary_and_role_dns_reverb_an
         realtime_body["data"]["auth_endpoint"],
         "/api/v1/realtime/auth"
     );
-    assert_eq!(s.agent_nats_url.as_ref(), "nats://10.44.0.7:4222");
+    assert_eq!(s.broker.agent_url(), "nats://10.44.0.7:4222");
     let (status, ws_registry) = call(&s, Method::GET, "/api/v1/websocket-registry", None).await;
     assert_eq!(status, StatusCode::OK, "{ws_registry}");
 
