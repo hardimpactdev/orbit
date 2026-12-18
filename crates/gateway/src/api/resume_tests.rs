@@ -1,8 +1,9 @@
 //! A Gateway restart in the middle of an Operation: the first Gateway stops while its order is with the agent, the
 //! second one, on the same database file, starts again. A durable Operation (`node.add`, `instance.create`,
-//! `instance.deploy`, `instance.transfer`, `node.converge`) resumes from its input, steps and records and finishes, and
-//! the agent carried out each order once: the order sent again is answered from its journal. A short one ends `failed`
-//! with `operation.interrupted`, its records released for a retry, and never held a secret in the database.
+//! `instance.deploy`, `instance.transfer`, `node.converge`, `node.role_relocate`) resumes from its input, steps and
+//! records and finishes, and the agent carried out each order once: the order sent again is answered from its journal.
+//! A short one ends `failed` with `operation.interrupted`, its records released for a retry, and never held a secret in
+//! the database.
 
 use std::sync::Arc;
 
@@ -20,11 +21,25 @@ use crate::db::{
 };
 use crate::operations;
 
+/// A node whose Reverb listener never gets the websocket registry.
+const UNREACHABLE_LISTENER: &str = "10.0.0.66";
+/// A public Route domain whose DNS never names the ingress target.
+const UNMOVED_DOMAIN: &str = "unmoved.example.test";
+
 /// The install id of every agent swap the fake agent starts.
 const SWAP: &str = "6f1c2b9e-3a4d-4e5f-8a7b-9c0d1e2f3a4b";
 
 /// The agent's answer to each action, as far as the Gateway reads it.
 fn answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+    if kind == action::WEBSOCKET_LISTENER && params["listener"]["address"] == UNREACHABLE_LISTENER {
+        return Err("the registry did not reach Reverb".into());
+    }
+    if kind == action::ROUTE_INGRESS_WATCH && params["names"] == json!([UNMOVED_DOMAIN]) {
+        return Err(orbit_proto::ActionError::coded(
+            "ingress.dns_unchanged",
+            "DNS still names the source",
+        ));
+    }
     Ok(match kind {
         orbit_proto::rpc::kind::WEBSOCKET_HEALTH => json!(true),
         action::DATABASE_SERVER_CREATE => {
@@ -85,6 +100,9 @@ enum After {
     Resumed,
     /// A short one ends `failed` with `operation.interrupted` and sends nothing again.
     Interrupted,
+    /// A durable job that was rolling back resumes its rollback: it sends its order again and ends `failed` with the
+    /// failure that started the rollback.
+    RolledBack,
 }
 
 /// Runs the request `setup` answers on a Gateway and stops that Gateway while the agent holds the receipt of its
@@ -113,11 +131,11 @@ fn restart_with(
     restart(After::Resumed, None, setup, between, check);
 }
 
-/// The agent holds the receipts of orders of `held` (every receipt when `None`): the first Gateway stops once the
-/// agent carried out an order of that kind.
+/// The agent holds the receipts of orders of `held` from its Nth (1-based) order of that kind on (every receipt when
+/// `None`): the first Gateway stops once the agent carried out the Nth order of that kind.
 fn restart(
     after: After,
-    held: Option<&str>,
+    held: Option<(&str, usize)>,
     setup: impl AsyncFnOnce(&Agent, &TestState) -> (Method, String, Option<Value>),
     between: impl AsyncFnOnce(&TestState),
     check: impl AsyncFnOnce(Value, Vec<Run>),
@@ -134,17 +152,19 @@ fn restart(
         let state = state(&first).await;
         let (method, uri, body) = setup(&agent, &state).await;
         match held {
-            Some(kind) => agent.hold_kind(kind),
+            Some((kind, nth)) => agent.hold_nth_kind(kind, nth),
             None => agent.hold(true),
         }
         let (status, res) = call(&state, method, &uri, body).await;
         assert_eq!(status, StatusCode::ACCEPTED, "{res}");
         let id = res["data"]["id"].as_str().unwrap().to_owned();
         let reached = || {
-            agent
-                .runs()
-                .iter()
-                .any(|r| r.order.starts_with(&id) && held.is_none_or(|k| r.kind == k))
+            let runs = agent.runs();
+            let mut ran = runs.iter().filter(|r| r.order.starts_with(&id));
+            match held {
+                Some((kind, nth)) => ran.filter(|r| r.kind == kind).count() >= nth,
+                None => ran.next().is_some(),
+            }
         };
         for _ in 0..200 {
             if reached() {
@@ -183,6 +203,13 @@ fn restart(
                 assert!(
                     !agent.resent().is_empty(),
                     "the resumed job did not send its order again"
+                );
+            }
+            After::RolledBack => {
+                assert_eq!(done["status"], "failed", "{done}");
+                assert!(
+                    !agent.resent().is_empty(),
+                    "the resumed rollback did not send its order again"
                 );
             }
             After::Interrupted => {
@@ -1464,6 +1491,7 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
             address: "10.253.0.20".into(),
             conn_from: Some(3800),
             conn_to: Some(3800),
+            production: None,
         };
 
         // Hold rollback's restore order so the first Gateway stops mid-rollback, AFTER rollback
@@ -1580,6 +1608,220 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A single-node production `instance.transfer` whose destination import fails, and whose rollback is cut short by a
+/// Gateway restart while the source restore is with the agent, finishes the rollback after the restart: the destination's
+/// partial release goes once, the source's live release is restored with its routes and readiness, no forward step
+/// replays, and the Instance keeps its live and old releases on the source.
+#[test]
+fn instance_transfer_production_resumed_mid_rollback_restores_the_source_release() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// The destination's readiness check fails until the first Gateway stops.
+    static IMPORT_FAILS: AtomicBool = AtomicBool::new(true);
+    const LIVE: &str = "1111111111111111111111111111111111111111";
+    const OLD: &str = "0000000000000000000000000000000000000000";
+
+    fn transfer_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+        Ok(match kind {
+            action::INSTANCE_TRANSFER_EXPORT => {
+                json!({"sha256": "a".repeat(64), "bytes": 4096})
+            }
+            action::INSTANCE_TRANSFER_IMPORT if IMPORT_FAILS.load(Ordering::Relaxed) => {
+                return Err(orbit_proto::ActionError::coded(
+                    "deployment.not_ready",
+                    "/up answered 500",
+                ));
+            }
+            action::INSTANCE_TRANSFER_IMPORT => json!({
+                "container": "instance-1-111111111111", "address": "10.253.1.9",
+                "artifact": params["artifact"],
+            }),
+            action::INSTANCE_TRANSFER_RESTORE => json!({
+                "container": "instance-1-111111111111", "address": params["address"],
+            }),
+            _ => answer(kind, params)?,
+        })
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "orbit-transfer-production-rollback-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(transfer_answer);
+    let artifact = format!("sha256:{}", "c".repeat(64));
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (op_id, inst_id) = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        let now = Utc::now();
+        for (node, host) in [("src", "10.0.0.11"), ("dst", "10.0.0.12")] {
+            db::insert_node(node, host, &[], now).await.unwrap();
+            db::set_role(node, "app-prod", "active", now).await.unwrap();
+            db::record_seal_key(node, &agent.seal_key(node))
+                .await
+                .unwrap();
+            crate::presence::test_seen(node, "0.1.0", now)
+                .await
+                .unwrap();
+        }
+        let inst_id = orbit_gateway_test_support::instance_on(
+            "src",
+            "shop",
+            "laravel-app",
+            idb::status::ACTIVE,
+        )
+        .await;
+        idb::set_production(inst_id, inst_id, "main", LIVE, now)
+            .await
+            .unwrap();
+        idb::set_release(
+            inst_id,
+            &idb::Release {
+                container: Some("instance-1-111111111111"),
+                address: Some("10.253.0.9"),
+                live: Some(LIVE),
+                old: Some(OLD),
+                artifact: Some(&artifact),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let route_id = rdb::insert(
+            &rdb::NewRoute {
+                domain: "shop.example.com".into(),
+                publication: "public".into(),
+                node: "src".into(),
+                instance_id: Some(inst_id),
+                web_root: None,
+                upstream: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(route_id, "active", now).await.unwrap();
+
+        // The rollback holds at the source restore, after it destroyed the destination's partial release.
+        agent.hold_kind(action::INSTANCE_TRANSFER_RESTORE);
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            &format!("/api/v1/instances/{inst_id}/transfer"),
+            Some(json!({"node": "dst"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let op_id = res["data"]["id"].as_str().unwrap().to_owned();
+        // The admission recorded the flavor: a resumed Operation moves the same release.
+        assert_eq!(res["data"]["input"]["flavor"], "production");
+        let op: uuid::Uuid = op_id.parse().unwrap();
+        let reached = || {
+            agent
+                .runs()
+                .iter()
+                .any(|r| r.order.starts_with(&op_id) && r.kind == action::INSTANCE_TRANSFER_RESTORE)
+        };
+        for _ in 0..200 {
+            if reached() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            reached(),
+            "rollback never reached restore: {:?}",
+            agent.runs()
+        );
+        assert!(
+            db::operation_step(op, "rollback.start")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db::operation_step(op, "rollback.destroy")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // The import would succeed now: an unfixed resume would go forward and destroy the source.
+        IMPORT_FAILS.store(false, Ordering::Relaxed);
+        (op_id, inst_id)
+    }));
+    agent.hold(false);
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &op_id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["error_code"], "deployment.not_ready", "{done}");
+
+        let inst = idb::get(inst_id).await.unwrap().unwrap();
+        assert_eq!(inst.node, "src");
+        assert_eq!(inst.container.as_deref(), Some("instance-1-111111111111"));
+        assert_eq!(inst.address.as_deref(), Some("10.253.0.9"));
+        assert_eq!(inst.release_live.as_deref(), Some(LIVE));
+        assert_eq!(inst.release_old.as_deref(), Some(OLD));
+        assert!(
+            rdb::for_instance(inst_id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.node == "src")
+        );
+
+        let runs: Vec<Run> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.order.starts_with(&op_id))
+            .collect();
+        // Only the destination's partial release was destroyed, as a production release.
+        let destroys: Vec<&Run> = runs
+            .iter()
+            .filter(|r| r.kind == action::INSTANCE_DESTROY)
+            .collect();
+        assert_eq!(destroys.len(), 1, "{destroys:?}");
+        assert_eq!(destroys[0].node, "dst");
+        assert_eq!(destroys[0].params["flavor"], "production");
+        let restore = runs
+            .iter()
+            .find(|r| r.kind == action::INSTANCE_TRANSFER_RESTORE)
+            .unwrap();
+        assert_eq!(restore.node, "src");
+        assert_eq!(restore.params["flavor"], "production");
+        assert_eq!(restore.params["address"], "10.253.0.9");
+        assert_eq!(
+            restore.params["routes"],
+            json!([{"domain": "shop.example.com", "publication": "public"}])
+        );
+        // A production restore checks readiness itself: no development wake follows, and no forward step replayed.
+        assert!(
+            runs.iter().all(|r| r.kind != action::INSTANCE_WAKE),
+            "{runs:?}"
+        );
+        assert_eq!(
+            runs.iter()
+                .filter(|r| r.kind == action::INSTANCE_TRANSFER_IMPORT)
+                .count(),
+            1
+        );
+        assert_eq!(
+            agent.resent(),
+            [format!(
+                "{op_id}.instance.transfer-restore.rollback-restore"
+            )]
         );
     }));
     std::fs::remove_dir_all(&dir).unwrap();
@@ -2227,7 +2469,7 @@ fn secret_bearing_endpoints_emit_no_plain_secrets_on_the_wire() {
 fn instance_create_resumes_mid_attach_after_gateway_restart() {
     restart(
         After::Resumed,
-        Some(action::INSTANCE_CREATE),
+        Some((action::INSTANCE_CREATE, 1)),
         async |agent, state| {
             fleet(agent).await;
             let server = ddb::get_server("pg").await.unwrap().unwrap();
@@ -2613,4 +2855,361 @@ fn a_short_operation_keeps_its_secret_out_of_the_database() {
             assert_operations_hold_none_of(&[SECRET]).await;
         },
     );
+}
+
+/// One Gateway restart in the middle of a `node:role:relocate` from `src` to `dst`.
+struct RelocateInterrupt {
+    role: &'static str,
+    /// The agent holds receipts from the Nth order of this kind on: the first Gateway stops there.
+    held: (&'static str, usize),
+    /// The step the relocation recorded last before the Gateway stopped.
+    recorded: &'static str,
+    /// A later step it had not recorded yet.
+    unrecorded: &'static str,
+    /// Whether the target fails before the cutover, so the resumed job finishes a rollback.
+    rollback: bool,
+    /// Every order the agent carried out, once each and in order, as `<node> <order id without the Operation id>`;
+    /// `{instance}` stands for the attached Instance's id.
+    orders: &'static [&'static str],
+}
+
+impl RelocateInterrupt {
+    fn label(&self) -> String {
+        let (kind, nth) = self.held;
+        format!("{} relocate held at {kind} #{nth}", self.role)
+    }
+}
+
+const WEBSOCKET_MOVED: &[&str] = &[
+    "dst role.add.websocket",
+    "dst websocket.listener.role-websocket",
+    "apps instance.connection-environment.switch-{instance}",
+    "src role.remove.retire-source",
+];
+const WEBSOCKET_ROLLED_BACK: &[&str] = &[
+    "dst role.add.websocket",
+    "dst websocket.listener.role-websocket",
+    "dst role.remove.rollback-target",
+];
+const INGRESS_MOVED: &[&str] = &[
+    "dst role.add.ingress",
+    "dst route.caddy-change.publish",
+    "dst route.ingress-watch.watch",
+    "dst route.caddy-change.unmark-target",
+    "src route.caddy-change.unpublish-source",
+    "src role.remove.retire-source",
+];
+const INGRESS_ROLLED_BACK: &[&str] = &[
+    "dst role.add.ingress",
+    "dst route.caddy-change.publish",
+    "dst route.ingress-watch.watch",
+    "dst route.caddy-change.unpublish-target",
+    "dst role.remove.rollback-target",
+];
+
+/// Seeds a relocation of `role` from online `src` (10.0.0.10) to online, role-free `dst` at `target`. A websocket
+/// relocation also gets online `apps` with an Instance attached to app `chat` on `src`'s Reverb; an ingress
+/// relocation gets one public Route on `src` at `domain`.
+async fn relocation_fleet(agent: &Agent, role: &str, target: &str, domain: &str) {
+    let now = Utc::now();
+    for (node, host, roles) in [
+        ("src", "10.0.0.10", &[role][..]),
+        ("dst", target, &[][..]),
+        ("apps", "10.0.0.12", &["app-dev"][..]),
+    ] {
+        if node == "apps" && role != "websocket" {
+            continue;
+        }
+        db::insert_node(node, host, &[], now).await.unwrap();
+        for role in roles {
+            db::set_role(node, role, "active", now).await.unwrap();
+        }
+        db::record_seal_key(node, &agent.seal_key(node))
+            .await
+            .unwrap();
+        crate::presence::test_seen(node, "0.1.0", now)
+            .await
+            .unwrap();
+    }
+    if role == "websocket" {
+        let instance = orbit_gateway_test_support::instance_on(
+            "apps",
+            "shop",
+            "laravel-app",
+            idb::status::ACTIVE,
+        )
+        .await;
+        let registry = wdb::version().await.unwrap();
+        wdb::record_node(&wdb::NodeRecord {
+            node: "src".into(),
+            epoch: registry.epoch,
+            revision: registry.revision,
+            address: "10.0.0.10".into(),
+            bridge_address: None,
+            applied_at: now,
+        })
+        .await
+        .unwrap();
+        wdb::create("chat", "chat-id", "chat-key", "chat-secret", now)
+            .await
+            .unwrap()
+            .unwrap();
+        let chat = wdb::get("chat").await.unwrap().unwrap();
+        wdb::set_target(instance, chat.id, now).await.unwrap();
+    } else {
+        let route = rdb::insert(
+            &rdb::NewRoute {
+                domain: domain.into(),
+                publication: "public".into(),
+                node: "src".into(),
+                instance_id: None,
+                web_root: None,
+                upstream: Some("http://10.0.0.20:8080".into()),
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(route, "active", now).await.unwrap();
+    }
+}
+
+/// A Gateway restart after each step a `websocket` or `ingress` relocation records, forward and in its rollback: the
+/// restarted Gateway retakes both nodes, sends the order it was waiting on again under the same id, carries out every
+/// other order once and in order, and ends with the role on exactly one node.
+#[test]
+fn relocate_resumes_cleanly_after_prepare_cutover_and_rollback_interrupts() {
+    let cases = [
+        // Prepare: the target is taking the role.
+        RelocateInterrupt {
+            role: "websocket",
+            held: (action::ROLE_ADD, 1),
+            recorded: "target.preparing",
+            unrecorded: "cutover",
+            rollback: false,
+            orders: WEBSOCKET_MOVED,
+        },
+        RelocateInterrupt {
+            role: "websocket",
+            held: (action::WEBSOCKET_LISTENER, 1),
+            recorded: "target.preparing",
+            unrecorded: "cutover",
+            rollback: false,
+            orders: WEBSOCKET_MOVED,
+        },
+        RelocateInterrupt {
+            role: "websocket",
+            held: (action::INSTANCE_CONNECTION_ENVIRONMENT, 1),
+            recorded: "instance.1.binding",
+            unrecorded: "cutover",
+            rollback: false,
+            orders: WEBSOCKET_MOVED,
+        },
+        // Post-cutover retirement of the source.
+        RelocateInterrupt {
+            role: "websocket",
+            held: (action::ROLE_REMOVE, 1),
+            recorded: "cutover",
+            unrecorded: "source.removed",
+            rollback: false,
+            orders: WEBSOCKET_MOVED,
+        },
+        // Rollback: the target's listener failed.
+        RelocateInterrupt {
+            role: "websocket",
+            held: (action::ROLE_REMOVE, 1),
+            recorded: "target.rollback",
+            unrecorded: "cutover",
+            rollback: true,
+            orders: WEBSOCKET_ROLLED_BACK,
+        },
+        RelocateInterrupt {
+            role: "ingress",
+            held: (action::ROLE_ADD, 1),
+            recorded: "target.preparing",
+            unrecorded: "target.publishing",
+            rollback: false,
+            orders: INGRESS_MOVED,
+        },
+        RelocateInterrupt {
+            role: "ingress",
+            held: (action::ROUTE_CADDY_CHANGE, 1),
+            recorded: "target.publishing",
+            unrecorded: "cutover",
+            rollback: false,
+            orders: INGRESS_MOVED,
+        },
+        RelocateInterrupt {
+            role: "ingress",
+            held: (action::ROUTE_INGRESS_WATCH, 1),
+            recorded: "target.publishing",
+            unrecorded: "cutover",
+            rollback: false,
+            orders: INGRESS_MOVED,
+        },
+        // Post-cutover withdrawal: the target drops its marks, then the source withdraws the moved sites.
+        RelocateInterrupt {
+            role: "ingress",
+            held: (action::ROUTE_CADDY_CHANGE, 2),
+            recorded: "cutover",
+            unrecorded: "source.withdrawn",
+            rollback: false,
+            orders: INGRESS_MOVED,
+        },
+        RelocateInterrupt {
+            role: "ingress",
+            held: (action::ROUTE_CADDY_CHANGE, 3),
+            recorded: "cutover",
+            unrecorded: "source.withdrawn",
+            rollback: false,
+            orders: INGRESS_MOVED,
+        },
+        // Post-cutover retirement of the source.
+        RelocateInterrupt {
+            role: "ingress",
+            held: (action::ROLE_REMOVE, 1),
+            recorded: "source.withdrawn",
+            unrecorded: "source.removed",
+            rollback: false,
+            orders: INGRESS_MOVED,
+        },
+        // Rollback: DNS never named the target. First the target unpublishes, then it drops the role.
+        RelocateInterrupt {
+            role: "ingress",
+            held: (action::ROUTE_CADDY_CHANGE, 2),
+            recorded: "target.rollback",
+            unrecorded: "cutover",
+            rollback: true,
+            orders: INGRESS_ROLLED_BACK,
+        },
+        RelocateInterrupt {
+            role: "ingress",
+            held: (action::ROLE_REMOVE, 1),
+            recorded: "target.rollback",
+            unrecorded: "cutover",
+            rollback: true,
+            orders: INGRESS_ROLLED_BACK,
+        },
+    ];
+    for case in &cases {
+        let label = case.label();
+        let label = label.as_str();
+        let role = case.role;
+        let target = if case.rollback && role == "websocket" {
+            UNREACHABLE_LISTENER
+        } else {
+            "10.0.0.11"
+        };
+        let domain = if case.rollback {
+            UNMOVED_DOMAIN
+        } else {
+            "shop.example.test"
+        };
+        restart(
+            if case.rollback {
+                After::RolledBack
+            } else {
+                After::Resumed
+            },
+            Some(case.held),
+            async |agent, _| {
+                relocation_fleet(agent, role, target, domain).await;
+                (
+                    Method::POST,
+                    format!("/api/v1/nodes/dst/roles/{role}/relocate"),
+                    Some(json!({"force": true})),
+                )
+            },
+            async |_| {
+                // Presence lives in each Gateway's memory: the restarted one hears the nodes again.
+                for node in ["src", "dst", "apps"] {
+                    crate::presence::test_seen(node, "0.1.0", Utc::now())
+                        .await
+                        .unwrap();
+                }
+                let filter = db::OperationFilter {
+                    kind: Some(operations::relocate::KIND),
+                    ..Default::default()
+                };
+                let (_, op) = db::list_operations(&filter, 1).await.unwrap().remove(0);
+                assert!(
+                    db::operation_step(op.id, case.recorded)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    "{label}: {} was not recorded",
+                    case.recorded
+                );
+                assert!(
+                    db::operation_step(op.id, case.unrecorded)
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{label}: {} was recorded early",
+                    case.unrecorded
+                );
+            },
+            async |done, runs| {
+                let id = done["id"].as_str().unwrap();
+                let instance: i64 = db::sql("SELECT COALESCE(MAX(id), 0) FROM instances")
+                    .unwrap()
+                    .scalar()
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let ran: Vec<String> = runs
+                    .iter()
+                    .map(|r| {
+                        let order = r.order.strip_prefix(&format!("{id}.")).unwrap_or(&r.order);
+                        format!("{} {order}", r.node)
+                    })
+                    .collect();
+                let expected: Vec<String> = case
+                    .orders
+                    .iter()
+                    .map(|o| o.replace("{instance}", &instance.to_string()))
+                    .collect();
+                assert_eq!(ran, expected, "{label}");
+                let (holder, free) = if case.rollback {
+                    ("src", "dst")
+                } else {
+                    ("dst", "src")
+                };
+                assert_eq!(
+                    db::get_role(holder, role).await.unwrap().unwrap().status,
+                    "active",
+                    "{label}"
+                );
+                assert!(db::get_role(free, role).await.unwrap().is_none(), "{label}");
+                if case.rollback {
+                    let error = done["error"].as_str().unwrap_or_default();
+                    let expected = if role == "websocket" {
+                        "the registry did not reach Reverb"
+                    } else {
+                        "DNS still names the source"
+                    };
+                    assert!(error.contains(expected), "{label}: {done}");
+                    assert!(!error.contains("Target cleanup failed"), "{label}: {done}");
+                } else {
+                    assert_eq!(done["result"]["role"], role, "{label}: {done}");
+                    assert_eq!(done["result"]["to"], "dst", "{label}: {done}");
+                }
+                if role == "ingress" {
+                    let route = rdb::on_node(holder).await.unwrap();
+                    assert_eq!(route.len(), 1, "{label}");
+                    assert!(rdb::on_node(free).await.unwrap().is_empty(), "{label}");
+                } else {
+                    let stored = db::get_operation(id.parse().unwrap())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(stored.input["instance_ids"], json!([instance]), "{label}");
+                    if !case.rollback {
+                        assert!(wdb::node_record("src").await.unwrap().is_none(), "{label}");
+                    }
+                }
+            },
+        );
+    }
 }

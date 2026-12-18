@@ -71,10 +71,17 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
                 input.provider_instance_id.as_deref(),
                 input.env.take(),
             )?;
-            r.refuse_bound(&input.thread_id).await?;
+            let bound = r.folder_of(&input.thread_id).await?;
             m.adopt_t3_history(&input.thread_id, &input.terminal_id)
                 .await;
-            let worktree = r.worktree_of(&input.thread_id, &input.cwd).await;
+            let worktree = match &bound {
+                Some(folder) => {
+                    input.cwd = within_folder(folder, &input.cwd);
+                    input.worktree_path = Some(None);
+                    None
+                }
+                None => r.worktree_of(&input.thread_id, &input.cwd).await,
+            };
             if let Some(w) = &worktree {
                 input.worktree_path = Some(Some(w.worktree_path.clone()));
             }
@@ -115,7 +122,7 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
                 let launches = m.attach_starts_shell(&input);
                 let mut worktree = None;
                 if launches {
-                    r.refuse_bound(&input.thread_id).await?;
+                    let bound = r.folder_of(&input.thread_id).await?;
                     m.adopt_t3_history(&input.thread_id, &input.terminal_id)
                         .await;
                     input.env = launch_env(
@@ -124,7 +131,12 @@ pub fn register(table: &mut MethodTable, deps: &Deps) {
                         input.env.take(),
                     )?;
                     let cwd = input.cwd.as_deref().unwrap_or_default();
-                    worktree = r.worktree_of(&input.thread_id, cwd).await;
+                    if let Some(folder) = &bound {
+                        input.cwd = Some(within_folder(folder, cwd));
+                        input.worktree_path = Some(None);
+                    } else {
+                        worktree = r.worktree_of(&input.thread_id, cwd).await;
+                    }
                     if let Some(w) = &worktree {
                         input.worktree_path = Some(Some(w.worktree_path.clone()));
                     }
@@ -266,19 +278,15 @@ struct Restore {
 }
 
 impl Restore {
-    /// Terminals do not serve a thread bound to its own folder yet: the launch stops before
-    /// any history, lease or folder work, and never starts in the project root instead.
-    async fn refuse_bound(&self, thread_id: &str) -> Result<(), Failure> {
+    /// The canonical folder a bound thread works in, checked on disk; `None` for a thread
+    /// without a binding. A malformed binding or a missing or retargeted folder stops the
+    /// launch before any history, lease or folder work: it never starts in a worktree, the
+    /// project root, `$HOME` or `/` instead.
+    async fn folder_of(&self, thread_id: &str) -> Result<Option<String>, Failure> {
         let Some(engine) = &self.engine else {
-            return Ok(());
+            return Ok(None);
         };
-        match engine.thread_folder_bound(thread_id).await {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(Failure::die(conn_engine::directory::unsupported(
-                "A terminal",
-            ))),
-            Err(e) => Err(Failure::die(e)),
-        }
+        engine.thread_folder(thread_id).await.map_err(Failure::die)
     }
 
     /// The thread's worktree when the terminal's `cwd` lies in it; the launch records its path,
@@ -319,6 +327,22 @@ impl Restore {
             }
             _ => false,
         }
+    }
+}
+
+/// The directory a bound thread's terminal starts in: `cwd` when it lies inside `folder`
+/// (relative to it, or absolute below it), and `folder` itself for any other `cwd`, such as
+/// the project root, a worktree, `$HOME` or `/`. The same input always gives the same
+/// directory, so a reopen keeps its running shell.
+fn within_folder(folder: &str, cwd: &str) -> String {
+    let root = PathBuf::from(folder);
+    let target = conn_files::paths::normalize(&root.join(cwd));
+    if conn_files::paths::is_within(&target, &root)
+        && let Some(target) = target.to_str()
+    {
+        target.to_owned()
+    } else {
+        folder.to_owned()
     }
 }
 
@@ -951,36 +975,163 @@ mod tests {
         );
     }
 
-    /// A thread bound to its own folder gets no terminal, neither in its folder nor in its
-    /// project's root: open and a launching attach both fail, and no shell starts.
+    /// The text `pwd` prints in a terminal attached as request `id`.
+    async fn printed_pwd(client: &mut Client, id: i64, terminal: &str) -> String {
+        client.request(
+            id + 1,
+            "terminal.write",
+            json!({"threadId": crate::methods::folder_binding_fixture::THREAD,
+                "terminalId": terminal, "data": "echo \"pwd:$(pwd):end\"\n"}),
+        );
+        let mut seen = String::new();
+        loop {
+            let Some((_, frame)) = client.next(Duration::from_secs(15)).await else {
+                panic!("no pwd from {terminal}; the shell printed {seen:?}");
+            };
+            if frame["_tag"] != "Chunk" || frame["requestId"] != id {
+                continue;
+            }
+            client.send(json!({"_tag": "Ack", "requestId": id}));
+            seen.push_str(&output(&frame));
+            // The echoed command line holds `$(`, the output does not.
+            let printed = seen
+                .match_indices("pwd:")
+                .map(|(start, _)| &seen[start + "pwd:".len()..])
+                .filter(|rest| !rest.starts_with("$("))
+                .find_map(|rest| rest.find(":end").map(|end| rest[..end].to_owned()));
+            if let Some(value) = printed {
+                return value;
+            }
+        }
+    }
+
+    /// A thread bound to its own folder gets its terminals in that folder: open and a
+    /// launching attach start there whatever `cwd` the client names outside it (the project
+    /// root, `$HOME`, `/`), a `cwd` inside it is kept, and a reopen or reconnect keeps the
+    /// running shell. Once the folder is retargeted (replaced by a link) or missing, a new
+    /// launch is refused with the folder's error, no shell starts and nothing falls back to
+    /// the project root, while a running shell can still be rejoined.
     #[tokio::test(flavor = "current_thread")]
-    async fn folder_binding_terminals_refuse_a_bound_thread() {
+    async fn folder_binding_terminals_bind_to_thread_folder() {
         use crate::methods::folder_binding_fixture::{THREAD, bound};
         let b = bound("terminal", false).await;
+        std::fs::create_dir_all(format!("{}/sub", b.folder)).unwrap();
         let deps = Deps {
             engine: Some(b.engine()),
             ..Deps::default()
         };
         let mut client = Client::connect_with(&deps);
+        let launch = |terminal: &str, cwd: &str| {
+            json!({"threadId": THREAD, "terminalId": terminal, "cwd": cwd,
+                "cols": 80, "rows": 24, "env": {"PS1": "$ ", "HISTFILE": "/dev/null"}})
+        };
+        let sub = format!("{}/sub", b.folder);
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+        // terminal.open: (cwd asked, cwd used)
         let mut id = 0;
+        let mut pids = Vec::new();
+        for (cwd, used) in [
+            (b.folder.as_str(), b.folder.as_str()),
+            (b.project.as_str(), b.folder.as_str()),
+            ("/", b.folder.as_str()),
+            (home.as_str(), b.folder.as_str()),
+            ("sub", sub.as_str()),
+            (sub.as_str(), sub.as_str()),
+        ] {
+            id += 1;
+            client.request(id, "terminal.open", launch(&format!("o{id}"), cwd));
+            let frames = client.until(|f| is_exit(f, id)).await;
+            let exit = &frames.last().unwrap()["exit"];
+            assert_eq!(exit["_tag"], "Success", "open {cwd}: {exit}");
+            assert_eq!(exit["value"]["cwd"], used, "open {cwd}: {exit}");
+            assert_eq!(exit["value"]["worktreePath"], Value::Null, "{exit}");
+            pids.push(exit["value"]["pid"].clone());
+        }
+        // A reopen with the same input keeps the running shell.
+        client.request(20, "terminal.open", launch("o2", &b.project));
+        let frames = client.until(|f| is_exit(f, 20)).await;
+        let exit = &frames.last().unwrap()["exit"];
+        assert_eq!(exit["value"]["cwd"], b.folder.as_str(), "{exit}");
+        assert!(pids[1].is_i64(), "{pids:?}");
+        assert_eq!(exit["value"]["pid"], pids[1], "{exit}");
+
+        // A launching attach from the project root starts its shell in the folder.
+        client.request(30, "terminal.attach", launch("a1", &b.project));
+        let frames = client
+            .until(|f| (f["_tag"] == "Chunk" || f["_tag"] == "Exit") && f["requestId"] == 30)
+            .await;
+        let first = frames.last().unwrap();
+        assert_eq!(first["_tag"], "Chunk", "{first}");
+        assert_eq!(
+            first["values"][0]["snapshot"]["cwd"],
+            b.folder.as_str(),
+            "{first}"
+        );
+        client.send(json!({"_tag": "Ack", "requestId": 30}));
+        assert_eq!(printed_pwd(&mut client, 30, "a1").await, b.folder);
+
+        // Retargeted: the folder moved away and a link to the project took its place.
+        let moved = b.dir.join("moved");
+        std::fs::rename(&b.folder, &moved).unwrap();
+        std::os::unix::fs::symlink(&b.project, &b.folder).unwrap();
+        let refused = |frames: &[Value], why: &str, what: &str| {
+            assert!(
+                frames.iter().all(|f| f["_tag"] != "Chunk"),
+                "{what}: no shell output: {frames:#?}"
+            );
+            let exit = frames.last().unwrap();
+            assert_eq!(exit["exit"]["_tag"], "Failure", "{what}: {exit}");
+            let text = exit.to_string();
+            assert!(text.contains(why), "{what}: {text}");
+            assert!(text.contains(&b.folder), "{what}: {text}");
+        };
+        id = 40;
+        for (why, tag, cwd) in [
+            ("another path", "terminal.open", b.folder.clone()),
+            ("another path", "terminal.attach", b.project.clone()),
+        ] {
+            id += 1;
+            client.request(id, tag, launch(&format!("r{id}"), &cwd));
+            let frames = client.until(|f| is_exit(f, id)).await;
+            refused(&frames, why, &format!("retargeted {tag} {cwd}"));
+        }
+        // A reconnect joins the running shell as it is.
+        client.request(
+            50,
+            "terminal.attach",
+            json!({"threadId": THREAD, "terminalId": "a1"}),
+        );
+        let joined = client
+            .until(|f| (f["_tag"] == "Chunk" || f["_tag"] == "Exit") && f["requestId"] == 50)
+            .await;
+        let joined = joined.last().unwrap();
+        assert_eq!(joined["_tag"], "Chunk", "{joined}");
+        assert_eq!(
+            joined["values"][0]["snapshot"]["status"], "running",
+            "{joined}"
+        );
+        client.send(json!({"_tag": "Ack", "requestId": 50}));
+
+        // Missing: nothing at the folder's path.
+        std::fs::remove_file(&b.folder).unwrap();
+        id = 60;
         for tag in ["terminal.open", "terminal.attach"] {
             for cwd in [&b.folder, &b.project] {
                 id += 1;
-                client.request(
-                    id,
-                    tag,
-                    json!({"threadId": THREAD, "terminalId": format!("t{id}"), "cwd": cwd,
-                        "cols": 80, "rows": 24, "env": {"PS1": "$ ", "HISTFILE": "/dev/null"}}),
-                );
+                client.request(id, tag, launch(&format!("m{id}"), cwd));
                 let frames = client.until(|f| is_exit(f, id)).await;
-                assert!(
-                    frames.iter().all(|f| f["_tag"] != "Chunk"),
-                    "{tag} {cwd}: no shell output: {frames:#?}"
-                );
-                let exit = frames.last().unwrap();
-                assert_eq!(exit["exit"]["_tag"], "Failure", "{tag} {cwd}: {exit}");
-                assert!(exit.to_string().contains("own folder"), "{exit}");
+                refused(&frames, "no longer exists", &format!("missing {tag} {cwd}"));
             }
         }
+        assert!(
+            !std::path::Path::new(&b.folder).exists(),
+            "nothing recreated it"
+        );
+        client.request(
+            99,
+            "terminal.close",
+            json!({"threadId": THREAD, "deleteHistory": true}),
+        );
+        client.until(|f| is_exit(f, 99)).await;
     }
 }

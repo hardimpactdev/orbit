@@ -77,6 +77,8 @@ pub(super) struct Fake {
     pub(super) prompts: Mutex<Vec<String>>,
     /// How the Conn Server refuses the next agent turns, while set.
     pub(super) turn_refusal: Mutex<Option<Refusal>>,
+    /// The target of each agent turn sent, in order.
+    pub(super) targets: Mutex<Vec<orbit_proto::rpc::TaskTurnTarget>>,
     /// The `wake:{task}` locks, held as the Gateway holds them: by the wake's Operation until it ends.
     wake_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One-shot rendezvous for a test holding a task lock when a check finishes immediately.
@@ -436,13 +438,24 @@ impl Host for Fake {
         Box::pin(async move {
             self.awake("conn.instance_unavailable")?;
             self.prompts.lock().unwrap().push(call.prompt.clone());
+            self.targets.lock().unwrap().push(call.target.clone());
             let turn = self.called("task_turn");
             if let Some(refusal) = self.turn_refusal.lock().unwrap().clone() {
                 return Err(refusal);
             }
+            // A turn on an existing thread is answered on that thread, as the relay does.
+            let thread_id = match &call.target {
+                orbit_proto::rpc::TaskTurnTarget::Existing { thread_id }
+                | orbit_proto::rpc::TaskTurnTarget::Configure { thread_id, .. } => {
+                    thread_id.clone()
+                }
+                orbit_proto::rpc::TaskTurnTarget::New { .. } => {
+                    format!("thread-{}", call.request_id)
+                }
+            };
             Ok(AcceptedTaskTurn {
                 environment_id: "env".into(),
-                thread_id: format!("thread-{}", call.request_id),
+                thread_id,
                 run_id: format!("run-{turn}"),
             })
         })
@@ -2070,6 +2083,157 @@ async fn an_interactive_first_turn_the_conn_server_refuses_shows_the_refusal_and
     assert_eq!(fake.calls(), ["task_turn", "task_turn"]);
     let prompts = fake.prompts.lock().unwrap().clone();
     assert_eq!(prompts[0], prompts[1]);
+}
+
+/// The selection set on `task`'s implementer for its next or corrected request.
+async fn set_implementer(task: i64, model: &str, effort: &str, revision: i64) {
+    let input = crate::roles::SetInput::parse(&serde_json::json!({
+        "provider_instance_id": "claudeAgent",
+        "model": model,
+        "effort": effort,
+        "expected_revision": revision,
+    }))
+    .unwrap();
+    crate::roles::save(task, Role::Implementer, input)
+        .await
+        .unwrap();
+}
+
+/// 2E-20. The first turn launches an idle thread on X and its first send is refused: Hub has no thread yet, so the
+/// same request is resent as a launch with Y (refused again) and then with X. The relay configures the corrected
+/// selection on the replayed launch (`conn_relay` tests); Hub freezes each correction into the one request's row. A
+/// follow-up on the accepted thread is then refused after a `Configure` to Y: the Conn Server may have saved Y, so
+/// switching back to X, the thread's last accepted selection, configures X again rather than sending it as it is.
+/// One request ID and prompt per turn, one accepted row per turn on X, and a deduplicated replay sends nothing.
+#[laravel::test(app = app)]
+async fn refused_idle_thread_reconciles_last_configured_selection_including_switch_back_to_launch(
+    _app: Application,
+) {
+    use orbit_proto::rpc::TaskTurnTarget;
+    const TEXT: &str = "The Conn Server cannot run the task's model on its provider instance.";
+    let group = interactive_started().await;
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let refusal = Refusal::new(502, orbit_proto::rpc::TASK_MODEL_REFUSED, TEXT);
+    let Step::Agent(active) = store::workflow(group.id).await.unwrap().unwrap().step else {
+        panic!("expected the first turn")
+    };
+    let agent_id = active.id;
+    let launch = store::agent(agent_id).await.unwrap().launch_selection();
+    let x = launch.turn_model();
+    let y = crate::roles::Selection {
+        provider: "claudeAgent".into(),
+        model: "claude-sonnet-5-5".into(),
+        effort: Some("low".into()),
+    }
+    .turn_model();
+    let models = |targets: &[TaskTurnTarget]| -> Vec<_> {
+        targets
+            .iter()
+            .map(|target| match target {
+                TaskTurnTarget::New { model, .. } => ("new", model.clone()),
+                TaskTurnTarget::Configure { model, .. } => ("configure", model.clone()),
+                TaskTurnTarget::Existing { .. } => panic!("expected a selection in {target:?}"),
+            })
+            .collect()
+    };
+
+    // The first send on X is refused; corrected to Y, the same first turn is launched with Y and refused again.
+    *fake.turn_refusal.lock().unwrap() = Some(refusal.clone());
+    start(&host, group.id, None).await.unwrap();
+    set_implementer(group.id, "claude-sonnet-5-5", "low", 0).await;
+    start(&host, group.id, None).await.unwrap();
+    // Back to X: the same first turn is launched with X and accepted.
+    set_implementer(
+        group.id,
+        &launch.model,
+        launch.effort.as_deref().unwrap(),
+        1,
+    )
+    .await;
+    *fake.turn_refusal.lock().unwrap() = None;
+    start(&host, group.id, None).await.unwrap();
+    assert!(turn_accepted(
+        &store::workflow(group.id).await.unwrap().unwrap()
+    ));
+    assert_eq!(
+        models(&fake.targets.lock().unwrap()),
+        [("new", x.clone()), ("new", y.clone()), ("new", x.clone())]
+    );
+    let first_prompts = fake.prompts.lock().unwrap().clone();
+    assert!(first_prompts.iter().all(|p| *p == first_prompts[0]));
+    let turns = crate::roles::turns(agent_id).await.unwrap();
+    assert_eq!(turns.len(), 1, "{turns:?}");
+    assert_eq!(turns[0]["state"], "accepted");
+    assert_eq!(turns[0]["provider_instance_id"], launch.provider.as_str());
+    assert_eq!(turns[0]["model"], launch.model.as_str());
+    assert_eq!(turns[0]["effort"], launch.effort.as_deref().unwrap());
+    let thread = thread_of(group.id).await;
+    assert_eq!(
+        store::agent(agent_id).await.unwrap().launch_selection(),
+        launch
+    );
+
+    // The turn ended and the thread is idle on X.
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    workflow.step = Step::InteractiveIdle {
+        agent_id,
+        candidate: None,
+    };
+    store::save(group.id, &workflow).await.unwrap();
+
+    // A follow-up corrected to Y is configured and refused.
+    set_implementer(group.id, "claude-sonnet-5-5", "low", 2).await;
+    *fake.turn_refusal.lock().unwrap() = Some(refusal);
+    let request = Uuid::new_v4();
+    interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap_err();
+    // Back to X, the thread's last accepted selection: the thread may hold Y, so X is configured again.
+    set_implementer(
+        group.id,
+        &launch.model,
+        launch.effort.as_deref().unwrap(),
+        3,
+    )
+    .await;
+    *fake.turn_refusal.lock().unwrap() = None;
+    let outcome = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert_eq!(outcome.request_id, request);
+    let targets = fake.targets.lock().unwrap().clone();
+    assert_eq!(targets.len(), 5);
+    assert_eq!(
+        targets[3..],
+        [
+            TaskTurnTarget::Configure {
+                thread_id: thread.clone(),
+                model: y,
+            },
+            TaskTurnTarget::Configure {
+                thread_id: thread.clone(),
+                model: x,
+            },
+        ]
+    );
+    assert_eq!(attention(&tasks::find(group.id).await.unwrap()), None);
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert_eq!(prompts[3], prompts[4]);
+    assert!(prompts[3].contains(&request.to_string()));
+    let turns = crate::roles::turns(agent_id).await.unwrap();
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    assert_eq!(turns[1]["state"], "accepted");
+    assert_eq!(turns[1]["model"], launch.model.as_str());
+    assert_eq!(turns[1]["effort"], launch.effort.as_deref().unwrap());
+    assert_eq!(thread_of(group.id).await, thread);
+
+    // A replay of the accepted request is deduplicated and sends nothing.
+    let replay = interactive_turn(&host, group.id, edit(request))
+        .await
+        .unwrap();
+    assert!(replay.deduplicated);
+    assert_eq!(fake.targets.lock().unwrap().len(), 5);
 }
 
 /// The Operation ID a `task:wake` answer names.

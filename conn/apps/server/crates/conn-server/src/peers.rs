@@ -2,10 +2,9 @@
 //! Reference: `apps/server/src/peer/PeerLinks.ts` and `PeerMcpClient.ts`.
 //!
 //! This server creates no peer link. It signs in to no peer, answers no link card and
-//! forgets no link. Orbit grants the access (below). A stored record in `peer-links.json`
-//! (0600, at most [`MAX_LINKS`]), from an older version or a T3 import, is only listed.
-//! Nothing here rewrites or removes the file or the secret-store entry it names. A forwarded
-//! tool call opens one MCP session per peer and address and reuses it (at most
+//! forgets no link. Orbit grants the access (below). An old `peer-links.json` from an earlier
+//! version or a T3 import is neither read nor changed, nor is the secret-store entry it names.
+//! A forwarded tool call opens one MCP session per peer and address and reuses it (at most
 //! [`MAX_SESSIONS`]).
 //!
 //! Requests go out through `crate::services::http_client` (`laravel::http::client::Client`),
@@ -18,14 +17,11 @@
 //! environment, and sends that bearer only. Callers that overlap one Gateway read share its
 //! result, a failure included; once the read ends, the next call reads again. Nothing is
 //! kept: a completed read never authorizes a later call. A call refused with 401 reads Orbit
-//! once more and tries once more.
-//!
-//! A stored link is a record only. Its token is never sent: not by a call, a listing, a
-//! preflight or upkeep. Without Orbit, or when Orbit refuses, nothing goes to the target.
+//! once more and tries once more. Without Orbit, or when Orbit refuses, nothing goes to the
+//! target.
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -37,7 +33,7 @@ use conn_engine::{BoxFuture, Engine};
 use conn_mcp::{LinkInfo, PeerCall, PeerFailure, Peers};
 use conn_source_control::Secret;
 use conn_support::{ids::encode_component as enc, time::iso_from_ms};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
@@ -52,7 +48,7 @@ use crate::{
 /// The only MCP protocol version a T3 Code `/mcp` registers.
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const SENDER_TITLE_MAX_CHARS: usize = 200;
-/// Stored link records read at once, and environments Orbit lists at once.
+/// Environments Orbit lists at once.
 pub const MAX_LINKS: usize = 256;
 /// Descriptor probes in flight at once, across every listing and call.
 const MAX_PROBES: usize = 16;
@@ -62,8 +58,7 @@ const MAX_SESSIONS: usize = 64;
 const LIST_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// A forwarded tool call may wait as long as an agent's own call (`TOOL_TIMEOUT_SECS`).
 const CALL_TIMEOUT: Duration = Duration::from_secs(conn_mcp::TOOL_TIMEOUT_SECS);
-const FILE: &str = "peer-links.json";
-/// How long a listing waits on the Orbit Gateway before it lists stored links alone.
+/// How long a listing waits on the Orbit Gateway.
 const ORBIT_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 
 const STOPPED_ANSWERING: &str = "The linked environment stopped answering.";
@@ -84,57 +79,6 @@ impl PeerLinkError {
             message: message.into(),
         }
     }
-
-    pub fn to_contract(&self) -> Value {
-        json!({"_tag": "PeerLinkError", "reason": self.reason, "message": self.message})
-    }
-}
-
-fn storage(error: impl std::fmt::Display) -> PeerLinkError {
-    eprintln!("conn-server: peer link storage failed: {error}");
-    PeerLinkError::new(
-        "storage",
-        "Linked environments could not be read or saved here. The server log has details.",
-    )
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Row {
-    environment_id: String,
-    secret_name: String,
-    label: String,
-    urls: Vec<String>,
-    access: String,
-    linked_at_ms: u64,
-    expires_at_ms: u64,
-    last_reached_at_ms: Option<u64>,
-    last_error: Option<String>,
-}
-
-impl Row {
-    fn expired(&self, now: u64) -> bool {
-        self.expires_at_ms <= now
-    }
-
-    fn to_link(&self) -> Value {
-        json!({
-            "environmentId": self.environment_id,
-            "label": self.label,
-            "urls": self.urls,
-            "access": self.access,
-            "linkedAt": iso_from_ms(self.linked_at_ms),
-            "expiresAt": iso_from_ms(self.expires_at_ms),
-            "lastReachedAt": self.last_reached_at_ms.map(iso_from_ms),
-            "lastError": self.last_error,
-        })
-    }
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct LinksFile {
-    version: u32,
-    links: Vec<Row>,
 }
 
 /// A way in that Orbit authorized for one call: where the peer answers and the token to
@@ -173,12 +117,6 @@ impl Held {
 
 pub struct PeerLinks {
     environment: Arc<Environment>,
-    file: PathBuf,
-    /// Where tests seed the secret a stored record names. The server never reads it.
-    #[cfg(test)]
-    secrets_dir: PathBuf,
-    /// Serializes changes to the file; reads take it too, so a read never sees half a write.
-    disk: tokio::sync::Mutex<()>,
     /// MCP sessions open to peers, by environment and address, each with the bearer that
     /// opened it: a session is used only with that bearer.
     sessions: Mutex<HashMap<String, (Secret, String)>>,
@@ -228,9 +166,7 @@ impl Drop for FetchSlot<'_> {
 
 impl std::fmt::Debug for PeerLinks {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PeerLinks")
-            .field("file", &self.file)
-            .finish_non_exhaustive()
+        f.debug_struct("PeerLinks").finish_non_exhaustive()
     }
 }
 
@@ -347,24 +283,20 @@ fn response_json(response: &HttpResponse) -> String {
 }
 
 impl PeerLinks {
-    /// Stored records alone, without Orbit. The engine is no longer used here; callers still
-    /// pass it.
+    /// Without Orbit: nothing is listed and every call is refused. The engine is no longer
+    /// used here; callers still pass it.
     pub fn new(environment: Arc<Environment>, engine: Arc<dyn Engine>) -> Arc<Self> {
         Self::with_orbit(environment, engine, None)
     }
 
-    /// Stored records, and the environments `orbit` lists for this Node.
+    /// The environments `orbit` lists for this Node.
     pub fn with_orbit(
         environment: Arc<Environment>,
         _engine: Arc<dyn Engine>,
         orbit: Option<OrbitAccess>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            file: environment.state_dir.join(FILE),
-            #[cfg(test)]
-            secrets_dir: environment.state_dir.join("secrets"),
             environment,
-            disk: tokio::sync::Mutex::new(()),
             sessions: Mutex::new(HashMap::new()),
             probes: Arc::new(tokio::sync::Semaphore::new(MAX_PROBES)),
             orbit_on: AtomicBool::new(orbit.as_ref().is_some_and(|o| o.configured)),
@@ -398,63 +330,16 @@ impl PeerLinks {
         self.environment.environment_id()
     }
 
-    async fn blocking<T: Send + 'static>(
-        &self,
-        work: impl FnOnce(PathBuf) -> Result<T, PeerLinkError> + Send + 'static,
-    ) -> Result<T, PeerLinkError> {
-        let file = self.file.clone();
-        tokio::task::spawn_blocking(move || work(file))
-            .await
-            .map_err(storage)?
-    }
-
-    /// The stored records, read only. Nothing here changes the file.
-    async fn read_rows(&self) -> Result<Vec<Row>, PeerLinkError> {
-        let _disk = self.disk.lock().await;
-        self.blocking(|file| read_file(&file)).await
-    }
-
-    #[cfg(test)]
-    async fn read_row(&self, environment_id: &str) -> Result<Option<Row>, PeerLinkError> {
-        Ok(self
-            .read_rows()
-            .await?
-            .into_iter()
-            .find(|r| r.environment_id == environment_id))
-    }
-
-    /// Seeds stored records for tests: changes the rows under the file lock and saves them.
-    /// The server itself only reads the file; the T3 import writes it once, at import.
-    #[cfg(test)]
-    async fn change<T: Send + 'static>(
-        &self,
-        change: impl FnOnce(&mut Vec<Row>) -> T + Send + 'static,
-    ) -> Result<T, PeerLinkError> {
-        let _disk = self.disk.lock().await;
-        self.blocking(move |file| {
-            // One lock file holds every read-modify-write across processes. Released when
-            // dropped.
-            let lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(file.with_extension("lock"))
-                .map_err(storage)?;
-            lock.lock().map_err(storage)?;
-            let mut rows = read_file(&file)?;
-            let out = change(&mut rows);
-            write_file(&file, rows)?;
-            Ok(out)
-        })
-        .await
-    }
-
     /// The environment answering at `origin` (`probe`). Any failure but a rejected
     /// certificate is tried once more after a second, as T3 retries: a dropped request or a
     /// brief 503 must not list a live peer as down. The timeout bounds both tries.
     async fn probe(&self, origin: &str) -> Result<Value, PeerLinkError> {
         // Bounded: a link's addresses, and every link a listing probes, share the permits.
-        let _permit = self.probes.clone().acquire_owned().await.map_err(storage)?;
+        // The semaphore is never closed.
+        let _permit =
+            self.probes.clone().acquire_owned().await.map_err(|_| {
+                PeerLinkError::new("unreachable", format!("{origin} was not probed."))
+            })?;
         let timeout = probe_timeout(origin);
         let url = format!("{origin}/.well-known/t3/environment");
         let once = || async {
@@ -538,23 +423,27 @@ impl PeerLinks {
         found
     }
 
-    /// `PeerLinks.list`: every stored link with whether it answers now. The `peerLinks.list`
-    /// method shows these. A record only: the probe sends no credential, calls never use a
-    /// stored link, and the listing never changes the file.
-    pub async fn list_links(self: &Arc<Self>) -> Result<Vec<Value>, PeerLinkError> {
-        let rows = self.read_rows().await?;
-        self.list_entries(rows.into_iter().map(Listed::Link).collect())
-            .await
-    }
-
     /// The environments Orbit lists for this Node, each once, with whether it answers now.
-    /// `conn_environment_links` shows these. A stored link is not listed: calls never use it.
-    /// Without an answer from Orbit, nothing is listed. A listing is not access: every call
-    /// still asks Orbit for its session.
+    /// `conn_environment_links` shows these, by name, then id. Without an answer from Orbit,
+    /// nothing is listed. A listing is not access: every call still asks Orbit for its session.
     pub async fn list(self: &Arc<Self>) -> Result<Vec<Value>, PeerLinkError> {
-        let orbit = self.orbit_environments().await;
-        self.list_entries(orbit.into_iter().map(Listed::Orbit).collect())
-            .await
+        let mut environments = self.orbit_environments().await;
+        environments
+            .sort_by(|a, b| (&a.label, &a.environment_id).cmp(&(&b.label, &b.environment_id)));
+        let now = now_ms();
+        let mut set = JoinSet::new();
+        for (index, environment) in environments.into_iter().enumerate() {
+            let this = self.clone();
+            set.spawn(async move { (index, this.listed_orbit(environment, now).await) });
+        }
+        let mut out = Vec::new();
+        while let Some(done) = set.join_next().await {
+            if let Ok(entry) = done {
+                out.push(entry);
+            }
+        }
+        out.sort_by_key(|(index, _)| *index);
+        Ok(out.into_iter().map(|(_, link)| link).collect())
     }
 
     /// The environments Orbit lists for this Node, without this one; none when Orbit does not
@@ -587,55 +476,6 @@ impl PeerLinks {
                 Vec::new()
             }
         }
-    }
-
-    async fn list_entries(
-        self: &Arc<Self>,
-        mut entries: Vec<Listed>,
-    ) -> Result<Vec<Value>, PeerLinkError> {
-        entries.sort_by(|a, b| a.order().cmp(&b.order()));
-        let now = now_ms();
-        let mut set = JoinSet::new();
-        for (index, entry) in entries.into_iter().enumerate() {
-            let this = self.clone();
-            set.spawn(async move {
-                let link = match entry {
-                    Listed::Link(row) => this.listed_link(row, now).await,
-                    Listed::Orbit(environment) => this.listed_orbit(environment, now).await,
-                };
-                (index, link)
-            });
-        }
-        let mut out = Vec::new();
-        while let Some(done) = set.join_next().await {
-            if let Ok(entry) = done {
-                out.push(entry);
-            }
-        }
-        out.sort_by_key(|(index, _)| *index);
-        Ok(out.into_iter().map(|(_, link)| link).collect())
-    }
-
-    /// A stored link, probed without its credential.
-    async fn listed_link(self: &Arc<Self>, mut row: Row, now: u64) -> Value {
-        let status = if row.expired(now) {
-            "expired"
-        } else {
-            match self
-                .race_answers(&row.urls, &row.environment_id, Some(LIST_PROBE_TIMEOUT))
-                .await
-            {
-                Some((_, peer)) => {
-                    // The peer's own name is shown; the stored record keeps the old one.
-                    row.label = peer["label"].as_str().unwrap_or_default().to_owned();
-                    "reachable"
-                }
-                None => "unreachable",
-            }
-        };
-        let mut link = row.to_link();
-        link["status"] = json!(status);
-        link
     }
 
     /// An environment Orbit lists, probed at Orbit's address. Calls there use Orbit's held
@@ -696,7 +536,7 @@ impl PeerLinks {
     }
 
     /// `PeerLinks.resolve`: Orbit's authority for one call to `environment_id`, read now. A
-    /// stored link, a session an earlier call used, or a listing never stands in for it.
+    /// session an earlier call used, or a listing, never stands in for it.
     async fn resolve(self: &Arc<Self>, environment_id: &str) -> Result<Resolved, PeerLinkError> {
         self.orbit_session(environment_id, None).await
     }
@@ -979,7 +819,7 @@ impl PeerLinks {
     }
 
     /// `PeerMcpClient.call`: runs a tool on the peer and returns its structured result. Every
-    /// call reads Orbit's authority first; a stored link is never written or used.
+    /// call reads Orbit's authority first; an old stored link is never read or written.
     pub async fn call(self: &Arc<Self>, call: PeerCall) -> Result<Value, PeerFailure> {
         self.call_once(&call).await.map_err(|e| match e {
             Answered::Refused(f) | Answered::Failed(f) => f,
@@ -1190,8 +1030,7 @@ impl PeerLinks {
     }
 
     /// What `/mcp` knows of `environment_id` without asking it: Orbit's listing (full
-    /// access). A stored link is not a way in, so it is never shown here. Knowing an
-    /// environment is not access: the call still asks Orbit.
+    /// access). Knowing an environment is not access: the call still asks Orbit.
     async fn info(&self, environment_id: &str) -> Result<Option<LinkInfo>, PeerLinkError> {
         if environment_id == self.own_id() {
             return Ok(None);
@@ -1258,22 +1097,6 @@ fn descriptor_of(response: &HttpResponse) -> Option<Value> {
         && platform_ok
         && descriptor["capabilities"].is_object())
     .then_some(descriptor)
-}
-
-/// A stored link (a record), or an environment Orbit lists.
-enum Listed {
-    Link(Row),
-    Orbit(OrbitEnvironment),
-}
-
-impl Listed {
-    /// Listings run by name, then id.
-    fn order(&self) -> (&str, &str) {
-        match self {
-            Listed::Link(row) => (&row.label, &row.environment_id),
-            Listed::Orbit(environment) => (&environment.label, &environment.environment_id),
-        }
-    }
 }
 
 /// A forwarded call's end: the peer refused (it answered) or the call failed.
@@ -1451,58 +1274,6 @@ fn conn_mcp_failure_code(code: &str) -> &str {
         "target_required",
     ];
     CODES.iter().find(|c| **c == code).copied().unwrap_or("")
-}
-
-fn read_file(file: &std::path::Path) -> Result<Vec<Row>, PeerLinkError> {
-    match std::fs::read(file) {
-        Ok(bytes) => serde_json::from_slice::<LinksFile>(&bytes)
-            .map(|f| f.links)
-            .map_err(storage),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(storage(error)),
-    }
-}
-
-/// A T3 peer link as `t3_carry.rs` reads it from `peer_environment_links`. Its token stays
-/// where T3 put it, `secret_name` in the shared secret store.
-pub(crate) struct T3PeerLink {
-    pub environment_id: String,
-    pub secret_name: String,
-    pub label: String,
-    pub urls: Vec<String>,
-    pub access: String,
-    pub linked_at_ms: u64,
-    pub expires_at_ms: u64,
-    pub last_reached_at_ms: Option<u64>,
-    pub last_error: Option<String>,
-}
-
-/// Writes `peer-links.json` in `state_dir` from a T3 server's links, in T3's listing order.
-pub(crate) fn write_t3_import(
-    state_dir: &std::path::Path,
-    links: Vec<T3PeerLink>,
-) -> Result<(), String> {
-    let rows = links
-        .into_iter()
-        .take(MAX_LINKS)
-        .map(|l| Row {
-            environment_id: l.environment_id,
-            secret_name: l.secret_name,
-            label: l.label,
-            urls: l.urls,
-            access: l.access,
-            linked_at_ms: l.linked_at_ms,
-            expires_at_ms: l.expires_at_ms,
-            last_reached_at_ms: l.last_reached_at_ms,
-            last_error: l.last_error,
-        })
-        .collect();
-    write_file(&state_dir.join(FILE), rows).map_err(|e| e.message)
-}
-
-fn write_file(file: &std::path::Path, links: Vec<Row>) -> Result<(), PeerLinkError> {
-    let bytes = serde_json::to_vec_pretty(&LinksFile { version: 1, links }).map_err(storage)?;
-    conn_support::fs::write_private(file, &bytes).map_err(storage)
 }
 
 /// `/mcp`'s view of the links.
@@ -2076,25 +1847,32 @@ mod tests {
         }
     }
 
+    /// The file an older version kept its manual peer links in. This server never reads it.
+    fn legacy_file(peers: &PeerLinks) -> std::path::PathBuf {
+        peers.environment.state_dir.join("peer-links.json")
+    }
+
+    fn legacy_secrets(peers: &PeerLinks) -> std::path::PathBuf {
+        peers.environment.state_dir.join("secrets")
+    }
+
+    /// Leaves an older version's record of a peer link to `PEER` on disk, with its token in
+    /// the secret store, as a T3 import or a manual link left them.
     async fn store_link(peers: &Arc<PeerLinks>, url: String, expires_at_ms: u64) {
         let now = now_ms();
-        peers
-            .change(move |rows| {
-                rows.push(Row {
-                    environment_id: PEER.into(),
-                    secret_name: "peer-link-test".into(),
-                    label: "Old name".into(),
-                    urls: vec![url],
-                    access: "auto".into(),
-                    linked_at_ms: now,
-                    expires_at_ms,
-                    last_reached_at_ms: None,
-                    last_error: None,
-                })
-            })
-            .await
+        let file = json!({"version": 1, "links": [{
+            "environmentId": PEER, "secretName": "peer-link-test", "label": "Old name",
+            "urls": [url], "access": "auto", "linkedAtMs": now, "expiresAtMs": expires_at_ms,
+            "lastReachedAtMs": null, "lastError": null,
+        }]});
+        std::fs::write(legacy_file(peers), file.to_string()).unwrap();
+        conn_support::secret_store::write(&legacy_secrets(peers), "peer-link-test", b"token")
             .unwrap();
-        conn_support::secret_store::write(&peers.secrets_dir, "peer-link-test", b"token").unwrap();
+    }
+
+    /// The legacy file's bytes, to show nothing changed them.
+    fn stored(peers: &PeerLinks) -> Vec<u8> {
+        std::fs::read(legacy_file(peers)).unwrap()
     }
 
     fn dead_url() -> String {
@@ -2108,9 +1886,8 @@ mod tests {
     }
 
     /// `conn_environment_links` lists what Orbit lists for this Node, without this
-    /// environment, once per environment, at Orbit's live address and name. A stored link is
-    /// not listed there, whether Orbit lists its environment or not. The `peerLinks.list`
-    /// method keeps to stored links, as records, and never asks Orbit.
+    /// environment, once per environment, at Orbit's live address and name. An old stored
+    /// link is not listed, whether Orbit lists its environment or not.
     #[tokio::test(flavor = "current_thread")]
     async fn orbit_environments_are_listed_without_stored_links() {
         let asked: Asked = Arc::default();
@@ -2144,23 +1921,6 @@ mod tests {
         let now = now_ms();
         // An expired stored link to the same environment, at an old address.
         store_link(&peers, dead_url(), now - 1).await;
-        // A stored link Orbit does not list.
-        peers
-            .change(move |rows| {
-                rows.push(Row {
-                    environment_id: "environment:manual".into(),
-                    secret_name: "peer-link-manual".into(),
-                    label: "Manual".into(),
-                    urls: vec!["http://127.0.0.1:9".into()],
-                    access: "auto".into(),
-                    linked_at_ms: now,
-                    expires_at_ms: now - 1,
-                    last_reached_at_ms: None,
-                    last_error: None,
-                })
-            })
-            .await
-            .unwrap();
         let links = peers.list().await.unwrap();
         let ids: Vec<&str> = links
             .iter()
@@ -2192,58 +1952,6 @@ mod tests {
             "conn_environment_links",
             &json!({"environmentId": peers.own_id(), "links": shown, "notListed": ""}),
         ));
-        asked.lock().unwrap().clear();
-        let stored = peers.list_links().await.unwrap();
-        assert_eq!(stored.len(), 2);
-        assert!(
-            asked.lock().unwrap().is_empty(),
-            "peerLinks.list asked Orbit"
-        );
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn stored_link_listing_keeps_metadata_with_a_cached_held_session() {
-        for expired in [false, true] {
-            let (url, probes) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
-            let asked: Asked = Arc::default();
-            let transport = fake_gateway(asked.clone(), Duration::ZERO, move |path| {
-                assert_eq!(path, session_path());
-                Ok((200, held_json(&url, "held-1")))
-            });
-            let peers = links_with_orbit(
-                "stored-list-held",
-                Some(OrbitAccess::with_transport(transport)),
-            );
-            let expires = if expired {
-                now_ms() - 1
-            } else {
-                now_ms() + 60_000
-            };
-            store_link(&peers, dead_url(), expires).await;
-            let stored = peers.read_rows().await.unwrap()[0].to_link();
-            peers.orbit_session(PEER, None).await.unwrap();
-            asked.lock().unwrap().clear();
-            let probes_before = probes.load(std::sync::atomic::Ordering::SeqCst);
-
-            let links = peers.list_links().await.unwrap();
-
-            assert_eq!(links.len(), 1);
-            let mut expected = stored;
-            expected["status"] = json!(if expired { "expired" } else { "unreachable" });
-            assert_eq!(
-                links[0], expected,
-                "stored metadata must not use the held session"
-            );
-            assert!(
-                asked.lock().unwrap().is_empty(),
-                "stored listing asked Orbit"
-            );
-            assert_eq!(
-                probes.load(std::sync::atomic::Ordering::SeqCst),
-                probes_before,
-                "stored listing probed the held URL"
-            );
-        }
     }
 
     /// A session an earlier call read is not a listing: when Orbit leaves the environment out
@@ -2270,7 +1978,7 @@ mod tests {
                 Some(OrbitAccess::with_transport(transport)),
             );
             store_link(&peers, dead_url(), now_ms() + 60_000).await;
-            let stored = peers.read_rows().await.unwrap()[0].to_link();
+            let before = stored(&peers);
             peers.orbit_session(PEER, None).await.unwrap();
             asked.lock().unwrap().clear();
             let probes_before = probes.load(std::sync::atomic::Ordering::SeqCst);
@@ -2290,55 +1998,37 @@ mod tests {
             if !gateway_fails {
                 assert_eq!(asked.len(), 2, "{asked:?}");
             }
-            assert_eq!(peers.read_rows().await.unwrap()[0].to_link(), stored);
+            assert_eq!(stored(&peers), before);
         }
     }
 
-    /// `peerLinks.list` reads `peer-links.json` and never changes it, not even to follow a
-    /// reachable peer's new name, and it never touches the secret a record names. With no
-    /// file, a listing creates none.
+    /// An old `peer-links.json` is ignored: a listing shows none of it, even when its address
+    /// answers, and leaves the file and the secret it names as they were. With no file, a
+    /// listing creates none, and a Gateway that does not answer lists nothing.
     #[tokio::test(flavor = "current_thread")]
-    async fn listing_preserves_a_stored_link_file() {
+    async fn an_old_peer_links_file_is_ignored() {
         let (url, _) = fake_peer(vec![(200, good_descriptor().to_string())], "{}").await;
         let peers = links_with_orbit("listing-keeps-file", None);
-        // A stored record whose address answers under another name than the record's.
         store_link(&peers, url, now_ms() + 60_000).await;
-        let before = std::fs::read(&peers.file).unwrap();
-        let links = peers.list_links().await.unwrap();
-
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0]["status"], "reachable");
-        assert_eq!(links[0]["label"], "Peer", "the listing shows the live name");
+        let before = stored(&peers);
+        assert!(peers.list().await.unwrap().is_empty());
+        assert_eq!(stored(&peers), before, "the listing rewrote the old file");
         assert_eq!(
-            std::fs::read(&peers.file).unwrap(),
-            before,
-            "the listing rewrote the stored file"
-        );
-        assert_eq!(
-            conn_support::secret_store::read(&peers.secrets_dir, "peer-link-test").unwrap(),
+            conn_support::secret_store::read(&legacy_secrets(&peers), "peer-link-test").unwrap(),
             Some(b"token".to_vec()),
             "the listing touched the stored secret"
         );
 
         let empty = links_with_orbit("listing-no-file", None);
-        assert!(empty.list_links().await.unwrap().is_empty());
-        assert!(!empty.file.exists(), "a listing created the file");
-    }
+        assert!(empty.list().await.unwrap().is_empty());
+        assert!(!legacy_file(&empty).exists(), "a listing created the file");
 
-    /// A Gateway that does not answer lists nothing to call: a stored link stays a record,
-    /// shown only by `peerLinks.list`.
-    #[tokio::test(flavor = "current_thread")]
-    async fn an_unreachable_gateway_lists_no_stored_links() {
         let transport = fake_gateway(Arc::default(), Duration::ZERO, |_| {
             Err("connection refused".into())
         });
-        let peers = links_with_orbit("orbit-down", Some(OrbitAccess::with_transport(transport)));
-        store_link(&peers, dead_url(), now_ms() - 1).await;
-        assert!(peers.list().await.unwrap().is_empty());
-        let stored = peers.list_links().await.unwrap();
-        assert_eq!(stored.len(), 1);
-        assert_eq!(stored[0]["environmentId"], PEER);
-        assert_eq!(stored[0]["status"], "expired");
+        let down = links_with_orbit("orbit-down", Some(OrbitAccess::with_transport(transport)));
+        store_link(&down, dead_url(), now_ms() - 1).await;
+        assert!(down.list().await.unwrap().is_empty());
     }
 
     /// A call reads this Node's held session from Orbit, at once (200) or after its Operation
@@ -2465,7 +2155,7 @@ mod tests {
                 now + 60_000
             };
             store_link(&peers, url.clone(), ends).await;
-            let row = peers.read_rows().await.unwrap()[0].to_link();
+            let row = stored(&peers);
             let answer = peers.call(workflow_stop()).await;
             let sent = sent.lock().unwrap().clone();
             assert!(!sent.iter().any(|b| b == "token"), "{case}: {sent:?}");
@@ -2490,9 +2180,10 @@ mod tests {
             }
             let expected_reads = usize::from(case != "no-orbit");
             assert_eq!(session_reads(&asked), expected_reads, "{case}");
-            assert_eq!(peers.read_rows().await.unwrap()[0].to_link(), row, "{case}");
+            assert_eq!(stored(&peers), row, "{case}");
             assert_eq!(
-                conn_support::secret_store::read(&peers.secrets_dir, "peer-link-test").unwrap(),
+                conn_support::secret_store::read(&legacy_secrets(&peers), "peer-link-test")
+                    .unwrap(),
                 Some(b"token".to_vec()),
                 "{case}"
             );
@@ -2640,7 +2331,7 @@ mod tests {
                 Some(OrbitAccess::with_transport(transport)),
             );
             store_link(&peers, url, now_ms() + 60_000).await;
-            let row = peers.read_rows().await.unwrap()[0].to_link();
+            let row = stored(&peers);
             if case == "late" {
                 // The caller's own deadline ends the wait; nothing authorizes past it.
                 let refused = peers
@@ -2658,7 +2349,7 @@ mod tests {
                 assert_eq!(refused.code, code, "{case}: {}", refused.message);
             }
             assert!(sent.lock().unwrap().is_empty(), "{case}: a bearer was sent");
-            assert_eq!(peers.read_rows().await.unwrap()[0].to_link(), row, "{case}");
+            assert_eq!(stored(&peers), row, "{case}");
             assert!(crate::lock(&peers.fetching).is_empty(), "{case}: slot left");
         }
     }
@@ -3207,9 +2898,11 @@ mod tests {
                 refused.message
             );
         }
-        let row = peers.read_row(PEER).await.unwrap().unwrap();
-        assert_eq!(row.last_error, None, "a call wrote the stored link");
-        let file = std::fs::read_to_string(&peers.file).unwrap();
+        let file = String::from_utf8(stored(&peers)).unwrap();
+        assert!(
+            file.contains(r#""lastError":null"#),
+            "a call wrote the stored link: {file}"
+        );
         assert!(!file.contains("sekrit"), "{file}");
     }
 
@@ -3312,14 +3005,14 @@ mod tests {
             Some(OrbitAccess::with_transport(transport)),
         );
         store_link(&peers, dead_url(), now_ms() + 60_000).await;
-        conn_support::secret_store::remove(&peers.secrets_dir, "peer-link-test").unwrap();
+        conn_support::secret_store::remove(&legacy_secrets(&peers), "peer-link-test").unwrap();
         let info = McpPeers(peers.clone()).get(PEER).await.unwrap().unwrap();
         assert_eq!(info.access, "full-access");
         // Without Orbit, a stored link, with its token or without, is no way in.
         let alone = links_with_orbit("no-token-alone", None);
         store_link(&alone, dead_url(), now_ms() + 60_000).await;
         assert_eq!(McpPeers(alone.clone()).get(PEER).await.unwrap(), None);
-        conn_support::secret_store::remove(&alone.secrets_dir, "peer-link-test").unwrap();
+        conn_support::secret_store::remove(&legacy_secrets(&alone), "peer-link-test").unwrap();
         assert_eq!(McpPeers(alone).get(PEER).await.unwrap(), None);
     }
 
@@ -3346,7 +3039,7 @@ mod tests {
         assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), before);
     }
 
-    /// A failure that echoes the bearer reaches neither the answer nor `peer-links.json`: an
+    /// A failure that echoes the bearer reaches neither the answer nor an old `peer-links.json`: an
     /// address that answers with the bearer in its descriptor, and a peer that puts it in a
     /// broken answer.
     #[tokio::test(flavor = "current_thread")]
@@ -3367,9 +3060,11 @@ mod tests {
         let failed = peers.call(workflow_stop()).await.unwrap_err();
         assert!(failed.message.contains("<redacted>"), "{}", failed.message);
         assert!(!failed.message.contains("sekrit"), "{}", failed.message);
-        let row = peers.read_row(PEER).await.unwrap().unwrap();
-        assert_eq!(row.last_error, None, "a call wrote the stored link");
-        let file = std::fs::read_to_string(&peers.file).unwrap();
+        let file = String::from_utf8(stored(&peers)).unwrap();
+        assert!(
+            file.contains(r#""lastError":null"#),
+            "a call wrote the stored link: {file}"
+        );
         assert!(!file.contains("sekrit"), "{file}");
 
         // The peer answers in a broken shape that carries the bearer.
@@ -3385,7 +3080,7 @@ mod tests {
         store_link(&peers, dead_url(), now_ms() + 60_000).await;
         let failed = peers.call(workflow_stop()).await.unwrap_err();
         assert!(!failed.message.contains("sekrit"), "{}", failed.message);
-        let file = std::fs::read_to_string(&peers.file).unwrap();
+        let file = String::from_utf8(stored(&peers)).unwrap();
         assert!(!file.contains("sekrit"), "{file}");
     }
 
@@ -3432,7 +3127,7 @@ mod tests {
                 Some(OrbitAccess::with_transport(transport)),
             );
             store_link(&peers, dead_url(), now_ms() + 60_000).await;
-            conn_support::secret_store::remove(&peers.secrets_dir, "peer-link-test").unwrap();
+            conn_support::secret_store::remove(&legacy_secrets(&peers), "peer-link-test").unwrap();
             assert_eq!(McpPeers(peers).get(PEER).await.unwrap(), None);
         }
     }
