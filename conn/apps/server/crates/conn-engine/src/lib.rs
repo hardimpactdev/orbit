@@ -119,7 +119,6 @@ pub use thread_actor::{
     SyncSubscription, TURN_STORE_ENV, ThreadActorHub, configured_draft_flush_interval,
     turn_store_enabled,
 };
-pub use thread_push::ThreadPushRow;
 pub use tool_tiering::{
     ColdFieldPayload, EMBEDDED_CARD_INLINE_CAP_BYTES, INLINE_PREVIEW_BYTES,
     INLINE_TOOL_THRESHOLD_BYTES, MAX_COLD_OUTPUT_BYTES, hydrate_turn_item_field,

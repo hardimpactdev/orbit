@@ -33,11 +33,14 @@ MANIFEST = "conn/apps/gpui/panels/nodes-relay/conn-panel.json"
 APP = "conn/apps/gpui/panels/tasks/src/App.tsx"
 BRIDGE = "conn/apps/gpui/panels/tasks/src/bridge.ts"
 REGISTER = "conn/apps/server/orbit/t3-orbit-register"
+# Removed in 2D-7; tests write it again to prove a returning upload is caught.
 THREAD_PUSH = "conn/apps/server/crates/conn-server/src/thread_push.rs"
 ORBIT_LINK = "conn/apps/server/crates/conn-server/src/orbit_link.rs"
 PANELS = "conn/crates/conn-orbit/src/panels.rs"
 THREAD_START = "conn/crates/conn-orbit/src/thread_start.rs"
 MODULE = "conn/apps/server/crates/conn-server/src/sleeper"
+OPERATIONS = "conn/apps/server/crates/conn-gateway-api/operations.txt"
+INVENTORY = "contracts/gateway-inventory/inventory.json"
 
 
 def problems(root: Path) -> list[str]:
@@ -66,7 +69,7 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (37, 82, 1))
+                          counts["use_records_test_only"]), (37, 81, 1))
         self.assertEqual(counts["served_ids_called"], 51)
         self.assertEqual(counts["served_ids_called_by"], {"conn": 47, "orbit": 4, "orbit_local": 2})
 
@@ -77,9 +80,9 @@ class RealTree(unittest.TestCase):
         self.assertNotIn("repair", {s for s, _ in state.values()})
         self.assertEqual(state[("PUT", "/api/v1/conn/me/push-device")], ("deferred", None))
         candidates = {k for k, (s, _) in state.items() if s == "retirement-candidate"}
-        self.assertEqual(len(candidates), 1)
-        self.assertEqual(state[("POST", "/api/v1/conn/environments/{environment}/threads")],
-                         ("retirement-candidate", "conn-thread-record"))
+        self.assertEqual(candidates, set())
+        # 2D-7 removed Station's thread title upload: nothing posts an environment's threads.
+        self.assertNotIn(("POST", "/api/v1/conn/environments/{environment}/threads"), state)
         # 2B-7 retired Station's pairing calls: no caller makes them any more.
         self.assertNotIn(("POST", "/api/v1/conn/environments/{environment}/pairings"), state)
         self.assertNotIn(("GET", "/api/v1/conn/environments/{environment}/pairings/{pairing}"), state)
@@ -315,34 +318,15 @@ class Regressions(Mutations):
                             for f in found), found)
         self.assertTrue(any(f.startswith("stale caller row: POST /api/v1/conn/environments") for f in found))
 
-    def request_line(self) -> int:
-        """The line of thread_push's `fn request`, where these tests insert their code."""
-        text = (self.tmp / THREAD_PUSH).read_text()
-        return text[:text.index("fn request(base: &str, thread: &NewThread)")].count("\n") + 1
-
-    def test_a_second_threads_request_in_thread_push(self):
-        line = self.request_line()
-        self.edit(THREAD_PUSH, "fn request(base: &str, thread: &NewThread)",
-                  "pub async fn forget(base: &str, id: &str) {\n"
-                  "    let url = format!(\"{base}/api/v1/conn/environments/{id}/threads\");\n"
-                  "    let _ = crate::orbit_link::send_json(Method::DELETE, url, None, SEND_TIMEOUT).await;\n}\n\n"
-                  "fn request(base: &str, thread: &NewThread)")
-        found = problems(self.tmp)
-        self.assertEqual(len(found), 2, found)
-        self.assertIn(f"undocumented Gateway call: DELETE /api/v1/conn/environments/{{}}/threads at {THREAD_PUSH}:{line + 1}", found)
-        self.assertIn(f"boundary changed: thread_push sends one method, POST ({THREAD_PUSH}) matches 2 times, "
-                      "not 1; review the calls it lets through and update callers.json", found)
-
-    def test_a_far_threads_url_without_a_method(self):
-        line = self.request_line()
-        self.edit(THREAD_PUSH, "fn request(base: &str, thread: &NewThread)",
-                  "pub fn other(base: &str) -> String {\n"
-                  "    format!(\"{base}/api/v1/conn/environments/{}/threads\", \"x\")\n}\n\n"
-                  "fn request(base: &str, thread: &NewThread)")
-        found = problems(self.tmp)
-        self.assertEqual(len(found), 1, found)
-        self.assertRegex(found[0], r"thread_push.rs has 2 literal sites \? /api/v1/conn/environments/\{\}/threads "
-                                   rf"\(lines {line + 1}, {line + 6}\), its row names 1")
+    def test_a_returning_thread_title_upload_is_undocumented(self):
+        """2D-7 removed Station's thread title upload. Code that posts an environment's threads
+        again is an undocumented call: no row and no baseline entry admit it."""
+        self.add(THREAD_PUSH, "use crate::services::http_client::Method;\n\n"
+                 "pub async fn record(base: &str, id: &str, body: String) {\n"
+                 "    let url = format!(\"{base}/api/v1/conn/environments/{id}/threads\");\n"
+                 "    let _ = crate::orbit_link::send_json(Method::POST, url, Some(body), TIMEOUT).await;\n}\n")
+        self.assertEqual(problems(self.tmp), [
+            f"undocumented Gateway call: POST /api/v1/conn/environments/{{}}/threads at {THREAD_PUSH}:4"])
 
     def test_orbit_link_uses_of_a_listed_path(self):
         text = (self.tmp / ORBIT_LINK).read_text()
@@ -412,17 +396,13 @@ class Regressions(Mutations):
         self.assertRegex(found[0], r"^allowlist is_allowed_conn_method admits Post outside a")
 
     def test_a_raised_gap_count_needs_the_baseline_too(self):
-        line = self.request_line()
-        self.edit(THREAD_PUSH, "fn request(base: &str, thread: &NewThread)",
-                  "pub fn other(base: &str) -> String {\n"
-                  "    format!(\"{base}/api/v1/conn/environments/{}/threads\", \"x\")\n}\n\n"
-                  "fn request(base: &str, thread: &NewThread)")
-        self.json_row(THREAD_PUSH, "/api/v1/conn/environments/{}/threads", count=2)
+        self.edit(PANELS, "        let request = GatewayRequest::get(\"/panels\");",
+                  "        let request = GatewayRequest::get(\"/panels\");\n"
+                  "        let _again = GatewayRequest::get(\"/panels\");")
+        self.json_row(PANELS, "/api/v1/conn/panels", count=2)
         found = problems(self.tmp)
-        self.assertEqual(len(found), 1, found)
-        self.assertRegex(found[0], r"^unsupported Hub call conn-server thread_push POST "
-                                   r"/api/v1/conn/environments/\{environment\}/threads \(retirement-candidate\) "
-                                   rf"has 2 call sites .* \(lines {line + 1}, {line + 6}\), its baseline entry names 1$")
+        self.assertIn("unsupported Hub call conn-orbit GET /api/v1/conn/panels (test-only) has 2 call sites "
+                      f"in {PANELS} (lines 201, 202), its baseline entry names 1", found)
 
     def test_baseline_entries_are_exact_and_unique(self):
         path = self.tmp / callers.DATA
@@ -432,9 +412,9 @@ class Regressions(Mutations):
         path.write_text(json.dumps(data))
         found = problems(self.tmp)
         self.assertEqual(len(found), 2, found)
-        self.assertTrue(found[1].startswith("bad unsupported baseline entry: conn-server thread_push FETCH"))
-        self.assertTrue(found[0].startswith("two unsupported baseline entries for conn-server thread_push "
-                                            "POST /api/v1/conn/environments/{environment}/threads"))
+        self.assertTrue(found[1].startswith("bad unsupported baseline entry: iPhone PushRegistration FETCH"))
+        self.assertTrue(found[0].startswith("two unsupported baseline entries for iPhone PushRegistration "
+                                            "PUT /api/v1/conn/me/push-device"))
 
     def test_the_check_counts_calls_by_client_and_lists_each_gap(self):
         calls, other, _ = callers.inventory(ROOT, callers.document_from(ROOT))
@@ -472,10 +452,12 @@ UNSUPPORTED_NOT_GAP = [
     "conn-profile-settings-update",
     "conn-project-branches", "conn-project-list", "conn-realtime-show", "conn-reservation-create",
     "conn-reservation-finalize", "conn-reservation-release", "conn-reservation-show",
-    "conn-task-list", "conn-task-show", "conn-thread-list", "instance-complete"]
-GAP_IDS = ["conn-thread-record"]
+    "conn-task-list", "conn-task-show", "conn-thread-list", "conn-thread-record",
+    "instance-complete"]
+# 2D-7 removed the last caller of an unsupported release 2214 id (conn-thread-record).
+GAP_IDS: list[str] = []
 COUNTS = {"unresolved": 0, "replaced": 7, "removal": 11, "excluded": 2, "station": 13,
-          "station_gap": 1, "replaced_with_loss": 5}
+          "station_gap": 0, "replaced_with_loss": 5}
 NOT_DECIDED = ("release 2214 id {} ({} {}) is unsupported and has no Commander decision, station "
                "entry or GAP retirement")
 
@@ -507,7 +489,7 @@ class CommanderReal(unittest.TestCase):
             "conn-environment-cleanup", "conn-environment-renew", "conn-managed-ack",
             "conn-managed-authority", "conn-managed-broadcasting-auth", "conn-managed-introspect",
             "conn-managed-realtime", "conn-managed-token-create", "conn-pairing-create", "conn-pairing-list", "conn-pairing-revoke",
-            "conn-pairing-show"]))
+            "conn-pairing-show", "conn-thread-record"]))
         self.assertEqual(sorted(by["excluded"]), ["DELETE /api/v1/conn/me/push-device/{}",
                                                   "PUT /api/v1/conn/me/push-device"])
         self.assertEqual(sorted(by["replaced"]), [
@@ -541,7 +523,7 @@ class CommanderReal(unittest.TestCase):
         code, out = run("commander")
         self.assertEqual(code, 0, out)
         self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 11, excluded 2, station 13 "
-                      "(1 GAP)", out)
+                      "(0 GAP)", out)
         self.assertEqual(len([l for l in out.splitlines() if not l.startswith("commander:")]), 33)
         self.assertNotIn("UNRESOLVED", out)
         self.assertNotIn("FAIL", out)
@@ -576,16 +558,18 @@ class Document245(unittest.TestCase):
         doc = {(m, callers.shape(p)) for m, p in DOC_245}
         self.assertEqual(len(doc), 10)
         self.assertEqual(sorted(set(baseline) - doc), [("GET", "/api/v1/conn/panels")])
-        # 245's two Station pairing gaps left the baseline when 2B-7 removed their only caller, and
-        # its five managed gaps when 2D-3 removed managed mode.
+        # 245's two Station pairing gaps left the baseline when 2B-7 removed their only caller, its
+        # five managed gaps when 2D-3 removed managed mode, and the threads POST when 2D-7 removed
+        # the thread title upload.
         self.assertEqual(sorted(doc - set(baseline)), [
             ("GET", "/api/v1/conn/environments/{}/pairings/{}"),
             ("POST", "/api/v1/conn/environments/{}/pairings"),
+            ("POST", "/api/v1/conn/environments/{}/threads"),
             ("POST", "/api/v1/conn/managed/ack"), ("POST", "/api/v1/conn/managed/attention"),
             ("POST", "/api/v1/conn/managed/authority"), ("POST", "/api/v1/conn/managed/introspect"),
             ("POST", "/api/v1/conn/managed/realtime")])
         owners = {baseline[k]["caller"] for k in doc & set(baseline)}
-        self.assertEqual(owners, {"conn-server thread_push", "iPhone PushRegistration"})
+        self.assertEqual(owners, {"iPhone PushRegistration"})
         excluded = {(e["method"], callers.shape(e["path"])) for e in data["commander"]["excluded"]}
         self.assertEqual(excluded, {("PUT", "/api/v1/conn/me/push-device"),
                                     ("DELETE", "/api/v1/conn/me/push-device/{}")})
@@ -623,12 +607,12 @@ class Commander(Mutations):
             "unclassified Commander call: DELETE /api/v1/conn/me/push-device/{} (iPhone "
             f"PushRegistration) at {PUSH}:105"]
         self.assertEqual(found, expected)
-        self.assertEqual(len(found), 32)
+        self.assertEqual(len(found), 33)
         code, out = run("commander", "--root", str(self.tmp))
         self.assertEqual(code, 1)
-        self.assertIn("commander: unresolved 32, replaced 0 (0 with loss), removal 0, excluded 0, station 1 "
-                      "(1 GAP)", out)
-        self.assertEqual(out.count("UNRESOLVED"), 32)
+        self.assertIn("commander: unresolved 33, replaced 0 (0 with loss), removal 0, excluded 0, station 0 "
+                      "(0 GAP)", out)
+        self.assertEqual(out.count("UNRESOLVED"), 33)
 
     def test_without_the_block_nothing_passes_and_nothing_crashes(self):
         path = self.tmp / callers.DATA
@@ -638,10 +622,10 @@ class Commander(Mutations):
         found = problems(self.tmp)
         self.assertEqual(found[0], "callers.json has no `commander` block: every Commander request "
                                    "Hub does not serve needs a decision")
-        self.assertEqual(sum(f.startswith("release 2214 id ") for f in found), 29)
+        self.assertEqual(sum(f.startswith("release 2214 id ") for f in found), 30)
         self.assertEqual(sum(f.startswith("unclassified client for an unsupported call: ")
-                             for f in found), 4)
-        self.assertEqual(len(found), 1 + 29 + 4)
+                             for f in found), 3)
+        self.assertEqual(len(found), 1 + 30 + 3)
         self.assertEqual(run("commander", "--root", str(self.tmp))[0], 1)
 
     def test_an_invented_unmapped_commander_call_is_rejected(self):
@@ -683,7 +667,7 @@ class Commander(Mutations):
         code, out = run("commander", "--root", str(self.tmp))
         self.assertEqual(code, 1, out)
         self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 11, excluded 2, "
-                      "station 13 (1 GAP); coverage incomplete: 1 inventory problems", out)
+                      "station 13 (0 GAP); coverage incomplete: 1 inventory problems", out)
         self.assertIn(f"FAIL {found[0]}", out)
         code, out = run("commander", "--root", str(self.tmp), "--json", "-")
         self.assertEqual(code, 1)
@@ -1005,7 +989,18 @@ class Commander(Mutations):
             "2214's GET /api/v1/conn/threads"])
 
     def test_a_request_decided_twice_or_also_in_station_or_gap_fails(self):
+        # No id is a GAP since 2D-7. Make conn-thread-record one again in the copy: a GAP reason in
+        # operations.txt and a retirement owner in inventory.json, and no station entry.
+        self.edit(OPERATIONS, "unsupported conn-thread-record      # RETIRED: conn-server no longer calls it; "
+                  "thread title uploads were removed in 2D-7",
+                  "unsupported conn-thread-record      # GAP: a caller for this test")
+        path = self.tmp / INVENTORY
+        inventory = json.loads(path.read_text())
+        inventory["retirement"] = {"conn-thread-record": {"owner": "conn-server", "caller": ORBIT_LINK}}
+        path.write_text(json.dumps(inventory))
+
         def change(block):
+            block["station"] = [e for e in block["station"] if e["request"] != "conn-thread-record"]
             block["decisions"].append(dict(self.decision(block, "conn-thread-list")))
             block["decisions"].append({"request": "conn-thread-record", "method": "POST",
                                        "path": "/api/v1/conn/environments/{environment}/threads",

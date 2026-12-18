@@ -83,7 +83,7 @@ pub const UNSUPPORTED_OPERATION_IDS: &[(&str, &str)] = &[
     ("conn-thread-list", "no caller"),
     (
         "conn-thread-record",
-        "GAP: conn-server thread_push.rs posts /conn/environments/{id}/threads",
+        "RETIRED: conn-server no longer calls it; thread title uploads were removed in 2D-7",
     ),
     ("instance-complete", "no caller"),
 ];

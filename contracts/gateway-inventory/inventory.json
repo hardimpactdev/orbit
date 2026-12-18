@@ -32,7 +32,5 @@
     "contracts/gateway-operations/tests/instance-wake.json": ["instance-wake"],
     "contracts/gateway-operations/tests/operation-show-node-action.json": ["operation-show"]
   },
-  "retirement": {
-    "conn-thread-record": {"owner": "conn-server", "caller": "conn/apps/server/crates/conn-server/src/thread_push.rs"}
-  }
+  "retirement": {}
 }

@@ -40,9 +40,7 @@
     {"what": "contract_request refuses what the allowlist refuses", "file": "conn/crates/conn-orbit/src/gateway.rs", "pattern": "if !is_allowed_conn_method\\(&request\\) \\|\\| has_unsafe_segment", "count": 1, "reason": "the operations defined in Rust go through the same arms"},
     {"what": "the tasks panel has one Gateway send, and it is a GET", "file": "conn/apps/gpui/panels/tasks/src/bridge.ts", "pattern": "/api/send", "count": 1, "reason": "orbitGatewayGet is the panel's only way to the Gateway; a second send (an orbitGatewayPost) must be inventoried first"},
     {"what": "orbitGatewayGet sends GET", "file": "conn/apps/gpui/panels/tasks/src/bridge.ts", "pattern": "method: \"GET\",\\s*url,", "count": 1, "reason": "the helper map treats every panel read as GET"},
-    {"what": "orbit_link's list() pages with GET", "file": "conn/apps/server/crates/conn-server/src/orbit_link.rs", "pattern": "self\\.call_envelope\\(\"GET\", page\\)", "count": 1, "reason": "the `methods` entry maps self.list(path) to GET"},
-    {"what": "thread_push sends one method, POST", "file": "conn/apps/server/crates/conn-server/src/thread_push.rs", "pattern": "Method::\\w+", "count": 1, "reason": "the threads URL is built in request() and sent from record(); the row's method comes from this single send"},
-    {"what": "thread_push's send is a POST of request()'s URL", "file": "conn/apps/server/crates/conn-server/src/thread_push.rs", "pattern": "send_json\\(Method::POST, url, Some\\(body\\)", "count": 1, "reason": "as above"}
+    {"what": "orbit_link's list() pages with GET", "file": "conn/apps/server/crates/conn-server/src/orbit_link.rs", "pattern": "self\\.call_envelope\\(\"GET\", page\\)", "count": 1, "reason": "the `methods` entry maps self.list(path) to GET"}
   ],
   "rows": [
     {"consumer": "conn-orbit allowlist", "file": "conn/crates/conn-orbit/src/gateway.rs", "site": {"kind": "allowlist", "method": "GET", "shape": "/api/v1/conn/me"}, "status": "supported", "owner": "Orbit contracts/gateway-operations (Rust definition, docs/openapi.json)", "fixture": "contracts/conn-me.json"},
@@ -132,7 +130,6 @@
     {"consumer": "conn-server orbit_link", "file": "conn/apps/server/crates/conn-server/src/orbit_link.rs", "site": {"kind": "literal", "method": "GET", "shape": "/api/v1/nodes"}, "status": "supported", "calls": [{"method": "GET", "path": "/api/v1/nodes"}], "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "conn-server orbit_link", "file": "conn/apps/server/crates/conn-server/src/orbit_link.rs", "site": {"kind": "literal", "method": "GET", "shape": "/api/v1/instances"}, "status": "supported", "calls": [{"method": "GET", "path": "/api/v1/instances"}], "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "conn-server orbit_link", "file": "conn/apps/server/crates/conn-server/src/orbit_link.rs", "site": {"kind": "contract-request", "method": "*", "shape": "contract:HeldSessionFlow"}, "status": "supported", "calls": [{"method": "GET", "path": "/api/v1/conn/environments/{environment}/session"}, {"method": "GET", "path": "/api/v1/operations/{id}"}], "owner": "Orbit contracts/gateway-operations (Rust definition, docs/openapi.json)", "fixture": "contracts/conn-session.json"},
-    {"consumer": "conn-server thread_push", "file": "conn/apps/server/crates/conn-server/src/thread_push.rs", "site": {"kind": "literal", "method": "?", "shape": "/api/v1/conn/environments/{}/threads"}, "status": "retirement-candidate", "calls": [{"method": "POST", "path": "/api/v1/conn/environments/{environment}/threads"}], "owner": "none: docs/openapi.json does not serve it", "note": "Orbit decisions 221/245: conditional or active retirement candidate"},
     {"consumer": "t3-orbit-register (Conn Server registration shell)", "file": "conn/apps/server/orbit/t3-orbit-register", "site": {"kind": "literal", "method": "POST", "shape": "/api/v1/conn/environments"}, "status": "supported", "calls": [{"method": "POST", "path": "/api/v1/conn/environments"}], "owner": "Orbit Gateway API (docs/openapi.json)"},
     {"consumer": "Desktop web toolbar", "file": "conn/apps/gpui/crates/conn-web-toolbar/src/orbit.rs", "site": {"kind": "literal", "method": "GET", "shape": "/api/v1/instances/resolve"}, "status": "supported", "owner": "Orbit contracts/gateway-operations (Rust definition, docs/openapi.json)"},
     {"consumer": "Desktop web toolbar", "file": "conn/apps/gpui/crates/conn-web-toolbar/src/orbit.rs", "site": {"kind": "literal", "method": "GET", "shape": "/api/v1/nodes"}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)"},
@@ -178,7 +175,6 @@
     {"consumer": "orbit-agent nested fleet (inner Gateway)", "file": "crates/agent/src/executor/instance/fleet.rs", "site": {"kind": "relative", "method": "GET", "shape": "/api/v1/nodes/{}", "count": 2}, "status": "supported", "owner": "Orbit Gateway API (docs/openapi.json)", "scope": "local"}
   ],
   "unsupported": [
-    {"caller": "conn-server thread_push", "file": "conn/apps/server/crates/conn-server/src/thread_push.rs", "method": "POST", "path": "/api/v1/conn/environments/{environment}/threads", "status": "retirement-candidate", "sites": 1, "why": "Station thread record push (release 2214 conn-thread-record)"},
     {"caller": "iPhone PushRegistration", "file": "conn/apps/ios/Conn/PushRegistration.swift", "method": "PUT", "path": "/api/v1/conn/me/push-device", "status": "deferred", "sites": 1, "why": "phone push registration, deferred to a later phase"},
     {"caller": "iPhone PushRegistration", "file": "conn/apps/ios/Conn/PushRegistration.swift", "method": "DELETE", "path": "/api/v1/conn/me/push-device/{device}", "status": "deferred", "sites": 1, "why": "phone push sign-out removal, deferred to a later phase"},
     {"caller": "conn-orbit", "file": "conn/crates/conn-orbit/src/panels.rs", "method": "GET", "path": "/api/v1/conn/panels", "status": "test-only", "sites": 1, "why": "OrbitProfileClient::list_panels; only tests call it and the allowlist refuses it"}
@@ -186,7 +182,7 @@
   "commander": {
     "about": "Every request Commander (Conn Desktop, iPhone and the shared conn-orbit core) makes or made that Hub does not serve, with its decision. `replaced` names the served operations that now do the work and the call site that uses them. `removal` names an owner and the impact, is not adopted, and Nick decides it. `excluded` is owned by another slice. `station` ids belong to Conn Server (Station), which has its own retirements. `callers.py check` fails on a Commander gap call or an unsupported release 2214 id with no entry here.",
     "clients": ["conn-orbit", "Desktop web toolbar", "Desktop nodes relay (Orbit dev panel)", "nodes-relay panel", "tasks panel (bundled)", "Desktop settings", "iPhone PushRegistration", "api.send panel capability", "api panel (bundled)", "linked-items panel (bundled)", "mcp panel (bundled)", "pull-request panel (bundled)"],
-    "station_clients": ["conn-server orbit_link", "conn-server thread_push", "t3-orbit-register (Conn Server registration shell)"],
+    "station_clients": ["conn-server orbit_link", "t3-orbit-register (Conn Server registration shell)"],
     "excluded": [
       {"caller": "iPhone PushRegistration", "method": "PUT", "path": "/api/v1/conn/me/push-device", "file": "conn/apps/ios/Conn/PushRegistration.swift", "status": "deferred", "owner": "2D-4", "reason": "iPhone push registration; slice 2D-4 decides the push-device routes"},
       {"caller": "iPhone PushRegistration", "method": "DELETE", "path": "/api/v1/conn/me/push-device/{device}", "file": "conn/apps/ios/Conn/PushRegistration.swift", "status": "deferred", "owner": "2D-4", "reason": "iPhone push sign-out removal; slice 2D-4 decides the push-device routes"}
@@ -203,7 +199,8 @@
       {"request": "conn-pairing-create", "owner": "Conn Server (Station retirements)", "reason": "no caller since 2B-7; Conn Server's environment link-orbit started a pairing here and was removed with peer-link pairing"},
       {"request": "conn-pairing-list", "owner": "Conn Server (Station retirements)", "reason": "no caller; lists pairings that Conn Server starts and polls"},
       {"request": "conn-pairing-revoke", "owner": "Conn Server (Station retirements)", "reason": "no caller; revokes pairings that Conn Server starts"},
-      {"request": "conn-pairing-show", "owner": "Conn Server (Station retirements)", "reason": "no caller since 2B-7; Conn Server's environment link-orbit polled its pairing here and was removed with peer-link pairing"}
+      {"request": "conn-pairing-show", "owner": "Conn Server (Station retirements)", "reason": "no caller since 2B-7; Conn Server's environment link-orbit polled its pairing here and was removed with peer-link pairing"},
+      {"request": "conn-thread-record", "owner": "Conn Server (Station retirements)", "reason": "no caller since 2D-7; Conn Server's thread title upload posted thread titles here and was removed"}
     ],
     "decisions": [
       {"request": "conn-project-list", "method": "GET", "path": "/api/v1/conn/projects", "decision": "replaced",

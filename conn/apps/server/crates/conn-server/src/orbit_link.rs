@@ -25,6 +25,11 @@ use crate::{
 };
 
 pub const DEFAULT_GATEWAY_URL: &str = "https://gateway.orbit";
+/// Overrides the Gateway address. `t3-orbit-register` reads the same variable.
+pub const GATEWAY_VAR: &str = "ORBIT_GATEWAY_URL";
+/// The state file that holds the Gateway address an earlier link saved. Nothing writes it
+/// now; a file already there is still read and never rewritten or deleted.
+pub const GATEWAY_FILE: &str = "orbit-gateway-url";
 const REQUEST_TIMEOUT_SECONDS: u64 = 60;
 /// The largest Gateway answer read.
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -555,7 +560,7 @@ impl OrbitAccess {
     /// http only to this machine). Requests trust the system CA bundle; there is no custom CA
     /// file or flag. Blocking: it reads a state file.
     pub fn for_server(state_dir: &Path) -> Result<Self, String> {
-        let configured = crate::thread_push::configured_gateway(state_dir);
+        let configured = configured_gateway(state_dir);
         let url = configured
             .clone()
             .unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned());
@@ -566,11 +571,90 @@ impl OrbitAccess {
     }
 }
 
+/// `value` without a trailing slash, if it is an http(s) URL.
+fn url_of(value: Option<&str>) -> Option<String> {
+    let value = value?.trim().trim_end_matches('/');
+    (value.starts_with("https://") || value.starts_with("http://")).then(|| value.to_owned())
+}
+
+/// The Gateway address the override or the saved state file names, the override first.
+fn pick_configured(from_env: Option<&str>, from_file: Option<&str>) -> Option<String> {
+    url_of(from_env).or_else(|| url_of(from_file))
+}
+
+/// The Gateway address set for this server, by [`GATEWAY_VAR`] or [`GATEWAY_FILE`]; `None`
+/// when neither names one. Blocking: it reads a state file.
+pub(crate) fn configured_gateway(state_dir: &Path) -> Option<String> {
+    let from_file = std::fs::read_to_string(state_dir.join(GATEWAY_FILE)).ok();
+    pick_configured(
+        std::env::var(GATEWAY_VAR).ok().as_deref(),
+        from_file.as_deref(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// The override wins, then the address an earlier link saved; anything else names none.
+    #[test]
+    fn the_configured_gateway_is_the_override_then_the_saved_address() {
+        let cases = [
+            (None, None, None),
+            (Some(" "), Some("garbage"), None),
+            (
+                None,
+                Some("http://10.44.0.1:8080/\n"),
+                Some("http://10.44.0.1:8080"),
+            ),
+            (
+                Some("https://other.orbit/"),
+                Some("http://10.44.0.1:8080"),
+                Some("https://other.orbit"),
+            ),
+            (
+                Some("ftp://x"),
+                Some("https://saved.orbit"),
+                Some("https://saved.orbit"),
+            ),
+        ];
+        for (env, file, want) in cases {
+            assert_eq!(
+                pick_configured(env, file).as_deref(),
+                want,
+                "env {env:?}, file {file:?}"
+            );
+        }
+    }
+
+    /// A Gateway address saved by an earlier link is still read, and reading leaves it as is.
+    #[test]
+    fn a_gateway_saved_by_an_earlier_link_is_still_read() {
+        let dir =
+            std::env::temp_dir().join(format!("conn-orbit-saved-{}", conn_support::uuid_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(GATEWAY_FILE), "https://saved.orbit/\n").unwrap();
+        let saved = std::fs::read_to_string(dir.join(GATEWAY_FILE)).unwrap();
+        assert_eq!(
+            pick_configured(None, Some(&saved)).as_deref(),
+            Some("https://saved.orbit")
+        );
+        if std::env::var_os(GATEWAY_VAR).is_none() {
+            assert_eq!(
+                configured_gateway(&dir).as_deref(),
+                Some("https://saved.orbit")
+            );
+            let access = OrbitAccess::for_server(&dir).unwrap();
+            assert!(access.configured);
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join(GATEWAY_FILE)).unwrap(),
+            "https://saved.orbit/\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A held session's bearer comes back from the Gateway: only https carries it, or plain
     /// http to this machine (for tests).
@@ -604,11 +688,7 @@ mod tests {
     fn a_plain_http_gateway_is_refused() {
         let dir = std::env::temp_dir().join(format!("conn-orbit-http-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join(crate::thread_push::GATEWAY_FILE),
-            "http://gateway.example\n",
-        )
-        .unwrap();
+        std::fs::write(dir.join(GATEWAY_FILE), "http://gateway.example\n").unwrap();
         let refused = OrbitAccess::for_server(&dir).unwrap_err();
         assert!(refused.contains("neither https"), "{refused}");
         let _ = std::fs::remove_dir_all(&dir);
