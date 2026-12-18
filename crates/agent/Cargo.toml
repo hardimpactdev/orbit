@@ -41,6 +41,7 @@ tokio-util = { version = "0.7", features = ["codec", "io"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 orbit-agent-database = { path = "../agent-database" }
 orbit-agent-tools = { path = "../agent-tools" }
+orbit-broker-inspect = { path = "../broker-inspect" }
 orbit-agent-vpn = { path = "../agent-vpn" }
 orbit-caddy = { path = "../caddy" }
 orbit-docker = { path = "../docker" }
