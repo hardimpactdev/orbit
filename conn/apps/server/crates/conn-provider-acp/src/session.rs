@@ -2549,6 +2549,7 @@ impl Inner {
         state.mapper.resume_deferred_turn();
         state.active_prompt = Some((state.generation, String::new()));
         state.set_delivery(steer.request, std::mem::take(&mut steer.delivery));
+        state.mapper.mark_steer_accepted(&steer.message_id);
         self.arm_inactivity(state);
         if let Some(accepted) = steer.accepted.take() {
             let _ = accepted.send(Ok(()));
