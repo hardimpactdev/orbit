@@ -83,6 +83,7 @@ sequenceDiagram
 | `app-prod` | As app-dev with the release pool and project `orbit-releases`, the production runtime folder without dev tools, the power helper for preparation sleep; on a non-nested node without other swap, `zram-swap.service`, which runs the agent's own `zram-swap` command | Same; `zram swap` drifts while swap is off |
 | `database` | `package.ensure` Docker; `systemd.unit.ensure` docker | Docker answers |
 | `websocket` | Run the pinned Reverb container with a read-only registry directory. Configure its private listener through Caddy. | The agent checks the local listener, then watches the registry and replaces `apps.json` atomically. |
+| `nats` | None yet. Slice `3D` only registers the singleton, immutable broker role. Technician `nats` host configuration rendering (`3D-3`) and broker installation, adoption and relocation (`3D-4`, `3D-5`, `3J-4`) come later. Until then the broker keeps running next to the Gateway under the `gateway` row. | Doctor compares `nats` like every other role. |
 
 Every order is desired state: it reads, changes only what differs, and answers a change count. A converge sends the same
 orders; unchanged phases may be skipped by digest, but the check always runs.
