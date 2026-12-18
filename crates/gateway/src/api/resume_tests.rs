@@ -1464,6 +1464,7 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
             address: "10.253.0.20".into(),
             conn_from: Some(3800),
             conn_to: Some(3800),
+            production: None,
         };
 
         // Hold rollback's restore order so the first Gateway stops mid-rollback, AFTER rollback
@@ -1580,6 +1581,220 @@ fn instance_transfer_resumed_mid_rollback_finishes_rollback_keeps_source_and_fai
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A single-node production `instance.transfer` whose destination import fails, and whose rollback is cut short by a
+/// Gateway restart while the source restore is with the agent, finishes the rollback after the restart: the destination's
+/// partial release goes once, the source's live release is restored with its routes and readiness, no forward step
+/// replays, and the Instance keeps its live and old releases on the source.
+#[test]
+fn instance_transfer_production_resumed_mid_rollback_restores_the_source_release() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    /// The destination's readiness check fails until the first Gateway stops.
+    static IMPORT_FAILS: AtomicBool = AtomicBool::new(true);
+    const LIVE: &str = "1111111111111111111111111111111111111111";
+    const OLD: &str = "0000000000000000000000000000000000000000";
+
+    fn transfer_answer(kind: &str, params: &Value) -> Result<Value, orbit_proto::ActionError> {
+        Ok(match kind {
+            action::INSTANCE_TRANSFER_EXPORT => {
+                json!({"sha256": "a".repeat(64), "bytes": 4096})
+            }
+            action::INSTANCE_TRANSFER_IMPORT if IMPORT_FAILS.load(Ordering::Relaxed) => {
+                return Err(orbit_proto::ActionError::coded(
+                    "deployment.not_ready",
+                    "/up answered 500",
+                ));
+            }
+            action::INSTANCE_TRANSFER_IMPORT => json!({
+                "container": "instance-1-111111111111", "address": "10.253.1.9",
+                "artifact": params["artifact"],
+            }),
+            action::INSTANCE_TRANSFER_RESTORE => json!({
+                "container": "instance-1-111111111111", "address": params["address"],
+            }),
+            _ => answer(kind, params)?,
+        })
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "orbit-transfer-production-rollback-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gateway.db");
+    let key = Encrypter::generate_key(Cipher::Aes256Cbc);
+    let agent = Agent::new(transfer_answer);
+    let artifact = format!("sha256:{}", "c".repeat(64));
+
+    let first = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    let (op_id, inst_id) = laravel::testing::__run(first.scope(async || {
+        crate::app::migrate().await.unwrap();
+        let state = state(&first).await;
+        let now = Utc::now();
+        for (node, host) in [("src", "10.0.0.11"), ("dst", "10.0.0.12")] {
+            db::insert_node(node, host, &[], now).await.unwrap();
+            db::set_role(node, "app-prod", "active", now).await.unwrap();
+            db::record_seal_key(node, &agent.seal_key(node))
+                .await
+                .unwrap();
+            crate::presence::test_seen(node, "0.1.0", now)
+                .await
+                .unwrap();
+        }
+        let inst_id = orbit_gateway_test_support::instance_on(
+            "src",
+            "shop",
+            "laravel-app",
+            idb::status::ACTIVE,
+        )
+        .await;
+        idb::set_production(inst_id, inst_id, "main", LIVE, now)
+            .await
+            .unwrap();
+        idb::set_release(
+            inst_id,
+            &idb::Release {
+                container: Some("instance-1-111111111111"),
+                address: Some("10.253.0.9"),
+                live: Some(LIVE),
+                old: Some(OLD),
+                artifact: Some(&artifact),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+        let route_id = rdb::insert(
+            &rdb::NewRoute {
+                domain: "shop.example.com".into(),
+                publication: "public".into(),
+                node: "src".into(),
+                instance_id: Some(inst_id),
+                web_root: None,
+                upstream: None,
+            },
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        rdb::set_status(route_id, "active", now).await.unwrap();
+
+        // The rollback holds at the source restore, after it destroyed the destination's partial release.
+        agent.hold_kind(action::INSTANCE_TRANSFER_RESTORE);
+        let (status, res) = call(
+            &state,
+            Method::POST,
+            &format!("/api/v1/instances/{inst_id}/transfer"),
+            Some(json!({"node": "dst"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{res}");
+        let op_id = res["data"]["id"].as_str().unwrap().to_owned();
+        // The admission recorded the flavor: a resumed Operation moves the same release.
+        assert_eq!(res["data"]["input"]["flavor"], "production");
+        let op: uuid::Uuid = op_id.parse().unwrap();
+        let reached = || {
+            agent
+                .runs()
+                .iter()
+                .any(|r| r.order.starts_with(&op_id) && r.kind == action::INSTANCE_TRANSFER_RESTORE)
+        };
+        for _ in 0..200 {
+            if reached() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            reached(),
+            "rollback never reached restore: {:?}",
+            agent.runs()
+        );
+        assert!(
+            db::operation_step(op, "rollback.start")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            db::operation_step(op, "rollback.destroy")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // The import would succeed now: an unfixed resume would go forward and destroy the source.
+        IMPORT_FAILS.store(false, Ordering::Relaxed);
+        (op_id, inst_id)
+    }));
+    agent.hold(false);
+
+    let second = crate::app::testing_on(&path, &key, Arc::clone(&agent));
+    laravel::testing::__run(second.scope(async || {
+        let state = state(&second).await;
+        crate::operations::resume(&state).await.unwrap();
+        let done = finished(&state, &op_id).await;
+        assert_eq!(done["status"], "failed", "{done}");
+        assert_eq!(done["error_code"], "deployment.not_ready", "{done}");
+
+        let inst = idb::get(inst_id).await.unwrap().unwrap();
+        assert_eq!(inst.node, "src");
+        assert_eq!(inst.container.as_deref(), Some("instance-1-111111111111"));
+        assert_eq!(inst.address.as_deref(), Some("10.253.0.9"));
+        assert_eq!(inst.release_live.as_deref(), Some(LIVE));
+        assert_eq!(inst.release_old.as_deref(), Some(OLD));
+        assert!(
+            rdb::for_instance(inst_id)
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| r.node == "src")
+        );
+
+        let runs: Vec<Run> = agent
+            .runs()
+            .into_iter()
+            .filter(|r| r.order.starts_with(&op_id))
+            .collect();
+        // Only the destination's partial release was destroyed, as a production release.
+        let destroys: Vec<&Run> = runs
+            .iter()
+            .filter(|r| r.kind == action::INSTANCE_DESTROY)
+            .collect();
+        assert_eq!(destroys.len(), 1, "{destroys:?}");
+        assert_eq!(destroys[0].node, "dst");
+        assert_eq!(destroys[0].params["flavor"], "production");
+        let restore = runs
+            .iter()
+            .find(|r| r.kind == action::INSTANCE_TRANSFER_RESTORE)
+            .unwrap();
+        assert_eq!(restore.node, "src");
+        assert_eq!(restore.params["flavor"], "production");
+        assert_eq!(restore.params["address"], "10.253.0.9");
+        assert_eq!(
+            restore.params["routes"],
+            json!([{"domain": "shop.example.com", "publication": "public"}])
+        );
+        // A production restore checks readiness itself: no development wake follows, and no forward step replayed.
+        assert!(
+            runs.iter().all(|r| r.kind != action::INSTANCE_WAKE),
+            "{runs:?}"
+        );
+        assert_eq!(
+            runs.iter()
+                .filter(|r| r.kind == action::INSTANCE_TRANSFER_IMPORT)
+                .count(),
+            1
+        );
+        assert_eq!(
+            agent.resent(),
+            [format!(
+                "{op_id}.instance.transfer-restore.rollback-restore"
+            )]
         );
     }));
     std::fs::remove_dir_all(&dir).unwrap();
