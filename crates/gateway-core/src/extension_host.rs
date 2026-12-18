@@ -947,7 +947,11 @@ impl<S: Resources> Host for GatewayHost<S> {
                 {
                     continue;
                 }
-                let online = self.state.presence.is_online(&node.name);
+                // A node an app-dev relocation empties takes no task copy: it counts as offline until the move ends.
+                let online = self.state.presence.is_online(&node.name)
+                    && !db::role_relocation_running("app-dev", Some(&node.name))
+                        .await
+                        .map_err(db_error)?;
                 let occupied_slots = occupied_linux_task_slots(&node.name).await?;
                 result.push(LinuxTaskNode {
                     name: node.name,

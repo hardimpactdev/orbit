@@ -1214,6 +1214,35 @@ pub async fn copies(id: i64) -> Result<i64> {
         .ok_or_else(|| laravel::Error::msg("query returned no row"))
 }
 
+/// The development Instances `node` owns, in id order: what an `app-dev` relocation moves off it.
+pub async fn development_on(node: &str) -> Result<Vec<Instance>> {
+    let rows = sql(concat!(
+        "SELECT ",
+        columns!(),
+        " FROM instances WHERE node = ?1 AND kind <> ?2 ORDER BY id"
+    ))?
+    .bind(node)
+    .bind(kind::PRODUCTION)
+    .select()
+    .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        out.push(load(r).await?);
+    }
+    Ok(out)
+}
+
+/// The id and node of every Instance copied from `id`, in id order.
+pub async fn copy_nodes(id: i64) -> Result<Vec<(i64, String)>> {
+    sql("SELECT id, node FROM instances WHERE source_instance_id = ?1 ORDER BY id")?
+        .bind(id)
+        .select()
+        .await?
+        .iter()
+        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?)))
+        .collect()
+}
+
 /// How many Instances the Project has.
 pub async fn count_for_project(project_id: i64) -> Result<i64> {
     sql("SELECT COUNT(*) FROM instances WHERE project_id = ?1")?
