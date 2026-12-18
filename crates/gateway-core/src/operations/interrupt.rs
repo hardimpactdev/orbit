@@ -216,7 +216,9 @@ pub async fn release(op: &Operation) -> db::Result<()> {
                 _ => "remove",
             };
             if let Some(id) = int("tool_id")
-                && tdb::get(id).await?.is_some()
+                && tdb::get(id).await?.is_some_and(|tool| {
+                    matches!(tool.status.as_str(), "installing" | "updating" | "removing")
+                })
             {
                 tdb::set_failed(id, verb, CODE, now).await?;
             }
@@ -239,7 +241,9 @@ pub async fn release(op: &Operation) -> db::Result<()> {
         }
         tools::APT_REPOSITORY_ADD | tools::APT_REPOSITORY_REMOVE => {
             if let Some(id) = int("repository_id")
-                && tdb::get_repository(id).await?.is_some()
+                && tdb::get_repository(id)
+                    .await?
+                    .is_some_and(|r| matches!(r.status.as_str(), "adding" | "removing"))
             {
                 tdb::set_repository_status(id, "failed", Some(CODE), now).await?;
             }

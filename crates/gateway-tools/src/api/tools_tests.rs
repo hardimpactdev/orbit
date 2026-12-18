@@ -1903,6 +1903,10 @@ async fn remove_refuses_unsettled_removals_with_orbits_code(app: Application) {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{answer}");
     assert_eq!(answer["error"]["code"], "tool.removal_unsettled");
+    let mut done_open = open_op;
+    done_open.status = db::Status::Succeeded;
+    done_open.finished_at = Some(now);
+    db::finish_operation(&done_open).await.unwrap();
 
     // 3. A timed-out `tool.remove` (`operation.timed_out`) refuses retry while outcome is unknown,
     //    and also while the package is still reported present.

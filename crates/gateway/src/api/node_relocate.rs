@@ -8,7 +8,7 @@ use super::{
     ApiError, ApiResult, accepted,
     nodes::{
         assigned_role_conflict, check_managed_node_eligible, check_role, check_role_mutable,
-        claim_node_operation, ensure_no_running_node_operation, find_node,
+        ensure_no_node_claim, ensure_no_running_node_operation, find_node,
     },
 };
 use crate::{
@@ -129,8 +129,9 @@ async fn relocate(
             ),
         ));
     }
-    let claim = claim_node_operation(&state, &[source.clone(), node.clone()])?;
+    ensure_no_node_claim(&state, &[source.clone(), node.clone()])?;
     let op = super::transaction(async || {
+        ensure_no_node_claim(&state, &[source.clone(), node.clone()])?;
         ensure_no_running_node_operation(&source).await?;
         ensure_no_running_node_operation(&node).await?;
         let current_source = find_node(&source).await?;
@@ -168,7 +169,7 @@ async fn relocate(
                 ),
             ));
         }
-        let input = relocate::input(
+        let mut input = relocate::input(
             playbook,
             relocate::Admission {
                 state: &state,
@@ -178,16 +179,21 @@ async fn relocate(
         )
         .await?;
         if continuing {
-            let op = operations::record(&node, relocate::KIND, input).await?;
-            relocate::record_continued(&op).await?;
-            return Ok(op);
+            input["continued"] = serde_json::json!(true);
         }
-        db::set_role(&node, &role, "pending", chrono::Utc::now()).await?;
-        Ok(operations::record(&node, relocate::KIND, input).await?)
+        let op = operations::record(&node, relocate::KIND, input).await?;
+        if op.status == db::Status::Running {
+            if continuing {
+                relocate::record_continued(&op).await?;
+            } else {
+                db::set_role(&node, &role, "pending", chrono::Utc::now()).await?;
+            }
+        }
+        Ok(op)
     })
     .await?;
     let job = op.clone();
-    operations::run_held(&state, op.clone(), claim, move |s| relocate::job(s, job));
+    operations::run(&state, op.clone(), move |s| relocate::job(s, job));
     Ok(accepted(op))
 }
 

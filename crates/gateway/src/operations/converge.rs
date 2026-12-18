@@ -146,10 +146,34 @@ fn changes_agent(p: &Prepared) -> bool {
             .any(|t| t.manager == db::tools::AGENT_MANAGER)
 }
 
-/// Converges `targets`. The calling Operation holds their nodes until its outcome is stored
-/// ([`crate::operations::run_held`]), past the post-converge hooks.
+/// Agent Tool rollout pin deferred while a fleet `node.converge` waits in Hub FIFO behind
+/// earlier shared work. Persisted in the Operation's input (non-secret URL + SHA-256 + source) so
+/// a Gateway restart preserves both the FIFO queue position and the pending pin.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeferredAgentPin {
+    pub sha: String,
+    pub release: db::tools::Release,
+}
+
+/// Converges `targets`. The calling Operation holds their nodes until its outcome is stored,
+/// past the post-converge hooks.
+#[cfg(test)]
 pub async fn run(state: AppState, targets: Vec<Target>, full: bool) -> JobResult {
+    run_with_pin(state, targets, full, None).await
+}
+
+/// Converges `targets`, applying any deferred fleet agent rollout pin only after exclusive Hub
+/// FIFO ownership of every target node has been acquired and before planning or dispatching orders.
+pub async fn run_with_pin(
+    state: AppState,
+    targets: Vec<Target>,
+    full: bool,
+    deferred_agent_pin: Option<DeferredAgentPin>,
+) -> JobResult {
     let started = Instant::now();
+    if let Some(pin) = deferred_agent_pin {
+        apply_deferred_agent_pin(&targets, &pin).await?;
+    }
     // Each node's `node.converge`, `tool.converge` and `websocket.listener` orders, whether it needs them or not.
     let orders: Vec<Orders> = (0..targets.len())
         .map(|i| Orders {
@@ -852,10 +876,13 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
                 serde_json::from_value(op.input["roles"].clone()).ok()?,
             )
         };
-    let claim = state
-        .locks
-        .try_claim_all(crate::locks::ResourceKind::Node, &names)
-        .ok()?;
+    let deferred_pin: Option<DeferredAgentPin> = op
+        .input
+        .get("deferred_agent_pin")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    if names.iter().any(|n| state.locks.has_node_claim(n)) {
+        return None;
+    }
     let state = state.clone();
     let job: Job = Box::pin(async move {
         let mut targets = Vec::new();
@@ -870,9 +897,46 @@ pub fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
                 },
             });
         }
-        run(state, targets, full).await
+        run_with_pin(state, targets, full, deferred_pin).await
     });
-    Some(Resumed::held(claim, job))
+    Some(Resumed::from(job))
+}
+
+/// Applies a deferred fleet agent rollout pin once exclusive Hub FIFO ownership of every target
+/// node is held. Only outdated Linux agent Tools on target nodes are updated.
+async fn apply_deferred_agent_pin(
+    targets: &[Target],
+    pin: &DeferredAgentPin,
+) -> Result<(), JobError> {
+    db::transaction(async |_| {
+        let now = Utc::now();
+        for target in targets {
+            let Some(tool) = db::tools::find(
+                &target.node,
+                db::tools::AGENT_MANAGER,
+                db::tools::AGENT_PACKAGE,
+            )
+            .await?
+            else {
+                continue;
+            };
+            if tool.desired_version.as_deref() != Some(pin.sha.as_str()) || tool.release.is_none() {
+                db::tools::set_intent(
+                    tool.id,
+                    Some(&pin.sha),
+                    tool.apt_repository_id,
+                    Some(&pin.release),
+                    &tool.status,
+                    now,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(db_err)?;
+    Ok(())
 }
 
 /// Whether `record_roles` activates `websocket` right away or leaves its activation until
