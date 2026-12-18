@@ -10,7 +10,11 @@ It reads `cargo metadata --locked` for each workspace, so a stale lockfile fails
    `contracts/`;
 4. a product crate (Orbit or Conn) that uses an export-only contract crate (the offline OpenAPI
    exporter) or resolves an export-only feature (the wire types' JSON Schemas): no runtime build
-   carries the schema tooling.
+   carries the schema tooling;
+5. a shipped Orbit binary crate (`orbit-gateway`, `orbit-agent`, `orbit-dns`) depending on another
+   shipped Orbit binary crate in non-dev `[dependencies]` (directly or transitively): shared
+   primitives belong in a shared library crate so edits to one binary never fan out into another
+   binary's release graph.
 
 Usage: python3 contracts/check_boundaries.py [--offline] [--root DIR]
 Exit status 0 when the boundary holds, 1 with one line per violation otherwise.
@@ -41,6 +45,13 @@ RETIRED_SOURCES = {
 EXPORT_ONLY = {"orbit-gateway-openapi"}
 # Contract features only the exporter enables: product graphs resolve these crates without them.
 EXPORT_FEATURES = {"orbit-gateway-operations": {"schema"}}
+# Shipped Orbit binaries stay decoupled in non-dev `[dependencies]` (and `[build-dependencies]`)
+# so private modules of one binary never become release inputs of another (`test_release_selection.py`).
+FORBIDDEN_BINARY_DEPS = {
+    "orbit-gateway": {"orbit-agent", "orbit-dns"},
+    "orbit-agent": {"orbit-gateway", "orbit-dns"},
+    "orbit-dns": {"orbit-gateway", "orbit-agent"},
+}
 
 
 def project_of(root: Path, manifest: Path) -> str:
@@ -97,6 +108,33 @@ def violations(root: Path, manifest: str, data: dict) -> list[str]:
             name = names.get(node["id"], "")
             for feature in sorted(EXPORT_FEATURES.get(name, set()) & set(node.get("features", []))):
                 found.append(f"{manifest}: {name} resolves its export-only feature `{feature}`")
+    if manifest == "Cargo.toml":
+        # Check transitive normal/build path dependencies between shipped Orbit binary crates.
+        local_deps: dict[str, set[str]] = {}
+        for package in data["packages"]:
+            if package.get("source"):
+                continue
+            local_deps[package["name"]] = {
+                dep["name"]
+                for dep in package["dependencies"]
+                if dep.get("path") and dep.get("kind") != "dev"
+            }
+        for binary, forbidden in FORBIDDEN_BINARY_DEPS.items():
+            if binary not in local_deps:
+                continue
+            seen: set[str] = set()
+            stack = list(local_deps[binary])
+            while stack:
+                dep = stack.pop()
+                if dep in seen:
+                    continue
+                seen.add(dep)
+                if dep in forbidden:
+                    found.append(
+                        f"{manifest}: {binary} depends on shipped binary crate {dep} in non-dev "
+                        f"dependencies; extract shared code into a library crate"
+                    )
+                stack.extend(local_deps.get(dep, ()))
     return found
 
 

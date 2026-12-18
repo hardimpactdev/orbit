@@ -728,32 +728,51 @@ pub fn serve_source(handoff: &Handoff, listener: std::net::TcpListener) -> Resul
     transfer::serve(listener, &serve, &SourceExport::new(handoff.clone()))
 }
 
-/// Waits until process `pid` has exited, at most `budget`, on a pidfd: a wait, not a poll loop.
+/// Waits until process `pid` has exited, at most `budget`, on a pidfd (Linux) or liveness check.
 pub fn wait_exit(pid: u32, budget: std::time::Duration) -> Result<(), String> {
     let raw = i32::try_from(pid).map_err(|_| format!("process {pid} is out of range"))?;
     let pid_t = rustix::process::Pid::from_raw(raw).ok_or("process 0 is no process")?;
-    let fd = match rustix::process::pidfd_open(pid_t, rustix::process::PidfdFlags::empty()) {
-        Ok(fd) => fd,
-        Err(rustix::io::Errno::SRCH) => return Ok(()),
-        Err(e) => return Err(format!("watch process {pid}: {e}")),
-    };
-    // A pidfd becomes readable when its process exits: a wait, not a poll loop.
-    let deadline = std::time::Instant::now() + budget;
-    loop {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
-        let timeout = rustix::event::Timespec::try_from(left)
-            .map_err(|_| "the exit budget is out of range")?;
-        let mut fds = [rustix::event::PollFd::new(
-            &fd,
-            rustix::event::PollFlags::IN,
-        )];
-        match rustix::event::poll(&mut fds, Some(&timeout)) {
-            Ok(0) => {
-                return Err(format!("process {pid} has not exited after {budget:?}"));
+    #[cfg(target_os = "linux")]
+    {
+        let fd = match rustix::process::pidfd_open(pid_t, rustix::process::PidfdFlags::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::SRCH) => return Ok(()),
+            Err(e) => return Err(format!("watch process {pid}: {e}")),
+        };
+        // A pidfd becomes readable when its process exits: a wait, not a poll loop.
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let timeout = rustix::event::Timespec::try_from(left)
+                .map_err(|_| "the exit budget is out of range")?;
+            let mut fds = [rustix::event::PollFd::new(
+                &fd,
+                rustix::event::PollFlags::IN,
+            )];
+            match rustix::event::poll(&mut fds, Some(&timeout)) {
+                Ok(0) => {
+                    return Err(format!("process {pid} has not exited after {budget:?}"));
+                }
+                Ok(_) => return Ok(()),
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(format!("wait for process {pid}: {e}")),
             }
-            Ok(_) => return Ok(()),
-            Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(format!("wait for process {pid}: {e}")),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let deadline = std::time::Instant::now() + budget;
+        loop {
+            match rustix::process::test_kill_process(pid_t) {
+                Err(rustix::io::Errno::SRCH) => return Ok(()),
+                Ok(()) | Err(rustix::io::Errno::PERM) => {
+                    if std::time::Instant::now() >= deadline {
+                        return Err(format!("process {pid} has not exited after {budget:?}"));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(format!("wait for process {pid}: {e}")),
+            }
         }
     }
 }

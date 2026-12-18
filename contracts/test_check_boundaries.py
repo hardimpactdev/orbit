@@ -87,6 +87,38 @@ class Boundaries(unittest.TestCase):
         resolve["nodes"][0]["features"] = []
         self.assertEqual(cb.violations(ROOT, "conn/Cargo.toml", {"packages": [operations], "resolve": resolve}), [])
 
+    def test_shipped_orbit_binaries_stay_decoupled_in_non_dev_dependencies(self):
+        # Dev-dependencies (e.g. Gateway tests exercising orbit-agent helpers) are allowed.
+        dev_dep = {**path_dep("orbit-agent", "crates/agent"), "kind": "dev"}
+        gateway_dev = package("orbit-gateway", "crates/gateway/Cargo.toml", [dev_dep])
+        agent = package("orbit-agent", "crates/agent/Cargo.toml")
+        self.assertEqual(cb.violations(ROOT, "Cargo.toml", {"packages": [gateway_dev, agent]}), [])
+
+        # Direct non-dev dependency between shipped binaries is refused.
+        gateway_direct = package(
+            "orbit-gateway",
+            "crates/gateway/Cargo.toml",
+            [path_dep("orbit-agent", "crates/agent")],
+        )
+        found = cb.violations(ROOT, "Cargo.toml", {"packages": [gateway_direct, agent]})
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("orbit-gateway depends on shipped binary crate orbit-agent", found[0])
+
+        # Transitive non-dev dependency through a helper crate is also refused.
+        gateway_via_helper = package(
+            "orbit-gateway",
+            "crates/gateway/Cargo.toml",
+            [path_dep("orbit-helper", "crates/helper")],
+        )
+        helper = package(
+            "orbit-helper",
+            "crates/helper/Cargo.toml",
+            [path_dep("orbit-agent", "crates/agent")],
+        )
+        found = cb.violations(ROOT, "Cargo.toml", {"packages": [gateway_via_helper, helper, agent]})
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("orbit-gateway depends on shipped binary crate orbit-agent", found[0])
+
 
 if __name__ == "__main__":
     unittest.main()
