@@ -13,8 +13,8 @@
 use std::time::Instant;
 
 use conn_contract::PullRequestState;
+use conn_state::ThreadShell;
 use conn_state::providers::ModelCatalog;
-use conn_state::{ProjectShell, ThreadShell};
 use conn_theme::Tokens;
 use gpui_kit::{
     AnyElement, BoxShadow, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
@@ -191,7 +191,7 @@ fn pull_request_line(
 #[must_use]
 pub(crate) fn render_thread_hover_card(
     thread: &ThreadShell,
-    project: Option<&ProjectShell>,
+    project: ThreadProject<'_>,
     environment_label: Option<&str>,
     environment_icon: &'static str,
     catalog: &ModelCatalog,
@@ -260,7 +260,7 @@ pub(crate) fn render_thread_hover_card(
             .items_center()
             .gap(px(8.0))
             .min_w_0()
-            .child(ThreadProject::of(thread, project).favicon(ICON_PX, tokens))
+            .child(project.favicon(ICON_PX, tokens))
             .child(
                 div()
                     .min_w_0()

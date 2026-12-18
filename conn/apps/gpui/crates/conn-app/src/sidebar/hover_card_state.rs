@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 use conn_contract::{
     OrchestrationV2ProviderFailureClass, PullRequestState, ThreadPullRequestLinkSource,
 };
+use conn_state::ThreadShell;
 use conn_state::providers::{ModelCatalog, ModelOption};
-use conn_state::{ProjectShell, ThreadShell};
 
 use crate::sidebar::ThreadProject;
 
@@ -213,7 +213,7 @@ fn model_label(catalog: &ModelCatalog, thread: &ThreadShell) -> String {
 #[must_use]
 pub(crate) fn hover_card_model(
     thread: &ThreadShell,
-    project: Option<&ProjectShell>,
+    project: ThreadProject<'_>,
     environment_label: Option<&str>,
     catalog: &ModelCatalog,
 ) -> HoverCardModel {
@@ -270,7 +270,7 @@ pub(crate) fn hover_card_model(
 
     HoverCardModel {
         title: thread.title.clone(),
-        project: ThreadProject::of(thread, project).name().to_owned(),
+        project: project.name().to_owned(),
         environment: non_empty(environment_label),
         branch: non_empty(thread.branch.as_deref()),
         issues: conn_state::sidebar_rows::issue_badge(thread),
