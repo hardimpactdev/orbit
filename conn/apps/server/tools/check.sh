@@ -48,11 +48,20 @@ else
   done
 fi
 
+server_tests() {
+  if [ "${CONN_SERVER_USE_NEXTEST:-0}" = 1 ] && command -v cargo-nextest >/dev/null 2>&1; then
+    cargo nextest run --locked "${cargo_selection[@]}" --no-fail-fast || return 1
+    cargo test --locked "${cargo_selection[@]}" --doc || return 1
+  else
+    cargo test --locked "${cargo_selection[@]}" --no-fail-fast
+  fi
+}
+
 run lint 30 "timeout wrapper" bash tools/check-timeout.test.sh
 run lint 60 "toolchain pin" toolchain_pin
 run lint 120 "cargo fmt --check" cargo fmt --check
 run lint 600 "cargo clippy" cargo clippy --locked "${cargo_selection[@]}" --all-targets --all-features -- -D warnings
-run test 900 "cargo test" cargo test --locked "${cargo_selection[@]}" --no-fail-fast
+run test 900 "cargo test" server_tests
 run lint 300 "decode check" decode_check
 gateway_api_check() {
   CARGO_TARGET_DIR="$target_dir" cargo run --locked -q --manifest-path crates/conn-gateway-api/Cargo.toml --features gen -- --check
