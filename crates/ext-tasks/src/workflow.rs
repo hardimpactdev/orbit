@@ -1350,9 +1350,14 @@ pub(crate) async fn repin_merge_round(
             "conflict round without a pending turn",
         ));
     };
-    let old = crate::conflict::instruction(round);
+    // Only the full base SHA is swapped, as a prompt saved under an earlier instruction template still names it.
+    if !prompt.contains(round.base.as_str()) {
+        return Err(store::invalid_record(
+            "conflict round prompt without its base",
+        ));
+    }
+    *prompt = prompt.replace(round.base.as_str(), base.as_str());
     round.base = base;
-    *prompt = prompt.replace(&old, &crate::conflict::instruction(round));
     *id = request_id;
     let round = round.clone();
     store::save(task, &workflow).await?;

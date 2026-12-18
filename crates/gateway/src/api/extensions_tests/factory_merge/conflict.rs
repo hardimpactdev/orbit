@@ -469,6 +469,70 @@ async fn resolve_conflicts_repins_a_round_whose_base_was_never_fetched() {
     .await;
 }
 
+/// A round saved under the instruction template before its generated-files sentence (`bc07212a`) is re-pinned too: the
+/// sent prompt names the live tip and never the vanished base.
+/// Refuses only the fetch of [`BASE`], which `main` already left.
+fn left_base_node_order(kind: &str, params: &Value) -> Result<Value, ActionError> {
+    match kind {
+        action::INSTANCE_TASK_MERGE_BASE if params["base"] == BASE => Err(ActionError::coded(
+            "tasks.merge_base_changed",
+            "The default branch advanced.",
+        )),
+        action::INSTANCE_TASK_MERGE_BASE => Ok(Value::Null),
+        _ => moving_node_order(kind, params),
+    }
+}
+
+#[tokio::test]
+async fn resolve_conflicts_repins_a_round_saved_under_the_earlier_instruction() {
+    let github = MockGitHub::default();
+    let app = factory_app_with(Arc::clone(&github), left_base_node_order, None);
+    app.scope(async || {
+        let s = state(&app).await;
+        let (task, _) = conflict_task(&s, &github, Some(webhook::SECRET)).await;
+        assert_eq!(
+            patch_project(&s, json!({"auto_merge": "off"})).await.0,
+            StatusCode::OK
+        );
+        github.lock().unwrap().pulls.get_mut(&61).unwrap()["mergeable"] = json!(false);
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+
+        // The earlier template ended at the delivery receipt sentence.
+        let earlier = db::sql(
+            "UPDATE task_workflows SET state = replace(state, ?2, '') WHERE task_id = ?1 AND instr(state, ?2) > 0",
+        )
+        .unwrap()
+        .bind(task)
+        .bind(
+            " When only generated files or recorded digests conflicted and no source file changed, regenerate them \
+             and run the checks that cover them instead of the full test suite.",
+        )
+        .statement()
+        .await
+        .unwrap();
+        assert_eq!(earlier.rows_affected(), 1);
+
+        github.lock().unwrap().tip = Some(TIP);
+        let (status, body) = call(&s, Method::POST, &path(task), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        settled(&app, body["data"]["id"].as_str().unwrap().parse().unwrap(), task).await;
+        assert_eq!(round_bases(task).await, [TIP]);
+        let sent = webhook::runs(&s, rpc::kind::TASK_TURN);
+        assert_eq!(sent.len(), 1);
+        let prompt = sent[0]["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains(&format!(
+                "fetched main at {TIP} into this checkout. Merge that exact commit"
+            )) && prompt.contains("write a delivery receipt for the new commit.\n"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains(BASE) && !prompt.contains("When only generated"), "{prompt}");
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn resolve_conflicts_retries_only_the_publication_and_stops_on_unrelated_changes() {
     let github = MockGitHub::default();
