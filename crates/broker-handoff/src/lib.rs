@@ -5,7 +5,6 @@
 //! the Gateway calls them in-process when the source is the local agentless serving Hub ([`Systemd`] is its service
 //! manager there). [`transfer`] is the encrypted archive and its staged WireGuard HTTPS pull.
 
-
 #![cfg_attr(
     not(test),
     deny(

@@ -755,9 +755,7 @@ impl System {
         Self {
             local: Arc::new(Local {
                 paths: orbit_broker_handoff::Paths::default(),
-                handoff: orbit_broker_handoff::Handoff::new(handoff_dir(
-                    std::path::Path::new(&db),
-                )),
+                handoff: orbit_broker_handoff::Handoff::new(handoff_dir(std::path::Path::new(&db))),
                 service: orbit_broker_handoff::Systemd,
             }),
         }
