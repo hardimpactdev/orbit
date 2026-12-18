@@ -812,6 +812,7 @@ impl StoreRead<'_> {
             })
             .map(|request| json!({"requestId": request["id"], "kind": request["kind"]}))
             .collect();
+        let shell = self.stored_shell(thread_id)?.unwrap_or(Value::Null);
 
         Ok(Some(ThreadReadPage {
             thread,
@@ -828,6 +829,8 @@ impl StoreRead<'_> {
             messages,
             has_more: sink.has_more,
             has_earlier: sink.has_earlier,
+            pending_background_tasks: shell["pendingBackgroundTasks"].clone(),
+            blocked_on_thread_wait: shell["blockedOnThreadWait"] == true,
         }))
     }
 

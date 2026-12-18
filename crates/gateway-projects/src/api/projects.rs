@@ -20,6 +20,8 @@ pub mod teardown_steps;
 #[cfg(test)]
 mod conversion_tests;
 #[cfg(test)]
+mod icon_tests;
+#[cfg(test)]
 mod project_schedule_specs;
 #[cfg(test)]
 mod tests;
@@ -41,7 +43,7 @@ use super::{ApiError, ApiResult, data, decode_cursor, encode_cursor, page, page_
 use crate::db::{
     self,
     instances::{self as idb, Instance},
-    projects::{self as pdb, Project, ProjectFields, ProjectUnique},
+    projects::{self as pdb, Project, ProjectFields, ProjectIcon, ProjectUnique},
     routes as rdb,
 };
 use crate::operations::instances as ops;
@@ -166,6 +168,16 @@ struct CreateBody {
     php_version: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     bun_version: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    icon: Option<Value>,
+}
+
+/// A validated create: the Project's fields, whether it named its code, and its icon when the
+/// body has one (`Some(None)` for `null`).
+struct NewProject {
+    fields: ProjectFields,
+    code_given: bool,
+    icon: Option<Option<ProjectIcon>>,
 }
 
 /// The PHP and Bun minor members of a create or update: each is absent (`None`), cleared (`Some(None)`) or a pinned
@@ -187,7 +199,7 @@ fn check_mail(e: &mut Errors, value: &Option<Value>) -> Option<DevelopmentMail> 
 }
 
 /// Validates a create body into the Project's fields (code still optional).
-fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
+fn validate_create(b: &CreateBody) -> Result<NewProject, ApiError> {
     let mut e = Errors::default();
     let slug = e.required_str("slug", &b.slug);
     if let Some(s) = slug
@@ -220,6 +232,7 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
     let php_version =
         php_version.unwrap_or_else(|| Some(orbit_proto::runtimes::php().default.to_owned()));
     let bun_version = bun_version.flatten();
+    let icon = b.icon.as_ref().and_then(|v| rules::check_icon(&mut e, v));
     let generic = kind == Some(ProjectType::Generic);
     let mut repository_url = None;
     let mut source_access = rules::GITHUB_APP;
@@ -270,8 +283,8 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
     e.finish()?;
     let slug = slug.expect("validated").to_owned();
     let kind = kind.expect("validated");
-    Ok((
-        ProjectFields {
+    Ok(NewProject {
+        fields: ProjectFields {
             name: name.map_or_else(|| slug.clone(), str::to_owned),
             code: code.unwrap_or_default().to_owned(),
             slug,
@@ -287,15 +300,20 @@ fn validate_create(b: &CreateBody) -> Result<(ProjectFields, bool), ApiError> {
             php_version,
             bun_version,
         },
-        code.is_some(),
-    ))
+        code_given: code.is_some(),
+        icon,
+    })
 }
 
 /// Answers 201 with a new Project, or 200 when an identical one exists (a retry).
 async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Response> {
     crate::api::transaction(async move || {
         let Json(body) = body?;
-        let (mut fields, code_given) = validate_create(&body)?;
+        let NewProject {
+            mut fields,
+            code_given,
+            icon,
+        } = validate_create(&body)?;
 
         if let Some(existing) = pdb::get_project(&fields.slug).await? {
             let mut same = ProjectFields::from(&existing);
@@ -319,7 +337,8 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
             if body.bun_version.is_none() {
                 fields.bun_version.clone_from(&same.bun_version);
             }
-            if same != fields {
+            // An omitted icon matches whatever is stored.
+            if same != fields || icon.as_ref().is_some_and(|icon| *icon != existing.icon) {
                 return Err(ApiError::conflict(
                     "project.identity_conflict",
                     format!(
@@ -374,7 +393,15 @@ async fn create(body: Result<Json<CreateBody>, JsonRejection>) -> ApiResult<Resp
                     )
                 })?;
         }
-        let project = pdb::insert_project(&fields, Utc::now()).await?;
+        let now = Utc::now();
+        let mut project = pdb::insert_project(&fields, now).await?;
+        if let Some(Some(icon)) = &icon {
+            // The first icon write: the new Project answers with icon_revision 1.
+            pdb::set_project_icon(project.id, project.icon_revision, Some(icon), now).await?;
+            project = pdb::get_project_by_id(project.id)
+                .await?
+                .expect("created project");
+        }
         Ok((StatusCode::CREATED, data(full_view(project).await?)).into_response())
     })
     .await
@@ -467,6 +494,18 @@ struct UpdateBody {
     php_version: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     bun_version: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    icon: Option<Value>,
+    #[serde(default, deserialize_with = "present")]
+    expected_icon_revision: Option<Value>,
+}
+
+/// An icon change in an update: the new icon (`None` clears it) and the `icon_revision` the
+/// client last read.
+#[derive(Debug)]
+struct IconWrite {
+    icon: Option<ProjectIcon>,
+    expected: i64,
 }
 
 impl UpdateBody {
@@ -492,13 +531,51 @@ impl UpdateBody {
             && self.mail.is_none()
             && self.php_version.is_none()
             && self.bun_version.is_none()
+            && self.icon.is_none()
+            && self.expected_icon_revision.is_none()
     }
 }
 
-/// Validates an update against the stored Project and returns the new fields.
-fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiError> {
+/// The update's icon change, if it has one. Setting or clearing the icon names the
+/// `expected_icon_revision` it replaces; an update without `icon` takes no revision.
+fn check_icon_write(e: &mut Errors, b: &UpdateBody) -> Option<IconWrite> {
+    let expected = match &b.expected_icon_revision {
+        None => None,
+        Some(v) => match v.as_i64().filter(|n| *n >= 0) {
+            Some(n) => Some(n),
+            None => {
+                e.add("expected_icon_revision", "must be a non-negative integer");
+                None
+            }
+        },
+    };
+    let Some(icon) = &b.icon else {
+        if b.expected_icon_revision.is_some() {
+            e.add("expected_icon_revision", "is sent only with icon");
+        }
+        return None;
+    };
+    let icon = rules::check_icon(e, icon);
+    if b.expected_icon_revision.is_none() {
+        e.add(
+            "expected_icon_revision",
+            "is required with icon; send the icon_revision you last read",
+        );
+    }
+    Some(IconWrite {
+        icon: icon?,
+        expected: expected?,
+    })
+}
+
+/// Validates an update against the stored Project and returns the new fields and icon change.
+fn validate_update(
+    p: &Project,
+    b: &UpdateBody,
+) -> Result<(ProjectFields, Option<IconWrite>), ApiError> {
     let mut e = Errors::default();
     let mut f = ProjectFields::from(p);
+    let icon = check_icon_write(&mut e, b);
     let stored_kind: ProjectType = p.kind.parse().expect("stored type is valid");
     if let Some(mail) = check_mail(&mut e, &b.mail) {
         f.mail = mail;
@@ -562,7 +639,7 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
             }
         }
         e.finish()?;
-        return Ok(f);
+        return Ok((f, icon));
     }
 
     if let Some(s) = e.optional_str("slug", &b.slug) {
@@ -624,7 +701,7 @@ fn validate_update(p: &Project, b: &UpdateBody) -> Result<ProjectFields, ApiErro
             "update the Project code separately from source settings",
         ));
     }
-    Ok(f)
+    Ok((f, icon))
 }
 
 /// Whether an update turns a `generic` Project into a repository Project. The reverse is never allowed.
@@ -663,6 +740,8 @@ fn check_conversion_members(e: &mut Errors, b: &UpdateBody) {
         ("mail", &b.mail),
         ("php_version", &b.php_version),
         ("bun_version", &b.bun_version),
+        ("icon", &b.icon),
+        ("expected_icon_revision", &b.expected_icon_revision),
     ] {
         if v.is_some() {
             e.add(field, "change it in a separate request from the conversion");
@@ -799,7 +878,10 @@ async fn set_nested_fleet(p: &Project, fleet: Option<&NestedFleet>) -> ApiResult
 }
 
 async fn update_core_fields(p: &Project, body: &UpdateBody) -> ApiResult<Project> {
-    let f = validate_update(p, body)?;
+    let (f, icon) = validate_update(p, body)?;
+    if let Some(icon) = &icon {
+        write_icon(p, icon).await?;
+    }
     if f.slug != p.slug
         && pdb::project_holding(ProjectUnique::Slug, &f.slug, None)
             .await?
@@ -834,6 +916,35 @@ async fn update_core_fields(p: &Project, body: &UpdateBody) -> ApiResult<Project
     }
     check_instances(p, &f, body).await?;
     Ok(pdb::update_project(p.id, &f, Utc::now()).await?)
+}
+
+/// Writes the update's icon in the update's transaction when the client read the current
+/// revision. The revision is checked before an unchanged icon counts as done, so a stale client
+/// always learns it is stale, and the conditional write keeps a concurrent update from slipping in.
+async fn write_icon(p: &Project, w: &IconWrite) -> ApiResult<()> {
+    if w.expected != p.icon_revision {
+        return Err(icon_revision_conflict(w.expected, p.icon_revision));
+    }
+    if w.icon == p.icon {
+        return Ok(());
+    }
+    if pdb::set_project_icon(p.id, w.expected, w.icon.as_ref(), Utc::now()).await? {
+        return Ok(());
+    }
+    let current = pdb::get_project_by_id(p.id)
+        .await?
+        .map_or(p.icon_revision, |c| c.icon_revision);
+    Err(icon_revision_conflict(w.expected, current))
+}
+
+fn icon_revision_conflict(expected: i64, current: i64) -> ApiError {
+    ApiError::conflict(
+        "project.icon_revision_conflict",
+        format!(
+            "the Project icon changed since revision {expected}; read the Project and send expected_icon_revision {current}"
+        ),
+    )
+    .with_details(json!({"icon_revision": current}))
 }
 
 /// An Instance of the Project, with whether a Route serves it.

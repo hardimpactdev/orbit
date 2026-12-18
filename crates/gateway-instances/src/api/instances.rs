@@ -1711,7 +1711,7 @@ struct DeployBody {
 }
 
 /// A full commit id: 40 (or 64) lowercase hex digits.
-fn valid_commit(c: &str) -> bool {
+pub(crate) fn valid_commit(c: &str) -> bool {
     matches!(c.len(), 40 | 64) && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

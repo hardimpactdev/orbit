@@ -424,6 +424,45 @@ because a silent dead socket would otherwise hold its session forever. Proof: se
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
 
+## Thread title uploads and their outbox code removed (Phase 2D-7, 2026-12-18)
+
+Station no longer has any code that uploads thread titles to Orbit. The legacy table stays, and
+so do its rows.
+- `conn-server/src/thread_push.rs` and its tests are gone: the dormant sender, `drain_once`,
+  `spawn`, `HttpSender`, `SendError`, `backoff` and the `POST
+  /api/v1/conn/environments/{id}/threads` request. `serve.rs` no longer calls `spawn` or sets
+  `EngineConfig::thread_push`.
+- The shared Gateway helpers moved to `orbit_link.rs`: `GATEWAY_VAR` (`ORBIT_GATEWAY_URL`),
+  `GATEWAY_FILE` (`orbit-gateway-url`, still read and never written) and `configured_gateway`.
+  `peers.rs` uses `auth::ORBIT_GATEWAY_REGISTRATION_LABEL` directly. Peer links and
+  registration work as before.
+- The engine no longer refreshes titles on pending rows and has no outbox API any more.
+  `EngineConfig::thread_push`, `thread_push_signal`, `thread_push_{due,next_due,delivered,retry}`,
+  `ThreadPushRow` and the store's commit hook are gone. `attention::eligible`, whose only user
+  was that hook, is gone too. `orbit_events` applies its own listing rule.
+- `conn-engine/src/thread_push.rs` keeps only `SCHEMA`. `CREATE TABLE IF NOT EXISTS
+  thread_push_outbox` and its `thread_push_outbox_due` index still run at open. Retention still
+  keeps a thread that has a row, and compaction still copies the table verbatim. Nothing
+  writes, sends, retries or deletes a row.
+- `conn-gateway-api`: `conn-thread-record` is RETIRED, not a GAP, so no unsupported operation
+  has a Conn caller now. The Gateway caller inventory (`contracts/gateway-inventory/`) dropped
+  the `thread_push` rows and its baseline entry, and lists the id as a Station retirement.
+
+Proof (synthetic, no model):
+- `conn-engine`
+  `thread_push::tests::legacy_thread_push_outbox_rows_survive_open_and_retention_without_uploads`
+  seeds two legacy rows, then creates, runs, renames, archives, restores and deletes threads,
+  reopens the store, runs the retention sweep and the offline compaction. Rows, the index and
+  the table SQL stay byte for byte (`quote()` of every column). The sweep stubs a plain old
+  thread and keeps the one that has a row.
+- `orbit_link::tests::the_configured_gateway_is_the_override_then_the_saved_address` and
+  `a_gateway_saved_by_an_earlier_link_is_still_read` cover the moved helpers. The `orbit_link`,
+  `peers`, `attention` and `retention` tests pass unchanged.
+- `conn-gateway-api` `tests/pin.rs` and its generator check (`--features gen -- --check`) pass.
+  The contracts Python suites (`test_gateway_inventory.py`, `gateway-inventory/test_callers.py`,
+  `test_production_hub.py`) pass, and a regression test there fails when code posts an
+  environment's threads again.
+
 ## Managed mode and attention push removed (Phase 2D-3, 2026-12-18)
 
 Station has one supported way to tell Orbit a thread needs the user: the Station event
@@ -434,7 +473,7 @@ stream (`orbit_events.rs`, `routes/orbit.rs`). Managed mode and attention push w
   `docs/managed-access.md` is deleted.
 - `conn-server/src/attention.rs` is gone: the drain worker, the managed sender, the native
   sender stub and `CONN_ATTENTION_PUSH`. `SendError` and `backoff` moved into
-  `thread_push.rs`, which is unchanged otherwise until 2D-7.
+  `thread_push.rs`, which 2D-7 removed (above).
 - The engine no longer writes or drains `attention_outbox`. `EngineConfig::attention`,
   `attention_signal` and `attention_{due,next_due,delivered,retry,drop_older}` are gone.
   `conn-engine/src/attention.rs` keeps `shell_need` (for `orbit_events`), `eligible` (for
@@ -455,6 +494,7 @@ Proof (synthetic, no model):
   two-hour clock jump and two restarts. Rows, indexes and table SQL stay byte for byte
   (`quote()` of every column).
 - `conn-server` `thread_push::tests::historical_attention_rows_send_nothing_across_restarts`
+  (removed with the sender in 2D-7)
   opens a real `SqliteEngine` twice on such a store, files a thread, renames it, runs a turn
   and drains the title outbox each time with a recording sender. The sender records nothing,
   and the rows stay the same.
@@ -1008,6 +1048,9 @@ is written.
   conn-engine and conn-server), with a fake sender; no live Gateway yet.
 
 ## Host title uploads retired (2026-12-14)
+
+2D-7 removed the sender and the title refresh described here (above). The table and its rows
+stay.
 
 Hub retired the general thread index. The current Gateway has no receiver for
 `POST /api/v1/conn/environments/{environment}/threads` (release 2214 called it

@@ -45,14 +45,13 @@ Every thread carries two explicit controls:
 
 Permission scoping is strictly monotonic: a thread or MCP caller can never launch, message, or delegate to another thread with broader runtime modes than its own.
 
-## Async Orbit thread outbox
+## Legacy Orbit thread outbox
 
-When `conn-server` runs as an Orbit-registered host, starting or updating a thread writes a row to `thread_push_outbox` **inside the same SQLite transaction** as the turn commit. A background drainer sends thread metadata (`POST /api/v1/conn/environments/{id}/threads`) over WireGuard HTTPS:
+Older releases uploaded thread titles to Orbit Gateway (`POST /api/v1/conn/environments/{id}/threads`) from a `thread_push_outbox` table. Orbit retired that thread index, and plan 227, phase 2D-7 removed the upload:
 
-- Turns never block on Gateway latency or offline networks.
-- Retries back off at `1 s`, `5 s`, `30 s`, then every `5 m`, surviving server restarts.
-- Only thread IDs, titles, and project metadata leave the host — never full transcripts or secrets.
-- Orbit's thread librarian indexes these pushes for fleet-wide search and `conn_thread_organize` (`file_project`) without polling individual hosts.
+- No thread change writes, refreshes, sends, retries or deletes a `thread_push_outbox` row.
+- The table and its index stay in `engine.sqlite`, so existing stores open and compact without loss. Retention still keeps a thread that has a legacy row.
+- Orbit learns that a thread needs the user from the Station event stream (`GET /api/orbit/events`). Project filing uses thread metadata.
 
 ## Next steps
 

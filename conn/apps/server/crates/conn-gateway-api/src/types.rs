@@ -443,6 +443,11 @@ pub struct Project {
     ///Default Git branch name, or null when unset or generic.
     #[serde(deserialize_with = "::std::option::Option::deserialize")]
     pub default_branch: ::std::option::Option<::std::string::String>,
+    ///The Project's shared icon, or null when it has none.
+    #[serde(deserialize_with = "::std::option::Option::deserialize")]
+    pub icon: ::std::option::Option<ProjectIcon>,
+    ///How many icon changes the Project has accepted, clears included; 0 for a Project that never had one. Send it as `expected_icon_revision` with an icon change.
+    pub icon_revision: i64,
     ///Unique numeric Project ID.
     pub id: i64,
     ///Markdown guidance for the agents that work on the Project: 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end, or null when the Project has none.
@@ -478,6 +483,147 @@ pub struct Project {
     pub type_: ProjectType,
     ///UTC timestamp when the Project was last updated.
     pub updated_at: ::std::string::String,
+}
+///A Project's shared icon, in Conn's icon write contract. A client-local favicon (`faviconPath`) is not a Project icon and is refused.
+#[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum ProjectIcon {
+    #[serde(rename = "lucide")]
+    Lucide {
+        color: ProjectIconColor,
+        ///A Lucide icon name, such as `rocket` or `git-branch`.
+        name: ::std::string::String,
+    },
+    #[serde(rename = "emoji")]
+    Emoji {
+        ///A single emoji (one grapheme cluster, at most 64 bytes).
+        emoji: ::std::string::String,
+    },
+    #[serde(rename = "monogram")]
+    Monogram {
+        color: ProjectIconColor,
+        ///One or two characters (grapheme clusters) without surrounding whitespace.
+        text: ::std::string::String,
+    },
+}
+///The color of a `lucide` or `monogram` Project icon.
+#[derive(
+    ::serde::Deserialize,
+    ::serde::Serialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd
+)]
+pub enum ProjectIconColor {
+    #[serde(rename = "gray")]
+    Gray,
+    #[serde(rename = "red")]
+    Red,
+    #[serde(rename = "orange")]
+    Orange,
+    #[serde(rename = "amber")]
+    Amber,
+    #[serde(rename = "yellow")]
+    Yellow,
+    #[serde(rename = "lime")]
+    Lime,
+    #[serde(rename = "green")]
+    Green,
+    #[serde(rename = "emerald")]
+    Emerald,
+    #[serde(rename = "teal")]
+    Teal,
+    #[serde(rename = "cyan")]
+    Cyan,
+    #[serde(rename = "sky")]
+    Sky,
+    #[serde(rename = "blue")]
+    Blue,
+    #[serde(rename = "indigo")]
+    Indigo,
+    #[serde(rename = "violet")]
+    Violet,
+    #[serde(rename = "purple")]
+    Purple,
+    #[serde(rename = "fuchsia")]
+    Fuchsia,
+    #[serde(rename = "pink")]
+    Pink,
+    #[serde(rename = "rose")]
+    Rose,
+}
+impl ::std::fmt::Display for ProjectIconColor {
+    fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+        match *self {
+            Self::Gray => f.write_str("gray"),
+            Self::Red => f.write_str("red"),
+            Self::Orange => f.write_str("orange"),
+            Self::Amber => f.write_str("amber"),
+            Self::Yellow => f.write_str("yellow"),
+            Self::Lime => f.write_str("lime"),
+            Self::Green => f.write_str("green"),
+            Self::Emerald => f.write_str("emerald"),
+            Self::Teal => f.write_str("teal"),
+            Self::Cyan => f.write_str("cyan"),
+            Self::Sky => f.write_str("sky"),
+            Self::Blue => f.write_str("blue"),
+            Self::Indigo => f.write_str("indigo"),
+            Self::Violet => f.write_str("violet"),
+            Self::Purple => f.write_str("purple"),
+            Self::Fuchsia => f.write_str("fuchsia"),
+            Self::Pink => f.write_str("pink"),
+            Self::Rose => f.write_str("rose"),
+        }
+    }
+}
+impl ::std::str::FromStr for ProjectIconColor {
+    type Err = self::error::ConversionError;
+    fn from_str(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        match value {
+            "gray" => Ok(Self::Gray),
+            "red" => Ok(Self::Red),
+            "orange" => Ok(Self::Orange),
+            "amber" => Ok(Self::Amber),
+            "yellow" => Ok(Self::Yellow),
+            "lime" => Ok(Self::Lime),
+            "green" => Ok(Self::Green),
+            "emerald" => Ok(Self::Emerald),
+            "teal" => Ok(Self::Teal),
+            "cyan" => Ok(Self::Cyan),
+            "sky" => Ok(Self::Sky),
+            "blue" => Ok(Self::Blue),
+            "indigo" => Ok(Self::Indigo),
+            "violet" => Ok(Self::Violet),
+            "purple" => Ok(Self::Purple),
+            "fuchsia" => Ok(Self::Fuchsia),
+            "pink" => Ok(Self::Pink),
+            "rose" => Ok(Self::Rose),
+            _ => Err("invalid value".into()),
+        }
+    }
+}
+impl ::std::convert::TryFrom<&str> for ProjectIconColor {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: &str,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
+}
+impl ::std::convert::TryFrom<::std::string::String> for ProjectIconColor {
+    type Error = self::error::ConversionError;
+    fn try_from(
+        value: ::std::string::String,
+    ) -> ::std::result::Result<Self, self::error::ConversionError> {
+        value.parse()
+    }
 }
 ///`ProjectListResponse`
 #[derive(::serde::Deserialize, ::serde::Serialize, Clone, Debug)]

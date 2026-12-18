@@ -29,6 +29,7 @@ tempfile.workspace = true
 time = "0.3"
 tokio = { workspace = true, features = ["process", "io-util", "fs"] }
 tracing.workspace = true
+unicode-segmentation = "1"
 uuid.workspace = true
 zeroize.workspace = true
 

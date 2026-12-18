@@ -32,8 +32,6 @@ fn iso(ms: u64) -> String {
 fn open(path: &std::path::Path, clock: &Arc<ManualClock>) -> Store {
     let mut store = Store::open(path).unwrap();
     store.set_clock(clock.clone());
-    // Title refreshes stay on, as on a native host: they must not touch the attention tables.
-    store.thread_push = Some(Arc::new(tokio::sync::Notify::new()));
     store
 }
 
@@ -243,21 +241,6 @@ fn a_monitor_holds_a_wake_completion_but_a_pull_request_watch_does_not() {
         shell_need(&wake("pull-request-watch:github.com/a/b#1")),
         Some((Kind::TurnFinished, None, "r1".into()))
     );
-}
-
-#[test]
-fn only_listed_top_level_threads_are_eligible() {
-    assert!(eligible(&shell_with(json!({}))));
-    let fork = json!({"lineage": {"parentThreadId": "p", "relationshipToParent": "fork", "rootThreadId": "p"}});
-    assert!(eligible(&shell_with(fork)), "a fork is top level");
-    let subagent = json!({"lineage": {"parentThreadId": "p", "relationshipToParent": "subagent", "rootThreadId": "p"}});
-    let delegated = json!({"delegatedFrom": {"environmentId": "e", "threadId": "x"}});
-    let side_chat = json!({"lineage": {"parentThreadId": "p", "relationshipToParent": "fork", "rootThreadId": "p", "sideChat": true}});
-    let archived = json!({"archivedAt": iso(T0)});
-    let deleted = json!({"deletedAt": iso(T0)});
-    for extra in [subagent, delegated, side_chat, archived, deleted] {
-        assert!(!eligible(&shell_with(extra.clone())), "{extra}");
-    }
 }
 
 /// A pending secret reaches the stored shell as a blocking `user_input` request.

@@ -3495,6 +3495,17 @@
                     "maxLength": 32768,
                     "description": "Optional. Markdown guidance for the agents that work on the Project: 1 to 32768 bytes of UTF-8 text with no control character other than a tab or a line end. `null` or omitted means none.",
                     "example": "# Shop\n\nRun `composer check` before you push.\n"
+                  },
+                  "icon": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/ProjectIcon"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Optional. The Project's first icon, which answers with `icon_revision` 1. `null` or omitted means none. A retry with another icon is `409 project.identity_conflict`."
                   }
                 }
               }
@@ -3603,7 +3614,7 @@
         "tags": [
           "Projects"
         ],
-        "description": "Updates one or more fields on a Project. Accepts Project settings owned by enabled extensions.",
+        "description": "Updates one or more fields on a Project. Accepts Project settings owned by enabled extensions. Setting or clearing `icon` names the `expected_icon_revision` it replaces.",
         "parameters": [
           {
             "$ref": "#/components/parameters/ProjectSlug"
@@ -3801,6 +3812,22 @@
                       }
                     ],
                     "description": "Sets the Project's nested fleet, or clears it with null (`409 project.nested_fleet_in_use` while a nested Instance needs it)."
+                  },
+                  "icon": {
+                    "oneOf": [
+                      {
+                        "$ref": "#/components/schemas/ProjectIcon"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Sets the Project's icon, or clears it with null. Requires `expected_icon_revision`. Every accepted change, a clear included, moves `icon_revision` on by one; an unchanged icon at the current revision changes nothing. Omit it to keep the icon and its revision."
+                  },
+                  "expected_icon_revision": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Required with `icon`, and refused without it: the `icon_revision` the client last read. A stale revision is `409 project.icon_revision_conflict`, even when the icon sent matches the stored one; the error's `details.icon_revision` is the current revision. The icon and the update's other fields change together or not at all."
                   }
                 }
               }
@@ -3833,7 +3860,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "409": {
-            "description": "Conflict (`project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, or `extension.disabled`).",
+            "description": "Conflict (`project.slug_conflict`, `project.code_conflict`, `project.repository_identity_conflict`, `route.target_web_root_unsupported`, `project.type_requires_route`, `project.type_in_use`, `project.source_switch_failed`, `project.production_repository_mismatch`, `project.repository_preflight_failed`, `project.slug_projection_failed`, `project.root_in_use`, `project.icon_revision_conflict`, or `extension.disabled`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -28877,6 +28904,8 @@
           "node",
           "instructions",
           "mail",
+          "icon",
+          "icon_revision",
           "created_at",
           "updated_at"
         ],
@@ -28984,6 +29013,22 @@
               }
             ],
             "description": "The Project's nested fleet, or null."
+          },
+          "icon": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectIcon"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Project's shared icon, or null when it has none."
+          },
+          "icon_revision": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "How many icon changes the Project has accepted, clears included; 0 for a Project that never had one. Send it as `expected_icon_revision` with an icon change."
           }
         }
       },
@@ -35385,6 +35430,103 @@
           }
         },
         "description": "One self-hosted runner as GitHub lists it."
+      },
+      "ProjectIconColor": {
+        "type": "string",
+        "enum": [
+          "gray",
+          "red",
+          "orange",
+          "amber",
+          "yellow",
+          "lime",
+          "green",
+          "emerald",
+          "teal",
+          "cyan",
+          "sky",
+          "blue",
+          "indigo",
+          "violet",
+          "purple",
+          "fuchsia",
+          "pink",
+          "rose"
+        ],
+        "description": "The color of a `lucide` or `monogram` Project icon."
+      },
+      "ProjectIcon": {
+        "description": "A Project's shared icon, in Conn's icon write contract. A client-local favicon (`faviconPath`) is not a Project icon and is refused.",
+        "oneOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "name",
+              "color"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "lucide"
+              },
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "A Lucide icon name, such as `rocket` or `git-branch`."
+              },
+              "color": {
+                "$ref": "#/components/schemas/ProjectIconColor"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "emoji"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "emoji"
+              },
+              "emoji": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "description": "A single emoji (one grapheme cluster, at most 64 bytes)."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "kind",
+              "text",
+              "color"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "const": "monogram"
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "description": "One or two characters (grapheme clusters) without surrounding whitespace."
+              },
+              "color": {
+                "$ref": "#/components/schemas/ProjectIconColor"
+              }
+            }
+          }
+        ]
       },
       "ConnThreadFiling": {
         "type": "object",

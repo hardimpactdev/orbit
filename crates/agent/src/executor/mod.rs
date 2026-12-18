@@ -355,6 +355,7 @@ pub(crate) mod tests {
                 runtimes: None,
                 station: None,
                 station_url: roles::EphemeralUrl::none(),
+                broker: None,
                 pki: None,
                 agent: roles::AgentBinary {
                     path: "/opt/orbit-agent/0123456789ab/bin/orbit-agent".into(),

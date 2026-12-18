@@ -108,9 +108,6 @@ pub struct EngineConfig {
     /// workspace the original still owns. The server holds the effects they replay until
     /// `/mcp` listens ([`Self::hold_effects`]).
     pub recover_runs: bool,
-    /// Refresh titles on already-pending `thread_push_outbox` rows (`thread_push.rs`). Off by
-    /// default: with it off, nothing is updated. Never inserts new rows.
-    pub thread_push: bool,
     /// Effects wait in the outbox until [`SqliteEngine::start_effects`]: a server whose host
     /// services start after the engine sets it, so an effect a restart replays finds them
     /// ready (T3 starts its worker once its layers are built).
@@ -192,7 +189,6 @@ impl EngineConfig {
             clock: Arc::new(crate::SystemClock),
             zone: jiff::tz::TimeZone::system(),
             recover_runs: true,
-            thread_push: false,
             hold_effects: false,
             restart_policy: crate::RestartPolicy::default(),
             #[cfg(test)]
@@ -315,8 +311,6 @@ pub(crate) struct Inner {
     store: Arc<Mutex<Store>>,
     /// Pooled read-only WAL connections so slow reads never block live streaming commits.
     readers: Arc<ReadPool>,
-    /// Raised after a commit wrote a thread push row; `None` when they are off.
-    thread_push: Option<Arc<tokio::sync::Notify>>,
     /// The latest committed sequence. Stream tasks wake on it and read from the store. Each
     /// commit sends it (`Tx::commit`).
     pub(crate) notify: Arc<watch::Sender<u64>>,
@@ -497,10 +491,6 @@ impl SqliteEngine {
             .take()
             .unwrap_or_else(|| std::mem::take(&mut config.providers).into());
         store.providers = providers.clone();
-        let thread_push = config
-            .thread_push
-            .then(|| Arc::new(tokio::sync::Notify::new()));
-        store.thread_push = thread_push.clone();
         // T3's `reconcileAfterProcessLoss`: what the previous process left unsettled is
         // cancelled when it was process-bound and runs again when it is replay-safe. An inert
         // copy cancels everything.
@@ -658,7 +648,6 @@ impl SqliteEngine {
             inner: Arc::new(Inner {
                 store: Arc::new(Mutex::new(store)),
                 readers,
-                thread_push,
                 notify,
                 shell_notify,
                 thread_wakes,
@@ -932,54 +921,6 @@ impl SqliteEngine {
     /// Now, by the engine's clock, in milliseconds since the epoch.
     pub fn now_millis(&self) -> u64 {
         self.inner.clock.now_millis()
-    }
-
-    /// Raised after each commit that updated a preexisting thread push row; `None` when off
-    /// ([`EngineConfig::thread_push`]).
-    pub fn thread_push_signal(&self) -> Option<Arc<tokio::sync::Notify>> {
-        self.inner.thread_push.clone()
-    }
-
-    /// Up to `limit` threads due for the Gateway at `now_ms`, oldest due first.
-    pub async fn thread_push_due(
-        &self,
-        now_ms: u64,
-        limit: usize,
-    ) -> Result<Vec<crate::ThreadPushRow>, String> {
-        self.inner
-            .read(move |store| crate::thread_push::due(store.raw(), now_ms, limit))
-            .await
-    }
-
-    /// When the next thread push is due, if one waits.
-    pub async fn thread_push_next_due(&self) -> Result<Option<u64>, String> {
-        self.inner
-            .read(|store| crate::thread_push::next_due(store.raw()))
-            .await
-    }
-
-    /// Removes a thread the Gateway took with `title`; a newer title keeps its row.
-    pub async fn thread_push_delivered(&self, thread_id: &str, title: &str) -> Result<(), String> {
-        let (thread_id, title) = (thread_id.to_owned(), title.to_owned());
-        self.inner
-            .db(move |store| crate::thread_push::delivered(store.raw(), &thread_id, &title))
-            .await
-    }
-
-    /// Holds a thread until `at_ms`, after `attempts` failed sends of `title`.
-    pub async fn thread_push_retry(
-        &self,
-        thread_id: &str,
-        title: &str,
-        attempts: u32,
-        at_ms: u64,
-    ) -> Result<(), String> {
-        let (thread_id, title) = (thread_id.to_owned(), title.to_owned());
-        self.inner
-            .db(move |store| {
-                crate::thread_push::retry(store.raw(), &thread_id, &title, attempts, at_ms)
-            })
-            .await
     }
 
     /// The project id the engine gives a configured folder.

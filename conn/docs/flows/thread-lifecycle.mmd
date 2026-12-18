@@ -6,12 +6,10 @@ sequenceDiagram
   %% lane Server icon=server pill=ws-rpc tone=blue
   %% lane Engine icon=database pill=events tone=purple
   %% lane Provider icon=terminal pill=agent tone=amber
-  %% lane Orbit icon=gateway pill=librarian tone=green
   participant Client as Desktop / iOS<br/>conn-client · conn-state
   participant Server as Conn Server<br/>axum · /ws · MethodTable
   participant Engine as Engine<br/>conn-engine · SQLite
   participant Provider as Provider<br/>Claude · Codex · ACP
-  participant Orbit as Orbit Gateway<br/>gateway.orbit (optional)
   Client->>Server: Dispatch thread.create<br/>orchestration.dispatchCommand
   %%> Request:
   %%> - Desktop (`conn-app` via `conn-client`) or iOS (`ConnCore` via `conn-ffi`) sends an Effect 4 RPC `FromClient::Request` over `/ws?orchestrationProtocol=2`
@@ -30,10 +28,9 @@ sequenceDiagram
   %%> Request:
   %%> - Carries user prompt, uploaded attachment IDs, model selection (`providerInstanceId`, `model`, `options`), and interaction/runtime modes
   %%> - If the thread is already running a turn, `conn_thread_send` or composer actions choose between `steer`, `queue`, or `restart`
-  Server->>Engine: Commit run & enqueue outbox<br/>runs · thread_push_outbox
+  Server->>Engine: Commit run<br/>runs · messages
   %%> What it does:
   %%> - Writes the new run row and user message item inside one SQLite transaction
-  %%> - On Orbit-registered host servers, writes a `thread_push_outbox` row in the same commit so the turn never blocks on network I/O
   par Provider execution
     Engine->>Provider: Start or resume provider turn<br/>Claude SDK · Codex RPC · ACP stdio
     %%> Provider adapters:
@@ -55,12 +52,4 @@ sequenceDiagram
     %%> Result:
     %%> - Records `executedModel`, terminal run status, and triggers parent wake-up if this thread is a delegated sub-agent
     %%> - If queued turns exist in `conn-engine`, the next queued run starts automatically
-  and Async Orbit notification (host servers only)
-    Engine->>Orbit: Push thread metadata<br/>POST /api/v1/conn/environments/{id}/threads
-    %%> What it does:
-    %%> - Background task drains `thread_push_outbox` over WireGuard HTTPS (no bearer token; Orbit identifies the host by WireGuard IP)
-    %%> - Retries 1s, 5s, 30s, then every 5m across server restarts; only the thread title and IDs leave the host
-    Orbit-->>Engine: 2xx Recorded<br/>delete outbox row
-    %%> Result:
-    %%> - Orbit's thread librarian indexes the thread for fleet-wide search and project filing without ever polling the host
   end

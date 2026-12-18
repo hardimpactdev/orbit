@@ -19,16 +19,21 @@ use super::store::ToolbarStore;
 use crate::headers::{ToolbarHeaderPayload, decode_toolbar_headers, minimal_toolbar_row};
 
 /// Hides the page's own toolbar while the client draws it under the page
-/// (`HIDE_PAGE_TOOLBAR_CSS`).
+/// (`HIDE_PAGE_TOOLBAR_CSS`). Only nckrtl/laravel-toolbar draws one (in this shadow host);
+/// php-data-bridge 0.3.1 draws none, so on its pages the rule matches nothing.
 pub const HIDE_PAGE_TOOLBAR_CSS: &str =
     "#laravel-toolbar-shadow-host { display: none !important; }";
 
 /// What the client tells the page's toolbar it is hosted by (`__LARAVEL_TOOLBAR_HOST__`): from
 /// laravel-toolbar 0.3.7 on, the page then reports requests but draws no bar of its own.
+/// php-data-bridge 0.3.1 never reads it: its page script only sets
+/// `__LARAVEL_TOOLBAR_DATA__` and turns fetch/XHR headers into `laravel-toolbar:update` events,
+/// so the bar under the page is the only one either way.
 pub const TOOLBAR_HOST_NAME: &str = "Conn";
 
 /// The in-page request a summary's full payload comes from: a same-origin fetch, so the session
-/// cookie applies. The toolbar answers `{ summary, raw }`; `raw` is the payload.
+/// cookie applies. The toolbar answers `{ summary, raw }`; `raw` is the payload. Always a path:
+/// the page's own origin serves it.
 #[must_use]
 pub fn details_path(id: &str) -> String {
     format!("/_toolbar/requests/{}", encode_component(id))
@@ -468,5 +473,363 @@ mod tests {
         assert_eq!(details_path("a/b c"), "/_toolbar/requests/a%2Fb%20c");
         assert!(same_document_url("https://a/b#x", "https://a/b#y"));
         assert!(!same_document_url("https://a/b", "https://a/c"));
+    }
+
+    // ─── php-data-bridge v0.3.1 fixtures ────────────────────────────────────
+
+    use crate::fixtures;
+
+    /// What the browser reads natively from a fixture's response.
+    fn native(fixture: &Value) -> Option<ToolbarHeaderPayload> {
+        let (method, url) = fixtures::request(fixture);
+        payload_from_response(
+            fixtures::header(fixture, "x-toolbar"),
+            fixtures::header(fixture, "x-toolbar-summary"),
+            &method,
+            &url,
+        )
+    }
+
+    fn url_of(fixture: &Value) -> String {
+        fixtures::request(fixture).1
+    }
+
+    fn shown(store: &ToolbarStore) -> (Option<String>, usize, bool) {
+        let tab = store.tab("page");
+        (
+            tab.and_then(|t| t.current_id.clone()),
+            tab.map_or(0, |t| t.history.len()),
+            tab.and_then(|t| t.shown_data()).is_some(),
+        )
+    }
+
+    #[test]
+    fn fixtures_are_synthetic() {
+        let allowed_hosts = ["laravel-app.test", "symfony-app.test", "unrelated.test"];
+        for (name, text) in fixtures::FILES {
+            // The bodies and headers are scanned decoded too: Base64 hides nothing.
+            let mut texts = vec![(*text).to_owned()];
+            let fixture: Value = serde_json::from_str(text).expect("json");
+            for part in [&fixture["response"], &fixture["details"]["response"]] {
+                for pair in part["headers"].as_array().into_iter().flatten() {
+                    if let Some(value) = pair[1].as_str()
+                        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(value)
+                    {
+                        texts.push(String::from_utf8_lossy(&bytes).into_owned());
+                    }
+                }
+            }
+            for text in &texts {
+                let text = text.replace("\\/", "/");
+                for scheme in ["http://", "https://"] {
+                    for (at, _) in text.match_indices(scheme) {
+                        let host: String = text[at + scheme.len()..]
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
+                            .collect();
+                        assert!(
+                            allowed_hosts.contains(&host.as_str()),
+                            "{name}: host {host}"
+                        );
+                    }
+                }
+                // JWT headers (`{"alg`, `{"typ`) and words that would only come with a credential.
+                for jwt in ["eyJhbGci", "eyJ0eXAi"] {
+                    assert!(!text.contains(jwt), "{name}: {jwt}");
+                }
+                let lower = text.to_ascii_lowercase();
+                for secret in ["bearer ", "password", "secret", "token=", "_session="] {
+                    assert!(!lower.contains(secret), "{name}: {secret}");
+                }
+            }
+            // Every cookie and header secret is the bridge's own redaction marker.
+            let mut payloads: Vec<ToolbarData> = Vec::new();
+            payloads.extend(fixtures::inline_data(&fixture));
+            if let Some(ToolbarHeaderPayload::Full { data }) = native(&fixture) {
+                payloads.push(data);
+            }
+            if let Some(raw) = fixture["details"]["response"]["body"]
+                .as_str()
+                .and_then(|b| serde_json::from_str::<Value>(b).ok())
+                .and_then(|v| v.get("raw").and_then(Value::as_object).cloned())
+            {
+                payloads.push(raw);
+            }
+            for data in payloads {
+                for (part, header) in [
+                    ("request", "cookie"),
+                    ("response", "set-cookie"),
+                    ("request", "authorization"),
+                ] {
+                    for value in data[part]["headers"][header]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        assert_eq!(value, &json!("[redacted]"), "{name}: {part} {header}");
+                    }
+                }
+                for cookie in data["response"]["cookies"].as_array().into_iter().flatten() {
+                    assert_eq!(cookie["value"], json!("[redacted]"), "{name}: cookie");
+                }
+                assert_eq!(data["request"]["ip_address"], json!("192.0.2.10"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn v031_csp_html_documents_show_their_header_payload_once_the_page_is_ready() {
+        for app in fixtures::APPS {
+            let fixture = fixtures::load(&format!("{app}-html"));
+            let url = url_of(&fixture);
+            let mut feed = ToolbarFeed::default();
+            let mut store = ToolbarStore::default();
+            feed.new_document();
+            assert!(
+                feed.response(ResponseKind::Document, &url, native(&fixture))
+                    .is_empty()
+            );
+            assert!(
+                fixtures::inline_data(&fixture).is_none(),
+                "{app}: no inline data"
+            );
+            for message in feed.page_ready(&url) {
+                apply_message(&mut store, "page", message);
+            }
+            let (current, rows, data) = shown(&store);
+            assert_eq!(current.as_deref().map(str::len), Some(16), "{app}");
+            assert_eq!(
+                (rows, data),
+                (1, true),
+                "{app}: one request, with its payload"
+            );
+            let tab = store.tab("page").expect("tab");
+            let shown = tab.shown_data().expect("data");
+            let app_name = crate::model::framework(Some(shown)).name;
+            assert_eq!(
+                app_name,
+                if app == "laravel" {
+                    "Laravel"
+                } else {
+                    "Symfony"
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn v031_inline_pages_report_for_themselves_and_their_xhr_is_counted_once() {
+        for app in fixtures::APPS {
+            let page = fixtures::load(&format!("{app}-inline"));
+            let xhr = fixtures::load(&format!("{app}-xhr"));
+            let data = fixtures::inline_data(&page).expect("inline data");
+            assert_eq!(data["selected_request_id"], data["request_id"], "{app}");
+            let page_id = data["request_id"].as_str().expect("id").to_owned();
+            let mut feed = ToolbarFeed::default();
+            let mut store = ToolbarStore::default();
+            feed.new_document();
+            // The inline page has no toolbar header: the document's response carries nothing.
+            assert!(native(&page).is_none(), "{app}");
+            feed.response(ResponseKind::Document, &url_of(&page), None);
+            for message in feed.page_data(data) {
+                apply_message(&mut store, "page", message);
+            }
+            assert_eq!(shown(&store).1, 1, "{app}");
+            // The bridge's page script reports the XHR, and the browser reads its header too:
+            // the header copy is ignored, so the request shows once.
+            let Some(ToolbarHeaderPayload::Full { data: update }) = native(&xhr) else {
+                panic!("{app}: xhr payload");
+            };
+            apply_message(&mut store, "page", ToolbarFeed::page_update(update.clone()));
+            assert!(
+                feed.response(ResponseKind::Fetch, &url_of(&xhr), native(&xhr))
+                    .is_empty(),
+                "{app}"
+            );
+            apply_message(&mut store, "page", ToolbarFeed::page_update(update));
+            let (current, rows, _) = shown(&store);
+            assert_eq!(rows, 2, "{app}: page and xhr, each once");
+            assert_eq!(
+                current,
+                Some(page_id),
+                "{app}: the page stays the current request"
+            );
+        }
+    }
+
+    #[test]
+    fn v031_csp_pages_relay_xhr_headers_after_the_document() {
+        for app in fixtures::APPS {
+            let page = fixtures::load(&format!("{app}-html"));
+            let xhr = fixtures::load(&format!("{app}-xhr"));
+            let mut feed = ToolbarFeed::default();
+            let mut store = ToolbarStore::default();
+            feed.new_document();
+            feed.response(ResponseKind::Document, &url_of(&page), native(&page));
+            // An XHR answered before DOMContentLoaded waits for the document.
+            assert!(
+                feed.response(ResponseKind::Fetch, &url_of(&xhr), native(&xhr))
+                    .is_empty()
+            );
+            for message in feed.page_ready(&url_of(&page)) {
+                apply_message(&mut store, "page", message);
+            }
+            let tab = store.tab("page").expect("tab");
+            assert_eq!(tab.history.len(), 2, "{app}");
+            assert_eq!(tab.history[1].row.is_xhr, Some(true), "{app}");
+            assert_eq!(
+                tab.current_id.as_deref(),
+                tab.history[0].row.id.as_str().into(),
+                "{app}: the document stays the current request"
+            );
+        }
+    }
+
+    #[test]
+    fn v031_a_large_document_shows_its_row_and_waits_for_the_same_origin_details() {
+        for app in fixtures::APPS {
+            let fixture = fixtures::load(&format!("{app}-large"));
+            let url = url_of(&fixture);
+            let mut feed = ToolbarFeed::default();
+            let mut store = ToolbarStore::default();
+            feed.new_document();
+            feed.response(ResponseKind::Document, &url, native(&fixture));
+            let messages = feed.page_ready(&url);
+            let [
+                ToolbarMessage::PageSummary {
+                    request_id,
+                    history_row: Some(row),
+                },
+            ] = messages.as_slice()
+            else {
+                panic!("{app}: a page summary with the bridge's row");
+            };
+            assert_eq!(row.is_xhr, Some(false), "{app}");
+            let id = request_id.clone();
+            for message in messages {
+                apply_message(&mut store, "page", message);
+            }
+            assert_eq!(
+                shown(&store),
+                (Some(id.clone()), 1, false),
+                "{app}: row only"
+            );
+            // The details come from the page's own origin, at a path.
+            let path = details_path(&id);
+            let details_url = fixture["details"]["request"]["url"].as_str().expect("url");
+            assert_eq!(
+                crate::headers::http_origin(details_url),
+                crate::headers::http_origin(&url),
+                "{app}: same origin"
+            );
+            assert!(details_url.ends_with(&path), "{app}");
+            let origin = crate::headers::http_origin(&url).expect("origin");
+            let raw = crate::headers::parse_toolbar_details(
+                &origin,
+                &id,
+                &fixtures::details_response(&fixture),
+            )
+            .expect("details");
+            store.tab_mut("page").receive_details(&id, raw);
+            assert_eq!(
+                shown(&store),
+                (Some(id), 1, true),
+                "{app}: now with the payload"
+            );
+        }
+    }
+
+    #[test]
+    fn v031_a_new_document_drops_the_xhr_that_waited_for_the_old_one() {
+        let old = fixtures::load("laravel-html");
+        let xhr = fixtures::load("laravel-xhr");
+        let next = fixtures::load("symfony-html");
+        let mut feed = ToolbarFeed::default();
+        feed.new_document();
+        feed.response(ResponseKind::Document, &url_of(&old), native(&old));
+        feed.response(ResponseKind::Fetch, &url_of(&xhr), native(&xhr));
+        feed.new_document();
+        feed.response(ResponseKind::Document, &url_of(&next), native(&next));
+        let messages = feed.page_ready(&url_of(&next));
+        assert!(
+            matches!(messages.as_slice(), [ToolbarMessage::Page(d)] if d["request_id"] == json!("5f00000000000001")),
+            "only the new document's payload"
+        );
+        // The old document's payload never lends itself to the new URL.
+        let mut feed = ToolbarFeed::default();
+        feed.response(ResponseKind::Document, &url_of(&old), native(&old));
+        feed.new_document();
+        assert!(matches!(
+            feed.page_ready(&url_of(&next)).as_slice(),
+            [ToolbarMessage::None]
+        ));
+    }
+
+    #[test]
+    fn v031_unrelated_and_malformed_pages_clear_the_tab() {
+        let html = fixtures::load("laravel-html");
+        let unrelated = fixtures::load("unrelated");
+        let malformed = fixtures::load("malformed");
+        let mut store = ToolbarStore::default();
+        let mut feed = ToolbarFeed::default();
+        feed.response(ResponseKind::Document, &url_of(&html), native(&html));
+        for message in feed.page_ready(&url_of(&html)) {
+            apply_message(&mut store, "page", message);
+        }
+        assert!(store.tab("page").is_some());
+        feed.new_document();
+        feed.response(
+            ResponseKind::Document,
+            &url_of(&unrelated),
+            native(&unrelated),
+        );
+        for message in feed.page_ready(&url_of(&unrelated)) {
+            apply_message(&mut store, "page", message);
+        }
+        assert!(
+            store.tab("page").is_none(),
+            "an unrelated page shows nothing"
+        );
+        let (method, url) = fixtures::request(&malformed);
+        for case in malformed["cases"].as_array().expect("cases") {
+            let payload = payload_from_response(
+                case["x-toolbar"].as_str(),
+                case["x-toolbar-summary"].as_str(),
+                &method,
+                &url,
+            );
+            assert!(payload.is_none(), "{case}");
+            let mut feed = ToolbarFeed::default();
+            feed.response(ResponseKind::Document, &url, payload);
+            for message in feed.page_ready(&url) {
+                apply_message(&mut store, "page", message);
+            }
+            assert!(store.tab("page").is_none(), "{case}: nothing shows");
+        }
+    }
+
+    #[test]
+    fn v031_the_bridge_page_script_draws_no_toolbar_of_its_own() {
+        // Single-toolbar ownership: the bridge's inline script sets the data and relays
+        // fetch/XHR headers as events; it neither reads the host flag nor makes a bar, so Conn's
+        // bar is the only one and the hide rule has nothing to hide on these pages.
+        for app in fixtures::APPS {
+            let page = fixtures::load(&format!("{app}-inline"));
+            let body = page["response"]["body"].as_str().expect("body");
+            assert!(body.contains("laravel-toolbar:update"), "{app}");
+            for absent in [
+                "__LARAVEL_TOOLBAR_HOST__",
+                "laravel-toolbar-shadow-host",
+                "attachShadow",
+            ] {
+                assert!(!body.contains(absent), "{app}: {absent}");
+            }
+            assert_eq!(
+                body.matches("window.__LARAVEL_TOOLBAR_DATA__=").count(),
+                1,
+                "{app}"
+            );
+        }
+        assert!(HIDE_PAGE_TOOLBAR_CSS.contains("#laravel-toolbar-shadow-host"));
     }
 }

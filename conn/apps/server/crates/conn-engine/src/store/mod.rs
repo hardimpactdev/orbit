@@ -127,8 +127,6 @@ pub(crate) struct Store {
     /// Which runs' provider starts were accepted or abandoned. In memory: a restart starts
     /// every active run again, so nothing here outlives the process.
     starts: StartLedger,
-    /// Set when preexisting outbox title refreshes are on (`thread_push.rs`); raised after a commit that updated a pending row.
-    pub(crate) thread_push: Option<std::sync::Arc<tokio::sync::Notify>>,
     /// Raised after a commit that wrote outbox rows (`outbox.rs`): the effect worker wakes.
     pub(crate) effects_wake: std::sync::Arc<tokio::sync::Notify>,
     /// The latest committed sequence, sent by the commit itself (T3's `EventSink` publishes
@@ -175,6 +173,7 @@ pub(crate) struct StoreRead<'a> {
 }
 
 impl StoreRead<'_> {
+    #[cfg(test)]
     pub(crate) fn raw(&self) -> &Connection {
         self.conn
     }
@@ -249,9 +248,6 @@ pub(crate) struct Tx<'a> {
     starts: &'a mut StartLedger,
     /// The ledger as this write changed it; it replaces the store's on commit only.
     starts_changed: Option<StartLedger>,
-    /// See [`Store::thread_push`].
-    thread_push: Option<std::sync::Arc<tokio::sync::Notify>>,
-    thread_push_written: bool,
     effects_wake: std::sync::Arc<tokio::sync::Notify>,
     effects_written: bool,
     published: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
@@ -314,7 +310,6 @@ impl Store {
             generates_titles: false,
             providers: conn_provider::ProviderSet::default(),
             starts: StartLedger::default(),
-            thread_push: None,
             effects_wake: std::sync::Arc::default(),
             published: std::sync::Arc::new(tokio::sync::watch::Sender::new(high)),
             shell_published: std::sync::Arc::new(tokio::sync::watch::Sender::new(high)),
@@ -381,8 +376,6 @@ impl Store {
             reserved: None,
             #[cfg(test)]
             before_sqlite_commit: &mut self.before_sqlite_commit,
-            thread_push: self.thread_push.clone(),
-            thread_push_written: false,
             effects_wake: self.effects_wake.clone(),
             effects_written: false,
             published: self.published.clone(),

@@ -46,7 +46,7 @@ Some calls are built at runtime behind one guard. `boundaries` pins each guard w
 - conn-orbit's HTTP send checks each request with `checked_url_with_base`, which starts with the allowlist. `contract_request` checks it too. A variable path such as `GatewayRequest::post(path)` can reach only the 18 arms. Retargeting it (`"/instances/batch"`) is refused at runtime, and the scanner does not need to see it;
 - the allowlist functions may call only the helpers in `allowlist_helpers`, which narrow id segments. They may name a method only inside a `(Method, Some([…]))` arm. A new helper such as `is_push_call(request)`, or a condition such as `request.method == Post && …`, fails;
 - the tasks panel's `bridge.ts` has one send (`/api/send`), and it sends `GET`;
-- orbit_link's `list()` pages with `GET`, and thread_push sends one `Method::POST`.
+- orbit_link's `list()` pages with `GET`.
 
 ## Rows
 
@@ -83,19 +83,19 @@ Adding an entry is a reviewed change. It never covers a prefix. The `check` summ
 
 ## State at this tree
 
-Of the 100 rows, 71 give 75 call records and 29 make no call. Ten of those 29 track the `api.send` capability in bridge code and panel manifests.
+Of the 99 rows, 70 give 74 call records and 29 make no call. Ten of those 29 track the `api.send` capability in bridge code and panel manifests.
 
 - **Allowlist arms (18)** are permissions, not calls. Each one is a call that conn-orbit may send.
-- **Uses (57)** are the calls that code makes: 56 in shipped code, and 1 that only tests run (`GET /api/v1/conn/panels`, which the allowlist also refuses).
+- **Uses (56)** are the calls that code makes: 55 in shipped code, and 1 that only tests run (`GET /api/v1/conn/panels`, which the allowlist also refuses).
 - **Supported uses (48)** reach 31 distinct served operationIds. Conn reaches 27 of them, the Desktop toolbar's `GET /api/v1/instances/resolve?domain=` (`instance-resolve`) among them. Orbit's own clients reach 4: the macOS app's `node-whoami` and `node-self-enroll`, and the agent's `gateway-status` and `node-show`. The agent's two go to a nested fleet's inner Gateway (`local`).
-- **Retirement candidate (1):** POST `/api/v1/conn/environments/{env}/threads`, the release 2214 GAP id `conn-thread-record`. 2D-3 removed managed mode and its five POSTs under `/api/v1/conn/managed`.
+- **Retirement candidates (0):** 2D-3 removed managed mode and its five POSTs under `/api/v1/conn/managed`, and 2D-7 removed the thread title upload's POST `/api/v1/conn/environments/{env}/threads` (`conn-thread-record`).
 - **Deferred (2):** the iPhone's PUT `me/push-device` and DELETE `me/push-device/{device_id}`. The DELETE runs only from PushRegistration's sign-out path. No root disconnect UI calls it.
 - **Test-only (1):** `GET /api/v1/conn/panels`.
 - **Classified non-calls:** `list_panels` is test-only. The native attention sender left with 2D-3.
 
-The `unsupported` baseline holds these 4 gap calls, one site each. It was checked against `docs/openapi.json` at this tree: none of them is served by method and path, and `GET /api/v1/instances/resolve` is served. The `/conn/projects` and `/conn/tasks` paths, branch and instance-name checks named in older docs are not sent by any shipped client (only doc comments and a fixture name them). The fixtures in `fixtures.rs` are not calls.
+The `unsupported` baseline holds these 3 gap calls, one site each. It was checked against `docs/openapi.json` at this tree: none of them is served by method and path, and `GET /api/v1/instances/resolve` is served. The `/conn/projects` and `/conn/tasks` paths, branch and instance-name checks named in older docs are not sent by any shipped client (only doc comments and a fixture name them). The fixtures in `fixtures.rs` are not calls.
 
-The release 2214 list of 46 ids is history, not coverage. This file uses it to name the GAP call and, below, to list the requests Conn once made that Hub does not serve.
+The release 2214 list of 46 ids is history, not coverage. This file uses it to name the requests Station retired and, below, to list the requests Conn once made that Hub does not serve.
 
 ## Commander decisions
 
@@ -115,9 +115,9 @@ A request is either a live gap call (a status in `GAP_STATUSES`) from a client i
 
 ### Before and after
 
-With `decisions`, `excluded` and `station` emptied in a disposable copy, `commander` exits 1 with 32 unresolved requests. They are the 29 unsupported release 2214 ids that are not GAP ids, plus three live calls: `GET /api/v1/conn/panels` (`panels.rs:201`) and the iPhone's `PUT` and `DELETE` `me/push-device`. The 1 GAP id is already Station's. `test_callers.py` asserts that exact list.
+With `decisions`, `excluded` and `station` emptied in a disposable copy, `commander` exits 1 with 33 unresolved requests. They are the 30 unsupported release 2214 ids (none is a GAP id since 2D-7), plus three live calls: `GET /api/v1/conn/panels` (`panels.rs:201`) and the iPhone's `PUT` and `DELETE` `me/push-device`. `test_callers.py` asserts that exact list.
 
-At this tree, `commander` lists 33 requests and exits 0: 0 unresolved, 7 replaced (5 with loss), 11 removals, 2 excluded and 13 Station (1 GAP).
+At this tree, `commander` lists 33 requests and exits 0: 0 unresolved, 7 replaced (5 with loss), 11 removals, 2 excluded and 13 Station (0 GAP).
 
 ### Replaced
 
@@ -152,7 +152,7 @@ Doc comments in `conn-orbit`, `conn-ffi` and the generated `conn_ffi.swift` stil
 
 ### Station, 2D-4 and document 245
 
-The `unsupported` baseline from the production caller guard (#192) held 9 entries: 6 Station calls, the 2D-4 push pair and one Commander call, `GET /api/v1/conn/panels`. 2D-3 removed managed mode and its 5 calls, so 4 are left: the Station `threads` POST, the push pair and the panels call.
+The `unsupported` baseline from the production caller guard (#192) held 9 entries: 6 Station calls, the 2D-4 push pair and one Commander call, `GET /api/v1/conn/panels`. 2D-3 removed managed mode and its 5 calls, and 2D-7 the Station `threads` POST, so 3 are left: the push pair and the panels call.
 
 Orbit document 245 (version 897) lists ten historical `/api/v1/conn` gaps:
 
@@ -162,9 +162,9 @@ Orbit document 245 (version 897) lists ten historical `/api/v1/conn` gaps:
 - `POST managed/attention`;
 - `PUT me/push-device` and `DELETE me/push-device/{device_id}`.
 
-The migration lead read this list from the document and relayed it here. Compared by method and path shape, it equals the 6 Station calls, the 2D-4 push pair and the two Station pairing calls. The pairing calls left the baseline when 2B-7 removed `environment link-orbit`, their only caller, and the five managed calls when 2D-3 removed managed mode. The only baseline entry that is not in 245 is the test-only Commander call `GET /api/v1/conn/panels`. Every request that 245 names has an owner elsewhere. `test_callers.py` pins this comparison.
+The migration lead read this list from the document and relayed it here. Compared by method and path shape, it equals the 6 Station calls, the 2D-4 push pair and the two Station pairing calls. The pairing calls left the baseline when 2B-7 removed `environment link-orbit`, their only caller, the five managed calls when 2D-3 removed managed mode, and the `threads` POST when 2D-7 removed the thread title upload. The only baseline entry that is not in 245 is the test-only Commander call `GET /api/v1/conn/panels`. Every request that 245 names has an owner elsewhere. `test_callers.py` pins this comparison.
 
-Of release 2214's 30 unsupported ids, 1 is a GAP id (Station), 12 more are Station's with no caller (environment cleanup and renew, managed ack, authority, introspect, realtime, broadcasting auth and tokens, pairing create, show, list and revoke; 2B-7 retired pairing create and show with `environment link-orbit`, and 2D-3 the four managed calls with managed mode), and 17 are decided above.
+Of release 2214's 30 unsupported ids, none is a GAP id. 13 are Station's with no caller (environment cleanup and renew, managed ack, authority, introspect, realtime, broadcasting auth and tokens, pairing create, show, list and revoke, and thread record; 2B-7 retired pairing create and show with `environment link-orbit`, 2D-3 the four managed calls with managed mode, and 2D-7 thread record with the thread title upload), and 17 are decided above.
 
 ## Limits
 
