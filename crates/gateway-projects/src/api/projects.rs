@@ -15,6 +15,7 @@ pub mod rules;
 mod schedules;
 pub mod setup_steps;
 pub mod source;
+mod sync;
 pub mod teardown_steps;
 
 #[cfg(test)]
@@ -23,6 +24,8 @@ mod conversion_tests;
 mod icon_tests;
 #[cfg(test)]
 mod project_schedule_specs;
+#[cfg(test)]
+mod sync_tests;
 #[cfg(test)]
 mod tests;
 
@@ -56,6 +59,8 @@ pub fn routes(route: &mut super::Api<'_>) {
         &crate::orbit_gateway_operations::project_destination_resolve::OPERATION,
         destination::resolve,
     );
+    // Outside `/projects/{project}` too: `/projects/sync` would be a Project slug.
+    route.get("project:sync", "/project-sync", sync::sync);
     route.get("project:list", "/projects", list);
     route.post("project:create", "/projects", create);
     route.get("project:show", "/projects/{project}", show);

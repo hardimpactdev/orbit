@@ -1497,3 +1497,104 @@ async fn node_role_relocate_tool_refuses_hub_gateway_before_any_operation(app: A
     );
     assert!(db::list_roles("hub-dst").await.unwrap().is_empty());
 }
+
+/// `project:sync` through the Gateway's real router: admission needs only an authenticated peer, and the in-process MCP
+/// caller (which `/mcp` admits only with Gateway authority) gets exactly the snapshot the same peer reads over HTTP,
+/// filtered by its own node and grants: Gateway authority reaches every Project but no other node's environment.
+mod project_sync {
+    use axum::http::{Method, StatusCode};
+    use chrono::Utc;
+    use laravel::Application;
+    use serde_json::{Value, json};
+
+    use crate::api::tests::{GatewayRequests, SERVING_NODE, instance_on, record_serving};
+    use crate::db::{self, conn as cdb, thread_filings as fdb};
+
+    const PATH: &str = "/api/v1/project-sync";
+    const DEV_ADMIN_IP: [u8; 4] = [10, 44, 0, 42];
+    const ADMIN_IP: [u8; 4] = [10, 44, 0, 43];
+    const NO_GRANT_IP: [u8; 4] = [10, 44, 0, 44];
+
+    async fn fixture() {
+        record_serving().await;
+        let now = Utc::now();
+        for (node, ip) in [("dev", "10.0.0.9"), ("far", "10.0.0.10")] {
+            db::insert_node(node, ip, &["app-dev".into()], now)
+                .await
+                .unwrap();
+        }
+        for (node, ip, grants) in [
+            ("dev-admin", "10.44.0.42", &[SERVING_NODE, "dev"][..]),
+            ("admin", "10.44.0.43", &[SERVING_NODE][..]),
+            ("no-grant", "10.44.0.44", &[][..]),
+        ] {
+            assert!(
+                db::access::insert_operator_node(node, ip, "macos", now)
+                    .await
+                    .unwrap()
+            );
+            for grant in grants {
+                assert!(db::access::add_grant(node, grant, now).await.unwrap());
+            }
+        }
+        for (node, slug, environment) in
+            [("dev", "ludix", "env-ludix"), ("far", "other", "env-far")]
+        {
+            let id = instance_on(node, slug, "laravel-app", "active").await;
+            cdb::reserve(id, node, "10.0.0.9", (7000, 7999), now)
+                .await
+                .unwrap()
+                .unwrap();
+            cdb::set_environment_id(id, environment, now).await.unwrap();
+            let project = db::projects::get_project(slug).await.unwrap().unwrap().id;
+            fdb::put(environment, "t1", project, now).await.unwrap();
+        }
+    }
+
+    async fn http(app: &Application, ip: [u8; 4]) -> Value {
+        let response = app.request(Method::GET, PATH).with_ip(ip).await;
+        assert_eq!(response.status(), StatusCode::OK, "{}", response.text());
+        response.json()
+    }
+
+    async fn tool(app: &Application, ip: [u8; 4]) -> Value {
+        let reply: Value = app
+            .post("/mcp")
+            .with_ip(ip)
+            .json(json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                         "params": {"name": "project-sync", "arguments": {}}}))
+            .await
+            .json();
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+
+    #[laravel::test(app = crate::app::testing_mcp)]
+    async fn project_sync_filters_mcp_callers_as_http_callers(app: Application) {
+        assert_eq!(
+            crate::access::scope(&Method::GET, PATH, &[]),
+            crate::access::Scope::Peer
+        );
+        fixture().await;
+        let over_http = http(&app, DEV_ADMIN_IP).await;
+        assert_eq!(over_http["data"]["environments"], json!(["env-ludix"]));
+        assert_eq!(over_http["data"]["filings"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            over_http["data"]["filings"][0]["environment_id"],
+            "env-ludix"
+        );
+        assert_eq!(over_http["data"]["projects"].as_array().unwrap().len(), 2);
+        assert_eq!(tool(&app, DEV_ADMIN_IP).await, over_http);
+
+        let admin = http(&app, ADMIN_IP).await;
+        assert_eq!(admin["data"]["environments"], json!([]));
+        assert_eq!(admin["data"]["filings"], json!([]));
+        assert_eq!(admin["data"]["projects"].as_array().unwrap().len(), 2);
+        assert_eq!(tool(&app, ADMIN_IP).await, admin);
+
+        let none = http(&app, NO_GRANT_IP).await;
+        for key in ["environments", "projects", "filings"] {
+            assert_eq!(none["data"][key], json!([]), "{none}");
+        }
+    }
+}
