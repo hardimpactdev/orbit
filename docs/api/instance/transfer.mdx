@@ -2,10 +2,10 @@
 title: "instance:transfer"
 sidebarTitle: "instance:transfer"
 openapi: "/openapi.json POST /api/v1/instances/{instance}/transfer"
-description: "Move a development Instance to another app-dev node, or a single-node production Instance to another app-prod node."
+description: "Move a development Instance to another app-dev node, or a production Instance's web release to another app-prod node."
 ---
 
-Moves an Instance to another node of the same kind. A development Instance moves with its container, data, Processes and Routes to another `app-dev` node. A single-node production Instance moves with its live release, its shared storage, its Processes and Schedules, and its public Routes to another `app-prod` node. Use it to balance load or to empty a node. The Instance is down from the export until the destination serves it.
+Moves an Instance to another node of the same kind. A development Instance moves with its container, data, Processes and Routes to another `app-dev` node. A single-node production Instance moves with its live release, its shared storage, its Processes and Schedules, and its public Routes to another `app-prod` node. A split production Instance moves only its web release and public Routes; its worker stays on its `worker_node`. Use it to balance load or to empty a node. The Instance is down from the export until the destination serves it.
 
 ```sh
 curl -X POST -H "Content-Type: application/json" \
@@ -16,7 +16,7 @@ curl -X POST -H "Content-Type: application/json" \
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `node` | string | Required. The destination node: online, with an active `app-dev` role for a development Instance or an active `app-prod` role for a production Instance, not the Instance's own node. |
+| `node` | string | Required. The destination node: online, with an active `app-dev` role for a development Instance or an active `app-prod` role for a production Instance, not the Instance's own node and, for a split production Instance, not its `worker_node`. |
 
 ## Behavior
 
@@ -44,13 +44,14 @@ A default's seed snapshot does not move, so after a transfer the default has no 
 
 ### Production Instances
 
-A production Instance moves when its web server, Processes and Schedules all run on one node. The Gateway checks that:
+A production Instance moves its live release to another `app-prod` node. A single-node one moves with its Processes and Schedules. A split one, with a separate `worker_node`, moves only its web release: see [Split production Instances](#split-production-instances). The Gateway checks that:
 
-- the Instance has no `worker_node` (`409 instance.transfer_split_unsupported`); moving a production Instance with a separate worker node is being built
-- both nodes are online with an active `app-prod` role (`409 instance.host_unavailable`)
+- both nodes, and a split Instance's `worker_node`, are online with an active `app-prod` role (`409 instance.host_unavailable`, `409 instance.node_inactive`) and neither the destination nor the `worker_node` is being removed (`409 node.removing`)
+- a split Instance's destination is not its `worker_node` (`409 instance.transfer_split_unsupported`): moving web and worker onto one node, or moving the worker, is not supported
+- a split Instance's destination and `worker_node` reach each other over the LAN or WireGuard (`409 deployment.peer_unreachable`)
 - the destination hosts no production Instance of the same Project (`409 instance.production_exists`), since a node holds at most one per Project
 - the Instance is `active` with a `live` release (`409 instance.lifecycle_conflict`)
-- no deploy, running or queued, no rollback, no other lifecycle Operation, and no Process or Schedule Operation holds the Instance (`409 instance.lifecycle_busy`)
+- no deploy, running or queued, no rollback, no environment change, no other lifecycle Operation, and no Process or Schedule Operation holds the Instance (`409 instance.lifecycle_busy`)
 - the Instance stores environment configuration, and every attached database server and WebSocket app is reachable from the destination node
 
 Only the live release moves. The previous release kept for [`instance:rollback`](/api/instance/rollback), the preparation container and its build snapshots stay on the source and are deleted with it, so a rollback on the destination answers `409 rollback.release_not_retained` until the next [`instance:deploy`](/api/instance/deploy) leaves an `old` release there. The next deploy creates its preparation container on the destination. See [Production instances](/concepts/production-instances#release-states-and-records).
@@ -66,12 +67,24 @@ Then:
 
 A failure in steps 1 to 3 deletes what the destination made, starts the source's live release again at its recorded address (`instance.address_changed` when it comes up with another), checks its readiness, points the upstream back at it, and starts its Processes and Schedule timers again. The Gateway records each rollback step, so after a restart it continues the rollback and never resumes the move. From step 4 on the destination serves and takes writes, and the transfer never goes back: when a later step keeps failing the Operation fails with `instance.transfer_incomplete`, and when only step 6 fails it fails with `instance.transfer_cleanup_failed`. In both cases the Instance runs on the destination.
 
+### Split production Instances
+
+A split production Instance runs its web release on its node and its worker release, Processes and Schedules on its `worker_node`. Its transfer moves only the web release; the worker stays where it is, with its Processes, Schedules and the host ports of its SSR and Nightwatch services. The steps above change as follows:
+
+1. Before the drain, the worker's live release must be the recorded `live` commit (`deployment.selection_invalid`). The worker and the destination set up Incus peer trust, so the next deploy can push its workspace volume to the destination. The worker records its running work once for this transfer, disables its Schedule timers, waits for running Schedule runs, and stops its Processes other than SSR and Nightwatch, which keep serving.
+2. The export also carries the web release's workspace volume `workspace-<id>-<short sha>`, under the same 16 GiB limit.
+3. Before the import, the worker binds its SSR and Nightwatch services to the destination: same host ports, listening on its address toward the destination, with firewall rules that admit only the destination. The destination installs only the web server, with a `.env` and network access that reach the worker's services. It installs no Process units or Schedule timers.
+4. The Instance's node, web container, address and Routes move to the destination. Its `worker_node`, worker Processes and Schedules do not change.
+5. After the destination publishes the Routes and the source withdraws them, the worker restarts the work it stopped, once.
+
+A failure before step 4 deletes what the destination made, starts the source's web release again, binds the worker's services to the source again and restarts its stopped work. The cutover clears the recorded `old` release for both halves, so [`instance:rollback`](/api/instance/rollback) answers `409 rollback.release_not_retained` until the next deploy retains one on both nodes.
+
 ## Flow
 
 <div className="flow-at" data-chart="instance/transfer"></div>
 
 <Accordion title="Changes from Orbit">
-- Moves production Instances between `app-prod` nodes with the same orders (`flavor: "production"`), carrying the live release, the shared volume and the release state in one export; production Instances with a separate worker node are refused (`instance.transfer_split_unsupported`).
+- Moves production Instances between `app-prod` nodes with the same orders (`flavor: "production"`), carrying the live release, the shared volume and the release state in one export. A split production Instance moves only its web release (`split_web`) and keeps its `worker_node`; moving onto the worker node is refused (`instance.transfer_split_unsupported`).
 - Replaced CLI downtime confirmation (`--force`) with HTTP / MCP and a `{node}` JSON body.
 - Replaced Swamp, pinned SSH, host-checkout tar/worktree checks, `.env` vault push, and setup-step reruns with Incus container export/import through each node's own JetStream object store buckets (`orbit-out-<node>` and `orbit-in-<node>`), with the Gateway copying the export between them: the container carries its checkout, `.env`, Processes, and installed dependencies.
 - Replaced Swamp child workflows and CSR signing with whole-action NATS JetStream orders (`instance.transfer_export`, `instance.transfer_import`, `instance.connection_environment`, `instance.wake`, `route.caddy_converge`, `instance.destroy`, `instance.transfer_restore`) and journaled receipts; signed orders are being built.
@@ -87,10 +100,12 @@ A failure in steps 1 to 3 deletes what the destination made, starts the source's
 | `404` | `not_found` | No Instance matches this identifier. |
 | `409` | `instance.same_node` | The destination is the Instance's own node. |
 | `409` | `instance.node_not_app_dev` | A development Instance's source or destination has no active `app-dev` role. |
-| `409` | `instance.host_unavailable` | A production Instance's source or destination has no active `app-prod` role. |
+| `409` | `instance.host_unavailable` | A production Instance's source, destination or `worker_node` has no active `app-prod` role. |
 | `409` | `instance.production_exists` | The destination already hosts a production Instance of the same Project. |
-| `409` | `instance.transfer_split_unsupported` | The production Instance runs its Processes and Schedules on a separate `worker_node`. |
-| `409` | `instance.node_inactive` | The source or destination is offline. |
+| `409` | `instance.transfer_split_unsupported` | The destination is the split production Instance's `worker_node`. |
+| `409` | `deployment.peer_unreachable` | The destination and the split production Instance's `worker_node` have no LAN or WireGuard route to each other. |
+| `409` | `node.removing` | The destination or the `worker_node` is being removed. |
+| `409` | `instance.node_inactive` | The source, the destination or a split production Instance's `worker_node` is offline. |
 | `409` | `instance.default_has_copies` | The Instance is a default that still has copies. |
 | `409` | `env.configuration_missing` | The Instance has no stored environment configuration to render on the destination node. |
 | `409` | `websocket.runtime_unavailable` | An attached WebSocket app has no active listener node yet. |
@@ -102,4 +117,4 @@ A failure in steps 1 to 3 deletes what the destination made, starts the source's
 | `422` | `database.network_unavailable` | An attached database server records no address the destination node can reach. |
 | `422` | `validation.failed` | `"The request data is invalid."` — the body is invalid, names an unknown node, or `Idempotency-Key` is invalid (per-field messages in `error.details`). |
 
-On the node, a transfer can fail with `instance.transfer_destination_exists`, `instance.transfer_archive_mismatch` or `instance.transfer_too_large` (more than 16 GiB). A production transfer can also fail with `deployment.not_ready` when the release does not pass its readiness check on the destination.
+On the node, a transfer can fail with `instance.transfer_destination_exists`, `instance.transfer_archive_mismatch` or `instance.transfer_too_large` (more than 16 GiB). A production transfer can also fail with `deployment.not_ready` when the release does not pass its readiness check on the destination, and a split one with `deployment.selection_invalid` when the worker's live release is not the recorded one.
