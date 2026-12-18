@@ -331,6 +331,38 @@ class Steps(unittest.TestCase):
         self.assertNotIn('Fatal error', run.evidence['php-bridge-laravel-responses.json'].split('"failures"')[0])
         self.assertTrue(step.php_bridge_http_summary(run, {'apps': ['laravel'], 'enabled': 3, 'disabled': 3}))
 
+    def test_a_missing_managed_bridge_fails_with_sanitized_attribution(self):
+        class Fleet:
+            nodes = {'app-dev': {'instance': 'app-dev'}}
+
+            def __init__(self):
+                self.calls = []
+
+            def sh(self, node, command, timeout=60, stdin_text=None, read=False):
+                script = stdin_text or command
+                self.calls.append(script)
+                if 'exec=' in script:
+                    return subprocess.CompletedProcess([], 3, '', 'expected one managed PHP Data Bridge drop-in\n')
+                if 'dropin_dirs' in script:
+                    out = ('dropins=\ndropin_dirs=\nunit.orbit-frankenphp.service=active/running phprc=0 dropins=\n'
+                           'caddyfile./etc/orbit/frankenphp.Caddyfile=managed:1 php_server:2 worker:0 vite:1\n'
+                           'ini_overrides=\nguest_archives=\n')
+                else:
+                    out = f'cache./var/cache/orbit/php-data-bridge/{fx.BRIDGE_SHA256}.tar.gz=deadbeef\ndrift_log_lines=2\n'
+                return subprocess.CompletedProcess([], 0, out, '')
+
+        run = Run(Fleet())
+        failures = step.php_bridge_app_fixture(run, {'on': 'app-dev', 'app': 'laravel', 'container': 'instance-1'})
+        self.assertEqual(len(failures), 1)
+        self.assertIn('expected one managed PHP Data Bridge drop-in', failures[0])
+        self.assertIn('drift_log_lines=2', failures[0])
+        diagnosis = json.loads(run.evidence['php-bridge-laravel-diagnosis.json'])
+        self.assertFalse(diagnosis['pinned_cache_verified'])
+        self.assertEqual(diagnosis['unit.orbit-frankenphp.service'], 'active/running phprc=0 dropins=')
+        self.assertEqual(run.background, [])  # Nothing was staged or started, so nothing to tear down.
+        for script in (step.DIAGNOSE_CONTAINER, step.DIAGNOSE_NODE):
+            self.assertEqual(subprocess.run(['sh', '-n'], input=script, text=True).returncode, 0)
+
     def test_teardown_is_confirmed_or_fails_the_case(self):
         fleet = FakeFleet([])
         run = Run(fleet)

@@ -690,12 +690,13 @@ cases:
       bridge service and a PHP_DATA_BRIDGE=off sibling with HTTP 200, their own page, the prepend run once, an intact
       CSP and no PHP errors; only the managed service sends one toolbar header and keeps private history.
     setup:
+      # Each app is staged right after its own Instance, before another Instance changes the node.
       - project_fixture: {as: lproj, type: laravel-app, root: public}
       - instance_fixture: {as: linst, project: "${lproj.slug}"}
+      - php_bridge_app_fixture: {on: app-dev, app: laravel, container: "${linst.container}"}
       # A second Project needs its own repository identity; the fixture app replaces the checkout either way.
       - project_fixture: {as: sproj, type: laravel-app, repository_url: "https://github.com/laravel/pint.git", default_branch: main, root: public}
       - instance_fixture: {as: sinst, project: "${sproj.slug}"}
-      - php_bridge_app_fixture: {on: app-dev, app: laravel, container: "${linst.container}"}
       - php_bridge_app_fixture: {on: app-dev, app: symfony, container: "${sinst.container}"}
     act:
       - php_bridge_http_matrix: {on: app-dev, app: laravel, container: "${linst.container}"}

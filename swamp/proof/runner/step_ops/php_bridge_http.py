@@ -47,7 +47,7 @@ set -- /etc/systemd/system/*-frankenphp.service.d/50-php-data-bridge.conf
 [ "$#" -eq 1 ] && [ -f "$1" ] || { echo "expected one managed PHP Data Bridge drop-in" >&2; exit 3; }
 unit=$(basename "$(dirname "$1")" .d)
 prefix=${unit%-frankenphp.service}
-systemctl is-active --quiet "$unit"
+systemctl is-active --quiet "$unit" || { echo "the managed web service $unit is not active" >&2; exit 3; }
 pid=$(systemctl show -P MainPID "$unit")
 environ() { tr '\0' '\n' < "/proc/$pid/environ" | sed -n "s/^$1=//p"; }
 creds=$(environ PHPRC)
@@ -148,6 +148,51 @@ def state(run):
     return held
 
 
+# What decides whether the Agent applies the managed bridge (php_bridge.rs `reconcile`), read when DISCOVER finds no
+# drop-in: the units and their state, the drop-ins systemd loaded, whether the Caddyfile is classic, the ini overrides
+# that make the Agent yield, and the guest archives. Names, states and counts only: no file contents.
+DIAGNOSE_CONTAINER = r"""
+set +e
+echo "dropins=$(ls -d /etc/systemd/system/*-frankenphp.service.d/50-php-data-bridge.conf 2>/dev/null | tr '\n' ' ')"
+echo "dropin_dirs=$(ls /etc/systemd/system/*-frankenphp.service.d 2>/dev/null | tr '\n' ' ')"
+for u in $(systemctl list-units --all --plain --no-legend '*-frankenphp.service' 2>/dev/null | awk '{print $1}'); do
+  pid=$(systemctl show -P MainPID "$u")
+  phprc=0
+  [ "${pid:-0}" -gt 0 ] && phprc=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -c '^PHPRC=')
+  echo "unit.$u=$(systemctl show -P ActiveState "$u")/$(systemctl show -P SubState "$u") phprc=$phprc dropins=$(systemctl show -P DropInPaths "$u" | tr ' ' ',')"
+done
+for c in /etc/*/frankenphp.Caddyfile; do
+  [ -f "$c" ] || continue
+  echo "caddyfile.$c=managed:$(head -n 1 "$c" | grep -c '^# Managed by Orbit\.$') php_server:$(grep -c '^[[:space:]]*php_server' "$c") worker:$(grep -c '^[[:space:]]*worker' "$c") vite:$(grep -c '/__orbit/vite' "$c")"
+done
+echo "ini_overrides=$(ls /etc/orbit/php/php-frankenphp.ini /etc/orbit/php/php.ini 2>/dev/null | tr '\n' ' ')"
+echo "guest_archives=$(ls /etc/*/php-data-bridge/ 2>/dev/null | tr '\n' ' ')"
+echo "workspace_public=$([ -d /srv/workspace/public ] && echo yes || echo no)"
+echo "uptime_seconds=$(cut -d. -f1 /proc/uptime)"
+"""
+
+# The node's verified cache feeds every development Instance; a drift only logs on the agent.
+DIAGNOSE_NODE = r"""
+set +e
+for f in /var/cache/*/php-data-bridge/*.tar.gz; do
+  [ -f "$f" ] && echo "cache.$f=$(sha256sum < "$f" | cut -d' ' -f1)"
+done
+echo "drift_log_lines=$(journalctl -q -u orbit-agent.service --since -3h -o cat --no-pager 2>/dev/null | grep -c 'PHP Data Bridge cache drift')"
+"""
+
+
+def diagnose(run, node, container, app):
+    """Sanitized facts about why the managed bridge is missing, written to evidence and summarized for the failure."""
+    inside = container_sh(run, node, container, DIAGNOSE_CONTAINER)
+    outside = run.fleet.sh(node, DIAGNOSE_NODE, timeout=60)
+    facts = {**key_values(inside.stdout), **key_values(outside.stdout)}
+    caches = {key[len('cache.'):]: value for key, value in facts.items() if key.startswith('cache.')}
+    facts['pinned_cache_verified'] = any(path.endswith(f'/{fx.BRIDGE_SHA256}.tar.gz') and digest == fx.BRIDGE_SHA256
+                                         for path, digest in caches.items())
+    run.evidence_text(f'php-bridge-{app}-diagnosis.json', json.dumps({'app': app, **facts}, indent=2))
+    return '; '.join(f'{key}={value}' for key, value in facts.items())
+
+
 @registry.step('php_bridge_app_fixture', ('setup',), {'on', 'app', 'container'}, lock='global', names_node=True)
 def php_bridge_app_fixture(run, args):
     """Stage a fixture app with `vendor/` from its committed lock and start the `PHP_DATA_BRIDGE=off` sibling."""
@@ -161,8 +206,13 @@ def php_bridge_app_fixture(run, args):
         return [f"php_bridge_app_fixture {app}: the lock pins {lock['framework_locked']}"]
 
     found = container_sh(run, node, container, DISCOVER)
+    if found.returncode == 3:
+        # The Agent did not apply the managed bridge to this development Instance: a finding, not infrastructure.
+        return [f'php_bridge {app}: managed web service: {found.stderr.strip()[-200:]}; '
+                f'{diagnose(run, node, container, app)}']
     if found.returncode:
-        raise steps.Infra(f'php_bridge {app}: managed web service: {found.stderr.strip()[-300:]}')
+        raise steps.Infra(f'php_bridge {app}: managed web service: exit {found.returncode}: '
+                          f'{found.stderr.strip()[-300:]}; {diagnose(run, node, container, app)}')
     managed = key_values(found.stdout)
     decoded = {key: base64.b64decode(managed.get(key, '')).decode() for key in ('caddyfile', 'ini', 'guard')}
     failures = fx.guard_facts(decoded['ini'], decoded['guard'])
