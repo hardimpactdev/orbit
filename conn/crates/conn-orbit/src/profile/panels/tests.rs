@@ -4,6 +4,7 @@ use std::{
 };
 
 use super::*;
+use crate::OrbitPanelPlatform;
 use crate::gateway::{BoxFuture, GatewayMethod};
 use crate::profile::SETTINGS_VERSION_CONFLICT;
 use crate::{
@@ -636,4 +637,58 @@ async fn upserting_a_descriptor_writes_and_keeps_webmcp() {
     panel.webmcp = false;
     let saved = client.upsert_profile_panel(7, panel).await.unwrap();
     assert!(saved.document["panels"]["items"][0].get("webmcp").is_none());
+}
+
+#[test]
+fn panels_hold_builtin_and_orbit_panels_with_distinct_ids() {
+    let section = ProfilePanelsSection::from_json(
+        &json!({
+            "schema": 2,
+            "items": [
+                { "id": "files", "driver": "builtin", "custom": { "kept": true } },
+                { "id": "tasks", "driver": "orbit", "name": "Tasks", "orbitProject": "orbit",
+                  "orbitProjectId": 7, "url": "https://tasks.example.com/" },
+                { "id": "tasks", "driver": "orbit", "name": "Shadow", "url": "https://shadow.example.com/" }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let rows: Vec<_> = section.items().collect();
+    assert!(matches!(
+        &rows[0],
+        ProfilePanelRow::Known(PanelItem {
+            driver: PanelDriver::Builtin,
+            ..
+        })
+    ));
+    let descriptors = section.orbit_descriptors();
+    assert_eq!(
+        descriptors.len(),
+        1,
+        "builtin rows and repeated ids are not web panels"
+    );
+    assert_eq!(descriptors[0].id, "tasks");
+    assert_eq!(descriptors[0].orbit_project.as_deref(), Some("orbit"));
+    assert_eq!(descriptors[0].orbit_project_id, Some(7));
+    assert_eq!(panel_to_wire(&descriptors[0])["orbitProjectId"], 7);
+}
+
+#[tokio::test]
+async fn upserting_a_descriptor_writes_its_numeric_orbit_project_id() {
+    let store = Gateway::new();
+    store.0.lock().unwrap().section = r#"{"schema":2,"items":[]}"#.into();
+    let client = OrbitProfileClient::new(store.clone());
+    let mut panel = decode_panel(&json!({
+        "id": "tasks", "name": "Tasks", "url": "https://tasks.example.com/",
+        "orbitProject": "orbit", "orbitProjectId": 7, "platforms": ["mobile"]
+    }))
+    .unwrap();
+    let saved = client.upsert_profile_panel(7, panel.clone()).await.unwrap();
+    assert_eq!(saved.document["panels"]["items"][0]["orbitProjectId"], 7);
+    panel.orbit_project_id = Some(9);
+    let saved = client.upsert_profile_panel(7, panel).await.unwrap();
+    let descriptors = saved.profile_panels().unwrap().unwrap().orbit_descriptors();
+    assert_eq!(descriptors[0].orbit_project_id, Some(9));
+    assert_eq!(descriptors[0].platforms, [OrbitPanelPlatform::Mobile]);
 }

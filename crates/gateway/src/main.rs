@@ -26,6 +26,7 @@ mod extension_host;
 mod extensions;
 mod gateway_release;
 mod hub_backup;
+mod hub_restore;
 use orbit_gateway_core::lan;
 use orbit_gateway_core::locks;
 use orbit_gateway_core::managed;
@@ -83,6 +84,11 @@ fn main() -> ExitCode {
             Some(plan) => gateway_release::run_helper(std::path::Path::new(&plan)),
             None => ExitCode::FAILURE,
         };
+    }
+    // `orbit-gateway hub-restore` recreates the Hub database on a new host from an encrypted
+    // backup. It needs no database, Gateway configuration or NATS, so it runs before all of them.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(hub_restore::COMMAND)) {
+        return hub_restore::main(std::env::args_os().skip(2).collect());
     }
     if let Some(name) = std::env::args_os().nth(1)
         && let Some(command) = offline_command(&name)

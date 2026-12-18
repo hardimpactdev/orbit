@@ -101,10 +101,21 @@ sequenceDiagram
         %%> - records the steps' digest in the role mark only after success
         %%> - `app-dev` also gets each active development Instance's recorded address and reserves it on each running container whose `eth0` reserves none; a container with no address yet is skipped; a container on another address is listed in the role's `problems` with `instance.address_changed` and drifts the role, without failing it
         %%> - Only `app-dev` fetches the pinned PHP Data Bridge. A missing or damaged cached download drifts the role. Reject a digest mismatch before activation. Repair existing development containers, including the obsolete shared prepend. Switch only classic PHP web units after verified publication and restart only changed running web services. Restore the previous activation on restart failure and fail the role. A missing or corrupt archive disables collection until repair.
+        opt An order holds a development Instance in the shared or nested project
+          Note over N: Defer maintenance for this Instance<br/>continue with the others
+          %%> - Skip the busy container before reading its live state, changing its files or pinning its address. Keep any earlier address problem.
+          %%> - Report `instance.busy` once per project and container in `problems`. Successful host work still returns `converged`.
+          %%> - Record the deferred work on disk. Even after an agent restart, the next ordinary converge retries it despite a matching role digest. Clear the record after successful maintenance or when the container is gone or no longer eligible.
+          %%> - Skip frozen, stopped nested and transitioning containers without keeping stale busy drift. Wake or start handles maintenance for sleeping and stopped nested Instances.
+        end
       end
       Note over N: Reconcile the firewall<br/>host policy · transport ports
       %%> What it does:
       %%> - after the roles, makes the node's firewall table match its host policy, the roles' ports, and the Gateway's transport ports
+      opt app-dev converged or was already in sync
+        Note over N: Reconcile Conn before reporting Node state
+        %%> - Skip busy Instances without waiting. Queue Station work and include deferred Conn work in the role's problems and persistent drift.
+      end
       N-->>B: Publish receipt<br/>outcomes · current state
       B-->>GW: Deliver receipt<br/>orbit.agent.{node}.receipts
       opt websocket listener needs configuration

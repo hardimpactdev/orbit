@@ -33,9 +33,12 @@ use orbit_proto::action;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use std::net::Ipv4Addr;
+
 use super::{
     ApiError, ApiResult, accepted, claim_server, database_node, db_err,
-    ensure_no_running_server_op, find_server, kind, private_address, server_params_on,
+    ensure_no_running_server_op, find_server, kind, private_address, refuse_during_relocation,
+    require_database_online, require_database_role, server_params_on,
 };
 use crate::{
     AppState,
@@ -121,43 +124,22 @@ pub(super) async fn start(
         ));
     }
     database_node(&state, &server.node).await?;
-    if db::get_node(&body.node).await?.is_none() {
+    let Some(destination) = db::get_node(&body.node).await? else {
         return Err(ApiError::validation(
             "node",
             format!("node {} not found", body.node),
         ));
-    }
-    let destination = database_node(&state, &body.node).await?;
-    let address = private_address(&destination)?;
+    };
+    require_database_role(&destination)?;
+    let address = eligible_destination(&state, &destination)?;
     let (plan, op, claim) = crate::api::transaction(async || {
         let claim = claim_server(&state, server.id)?;
         ensure_no_running_server_op(server.id).await?;
-        if let Some(taken) = ddb::port_taken(&body.node, server.port, server.id).await? {
-            let owner = match taken {
-                ddb::ServerTaken::ServerPort(other) => format!("Database server [{other}]"),
-                ddb::ServerTaken::Port(process) => format!("Process [{process}]"),
-                ddb::ServerTaken::Slug => "Another server".to_owned(),
-            };
-            return Err(ApiError::conflict(
-                "database.server_port_in_use",
-                format!(
-                    "{owner} on Node [{}] already publishes port {}.",
-                    body.node, server.port
-                ),
-            ));
-        }
+        refuse_during_relocation(&server.node).await?;
+        refuse_during_relocation(&body.node).await?;
+        check_port_free(&body.node, &server).await?;
         let instance_ids = ddb::attached_instances(server.id).await?;
-        let busy = operations::instances::busy_kinds();
-        for id in &instance_ids {
-            if operations::instances::busy(*id, &busy).await {
-                return Err(ApiError::conflict(
-                    "instance.lifecycle_busy",
-                    format!(
-                        "Instance {id}, attached to database server {slug}, runs an Operation."
-                    ),
-                ));
-            }
-        }
+        check_attached_free(&server.slug, &instance_ids).await?;
         let previous = ddb::begin_server_transfer(server.id, Utc::now())
             .await?
             .ok_or_else(|| {
@@ -186,6 +168,47 @@ pub(super) async fn start(
         transfer(s, plan).await
     });
     Ok(accepted(op))
+}
+
+/// What a destination needs apart from its `database` role: it is online and has a private address, which it answers.
+/// A role relocation admits a target before it holds the role and checks the role ([`require_database_role`]) once the
+/// target prepared it.
+pub fn eligible_destination(state: &AppState, destination: &db::Node) -> ApiResult<Ipv4Addr> {
+    require_database_online(state, destination)?;
+    private_address(destination)
+}
+
+/// `409 database.server_port_in_use` when anything on `node` but `server` itself publishes the server's port.
+pub async fn check_port_free(node: &str, server: &ddb::Server) -> ApiResult<()> {
+    let Some(taken) = ddb::port_taken(node, server.port, server.id).await? else {
+        return Ok(());
+    };
+    let owner = match taken {
+        ddb::ServerTaken::ServerPort(other) => format!("Database server [{other}]"),
+        ddb::ServerTaken::Port(process) => format!("Process [{process}]"),
+        ddb::ServerTaken::Slug => "Another server".to_owned(),
+    };
+    Err(ApiError::conflict(
+        "database.server_port_in_use",
+        format!(
+            "{owner} on Node [{node}] already publishes port {}.",
+            server.port
+        ),
+    ))
+}
+
+/// `409 instance.lifecycle_busy` when an Instance attached to server `slug` runs an Operation.
+pub async fn check_attached_free(slug: &str, instance_ids: &[i64]) -> ApiResult<()> {
+    let busy = operations::instances::busy_kinds();
+    for id in instance_ids {
+        if operations::instances::busy(*id, &busy).await {
+            return Err(ApiError::conflict(
+                "instance.lifecycle_busy",
+                format!("Instance {id}, attached to database server {slug}, runs an Operation."),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The job of a running `database_server.transfer` after a Gateway restart; none for a malformed input. The Operation's
@@ -369,8 +392,11 @@ async fn switch(plan: &Plan, imported: &Value) -> Result<(), JobError> {
             status: &plan.previous,
         };
         ddb::move_server(plan.server_id, &placement, now).await?;
+        // Scoped like every other step, so a relocation that moves several servers in one Operation finds each
+        // server's own switch when it resumes.
         if let Some(op) = operations::current_operation() {
-            db::put_operation_step(op, STEP_SWITCH, &json!({"address": address}), now).await?;
+            let step = operations::scoped_step(STEP_SWITCH);
+            db::put_operation_step(op, &step, &json!({"address": address}), now).await?;
         }
         Ok(())
     })
@@ -390,9 +416,9 @@ fn attempt_step(step: &str, attempt: u32) -> String {
 
 /// The wait before attempt `attempt` (1 or later) of the work after the switch.
 fn retry_delay(attempt: u32) -> std::time::Duration {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fixtures"))]
     let base = std::time::Duration::from_millis(5);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-fixtures")))]
     let base = std::time::Duration::from_secs(2);
     base * 2u32.pow(attempt.saturating_sub(1).min(4))
 }

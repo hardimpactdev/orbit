@@ -137,7 +137,6 @@ No route was added to Orbit's document for either release.
 | Caller | Routes | In Orbit's document |
 | --- | --- | --- |
 | `crates/conn-orbit` (desktop and iPhone; `gateway.rs` allowlist) | `GET /conn/me`, `PUT /conn/me/profile`, `GET`/`POST /conn/profiles`, `GET`/`PATCH /conn/profiles/{id}/settings`, `GET /conn/environments/{id}/session`; below `/api/v1`: `GET /projects`, `/nodes`, `/instances`, `/tasks`, `/tasks/{id}`, `/task-insights`, `/realtime`, `/operations/{uuid}`; `POST /instances`, `/instances/{id}/wake`, `/realtime/auth` | all served (`node-list`, `instance-list`, `instance-create`, `task-list` and `task-show` are not in `operations.txt`; `conn-orbit` decodes them by hand) |
-| `crates/conn-orbit/src/panels.rs` | `GET /conn/panels` | not served; the allowlist refuses the call, and the client treats 404 as no panels |
 | `apps/server/crates/conn-server/src/orbit_link.rs` | `GET /api/v1/nodes`, `/api/v1/instances`, `/api/v1/conn/environments/{id}/session`, `/api/v1/operations/{id}` | all served (it called the two pairing routes until 2B-7) |
 | `apps/server/orbit/t3-orbit-register` | `POST /api/v1/conn/environments` | served |
 

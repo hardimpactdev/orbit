@@ -146,6 +146,7 @@ async fn publish_at(store: &FakeStore, hour: u32) -> Result<Published, BackupErr
         Snapshot {
             bytes: &bytes,
             created_at: at(hour),
+            serving: None,
         },
     )
     .await
@@ -465,6 +466,7 @@ async fn hub_backups_round_trip_through_the_private_s3_client() {
             Snapshot {
                 bytes: &bytes,
                 created_at: at(hour),
+                serving: None,
             },
         )
         .await
@@ -509,4 +511,114 @@ async fn release_pruner_ignores_hub_backups() {
     assert!(!is_hub_backup_key("macos/commander/hub-backups/x"));
     assert!(!is_hub_backup_key("static/hub-backups/1/x"));
     assert_release_pruner_ignores_hub_backups().await;
+}
+
+#[tokio::test]
+async fn restore_fetches_the_selected_generation_through_the_private_s3_client() {
+    use super::restore::{RestoreError, Selection, fetch};
+
+    let mock = MockS3::start().await;
+    let destination = mock.destination();
+    let s3 = S3Client::new(&mock.client, &destination, mock.credentials());
+    let serving = ServingIdentity {
+        node: "hub-1".into(),
+        address: "10.44.0.1".into(),
+    };
+    let mut generations = Vec::new();
+    for hour in [1, 2] {
+        let bytes = snapshot_bytes(&format!("restore-{hour}"));
+        let published = publish(
+            &s3,
+            &key(9),
+            Snapshot {
+                bytes: &bytes,
+                created_at: at(hour),
+                serving: Some(serving.clone()),
+            },
+        )
+        .await
+        .expect("publish through S3");
+        generations.push((published.latest.generation, bytes));
+    }
+
+    let latest = fetch(&s3, &key(9), &Selection::Latest)
+        .await
+        .expect("latest");
+    assert_eq!(latest.manifest.generation, generations[1].0);
+    assert_eq!(latest.database.as_slice(), generations[1].1);
+    assert_eq!(latest.manifest.serving.as_ref(), Some(&serving));
+    let previous = fetch(&s3, &key(9), &Selection::Previous)
+        .await
+        .expect("previous");
+    assert_eq!(previous.database.as_slice(), generations[0].1);
+    let by_id = fetch(
+        &s3,
+        &key(9),
+        &Selection::Generation(generations[0].0.clone()),
+    )
+    .await
+    .expect("by id");
+    assert!(by_id.pointer.is_none());
+    assert_eq!(by_id.database.as_slice(), generations[0].1);
+
+    let err = fetch(&s3, &key(8), &Selection::Latest)
+        .await
+        .expect_err("wrong key");
+    assert!(matches!(err, RestoreError::Decrypt { .. }), "{err}");
+    let missing = Selection::Generation(format!("20261218T230000Z-{}", "0".repeat(64)));
+    assert!(matches!(
+        fetch(&s3, &key(9), &missing).await,
+        Err(RestoreError::ObjectMissing(_))
+    ));
+}
+
+#[test]
+fn manifests_without_a_serving_host_still_parse() {
+    let manifest = Manifest {
+        version: POINTER_VERSION,
+        generation: "g".into(),
+        created_at: at(1),
+        db_key: "k".into(),
+        db_sha256: "d".into(),
+        snapshot_sha256: "s".into(),
+        snapshot_bytes: 1,
+        integrity_check: "ok".into(),
+        cipher: CIPHER.into(),
+        gateway_version: "1".into(),
+        serving: None,
+    };
+    let json = serde_json::to_value(&manifest).expect("json");
+    assert!(
+        json.get("serving").is_none(),
+        "older readers see the same fields"
+    );
+    assert_eq!(
+        serde_json::from_value::<Manifest>(json).expect("parse"),
+        manifest
+    );
+}
+
+#[test]
+fn restore_selection_accepts_only_latest_previous_or_a_generation_id() {
+    use super::restore::{Selection, is_generation_id, parse_pointer};
+
+    let id = format!("20261218T140000Z-{}", "a".repeat(64));
+    assert!(is_generation_id(&id));
+    assert_eq!(Selection::parse(&id), Ok(Selection::Generation(id.clone())));
+    for bad in [
+        "",
+        "Latest",
+        "20261218T140000Z",
+        "20261218T140000Z-ABC",
+        "../20261218T140000Z-aaaa",
+        &format!("20261218T140000Z-{}/x", "a".repeat(64)),
+        &format!("2026121XT140000Z-{}", "a".repeat(64)),
+    ] {
+        assert!(Selection::parse(bad).is_err(), "{bad}");
+    }
+    assert!(matches!(
+        parse_pointer(LATEST_KEY, br#"{"version":7}"#),
+        Err(super::restore::RestoreError::PointerVersion { version: 7, .. })
+    ));
+    assert!(parse_pointer(LATEST_KEY, b"not json").is_err());
 }

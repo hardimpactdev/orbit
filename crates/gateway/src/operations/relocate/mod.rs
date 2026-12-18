@@ -8,6 +8,7 @@
 //! preparation failed), the playbook's fence steps, then `source.removed`.
 
 mod app_dev;
+mod database;
 mod ingress;
 mod websocket;
 
@@ -36,6 +37,7 @@ static PLAYBOOKS: &[&dyn Playbook] = &[
     &websocket::Websocket,
     &ingress::Ingress,
     &app_dev::AppDev,
+    &database::Database,
     &Hub,
 ];
 
@@ -254,6 +256,11 @@ pub(crate) struct Movement {
     to: String,
     route_ids: Vec<i64>,
     instance_ids: Vec<i64>,
+    /// The database servers a `database` relocation moves, in order.
+    server_ids: Vec<i64>,
+    /// The server an earlier failed `database` relocation switched to the target without finishing its move: its
+    /// transfer plan and the address it switched to.
+    switched: Value,
 }
 
 impl Movement {
@@ -271,6 +278,8 @@ impl Movement {
             to: op.node.clone(),
             route_ids: ids(&op.input, "route_ids"),
             instance_ids: ids(&op.input, "instance_ids"),
+            server_ids: ids(&op.input, "server_ids"),
+            switched: op.input["switched"].clone(),
         })
     }
 

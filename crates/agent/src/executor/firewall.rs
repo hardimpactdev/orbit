@@ -768,7 +768,7 @@ pub(super) fn prepare_process_ports(roles: &roles::Settings) -> Result<(), Strin
 }
 
 /// Persists Gateway transport configuration and projects it with the current role marks and rules.
-pub(super) fn sync(roles: &roles::Settings, ports: Option<TransportPorts>) -> Result<(), String> {
+pub(crate) fn sync(roles: &roles::Settings, ports: Option<TransportPorts>) -> Result<(), String> {
     configure(roles, ports, || None)
 }
 

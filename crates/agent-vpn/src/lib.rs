@@ -6,6 +6,9 @@
 //!   its split DNS ([`peer`], [`peer_dns`]). A node without its private key gets a new key pair and reports the public
 //!   key.
 //!
+//! - A hub relocation, on any node: the staged WireGuard switch ([`handoff`]), and on the former hub its fence
+//!   ([`fence_hub`]) and retirement ([`retire_hub`]), which leave the private DNS as it is.
+//!
 //! The interface is the Linux kernel's own WireGuard, driven over netlink ([`netlink`]): no `wg`, `wg-quick` or
 //! `wireguard-tools`. A change applies in place, so neither a converge nor an agent restart drops the tunnel. The
 //! `orbit-vpn@<interface>` unit brings it back at boot (`orbit-agent wireguard-up`).
@@ -30,6 +33,7 @@ mod config;
 pub mod dns;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fixture;
+pub mod handoff;
 mod host;
 mod hub;
 pub mod kernel;
@@ -159,9 +163,29 @@ pub fn wireguard_down(host: &Host) -> Result<Value, String> {
     boot::down(host)
 }
 
-/// Stops the hub and its DNS and deletes their files. The key stays unless `purge`.
+/// Stops the hub and its DNS and deletes their files. The key stays unless `purge`. The `vpn` role leaves the node, so
+/// a relocation's fence goes too: a later `vpn` role may make a hub here again.
 pub fn remove_hub(host: &Host, dns: &dns::Dns, purge: bool) -> Result<Value, String> {
-    let stopped = locked(host, || Ok(hub::remove(host, purge)))?;
+    let stopped = locked(host, || {
+        let stopped = hub::remove(host, purge);
+        host::remove(&host.fence()).map_err(|error| format!("vpn.hub_remove_failed: {error}"))?;
+        Ok(stopped)
+    })?;
     let dns = dns.withdraw()?;
     Ok(json!({"hub_stopped": stopped, "dns_withdrawn": dns}))
+}
+
+/// Fences the former hub of a relocation: persists the fence, then stops its boot unit and deletes its interface,
+/// checked gone, so no peer reaches its listener and no rollback, boot or `vpn.converge` brings it back. A former hub
+/// that already switched to a peer keeps that tunnel. Takes no DNS: the private DNS zone (`vpn/dns.json`) and its
+/// server stay as they are.
+pub fn fence_hub(host: &Host) -> Result<Value, String> {
+    handoff::fence(host)
+}
+
+/// Retires the fenced former hub of a relocation: deletes its interface, file, forwarding and boot unit, and succeeds
+/// only once each is checked gone. Takes no DNS: the private DNS zone (`vpn/dns.json`) and its server stay as they
+/// are. The key and the fence stay.
+pub fn retire_hub(host: &Host) -> Result<Value, String> {
+    handoff::retire(host)
 }

@@ -25,6 +25,11 @@ ROOT = HERE.parent.parent
 spec = importlib.util.spec_from_file_location("callers", HERE / "callers.py")
 callers = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(callers)
+# 3L removed conn-orbit's test-only panels helper; the stale-exception test plants test_callers'
+# copy of it with its row, baseline entry, Commander decision and non-call classification.
+fixture_spec = importlib.util.spec_from_file_location("test_callers_fixture", HERE / "test_callers.py")
+fixture = importlib.util.module_from_spec(fixture_spec)
+fixture_spec.loader.exec_module(fixture)
 
 ORBIT_LINK = "conn/apps/server/crates/conn-server/src/orbit_link.rs"
 PANELS = "conn/crates/conn-orbit/src/panels.rs"
@@ -66,7 +71,6 @@ class Production(unittest.TestCase):
         self.assertEqual(gaps, sorted([
             ("iPhone PushRegistration", "PUT", "/api/v1/conn/me/push-device", "deferred", PUSH),
             ("iPhone PushRegistration", "DELETE", "/api/v1/conn/me/push-device/{}", "deferred", PUSH),
-            ("conn-orbit", "GET", "/api/v1/conn/panels", "test-only", "conn/crates/conn-orbit/src/panels.rs"),
         ]))
         # None of them is served, by method and literal path, and GET /instances/resolve is.
         for _, method, path, _, _ in gaps:
@@ -196,7 +200,22 @@ class NewUnsupportedCalls(unittest.TestCase):
                      "/api/v1/conn/me/push-device", status="deferred")
         self.assert_rejected("Desktop web toolbar", "PUT", "/api/v1/conn/me/push-device", TOOLBAR_PUSH)
 
+    def plant_panels_helper(self) -> None:
+        self.add(PANELS, fixture.PANELS_HELPER)
+        path = self.tmp / callers.DATA
+        data = json.loads(path.read_text())
+        data["rows"].append(fixture.PANELS_ROW)
+        data["unsupported"].append(fixture.PANELS_UNSUPPORTED)
+        data["commander"]["decisions"].append(fixture.PANELS_DECISION)
+        data["non_callers"].append(fixture.PANELS_NON_CALLER)
+        path.write_text(json.dumps(data))
+
+    def test_the_planted_panels_helper_passes(self):
+        self.plant_panels_helper()
+        self.assertEqual(problems(self.tmp), [])
+
     def test_a_removed_caller_and_its_row_leave_a_stale_exception(self):
+        self.plant_panels_helper()
         self.edit(PANELS, 'GatewayRequest::get("/panels");', "GatewayRequest::get(PANELS_PATH);")
         self.rows(lambda rows: rows.remove(next(
             r for r in rows if r["site"]["shape"] == "/api/v1/conn/panels")))

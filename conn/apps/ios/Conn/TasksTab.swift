@@ -28,9 +28,15 @@ final class TasksModel {
     @ObservationIgnored private var clock: Task<Void, Never>?
     @ObservationIgnored private var profileRefreshTask: Task<Void, Never>?
     @ObservationIgnored private let boundProfileLoader: (@Sendable () async throws -> FfiOrbitBoundProfile?)?
+    @ObservationIgnored private let detailLoader: (@Sendable (Int64) async throws -> FfiTaskDetail)?
 
-    init(boundProfileLoader: (@Sendable () async throws -> FfiOrbitBoundProfile?)? = nil) {
+    /// Tests pass loaders in place of Orbit; the app uses Orbit's read-only Gateway calls.
+    init(
+        boundProfileLoader: (@Sendable () async throws -> FfiOrbitBoundProfile?)? = nil,
+        detailLoader: (@Sendable (Int64) async throws -> FfiTaskDetail)? = nil
+    ) {
         self.boundProfileLoader = boundProfileLoader
+        self.detailLoader = detailLoader
     }
 
     private static let emptyList = FfiPhoneTasks(tasks: [], runningDurationsMs: [:])
@@ -144,7 +150,10 @@ final class TasksModel {
         state = .failed(phoneTasksErrorText(reason: reason))
     }
 
+    /// Reads one task. Opening or refreshing a task only reads it: a sleeping Instance stays
+    /// asleep and no Station session opens.
     func detail(for id: Int64) async throws -> FfiTaskDetail {
+        if let detailLoader { return try await detailLoader(id) }
         guard let orbit = orbitCore() else { throw URLError(.cannotConnectToHost) }
         return try await orbit.taskDetail(taskId: id)
     }
@@ -286,14 +295,17 @@ struct TaskLaneMenuItems: View {
 
 // MARK: - TaskRowView (1:1 port of TaskCard in TasksScreen.tsx)
 
-/// A task as a list row: project, number, subtasks, time, machine and the pull request under the title.
+/// A task as a list row: project, number, subtasks, time, machine and the pull request under the title,
+/// then Hub's own facts: lifecycle, attention, Instance power, setup, Station and the actions Hub allows.
 struct TaskRowView: View {
     let row: FfiPhoneTaskRow
     let project: String?
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        ProjectListRow(project: project, status: .badge(RowBadge(task: row.dot)), title: row.title, titleWeight: row.recede ? .regular : .medium) {
+        let facts = TaskAuthorityFacts(row: row)
+        ProjectListRow(project: project, status: .badge(RowBadge(task: row.dot)), title: row.title,
+                       titleWeight: row.recede ? .regular : .medium, note: TaskAuthorityText.rowNote(facts)) {
             EmptyView()
         } meta: {
             Text(row.pullRequest == nil ? row.detail : row.detail + " · ")
@@ -310,7 +322,7 @@ struct TaskRowView: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(row.accessibilityLabel)
+        .accessibilityLabel(TaskAuthorityText.rowAccessibilityLabel(row))
         .accessibilityIdentifier("tasks.row.\(row.id)")
     }
 
@@ -325,6 +337,173 @@ struct TaskRowView: View {
     @Environment(\.connTheme) private var theme
 }
 
+// MARK: - Hub task authority (display only)
+
+/// What Hub says about one task, read the same way from a list row and a task's detail.
+/// Display only: nothing here wakes an Instance, opens a Station session or runs an action,
+/// and nothing adds, drops or reorders the actions Hub allows.
+struct TaskAuthorityFacts: Equatable {
+    let status: FfiTaskStatus
+    let statusText: String
+    let needsAttention: Bool
+    let attention: FfiTaskAttention?
+    /// `nil` when Hub sent no state for the task.
+    let hub: FfiHubTaskState?
+
+    init(status: FfiTaskStatus, statusText: String, needsAttention: Bool,
+         attention: FfiTaskAttention?, hub: FfiHubTaskState?) {
+        self.status = status
+        self.statusText = statusText
+        self.needsAttention = needsAttention
+        self.attention = attention
+        self.hub = hub
+    }
+
+    init(row: FfiPhoneTaskRow) {
+        self.init(status: row.status, statusText: row.statusText, needsAttention: row.needsAttention,
+                  attention: row.attention, hub: row.hub)
+    }
+
+    init(summary: FfiTaskSummary) {
+        self.init(status: summary.status, statusText: summary.statusText, needsAttention: summary.needsAttention,
+                  attention: summary.attention, hub: summary.hub)
+    }
+}
+
+/// One labelled fact in the task detail.
+struct TaskAuthorityField: Equatable, Identifiable {
+    let id: String
+    let icon: String
+    let label: String
+    let value: String
+}
+
+/// Text for Hub's task state. Plain functions so tests can check every case.
+enum TaskAuthorityText {
+    /// Shown for any fact Hub did not send.
+    static let notReported = "Not reported by Hub"
+    /// The same, mid-sentence.
+    static let notReportedInline = "not reported by Hub"
+
+    /// The lifecycle exactly as Rust names it (`Waiting for review` is not `In review`).
+    static func lifecycle(_ facts: TaskAuthorityFacts) -> String {
+        facts.statusText
+    }
+
+    static func attentionKind(_ kind: FfiAttentionKind) -> String {
+        switch kind {
+        case .question: "Question"
+        case .failure: "Failure"
+        case .direction: "Direction"
+        case .observation: "Observation"
+        case .removalFailure: "Removal failure"
+        }
+    }
+
+    /// The attention and its reason as Hub sent them; `nil` when the task needs none.
+    static func attention(_ facts: TaskAuthorityFacts) -> String? {
+        guard let attention = facts.attention else {
+            return facts.needsAttention ? "Needs attention · reason \(notReportedInline)" : nil
+        }
+        let reason = attention.reason.map { "reason \($0)" } ?? "reason \(notReportedInline)"
+        let parts = [attentionKind(attention.kind), reason, attention.question, attention.message]
+        return parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    static func power(_ hub: FfiHubTaskState?) -> String {
+        guard let hub else { return notReported }
+        switch hub.power {
+        case .awake: return "Awake"
+        case .asleep: return "Asleep"
+        case .unknown: return "Unknown"
+        }
+    }
+
+    static func setup(_ hub: FfiHubTaskState?) -> String {
+        guard let hub else { return notReported }
+        switch hub.setup {
+        case .ready: return "Ready"
+        case .notReady: return "Not ready"
+        case .unknown: return "Unknown"
+        }
+    }
+
+    static func station(_ hub: FfiHubTaskState?) -> String {
+        guard let hub else { return notReported }
+        switch hub.station {
+        case .usable: return "Usable"
+        case .unavailable: return "Unavailable"
+        case .unknown: return "Unknown"
+        }
+    }
+
+    static func action(_ action: FfiTaskAction) -> String {
+        switch action {
+        case .moveToTodo: "Move to To do"
+        case .start: "Start"
+        case .complete: "Complete"
+        case .cancel: "Cancel"
+        case .requestChanges: "Request changes"
+        }
+    }
+
+    /// The actions Hub allows, in Hub's order. Shown, never performed, from the phone.
+    static func actions(_ hub: FfiHubTaskState?) -> String {
+        guard let hub else { return notReported }
+        if hub.availableActions.isEmpty { return "None" }
+        return hub.availableActions.map(action).joined(separator: ", ")
+    }
+
+    /// Hub's review approval, exactly as sent. `nil` when there is none to show; when Hub offers
+    /// `Request changes` without one, says so instead of hiding it.
+    static func reviewApproval(_ hub: FfiHubTaskState?) -> String? {
+        guard let hub else { return nil }
+        if let id = hub.reviewApprovalId { return id }
+        return hub.availableActions.contains(.requestChanges) ? notReported : nil
+    }
+
+    /// Every fact the task detail lists, in order.
+    static func fields(_ facts: TaskAuthorityFacts) -> [TaskAuthorityField] {
+        var fields = [TaskAuthorityField(id: "status", icon: "checklist", label: "Status", value: lifecycle(facts))]
+        if let attention = attention(facts) {
+            fields.append(TaskAuthorityField(id: "attention", icon: "error-circle", label: "Attention", value: attention))
+        }
+        fields.append(TaskAuthorityField(id: "power", icon: "bolt", label: "Instance power", value: power(facts.hub)))
+        fields.append(TaskAuthorityField(id: "setup", icon: "server", label: "Setup", value: setup(facts.hub)))
+        fields.append(TaskAuthorityField(id: "station", icon: "terminal", label: "Station", value: station(facts.hub)))
+        fields.append(TaskAuthorityField(id: "actions", icon: "checklist", label: "Actions Hub allows", value: actions(facts.hub)))
+        if let approval = reviewApproval(facts.hub) {
+            fields.append(TaskAuthorityField(id: "approval", icon: "needs-approval", label: "Review approval", value: approval))
+        }
+        return fields
+    }
+
+    /// The list row's second line: `Waiting for review · Attention: turn_failed · Asleep ·
+    /// Setup ready · Station unavailable · Allows Complete, Cancel`.
+    static func rowNote(_ facts: TaskAuthorityFacts) -> String {
+        var parts = [lifecycle(facts)]
+        if facts.attention != nil || facts.needsAttention {
+            parts.append("Attention: " + (facts.attention?.reason ?? notReportedInline))
+        }
+        guard let hub = facts.hub else {
+            parts.append("Hub state not reported")
+            return parts.joined(separator: " · ")
+        }
+        parts.append(power(hub))
+        parts.append("Setup " + setup(hub).lowercased())
+        parts.append("Station " + station(hub).lowercased())
+        parts.append(hub.availableActions.isEmpty ? "No actions" : "Allows " + actions(hub))
+        return parts.joined(separator: " · ")
+    }
+
+    /// The row's spoken label: Rust's label, then every Hub fact by name.
+    static func rowAccessibilityLabel(_ row: FfiPhoneTaskRow) -> String {
+        let facts = TaskAuthorityFacts(row: row)
+        let spoken = fields(facts).map { "\($0.label): \($0.value)" }
+        return ([row.accessibilityLabel] + spoken).joined(separator: "; ")
+    }
+}
+
 /// The lab's `ProjectListRow`, shared by Tasks and Pull requests: inset 8, padding 12/8/12/4, the
 /// project favicon (status dot on its corner) and title on line 1, 13/17 details under the title.
 struct ProjectListRow<Trailing: View, Meta: View>: View {
@@ -332,6 +511,8 @@ struct ProjectListRow<Trailing: View, Meta: View>: View {
     let status: ProjectListStatus
     let title: String
     var titleWeight: Font.Weight = .medium
+    /// An optional second line of details (Tasks: Hub's state), up to two lines.
+    var note: String? = nil
     @ViewBuilder let trailing: Trailing
     @ViewBuilder let meta: Meta
     @Environment(\.connTheme) private var theme
@@ -360,6 +541,14 @@ struct ProjectListRow<Trailing: View, Meta: View>: View {
                 .foregroundStyle(theme.mutedForeground)
                 .frame(height: 17)
                 .padding(.leading, 32)
+            if let note {
+                Text(note)
+                    .font(.system(size: 13))
+                    .foregroundStyle(theme.mutedForeground)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 32)
+            }
         }
         .padding(EdgeInsets(top: 12, leading: 4, bottom: 12, trailing: 8))
         .contentShape(RoundedRectangle(cornerRadius: 12))
@@ -524,6 +713,11 @@ struct TaskRecordView: View {
                     switch section {
                     case .overview:
                         RecordHeading(title: detail.summary.title) {
+                            // Hub's own state, shown as sent. The actions are listed, not offered.
+                            ForEach(TaskAuthorityText.fields(TaskAuthorityFacts(summary: detail.summary))) { field in
+                                RecordField(icon: field.icon, label: field.label, value: field.value)
+                                    .accessibilityIdentifier("task.authority." + field.id)
+                            }
                             if let workspace = detail.summary.workspace {
                                 RecordField(icon: "server", label: "Workspace",
                                             value: [workspace.name, workspace.nodeName].compactMap { $0 }.joined(separator: " · "))
@@ -572,11 +766,15 @@ struct TaskRecordView: View {
                                selection: section.label) { name in
             section = Section.allCases.first { $0.label == name } ?? .overview
         })
-        .task(id: attempt) {
-            failure = nil
-            do { detail = try await model.detail(for: id) }
-            catch { if !Task.isCancelled { failure = error.localizedDescription } }
-        }
+        .refreshable { await load() }
+        .task(id: attempt) { await load() }
+    }
+
+    /// Reads the task again. A read never wakes the Instance or opens a Station session.
+    private func load() async {
+        failure = nil
+        do { detail = try await model.detail(for: id) }
+        catch { if !Task.isCancelled { failure = error.localizedDescription } }
     }
 
     /// `SubtasksList`: indicator, title and line stats on one line, the status under the title;

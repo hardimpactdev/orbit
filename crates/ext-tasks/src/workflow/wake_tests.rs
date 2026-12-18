@@ -108,6 +108,8 @@ pub(super) struct Fake {
     pub(super) receipt_reads: Mutex<Vec<String>>,
     /// How the node refuses receipt reads, while set.
     pub(super) receipt_refusal: Mutex<Option<Refusal>>,
+    /// While set, the next receipt read answers only once it is notified, as a slow node does.
+    receipt_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 /// A task lock the Fake counts while it is held; it does not exclude anyone.
@@ -540,13 +542,18 @@ impl Host for Fake {
             }
             let handoff = call.handoff.to_string();
             self.receipt_reads.lock().unwrap().push(handoff.clone());
-            Ok(self
+            let file = self
                 .receipts
                 .lock()
                 .unwrap()
                 .get(&handoff)
                 .cloned()
-                .unwrap_or(ReceiptFile::Missing))
+                .unwrap_or(ReceiptFile::Missing);
+            let gate = self.receipt_gate.lock().unwrap().take();
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
+            Ok(file)
         })
     }
 
@@ -4049,4 +4056,296 @@ async fn a_refused_task_wake_on_a_publish_failed_task_records_no_wake_request(_a
 
     assert!(!tasks_store::wake_requested(group.id).await.unwrap());
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+/// An implementer turn that ended (`TurnFinished`) without Orbit seeing its `WorkSettled`, Conn reporting `live` now
+/// and `receipts` written in the checkout. Answers the task, its host and the turn's handoff ID.
+async fn missed_settle(
+    live: orbit_proto::conn::ThreadActivity,
+    receipt: Option<ReceiptFile>,
+) -> (i64, Arc<Fake>, String) {
+    let group = task_with_instance().await;
+    let workflow = queue(
+        &group,
+        &group,
+        TaskOrchestration::default(),
+        Role::Implementer,
+        None,
+        "Go.",
+    )
+    .await
+    .unwrap();
+    store::save(group.id, &workflow).await.unwrap();
+    let fake = fake("awake").await;
+    start(&fake.host(), group.id, None).await.unwrap();
+    let handoff = handoff_in(&fake.prompts.lock().unwrap()[0]);
+    let thread = thread_of(group.id).await;
+    mark_turn_ended(group.id, Utc::now()).await;
+    if let Some(file) = receipt {
+        fake.receipts.lock().unwrap().insert(handoff.clone(), file);
+    }
+    turn_status(&fake, sample_usage(&thread, 1, 0, 900), Some(live));
+    (group.id, fake, handoff)
+}
+
+fn valid_delivery() -> ReceiptFile {
+    ReceiptFile::Present(
+        json!({"candidate_commit": HEAD, "check_results": [], "verification_summary": "Checked."})
+            .to_string(),
+    )
+}
+
+/// The turn's receipt was decided: its delivery was checked, and nothing was flagged or nudged.
+async fn assert_delivered(task: i64, fake: &Fake) {
+    // Let the check the delivery started end, so the step no longer races it.
+    loop {
+        let running: Vec<Uuid> = fake
+            .operations
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|run| run.job.is_some())
+            .map(|run| run.facts.id)
+            .collect();
+        if running.is_empty() {
+            break;
+        }
+        for id in running {
+            fake.settle(id).await;
+        }
+    }
+    let checked: Vec<_> = fake
+        .check_calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call.candidate.clone())
+        .collect();
+    assert_eq!(checked, [commit(HEAD)]);
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+    let prompts = fake.prompts.lock().unwrap().clone();
+    assert!(
+        prompts
+            .iter()
+            .all(|prompt| !prompt.contains("without a valid")),
+        "{prompts:?}"
+    );
+}
+
+/// The turn still waits, untouched: accepted, not settled, no flag, no nudge.
+async fn assert_still_waiting(task: i64, fake: &Fake) {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    let Step::Agent(active) = &workflow.step else {
+        panic!("expected the agent turn, got {:?}", workflow.step)
+    };
+    assert!(
+        matches!(
+            &active.turn,
+            Turn::Accepted {
+                terminal: false,
+                ..
+            }
+        ),
+        "{:?}",
+        active.turn
+    );
+    assert_eq!(active.settled, Vec::<String>::new());
+    assert_eq!(attention(&tasks::find(task).await.unwrap()), None);
+    assert_eq!(fake.prompts.lock().unwrap().len(), 1, "no nudge");
+}
+
+/// #397: Conn reports the work settled but its `WorkSettled` never reached Orbit. The watchdog decides the valid
+/// receipt as the settle would have, instead of flagging `turn_failed` later.
+#[laravel::test(app = app)]
+async fn the_watchdog_decides_a_settle_it_missed_on_the_turns_valid_receipt(_app: Application) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, _) = missed_settle(
+        activity(1, 30, stamp, None, Some(true)),
+        Some(valid_delivery()),
+    )
+    .await;
+    assert!(
+        reconcile_active_turn(&fake.host(), task, Utc::now())
+            .await
+            .unwrap()
+    );
+    assert_delivered(task, &fake).await;
+}
+
+/// #393: the agent ended its turn and wrote a valid receipt, but a leftover awaited background task keeps Conn's settle
+/// open. The receipt decides the turn; it does not wedge on the forgotten wait.
+#[laravel::test(app = app)]
+async fn the_watchdog_decides_a_valid_receipt_held_by_a_leftover_background_wait(
+    _app: Application,
+) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, _) = missed_settle(
+        activity(1, 30, stamp, None, Some(false)),
+        Some(valid_delivery()),
+    )
+    .await;
+    assert!(
+        reconcile_active_turn(&fake.host(), task, Utc::now())
+            .await
+            .unwrap()
+    );
+    assert_delivered(task, &fake).await;
+}
+
+/// Real background work without a receipt of this turn keeps the turn waiting: a valid receipt under another handoff
+/// ID (an earlier turn's) is never read, nothing is nudged, and the settle bound does not fire while Conn holds work.
+#[laravel::test(app = app)]
+async fn the_watchdog_keeps_waiting_on_background_work_without_this_turns_receipt(
+    _app: Application,
+) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, handoff) =
+        missed_settle(activity(1, 30, stamp, None, Some(false)), None).await;
+    let earlier = Uuid::now_v7().to_string();
+    fake.receipts
+        .lock()
+        .unwrap()
+        .insert(earlier.clone(), valid_delivery());
+    let now = Utc::now();
+    for minutes in [0, 16] {
+        assert!(
+            !reconcile_active_turn(&fake.host(), task, now + TimeDelta::minutes(minutes))
+                .await
+                .unwrap()
+        );
+    }
+    assert_still_waiting(task, &fake).await;
+    let reads = fake.receipt_reads.lock().unwrap().clone();
+    assert!(reads.iter().all(|read| *read == handoff), "{reads:?}");
+    assert!(!reads.contains(&earlier));
+}
+
+/// A live run is never cut off: its receipt is not even read.
+#[laravel::test(app = app)]
+async fn the_watchdog_leaves_a_live_run_and_its_receipt_alone(_app: Application) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, _) = missed_settle(
+        activity(2, 30, stamp, Some("run:2"), Some(true)),
+        Some(valid_delivery()),
+    )
+    .await;
+    assert!(
+        !reconcile_active_turn(&fake.host(), task, Utc::now())
+            .await
+            .unwrap()
+    );
+    assert_still_waiting(task, &fake).await;
+    assert_eq!(*fake.receipt_reads.lock().unwrap(), Vec::<String>::new());
+}
+
+/// Runs the watchdog while its receipt read waits, applies `meanwhile` once the read was made, then lets it answer.
+async fn reconcile_during_receipt_read(
+    task: i64,
+    fake: &Arc<Fake>,
+    meanwhile: impl AsyncFnOnce(),
+) -> bool {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *fake.receipt_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    let host = fake.host();
+    let watchdog =
+        laravel::task::spawn(async move { reconcile_active_turn(&host, task, Utc::now()).await });
+    while fake.receipt_reads.lock().unwrap().is_empty() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    meanwhile().await;
+    gate.notify_one();
+    watchdog.await.unwrap().unwrap()
+}
+
+/// The turn the watchdog read moves on to a newer ended run on the same thread while its receipt read is in flight:
+/// the missed settle decides nothing, and the newer turn stays as it is.
+#[laravel::test(app = app)]
+async fn the_watchdog_drops_a_missed_settle_when_the_turn_moved_on_during_its_read(
+    _app: Application,
+) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, _) = missed_settle(
+        activity(1, 30, stamp, None, Some(false)),
+        Some(valid_delivery()),
+    )
+    .await;
+    let decided = reconcile_during_receipt_read(task, &fake, async || {
+        let mut workflow = store::workflow(task).await.unwrap().unwrap();
+        if let Step::Agent(active) = &mut workflow.step
+            && let Turn::Accepted { run_id, .. } = &mut active.turn
+        {
+            *run_id = "run-2".into();
+        }
+        store::save(task, &workflow).await.unwrap();
+    })
+    .await;
+    assert!(!decided);
+    assert_still_waiting(task, &fake).await;
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    assert!(
+        matches!(&workflow.step, Step::Agent(ActiveAgent { turn: Turn::Accepted { run_id, .. }, .. }) if run_id == "run-2")
+    );
+    assert!(fake.check_calls.lock().unwrap().is_empty());
+}
+
+/// Unsettled work decides on the receipt the watchdog already found valid: a node that cannot answer again, or a file
+/// that changed since, neither nudges nor flags the turn.
+#[laravel::test(app = app)]
+async fn the_watchdog_delivers_the_receipt_it_validated_without_reading_it_again(
+    _app: Application,
+) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, handoff) = missed_settle(
+        activity(1, 30, stamp, None, Some(false)),
+        Some(valid_delivery()),
+    )
+    .await;
+    let decided = reconcile_during_receipt_read(task, &fake, async || {
+        fake.receipts
+            .lock()
+            .unwrap()
+            .insert(handoff.clone(), ReceiptFile::Present("{broken".into()));
+        *fake.receipt_refusal.lock().unwrap() = Some(Refusal::new(
+            502,
+            "conn.receipt_failed",
+            "node tasks-dev did not answer within 10s",
+        ));
+    })
+    .await;
+    assert!(decided);
+    *fake.receipt_refusal.lock().unwrap() = None;
+    assert_delivered(task, &fake).await;
+    assert_eq!(*fake.receipt_reads.lock().unwrap(), [handoff]);
+}
+
+/// A live settle already left the agent a pending turn while the watchdog read the receipt: the stale missed settle is
+/// not buffered for that turn.
+#[laravel::test(app = app)]
+async fn the_watchdog_buffers_no_stale_settle_for_a_turn_left_pending(_app: Application) {
+    let stamp = "2026-12-18T08:00:00.000Z";
+    let (task, fake, _) = missed_settle(
+        activity(1, 30, stamp, None, Some(false)),
+        Some(valid_delivery()),
+    )
+    .await;
+    let decided = reconcile_during_receipt_read(task, &fake, async || {
+        let mut workflow = store::workflow(task).await.unwrap().unwrap();
+        if let Step::Agent(active) = &mut workflow.step {
+            active.turn = Turn::Pending {
+                request_id: Uuid::now_v7(),
+                prompt: Some("Write the receipt.".into()),
+                event_id: None,
+                buffered: Vec::new(),
+            };
+        }
+        store::save(task, &workflow).await.unwrap();
+    })
+    .await;
+    assert!(!decided);
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    assert!(
+        matches!(&workflow.step, Step::Agent(ActiveAgent { turn: Turn::Pending { buffered, .. }, .. }) if buffered.is_empty()),
+        "{:?}",
+        workflow.step
+    );
 }

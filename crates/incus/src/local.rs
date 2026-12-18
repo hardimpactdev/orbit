@@ -19,7 +19,7 @@ use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
 use tungstenite::{Message, WebSocket};
 
-use crate::api::{Answer, NodeSystem, API_FAILED, TIMEOUT};
+use crate::api::{Answer, NodeSystem, WaitError, API_FAILED, TIMEOUT};
 use crate::exec::{encoded, names, Executed};
 use crate::{Failure, DEFAULT_SOCKET};
 
@@ -819,8 +819,8 @@ impl Local {
         })
     }
 
-    /// Waits on a locally opened migration. The failure keeps Incus's own detail for the node's log; a receipt carries
-    /// only its code.
+    /// Waits on a locally opened migration. Only fixed categories can reach logs and receipts.
+    /// Incus error text can include WebSocket URLs and secrets.
     ///
     /// # Errors
     /// Returns an error on an invalid operation reference, failed migration or timeout, and
@@ -835,8 +835,34 @@ impl Local {
                 "invalid migration operation",
             ));
         }
-        self.server.until(deadline).wait(operation)
+        self.server
+            .until(deadline)
+            .wait_result(operation)
+            .map(drop)
+            .map_err(migration_failure)
     }
+}
+
+fn migration_failure(error: WaitError) -> Failure {
+    let (code, category) = match error {
+        WaitError::Transport(e) if e.code == TIMEOUT => (TIMEOUT, "timeout"),
+        WaitError::Transport(_) => (API_FAILED, "transport"),
+        WaitError::Response(e) if e.code == crate::OPERATION_GONE => {
+            (e.code, "operation not found")
+        }
+        WaitError::Response(_) => (API_FAILED, "invalid response"),
+        WaitError::Operation(meta) => {
+            let detail = meta["err"].as_str().unwrap_or_default();
+            let category = match meta["status_code"].as_u64() {
+                Some(401) => "cancelled",
+                Some(400) if detail.contains("GUID mismatch") => "GUID mismatch",
+                Some(400) => "operation failed",
+                _ => "invalid response",
+            };
+            (API_FAILED, category)
+        }
+    };
+    Failure::new(code, format!("snapshot migration failed ({category})"))
 }
 
 type Migration = (String, std::collections::BTreeMap<String, String>);
