@@ -78,6 +78,7 @@ mod store;
 mod streaming;
 mod streams;
 mod t3_import;
+pub mod task_history;
 pub mod thread_actor;
 mod thread_find;
 mod thread_push;
@@ -644,6 +645,33 @@ pub trait Engine: Send + Sync {
     fn thread_line_diff(&self, _thread_id: &str) -> BoxFuture<'_, Result<Option<Value>, String>> {
         Box::pin(std::future::ready(Err(
             "this engine keeps no checkpoints".to_owned()
+        )))
+    }
+
+    /// Orbit's task history export: one page of a thread's own visible conversation, redacted
+    /// to its allowlist ([`task_history`]). `limit` is at most
+    /// [`task_history::TASK_HISTORY_MAX_LIMIT`].
+    fn task_history_export(
+        &self,
+        _thread_id: &str,
+        _cursor: Option<String>,
+        _limit: usize,
+    ) -> BoxFuture<'_, Result<task_history::TaskHistoryPage, String>> {
+        Box::pin(std::future::ready(Err(
+            "this engine keeps no task history".to_owned()
+        )))
+    }
+
+    /// One page of the live threads delegated from `(environment_id, thread_id)`.
+    fn task_history_children(
+        &self,
+        _thread_id: &str,
+        _environment_id: &str,
+        _cursor: Option<String>,
+        _limit: usize,
+    ) -> BoxFuture<'_, Result<task_history::TaskHistoryPage, String>> {
+        Box::pin(std::future::ready(Err(
+            "this engine keeps no task history".to_owned()
         )))
     }
 

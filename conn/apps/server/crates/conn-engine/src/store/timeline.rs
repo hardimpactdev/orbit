@@ -111,6 +111,17 @@ impl StoreRead<'_> {
     fn timeline(&self, thread: &Value) -> StoreResult<Timeline> {
         let id = thread["id"].as_str().unwrap_or_default();
         let mut segments = self.inherited_segments(thread)?;
+        segments.push(Segment::Items {
+            source: id.to_owned(),
+            visibility: "local",
+            rule: self.local_visibility(id)?,
+            inherited: None,
+        });
+        Ok(Timeline(segments))
+    }
+
+    /// The visibility rule of a thread's own rows (its `local` segment).
+    pub(super) fn local_visibility(&self, id: &str) -> StoreResult<crate::visibility::Visibility> {
         let hidden = |kind: &str| {
             self.query_json(
             "SELECT descriptor FROM history_rows INDEXED BY history_hidden
@@ -119,13 +130,7 @@ impl StoreRead<'_> {
         };
         let runs = hidden("runs")?;
         let attempts = hidden("attempts")?;
-        segments.push(Segment::Items {
-            source: id.to_owned(),
-            visibility: "local",
-            rule: self.visibility(id, &runs, &attempts)?,
-            inherited: None,
-        });
-        Ok(Timeline(segments))
+        self.visibility(id, &runs, &attempts)
     }
 
     /// Index rows with their stored items in place (T3's `materializeHistoryRows`).

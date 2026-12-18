@@ -19324,3 +19324,346 @@ async fn warm_pool_closes_superseded_and_disconnected_inflight_prewarms() {
         "disconnected pre-warm session must be closed immediately"
     );
 }
+
+/// Every export page of `thread`, followed by its cursors with `limit`: the entries, the
+/// omitted count and the page bodies as text.
+async fn task_history_pages(
+    engine: &SqliteEngine,
+    thread: &str,
+    limit: usize,
+) -> (Vec<Value>, u64, Vec<String>) {
+    let (mut items, mut omitted, mut bodies) = (vec![], 0, vec![]);
+    let mut cursor = None;
+    for _ in 0..1_000 {
+        let page = engine
+            .task_history_export(thread, cursor.clone(), limit)
+            .await
+            .unwrap();
+        let crate::task_history::TaskHistoryPage::Page(page) = page else {
+            panic!("{page:?}");
+        };
+        assert_eq!(page["version"], 1);
+        assert_eq!(page["threadId"], thread);
+        assert!(page["items"].as_array().unwrap().len() <= limit, "{page}");
+        items.extend(page["items"].as_array().unwrap().iter().cloned());
+        omitted += page["omittedItems"].as_u64().unwrap();
+        bodies.push(page.to_string());
+        if page["hasMore"] == false {
+            assert_eq!(page["nextCursor"], Value::Null);
+            return (items, omitted, bodies);
+        }
+        let next = page["nextCursor"].as_str().unwrap().to_owned();
+        assert_ne!(Some(&next), cursor.as_ref(), "the cursor must move");
+        cursor = Some(next);
+    }
+    panic!("paging never ended");
+}
+
+/// Orbit's task history export: the thread's own visible rows, only the allowlisted message
+/// kinds and fields, paged by cursor; a huge omitted payload stalls nothing; a fork exports
+/// none of its source's history.
+#[tokio::test(flavor = "current_thread")]
+async fn task_history_export_is_local_redacted_and_paged() {
+    let db = TempDb::new("task-history");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("t1", "c1")).await;
+    let mut thread = engine
+        .subscribe_thread(from_json(json!({"threadId": "t1"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut thread).await;
+    for (command, text) in [("c2", "first"), ("c3", "second")] {
+        dispatch(&engine, message("t1", command, text)).await;
+        until_run_ends(&mut thread).await;
+    }
+    // Rows a provider could have written: tool output far past a page's budget, a secret
+    // request, a user message whose context and attachment names are secret.
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    let huge = "SECRET-OUTPUT ".repeat(300_000);
+    let rows = [
+        json!({"id": "zz-1", "threadId": "t1", "runId": null, "type": "command_execution",
+            "status": "completed", "command": "cat SECRET-FILE", "output": huge}),
+        json!({"id": "zz-2", "threadId": "t1", "runId": null, "type": "secret_request",
+            "status": "waiting", "prompt": "SECRET-PROMPT"}),
+        json!({"id": "zz-3", "threadId": "t1", "runId": null, "type": "user_message",
+            "status": "completed", "createdBy": "agent", "inputIntent": "steer",
+            "text": "visible", "attachments": [{"name": "SECRET-NAME"}],
+            "context": {"note": "SECRET-CONTEXT"}, "nativeItemRef": {"id": "SECRET-REF"}}),
+        json!({"id": "zz-4", "threadId": "t1", "runId": null, "type": "reasoning",
+            "status": "completed", "text": "SECRET-THOUGHT"}),
+    ];
+    for (at, row) in rows.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO entities (thread_id, kind, id, first_seq, seq, ordinal, body)
+             VALUES ('t1', 'turnItems', ?1, 999999, 999999, ?2, ?3)",
+            rusqlite::params![
+                row["id"].as_str().unwrap(),
+                999_999_000 + at as i64,
+                row.to_string()
+            ],
+        )
+        .unwrap();
+    }
+
+    let exported = |row: &Value| {
+        matches!(
+            row["item"]["type"].as_str(),
+            Some("user_message" | "assistant_message" | "proposed_plan")
+        )
+    };
+    let visible = projection(&engine, "t1").await["visibleTurnItems"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let want: Vec<Value> = visible
+        .iter()
+        .filter(|row| exported(row))
+        .map(|row| row["item"]["id"].clone())
+        .collect();
+    let want_omitted = visible.iter().filter(|row| !exported(row)).count() as u64;
+    assert!(want.len() >= 5, "{want:?}");
+    for limit in [1, 2, 100] {
+        let (items, omitted, bodies) = task_history_pages(&engine, "t1", limit).await;
+        let ids: Vec<Value> = items.iter().map(|e| e["itemId"].clone()).collect();
+        assert_eq!(ids, want, "limit {limit}");
+        assert_eq!(omitted, want_omitted, "limit {limit}");
+        for body in &bodies {
+            assert!(!body.contains("SECRET"), "{}", &body[..body.len().min(400)]);
+            assert!(body.len() < 2 * crate::task_history::MAX_PAGE_BYTES);
+        }
+    }
+    let (items, _, _) = task_history_pages(&engine, "t1", 100).await;
+    let first = &items[0];
+    assert_eq!(first["type"], "user_message");
+    assert_eq!(first["role"], "user");
+    assert_eq!(first["text"], "first");
+    let steer = items.iter().find(|e| e["itemId"] == "zz-3").unwrap();
+    assert_eq!(
+        steer,
+        &json!({"itemId": "zz-3", "runId": null, "type": "user_message", "role": "user",
+            "status": "completed", "text": "visible", "createdBy": "agent",
+            "inputIntent": "steer", "attachmentCount": 1})
+    );
+    assert!(items.iter().any(|e| e["role"] == "assistant"));
+
+    // Errors: an unknown thread, a malformed cursor, a cursor of another thread or route.
+    assert_eq!(
+        engine.task_history_export("nope", None, 10).await.unwrap(),
+        crate::task_history::TaskHistoryPage::NotFound
+    );
+    assert_eq!(
+        engine
+            .task_history_export("t1", Some("not-a-cursor".into()), 10)
+            .await
+            .unwrap(),
+        crate::task_history::TaskHistoryPage::InvalidCursor
+    );
+
+    // A fork inherits t1's history in its view, but exports none of it, nor its marker.
+    dispatch(
+        &engine,
+        json!({
+            "type": "thread.fork", "commandId": "f1", "sourceThreadId": "t1",
+            "targetThreadId": "t2", "sourcePoint": {"type": "run", "runId": "run:t1:1"},
+            "createdBy": "user", "creationSource": "web",
+        }),
+    )
+    .await;
+    assert!(
+        !projection(&engine, "t2").await["visibleTurnItems"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let (items, omitted, _) = task_history_pages(&engine, "t2", 10).await;
+    assert_eq!((items, omitted), (vec![], 0));
+    let t1_page = engine.task_history_export("t1", None, 1).await.unwrap();
+    let crate::task_history::TaskHistoryPage::Page(t1_page) = t1_page else {
+        panic!();
+    };
+    let t1_cursor = t1_page["nextCursor"].as_str().unwrap().to_owned();
+    assert_eq!(
+        engine
+            .task_history_export("t2", Some(t1_cursor.clone()), 10)
+            .await
+            .unwrap(),
+        crate::task_history::TaskHistoryPage::InvalidCursor
+    );
+    assert_eq!(
+        engine
+            .task_history_children("t1", "env", Some(t1_cursor), 10)
+            .await
+            .unwrap(),
+        crate::task_history::TaskHistoryPage::InvalidCursor
+    );
+    // After a turn of its own, the fork exports only that turn's rows.
+    dispatch(&engine, message("t2", "c4", "own turn")).await;
+    let mut fork_stream = engine
+        .subscribe_thread(from_json(json!({"threadId": "t2"})).unwrap())
+        .await
+        .unwrap();
+    next(&mut fork_stream).await;
+    until_run_ends(&mut fork_stream).await;
+    let local: Vec<Value> = projection(&engine, "t2").await["visibleTurnItems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["visibility"] == "local" && exported(row))
+        .map(|row| row["item"]["id"].clone())
+        .collect();
+    let (items, _, _) = task_history_pages(&engine, "t2", 1).await;
+    let ids: Vec<Value> = items.iter().map(|e| e["itemId"].clone()).collect();
+    assert!(!ids.is_empty());
+    assert_eq!(ids, local);
+    assert_eq!(items[0]["text"], "own turn");
+
+    // A deleted thread is not found.
+    dispatch(
+        &engine,
+        json!({"type": "thread.delete", "commandId": "d1", "threadId": "t2"}),
+    )
+    .await;
+    assert_eq!(
+        engine.task_history_export("t2", None, 10).await.unwrap(),
+        crate::task_history::TaskHistoryPage::NotFound
+    );
+}
+
+/// `/children`: the live threads whose `delegatedFrom` names this thread in this environment,
+/// by id, paged by cursor.
+#[tokio::test(flavor = "current_thread")]
+async fn task_history_children_are_found_by_environment_and_thread() {
+    let db = TempDb::new("task-history-children");
+    let (engine, _) = open(&db);
+    dispatch(&engine, create("parent", "c1")).await;
+    let launch = |id: &str, environment: &str, parent: &str| {
+        let mut input = launch_input(id, id, "hi");
+        input.as_object_mut().unwrap().remove("initialMessage");
+        input["delegatedFrom"] =
+            json!({"environmentId": environment, "threadId": parent, "title": "SECRET-TITLE"});
+        input
+    };
+    for (id, environment, parent) in [
+        ("child-b", "env", "parent"),
+        ("child-a", "env", "parent"),
+        ("child-c", "env", "parent"),
+        ("child-gone", "env", "parent"),
+        ("elsewhere", "other-env", "parent"),
+        ("unrelated", "env", "someone-else"),
+    ] {
+        engine
+            .launch_thread(launch(id, environment, parent))
+            .await
+            .unwrap();
+    }
+    dispatch(&engine, create("plain", "c2")).await;
+    dispatch(
+        &engine,
+        json!({"type": "thread.delete", "commandId": "d1", "threadId": "child-gone"}),
+    )
+    .await;
+    let read = |cursor: Option<String>, limit: usize| {
+        let engine = &engine;
+        async move {
+            match engine
+                .task_history_children("parent", "env", cursor, limit)
+                .await
+                .unwrap()
+            {
+                crate::task_history::TaskHistoryPage::Page(page) => page,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    let page = read(None, 2).await;
+    assert!(!page.to_string().contains("SECRET"), "{page}");
+    let ids = |page: &Value| -> Vec<String> {
+        page["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["threadId"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    assert_eq!(ids(&page), ["child-a", "child-b"]);
+    assert_eq!(page["hasMore"], true);
+    assert_eq!(
+        page["children"][0]["delegatedFrom"],
+        json!({"environmentId": "env", "threadId": "parent"})
+    );
+    assert_eq!(page["children"][0]["archived"], false);
+    let rest = read(page["nextCursor"].as_str().map(str::to_owned), 2).await;
+    assert_eq!(ids(&rest), ["child-c"]);
+    assert_eq!(
+        (&rest["hasMore"], &rest["nextCursor"]),
+        (&json!(false), &Value::Null)
+    );
+    // A child's export names its parent.
+    let child = engine
+        .task_history_export("child-a", None, 10)
+        .await
+        .unwrap();
+    let crate::task_history::TaskHistoryPage::Page(child) = child else {
+        panic!();
+    };
+    assert_eq!(
+        child["delegatedFrom"],
+        json!({"environmentId": "env", "threadId": "parent"})
+    );
+    // Another environment's id finds the one child it delegated; a thread without children
+    // has none; an unknown thread is not found.
+    let other = engine
+        .task_history_children("parent", "other-env", None, 10)
+        .await
+        .unwrap();
+    let crate::task_history::TaskHistoryPage::Page(other) = other else {
+        panic!();
+    };
+    assert_eq!(ids(&other), ["elsewhere"]);
+    let none = engine
+        .task_history_children("plain", "env", None, 10)
+        .await
+        .unwrap();
+    let crate::task_history::TaskHistoryPage::Page(none) = none else {
+        panic!();
+    };
+    assert_eq!(none["children"], json!([]));
+    assert_eq!(
+        engine
+            .task_history_children("nope", "env", None, 10)
+            .await
+            .unwrap(),
+        crate::task_history::TaskHistoryPage::NotFound
+    );
+}
+
+/// The task history reads seek by index: no scan of every thread, no sort of the timeline.
+#[test]
+fn task_history_queries_use_their_indexes() {
+    let db = TempDb::new("task-history-plans");
+    drop(open(&db));
+    let conn = rusqlite::Connection::open(db.path()).unwrap();
+    let plan = |sql: &str| {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args = vec!["t1"; stmt.parameter_count()];
+        stmt.query_map(rusqlite::params_from_iter(args), |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join("; ")
+    };
+    let export = plan(crate::store::TASK_EXPORT_SQL);
+    assert!(
+        export.contains("USING INDEX turn_items_in_order"),
+        "{export}"
+    );
+    assert!(!export.contains("TEMP B-TREE"), "{export}");
+    let children = plan(crate::store::TASK_CHILDREN_SQL);
+    assert!(
+        children.contains("USING INDEX threads_by_delegated_parent"),
+        "{children}"
+    );
+    assert!(!children.contains("TEMP B-TREE"), "{children}");
+}

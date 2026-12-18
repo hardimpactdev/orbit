@@ -123,6 +123,14 @@ lines a thread changed from its checkpoints; `GET /api/orbit/work` lists unpushe
 uncommitted changes and stashes per checkout. All need `orchestration:read`. Contract:
 [`orbit-sidecar.md`](orbit-sidecar.md). Not yet proven against a running orbit-agent.
 
+**Task history export (2026-12-18, plan 224, 4C-2):** `GET /api/orbit/threads/{id}/export`
+pages one redacted copy of a thread's own conversation: user and assistant messages and
+proposed plans, built from an output allowlist; every other item is omitted and counted. No
+fork inheritance; the page budget counts projected bytes, so a large omitted tool payload
+cannot stall paging. `.../children` lists threads whose `delegatedFrom` is this environment
+and thread. Both answer only the observer session (`orbit-agent-conn-observe`). Proven by
+engine and route tests; not yet read by orbit-agent (`task.history`, 4C-4).
+
 **Simultaneous requests in sidecar events (2026-12-17):** each open question, approval and
 waiting secret has its own `waiting_for_input` and one `input_resolved`, also when another
 request is shown over it. Shell rows carry every open request's ID, kind and time in a
