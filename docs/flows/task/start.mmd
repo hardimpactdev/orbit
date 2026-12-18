@@ -242,7 +242,8 @@ sequenceDiagram
             %%> - a task cancelled meanwhile has no reservation any more, and a start that went through or failed for good has no request; both are skipped
             G->>I: Clone again<br/>new tasks.provision · same reserved name · stored policy
             %%> What it does:
-            %%> - a refusal of `instance.default_seed_in_flight` or `instance.task_capacity_reached` records the wait again; any other refusal or failure clears the request, flags `needs_attention` with reason `start_failed` and is not retried
+            %%> - a refusal of `instance.default_seed_in_flight` or `instance.task_capacity_reached` records the wait again; any other refusal or failure clears the request and flags `needs_attention` with reason `start_failed`
+            %%> - automatic retry: a failure a wait may fix (the macOS runner node is offline, or a `5xx` refusal) keeps `start_failed` and records a `start` row in `task_retries` naming the runner node, retried up to 5 times at 1, 3, 10, 15 and 15 minutes; the node's agent coming back runs it at once; a `4xx` configuration or validation refusal records none and waits for `task:start`, which clears every retry of the task
             %%> - the resumed `tasks.provision` records the same result as a requested start: `waiting` when it parks again, `task_id` and `instance_id` once the copy is ready
             %%> - when the copy is ready but the implementer's first turn cannot be handed off, the task keeps its Instance and needs attention with reason `turn_failed`, not `start_failed`; a model or effort refusal from the Conn Server shows its code and text there as in a requested start
           end

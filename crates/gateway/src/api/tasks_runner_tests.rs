@@ -10,7 +10,7 @@ use orbit_proto::action;
 use serde_json::{Value, json};
 
 use super::{T, code, command, create, lifecycle_done, provisions, ready, reserved, show, update};
-use crate::api::tests::{TestState, call};
+use crate::api::tests::{TestState, admission_signals_settled, call, task_settled};
 use crate::bus::{Bus, fake::Agent};
 use crate::db::{self, conn as cdb};
 
@@ -394,8 +394,8 @@ async fn tasks_runner_start_refuses_a_project_without_a_default_branch(app: Appl
 }
 
 /// Entering todo refuses a runner no wait can fix (a node that is not macOS, a Project without `default_branch`), and
-/// nothing is created. An offline macOS node is temporary: the task enters todo, its automatic start fails at once
-/// and flags `start_failed` without a retry, and `task:start` starts it once the node is back.
+/// nothing is created. An offline macOS node is temporary: the task enters todo, its automatic start fails at once and
+/// flags `start_failed`, and `task:start` starts it once the node is back.
 #[laravel::test(app = mac_app)]
 async fn entering_todo_refuses_a_structural_runner_problem_and_flags_an_offline_node(
     app: Application,
@@ -433,7 +433,7 @@ async fn entering_todo_refuses_a_structural_runner_problem_and_flags_an_offline_
     assert_eq!(body["error"]["details"]["node"], MAC);
     assert_eq!(provisions().await, 0);
 
-    // The macOS node offline: the task enters todo and its automatic start fails once, without a retry.
+    // The macOS node offline: the task enters todo and its automatic start fails once; nothing retries it at once.
     db::node_settings::set_platform(MAC, "macos").await.unwrap();
     let (status, body) = create(&s, ready_body).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
@@ -456,6 +456,93 @@ async fn entering_todo_refuses_a_structural_runner_problem_and_flags_an_offline_
     let (status, body) = start(&s, &task).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     created(&s, 1).await;
+}
+
+/// The automatic retry the start of a task waits for: its kind, attempts and node.
+async fn start_retry(task: &Value) -> Option<(i64, Option<String>)> {
+    let row =
+        db::sql("SELECT attempts, node FROM task_retries WHERE task_id = ?1 AND kind = 'start'")
+            .unwrap()
+            .bind(task["id"].as_i64().unwrap())
+            .select_one()
+            .await
+            .unwrap()?;
+    Some((row.try_get(0).unwrap(), row.try_get(1).unwrap()))
+}
+
+/// An automatic start that fails because its macOS runner node is offline waits for an automatic retry against that
+/// node, beside its `start_failed` flag. The node's agent coming back runs the retry at once, as one attempt: the start
+/// reaches the node once.
+#[laravel::test(app = mac_app)]
+async fn an_offline_runner_nodes_start_retries_once_its_agent_returns(app: Application) {
+    let (s, project) = ready(&app).await;
+    branch_from_main().await;
+    node(&s, MAC, "macos", false).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = create(
+        &s,
+        json!({
+            "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY,
+            "deliverables": command(),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let task = body["data"].clone();
+    let failed = super::auto_start(&app).await;
+    assert_eq!(failed.status, crate::db::Status::Failed, "{failed:?}");
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(shown["attention"]["reason"], "start_failed", "{shown}");
+    assert_eq!(start_retry(&task).await, Some((0, Some(MAC.to_owned()))));
+    assert_eq!(provisions().await, 1);
+    assert!(creates(&s).is_empty());
+
+    assert!(
+        crate::presence::test_come_online(&s, MAC, Utc::now())
+            .await
+            .unwrap()
+    );
+    admission_signals_settled(&app).await;
+    created(&s, 1).await;
+    assert_eq!(provisions().await, 2);
+    task_settled(&app, &task["id"]).await;
+    assert_eq!(creates(&s).len(), 1);
+    // One attempt was spent: the retry is gone, or waits again if this test's copy then failed for another reason.
+    let left = start_retry(&task).await;
+    assert!(matches!(left, None | Some((1, _))), "{left:?}");
+}
+
+/// A core refusal no wait fixes (the node's one Conn port is taken) fails an automatic start with `start_failed` and
+/// records no automatic retry.
+#[laravel::test(app = one_port_app)]
+async fn a_core_refusal_of_an_automatic_start_records_no_retry(app: Application) {
+    let (s, project) = ready(&app).await;
+    branch_from_main().await;
+    node(&s, MAC, "macos", true).await;
+    let (status, body) = set_project_runner(&s, runner(MAC, "mac-base")).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let other = orbit_gateway_test_support::instance_on(MAC, "blog", "laravel-app", "active").await;
+    cdb::reserve(other, MAC, "10.44.0.20", s.conn_ports, Utc::now())
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, body) = create(
+        &s,
+        json!({
+            "project_id": project, "title": "Fix", "status": "todo", "brief": super::READY,
+            "deliverables": command(),
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let task = body["data"].clone();
+    let failed = super::auto_start(&app).await;
+    assert_eq!(failed.status, crate::db::Status::Failed, "{failed:?}");
+    let shown = show(&s, &task["id"]).await;
+    assert_eq!(shown["attention"]["reason"], "start_failed", "{shown}");
+    assert_eq!(start_retry(&task).await, None);
+    assert_eq!(count("SELECT COUNT(*) FROM task_retries").await, 0);
 }
 
 /// The Gateway's start checks each `todo` task it queues on its own: a legacy one whose runner node is gone is flagged

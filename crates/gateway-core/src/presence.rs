@@ -292,7 +292,7 @@ pub async fn test_come_online(state: &AppState, node: &str, at: DateTime<Utc>) -
         if let Some(wake) = state.hooks.wake_fleet_rollout {
             wake().await;
         }
-        linux_app_dev_came_online(node).await;
+        task_node_came_online(node).await;
         retry_replicas(state, node);
     }
     Ok(came_online)
@@ -457,7 +457,7 @@ async fn apply_presence(
         if let Some(wake) = state.hooks.wake_fleet_rollout {
             wake().await;
         }
-        linux_app_dev_came_online(&node).await;
+        task_node_came_online(&node).await;
         retry_replicas(state, &node);
     }
 }
@@ -674,7 +674,7 @@ pub async fn take_put(
     if restarted && !came_online {
         let node = node.clone();
         laravel::task::spawn(async move {
-            if linux_app_dev(&node).await {
+            if task_node(&node).await.is_some() {
                 crate::extensions::spawn_node_agent_returned(node).await;
             }
         });
@@ -744,27 +744,48 @@ async fn ingress_came_online(state: &AppState, node: &str) {
     }
 }
 
-async fn linux_app_dev_came_online(node: &str) {
-    if linux_app_dev(node).await {
-        crate::extensions::spawn_linux_task_capacity_signal().await;
-        crate::extensions::spawn_node_agent_returned(node.to_owned()).await;
+/// A task node's agent is back: a Linux one frees task capacity, and either kind tells extensions, so a macOS task start
+/// that failed while its runner node was offline retries.
+async fn task_node_came_online(node: &str) {
+    match task_node(node).await {
+        Some(TaskNode::Linux) => {
+            crate::extensions::spawn_linux_task_capacity_signal().await;
+            crate::extensions::spawn_node_agent_returned(node.to_owned()).await;
+        }
+        Some(TaskNode::Mac) => {
+            crate::extensions::spawn_node_agent_returned(node.to_owned()).await;
+        }
+        None => {}
     }
 }
 
-/// Whether `node` is a Linux node with an agent and an active `app-dev` role, where task instances run.
-async fn linux_app_dev(node: &str) -> bool {
+/// Where task instances run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskNode {
+    /// A Linux node with an agent and an active `app-dev` role.
+    Linux,
+    /// A macOS node, a task runner's host.
+    Mac,
+}
+
+/// Whether `node` runs task instances, and which kind of node it is. Only an agent reports presence, so a macOS node
+/// that came online runs one.
+async fn task_node(node: &str) -> Option<TaskNode> {
     match db::get_node(node).await {
-        Ok(Some(n)) => {
-            n.agent
+        Ok(Some(n)) if n.platform == "macos" => Some(TaskNode::Mac),
+        Ok(Some(n))
+            if n.agent
                 && n.platform == "linux"
                 && n.roles
                     .iter()
-                    .any(|r| r.role == "app-dev" && r.status == "active")
+                    .any(|r| r.role == "app-dev" && r.status == "active") =>
+        {
+            Some(TaskNode::Linux)
         }
-        Ok(None) => false,
+        Ok(_) => None,
         Err(err) => {
             tracing::warn!(%node, %err, "read node after coming online");
-            false
+            None
         }
     }
 }

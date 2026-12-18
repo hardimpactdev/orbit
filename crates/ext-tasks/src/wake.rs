@@ -207,6 +207,12 @@ pub(crate) async fn ready_instance(host: &dyn Host, task: i64, instance: i64) ->
     Ok(false)
 }
 
+/// The automatic retry of a failed wake ([`crate::retries`]): the task waits for a wake again, and its end resumes the
+/// steps that waited, as `task:start` does.
+pub(crate) async fn retry(task: i64) -> HostResult<()> {
+    request(task).await
+}
+
 /// Records that `task` waits for a wake and starts the wake in the background.
 async fn request(task: i64) -> HostResult<()> {
     tasks::transaction(async { Ok(store::request_wake(task, Utc::now()).await?) }).await?;
@@ -536,6 +542,11 @@ async fn wake_and_resume(
             }
         };
     }
+    // The node of a wake that failed, whose agent's return pulls its automatic retry forward.
+    let node = match (&woken, instance) {
+        (Err(_), Some(instance)) => host.instance(instance).await?.map(|facts| facts.node),
+        _ => None,
+    };
     tasks::transaction(async {
         store::clear_wake(task).await?;
         store::set_wake_operation(task, None).await?;
@@ -544,6 +555,7 @@ async fn wake_and_resume(
                 if flagged(&tasks::find(task).await?) {
                     store::clear(task, Utc::now()).await?;
                 }
+                crate::retries::done(task, crate::retries::RetryKind::Wake).await?;
             }
             Err(error) => {
                 // A failed publication keeps its flag, so the next wake or start still retries it.
@@ -557,6 +569,13 @@ async fn wake_and_resume(
                     error.message.trim_end()
                 );
                 store::flag(task, reason, Some(&message), Utc::now()).await?;
+                crate::retries::record(
+                    task,
+                    crate::retries::RetryKind::Wake,
+                    &error.message,
+                    node.as_deref(),
+                )
+                .await?;
             }
         }
         workflow::changed(task).await
@@ -969,6 +988,8 @@ pub(crate) async fn explicit(
     {
         return Err(unavailable());
     }
+    // The manual wake takes over from any automatic retry.
+    crate::retries::clear(id).await?;
     // A failed publication is retried at the wake's end, as a step waiting for the wake is, also on an awake task
     // instance; the task instance is kept.
     let retry = workflow::publication_retry(&task).await?;

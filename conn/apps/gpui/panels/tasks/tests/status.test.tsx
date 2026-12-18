@@ -84,6 +84,7 @@ describe("task display state", () => {
       turn_failed: { state: "attention", label: "Needs attention: agent turn failed" },
       start_failed: { state: "attention", label: "Needs attention: start failed" },
       missing_receipt: { state: "attention", label: "Needs attention: agent handoff missing" },
+      node_offline: { state: "attention", label: "Needs attention: node offline" },
       some_future_reason: { state: "attention", label: "Needs attention" },
     };
     const live: TaskStatus[] = ["backlog", "todo", "reserved", "running", "reviewing", "settling", "waiting_for_review", "completed"];
