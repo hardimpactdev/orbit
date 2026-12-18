@@ -20,7 +20,7 @@ pub struct Plan {
     pub nested: Option<NestedFleet>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub enum Part {
     Container,
@@ -111,6 +111,8 @@ pub struct Offer {
     pub sealed: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inner_transfer: Option<InnerTransfer>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub concurrent_parts: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -187,6 +189,22 @@ impl Order {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn replica_offer_concurrency_is_opt_in() {
+        let old = json!({"operation":"op","sealed":"ticket"});
+        let mut offer: Offer = serde_json::from_value(old.clone()).unwrap();
+        assert!(!offer.concurrent_parts);
+        assert_eq!(json!(offer), old);
+        offer.concurrent_parts = true;
+        let wire = json!(offer);
+        assert_eq!(wire["concurrent_parts"], true);
+        assert!(
+            serde_json::from_value::<Offer>(wire)
+                .unwrap()
+                .concurrent_parts
+        );
+    }
 
     #[test]
     fn replica_offer_hint_is_optional_in_both_upgrade_directions() {

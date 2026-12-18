@@ -175,6 +175,11 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "runner": runner::view(runner.as_ref()),
         "pull_request": publish::pull_request(r.id).await?,
         "last_admission_refusal": r.admission_refusal,
+        "merge_commit_sha": r.deploy.merge_commit_sha,
+        "deployed_at": time(r.deploy.deployed_at),
+        "deploy_commit": r.deploy.commit,
+        "deploy_release_id": r.deploy.release_id,
+        "deploy_outcome": r.deploy.outcome,
         "needs_attention": r.attention.is_some(),
         "attention": r.attention.as_ref().map(|a| json!({
             "reason": a.reason,

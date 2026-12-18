@@ -151,6 +151,17 @@ impl Extension for Tasks {
                 lifecycle::flag_stranded(&*host).await?;
                 // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
                 merged::reconcile().await?;
+                // A release that settled while no Gateway listened (`gateway.release` swaps this very process) verifies
+                // or flags the merged tasks it concerns now, in the background: it asks GitHub.
+                let deployments = std::sync::Arc::clone(&host);
+                laravel::task::spawn(async move {
+                    if let Err(error) = merged::reconcile_deployments(&*deployments).await {
+                        tracing::warn!(
+                            code = error.code,
+                            "Could not reconcile merged tasks with settled releases"
+                        );
+                    }
+                });
                 // A task that entered `todo` just before a restart, before its start was queued, queues now.
                 lifecycle::queue_unqueued(&*host).await?;
                 // Requested starts that waited across, or were cut off by, a Gateway restart try again once; admission decides
@@ -248,6 +259,19 @@ impl Extension for Tasks {
                 retries::tick_for_node(&host, node).await?;
             }
             Ok(())
+        })
+    }
+
+    fn deployment_settled<'a>(
+        &'a self,
+        event: &'a orbit_extension::DeploymentSettled,
+    ) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async move {
+            let host: std::sync::Arc<dyn Host> = laravel::resolve::<dyn Host>()
+                .await
+                .map_err(database_error)?
+                .into();
+            merged::deployment_settled(&*host, event).await
         })
     }
 

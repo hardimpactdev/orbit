@@ -6,7 +6,26 @@ use super::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex, Weak},
+};
+
+type Volume = (String, String, String);
+static MIGRATIONS: Mutex<BTreeMap<Volume, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+fn migration_lock(key: Volume) -> Arc<Mutex<()>> {
+    let mut locks = MIGRATIONS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    let entry = locks.entry(key).or_default();
+    entry.upgrade().unwrap_or_else(|| {
+        let lock = Arc::new(Mutex::new(()));
+        *entry = Arc::downgrade(&lock);
+        lock
+    })
+}
 
 const OWNER: &str = "user.orbit.replica_stage";
 const INCOMPLETE: &str = "user.orbit.replica_incomplete";
@@ -234,6 +253,24 @@ impl<'a> Stage<'a> {
         expected: &str,
         base_snapshot: Option<&str>,
     ) -> Result<bool, ActionError> {
+        let until = deadline(7000);
+        self.source_with(expected, base_snapshot, |live, body| {
+            self.store.local.migrate_volume(
+                &self.store.project,
+                &self.store.pool,
+                live,
+                body,
+                until,
+            )
+        })
+    }
+
+    fn source_with(
+        &self,
+        expected: &str,
+        base_snapshot: Option<&str>,
+        mut migrate: impl FnMut(&str, &Value) -> Result<(), orbit_incus::Failure>,
+    ) -> Result<bool, ActionError> {
         if self.store.driver()? != "zfs" {
             return Ok(false);
         }
@@ -251,15 +288,17 @@ impl<'a> Stage<'a> {
             return Err(invalid());
         }
         // No instance lock during a potentially full local copy. Gateway rechecks both halves.
-        let until = deadline(7000);
+        let lock = migration_lock((
+            self.store.project.clone(),
+            self.store.pool.clone(),
+            live.clone(),
+        ));
         self.copy_local(base_snapshot, |body| {
-            self.store.local.migrate_volume(
-                &self.store.project,
-                &self.store.pool,
-                &live,
-                body,
-                until,
-            )
+            // Incus freezes the live filesystem on each attempt, including a cold retry.
+            let _guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            migrate(&live, body)
         })?;
         Ok(true)
     }
@@ -332,5 +371,55 @@ impl<'a> Stage<'a> {
             self.update(&name, &meta, tag.as_deref().ok_or_else(invalid)?)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{plan, put_receive, source_pair};
+    use super::*;
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn source_serializes_only_migrations_from_the_same_live_volume() {
+        let fake = orbit_incus::fake::Fake::new();
+        let p = plan();
+        let (store, identity) = source_pair(&fake, &p);
+        fake.insert(
+            "/1.0/storage-pools/pool",
+            json!({"name":"pool","driver":"zfs","config":{}}),
+        );
+        let stage = Stage::new(&store, &p, Side::Source).unwrap();
+        fake.insert(&stage.path("inner-1"), stage.receiver(false));
+        let key = |live: &str| (store.project.clone(), store.pool.clone(), live.to_owned());
+        let start = Barrier::new(2);
+        let active = AtomicBool::new(false);
+        let copy = |destination: &str| {
+            let mut plan = p.clone();
+            plan.destination = destination.into();
+            let stage = Stage::new(&store, &plan, Side::Source).unwrap();
+            start.wait();
+            assert!(
+                stage
+                    .source_with(identity.inner.as_deref().unwrap(), None, |live, body| {
+                        assert!(!active.swap(true, Ordering::SeqCst));
+                        assert!(migration_lock(key(live)).try_lock().is_err());
+                        assert!(migration_lock(key("inner-2")).try_lock().is_ok());
+                        put_receive(&fake, body, &[(&p.snapshot, 1)]);
+                        active.store(false, Ordering::SeqCst);
+                        Ok(())
+                    })
+                    .unwrap()
+            );
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| copy("two"));
+            copy("three");
+        });
+        let _other = migration_lock(key("inner-2"));
+        assert!(!MIGRATIONS.lock().unwrap().contains_key(&key("inner-1")));
     }
 }

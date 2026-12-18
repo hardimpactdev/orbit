@@ -35,6 +35,7 @@ pub use crate::orbit_panels::{
 };
 pub use crate::outbox::{FfiOutboxRow, FfiOutboxState};
 mod phone_tasks;
+mod project_sync;
 mod questions;
 mod queued;
 mod session;
@@ -115,6 +116,10 @@ pub use crate::orbit::{
 pub use crate::phone_tasks::{
     FfiPhoneNotice, FfiPhoneTaskLane, FfiPhoneTaskRow, FfiPhoneTasks, FfiPhoneTasksView,
     FfiTaskDot, phone_tasks_error_text, phone_tasks_view, task_receipt_row,
+};
+pub use crate::project_sync::{
+    FfiCachedProjectIdentity, FfiOrbitProjectIconFace, hub_filings_of, hub_filings_of_cached,
+    orbit_project_icon_face, orbit_project_identity_color, orbit_project_monogram,
 };
 pub use crate::questions::{
     FfiPendingQuestion, FfiQuestionDraft, FfiQuestionPanel, FfiQuestionPanelOption, FfiTextFits,
