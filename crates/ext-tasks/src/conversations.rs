@@ -102,13 +102,8 @@ impl Conversation {
 
     /// The conversation as `task:agent:list` and `task:show` show it. `conn` names it as an agent's `conn` does.
     pub(crate) fn view(&self) -> Value {
-        let (environment, conversation) = (&self.environment_id, &self.thread_id);
         json!({
-            "conn": {
-                "environment_id": environment,
-                "thread_id": conversation,
-                "link": format!("conn://thread/{environment}/{conversation}"),
-            },
+            "conn": conn_view(&self.environment_id, &self.thread_id),
             "provider": self.provider,
             "model": self.model,
             "effort": self.effort,
@@ -118,6 +113,156 @@ impl Conversation {
             "metrics_updated_at": self.metrics_updated_at,
         })
     }
+}
+
+/// A conversation's thread as an agent's `conn` names it.
+pub(crate) fn conn_view(environment: &str, conversation: &str) -> Value {
+    json!({
+        "environment_id": environment,
+        "thread_id": conversation,
+        "link": format!("conn://thread/{environment}/{conversation}"),
+    })
+}
+
+/// One recorded attempt of a task: a kept conversation of one of its agents, with its stored export when there is one.
+#[derive(Debug, Clone)]
+pub(crate) struct Attempt {
+    pub id: i64,
+    pub agent_id: i64,
+    pub role: String,
+    pub scope_id: i64,
+    pub environment_id: String,
+    pub thread_id: String,
+    pub provider: String,
+    pub model: String,
+    pub effort: Option<String>,
+    pub accepted_at: Option<String>,
+    pub export: Option<StoredExport>,
+}
+
+/// A stored temporary export, of an attempt's own conversation or of a child thread captured under it.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredExport {
+    pub exported_at: String,
+    pub envelope_version: i64,
+    pub status: String,
+    pub reason: Option<String>,
+    pub omitted: Option<String>,
+    pub messages: String,
+    pub tool_activity: String,
+}
+
+impl StoredExport {
+    /// Reads the export columns from `at` on: `exported_at`, `envelope_version`, `status`, `reason`, `omitted`,
+    /// `messages`, `tool_activity`. `None` when the row has no export (a `LEFT JOIN` miss).
+    fn from_row(row: &laravel::db::Row, at: usize) -> HostResult<Option<Self>> {
+        use crate::database_error as db;
+        let Some(exported_at) = row.try_get::<Option<String>>(at).map_err(db)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            exported_at,
+            envelope_version: row.try_get(at + 1).map_err(db)?,
+            status: row.try_get(at + 2).map_err(db)?,
+            reason: row.try_get(at + 3).map_err(db)?,
+            omitted: row.try_get(at + 4).map_err(db)?,
+            messages: row.try_get(at + 5).map_err(db)?,
+            tool_activity: row.try_get(at + 6).map_err(db)?,
+        }))
+    }
+}
+
+/// Which attempts of a task group to read: those of the group's own agents (`work` `None`) or of one subtask's own
+/// agents only, optionally one `attempt`, after the attempt `after`, at most `limit`, oldest first.
+///
+/// Every row is reached through `task_agents.task_id = group`, so an attempt of a sibling task group or of another
+/// subtask is never read, whatever `attempt` names.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AttemptScope {
+    pub group: i64,
+    pub work: Option<i64>,
+    pub attempt: Option<i64>,
+    pub after: Option<i64>,
+    pub limit: usize,
+}
+
+/// The attempts `scope` selects, with their stored exports.
+pub(crate) async fn attempts(scope: AttemptScope) -> HostResult<Vec<Attempt>> {
+    let limit = i64::try_from(scope.limit).map_err(invalid_record)?;
+    sql(
+        "SELECT c.id, c.agent_id, a.role, a.scope_id, c.environment_id, c.conversation_id, c.provider, c.model,
+                c.effort, c.accepted_at,
+                e.exported_at, e.envelope_version, e.status, e.reason, e.omitted, e.messages, e.tool_activity
+         FROM task_agent_conversations c
+         JOIN task_agents a ON a.id = c.agent_id
+         LEFT JOIN task_conversation_exports e ON e.conversation_id = c.id
+         WHERE a.task_id = ?1 AND (?2 IS NULL OR a.scope_id = ?2)
+           AND (?3 IS NULL OR c.id = ?3) AND (?4 IS NULL OR c.id > ?4)
+         ORDER BY c.id LIMIT ?5",
+    )?
+    .bind(scope.group)
+    .bind(scope.work)
+    .bind(scope.attempt)
+    .bind(scope.after)
+    .bind(limit)
+    .select()
+    .await
+    .map_err(crate::database_error)?
+    .iter()
+    .map(|row| {
+        use crate::database_error as db;
+        Ok(Attempt {
+            id: row.try_get(0).map_err(db)?,
+            agent_id: row.try_get(1).map_err(db)?,
+            role: row.try_get(2).map_err(db)?,
+            scope_id: row.try_get(3).map_err(db)?,
+            environment_id: row.try_get(4).map_err(db)?,
+            thread_id: row.try_get(5).map_err(db)?,
+            provider: row.try_get(6).map_err(db)?,
+            model: row.try_get(7).map_err(db)?,
+            effort: row.try_get(8).map_err(db)?,
+            accepted_at: row.try_get(9).map_err(db)?,
+            export: StoredExport::from_row(row, 10)?,
+        })
+    })
+    .collect()
+}
+
+/// A child thread captured under an attempt.
+#[derive(Debug, Clone)]
+pub(crate) struct ChildExport {
+    pub attempt: i64,
+    pub environment_id: String,
+    pub child_thread_id: String,
+    pub export: StoredExport,
+}
+
+/// The captured child threads of `attempts`, which the caller already scoped with [`attempts`], ordered by attempt and
+/// thread.
+pub(crate) async fn child_exports(attempts: &[i64]) -> HostResult<Vec<ChildExport>> {
+    let ids = serde_json::to_string(attempts).map_err(invalid_record)?;
+    sql(
+        "SELECT conversation_id, environment_id, child_thread_id,
+                exported_at, envelope_version, status, reason, omitted, messages, tool_activity
+         FROM task_conversation_child_exports WHERE conversation_id IN (SELECT value FROM json_each(?1))
+         ORDER BY conversation_id, environment_id, child_thread_id",
+    )?
+    .bind(ids)
+    .select()
+    .await
+    .map_err(crate::database_error)?
+    .iter()
+    .map(|row| {
+        use crate::database_error as db;
+        Ok(ChildExport {
+            attempt: row.try_get(0).map_err(db)?,
+            environment_id: row.try_get(1).map_err(db)?,
+            child_thread_id: row.try_get(2).map_err(db)?,
+            export: StoredExport::from_row(row, 3)?
+                .ok_or_else(|| crate::database_error(laravel::Error::msg("a child export has no export time")))?,
+        })
+    })
+    .collect()
 }
 
 /// The kept conversations of `agents`, oldest first.

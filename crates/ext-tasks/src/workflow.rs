@@ -5588,7 +5588,7 @@ mod review_guard_tests;
 mod blocked_review_tests;
 
 #[cfg(test)]
-mod wake_tests;
+pub(crate) mod wake_tests;
 
 #[cfg(test)]
 mod finish_recovery_tests;
