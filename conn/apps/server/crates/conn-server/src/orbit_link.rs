@@ -17,7 +17,6 @@ use conn_gateway_api::held_session::{
     self, HeldSessionFlow, HoldError, HoldTarget, Mismatch, Stage, Step,
 };
 use conn_source_control::Secret;
-use laravel::http::client::Client;
 use serde_json::Value;
 
 use crate::{
@@ -135,12 +134,9 @@ pub(crate) fn protected_gateway_url(url: &str) -> bool {
 }
 
 /// The transport for held sessions: `gateway_url` must be protected, requests never go
-/// through `HTTP_PROXY`/`ALL_PROXY` (an answer holds a bearer), and `client`, when given, is
-/// a managed target's lab-CA client (which bypasses proxies too).
-pub(crate) fn held_transport(
-    gateway_url: &str,
-    client: Option<Client>,
-) -> Result<Transport, String> {
+/// through `HTTP_PROXY`/`ALL_PROXY` (an answer holds a bearer), and the server trusts the
+/// system CA bundle.
+pub(crate) fn held_transport(gateway_url: &str) -> Result<Transport, String> {
     if !protected_gateway_url(gateway_url) {
         return Err(format!(
             "the Orbit Gateway address {gateway_url} is neither https nor this machine"
@@ -149,7 +145,6 @@ pub(crate) fn held_transport(
     let base = gateway_url.trim_end_matches('/').to_owned();
     Ok(Arc::new(move |method, path| {
         let url = format!("{base}{path}");
-        let client = client.clone();
         Box::pin(async move {
             let method = Method::from_bytes(method.as_bytes())
                 .map_err(|e| format!("Invalid HTTP method: {e}"))?;
@@ -158,11 +153,9 @@ pub(crate) fn held_transport(
                 .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECONDS))
                 .max_response_bytes(MAX_RESPONSE_BYTES)
                 .no_proxy();
-            let response = match &client {
-                Some(client) => http_client::send_with_client(client, request).await,
-                None => http_client::send(request).await,
-            }
-            .map_err(|e| format!("Orbit is not reachable from this machine: {e}"))?;
+            let response = http_client::send(request)
+                .await
+                .map_err(|e| format!("Orbit is not reachable from this machine: {e}"))?;
             if response.truncated {
                 return Err("Orbit answered with too much data.".to_owned());
             }
@@ -542,7 +535,7 @@ fn coded_failure(code: &str, environment_id: &str) -> Option<PeerLinkError> {
 pub struct OrbitAccess {
     pub(crate) gateway: Gateway,
     /// Orbit is known to serve this server from the start: `ORBIT_GATEWAY_URL`, the Gateway
-    /// address an earlier link saved in the state folder, managed provisioning, or a test.
+    /// address an earlier link saved in the state folder, or a test.
     /// Otherwise Orbit counts once it has registered this server (a live "Orbit Gateway"
     /// session).
     pub(crate) configured: bool,
@@ -557,32 +550,17 @@ impl OrbitAccess {
         }
     }
 
-    /// The Gateway of the server in `state_dir`. A managed target keeps its provisioned
-    /// address and trusts only its lab CA, whatever else is set; it fails closed when that
-    /// client cannot be built. Otherwise the override, else the address an earlier link saved
-    /// in the state folder, else `https://gateway.orbit`. Each must be https (plain http only
-    /// to this machine). Blocking: it reads a state file.
-    pub fn for_server(
-        state_dir: &Path,
-        managed: Option<(String, Vec<u8>)>,
-    ) -> Result<Self, String> {
-        if let Some((url, ca_pem)) = managed {
-            let client = http_client::client_with_certs_only(
-                &ca_pem,
-                Duration::from_secs(REQUEST_TIMEOUT_SECONDS),
-            )
-            .map_err(|e| format!("the managed Orbit CA: {e}"))?;
-            return Ok(Self {
-                gateway: Gateway::new(held_transport(&url, Some(client))?),
-                configured: true,
-            });
-        }
+    /// The Gateway of the server in `state_dir`: the override, else the address an earlier
+    /// link saved in the state folder, else `https://gateway.orbit`. Each must be https (plain
+    /// http only to this machine). Requests trust the system CA bundle; there is no custom CA
+    /// file or flag. Blocking: it reads a state file.
+    pub fn for_server(state_dir: &Path) -> Result<Self, String> {
         let configured = crate::thread_push::configured_gateway(state_dir);
         let url = configured
             .clone()
             .unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_owned());
         Ok(Self {
-            gateway: Gateway::new(held_transport(&url, None)?),
+            gateway: Gateway::new(held_transport(&url)?),
             configured: configured.is_some(),
         })
     }
@@ -606,7 +584,7 @@ mod tests {
             "http://[::1]:8080",
         ] {
             assert!(protected_gateway_url(good), "{good}");
-            assert!(held_transport(good, None).is_ok(), "{good}");
+            assert!(held_transport(good).is_ok(), "{good}");
         }
         for bad in [
             "http://gateway.orbit",
@@ -617,7 +595,7 @@ mod tests {
             "https://",
         ] {
             assert!(!protected_gateway_url(bad), "{bad}");
-            assert!(held_transport(bad, None).is_err(), "{bad}");
+            assert!(held_transport(bad).is_err(), "{bad}");
         }
     }
 
@@ -631,32 +609,8 @@ mod tests {
             "http://gateway.example\n",
         )
         .unwrap();
-        let refused = OrbitAccess::for_server(&dir, None).unwrap_err();
+        let refused = OrbitAccess::for_server(&dir).unwrap_err();
         assert!(refused.contains("neither https"), "{refused}");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A managed target keeps its provisioned Gateway and CA ahead of the state file, and a CA
-    /// that cannot be read turns Orbit off rather than trusting the system's roots.
-    #[test]
-    fn a_managed_gateway_fails_closed_on_its_ca() {
-        let dir =
-            std::env::temp_dir().join(format!("conn-orbit-managed-{}", conn_support::uuid_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join(crate::thread_push::GATEWAY_FILE),
-            "https://elsewhere.example\n",
-        )
-        .unwrap();
-        let refused = OrbitAccess::for_server(
-            &dir,
-            Some((
-                "https://gateway.orbit".into(),
-                b"not a certificate".to_vec(),
-            )),
-        )
-        .unwrap_err();
-        assert!(refused.contains("managed Orbit CA"), "{refused}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -690,7 +644,7 @@ mod tests {
                 .with(HOLD, succeeded(HOLD_ID))
                 .prevent_stray_requests();
 
-            Gateway::new(held_transport(BASE, None).unwrap())
+            Gateway::new(held_transport(BASE).unwrap())
                 .held_session("env-1", None)
                 .await
                 .unwrap();

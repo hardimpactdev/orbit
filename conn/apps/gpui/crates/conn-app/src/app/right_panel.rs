@@ -757,8 +757,24 @@ impl ConnApp {
     fn surface_needs_project(&self, surface: &PanelSurface) -> bool {
         match surface {
             PanelSurface::Kind(tab) => self.tab_needs_project(tab),
-            PanelSurface::File(_) | PanelSurface::Browser(_) => false,
+            PanelSurface::File(_) | PanelSurface::Browser(_) | PanelSurface::OrbitDocument(_) => {
+                false
+            }
         }
+    }
+
+    /// Opens an Orbit document link (`conn://document/<project>/<entry>`) read-only in the Files
+    /// viewer as its own tab. It needs no thread or connection: the document comes from Hub.
+    pub(crate) fn open_orbit_document(
+        &mut self,
+        link: &conn_desktop::control::DocumentLink,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let Some(document) = conn_state::OrbitDocumentRef::new(&link.project, link.entry) else {
+            return false;
+        };
+        self.select_right_panel_surface(PanelSurface::OrbitDocument(document), cx);
+        true
     }
 
     /// Whether the thread (or draft) in view has a project. A General thread is on the server's

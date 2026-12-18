@@ -318,6 +318,29 @@ fn finished(code: u64) -> Reply {
 }
 
 #[test]
+fn a_migration_wait_tells_an_evicted_operation_from_a_failed_one() {
+    let deadline = || std::time::Instant::now() + Duration::from_secs(5);
+    let fake = Fake::new(vec![missing(), finished(400)]);
+    let local = Local::at(&fake.socket());
+
+    let gone = local
+        .finish_migration("/1.0/operations/op1", deadline())
+        .unwrap_err();
+    assert_eq!(gone.code, OPERATION_GONE);
+    assert!(gone.detail.contains("/1.0/operations/op1/wait?") && gone.detail.contains("404"));
+
+    let failed = local
+        .finish_migration("/1.0/operations/op1", deadline())
+        .unwrap_err();
+    assert_eq!(failed.code, "incus.api_failed");
+    assert!(
+        failed.detail.contains("Failure copy failed"),
+        "{}",
+        failed.detail
+    );
+}
+
+#[test]
 fn snapshot_rename_posts_the_new_name_and_waits_for_incus() {
     let fake = Fake::new(vec![queued(), finished(200)]);
     let deadline = std::time::Instant::now() + Duration::from_secs(5);

@@ -5,6 +5,8 @@
 //! - a project switch to `pr_when_done`, a rejected review with rework, and a restart while waiting for re-review;
 //! - replay after a lost response, later rounds and restart; reuse with other inputs; stale and old approvals;
 //! - a completed group corrected as one parent round without reopening its slices;
+//! - a published approval offered on a sleeping copy, with stale approvals, busy or ended tasks and a pull request GitHub
+//!   cannot confirm refused;
 //! - refusals with no side effects: unauthorized, invalid, subtask, interactive, published, released, copy gone;
 //! - a concurrent Complete, a refused and a lost correction dispatch, and a failed release.
 
@@ -604,7 +606,8 @@ async fn a_completed_group_is_corrected_as_one_parent_round_and_ineligible_reque
                 .await;
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
-        set("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, '{\"number\": 7, \"url\": \"https://github.com/acme/shop/pull/7\", \"commit\": \"c222222222222222222222222222222222222222\"}')", &task).await;
+        // A pull request whose head is not the held approval.
+        set("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, '{\"number\": 7, \"url\": \"https://github.com/acme/shop/pull/7\", \"commit\": \"c111111111111111111111111111111111111111\"}')", &task).await;
         refused(&s, &task, &held_approval, "tasks.publication_started").await;
         set("DELETE FROM task_publications WHERE task_id = ?1", &task).await;
         // A release that started but never recorded a pull request, failed or not, still counts.
@@ -730,6 +733,79 @@ async fn refused_and_lost_dispatches_recover_and_a_concurrent_complete_never_rel
             assert_eq!(status, StatusCode::CONFLICT, "{body}");
             assert_eq!(show(&s, &task).await["corrections"].as_array().unwrap().len(), 1);
         }
+    })
+    .await;
+}
+
+/// Records that `task`'s approval of [`C1`] was published as pull request 7, as a finished release leaves it.
+async fn publish_c1(task: &Value) {
+    set("INSERT INTO task_publications (task_id, pull_request) VALUES (?1, '{\"number\": 7, \"url\": \"https://github.com/acme/shop/pull/7\", \"commit\": \"c111111111111111111111111111111111111111\"}')", task).await;
+    set(
+        "UPDATE tasks SET release_started_at = '2026-12-15 00:00:00+00:00' WHERE id = ?1",
+        task,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_published_approval_is_offered_while_asleep_and_refused_while_ineligible() {
+    let conn = Arc::new(FakeConn::default());
+    let app = app(Arc::clone(&conn));
+    app.scope(async || {
+        let (s, project) = gateway(&app).await;
+        let task = create_unqueued(&s, json!({
+            "project_id": project, "title": "Fix", "status": "todo", "brief": READY, "deliverables": command(),
+        })).await["id"].clone();
+        let instance = started(&app, &s, project, &task).await;
+        deliver_and_approve(&app, &conn, instance, C1).await;
+        publish_c1(&task).await;
+        let copy = i64::try_from(instance).unwrap();
+        db::instances::set_power(copy, "asleep", Utc::now()).await.unwrap();
+        let shown = show(&s, &task).await;
+        assert_eq!(shown["hub"]["power"], "asleep", "{shown}");
+        assert_eq!(actions(&shown)[..3], ["complete", "cancel", "request_changes"], "{shown}");
+        let a1 = shown["hub"]["review_approval_id"].clone();
+        assert!(a1.as_str().is_some_and(|id| !id.is_empty()), "{shown}");
+
+        // Ineligible requests change nothing.
+        let ops = count("SELECT COUNT(*) FROM operations").await;
+        let (status, body) = request(&s, &task, &json!("old"), F1, Uuid::new_v4()).await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.approval_stale"), "{body}");
+        for (busy, undo) in [
+            // A publication of the approval is running.
+            (
+                "UPDATE task_workflows SET state = json_set(state, '$.publish_operation', '0195e6a0-0000-7000-8000-000000000001') WHERE task_id = ?1",
+                "UPDATE task_workflows SET state = json_set(state, '$.publish_operation', json('null')) WHERE task_id = ?1",
+            ),
+            // The pull request merged.
+            (
+                "UPDATE tasks SET merged_at = '2026-12-15 00:00:00+00:00' WHERE id = ?1",
+                "UPDATE tasks SET merged_at = NULL WHERE id = ?1",
+            ),
+            (
+                "UPDATE tasks SET attention_reason = 'pull_request_merged', attention_since = '2026-12-15 00:00:00+00:00' WHERE id = ?1",
+                "UPDATE tasks SET attention_reason = NULL, attention_since = NULL WHERE id = ?1",
+            ),
+        ] {
+            set(busy, &task).await;
+            refused(&s, &task, &a1, "tasks.publication_started").await;
+            set(undo, &task).await;
+        }
+        for status in ["todo", "running", "completed", "cancelled"] {
+            db::sql("UPDATE tasks SET status = ?2 WHERE id = ?1").unwrap()
+                .bind(task.as_i64().unwrap()).bind(status).statement().await.unwrap();
+            let (code_status, body) = request(&s, &task, &a1, F1, Uuid::new_v4()).await;
+            assert_eq!((code_status, code(&body)), (StatusCode::CONFLICT, "tasks.not_correctable"), "{status}: {body}");
+        }
+        set("UPDATE tasks SET status = 'waiting_for_review' WHERE id = ?1", &task).await;
+        assert_eq!(count("SELECT COUNT(*) FROM operations").await, ops, "refusals start nothing");
+        assert_eq!(show(&s, &task).await["hub"]["review_approval_id"], a1);
+
+        // Without a live GitHub answer that the pull request is still open on the approved head, nothing is recorded.
+        // The admitted round runs in `api::extensions::tests::factory_merge`.
+        let (status, body) = request(&s, &task, &a1, F1, Uuid::new_v4()).await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.publication_started"), "{body}");
+        assert_eq!(show(&s, &task).await["corrections"], json!([]));
     })
     .await;
 }

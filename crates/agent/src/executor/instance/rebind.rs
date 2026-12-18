@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 use super::super::roles::{Settings, egress, instances};
 use super::render::{self, Names, Web};
 use super::{bridge_gateway, incus, mail};
-use crate::{credentials, executor::Context};
+use crate::executor::Context;
 
 /// Removes a legacy regular `/home/agent/.orbit-model.env` without touching symlinks or directories.
 pub(super) fn remove_legacy_model_env(
@@ -424,10 +424,18 @@ fn sync_conn_provider_config(
             );
             return Ok(false);
         }
-        let Some(held) = read_capped(client, secret_file, CONN_SECRET_MAX, deadline)? else {
+        // Larger than any Orbit credential: a personal key, left to its owner.
+        let Some(held) = read_capped(
+            client,
+            secret_file,
+            orbit_ai_forwarder::CREDENTIAL_MAX_LEN,
+            deadline,
+        )?
+        else {
             return Ok(false);
         };
-        if !orbit_ai_forwarder::is_placeholder_for(&held.bytes, name) {
+        // Any Orbit-managed credential goes: this Instance's own, and one a copy carried from another Instance.
+        if !orbit_ai_forwarder::is_orbit_placeholder(&held.bytes) {
             return Ok(false);
         }
         return client
@@ -568,12 +576,18 @@ fn sync_conn_provider_config(
             changed = true;
         }
         Some(info) if info.kind == orbit_incus::FileKind::File => {
-            let Some(held) = read_capped(client, secret_file, CONN_SECRET_MAX, deadline)? else {
-                // Larger than a placeholder: treat as custom user credential and leave untouched.
+            let Some(held) = read_capped(
+                client,
+                secret_file,
+                orbit_ai_forwarder::CREDENTIAL_MAX_LEN,
+                deadline,
+            )?
+            else {
+                // Larger than any Hub-issued credential or seed placeholder: a personal key, left untouched.
                 return Ok(changed);
             };
             if held.owner == AGENT_PRIVATE_FILE && held.bytes == secret_bytes {
-                // Already converged on the current Orbit placeholder.
+                // Already converged on the Instance's current Hub-issued credential.
             } else if held.bytes.is_empty() || orbit_ai_forwarder::is_orbit_placeholder(&held.bytes)
             {
                 client
@@ -976,7 +990,96 @@ fn sync_model_files(
     Ok(changed)
 }
 
+/// How long a lifecycle step waits for the Hub's answer about an Instance's credential.
+const CREDENTIAL_LIMIT: Duration = Duration::from_secs(10);
+
+/// The Hub's record of per-Instance AI Router credentials, as a node asks it.
+pub(super) trait CredentialSource {
+    /// The Instance's current credential. The Hub issues one on the first fetch and never reissues a revoked Instance.
+    fn fetch(&self, instance_id: i64) -> orbit_ai_forwarder::CredentialDecision;
+}
+
+/// The Hub over the agent's own NATS connection.
+struct Hub<'a>(&'a Context);
+
+impl CredentialSource for Hub<'_> {
+    fn fetch(&self, instance_id: i64) -> orbit_ai_forwarder::CredentialDecision {
+        let Some(nats) = self.0.nats.as_ref() else {
+            return orbit_ai_forwarder::CredentialDecision::Unavailable;
+        };
+        let hub = orbit_ai_forwarder::CredentialClient::new(
+            nats.client.clone(),
+            &self.0.subject_prefix,
+            &self.0.node,
+        );
+        nats.runtime.block_on(async {
+            tokio::time::timeout(CREDENTIAL_LIMIT, hub.fetch(instance_id))
+                .await
+                .unwrap_or(orbit_ai_forwarder::CredentialDecision::Unavailable)
+        })
+    }
+}
+
+/// What a container's model files should hold, as the Hub answered. Debug output never shows the credential.
+#[derive(PartialEq, Eq)]
+pub(super) enum Provision {
+    /// The Instance's own Hub-issued credential.
+    Credential(Zeroizing<String>),
+    /// No credential: forwarding is off, or the Hub revoked or refuses the Instance. Orbit-managed credentials go.
+    Withdrawn,
+    /// The Hub could not answer. The container keeps its own credential, and loses any other Instance's.
+    Unknown,
+}
+
+impl std::fmt::Debug for Provision {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Credential(_) => "Credential(..)",
+            Self::Withdrawn => "Withdrawn",
+            Self::Unknown => "Unknown",
+        })
+    }
+}
+
+/// What container `name` should hold. Only the Hub decides: nothing is derived from the node's NATS seed, so a seed
+/// rotation neither issues, changes nor restores a credential, and a revoked Instance stays without one on every wake,
+/// reconciliation and restart until the Hub reissues it. Each Instance fetches its own, so a copy never keeps its
+/// source's.
+pub(super) fn provision(hub: &dyn CredentialSource, name: &str) -> Provision {
+    use orbit_ai_forwarder::CredentialDecision;
+
+    let Some(id) = name
+        .strip_prefix("instance-")
+        .and_then(|id| id.parse::<i64>().ok())
+        .filter(|id| *id > 0 && name == format!("instance-{id}"))
+    else {
+        return Provision::Withdrawn;
+    };
+    match hub.fetch(id) {
+        CredentialDecision::Issued {
+            instance_id,
+            credential,
+            ..
+        } if instance_id == id
+            && orbit_ai_forwarder::is_placeholder_for(credential.expose().as_bytes(), name) =>
+        {
+            Provision::Credential(Zeroizing::new(credential.expose().to_owned()))
+        }
+        CredentialDecision::Revoked | CredentialDecision::InstanceDenied => Provision::Withdrawn,
+        _ => Provision::Unknown,
+    }
+}
+
 pub(super) fn sync_model_env(ctx: &Context, project: &str, name: &str) -> Result<bool, String> {
+    sync_model_env_from(ctx, &Hub(ctx), project, name)
+}
+
+fn sync_model_env_from(
+    ctx: &Context,
+    hub: &dyn CredentialSource,
+    project: &str,
+    name: &str,
+) -> Result<bool, String> {
     let s = ctx.roles.effective();
     if !super::super::role::installed_roles(&s.role_marks())
         .iter()
@@ -984,23 +1087,63 @@ pub(super) fn sync_model_env(ctx: &Context, project: &str, name: &str) -> Result
     {
         return Ok(false);
     }
-    let config = if super::super::roles::ai_forwarder::enabled(&s) {
-        let seed =
-            credentials::nats_seed(&ctx.nats_credentials).map_err(|error| error.to_string())?;
-        let gateway = bridge_gateway(&ctx.roles)?
+    let (gateway, provision) = if super::super::roles::ai_forwarder::enabled(&s) {
+        let gateway: Ipv4Addr = bridge_gateway(&ctx.roles)?
             .parse()
             .map_err(|_| "the Instance bridge must be IPv4")?;
-        Some((gateway, orbit_ai_forwarder::placeholder(&seed, name)))
+        (Some(gateway), provision(hub, name))
     } else {
-        None
+        (None, Provision::Withdrawn)
     };
     let client = orbit_incus::Local::default();
-    sync_model_files(
-        &client,
-        project,
-        name,
-        config.as_ref().map(|(ip, token)| (*ip, token.as_str())),
-    )
+    sync_provisioned(&client, project, name, gateway, provision)
+}
+
+/// Writes or removes the model files for what the Hub answered. Answers whether Conn Server must restart.
+fn sync_provisioned(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+    gateway: Option<Ipv4Addr>,
+    provision: Provision,
+) -> Result<bool, String> {
+    match (provision, gateway) {
+        (Provision::Credential(token), Some(gateway)) => {
+            sync_model_files(client, project, name, Some((gateway, token.as_str())))
+        }
+        (Provision::Unknown, _) => {
+            if holds_foreign_credential(client, project, name)? {
+                sync_model_files(client, project, name, None)
+            } else {
+                tracing::warn!(
+                    instance = name,
+                    "the Hub did not answer for the Instance's AI Router credential; its model files stay as they are"
+                );
+                Ok(false)
+            }
+        }
+        _ => sync_model_files(client, project, name, None),
+    }
+}
+
+/// Whether the container's model environment holds a credential that is not its own, as a copy of another Instance
+/// would.
+fn holds_foreign_credential(
+    client: &orbit_incus::Local,
+    project: &str,
+    name: &str,
+) -> Result<bool, String> {
+    let path = orbit_incus::FilePath::new(project, name, orbit_ai_forwarder::MODEL_ENV)
+        .map_err(incus::incus_error)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let Some(held) = read_capped(client, path, MODEL_ENV_MAX, deadline)? else {
+        return Ok(false);
+    };
+    let held = Zeroizing::new(held.bytes);
+    Ok(held
+        .split(|&b| b == b'\n')
+        .filter_map(|line| line.strip_prefix(b"ROUTER_TOKEN="))
+        .any(|token| !orbit_ai_forwarder::is_placeholder_for(token, name)))
 }
 
 pub(super) fn sync_running_model_env(
@@ -1804,6 +1947,21 @@ mod tests {
     }
 
     const INST_NAME: &str = "instance-7";
+    const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 253, 7, 1);
+
+    /// A Hub-issued credential for `container`: random on the Hub, fixed per `label` here.
+    fn issued_for(container: &str, label: &str) -> String {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        format!(
+            "{container}.{}",
+            URL_SAFE_NO_PAD.encode(Sha256::digest(label))
+        )
+    }
+
+    /// A Hub-issued credential for `INST_NAME`.
+    fn issued(label: &str) -> String {
+        issued_for(INST_NAME, label)
+    }
     const AGENT_HOME_PATH: &str = "%2Fhome%2Fagent";
     const CONN_ROOT_PATH: &str = "%2Fhome%2Fagent%2F.conn";
     const INST_CONN_DIR_PATH: &str = "%2Fhome%2Fagent%2F.conn%2Finstance-7";
@@ -1893,7 +2051,7 @@ mod tests {
     fn sync_model_files_provisions_fresh_dev_instance_conn_settings_and_secret() {
         let fake = stopped_instance_fake(INST_NAME);
         let local = orbit_incus::Local::at(&fake.socket());
-        let token = orbit_ai_forwarder::placeholder("seed-1", INST_NAME);
+        let token = issued("1");
         let config = (Ipv4Addr::new(10, 253, 7, 1), token.as_str());
         let [env, drop_in, codex] = orbit_ai_forwarder::model_files(Some(config))
             .map(|(_, body)| body.unwrap().into_bytes());
@@ -1978,12 +2136,10 @@ mod tests {
         fake.assert_file_exchanges_finished();
     }
 
-    #[test]
-    fn sync_model_files_preserves_unrelated_settings_and_is_idempotent_on_repeat() {
-        let fake = stopped_instance_fake(INST_NAME);
-        let local = orbit_incus::Local::at(&fake.socket());
-        let token = orbit_ai_forwarder::placeholder("seed-1", INST_NAME);
-        let config = (Ipv4Addr::new(10, 253, 7, 1), token.as_str());
+    /// The exchanges of a sync that finds `INST_NAME` already holding `token` in every model file, its Conn settings
+    /// with unrelated user settings, and its Antigravity secret: every file is read, and none is written.
+    fn expect_converged(fake: &orbit_incus::fake::Fake, token: &str) {
+        let config = (GATEWAY, token);
         let [env, drop_in, codex] = orbit_ai_forwarder::model_files(Some(config))
             .map(|(_, body)| body.unwrap().into_bytes());
         for file in [
@@ -1991,7 +2147,7 @@ mod tests {
             (DROP_IN_PATH, CONN_PARENTS, "0644", drop_in.as_slice()),
             (CODEX_PATH, CODEX_PARENTS, "0644", codex.as_slice()),
         ] {
-            expect_model_file_for(&fake, INST_NAME, file, true);
+            expect_model_file_for(fake, INST_NAME, file, true);
         }
 
         let agent_dir = agent_resp("directory", "0755", b"");
@@ -2016,7 +2172,7 @@ mod tests {
         })
         .to_string();
         let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
-            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+            exchange_for(fake, INST_NAME, method, path, headers, body, reply);
         };
         for (dir, reply) in [
             (AGENT_HOME_PATH, &agent_dir),
@@ -2045,10 +2201,263 @@ mod tests {
         );
         ex("HEAD", CODEX_USER_DIR_PATH, &[], b"", MISSING);
         ex("HEAD", LEGACY_PATH, &[], b"", MISSING);
+    }
 
+    #[test]
+    fn sync_model_files_preserves_unrelated_settings_and_is_idempotent_on_repeat() {
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let token = issued("1");
+        expect_converged(&fake, &token);
         assert!(
-            !sync_model_files(&local, "orbit-dev", INST_NAME, Some(config)).expect("idempotent"),
+            !sync_model_files(&local, "orbit-dev", INST_NAME, Some((GATEWAY, &token)))
+                .expect("idempotent"),
             "converged instance must not restart conn-server"
+        );
+        fake.assert_file_exchanges_finished();
+    }
+
+    /// A Hub that records one random credential per Instance, as `crates/ext-ai-router/src/credentials.rs` does: the
+    /// first fetch issues it, later fetches return it, a revocation is durable, and the guard tag and model policy are
+    /// separate from the credential.
+    #[derive(Default)]
+    struct FakeHub {
+        records: std::cell::RefCell<std::collections::BTreeMap<i64, (Option<String>, bool)>>,
+        issued: std::cell::Cell<u32>,
+        unavailable: std::cell::Cell<bool>,
+    }
+
+    impl FakeHub {
+        fn revoke(&self, id: i64) {
+            self.records.borrow_mut().insert(id, (None, false));
+        }
+
+        /// Changes only the Hub's guard tag and model policy, as a policy update does.
+        fn retag(&self, id: i64, guarded: bool) {
+            if let Some(record) = self.records.borrow_mut().get_mut(&id) {
+                record.1 = guarded;
+            }
+        }
+    }
+
+    impl CredentialSource for FakeHub {
+        fn fetch(&self, id: i64) -> orbit_ai_forwarder::CredentialDecision {
+            use orbit_ai_forwarder::{CredentialDecision, InstanceCredential};
+            if self.unavailable.get() {
+                return CredentialDecision::Unavailable;
+            }
+            let mut records = self.records.borrow_mut();
+            let (credential, guarded) = records.entry(id).or_insert_with(|| {
+                self.issued.set(self.issued.get() + 1);
+                let label = format!("hub-{id}-{}", self.issued.get());
+                (Some(issued_for(&format!("instance-{id}"), &label)), false)
+            });
+            match credential {
+                Some(credential) => CredentialDecision::Issued {
+                    instance_id: id,
+                    credential: InstanceCredential::new(credential.clone()),
+                    guarded: *guarded,
+                },
+                None => CredentialDecision::Revoked,
+            }
+        }
+    }
+
+    fn token_of(provision: Provision) -> String {
+        match provision {
+            Provision::Credential(token) => token.as_str().to_owned(),
+            other => panic!("expected a credential: {other:?}"),
+        }
+    }
+
+    /// `default` and two siblings each receive their own Hub credential; a revoked sibling gets none on any later
+    /// fetch (wake, reconciliation, restart), while the other sibling and `default` keep theirs; a name that is no
+    /// Instance gets none, and a Hub that cannot answer leaves the decision open rather than deriving a key.
+    #[test]
+    fn provision_hands_each_instance_its_own_hub_credential_and_never_restores_a_revoked_one() {
+        let hub = FakeHub::default();
+        let default = token_of(provision(&hub, "instance-1"));
+        let a = token_of(provision(&hub, "instance-2"));
+        let b = token_of(provision(&hub, "instance-3"));
+        assert!(default != a && a != b && default != b);
+        assert!(orbit_ai_forwarder::is_placeholder_for(
+            a.as_bytes(),
+            "instance-2"
+        ));
+
+        hub.revoke(3);
+        for _wake_reconcile_restart in 0..3 {
+            assert_eq!(provision(&hub, "instance-3"), Provision::Withdrawn);
+            assert_eq!(token_of(provision(&hub, "instance-2")), a);
+            assert_eq!(token_of(provision(&hub, "instance-1")), default);
+        }
+        assert_eq!(provision(&hub, "demo"), Provision::Withdrawn);
+        assert_eq!(provision(&hub, "instance-07"), Provision::Withdrawn);
+        hub.unavailable.set(true);
+        assert_eq!(provision(&hub, "instance-1"), Provision::Unknown);
+    }
+
+    /// A Hub answer that does not name the asking Instance never lands in its container.
+    #[test]
+    fn provision_refuses_a_credential_for_another_instance() {
+        struct Crossed;
+        impl CredentialSource for Crossed {
+            fn fetch(&self, _: i64) -> orbit_ai_forwarder::CredentialDecision {
+                orbit_ai_forwarder::CredentialDecision::Issued {
+                    instance_id: 1,
+                    credential: orbit_ai_forwarder::InstanceCredential::new(issued_for(
+                        "instance-1",
+                        "default",
+                    )),
+                    guarded: false,
+                }
+            }
+        }
+        assert_eq!(provision(&Crossed, "instance-2"), Provision::Unknown);
+    }
+
+    /// Changing the node's NATS seed neither issues, changes nor invalidates an active credential, nor restores a
+    /// revoked one: provisioning reads only the Hub, and the Linux path no longer derives anything from the seed.
+    #[test]
+    fn a_node_seed_rotation_keeps_active_credentials_and_revocations() {
+        let ctx = crate::executor::tests::ctx();
+        std::fs::create_dir_all(&ctx.roles.state).unwrap();
+        let hub = FakeHub::default();
+        let rotate = |seed: &nkeys::KeyPair| {
+            std::fs::write(&ctx.nats_credentials, seed.seed().unwrap()).unwrap();
+        };
+        rotate(&nkeys::KeyPair::new_user());
+        let active = token_of(provision(&hub, "instance-2"));
+        let _ = provision(&hub, "instance-3");
+        hub.revoke(3);
+        rotate(&nkeys::KeyPair::new_user());
+        assert_eq!(token_of(provision(&hub, "instance-2")), active);
+        assert_eq!(provision(&hub, "instance-3"), Provision::Withdrawn);
+        assert_eq!(hub.issued.get(), 2, "a rotation issues nothing");
+        // Without a Hub connection the node derives nothing from its seed.
+        assert!(ctx.nats.is_none());
+        assert_eq!(provision(&Hub(&ctx), "instance-2"), Provision::Unknown);
+        let source = include_str!("rebind.rs");
+        let linux = &source[..source.find("#[cfg(test)]").unwrap()];
+        assert!(!linux.contains(concat!("orbit_ai_forwarder::", "placeholder(")));
+        assert!(!linux.contains(concat!("nats_", "seed(")));
+        let _ = std::fs::remove_dir_all(&ctx.roles.state);
+    }
+
+    /// A policy-only update (the Hub's guard tag or model policy) changes neither the credential nor any settings or
+    /// secret byte, so the running Conn Server is not restarted: the forwarder applies the policy on its next request.
+    #[test]
+    fn a_policy_only_guard_update_hot_reloads_without_restarting_conn_server() {
+        let hub = FakeHub::default();
+        let before = token_of(provision(&hub, INST_NAME));
+        hub.retag(7, true);
+        let after = provision(&hub, INST_NAME);
+        assert_eq!(token_of(after), before);
+
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        expect_converged(&fake, &before);
+        assert!(
+            !sync_provisioned(
+                &local,
+                "orbit-dev",
+                INST_NAME,
+                Some(GATEWAY),
+                provision(&hub, INST_NAME),
+            )
+            .expect("policy-only sync"),
+            "a policy-only update must not restart conn-server"
+        );
+        fake.assert_file_exchanges_finished();
+    }
+
+    /// A copy holding its source's credential (`default`'s, here `instance-1`) never keeps it, even while the Hub cannot
+    /// answer: every Orbit-managed credential file goes, and the next answered sync writes the copy's own.
+    #[test]
+    fn an_unanswered_hub_removes_a_credential_copied_from_another_instance() {
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let source = issued_for("instance-1", "default");
+        let env = orbit_ai_forwarder::container_environment(GATEWAY, &source);
+        let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
+            exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
+        };
+        ex(
+            "GET",
+            ENV_PATH,
+            &[],
+            b"",
+            &file_resp("0600", env.as_bytes()),
+        );
+        for path in [ENV_PATH, DROP_IN_PATH, CODEX_PATH] {
+            ex("DELETE", path, &[], b"", OK);
+        }
+        let agent_dir = agent_resp("directory", "0755", b"");
+        let secret_dir = agent_resp("directory", "0700", b"");
+        for (dir, reply) in [
+            (AGENT_HOME_PATH, &agent_dir),
+            (CONN_ROOT_PATH, &agent_dir),
+            (INST_CONN_DIR_PATH, &agent_dir),
+            (INST_USERDATA_PATH, &agent_dir),
+            (INST_SECRETS_PATH, &secret_dir),
+        ] {
+            ex("HEAD", dir, &[], b"", reply);
+        }
+        ex(
+            "HEAD",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", b""),
+        );
+        ex(
+            "GET",
+            INST_AGY_SECRET_PATH,
+            &[],
+            b"",
+            &agent_resp("file", "0600", source.as_bytes()),
+        );
+        ex("DELETE", INST_AGY_SECRET_PATH, &[], b"", OK);
+        ex("HEAD", CODEX_USER_DIR_PATH, &[], b"", MISSING);
+        ex("HEAD", LEGACY_PATH, &[], b"", MISSING);
+        assert!(
+            sync_provisioned(
+                &local,
+                "orbit-dev",
+                INST_NAME,
+                Some(GATEWAY),
+                Provision::Unknown
+            )
+            .expect("scrub")
+        );
+        fake.assert_file_exchanges_finished();
+    }
+
+    /// While the Hub cannot answer, a container keeps its own credential untouched, and nothing is written.
+    #[test]
+    fn an_unanswered_hub_keeps_the_containers_own_credential() {
+        let fake = stopped_instance_fake(INST_NAME);
+        let local = orbit_incus::Local::at(&fake.socket());
+        let own = issued("own");
+        let env = orbit_ai_forwarder::container_environment(GATEWAY, &own);
+        exchange_for(
+            &fake,
+            INST_NAME,
+            "GET",
+            ENV_PATH,
+            &[],
+            b"",
+            &file_resp("0600", env.as_bytes()),
+        );
+        assert!(
+            !sync_provisioned(
+                &local,
+                "orbit-dev",
+                INST_NAME,
+                Some(GATEWAY),
+                Provision::Unknown
+            )
+            .expect("keep")
         );
         fake.assert_file_exchanges_finished();
     }
@@ -2063,7 +2472,7 @@ mod tests {
         // 1. Existing instance with unrelated user settings + missing grok/antigravity + missing secret file.
         let fake = stopped_instance_fake(INST_NAME);
         let local = orbit_incus::Local::at(&fake.socket());
-        let old_token = orbit_ai_forwarder::placeholder("seed-old", INST_NAME);
+        let old_token = issued("old");
         let before = serde_json::json!({
             "theme": "nord",
             "providerInstances": {
@@ -2139,10 +2548,10 @@ mod tests {
         );
         fake.assert_file_exchanges_finished();
 
-        // 2. Credential rotation: settings.json stays untouched, secret file rotates to the new placeholder.
+        // 2. An explicit Hub reissue: settings.json stays untouched, the secret file takes the new credential.
         let fake = stopped_instance_fake(INST_NAME);
         let local = orbit_incus::Local::at(&fake.socket());
-        let new_token = orbit_ai_forwarder::placeholder("seed-new", INST_NAME);
+        let new_token = issued("new");
         assert_ne!(old_token, new_token);
         let ex = |method, path, headers: &[&str], body: &[u8], reply: &[u8]| {
             exchange_for(&fake, INST_NAME, method, path, headers, body, reply);
@@ -2203,7 +2612,7 @@ mod tests {
         let agent_dir = agent_resp("directory", "0755", b"");
         let secret_dir = agent_resp("directory", "0700", b"");
         let agent_file = agent_resp("file", "0600", b"");
-        let token = orbit_ai_forwarder::placeholder("seed-1", INST_NAME);
+        let token = issued("1");
 
         // 1. Explicit opt-out + custom OAuth auth: neither settings nor secret is rewritten; no Conn restart.
         let fake = stopped_instance_fake(INST_NAME);
@@ -2335,7 +2744,7 @@ mod tests {
         // Orbit placeholder is deleted when forwarding turns off.
         let fake = stopped_instance_fake(INST_NAME);
         let local = orbit_incus::Local::at(&fake.socket());
-        let token = orbit_ai_forwarder::placeholder("seed-1", INST_NAME);
+        let token = issued("1");
         for (dir, reply) in [
             (AGENT_HOME_PATH, &agent_dir),
             (CONN_ROOT_PATH, &agent_dir),
@@ -2439,7 +2848,7 @@ mod tests {
         let fake = stopped_instance_fake(INST_NAME);
         let local = orbit_incus::Local::at(&fake.socket());
         let deadline = Instant::now() + Duration::from_secs(5);
-        let token = orbit_ai_forwarder::placeholder("seed-snap", INST_NAME);
+        let token = issued("snap");
         let env_body =
             orbit_ai_forwarder::container_environment(Ipv4Addr::new(10, 253, 7, 1), &token);
         let agent_dir = agent_resp("directory", "0755", b"");
@@ -2534,7 +2943,7 @@ mod tests {
         let fake = stopped_instance_fake(INST_NAME);
         let local = orbit_incus::Local::at(&fake.socket());
         let deadline = Instant::now() + Duration::from_secs(5);
-        let token = orbit_ai_forwarder::placeholder("seed-oversized", INST_NAME);
+        let token = issued("oversized");
         let env_body =
             orbit_ai_forwarder::container_environment(Ipv4Addr::new(10, 253, 7, 1), &token);
         let agent_dir = agent_resp("directory", "0755", b"");
@@ -2587,7 +2996,7 @@ mod tests {
     fn snapshot_secrets_preflight_and_legacy_delete_faults_preserve_personal_key() {
         let error_reply = b"HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
         let deadline = Instant::now() + Duration::from_secs(5);
-        let token = orbit_ai_forwarder::placeholder("seed-legacy-fault", INST_NAME);
+        let token = issued("legacy-fault");
         let env_body =
             orbit_ai_forwarder::container_environment(Ipv4Addr::new(10, 253, 7, 1), &token);
         let personal_key = b"AIzaSy-personal-gemini-key-12345";
@@ -2684,7 +3093,7 @@ mod tests {
     fn snapshot_secrets_partial_delete_failure_rolls_back_removed_and_ambiguous_personal_secret() {
         let error_reply = b"HTTP/1.0 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
         let deadline = Instant::now() + Duration::from_secs(5);
-        let token = orbit_ai_forwarder::placeholder("seed-rollback", INST_NAME);
+        let token = issued("rollback");
         let env_body =
             orbit_ai_forwarder::container_environment(Ipv4Addr::new(10, 253, 7, 1), &token);
         let personal_key = b"AIzaSy-personal-gemini-key-rollback";
@@ -2843,7 +3252,7 @@ mod tests {
         let fake = stopped_instance_fake(INST_NAME);
         let local = orbit_incus::Local::at(&fake.socket());
         let deadline = Instant::now() + Duration::from_secs(5);
-        let token = orbit_ai_forwarder::placeholder("seed-restore-fault", INST_NAME);
+        let token = issued("restore-fault");
         let env_body =
             orbit_ai_forwarder::container_environment(Ipv4Addr::new(10, 253, 7, 1), &token);
         let personal_key = b"AIzaSy-personal-gemini-key-99999";

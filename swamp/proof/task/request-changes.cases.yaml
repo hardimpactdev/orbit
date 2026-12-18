@@ -1,5 +1,5 @@
-# Correction of a held, approved task (`task:request-changes`, POST /api/v1/tasks/{task}/request-changes and MCP
-# `task-request-changes`): validates the body before it looks up the task, refuses every caller without Gateway access
+# Correction of an approved task, held or published (`task:request-changes`, POST /api/v1/tasks/{task}/request-changes
+# and MCP `task-request-changes`): validates the body before it looks up the task, refuses every caller without Gateway access
 # and every task that is not a top-level automated task held in waiting_for_review with a current approval, and never
 # offers the action or an approval identifier on an ineligible read. Refusals start no Operation, record no request_id
 # and change nothing on the task.
@@ -8,7 +8,8 @@
 # admitted path. Approval revoked, feedback delivered once, changed checked commit, fresh independent reviewer, new
 # held approval and review_approval_id, replay after a lost response and restart, 409 tasks.idempotency_conflict,
 # 409 tasks.approval_stale, 409 tasks.publication_started, 409 tasks.instance_unavailable, a concurrent complete and no
-# publication are proven by the Gateway's isolated workflow tests in
+# publication, and on a published approval the fixup round that wakes the sleeping copy as trusted GitHub feedback does,
+# with replay and busy, merged and ended tasks refused, are proven by the Gateway's isolated workflow tests in
 # crates/gateway/src/api/tasks_request_changes_tests.rs. The 16,000-character feedback bound and a nil request_id are
 # unit-tested in crates/ext-tasks/src/correction.rs.
 command: task:request-changes

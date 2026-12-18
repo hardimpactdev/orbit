@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use conn_contract::attention::{ConnAttentionEventType as Type, ConnAttentionKind as Kind};
+use conn_contract::attention::ConnAttentionKind as Kind;
 use serde_json::{Value, json};
 
 use super::*;
@@ -29,27 +29,21 @@ fn iso(ms: u64) -> String {
     conn_support::time::iso_from_ms(ms)
 }
 
-fn open(path: &std::path::Path, clock: &Arc<ManualClock>, on: bool) -> Store {
+fn open(path: &std::path::Path, clock: &Arc<ManualClock>) -> Store {
     let mut store = Store::open(path).unwrap();
     store.set_clock(clock.clone());
-    if on {
-        store.attention = Some(Arc::new(tokio::sync::Notify::new()));
-    }
+    // Title refreshes stay on, as on a native host: they must not touch the attention tables.
+    store.thread_push = Some(Arc::new(tokio::sync::Notify::new()));
     store
 }
 
 impl Fixture {
-    fn new(on: bool) -> Self {
-        Self::with_thread(on, json!({}))
-    }
-
-    /// A thread with `extra` laid over a plain top-level thread, created idle.
-    fn with_thread(on: bool, extra: Value) -> Self {
+    fn new() -> Self {
         let path =
             std::env::temp_dir().join(format!("conn-attention-{}.sqlite", conn_support::uuid_v4()));
         let clock = Arc::new(ManualClock::at(T0));
-        let store = open(&path, &clock, on);
-        let mut thread = json!({
+        let store = open(&path, &clock);
+        let thread = json!({
             "id": "t",
             "projectId": "p",
             "title": "Fix the build",
@@ -59,9 +53,6 @@ impl Fixture {
             "deletedAt": null,
             "lastVisitedAt": null,
         });
-        for (key, value) in extra.as_object().unwrap() {
-            thread[key] = value.clone();
-        }
         let mut fixture = Self {
             store,
             clock,
@@ -126,8 +117,8 @@ impl Fixture {
         });
     }
 
-    fn outbox(&self) -> Vec<AttentionOutboxRow> {
-        due(self.store.raw(), u64::MAX >> 2, 100).unwrap()
+    fn shell(&self) -> Value {
+        self.store.stored_shell("t").unwrap().unwrap()
     }
 
     /// Every shell change recorded so far, oldest first.
@@ -138,59 +129,141 @@ impl Fixture {
             .unwrap_or_default()
     }
 
-    fn sent(&self) -> Vec<(Type, Option<Kind>, Option<String>)> {
-        self.outbox()
-            .into_iter()
-            .map(|row| (row.event_type, row.kind, row.request_id))
-            .collect()
+    fn count(&self, table: &str) -> i64 {
+        self.store
+            .raw()
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap()
     }
 }
 
-fn raised(kind: Kind, request: Option<&str>) -> (Type, Option<Kind>, Option<String>) {
-    (Type::Attention, Some(kind), request.map(str::to_owned))
+/// Every row of `table` with every column as SQL text (`quote`), in rowid order: equal dumps
+/// mean byte-for-byte equal rows.
+fn dump(conn: &rusqlite::Connection, table: &str) -> Vec<String> {
+    let columns: Vec<String> = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(1))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let select = columns
+        .iter()
+        .map(|c| format!("quote(\"{c}\")"))
+        .collect::<Vec<_>>()
+        .join(" || '|' || ");
+    conn.prepare(&format!(
+        "SELECT {select} FROM {table} ORDER BY {}",
+        columns.join(", ")
+    ))
+    .unwrap()
+    .query_map([], |row| row.get::<_, String>(0))
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
 }
 
-fn cleared(request: Option<&str>) -> (Type, Option<Kind>, Option<String>) {
-    (Type::AttentionCleared, None, request.map(str::to_owned))
+/// The schema text SQLite stores for the attention tables and indexes.
+fn schema_of(conn: &rusqlite::Connection) -> Vec<String> {
+    conn.prepare(
+        "SELECT type || ' ' || name || ' ' || COALESCE(sql, '') FROM sqlite_master
+         WHERE name LIKE 'attention_%' ORDER BY name",
+    )
+    .unwrap()
+    .query_map([], |row| row.get::<_, String>(0))
+    .unwrap()
+    .collect::<rusqlite::Result<_>>()
+    .unwrap()
+}
+
+fn shell_with(extra: Value) -> Value {
+    let mut row = json!({
+        "id": "t", "title": "T", "lineage": {}, "archivedAt": null, "deletedAt": null,
+        "status": "running", "latestRunId": "r1", "pendingRuntimeRequest": null,
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        row[key] = value.clone();
+    }
+    row
 }
 
 #[test]
-fn each_kind_is_raised_once() {
-    let mut f = Fixture::new(true);
-    f.run("r1", 1, "running");
-    f.request("q1", "command", "pending");
-    f.request("q1", "command", "resolved");
-    f.request("q2", "user_input", "pending");
-    f.request("q2", "user_input", "resolved");
-    f.run("r1", 1, "completed");
-    f.run("r2", 2, "running");
-    f.run("r2", 2, "failed");
+fn shell_need_names_each_kind() {
+    let request =
+        |kind: &str| shell_with(json!({"pendingRuntimeRequest": {"id": "q1", "kind": kind}}));
     assert_eq!(
-        f.sent(),
-        vec![
-            raised(Kind::Approval, Some("q1")),
-            cleared(Some("q1")),
-            raised(Kind::Input, Some("q2")),
-            cleared(Some("q2")),
-            raised(Kind::TurnFinished, None),
-            raised(Kind::TurnFailed, None),
-        ]
+        shell_need(&request("command")),
+        Some((Kind::Approval, Some("q1".into()), "q1".into()))
     );
-    let rows = f.outbox();
-    assert_eq!(rows[0].thread_title.as_deref(), Some("Fix the build"));
-    assert_eq!(rows[1].thread_title, None, "a clear carries no title");
-    assert!(
-        rows.iter()
-            .all(|row| row.thread_id == "t" && row.event_id.len() == 26)
+    assert_eq!(
+        shell_need(&request("user_input")),
+        Some((Kind::Input, Some("q1".into()), "q1".into()))
     );
-    let event = rows[4].to_event("env");
-    assert_eq!(event.environment_id, "env");
-    assert_eq!(event.occurred_at, rows[4].occurred_at);
+    assert_eq!(
+        shell_need(&request("auth_refresh")),
+        None,
+        "not an approval"
+    );
+    assert_eq!(
+        shell_need(&shell_with(json!({"pendingRuntimeRequest": {"id": "q1"}}))),
+        None,
+        "a request without a kind"
+    );
+    assert_eq!(
+        shell_need(&shell_with(json!({"status": "failed"}))),
+        Some((Kind::TurnFailed, None, "r1".into()))
+    );
+    assert_eq!(
+        shell_need(&shell_with(json!({"status": "completed"}))),
+        Some((Kind::TurnFinished, None, "r1".into()))
+    );
+    assert_eq!(shell_need(&shell_with(json!({}))), None, "a running turn");
+    assert_eq!(
+        shell_need(&shell_with(
+            json!({"status": "completed", "latestRunId": null})
+        )),
+        None,
+        "no run"
+    );
 }
 
+#[test]
+fn a_monitor_holds_a_wake_completion_but_a_pull_request_watch_does_not() {
+    let wake = |task: &str| {
+        shell_with(json!({
+            "status": "completed",
+            "latestRunBackgroundWake": true,
+            "pendingBackgroundTasks": [{"taskId": task, "kind": "monitor"}],
+        }))
+    };
+    assert_eq!(shell_need(&wake("m1")), None);
+    assert_eq!(
+        shell_need(&wake("pull-request-watch:github.com/a/b#1")),
+        Some((Kind::TurnFinished, None, "r1".into()))
+    );
+}
+
+#[test]
+fn only_listed_top_level_threads_are_eligible() {
+    assert!(eligible(&shell_with(json!({}))));
+    let fork = json!({"lineage": {"parentThreadId": "p", "relationshipToParent": "fork", "rootThreadId": "p"}});
+    assert!(eligible(&shell_with(fork)), "a fork is top level");
+    let subagent = json!({"lineage": {"parentThreadId": "p", "relationshipToParent": "subagent", "rootThreadId": "p"}});
+    let delegated = json!({"delegatedFrom": {"environmentId": "e", "threadId": "x"}});
+    let side_chat = json!({"lineage": {"parentThreadId": "p", "relationshipToParent": "fork", "rootThreadId": "p", "sideChat": true}});
+    let archived = json!({"archivedAt": iso(T0)});
+    let deleted = json!({"deletedAt": iso(T0)});
+    for extra in [subagent, delegated, side_chat, archived, deleted] {
+        assert!(!eligible(&shell_with(extra.clone())), "{extra}");
+    }
+}
+
+/// A pending secret reaches the stored shell as a blocking `user_input` request.
 #[test]
 fn a_pending_secret_is_input() {
-    let mut f = Fixture::new(true);
+    let mut f = Fixture::new();
     f.run("r1", 1, "running");
     f.tick(1_000);
     let item = json!({
@@ -201,19 +274,21 @@ fn a_pending_secret_is_input() {
         tx.append(Draft::new("t", "turn-item.updated", item))
             .unwrap();
     });
-    assert_eq!(f.sent(), vec![raised(Kind::Input, Some("secret-1"))]);
+    assert_eq!(
+        shell_need(&f.shell()),
+        Some((Kind::Input, Some("secret-1".into()), "secret-1".into()))
+    );
 }
 
 /// A request answered behind the shown one changes only `openRequests`: the shell row moves
 /// (a shell change the event stream reads), and no attention or thread-push row is written.
 #[test]
 fn a_hidden_answer_changes_open_requests_and_nothing_else() {
-    let mut f = Fixture::new(true);
-    f.store.thread_push = Some(Arc::new(tokio::sync::Notify::new()));
+    let mut f = Fixture::new();
     f.run("r1", 1, "running");
     f.request("q1", "user_input", "pending");
     f.request("p1", "command", "pending");
-    let shell = f.store.stored_shell("t").unwrap().unwrap();
+    let shell = f.shell();
     assert_eq!(shell["pendingRuntimeRequest"]["id"], "p1");
     let open: Vec<&str> = shell["openRequests"]
         .as_array()
@@ -223,19 +298,10 @@ fn a_hidden_answer_changes_open_requests_and_nothing_else() {
         .collect();
     assert_eq!(open, ["q1", "p1"]);
     assert_eq!(shell["openRequests"][0]["kind"], "user_input");
-    let attention = f.outbox().len();
-    let pushes = |f: &Fixture| -> i64 {
-        f.store
-            .raw()
-            .query_row("SELECT count(*) FROM thread_push_outbox", [], |row| {
-                row.get(0)
-            })
-            .unwrap()
-    };
-    let (pushes_before, changes_before) = (pushes(&f), f.changes());
+    let (pushes_before, changes_before) = (f.count("thread_push_outbox"), f.changes());
 
     f.request("q1", "user_input", "resolved");
-    let shell = f.store.stored_shell("t").unwrap().unwrap();
+    let shell = f.shell();
     assert_eq!(shell["pendingRuntimeRequest"]["id"], "p1");
     assert_eq!(
         shell["openRequests"],
@@ -247,309 +313,77 @@ fn a_hidden_answer_changes_open_requests_and_nothing_else() {
         changes.last().unwrap()["thread"]["openRequests"][0]["id"],
         "p1"
     );
-    assert_eq!(f.outbox().len(), attention, "no attention row");
-    assert_eq!(pushes(&f), pushes_before, "no thread-push row");
+    assert_eq!(f.count("attention_outbox"), 0, "no attention row");
+    assert_eq!(
+        f.count("thread_push_outbox"),
+        pushes_before,
+        "no thread-push row"
+    );
 
     f.request("p1", "command", "resolved");
-    let shell = f.store.stored_shell("t").unwrap().unwrap();
-    assert!(shell.get("openRequests").is_none(), "{shell}");
+    assert!(f.shell().get("openRequests").is_none());
 }
 
+/// Regression for plan 227, 2D-3: a store an older release left with unsent attention rows
+/// keeps its tables, indexes and rows byte for byte through approvals, answers, turn ends,
+/// renames, visits and two restarts. Nothing reads, sends, retries or deletes them.
 #[test]
-fn nothing_is_written_when_attention_is_off() {
-    let mut f = Fixture::new(false);
-    f.run("r1", 1, "running");
-    f.request("q1", "command", "pending");
-    f.run("r1", 1, "completed");
-    assert!(f.outbox().is_empty());
-}
+fn historical_attention_rows_survive_restarts_unchanged() {
+    let mut f = Fixture::new();
+    // What the removed writer left: one row due long ago, one mid-retry, one in its grace,
+    // a clear, and the sent keys.
+    f.store
+        .raw()
+        .execute_batch(
+            "INSERT INTO attention_outbox (event_id, type, kind, thread_id, request_id,
+               occurred_at, thread_title, created_ms, next_attempt_ms, attempts) VALUES
+             ('01JOLD00000000000000000001', 'attention', 'approval', 't', 'q0',
+              '2026-11-01T00:00:00.000Z', 'Old title', 1, 0, 0),
+             ('01JOLD00000000000000000002', 'attention', 'turn_finished', 't', NULL,
+              '2026-11-01T00:00:01.000Z', 'Old title', 2, 1795000000500, 3),
+             ('01JOLD00000000000000000003', 'attention_cleared', NULL, 't', 'q0',
+              '2026-11-01T00:00:02.000Z', NULL, 3, 9223372036854775807, 0),
+             ('01JOLD00000000000000000004', 'attention', 'turn_finished', 't', NULL,
+              '2026-11-01T00:00:03.000Z', 'Old title', 1795000000000, 1795000004000, 0);
+             INSERT INTO attention_sent (thread_id, key, request_id, sent_ms, cleared) VALUES
+             ('t', 'approval:q0', 'q0', 1, 1),
+             ('t', 'turn_finished:r0', NULL, 2, 0);",
+        )
+        .unwrap();
+    let before = (
+        dump(f.store.raw(), "attention_outbox"),
+        dump(f.store.raw(), "attention_sent"),
+        schema_of(f.store.raw()),
+    );
+    assert_eq!(before.0.len(), 4);
+    assert_eq!(before.1.len(), 2);
+    assert_eq!(before.2.len(), 4, "two tables, two indexes: {:?}", before.2);
 
-#[test]
-fn delegated_children_side_chats_and_archived_threads_are_skipped() {
-    let subagent = json!({"lineage": {"parentThreadId": "p", "relationshipToParent": "subagent", "rootThreadId": "p"}});
-    let delegated = json!({"delegatedFrom": {"environmentId": "e", "threadId": "x"}});
-    let side_chat = json!({"lineage": {"parentThreadId": "p", "relationshipToParent": "fork", "rootThreadId": "p", "sideChat": true}});
-    let archived = json!({"archivedAt": iso(T0)});
-    for extra in [subagent, delegated, side_chat, archived] {
-        let mut f = Fixture::with_thread(true, extra.clone());
-        f.run("r1", 1, "running");
-        f.request("q1", "command", "pending");
-        f.request("q1", "command", "resolved");
-        f.run("r1", 1, "completed");
-        assert!(f.outbox().is_empty(), "{extra}");
+    for restart in 0..2 {
+        // The shell changes the removed writer acted on, including the ones that cleared,
+        // cancelled or aged out its rows.
+        let run = format!("r{}", restart + 1);
+        f.run(&run, restart + 1, "running");
+        f.request(&format!("q{restart}"), "command", "pending");
+        f.request(&format!("q{restart}"), "command", "resolved");
+        f.run(&run, restart + 1, "completed");
+        f.update_thread(json!({"title": format!("Renamed {restart}")}));
+        f.update_thread(json!({"lastVisitedAt": iso(f.now())}));
+        f.tick(2 * 60 * 60 * 1000);
+        let reopened = open(&f.path, &f.clock);
+        f.store = reopened;
+        let after = (
+            dump(f.store.raw(), "attention_outbox"),
+            dump(f.store.raw(), "attention_sent"),
+            schema_of(f.store.raw()),
+        );
+        assert_eq!(after, before, "after restart {restart}");
     }
-}
-
-#[test]
-fn a_fork_is_a_top_level_thread() {
-    let fork = json!({"lineage": {"parentThreadId": "p", "relationshipToParent": "fork", "rootThreadId": "p"}});
-    let mut f = Fixture::with_thread(true, fork);
-    f.run("r1", 1, "running");
-    f.run("r1", 1, "completed");
-    assert_eq!(f.sent(), vec![raised(Kind::TurnFinished, None)]);
-}
-
-#[test]
-fn auth_refresh_requests_are_not_approvals() {
-    let mut f = Fixture::new(true);
-    f.run("r1", 1, "running");
-    f.request("q1", "auth_refresh", "pending");
-    assert!(f.outbox().is_empty());
-}
-
-#[test]
-fn a_snoozed_thread_holds_back_completions_but_not_approvals() {
-    let mut f = Fixture::new(true);
-    f.run("r1", 1, "running");
-    let until = iso(f.now() + 60 * 60 * 1000);
-    f.update_thread(json!({"snoozedUntil": until, "snoozedAt": iso(f.now())}));
-    f.run("r1", 1, "completed");
-    assert!(f.outbox().is_empty(), "a completion while snoozed");
-    f.run("r2", 2, "running");
-    f.request("q1", "command", "pending");
-    assert_eq!(f.sent(), vec![raised(Kind::Approval, Some("q1"))]);
-    f.request("q1", "command", "resolved");
-    f.request("q2", "user_input", "pending");
-    f.request("q2", "user_input", "resolved");
-    f.run("r2", 2, "failed");
     assert_eq!(
-        f.sent(),
-        vec![
-            raised(Kind::Approval, Some("q1")),
-            cleared(Some("q1")),
-            raised(Kind::Input, Some("q2")),
-            cleared(Some("q2")),
-            raised(Kind::TurnFailed, None),
-        ],
-        "a newer question and a newer failure raise the thread's hand"
+        shell_need(&f.shell()),
+        Some((Kind::TurnFinished, None, "r2".into())),
+        "the event stream still classifies the thread"
     );
-}
-
-#[test]
-fn a_question_older_than_the_snooze_waits() {
-    let mut f = Fixture::new(true);
-    f.run("r1", 1, "running");
-    let shell = |snoozed: bool| {
-        let mut row = json!({
-            "id": "t", "title": "T", "lineage": {}, "archivedAt": null, "deletedAt": null,
-            "status": "running", "latestRunId": "r1",
-            "pendingRuntimeRequest": {"id": "q1", "kind": "user_input", "createdAt": iso(T0)},
-        });
-        if snoozed {
-            row["snoozedUntil"] = json!(iso(T0 + 3_600_000));
-            row["snoozedAt"] = json!(iso(T0 + 1_000));
-        }
-        row
-    };
-    let need = need(&shell(true)).unwrap();
-    assert!(snoozed(&shell(true), &need, T0 + 2_000));
-    assert!(
-        !snoozed(&shell(true), &need, T0 + 3_600_001),
-        "the snooze ended"
-    );
-    assert!(!snoozed(&shell(false), &need, T0 + 2_000));
-}
-
-#[test]
-fn the_first_shell_row_never_raises() {
-    let mut f = Fixture::new(true);
-    f.tick(1_000);
-    let at = iso(f.now());
-    let thread = json!({
-        "id": "u", "projectId": "p", "title": "Imported",
-        "lineage": {"parentThreadId": null, "relationshipToParent": null, "rootThreadId": "u"},
-        "createdAt": at, "archivedAt": null, "deletedAt": null,
-    });
-    let run = json!({"id": "r1", "ordinal": 1, "status": "completed", "requestedAt": at, "startedAt": at, "completedAt": at});
-    f.write(|tx| {
-        tx.append(Draft::new("u", "thread.created", thread))
-            .unwrap();
-        tx.append(Draft::new("u", "run.updated", run)).unwrap();
-    });
-    assert!(f.outbox().is_empty());
-}
-
-#[test]
-fn a_key_is_sent_once() {
-    let mut f = Fixture::new(true);
-    f.run("r1", 1, "running");
-    f.request("a", "command", "pending");
-    f.request("b", "command", "pending");
-    // `b` is answered, so the shell shows `a` again: it was sent, so it is not sent again.
-    f.request("b", "command", "resolved");
-    // A rename of a finished thread changes the shell, not the key.
-    f.request("a", "command", "resolved");
-    f.run("r1", 1, "completed");
-    f.update_thread(json!({"title": "Renamed"}));
-    assert_eq!(
-        f.sent(),
-        vec![
-            raised(Kind::Approval, Some("a")),
-            raised(Kind::Approval, Some("b")),
-            cleared(Some("b")),
-            cleared(Some("a")),
-            raised(Kind::TurnFinished, None),
-        ]
-    );
-}
-
-#[test]
-fn a_request_still_pending_under_a_newer_one_is_not_cleared() {
-    let mut f = Fixture::new(true);
-    f.run("r1", 1, "running");
-    f.request("a", "command", "pending");
-    f.request("b", "command", "pending");
-    assert_eq!(
-        f.sent(),
-        vec![
-            raised(Kind::Approval, Some("a")),
-            raised(Kind::Approval, Some("b")),
-        ]
-    );
-}
-
-#[test]
-fn opening_the_thread_clears_what_was_sent() {
-    let mut f = Fixture::new(true);
-    f.update_thread(json!({"lastVisitedAt": iso(f.now())}));
-    assert!(f.outbox().is_empty(), "nothing was sent, so nothing clears");
-    f.run("r1", 1, "running");
-    f.run("r1", 1, "completed");
-    f.update_thread(json!({"lastVisitedAt": iso(f.now())}));
-    f.update_thread(json!({"lastVisitedAt": iso(f.now())}));
-    assert_eq!(
-        f.sent(),
-        vec![raised(Kind::TurnFinished, None), cleared(None)],
-        "the second visit has nothing left to clear"
-    );
-}
-
-#[test]
-fn the_outbox_survives_a_restart() {
-    let mut f = Fixture::new(true);
-    f.run("r1", 1, "running");
-    f.run("r1", 1, "completed");
-    let before = f.outbox();
-    assert_eq!(before.len(), 1);
-    let reopened = open(&f.path, &f.clock, true);
-    f.store = reopened;
-    assert_eq!(f.outbox(), before);
-    assert_eq!(next_due(f.store.raw()).unwrap(), Some(before[0].created_ms));
-}
-
-#[test]
-fn delivery_retry_and_stale_drop_change_only_their_row() {
-    let mut f = Fixture::new(true);
-    f.run("r1", 1, "running");
-    f.request("q1", "command", "pending");
-    f.request("q1", "command", "resolved");
-    let rows = f.outbox();
-    assert_eq!(rows.len(), 2);
-    let conn = f.store.raw();
-    retry(conn, rows[0].outbox_id, 1, T0 + 999_999).unwrap();
-    let due_now = due(conn, f.now(), 10).unwrap();
-    assert_eq!(due_now.len(), 1, "the retried row waits");
-    assert_eq!(due_now[0].outbox_id, rows[1].outbox_id);
-    delivered(conn, rows[1].outbox_id).unwrap();
-    assert_eq!(next_due(conn).unwrap(), Some(T0 + 999_999));
-    let again = due(conn, T0 + 999_999, 10).unwrap();
-    assert_eq!(again[0].attempts, 1);
-    assert_eq!(drop_older(conn, rows[0].created_ms + 1).unwrap(), 1);
-    assert_eq!(next_due(conn).unwrap(), None);
-}
-
-fn wake_shell(run: &str, completed: bool, monitor: bool) -> Value {
-    json!({
-        "id": "t", "title": "T", "lineage": {}, "archivedAt": null, "deletedAt": null,
-        "status": if completed { "completed" } else { "running" },
-        "latestRunId": run,
-        "latestRunCompletedAt": iso(T0),
-        "latestRunBackgroundWake": true,
-        "pendingRuntimeRequest": null,
-        "pendingBackgroundTasks": if monitor {
-            json!([{"taskId": "m1", "kind": "monitor", "description": "tail"}])
-        } else {
-            json!([{"taskId": "pull-request-watch:github.com/a/b#1", "kind": "monitor", "description": "pr"}])
-        },
-    })
-}
-
-#[test]
-fn a_wake_completion_waits_out_the_grace_and_a_new_run_cancels_it() {
-    let f = Fixture::new(true);
-    let conn = f.store.raw();
-    // A Monitor still runs: its progress wake's completion is not raised.
-    assert!(
-        !record(
-            conn,
-            "t",
-            Some(&wake_shell("w1", false, true)),
-            &wake_shell("w1", true, true),
-            T0,
-            &iso(T0)
-        )
-        .unwrap()
-    );
-    // A pull request watch does not hold it: it is raised after the grace.
-    assert!(
-        record(
-            conn,
-            "t",
-            Some(&wake_shell("w1", false, false)),
-            &wake_shell("w1", true, false),
-            T0,
-            &iso(T0)
-        )
-        .unwrap()
-    );
-    assert!(
-        due(conn, T0 + RELEASED_COMPLETION_GRACE_MS - 1, 10)
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        due(conn, T0 + RELEASED_COMPLETION_GRACE_MS, 10)
-            .unwrap()
-            .len(),
-        1
-    );
-    // A new run inside the grace drops it.
-    record(
-        conn,
-        "t",
-        Some(&wake_shell("w1", true, false)),
-        &wake_shell("w2", false, false),
-        T0 + 1_000,
-        &iso(T0 + 1_000),
-    )
-    .unwrap();
-    assert_eq!(next_due(conn).unwrap(), None);
-}
-
-#[test]
-fn a_completion_past_its_grace_is_kept_when_a_run_starts() {
-    let f = Fixture::new(true);
-    let conn = f.store.raw();
-    record(
-        conn,
-        "t",
-        Some(&wake_shell("w1", false, false)),
-        &wake_shell("w1", true, false),
-        T0,
-        &iso(T0),
-    )
-    .unwrap();
-    let later = T0 + RELEASED_COMPLETION_GRACE_MS + 1;
-    record(
-        conn,
-        "t",
-        Some(&wake_shell("w1", true, false)),
-        &wake_shell("w2", false, false),
-        later,
-        &iso(later),
-    )
-    .unwrap();
-    assert_eq!(due(conn, later, 10).unwrap().len(), 1);
 }
 
 #[test]

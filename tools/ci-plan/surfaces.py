@@ -99,8 +99,9 @@ TRUSTED_PROSE = ("monorepo/README.md",)
 
 # Orbit sources that define the NATS wire Conn speaks (subjects, messages, the realtime config).
 # Conn reaches them over the network, not a path dependency: conn-orbit decodes Orbit's record
-# envelopes itself and conn-server pulls TARGET_NOTICES, each through its own async-nats client
-# (the orbit-php orbit-nats pin is retired). So every direct async-nats user is a wire user.
+# envelopes itself through its own async-nats client (conn-server's TARGET_NOTICES client went
+# with managed mode in 2D-3; the orbit-php orbit-nats pin is retired). So every direct
+# async-nats user is a wire user.
 NATS_WIRE = ("crates/proto/", "crates/gateway-websockets/")
 NATS_CRATE = "async-nats"
 # Schema inputs: Orbit's API document, the shared fixtures both products decode, and the checker

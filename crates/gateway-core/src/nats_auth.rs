@@ -184,7 +184,7 @@ pub fn issue_node_key() -> (String, String) {
 /// What a node's agent may publish and subscribe to: pull, acknowledge (and send progress for) its
 /// own orders, publish its own receipts and observations, put its own presence and state keys
 /// ([`orbit_proto::kv`]), receive replies on its own inbox and the Gateway's calls on its own `.rpc` subject, write objects into its own out-bucket and ask the Gateway's object relay for its own in-bucket's objects
-/// ([`orbit_proto::object`]). A node can request its model guard snapshot and receive committed guard updates.
+/// ([`orbit_proto::object`]). A node can request its model guard snapshot, its Instances' AI Router credentials and receive committed guard updates.
 /// Nothing else: no other node's orders or objects, no order publish, no stream changes, and
 /// no JetStream read API on any bucket, as the server sends a read's answer to whatever reply subject a request names.
 pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<String>, Vec<String>) {
@@ -212,6 +212,7 @@ pub fn node_permissions(prefix: &str, node: &str, websocket: bool) -> (Vec<Strin
     publish.push(subject::object_read(prefix, node));
     publish.push(orbit_ai_forwarder::snapshot_subject(prefix, node));
     publish.push(orbit_ai_forwarder::task_guard_subject(prefix, node));
+    publish.push(orbit_ai_forwarder::credential_subject(prefix, node));
     publish.push(orbit_ai_forwarder::activation_subject(prefix, node));
     let mut subscribe = vec![
         format!("{}.>", subject::inbox(node)),
@@ -1672,6 +1673,7 @@ mod unit_tests {
         assert!(publish.contains(&json!("alt.agent.a.progress")));
         assert!(publish.contains(&json!("alt.agent.a.schedule_runs")));
         assert!(publish.contains(&json!("alt.agent.a.power")));
+        assert!(publish.contains(&json!("alt.agent.a.ai_router_credential")));
         assert_eq!(
             subscribe,
             &vec![

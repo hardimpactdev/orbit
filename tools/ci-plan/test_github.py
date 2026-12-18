@@ -1625,7 +1625,7 @@ class StationProtectedChecksTests(unittest.TestCase):
         self.assertEqual(result["merge_group"], {"run_id": 520, "run_attempt": 1, "head_sha": station_sha})
 
         # 3. Any drifted Station input between station_sha and MAIN_SHA fails closed.
-        for drift in ({"server": "s2"}, {"gw_ops": "g2"}, {"notices": "n2"}, {"wf": "w2"}):
+        for drift in ({"server": "s2"}, {"gw_ops": "g2"}, {"github_pr": "p2"}, {"wf": "w2"}):
             with self.subTest(drift=drift):
                 queue = self.queue()
                 queue.commit(station_sha, station_tree)

@@ -98,6 +98,7 @@ pub(crate) fn surface_label(surface: &PanelSurface, addons: &[PanelAddon]) -> St
         PanelSurface::Kind(tab) => panel_tab_label(tab, addons).to_owned(),
         PanelSurface::File(path) => PanelSurface::file_title(path).to_owned(),
         PanelSurface::Browser(_) => panel_tab_label(&RightPanelTab::Browser, addons).to_owned(),
+        PanelSurface::OrbitDocument(document) => document.short_title(),
     }
 }
 
@@ -107,6 +108,9 @@ pub(crate) fn surface_label(surface: &PanelSurface, addons: &[PanelAddon]) -> St
 pub(crate) fn surface_ax_slug(surface: &PanelSurface, label: &str) -> String {
     match surface {
         PanelSurface::Browser(id) => format!("browser.{id}"),
+        PanelSurface::OrbitDocument(document) => {
+            format!("orbit-document.{}.{}", document.project(), document.entry())
+        }
         PanelSurface::Kind(RightPanelTab::Addon(id)) => format!("addon.{id}"),
         _ => label.to_ascii_lowercase().replace(' ', "-"),
     }
@@ -123,6 +127,7 @@ pub(crate) fn surface_icon_path(
         PanelSurface::Kind(tab) => panel_tab_icon_path(tab, addons),
         PanelSurface::File(path) => crate::file_icons::file_icon(path, appearance).asset,
         PanelSurface::Browser(_) => panel_tab_icon_path(&RightPanelTab::Browser, addons),
+        PanelSurface::OrbitDocument(_) => panel_tab_icon_path(&RightPanelTab::Files, addons),
     }
 }
 
