@@ -847,6 +847,13 @@ impl ConnApp {
             .is_some_and(|slot| slot.engine.stored(id))
     }
 
+    #[cfg(test)]
+    pub(crate) fn primary_engine_stored_for_test(&self, id: &str) -> bool {
+        self.server_url
+            .as_deref()
+            .is_some_and(|env| self.engine_stored_for_test(env, id))
+    }
+
     /// Test helper: the device database a launch with `CONN_GPUI_CONFIG_DIR=<config_dir>`
     /// uses, resolved as the app does (`None` in demo mode). Tests pass the directory rather
     /// than set the variable, which would move every parallel test's stores.

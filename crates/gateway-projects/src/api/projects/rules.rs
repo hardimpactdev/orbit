@@ -186,10 +186,11 @@ pub fn check_branch(e: &mut Errors, field: &'static str, b: &str) -> bool {
     ok
 }
 
-/// `.` for a package type, else a normalized relative path of letters, digits, `.`, `_`
-/// and `-` segments, at most 255.
+/// `.` for a package or monorepo type, else a normalized relative path of letters, digits, `.`,
+/// `_` and `-` segments, at most 255. A monorepo at `.` serves no web pages: its Instances answer
+/// no `web_port` and take no Route until one sets a web root of its own.
 pub fn valid_root(r: &str, kind: ProjectType) -> bool {
-    (kind.is_package() && r == ".") || valid_web_root(r)
+    ((kind.is_package() || kind == ProjectType::Monorepo) && r == ".") || valid_web_root(r)
 }
 
 /// A normalized relative path of letters, digits, `.`, `_` and `-` segments, at most 255: a
@@ -395,7 +396,9 @@ mod tests {
         assert!(valid_root("public", ProjectType::LaravelApp));
         assert!(valid_root("apps/web/public", ProjectType::Monorepo));
         assert!(valid_root(".", ProjectType::NodePackage));
+        assert!(valid_root(".", ProjectType::Monorepo));
         assert!(!valid_root(".", ProjectType::LaravelApp));
+        assert!(!valid_root(".", ProjectType::SymfonyApp));
         for bad in ["", "/public", "public/", "a//b", "a/../b", "a b"] {
             assert!(!valid_root(bad, ProjectType::LaravelApp), "{bad}");
         }

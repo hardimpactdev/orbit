@@ -16,11 +16,12 @@ use super::{
 use crate::a11y::ConnA11yExt as _;
 
 /// Fast check for whether user message text may contain an inline thread, Orbit document or
-/// file link.
+/// file link. Thread links go by [`conn_desktop::control::find_thread_link`], so every scheme
+/// the parser reads (`conn://`, `conn-dev://`, `orbit://`, `orbit-dev://`, `t3-thread://`) counts,
+/// in any case.
 fn may_have_inline_links(text: &str) -> bool {
-    text.contains("conn://thread/")
+    conn_desktop::control::find_thread_link(text, 0).is_some()
         || text.contains("://document/")
-        || text.contains("t3-thread://")
         || text.contains("file://")
         || text.contains("](")
 }
@@ -52,7 +53,8 @@ pub(super) struct UserBubble<'a> {
 
 impl ChatView {
     /// Renders user message text: plain selectable text in the common case, or inline thread/file
-    /// link chips when the text contains `conn://thread/...`, `file://...`, or Markdown links.
+    /// link chips when the text contains `conn://thread/...`, `orbit://thread/...`, `file://...`, or
+    /// Markdown links.
     fn render_user_text(
         &self,
         id: &str,
@@ -444,5 +446,31 @@ impl ChatView {
             );
         }
         row.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_have_inline_links;
+
+    #[test]
+    fn every_thread_link_scheme_may_be_an_inline_link() {
+        for text in [
+            "see conn://thread/e/t",
+            "see conn-dev://thread/e/t",
+            "see orbit://thread/e/t",
+            "see orbit-dev://thread/e/t",
+            "see ORBIT://Thread/e/t",
+            "see t3-thread://v2/e/t",
+            "see t3-thread://v1/t",
+            "see orbit://document/orbit/1",
+            "see file:///tmp/a.rs",
+            "see [a](b)",
+        ] {
+            assert!(may_have_inline_links(text), "{text}");
+        }
+        for text in ["plain words", "orbit://task/42", "orbit thread e/t", ""] {
+            assert!(!may_have_inline_links(text), "{text}");
+        }
     }
 }

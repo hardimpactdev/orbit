@@ -48,7 +48,8 @@ pub const STATE_FRESH_SECS: i64 = 75;
 ///
 /// Every serialized report also carries `known_roles`: the [`crate::ROLES`] of the `orbit-proto` the agent was built
 /// with ([`KnownRoles`]). The Gateway reads it from the same bytes to send a newer role (`dns`) only to an agent that
-/// accepts it; an agent from before the field sends none.
+/// accepts it; an agent from before the field sends none. `capabilities` ([`crate::CAPABILITIES`]) works the same way
+/// for newer orders such as `dns.converge`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct NodeState {
@@ -144,10 +145,12 @@ impl Serialize for NodeState {
             #[serde(flatten, serialize_with = "fields")]
             state: &'a NodeState,
             known_roles: &'static [&'static str],
+            capabilities: &'static [&'static str],
         }
         Report {
             state: self,
             known_roles: crate::ROLES,
+            capabilities: crate::CAPABILITIES,
         }
         .serialize(serializer)
     }
@@ -165,9 +168,18 @@ impl<'de> Deserialize<'de> for NodeState {
 pub struct KnownRoles {
     #[serde(default)]
     pub known_roles: Option<Vec<String>>,
+    /// The agent's [`crate::CAPABILITIES`]; empty for an agent built before reports carried them.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 impl KnownRoles {
+    /// Whether the agent said it can do `capability` ([`crate::CAPABILITIES`]).
+    #[must_use]
+    pub fn supports(&self, capability: &str) -> bool {
+        self.capabilities.iter().any(|c| c == capability)
+    }
+
     /// Whether the agent said it accepts `role`.
     #[must_use]
     pub fn knows(&self, role: &str) -> bool {
@@ -357,6 +369,18 @@ mod tests {
             serde_json::from_value::<NodeState>(legacy).unwrap(),
             original
         );
+    }
+
+    #[test]
+    fn reports_announce_dns_converge_and_an_older_agent_does_not() {
+        let report = serde_json::to_value(state()).unwrap();
+        let known: KnownRoles = serde_json::from_value(report.clone()).unwrap();
+        assert!(known.supports(crate::DNS_CONVERGE_CAPABILITY));
+        let mut legacy = report;
+        legacy.as_object_mut().unwrap().remove("capabilities");
+        let known: KnownRoles = serde_json::from_value(legacy).unwrap();
+        assert!(!known.supports(crate::DNS_CONVERGE_CAPABILITY));
+        assert!(known.knows("dns"), "roles and capabilities are read apart");
     }
 
     #[test]

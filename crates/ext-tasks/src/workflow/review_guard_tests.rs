@@ -596,3 +596,112 @@ async fn interactive_edit_turns_do_not_count_and_the_review_after_finish_does(_a
     round(id, "3", &sha(6), &changes_on(&sha(6), "Three.")).await;
     assert_review_limit(flagged(id).await, "Three.");
 }
+
+/// The saved workflow's repair counters.
+async fn failure_counters(task: i64) -> (u8, u8, Option<Commit>) {
+    let workflow = store::workflow(task).await.unwrap().unwrap();
+    (
+        workflow.check_failures,
+        workflow.same_failed_commit_streak,
+        workflow.last_failed_check_commit,
+    )
+}
+
+/// A `Fix red CI` fix-up that delivers its base commit again is refused twice and ends in `check_failed`. `task:start`
+/// then queues one implementer turn with the refusal, its counters reset, instead of checking the same commit again.
+#[laravel::test(app = app)]
+async fn task_start_after_a_refused_fixup_sends_a_new_implementer_turn(_app: Application) {
+    let group = group_task().await;
+    let base = sha(0xa);
+    let mut workflow = store::workflow(group.id).await.unwrap().unwrap();
+    workflow.feedback_base = Some(base.clone());
+    store::save(group.id, &workflow).await.unwrap();
+    for n in 1..=2 {
+        deliver(group.id, &format!("deliver-{n}"), &base).await;
+        run_check(group.id).await.expect("the delivery is refused");
+    }
+    assert_eq!(flagged(group.id).await.unwrap().0, "check_failed");
+    assert!(pending_check(group.id).await.unwrap().is_some());
+
+    assert!(start(group.id).await);
+    assert!(pending_check(group.id).await.unwrap().is_none());
+    let prompt = implementer_prompt(group.id).await;
+    assert!(
+        prompt.contains("The fix-up must deliver a new commit."),
+        "{prompt}"
+    );
+    assert!(prompt.contains(base.as_str()), "{prompt}");
+    assert!(
+        prompt.contains("Inspect HEAD in the task instance"),
+        "{prompt}"
+    );
+    assert_eq!(failure_counters(group.id).await, (0, 0, None));
+    let workflow = store::workflow(group.id).await.unwrap().unwrap();
+    assert_eq!(workflow.feedback_base, Some(base));
+    assert_eq!(recovery_of(group.id).await, Recovery::Dispatch);
+}
+
+/// A check that failed twice on the same commit used up its repair budget. `task:start` queues one implementer turn
+/// with the failure, its counters reset, instead of checking the same commit again.
+#[laravel::test(app = app)]
+async fn task_start_after_an_exhausted_repair_streak_sends_a_new_implementer_turn(
+    _app: Application,
+) {
+    let group = group_task().await;
+    let a = sha(0xa);
+    for n in 1..=2 {
+        deliver(group.id, &format!("deliver-{n}"), &a).await;
+        let pending = pending_check(group.id).await.unwrap().unwrap();
+        let failed = Ok(Checked {
+            exit_code: 1,
+            output: "tests failed".into(),
+        });
+        settle_check(group.id, pending.handoff_id, pending.commit, failed)
+            .await
+            .unwrap()
+            .expect("check failed");
+    }
+    let (reason, message) = flagged(group.id).await.unwrap();
+    assert_eq!(reason, "check_failed");
+    assert_eq!(failure_counters(group.id).await.1, 2);
+
+    assert!(start(group.id).await);
+    assert!(pending_check(group.id).await.unwrap().is_none());
+    let prompt = implementer_prompt(group.id).await;
+    assert!(prompt.contains(&message), "{prompt}");
+    assert!(
+        prompt.contains("fix the failure or ensure it holds a new verified commit"),
+        "{prompt}"
+    );
+    assert_eq!(failure_counters(group.id).await, (0, 0, None));
+    assert_eq!(recovery_of(group.id).await, Recovery::Dispatch);
+}
+
+/// A check that could not run, with no repair attempts spent, is not the implementer's to fix: `task:start` changes
+/// nothing and leaves the pending check for `check::start` to run again.
+#[laravel::test(app = app)]
+async fn task_start_after_a_check_that_could_not_run_checks_again(_app: Application) {
+    let group = group_task().await;
+    let a = sha(0xa);
+    deliver(group.id, "deliver-1", &a).await;
+    let pending = pending_check(group.id).await.unwrap().unwrap();
+    let unavailable = Err(Refusal::new(
+        422,
+        "instance.check_candidate_unavailable",
+        "The application folder is missing.",
+    ));
+    settle_check(group.id, pending.handoff_id, pending.commit, unavailable)
+        .await
+        .unwrap()
+        .expect("the check could not run");
+    assert_eq!(flagged(group.id).await.unwrap().0, "check_failed");
+    assert_eq!(failure_counters(group.id).await, (0, 0, None));
+
+    assert!(!start(group.id).await);
+    let pending = pending_check(group.id)
+        .await
+        .unwrap()
+        .expect("still checking");
+    assert_eq!(pending.commit, a);
+    assert_eq!(pending.operation, None);
+}

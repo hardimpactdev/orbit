@@ -1943,15 +1943,41 @@ impl PumpState {
         }
     }
 
+    /// The open thread's header and shared state from its record: its shell row, else its own
+    /// stream's record with the goal that stream retains or explicitly cleared
+    /// ([`ThreadSnapshotMeta::resolve`]). `None` while neither is known.
     fn resolve_thread_meta(&self, thread_id: &str) -> Option<ThreadSnapshotMeta> {
-        self.shell
-            .find_thread(thread_id)
-            .map(ThreadSnapshotMeta::from_shell)
-            .or_else(|| {
-                self.thread(thread_id)
-                    .and_then(ThreadState::thread)
-                    .map(ThreadSnapshotMeta::from_app_thread)
+        let timeline = self.thread(thread_id);
+        conn_state::thread_details::ThreadRecord::resolve(&self.shell, timeline, thread_id)?;
+        let connected = !crate::open_thread::connection_lost(&self.status_watch.borrow());
+        Some(ThreadSnapshotMeta::resolve(
+            &self.shell,
+            timeline,
+            thread_id,
+            connected,
+        ))
+    }
+
+    /// The header and shared state of every open thread the app draws, to compare across a
+    /// change that may move them without touching their timelines.
+    fn open_metas(&self) -> Vec<(String, Option<ThreadSnapshotMeta>)> {
+        self.open_threads
+            .iter()
+            .filter(|id| {
+                self.thread(id)
+                    .is_some_and(|state| state.synchronized || !state.entries.is_empty())
             })
+            .map(|id| (id.clone(), self.resolve_thread_meta(id)))
+            .collect()
+    }
+
+    /// Marks the open threads whose header or shared state moved since `before`.
+    fn mark_changed_metas(&mut self, before: Vec<(String, Option<ThreadSnapshotMeta>)>) {
+        for (thread_id, meta) in before {
+            if self.resolve_thread_meta(&thread_id) != meta {
+                self.coalescer.mark_thread(&thread_id);
+            }
+        }
     }
 
     /// The thread a model picker serves: its shell row, else the live record of its opened
@@ -2468,6 +2494,7 @@ impl PumpState {
         self.stats.events += 1;
         match event {
             ClientEvent::Status(status) => {
+                let metas_before = self.open_metas();
                 if conn_client::perf::enabled() {
                     conn_client::perf::mark(&format!("core.status_{status:?}").replace(' ', ""));
                 }
@@ -2488,6 +2515,8 @@ impl PumpState {
                 }
                 self.status_watch.send_replace(ffi_status.clone());
                 self.listener.on_status(ffi_status);
+                // A lost or recovered connection changes the open thread's activity.
+                self.mark_changed_metas(metas_before);
             }
             ClientEvent::BearerIssued(token) => {
                 self.listener.on_bearer_issued(FfiSavedSession {
@@ -2499,6 +2528,9 @@ impl PumpState {
                 });
             }
             ClientEvent::Shell(item) => {
+                // A shell-only change (a goal, a visit, a request, a child asking) moves the
+                // open thread's shared state without a timeline event.
+                let metas_before = self.open_metas();
                 let change = self.shell.apply(item);
                 if self.shell_snapshot_required {
                     self.shell.synchronized = false;
@@ -2518,17 +2550,10 @@ impl PumpState {
                     self.connection.subscribe_shell_with_idle_subagents();
                 }
 
-                // Header metadata (title/branch/model) of open threads may have changed; a row
-                // change that leaves the snapshot equal publishes nothing.
-                for thread_id in change.threads_changed {
-                    if self.open_threads.contains(&thread_id)
-                        && self
-                            .thread(&thread_id)
-                            .is_some_and(|state| state.synchronized || !state.entries.is_empty())
-                    {
-                        self.coalescer.mark_thread(&thread_id);
-                    }
-                }
+                // Header metadata (title/branch/model) and the shared state of open threads may
+                // have changed, also for a parent whose child's row changed; a change that leaves
+                // the snapshot equal publishes nothing.
+                self.mark_changed_metas(metas_before);
             }
             ClientEvent::Thread {
                 thread_id,

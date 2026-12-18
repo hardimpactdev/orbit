@@ -746,15 +746,30 @@ async fn attach_dns_pin(params: &mut Value, roles: &[String], node: &str, github
     if !roles.iter().any(|r| r == "dns") {
         return;
     }
+    if let Some(pin) = dns_pin_for(node, github_api).await {
+        params["dns"] = pin;
+    }
+}
+
+/// The `orbit-dns` pin for the managed Linux `node`, signed for it alone; `None` without a verified build. Only an
+/// order that installs or converges the `dns` role carries it: `dns.converge` zone updates never mint a download grant.
+async fn dns_pin_for(node: &str, github_api: &str) -> Option<Value> {
     match db::get_node(node).await {
         Ok(Some(n)) if n.agent && n.platform == "linux" => {}
-        _ => return,
+        _ => return None,
     }
     match crate::gateway_release::agent_assets::dns_pin(github_api, node).await {
-        Ok(Some(pin)) => params["dns"] = json!(pin),
-        Ok(None) => {}
-        Err(err) => tracing::warn!(%node, "dns converge carries no orbit-dns pin: {err}"),
+        Ok(pin) => pin.map(|pin| json!(pin)),
+        Err(err) => {
+            tracing::warn!(%node, "dns order carries no orbit-dns pin: {err}");
+            None
+        }
     }
+}
+
+/// The `dns` role install's pin (`role.add dns`, [`orbit_gateway_core::state::Hooks::dns_pin`]).
+pub(crate) async fn dns_pin_params(state: &AppState, node: &str) -> Option<Value> {
+    dns_pin_for(node, &state.github_api).await
 }
 
 /// The broker config ([`orbit_proto::nats::BrokerConfig`]) for a converge of `roles` on `node` that includes `nats`,
