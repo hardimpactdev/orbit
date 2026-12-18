@@ -1,9 +1,10 @@
 //! Thread links in chat text: finding them, and the title a chip shows for each.
 //!
-//! A thread link is `conn://thread/<environmentId>/<threadId>` (the older
-//! `t3-thread://v2/<environmentId>/<threadId>` still reads). The parser lives in
-//! `conn_desktop::control`, one place for both schemes; this module adds what chat needs on top:
-//! bare links in prose, the thread directory chips look titles up in, and the chip label.
+//! A thread link is `conn://thread/<environmentId>/<threadId>` (also `conn-dev://`, `orbit://`
+//! and `orbit-dev://`; the older `t3-thread://v2/<environmentId>/<threadId>` still reads). The
+//! parser and the prefix matcher live in `conn_desktop::control`, one place for every scheme;
+//! this module adds what chat needs on top: bare links in prose, the thread directory chips look
+//! titles up in, and the chip label.
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -148,14 +149,8 @@ pub enum ProsePart {
     DocumentLink(String),
 }
 
-const BARE_SCHEMES: [&str; 4] = [
-    "conn://thread/",
-    "conn-dev://thread/",
-    "t3-thread://v2/",
-    "t3-thread://v1/",
-];
-
-/// Splits `text` around the thread links written out in it (a bare `conn://thread/e/t`). A link
+/// Splits `text` around the thread links written out in it (a bare `conn://thread/e/t`, also
+/// `conn-dev://`, `orbit://` and `orbit-dev://` in any case, or an older `t3-thread://`). A link
 /// ends where whitespace or a bracket does; a sentence's closing punctuation stays out of it.
 /// Text with no link comes back as one part.
 ///
@@ -168,7 +163,10 @@ pub fn split_bare_links(text: &str) -> Vec<ProsePart> {
     let mut plain_from = 0;
     let mut at = 0;
     while at < text.len() {
-        let start = match (next_scheme(text, at), next_document(text, at)) {
+        let start = match (
+            conn_desktop::control::find_thread_link(text, at),
+            next_document(text, at),
+        ) {
             (Some(a), Some(b)) => a.min(b),
             (Some(start), None) | (None, Some(start)) => start,
             (None, None) => break,
@@ -239,14 +237,6 @@ fn next_document(text: &str, from: usize) -> Option<usize> {
         search = marker + MARKER.len();
     }
     None
-}
-
-/// The byte offset of the first thread link scheme in `text` from `from`.
-fn next_scheme(text: &str, from: usize) -> Option<usize> {
-    BARE_SCHEMES
-        .iter()
-        .filter_map(|scheme| text.get(from..)?.find(scheme).map(|offset| from + offset))
-        .min()
 }
 
 #[cfg(test)]
@@ -423,6 +413,44 @@ mod tests {
                 ProsePart::Text(".".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn bare_orbit_thread_links_split_out_of_prose_in_any_case() {
+        assert_eq!(
+            split_bare_links(
+                "See orbit://thread/e1/t1, ORBIT-DEV://Thread/e2/t2 and CONN://thread/e3/t3."
+            ),
+            vec![
+                ProsePart::Text("See ".to_owned()),
+                ProsePart::ThreadLink("orbit://thread/e1/t1".to_owned()),
+                ProsePart::Text(", ".to_owned()),
+                ProsePart::ThreadLink("ORBIT-DEV://Thread/e2/t2".to_owned()),
+                ProsePart::Text(" and ".to_owned()),
+                ProsePart::ThreadLink("CONN://thread/e3/t3".to_owned()),
+                ProsePart::Text(".".to_owned()),
+            ]
+        );
+        assert_eq!(
+            split_bare_links("Open (orbit-dev://thread/team/task?environmentId=env)!"),
+            vec![
+                ProsePart::Text("Open (".to_owned()),
+                ProsePart::ThreadLink("orbit-dev://thread/team/task?environmentId=env".to_owned()),
+                ProsePart::Text(")!".to_owned()),
+            ]
+        );
+        for text in [
+            "orbit://thread/only-one",
+            "xorbit://thread/e1/t1",
+            "https://x.test/?next=/orbit://thread/e1/t1",
+            "orbit://task/42",
+        ] {
+            assert_eq!(
+                split_bare_links(text),
+                vec![ProsePart::Text(text.to_owned())],
+                "{text}"
+            );
+        }
     }
 
     #[test]

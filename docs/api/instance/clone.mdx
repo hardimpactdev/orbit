@@ -55,7 +55,7 @@ curl -X POST -H "Content-Type: application/json" \
 | --- | --- | --- |
 | `403` | `peer.identity_unknown`, `peer.origin_forbidden`, `node_access.required` | Unknown WireGuard peer, forbidden cross-origin browser request, or missing node access grant. |
 | `404` | `not_found` | No Instance matches this numeric candidate ID. |
-| `409` | `instance.candidate_unavailable` | The candidate is not an active development Instance, or its Project serves no web pages. |
+| `409` | `instance.candidate_unavailable` | The candidate is not an active development Instance, its Project serves no web pages, or its effective root is `.`, the checkout root. |
 | `409` | `instance.lifecycle_busy` | Another Operation holds the candidate, such as a deploy, sleep, transfer or another clone. |
 | `409` | `instance.host_unavailable` | The node has no active `app-prod` role. |
 | `409` | `instance.production_exists` | The Project already has a production Instance on the node. |

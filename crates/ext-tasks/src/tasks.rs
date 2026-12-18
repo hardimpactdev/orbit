@@ -189,6 +189,7 @@ async fn task_view(r: &Row, reader: Option<Reader<'_>>) -> Result<Value, Refusal
         "ended_at": time(r.ended_at),
         "created_at": r.created_at,
         "updated_at": r.updated_at,
+        "archived_at": time(r.archived_at),
     });
     if let Some(reader) = reader {
         if r.mode.is_interactive()

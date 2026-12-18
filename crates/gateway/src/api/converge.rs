@@ -906,6 +906,7 @@ mod tests {
             "hub",
             KnownRoles {
                 known_roles: Some(orbit_proto::ROLES.iter().map(|&r| r.to_owned()).collect()),
+                capabilities: Vec::new(),
             },
         );
         let new = converge().await;

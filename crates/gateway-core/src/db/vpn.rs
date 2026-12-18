@@ -162,12 +162,14 @@ pub async fn active_hubs() -> Result<i64> {
     )
 }
 
-/// Forgets what the hub and the peers last applied, so the next push sends the hub input and the peer policy again.
-/// The zone digest and the first explicit converge stay.
+/// Forgets what the hub, the `dns` holder and the peers last applied, so the next push sends the hub input, the zone
+/// and the peer policy again. The zone digest and the first explicit converge stay.
 pub async fn reset_convergence() -> Result<()> {
-    sql("UPDATE vpn SET applied_input = NULL, peer_policy = NULL WHERE id = 1")?
-        .statement()
-        .await?;
+    sql(
+        "UPDATE vpn SET applied_input = NULL, peer_policy = NULL, dns_applied = NULL WHERE id = 1",
+    )?
+    .statement()
+    .await?;
     Ok(())
 }
 
@@ -177,6 +179,35 @@ pub async fn set_converged(digest: &str, input: &str, now: DateTime<Utc>) -> Res
         .bind(digest)
         .bind(input)
         .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// Records what the hub answered to a `vpn.converge` that carried no zone: the private DNS is published on its own.
+pub async fn set_hub_converged(input: &str, now: DateTime<Utc>) -> Result<()> {
+    sql("UPDATE vpn SET applied_input = ?1, converged_at = ?2 WHERE id = 1")?
+        .bind(input)
+        .bind(ts(now))
+        .statement()
+        .await?;
+    Ok(())
+}
+
+/// The key of what the `dns` holder last applied through `dns.converge`: destination, listen addresses, zone and
+/// agent release.
+pub async fn dns_applied() -> Result<Option<String>> {
+    Ok(sql("SELECT dns_applied FROM vpn WHERE id = 1")?
+        .scalar::<Option<String>>()
+        .await?
+        .flatten())
+}
+
+/// Records what the `dns` holder answered to `dns.converge`: the applied key and the zone digest it saved.
+pub async fn set_dns_applied(key: &str, digest: &str) -> Result<()> {
+    sql("UPDATE vpn SET dns_applied = ?1, zone_digest = ?2 WHERE id = 1")?
+        .bind(key)
+        .bind(digest)
         .statement()
         .await?;
     Ok(())

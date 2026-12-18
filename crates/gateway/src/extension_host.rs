@@ -51,7 +51,11 @@ fn project_facts(project: projects::Project) -> ProjectFacts {
     let github_repository = crate::github::token::project_repository(&project)
         .map(|repository| format!("{}/{}", repository.owner, repository.name));
     ProjectFacts {
-        serves_web: orbit_gateway_core::validation::instance::serves_web(&project),
+        // A task copy inherits the Project's root: at the checkout root `.` it runs no FrankenPHP and has no preview.
+        serves_web: orbit_gateway_core::validation::instance::serves_web_at(
+            &project.kind,
+            project.root.as_deref(),
+        ),
         github_repository,
         id: project.id,
         slug: project.slug,

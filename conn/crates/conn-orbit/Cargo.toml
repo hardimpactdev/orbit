@@ -17,6 +17,8 @@ conn-gateway-api.workspace = true
 orbit-github-pr.workspace = true
 futures.workspace = true
 indexmap = { version = "2", features = ["serde"] }
+# Bridge guard refusals log through the host app's logger (`panels/bridge_guard.rs`).
+log = "0.4"
 reqwest.workspace = true
 # Explicit rustls + platform verifier so HTTPS and NATS WSS verify certificates through Apple's
 # Security.framework (`SecTrustEvaluateWithError`) on BOTH macOS and iOS. `rustls-native-certs`

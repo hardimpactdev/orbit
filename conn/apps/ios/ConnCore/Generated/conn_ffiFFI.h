@@ -990,6 +990,11 @@ uint64_t uniffi_conn_ffi_fn_method_orbitcore_lookup_pull_request_json(uint64_t p
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_me(uint64_t ptr
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_PANEL_BRIDGE_SEND
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_PANEL_BRIDGE_SEND
+uint64_t uniffi_conn_ffi_fn_method_orbitcore_panel_bridge_send(uint64_t ptr, RustBuffer request
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_POST_PULL_REQUEST_WRITE_JSON
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_METHOD_ORBITCORE_POST_PULL_REQUEST_WRITE_JSON
 uint64_t uniffi_conn_ffi_fn_method_orbitcore_post_pull_request_write_json(uint64_t ptr, RustBuffer project, int64_t number, RustBuffer endpoint, RustBuffer payload_json
@@ -1370,6 +1375,11 @@ RustBuffer uniffi_conn_ffi_fn_func_parse_file_patches(RustBuffer patch, RustCall
 RustBuffer uniffi_conn_ffi_fn_func_inbox_attention(RustBuffer sessions, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_CONNECTION_LOST
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_CONNECTION_LOST
+int8_t uniffi_conn_ffi_fn_func_connection_lost(RustBuffer status, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_ORBIT_DERIVE_INSTANCE_NAME
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_FN_FUNC_ORBIT_DERIVE_INSTANCE_NAME
 RustBuffer uniffi_conn_ffi_fn_func_orbit_derive_instance_name(RustBuffer message, RustBuffer suffix, RustCallStatus *_Nonnull out_status
@@ -1747,6 +1757,12 @@ uint16_t uniffi_conn_ffi_checksum_func_parse_file_patches(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_INBOX_ATTENTION
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_INBOX_ATTENTION
 uint16_t uniffi_conn_ffi_checksum_func_inbox_attention(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_CONNECTION_LOST
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_FUNC_CONNECTION_LOST
+uint16_t uniffi_conn_ffi_checksum_func_connection_lost(void
     
 );
 #endif
@@ -2317,6 +2333,12 @@ uint16_t uniffi_conn_ffi_checksum_method_orbitcore_lookup_pull_request_json(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_ME
 #define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_ME
 uint16_t uniffi_conn_ffi_checksum_method_orbitcore_me(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_PANEL_BRIDGE_SEND
+#define UNIFFI_FFIDEF_UNIFFI_CONN_FFI_CHECKSUM_METHOD_ORBITCORE_PANEL_BRIDGE_SEND
+uint16_t uniffi_conn_ffi_checksum_method_orbitcore_panel_bridge_send(void
     
 );
 #endif

@@ -812,6 +812,65 @@ async fn create_reserves_the_instance_route_with_its_domain(app: Application) {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
 }
 
+/// A monorepo at the checkout root `.` serves no web pages: its Instances answer no `web_port` and take a domain only
+/// with a web root of their own.
+#[laravel::test(app = crate::app::testing)]
+async fn a_monorepo_at_the_checkout_root_serves_no_web(app: Application) {
+    let s = state(&app).await;
+    nodes().await;
+    for slug in ["mono", "tree"] {
+        project(&s, slug, "monorepo").await;
+        let (status, res) = call(
+            &s,
+            Method::PATCH,
+            &format!("/api/v1/projects/{slug}"),
+            Some(json!({"root": "."})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{res}");
+    }
+    let shown = |id: i64| {
+        let s = &s;
+        async move { call(s, Method::GET, &format!("{I}/{id}"), None).await.1 }
+    };
+
+    let (status, body) = create(
+        &s,
+        json!({"project": "mono", "node": "dev", "name": "default", "domain": "mono.orbit"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.to_string().contains("checkout root"), "{body}");
+    let mono = crate::db::projects::get_project("mono")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(idb::by_name(mono.id, "default").await.unwrap().is_none());
+
+    let (status, body) = create(
+        &s,
+        json!({"project": "mono", "node": "dev", "name": "default"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    settle(&s, &body["data"]).await;
+    let v = shown(body["data"]["input"]["instance_id"].as_i64().unwrap()).await;
+    assert_eq!(v["data"]["effective_root"], ".", "{v}");
+    assert_eq!(v["data"]["web_port"], Value::Null, "{v}");
+
+    // An Instance with a web root of its own serves it, with a domain.
+    let (status, body) = create(
+        &s,
+        json!({"project": "tree", "node": "dev", "name": "default",
+               "root": "apps/web/public", "domain": "tree.orbit"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    settle(&s, &body["data"]).await;
+    let v = shown(body["data"]["input"]["instance_id"].as_i64().unwrap()).await;
+    assert_eq!(v["data"]["web_port"], 8080, "{v}");
+}
+
 /// A deploy is the default's alone, takes an optional full commit, and holds the default: a second deploy and a clone
 /// wait for it (Orbit's `instance.default_seed_in_flight`).
 #[laravel::test(app = crate::app::testing)]

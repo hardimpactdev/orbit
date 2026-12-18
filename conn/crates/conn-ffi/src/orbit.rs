@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::orbit_panels::{FfiOrbitPanel, mobile_panels};
+use crate::orbit_panels::{
+    FfiOrbitPanel, FfiPanelBridgeError, FfiPanelBridgeRequest, FfiPanelBridgeResponse, PanelBridge,
+    bind_panel, check_request_bounds, mobile_panels,
+};
 use conn_orbit::board::{BoardLane, task_card_detail, tasks_board_lanes};
 use conn_orbit::detail::{
     AgentRow, StatusTone, SubtaskLead, agent_state_text, agent_state_tone, agents_for,
@@ -2156,6 +2159,8 @@ pub struct OrbitCore {
     profile_channels: Arc<ProfileChannelFeed>,
     /// Holds the last valid bulk Project sync snapshot across [`OrbitCore::sync_projects`] calls.
     project_sync: OrbitProjectSync,
+    /// The panel bridge [`OrbitCore::panel_bridge_send`] relays through.
+    panel_bridge: Arc<PanelBridge>,
 }
 
 impl fmt::Debug for OrbitCore {
@@ -2195,6 +2200,18 @@ impl OrbitCore {
     pub(crate) fn with_transport(
         transport: Arc<dyn GatewayTransport>,
     ) -> Result<Arc<Self>, FfiError> {
+        Self::with_transport_and_hub(
+            transport,
+            conn_orbit::panels::bridge_guard::HubIdentity::fixed(&["https://gateway.orbit"], &[]),
+        )
+    }
+
+    /// [`Self::with_transport`] with the Hub identity the panel bridge screens against.
+    #[cfg(test)]
+    pub(crate) fn with_transport_and_hub(
+        transport: Arc<dyn GatewayTransport>,
+        hub: conn_orbit::panels::bridge_guard::HubIdentity,
+    ) -> Result<Arc<Self>, FfiError> {
         let runtime_handle = crate::shared_runtime()?.handle().clone();
         Ok(Arc::new(Self {
             runtime_handle,
@@ -2202,6 +2219,7 @@ impl OrbitCore {
             transport,
             realtime: Mutex::new(None),
             profile_channels: Arc::default(),
+            panel_bridge: Arc::new(PanelBridge::new(hub)),
         }))
     }
 
@@ -2468,6 +2486,11 @@ impl OrbitCore {
             None => OrbitGateway::new()?,
         };
         let runtime_handle = crate::shared_runtime()?.handle().clone();
+        // The panel bridge knows the Hub by the Gateway this core targets and the default one.
+        let hub = conn_orbit::panels::bridge_guard::HubIdentity::resolving(&[
+            gateway.base_url().as_str(),
+            conn_orbit::DEFAULT_ORBIT_GATEWAY_URL,
+        ]);
         let transport: Arc<dyn GatewayTransport> = Arc::new(gateway);
         Ok(Arc::new(Self {
             runtime_handle,
@@ -2475,6 +2498,7 @@ impl OrbitCore {
             transport,
             realtime: Mutex::new(None),
             profile_channels: Arc::default(),
+            panel_bridge: Arc::new(PanelBridge::new(hub)),
         }))
     }
 
@@ -2607,6 +2631,47 @@ impl OrbitCore {
                 .map_err(FfiError::from)
         })
         .await
+    }
+
+    /// Sends one request for an Orbit panel page through the panel bridge.
+    ///
+    /// The request is bound to the panel's registration ID, the profile bound to this device now,
+    /// the route that registration selects and the page's committed origin, then screened by the
+    /// shared `2P-2` guard (`conn_orbit::panels::bridge_guard`) before it is sent with no
+    /// redirects, cookies or proxy. Only the status, allowlisted response headers and the body
+    /// come back; credentials and transport errors stay in Rust.
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`FfiPanelBridgeError`] for a request outside the bridge's bounds, a page the
+    /// guard refuses, or a request that got no answer.
+    pub async fn panel_bridge_send(
+        &self,
+        request: FfiPanelBridgeRequest,
+    ) -> Result<FfiPanelBridgeResponse, FfiPanelBridgeError> {
+        check_request_bounds(&request)?;
+        let client = self.profile_client();
+        let feed = Arc::clone(&self.profile_channels);
+        let bridge = Arc::clone(&self.panel_bridge);
+        self.runtime_handle
+            .spawn(async move {
+                let me = feed
+                    .read_me(&client)
+                    .await
+                    .map_err(|_| FfiPanelBridgeError::Unavailable)?;
+                let profile = me.profile.ok_or(FfiPanelBridgeError::ProfileChanged)?;
+                if profile.id != request.profile_id {
+                    return Err(FfiPanelBridgeError::ProfileChanged);
+                }
+                let settings = client
+                    .settings(profile.id)
+                    .await
+                    .map_err(|_| FfiPanelBridgeError::Unavailable)?;
+                bind_panel(&settings, &request)?;
+                bridge.relay(request).await
+            })
+            .await
+            .map_err(|_| FfiPanelBridgeError::Closed)?
     }
 
     /// Reads the currently bound Orbit profile (`GET /me`) and its workspaces + appearance

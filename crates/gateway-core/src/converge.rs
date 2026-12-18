@@ -917,6 +917,7 @@ mod tests {
         let knowing = Desired {
             agent_roles: KnownRoles {
                 known_roles: Some(vec!["vpn".into(), "dns".into()]),
+                capabilities: Vec::new(),
             },
             ..desired.clone()
         };

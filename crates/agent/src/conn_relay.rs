@@ -1,5 +1,6 @@
 //! Follows Conn's sidecar stream and forwards its observations to the Gateway.
 
+mod history;
 mod http;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -12,11 +13,15 @@ use async_nats::jetstream;
 use chrono::{DateTime, Utc};
 use futures::StreamExt as _;
 use orbit_proto::conn::{self, Event, Inventory, Observation, ReceiptFile};
-use orbit_proto::rpc::{TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn, TaskTurnReply};
+use orbit_proto::rpc::{
+    TaskHistory, TaskHistoryReply, TaskMetrics, TaskMetricsReply, TaskReceipt, TaskTurn,
+    TaskTurnReply,
+};
 use serde::Deserialize;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+pub use history::OVERSIZED as HISTORY_OVERSIZED;
 pub use http::Session;
 use http::WaitEnd;
 
@@ -113,6 +118,20 @@ impl<I: Instances> Relay<I> {
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
             )
             .await)
+    }
+
+    /// Reads one bounded page of a task thread's history with the observer session: its
+    /// export, its delegated children or both, each from the call's cursor. One deadline
+    /// covers the whole call, and the answer fits the reply budget.
+    pub async fn task_history(&self, call: TaskHistory) -> Result<TaskHistoryReply, String> {
+        let instance = call.instance_id;
+        let plan = history::Plan::new(call)?;
+        tokio::time::timeout(history::DEADLINE, async {
+            let session = self.instances.session(instance, Access::Observe).await?;
+            history::read(&session, &self.http, plan).await
+        })
+        .await
+        .map_err(|_| "conn.timed_out: Conn did not answer the task history request in time")?
     }
 
     /// Reads the receipt the agent wrote under one handoff ID. The ID is a UUID, so its canonical form names one file

@@ -399,6 +399,16 @@ async fn clone(
                 ),
             ));
         }
+        // A production release serves the candidate's web root: the checkout root `.` is none.
+        if !super::ops::instance_serves_web(&c, &p) {
+            return Err(ApiError::conflict(
+                "instance.candidate_unavailable",
+                format!(
+                    "instance {} has no web root (its root is the checkout root .), so it has no production Instance",
+                    c.id
+                ),
+            ));
+        }
         let n = validate_production_node("node", &node).await?;
         crate::api::refuse_app_prod_relocation(&n.name).await?;
         if let Some(worker) = worker_node.as_deref() {

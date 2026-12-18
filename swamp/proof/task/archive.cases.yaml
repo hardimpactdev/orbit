@@ -1,0 +1,149 @@
+# Explicit task archival (`task:archive`, POST /api/v1/tasks/{task}/archive): an ended task records `archived_at` and
+# loses its temporary conversation history in one transaction, keeps its record, and repeats without change; a task that
+# has not ended and a subtask are refused. Orbit never archives a task by itself: a cancelled task keeps
+# `archived_at: null` until the call.
+#
+# A clean proof fleet records no agent conversation, so the purge itself and the database guard against late exports
+# are proved by the ext-tasks tests in crates/ext-tasks/src/archive/tests.rs: every attempt's, subtask's and child
+# thread's export goes and the durable evidence stays
+# (`task_archive_purges_every_attempt_and_child_thread_and_keeps_evidence`), an injected purge failure rolls the whole
+# archive back (`task_archive_rolls_back_when_the_purge_fails`), an export racing the archive lands first and is purged
+# or is refused (`task_archive_races_a_late_export`, `task_history_storage_refuses_exports_once_archived`). The Gateway
+# test `task_archive_answers_like_task_show_over_http_and_mcp_and_publishes_once` in
+# crates/gateway/src/api/tasks_extension_tests.rs proves exactly one committed `task.updated` and the busy refusal.
+command: task:archive
+chart: task/archive
+target: gateway
+sources: [gateway, app-dev, app-prod]
+baseline: [operations]
+parallel: 1
+
+cases:
+  - id: archive-an-ended-task-once-and-refuse-open-tasks-and-subtasks
+    batch: enrolled-nodes
+    exclusive: true
+    covers:
+      - "POST /api/v1/tasks/{task}/archive refuses a backlog task with 409 tasks.not_archivable and leaves archived_at null"
+      - "POST /api/v1/tasks/{task}/archive refuses a subtask with 409 tasks.subtask_lifecycle"
+      - "POST /api/v1/tasks/{task}/archive refuses an invalid task ID with 422 validation_failed and an unknown one with 404 not_found"
+      - "a cancelled task keeps archived_at null until task:archive is called"
+      - "POST /api/v1/tasks/{task}/archive archives a cancelled task with 200, the task as task:show returns it, and archived_at set"
+      - "repeating task:archive over HTTP and MCP returns the same archived_at and starts no Operation"
+      - "an archived task stays readable with task:show, task:list and task:agent:list"
+    summary: Archive a cancelled task, repeat it over HTTP and MCP, and refuse a backlog task and a subtask.
+    setup:
+      - api: {method: POST, path: extensions/ai-router/enable, expect: {status: 200}}
+      - api: {method: POST, path: extensions/tasks/enable, expect: {status: 200}}
+      - project_fixture: {as: proj, slug: proof-tasks-archive-proj}
+      - task_fixture: {as: task, project_id: "${proj.id}", title: Proof archived task}
+    stages:
+      - act:
+          - api:
+              method: POST
+              path: tasks
+              body: {parent_id: "${task.id}", title: Proof archived subtask, brief: Verify subtask refusal.}
+              save: {data.id: subtask_id}
+              expect: {status: 201, request: none}
+          - api:
+              method: POST
+              path: "tasks/${task.id}/archive"
+              expect: {status: 409, code: tasks.not_archivable, request: none}
+          - api:
+              method: POST
+              path: "tasks/${subtask_id}/archive"
+              expect: {status: 409, code: tasks.subtask_lifecycle, request: none}
+          - api:
+              method: POST
+              path: tasks/0/archive
+              expect: {status: 422, code: validation_failed, request: none}
+          - api:
+              method: POST
+              path: tasks/999999999/archive
+              expect: {status: 404, code: not_found, request: none}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: backlog}
+                  - {path: data.archived_at, is_null: true}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${task.id}/cancel"
+              expect:
+                status: 202
+                operation:
+                  - {path: kind, equals: tasks.cancel}
+                  - {path: status, equals: succeeded}
+        expect:
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.archived_at, is_null: true}
+      - act:
+          - api:
+              method: POST
+              path: "tasks/${task.id}/archive"
+              save: {data.archived_at: archived_at}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.id, equals: "${task.id}"}
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.archived_at, not_null: true}
+                  - {path: data.subtasks.0.id, equals: "${subtask_id}"}
+          - api:
+              method: POST
+              path: "tasks/${task.id}/archive"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.archived_at, equals: "${archived_at}"}
+          - mcp:
+              tool: task-archive
+              arguments: {task: "${task.id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.archived_at, equals: "${archived_at}"}
+        expect:
+          - unchanged: {since: act, what: [operations]}
+          - api:
+              method: GET
+              path: "tasks/${task.id}"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.status, equals: cancelled}
+                  - {path: data.archived_at, equals: "${archived_at}"}
+          - api:
+              method: GET
+              path: tasks
+              query: {project_id: "${proj.id}"}
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data.0.archived_at, equals: "${archived_at}"}
+          - api:
+              method: GET
+              path: "tasks/${task.id}/agents"
+              expect:
+                status: 200
+                request: none
+                json:
+                  - {path: data, type: array}

@@ -1654,6 +1654,30 @@ mod tests {
         }
     }
 
+    /// Runs `f` with `subscriber` as this thread's default, in a process of its own. `tracing` caches whether any
+    /// subscriber wants a call site process-wide: while other tests run `conclude` on other threads with no
+    /// subscriber, `conclude`'s log line can stay cached as wanted by nobody, and a thread-local subscriber never
+    /// sees it. So a test that reads the log back runs again as the only test of a child process (`cargo test`
+    /// shares one process across tests; nextest does not) and passes when that child does.
+    fn with_captured(
+        test: &str,
+        subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+        f: impl FnOnce(),
+    ) -> bool {
+        const CHILD: &str = "ORBIT_TEST_CAPTURED_LOG_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            tracing::subscriber::with_default(subscriber, f);
+            return true;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{test} failed in its own process");
+        false
+    }
+
     #[test]
     fn a_failed_operation_is_logged_and_kept_redacted() {
         let log = Captured::default();
@@ -1677,7 +1701,13 @@ mod tests {
         let stderr = crate::api::tests::SECRET_SHAPES
             .map(|(line, _)| line)
             .join("\n");
-        tracing::subscriber::with_default(subscriber, || conclude(&mut op, Err(stderr.into())));
+        if !with_captured(
+            "operations::tests::a_failed_operation_is_logged_and_kept_redacted",
+            subscriber,
+            || conclude(&mut op, Err(stderr.into())),
+        ) {
+            return;
+        }
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         let error = op.error.unwrap();
         assert!(log.contains("operation finished"), "{log}");
@@ -1713,9 +1743,17 @@ mod tests {
         };
         let stderr =
             format!("{pem_body}\n-----END PRIVATE KEY-----\nremote: \x1b[31m{token}\x1b[0m denied");
-        tracing::subscriber::with_default(subscriber, || conclude(&mut op, Err(stderr.into())));
+        if !with_captured(
+            "operations::tests::conclude_redacts_colored_tokens_pem_tails_and_ok_results",
+            subscriber,
+            || conclude(&mut op, Err(stderr.into())),
+        ) {
+            return;
+        }
         let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         let error = op.error.unwrap();
+        // The line was logged, so the absences below are real.
+        assert!(log.contains("operation finished"), "{log}");
         assert!(!log.contains(token), "{log}");
         assert!(!log.contains(pem_body), "{log}");
         assert!(!error.contains(token), "{error}");
