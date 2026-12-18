@@ -349,32 +349,40 @@ mod tests {
     #[laravel::test(app = crate::app::testing)]
     async fn node_show_reports_stale_gateway_transport_ports(app: Application) {
         let state = state(&app).await;
-        node("n1", &[("gateway", "active")]).await;
-        crate::presence::test_heartbeat("n1", Utc::now())
-            .await
-            .unwrap();
-        report(&state, "n1", &[("gateway", true)]).await;
-        let mut observed = state.node_states.fresh("n1", Utc::now()).unwrap();
-        let firewall = observed.firewall.as_mut().unwrap();
-        firewall.transport_ports.as_mut().unwrap().realtime = NonZeroU16::new(4423);
-        state.node_states.record(observed, Utc::now());
+        // The broker owner is compared the same way as the Gateway node.
+        for (name, role) in [("n1", "gateway"), ("n2", "nats")] {
+            node(name, &[(role, "active")]).await;
+            crate::presence::test_heartbeat(name, Utc::now())
+                .await
+                .unwrap();
+            report(&state, name, &[(role, true)]).await;
+            let mut observed = state.node_states.fresh(name, Utc::now()).unwrap();
+            let firewall = observed.firewall.as_mut().unwrap();
+            firewall.transport_ports.as_mut().unwrap().realtime = NonZeroU16::new(4423);
+            state.node_states.record(observed, Utc::now());
 
-        let (status, body) = call(&state, Method::GET, "/api/v1/nodes/n1", None).await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let node = &body["data"];
-        assert_eq!(node["health"], "drifted", "{body}");
-        let firewall = node["drift"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|item| item["family"] == "firewall")
-            .unwrap();
-        assert_eq!(
-            firewall["drift"],
-            json!(["firewall.transport_ports_mismatch"])
-        );
-        assert_eq!(firewall["matches"], false);
-        assert_eq!(firewall["unverifiable"], false);
+            let (status, body) =
+                call(&state, Method::GET, &format!("/api/v1/nodes/{name}"), None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let node = &body["data"];
+            assert_eq!(node["health"], "drifted", "{role}: {body}");
+            let items = node["drift"]["items"].as_array().unwrap();
+            let role_item = items
+                .iter()
+                .find(|item| item["family"] == "role" && item["resource"] == role)
+                .unwrap();
+            assert_eq!(role_item["matches"], true, "{role}: {body}");
+            let firewall = items
+                .iter()
+                .find(|item| item["family"] == "firewall")
+                .unwrap();
+            assert_eq!(
+                firewall["drift"],
+                json!(["firewall.transport_ports_mismatch"])
+            );
+            assert_eq!(firewall["matches"], false);
+            assert_eq!(firewall["unverifiable"], false);
+        }
     }
 
     /// An app-dev converge carries each active development Instance's recorded address, so the agent pins a running
@@ -976,12 +984,12 @@ mod tests {
     }
 
     /// Round-4 Finding 1b: node and fleet converge refuse to activate or converge a singleton role
-    /// (`vpn`, `gateway`, `websocket`) while another node holds it (`db::other_role_holder`), with
+    /// (`vpn`, `gateway`, `websocket`, `nats`) while another node holds it (`db::other_role_holder`), with
     /// Orbit's `node.role_conflict` code — both at admission and during execution/resume.
     #[laravel::test(app = crate::app::testing)]
     async fn converge_refuses_singleton_role_held_by_another_node(app: Application) {
         let state = state(&app).await;
-        for singleton in ["vpn", "gateway", "websocket"] {
+        for singleton in orbit_proto::SINGLETON_ROLES.iter().copied() {
             let first = format!("{singleton}-1");
             let second = format!("{singleton}-2");
             // `first` failed without checking in; `second` holds the active singleton.
@@ -1102,19 +1110,22 @@ mod tests {
         let state = state(&app).await;
         // Neither node checked in, so neither blocks the other via `other_role_holder`, yet
         // converging both in one batch must refuse with `node.role_conflict`.
-        node("dup-a", &[("vpn", "failed")]).await;
-        node("dup-b", &[("vpn", "failed")]).await;
-        let (status, body) = post(
-            &state,
-            "/api/v1/nodes/converge",
-            Some(json!({"nodes": ["dup-a", "dup-b"]})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
-        assert_eq!(body["error"]["code"], "node.role_conflict");
-        assert_eq!(
-            body["error"]["message"],
-            "Role [vpn] is already assigned to node [dup-a]."
-        );
+        for singleton in ["vpn", "nats"] {
+            let (a, b) = (format!("{singleton}-a"), format!("{singleton}-b"));
+            node(&a, &[(singleton, "failed")]).await;
+            node(&b, &[(singleton, "failed")]).await;
+            let (status, body) = post(
+                &state,
+                "/api/v1/nodes/converge",
+                Some(json!({"nodes": [&a, &b]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+            assert_eq!(body["error"]["code"], "node.role_conflict");
+            assert_eq!(
+                body["error"]["message"],
+                format!("Role [{singleton}] is already assigned to node [{a}].")
+            );
+        }
     }
 }

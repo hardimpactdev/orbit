@@ -1350,7 +1350,7 @@
                       "$ref": "#/components/schemas/RoleName"
                     },
                     "default": [],
-                    "description": "Initial roles to apply to the node (sorted and deduplicated before saving). Incompatible role pairs and singleton roles (`gateway`, `vpn`, `websocket`) already held by another node are refused with `422 node.role_conflict`. `vpn` is protected from generic mutation after enrollment and must be assigned here.",
+                    "description": "Initial roles to apply to the node (sorted and deduplicated before saving). Incompatible role pairs and singleton roles (`gateway`, `vpn`, `websocket`, `nats`) already held by another node are refused with `422 node.role_conflict`. `vpn` and `nats` are protected from generic mutation after enrollment and must be assigned here.",
                     "example": [
                       "app-dev"
                     ]
@@ -1441,7 +1441,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`gateway`, `vpn`, `websocket`) already assigned to another node (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`).",
+            "description": "Invalid request body or `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), incompatible requested roles (`node.role_conflict`, message `Role [<role>] conflicts with requested role [<other>].`), or a requested singleton role (`gateway`, `vpn`, `websocket`, `nats`) already assigned to another node (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -2123,7 +2123,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, unknown field, unknown or unassigned role, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "description": "Invalid body, unknown field, unknown or unassigned role, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2244,7 +2244,7 @@
             }
           },
           "422": {
-            "description": "Invalid request body, unknown role, invalid `settings`, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `websocket`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
+            "description": "Invalid request body, unknown role, invalid `settings`, protected role `vpn` or `nats` (`details.role`: `Role [<role>] is protected from generic mutation.`), singleton role (`gateway`, `vpn`, `websocket`, `nats`) already assigned to another node (`details.role`: `Role [<role>] is already assigned to node [<holder>].`), role conflict with an assigned role (`details.role`: `Role [<role>] conflicts with assigned role [<other>].`), or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2328,7 +2328,7 @@
             "$ref": "#/components/responses/NotFound"
           },
           "422": {
-            "description": "`force` is not `true` (`validation.failed`, message `Use --force to remove this node role.`, `details` `{field: force, reason: destructive_consent_required, role}`), unknown role, protected role `vpn` (`details.role`: `Role [vpn] is protected from generic mutation.`), the body is not a JSON object of `force` and `purge_data` booleans, `purge_data` is `true` without `force: true` (`details.force` contains `The force field must be true when purge data is requested.`), or `Idempotency-Key` is invalid (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
+            "description": "`force` is not `true` (`validation.failed`, message `Use --force to remove this node role.`, `details` `{field: force, reason: destructive_consent_required, role}`), unknown role, protected role `vpn` or `nats` (`details.role`: `Role [<role>] is protected from generic mutation.`), the body is not a JSON object of `force` and `purge_data` booleans, `purge_data` is `true` without `force: true` (`details.force` contains `The force field must be true when purge data is requested.`), or `Idempotency-Key` is invalid (`validation.failed`, message `The request data is invalid.`, per-field `details`). A node that is not a managed Linux node (macOS or iPadOS) answers `operation.kind_unavailable`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -10981,7 +10981,7 @@
             }
           },
           "422": {
-            "description": "Invalid body, unknown field, no node to converge, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
+            "description": "Invalid body, unknown field, no node to converge, or invalid `Idempotency-Key` (`validation.failed`, message `The request data is invalid.`, per-field `details`), or converging would activate a singleton role (`gateway`, `vpn`, `websocket`, `nats`) that another node already holds (`node.role_conflict`, message `Role [<role>] is already assigned to node [<holder>].`). No node is converged.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13906,7 +13906,7 @@
             }
           },
           "422": {
-            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including Hub (`gateway`) and the protected `vpn` role even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, or an ineligible ingress Route or destination), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
+            "description": "Validation failed (`validation.failed`: unknown or non-relocatable role, including Hub (`gateway`) and the protected `vpn` and `nats` roles even with `force: true`, missing `force: true`, non-active source role, invalid `from` or `Idempotency-Key`, or an ineligible ingress Route or destination), target role conflict (`node.role_conflict`), or non-Linux source/target node (`operation.kind_unavailable`).",
             "content": {
               "application/json": {
                 "schema": {
@@ -26772,7 +26772,8 @@
           "database",
           "websocket",
           "vpn",
-          "ingress"
+          "ingress",
+          "nats"
         ],
         "description": "Role assigned to a node."
       },
