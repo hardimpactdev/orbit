@@ -11,6 +11,8 @@
     )
 )]
 
+#[cfg(target_os = "linux")]
+pub mod broker_handoff;
 pub mod conn_guest;
 pub mod conn_relay;
 

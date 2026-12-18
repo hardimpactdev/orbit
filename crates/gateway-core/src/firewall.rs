@@ -138,6 +138,9 @@ pub struct GatewayPorts {
     agent_nats: NonZeroU16,
     realtime: Option<NonZeroU16>,
     wireguard: NonZeroU16,
+    /// The broker runs apart from the Hub's host ([`crate::db::broker::BrokerOwner::External`]): `gateway` keeps
+    /// only the client `nats` port, and the `nats` node owns the agent and WebSocket ports.
+    broker_external: bool,
 }
 
 impl GatewayPorts {
@@ -148,6 +151,7 @@ impl GatewayPorts {
             agent_nats: self.agent_nats,
             realtime: self.realtime,
             wireguard: Some(self.wireguard),
+            broker_external: self.broker_external,
         }
     }
 
@@ -206,6 +210,7 @@ impl GatewayPorts {
                 .map(|url| nats_port(url, "ORBIT_REALTIME_URL"))
                 .transpose()?,
             wireguard,
+            broker_external: false,
         })
     }
 }
@@ -222,13 +227,20 @@ impl GatewayPorts {
         realtime: Option<&str>,
         wireguard: u16,
     ) -> anyhow::Result<Self> {
-        Self::from_config(
+        let mut ports = Self::from_config(
             listen,
             broker.hub_url(),
             broker.agent_url(),
             realtime,
             wireguard,
-        )
+        )?;
+        ports.broker_external = broker.owner() == crate::db::broker::BrokerOwner::External;
+        Ok(ports)
+    }
+
+    /// Whether the broker runs apart from the Hub's host.
+    pub fn broker_external(self) -> bool {
+        self.broker_external
     }
 }
 
@@ -299,8 +311,8 @@ pub fn protected(
         out.push(entry("ssh", None, ports.ssh, "tcp"));
     }
     out.push(entry("wireguard", None, gateway.wireguard.get(), "udp"));
-    // Broker transport ports already protected on this node. `gateway` keeps its broker ports until the
-    // broker cutover, so a node holding both `gateway` and `nats` protects each port once.
+    // Broker transport ports already protected on this node. `gateway` keeps its broker agent and WebSocket ports
+    // until the broker cutover (`broker_external`), so a node holding both `gateway` and `nats` protects each port once.
     let mut transport = std::collections::BTreeSet::new();
     for role in roles {
         let role = role.as_str();
@@ -313,8 +325,14 @@ pub fn protected(
                 for (name, port) in [
                     ("nats", Some(gateway.nats)),
                     ("gateway-api", NonZeroU16::new(gateway.api)),
-                    ("nats-agent", Some(gateway.agent_nats)),
-                    ("nats-ws", gateway.realtime),
+                    (
+                        "nats-agent",
+                        (!gateway.broker_external).then_some(gateway.agent_nats),
+                    ),
+                    (
+                        "nats-ws",
+                        gateway.realtime.filter(|_| !gateway.broker_external),
+                    ),
                 ] {
                     if let Some(port) = port.filter(|&p| transport.insert(p)) {
                         out.push(tcp(name, port.get()));
@@ -595,6 +613,64 @@ mod tests {
     use serde::Deserialize;
 
     use super::*;
+
+    #[test]
+    fn gateway_drops_the_broker_agent_and_websocket_ports_after_the_cutover() {
+        let external = crate::state::EffectiveBroker::from_stored(
+            &crate::db::broker::BrokerSettings::new(
+                crate::db::broker::BrokerOwner::External,
+                "nats://10.6.0.9:4252",
+                "nats://10.6.0.9:4253",
+            )
+            .unwrap(),
+        );
+        let ports = GatewayPorts::for_broker(
+            "127.0.0.1:8080",
+            &external,
+            Some("wss://10.6.0.9:4254"),
+            51821,
+        )
+        .unwrap();
+        assert!(ports.broker_external() && ports.transport().broker_external);
+        let names = |roles: &[&str]| {
+            let roles: Vec<String> = roles.iter().map(|&r| r.to_owned()).collect();
+            let mut names: Vec<_> = protected(&roles, ports, NodePorts::default(), &[])
+                .into_iter()
+                .filter(|e| e.role.is_some())
+                .map(|e| (e.name, e.port))
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(
+            names(&["gateway"]),
+            [
+                ("gateway-api", "8080".to_owned()),
+                ("nats", "4252".to_owned())
+            ]
+        );
+        // The standalone broker node keeps every transport port.
+        assert_eq!(
+            names(&["nats"]),
+            [
+                ("nats", "4252".to_owned()),
+                ("nats-agent", "4253".to_owned()),
+                ("nats-ws", "4254".to_owned())
+            ]
+        );
+        // An env-only Hub owns its broker: `gateway` keeps the ports.
+        let hub = GatewayPorts::for_broker(
+            "127.0.0.1:8080",
+            &crate::state::EffectiveBroker::from_env_values(
+                Some("nats://127.0.0.1:4252".into()),
+                Some("nats://127.0.0.1:4253".into()),
+            ),
+            None,
+            51821,
+        )
+        .unwrap();
+        assert!(!hub.broker_external() && !hub.transport().broker_external);
+    }
 
     #[test]
     fn node_and_hub_orders_carry_the_same_fleet_transport_ports() {

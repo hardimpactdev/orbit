@@ -14,6 +14,7 @@ mod app_dev;
 mod app_prod;
 mod database;
 mod ingress;
+pub(crate) mod nats;
 mod vpn;
 mod websocket;
 
@@ -44,6 +45,7 @@ static PLAYBOOKS: &[&dyn Playbook] = &[
     &app_dev::AppDev,
     &app_prod::AppProd,
     &database::Database,
+    &nats::Nats,
     &vpn::Vpn,
     &Hub,
 ];
@@ -84,8 +86,21 @@ pub(crate) trait Playbook: Sync {
         false
     }
 
-    /// Whether the engine adds the role to the target with `role.add` while it prepares, and takes it off with
-    /// `role.remove` in a rollback. A playbook that stages its target itself answers false: the engine then never
+    /// Whether the role's one `node_roles` row moves from the source to the target at the cutover, instead of the
+    /// target holding its own `pending` row meanwhile: SQLite keeps a singleton such as `nats` on one row
+    /// (`node_roles_single_nats`). A continuation then names a source that no longer holds the role.
+    fn moves_row(&self) -> bool {
+        false
+    }
+
+    /// Whether the source may be the local agentless serving Hub (`ORBIT_SERVING_NODE`): the playbook runs the source's
+    /// side in-process there. Any other agentless source is refused.
+    fn local_agentless_source(&self) -> bool {
+        false
+    }
+
+    /// Whether the engine puts the role on the target with [`Self::install`] (by default `role.add`) while it prepares,
+    /// and takes it off with `role.remove` in a rollback. A playbook that stages its target itself answers false: the engine then never
     /// sends either order, so a rollback cannot remove what the target held before.
     fn installs_role(&self) -> bool {
         true
@@ -112,6 +127,11 @@ pub(crate) trait Playbook: Sync {
         _admission: Admission<'a>,
     ) -> BoxFuture<'a, ApiResult<Map<String, Value>>> {
         Box::pin(async { Ok(Map::new()) })
+    }
+
+    /// Puts the role on the target. Answers the result's `target`. By default the target's `role.add`.
+    fn install<'a>(&'a self, movement: &'a Movement) -> BoxFuture<'a, JobResult> {
+        Box::pin(movement.add_role())
     }
 
     /// Moves the role's work to the target once the target has the role. Answers the result's `registry`.
@@ -256,14 +276,16 @@ pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
 pub async fn job(state: AppState, op: Operation) -> JobResult {
     let movement = Movement::of(state, &op)?;
     // A queued relocation defers recording `continued` or marking the target role `pending` until
-    // exclusive Hub FIFO ownership is acquired (both on initial wait and after a Gateway restart).
+    // exclusive Hub FIFO ownership is acquired (both on initial wait and after a Gateway restart). A playbook that
+    // moves the role's one row at the cutover ([`Playbook::moves_row`]) gives the target no `pending` row.
     if load_step(CUTOVER).await?.is_none() && load_step(ROLLBACK).await?.is_none() {
         if op.input["continued"] == Value::Bool(true) {
             record_continued(&op).await.map_err(db_err)?;
-        } else if db::get_role(&op.node, movement.playbook.role())
-            .await
-            .map_err(db_err)?
-            .is_none()
+        } else if !movement.playbook.moves_row()
+            && db::get_role(&op.node, movement.playbook.role())
+                .await
+                .map_err(db_err)?
+                .is_none()
         {
             db::set_role(&op.node, movement.playbook.role(), "pending", Utc::now())
                 .await
@@ -314,6 +336,9 @@ pub(crate) struct Movement {
     /// The server an earlier failed `database` relocation switched to the target without finishing its move: its
     /// transfer plan and the address it switched to.
     switched: Value,
+    /// The source is the local agentless serving Hub: it has no agent to be online, and the playbook acts on it
+    /// in-process.
+    local_source: bool,
 }
 
 impl Movement {
@@ -335,6 +360,7 @@ impl Movement {
             instance_ids: ids(&op.input, "instance_ids"),
             server_ids: ids(&op.input, "server_ids"),
             switched: op.input["switched"].clone(),
+            local_source: op.input["local_source"].as_bool().unwrap_or(false),
         })
     }
 
@@ -347,15 +373,14 @@ impl Movement {
             ..
         } = self;
         if load_step(PREPARING).await?.is_none() {
-            require_online(state, from).await?;
+            if !self.local_source {
+                require_online(state, from).await?;
+            }
             require_online(state, to).await?;
         }
         record_step(PREPARING, &json!({})).await?;
         let target = if self.playbook.installs_role() {
-            let mut target = install_role(state, to, role).await?;
-            orbit_redact::redact_command_output(action::ROLE_ADD, &mut target);
-            app_role_added(state, to, role, &mut target).await?;
-            target
+            self.playbook.install(self).await?
         } else {
             Value::Null
         };
@@ -369,6 +394,9 @@ impl Movement {
         db::transaction(async |_| {
             let now = Utc::now();
             self.playbook.cutover(self, now).await?;
+            if self.playbook.moves_row() {
+                db::delete_role(from, role).await?;
+            }
             db::set_role(to, role, "active", now).await?;
             if self.playbook.exclusive() {
                 ensure_one_active(role).await?;
@@ -383,6 +411,17 @@ impl Movement {
             orbit_gateway_core::extensions::reconcile_enabled_runtimes().await;
         }
         Ok(result)
+    }
+
+    /// The shared target preparation every playbook's [`Playbook::install`] runs by default: `role.add` on the target.
+    async fn add_role(&self) -> JobResult {
+        let Self {
+            state, role, to, ..
+        } = self;
+        let mut target = install_role(state, to, role).await?;
+        orbit_redact::redact_command_output(action::ROLE_ADD, &mut target);
+        app_role_added(state, to, role, &mut target).await?;
+        Ok(target)
     }
 
     async fn rollback(&self, mut error: JobError) -> JobResult {
@@ -411,7 +450,13 @@ impl Movement {
         // goes: a `failed` row left behind would block `node:converge` and a retry. Only a rollback that may have
         // left the role on the host keeps it, `failed`, for an operator to remove.
         match rollback {
+            // A moved row never reached the target: the source keeps it.
+            Ok(()) if self.playbook.moves_row() => {}
             Ok(()) => db::delete_role(&self.to, self.role).await.map_err(db_err)?,
+            Err(cleanup) if self.playbook.moves_row() => {
+                error =
+                    error.map_message(|text| format!("{text}. Target cleanup failed: {cleanup}"));
+            }
             Err(cleanup) => {
                 error =
                     error.map_message(|text| format!("{text}. Target cleanup failed: {cleanup}"));
