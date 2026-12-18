@@ -357,7 +357,6 @@ class OfflineHarness:
         self.legacy_xcent_bytes = plistlib.dumps({
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
-            "aps-environment": "development",
             "keychain-access-groups": [R.APP_IDENTIFIER],
             "get-task-allow": True,
         }, fmt=plistlib.FMT_XML)
@@ -373,7 +372,6 @@ class OfflineHarness:
         data = entitlements if entitlements is not None else {
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
-            "aps-environment": "development",
             "keychain-access-groups": [R.APP_IDENTIFIER],
         }
         p = self.config_dir / R.RELEASE_XCENT_FILENAME
@@ -396,7 +394,7 @@ class OfflineHarness:
             "Entitlements": {
                 "application-identifier": R.APP_IDENTIFIER,
                 "com.apple.developer.team-identifier": R.TEAM_ID,
-                "aps-environment": "development",
+                "aps-environment": "development",  # tolerated in the profile, never in the app
                 # Real Apple iOS profiles include literal com.apple.token alongside TEAM.*
                 "keychain-access-groups": [f"{R.TEAM_ID}.*", "com.apple.token"],
                 "get-task-allow": True,
@@ -972,7 +970,6 @@ class TestIosPolarRelease(unittest.TestCase):
         h.write_xcent({
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
-            "aps-environment": "development",
             "keychain-access-groups": [R.APP_IDENTIFIER],
             "get-task-allow": False,
         })
@@ -980,6 +977,20 @@ class TestIosPolarRelease(unittest.TestCase):
         h.set_devices([h.make_device(conn_state="connecting")])
         # Artifact is 0644 inside a 0700 private staging directory -> accepted
         art, ev, sha = h.stage_release(version="0.1.0", build="145", artifact_mode=0o644, evidence_mode=0o644)
+        code, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+        self.assertEqual(code, R.EXIT_OK, res)
+        self.assertEqual(res["status"], "installed")
+
+    def test_accepts_profile_without_aps_environment(self) -> None:
+        # Conn registers for no push, so a profile that grants no aps-environment is enough.
+        h = self.make_harness()
+        h.write_profile({"Entitlements": {
+            "application-identifier": R.APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": R.TEAM_ID,
+            "keychain-access-groups": [f"{R.TEAM_ID}.*", "com.apple.token"],
+            "get-task-allow": True,
+        }})
+        art, ev, sha = h.stage_release(version="0.1.0", build="145")
         code, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(code, R.EXIT_OK, res)
         self.assertEqual(res["status"], "installed")
@@ -1061,7 +1072,7 @@ class TestIosPolarRelease(unittest.TestCase):
         self.assertEqual(res["error_code"], "profile_ineligible")
         self.assert_no_canary_leaks(json.dumps(res), h)
 
-        # Enterprise / TestFlight / wrong aps-environment / wildcard app-id profiles
+        # Enterprise / TestFlight / wildcard app-id profiles
         h.write_profile({"ProvisionsAllDevices": True})
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "profile_refused")
@@ -1069,17 +1080,28 @@ class TestIosPolarRelease(unittest.TestCase):
         h.write_profile({"Entitlements": {
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
-            "aps-environment": "production",
             "keychain-access-groups": [R.APP_IDENTIFIER],
+            "com.apple.developer.icloud-services": ["CloudKit"],
         }})
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
         self.assertEqual(res["error_code"], "profile_entitlements_refused")
+
+        # The app requests no push: Conn-Release.xcent with aps-environment is refused.
+        h.write_profile()
+        h.write_xcent({
+            "application-identifier": R.APP_IDENTIFIER,
+            "com.apple.developer.team-identifier": R.TEAM_ID,
+            "aps-environment": "development",
+            "keychain-access-groups": [R.APP_IDENTIFIER],
+        })
+        _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
+        self.assertEqual(res["error_code"], "entitlements_refused")
+        h.write_xcent()
 
         # Profile with ONLY com.apple.token (missing actual TEAM.* / APP_ID grant) -> refused
         h.write_profile({"Entitlements": {
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
-            "aps-environment": "development",
             "keychain-access-groups": ["com.apple.token"],
         }})
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
@@ -1089,7 +1111,6 @@ class TestIosPolarRelease(unittest.TestCase):
         h.write_profile({"Entitlements": {
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
-            "aps-environment": "development",
             "keychain-access-groups": [f"{R.TEAM_ID}.*", "com.apple.token", "OTHERTEAM.*"],
         }})
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
@@ -1106,7 +1127,6 @@ class TestIosPolarRelease(unittest.TestCase):
         h.write_xcent({
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
-            "aps-environment": "development",
             "keychain-access-groups": [R.APP_IDENTIFIER, "com.apple.token"],
         })
         _, res = R.execute_release(artifact_path=art, evidence_path=ev, expected_sha256=sha, ctx=h.runtime())
@@ -1116,7 +1136,6 @@ class TestIosPolarRelease(unittest.TestCase):
         h.write_xcent({
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
-            "aps-environment": "development",
             "keychain-access-groups": [R.APP_IDENTIFIER],
             "get-task-allow": True,
         })
@@ -1126,7 +1145,6 @@ class TestIosPolarRelease(unittest.TestCase):
         h.write_xcent({
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
-            "aps-environment": "development",
             "keychain-access-groups": [R.APP_IDENTIFIER],
             "com.apple.security.application-groups": ["group.evil"],
         })
@@ -1304,7 +1322,6 @@ class TestIosPolarRelease(unittest.TestCase):
         h.set_fake("codesign_entitlements_override", plistlib.dumps({
             "application-identifier": R.APP_IDENTIFIER,
             "com.apple.developer.team-identifier": R.TEAM_ID,
-            "aps-environment": "development",
             "keychain-access-groups": [R.APP_IDENTIFIER],
             "get-task-allow": True,
         }, fmt=plistlib.FMT_XML))

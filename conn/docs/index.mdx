@@ -31,7 +31,7 @@ Source paths in this guide start in the repository’s `conn/` directory.
 | **Shared Rust core** | `crates/*` | Rust (GPUI-free) | WebSocket client (`conn-client`), pure state reducers (`conn-state`), Orbit client (`conn-orbit`), themes (`conn-theme`), and UniFFI bridge (`conn-ffi`). |
 | **Conn Server** | `apps/server/` | Rust (`axum`, `rusqlite`, `tokio`) | Event-sourced thread engine, provider adapters, `/ws` Effect RPC, `/mcp` Streamable HTTP, files/LSP, terminals, git, browser & device relays. |
 | **Conn Desktop** | `apps/gpui/` | Rust + GPUI + CEF | Native macOS Metal UI, native right-side panels (Files, Diff, Terminal, Database, API, MCP), embedded Chromium (`conn-web`), and web-panel add-ons. |
-| **Conn iPhone** | `apps/ios/` | SwiftUI + `ConnCore.xcframework` | Native iOS client sharing `conn-client`, `conn-state`, and `conn-orbit` over UniFFI, with APNs push notifications and voice dictation. |
+| **Conn iPhone** | `apps/ios/` | SwiftUI + `ConnCore.xcframework` | Native iOS client sharing `conn-client`, `conn-state`, and `conn-orbit` over UniFFI, with voice dictation. |
 
 ## Where to go next
 

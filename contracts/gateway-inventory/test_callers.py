@@ -17,6 +17,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -27,7 +28,6 @@ spec.loader.exec_module(callers)
 CLIENT = "conn/crates/conn-orbit/src/client.rs"
 GATEWAY = "conn/crates/conn-orbit/src/gateway.rs"
 TOOLBAR = "conn/apps/gpui/crates/conn-web-toolbar/src/orbit.rs"
-PUSH = "conn/apps/ios/Conn/PushRegistration.swift"
 LOADING = "conn/apps/gpui/panels/tasks/src/lib/loading.ts"
 MANIFEST = "conn/apps/gpui/panels/nodes-relay/conn-panel.json"
 APP = "conn/apps/gpui/panels/tasks/src/App.tsx"
@@ -77,6 +77,66 @@ PANELS_NON_CALLER = {
     "holds": "pub async fn list_panels\\(&self\\)[^{]*\\{\\s*let request = "
              "GatewayRequest::get\\(\"/panels\"\\);",
     "note": "the planted GET /api/v1/conn/panels helper"}
+# No iPhone call Hub does not serve is left since 2D-4 removed push registration. Tests of Swift
+# joins, deferred gaps and Commander exclusions plant this synthetic caller of two such routes.
+BEACON = "conn/apps/ios/Conn/BeaconRegistry.swift"
+BEACON_CALLER = "iPhone BeaconRegistry (planted)"
+BEACON_OWNER = "slice-beacon"
+BEACON_SOURCE = """import Foundation
+
+/// A planted iPhone caller of two routes Hub does not serve, to exercise the inventory's rules.
+final class BeaconRegistry {
+    private static let gatewayBase = URL(string: "https://gateway.orbit/api/v1/conn")!
+
+    // MARK: - Gateway calls
+
+    func unregister(id: String) async {
+        var request = URLRequest(url: Self.gatewayBase.appending(path: "me/beacon/\\(id)"))
+        request.httpMethod = "DELETE"
+        await send(request)
+    }
+
+    func register() async {
+        var request = URLRequest(url: Self.gatewayBase.appending(path: "me/beacon"))
+        request.httpMethod = "PUT"
+        await send(request)
+    }
+
+    private func send(_ request: URLRequest) async {}
+}
+"""
+BEACON_DELETE_SITE = 10
+BEACON_PUT_SITE = 16
+BEACON_EXTRACTOR = {"file": "conn/apps/ios/Conn/BeaconRegistry\\.swift",
+                    "pattern": "\\bgatewayBase\\b(?!\\s*=)", "join": "swift-url",
+                    "prefix": "/api/v1/conn"}
+BEACON_GAP = {"owner": "Conn iPhone", "decision": "a planted fixture",
+              "reason": "a synthetic caller the tests plant; Hub serves neither route"}
+BEACON_ROWS = [
+    {"consumer": BEACON_CALLER, "file": BEACON,
+     "site": {"kind": "literal", "method": "?", "shape": "/api/v1/conn", "count": 1},
+     "status": "transport", "owner": "Conn", "note": "gatewayBase"},
+    {"consumer": BEACON_CALLER, "file": BEACON,
+     "site": {"kind": "relative", "method": "PUT", "shape": "/api/v1/conn/me/beacon"},
+     "status": "deferred", "owner": "none: docs/openapi.json does not serve it",
+     "retirement": BEACON_GAP},
+    {"consumer": BEACON_CALLER, "file": BEACON,
+     "site": {"kind": "relative", "method": "DELETE", "shape": "/api/v1/conn/me/beacon/{}"},
+     "status": "deferred", "owner": "none: docs/openapi.json does not serve it",
+     "retirement": BEACON_GAP}]
+BEACON_UNSUPPORTED = [
+    {"caller": BEACON_CALLER, "file": BEACON, "method": "PUT", "path": "/api/v1/conn/me/beacon",
+     "status": "deferred", "sites": 1, "why": "a planted deferred call"},
+    {"caller": BEACON_CALLER, "file": BEACON, "method": "DELETE",
+     "path": "/api/v1/conn/me/beacon/{beacon}", "status": "deferred", "sites": 1,
+     "why": "a planted deferred call"}]
+BEACON_EXCLUDED = [
+    {"caller": BEACON_CALLER, "method": "PUT", "path": "/api/v1/conn/me/beacon", "file": BEACON,
+     "status": "deferred", "owner": BEACON_OWNER, "reason": "a planted exclusion"},
+    {"caller": BEACON_CALLER, "method": "DELETE", "path": "/api/v1/conn/me/beacon/{beacon}",
+     "file": BEACON, "status": "deferred", "owner": BEACON_OWNER, "reason": "a planted exclusion"}]
+BEACON_EXCLUDABLE = {(BEACON_CALLER, "PUT", "/api/v1/conn/me/beacon"): BEACON_OWNER,
+                     (BEACON_CALLER, "DELETE", "/api/v1/conn/me/beacon/{}"): BEACON_OWNER}
 THREAD_START = "conn/crates/conn-orbit/src/thread_start.rs"
 MODULE = "conn/apps/server/crates/conn-server/src/sleeper"
 OPERATIONS = "conn/apps/server/crates/conn-gateway-api/operations.txt"
@@ -109,7 +169,7 @@ class RealTree(unittest.TestCase):
     def test_the_counts_separate_uses_from_permissions_and_conn_from_orbit(self):
         counts = callers.counts(self.calls, self.other)
         self.assertEqual((counts["allowlist_arms"], counts["use_records_in_shipped_code"],
-                          counts["use_records_test_only"]), (46, 84, 0))
+                          counts["use_records_test_only"]), (46, 82, 0))
         self.assertEqual(counts["served_ids_called"], 55)
         self.assertEqual(counts["served_ids_called_by"], {"conn": 51, "orbit": 4, "orbit_local": 2})
         # 3H-5a: Station files threads and reads their filings on the Hub, all three served.
@@ -123,7 +183,9 @@ class RealTree(unittest.TestCase):
                  if c["kind"] != "allowlist"}
         self.assertEqual(state[("GET", "/api/v1/instances/resolve")], ("supported", "instance-resolve"))
         self.assertNotIn("repair", {s for s, _ in state.values()})
-        self.assertEqual(state[("PUT", "/api/v1/conn/me/push-device")], ("deferred", None))
+        # 2D-4 removed the iPhone's push registration: no deferred call is left.
+        self.assertNotIn("deferred", {s for s, _ in state.values()})
+        self.assertFalse([k for k in state if k[1].startswith("/api/v1/conn/me/push")])
         candidates = {k for k, (s, _) in state.items() if s == "retirement-candidate"}
         self.assertEqual(candidates, set())
         # 2D-7 removed Station's thread title upload: nothing posts an environment's threads.
@@ -161,8 +223,8 @@ class Matching(unittest.TestCase):
     def test_shapes_of_each_language(self):
         self.assertEqual(callers.shape("/api/v1/processes/{}/{}"), "/api/v1/processes/{}/{}")
         self.assertEqual(callers.shape("/api/v1/tasks/${taskId}?x=1"), "/api/v1/tasks/{}")
-        self.assertEqual(callers.shape("/api/v1/conn/me/push-device/\\(deviceId)"),
-                         "/api/v1/conn/me/push-device/{}")
+        self.assertEqual(callers.shape("/api/v1/conn/me/beacon/\\(beaconId)"),
+                         "/api/v1/conn/me/beacon/{}")
         self.assertEqual(callers.shape("/api/v1{path}"), "/api/v1/{}")
         self.assertEqual(callers.shape("/api/v1/* is permitted)"), "/api/v1/*")
 
@@ -205,11 +267,31 @@ class Mutations(unittest.TestCase):
         data["non_callers"].append(PANELS_NON_CALLER)
         path.write_text(json.dumps(data))
 
+    def plant_beacon(self) -> None:
+        """The synthetic iPhone caller of two deferred routes, with its extractor, rows, baseline
+        entries, Commander client and exclusions, and its pair made excludable."""
+        self.add(BEACON, BEACON_SOURCE)
+        path = self.tmp / callers.DATA
+        data = json.loads(path.read_text())
+        data["extractors"].append(BEACON_EXTRACTOR)
+        data["rows"].extend(BEACON_ROWS)
+        data["unsupported"].extend(BEACON_UNSUPPORTED)
+        data["commander"]["clients"].append(BEACON_CALLER)
+        data["commander"]["excluded"].extend(BEACON_EXCLUDED)
+        path.write_text(json.dumps(data))
+        patcher = mock.patch.dict(callers.EXCLUDABLE, BEACON_EXCLUDABLE)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_the_sparse_copy_passes(self):
         self.assertEqual(problems(self.tmp), [])
 
     def test_the_planted_panels_helper_passes(self):
         self.plant_panels_helper()
+        self.assertEqual(problems(self.tmp), [])
+
+    def test_the_planted_beacon_passes(self):
+        self.plant_beacon()
         self.assertEqual(problems(self.tmp), [])
 
     def test_a_new_call_in_an_existing_file(self):
@@ -243,15 +325,16 @@ class Mutations(unittest.TestCase):
                       f"not found in {TOOLBAR}", found)
 
     def test_a_relative_call_in_swift_and_in_a_panel(self):
-        self.edit(PUSH, 'appending(path: "me/push-device"))',
-                  'appending(path: "me/push-device"))\n'
+        self.plant_beacon()
+        self.edit(BEACON, 'appending(path: "me/beacon"))',
+                  'appending(path: "me/beacon"))\n'
                   '        let x = Self.gatewayBase.appending(path: "me/devices")')
         self.edit(LOADING, "const res = await get(`/tasks?${qs.toString()}`);",
                   "const res = await get(`/tasks?${qs.toString()}`);\n"
                   "      await get(`/projects/${id}/documents`);")
         found = problems(self.tmp)
         self.assertEqual(len(found), 2, found)
-        self.assertIn(f"undocumented Gateway call: PUT /api/v1/conn/me/devices at {PUSH}:126", found)
+        self.assertIn(f"undocumented Gateway call: PUT /api/v1/conn/me/devices at {BEACON}:{BEACON_PUT_SITE + 1}", found)
         self.assertIn("undocumented Gateway call: GET /api/v1/projects/{}/documents at "
                       f"{LOADING}:46", found)
 
@@ -284,12 +367,13 @@ class Mutations(unittest.TestCase):
         self.assertIn("not served: GET /api/v1/conn/me (conn-orbit) is marked supported", found)
 
     def test_a_gap_the_document_now_serves(self):
+        self.plant_beacon()
         path = self.tmp / callers.OPENAPI
         doc = json.loads(path.read_text())
-        doc["paths"]["/api/v1/conn/me/push-device"] = {"put": {"operationId": "conn-push-device-set"}}
+        doc["paths"]["/api/v1/conn/me/beacon"] = {"put": {"operationId": "conn-beacon-set"}}
         path.write_text(json.dumps(doc))
         self.assertEqual(problems(self.tmp), [
-            "now served: PUT /api/v1/conn/me/push-device is conn-push-device-set; mark it supported"])
+            "now served: PUT /api/v1/conn/me/beacon is conn-beacon-set; mark it supported"])
 
     def test_the_panels_helper_called_outside_tests(self):
         self.plant_panels_helper()
@@ -300,14 +384,15 @@ class Mutations(unittest.TestCase):
             "conn/crates/conn-orbit/src/use_panels.rs:1; add a caller row"])
 
     def test_a_gap_needs_an_owner_and_a_reason(self):
+        self.plant_beacon()
         path = self.tmp / callers.DATA
         data = json.loads(path.read_text())
-        row = next(r for r in data["rows"] if r["site"]["shape"] == "/api/v1/conn/me/push-device")
+        row = next(r for r in data["rows"] if r["site"]["shape"] == "/api/v1/conn/me/beacon")
         row["retirement"] = {"owner": "", "reason": "later"}
         path.write_text(json.dumps(data))
         self.assertEqual(problems(self.tmp), [
             "gap without a retirement owner and a concrete reason: "
-            "PUT /api/v1/conn/me/push-device (iPhone PushRegistration)"])
+            f"PUT /api/v1/conn/me/beacon ({BEACON_CALLER})"])
 
     def test_a_deleted_call_leaves_a_stale_row(self):
         self.edit(TOOLBAR, 'format!("/instances/{}/logs"', 'format!("/instances/{}/log-tail"')
@@ -431,7 +516,8 @@ class Regressions(Mutations):
             f"{PANELS}; its entry names 1: {PANELS}:{PANELS_SITE}"])
 
     def test_a_swift_component_chain_and_a_late_http_method(self):
-        self.edit(PUSH, "    // MARK: - Gateway calls",
+        self.plant_beacon()
+        self.edit(BEACON, "    // MARK: - Gateway calls",
                   "    func clearBadge() async {\n"
                   "        var request = URLRequest(url: Self.gatewayBase.appending(component: \"me\")"
                   ".appending(component: \"badge\"))\n"
@@ -439,10 +525,10 @@ class Regressions(Mutations):
                   "        request.setValue(\"1\", forHTTPHeaderField: \"X-One\")\n"
                   "        request.setValue(\"2\", forHTTPHeaderField: \"X-Two\")\n"
                   "        request.httpMethod = \"DELETE\"\n"
-                  "        await send(request, what: \"badge\")\n    }\n\n"
+                  "        await send(request)\n    }\n\n"
                   "    // MARK: - Gateway calls")
         self.assertEqual(problems(self.tmp), [
-            f"undocumented Gateway call: DELETE /api/v1/conn/me/badge at {PUSH}:112"])
+            f"undocumented Gateway call: DELETE /api/v1/conn/me/badge at {BEACON}:8"])
 
     def test_an_allowlist_helper_and_a_retargeted_variable_path(self):
         self.edit(GATEWAY, "            | (Post, Some([\"profiles\"]))\n    ) || match",
@@ -472,6 +558,7 @@ class Regressions(Mutations):
                       found)
 
     def test_baseline_entries_are_exact_and_unique(self):
+        self.plant_beacon()
         path = self.tmp / callers.DATA
         data = json.loads(path.read_text())
         data["unsupported"].append(dict(data["unsupported"][0]))
@@ -479,18 +566,19 @@ class Regressions(Mutations):
         path.write_text(json.dumps(data))
         found = problems(self.tmp)
         self.assertEqual(len(found), 2, found)
-        self.assertTrue(found[1].startswith("bad unsupported baseline entry: iPhone PushRegistration FETCH"))
-        self.assertTrue(found[0].startswith("two unsupported baseline entries for iPhone PushRegistration "
-                                            "PUT /api/v1/conn/me/push-device"))
+        self.assertTrue(found[1].startswith(f"bad unsupported baseline entry: {BEACON_CALLER} FETCH"))
+        self.assertTrue(found[0].startswith(f"two unsupported baseline entries for {BEACON_CALLER} "
+                                            "PUT /api/v1/conn/me/beacon"))
 
     def test_the_check_counts_calls_by_client_and_lists_each_gap(self):
-        calls, other, _ = callers.inventory(ROOT, callers.document_from(ROOT))
+        self.plant_beacon()
+        calls, other, _ = callers.inventory(self.tmp, callers.document_from(self.tmp))
         counts = callers.counts(calls, other)
-        self.assertEqual(counts["use_records_by_client"]["iPhone PushRegistration"], 2)
+        self.assertEqual(counts["use_records_by_client"][BEACON_CALLER], 2)
         self.assertEqual(sum(counts["use_records_by_client"].values()), counts["use_records"])
-        self.assertEqual(len(counts["unsupported_calls"]), len(callers.load(ROOT)["unsupported"]))
-        self.assertIn("iPhone PushRegistration PUT /api/v1/conn/me/push-device (deferred) at "
-                      f"{PUSH}:125", counts["unsupported_calls"])
+        self.assertEqual(len(counts["unsupported_calls"]), len(callers.load(self.tmp)["unsupported"]))
+        self.assertIn(f"{BEACON_CALLER} PUT /api/v1/conn/me/beacon (deferred) at "
+                      f"{BEACON}:{BEACON_PUT_SITE}", counts["unsupported_calls"])
 
     def test_cfg_test_module_files_are_test_code(self):
         self.add(f"{MODULE}/mod.rs", 'pub fn s() {}\n\n#[cfg(test)]\nmod tests;\n'
@@ -523,7 +611,7 @@ UNSUPPORTED_NOT_GAP = [
     "instance-complete"]
 # 2D-7 removed the last caller of an unsupported release 2214 id (conn-thread-record).
 GAP_IDS: list[str] = []
-COUNTS = {"unresolved": 0, "replaced": 7, "removal": 10, "excluded": 2, "station": 13,
+COUNTS = {"unresolved": 0, "replaced": 7, "removal": 10, "excluded": 0, "station": 13,
           "station_gap": 0, "replaced_with_loss": 5}
 NOT_DECIDED = ("release 2214 id {} ({} {}) is unsupported and has no Commander decision, station "
                "entry or GAP retirement")
@@ -548,7 +636,7 @@ class CommanderReal(unittest.TestCase):
     def test_no_request_is_unresolved_and_the_counts_are_exact(self):
         self.assertEqual(self.view["problems"], [])
         self.assertEqual(self.view["counts"], COUNTS)
-        self.assertEqual(len(self.view["requests"]), 30 + 2)
+        self.assertEqual(len(self.view["requests"]), 30)
         by = {}
         for r in self.view["requests"]:
             by.setdefault(r["status"], []).append(r["request"] or f"{r['method']} {r['path']}")
@@ -557,8 +645,8 @@ class CommanderReal(unittest.TestCase):
             "conn-managed-authority", "conn-managed-broadcasting-auth", "conn-managed-introspect",
             "conn-managed-realtime", "conn-managed-token-create", "conn-pairing-create", "conn-pairing-list", "conn-pairing-revoke",
             "conn-pairing-show", "conn-thread-record"]))
-        self.assertEqual(sorted(by["excluded"]), ["DELETE /api/v1/conn/me/push-device/{}",
-                                                  "PUT /api/v1/conn/me/push-device"])
+        # 2D-4 removed the iPhone push pair, the last exclusion.
+        self.assertNotIn("excluded", by)
         self.assertEqual(sorted(by["replaced"]), [
             "conn-environment-list", "conn-instance-create", "conn-profile-settings-update",
             "conn-project-list", "conn-realtime-show", "conn-task-list", "conn-task-show"])
@@ -590,9 +678,9 @@ class CommanderReal(unittest.TestCase):
     def test_the_subcommand_lists_every_request_and_exits_zero(self):
         code, out = run("commander")
         self.assertEqual(code, 0, out)
-        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 10, excluded 2, station 13 "
+        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 10, excluded 0, station 13 "
                       "(0 GAP)", out)
-        self.assertEqual(len([l for l in out.splitlines() if not l.startswith("commander:")]), 32)
+        self.assertEqual(len([l for l in out.splitlines() if not l.startswith("commander:")]), 30)
         self.assertNotIn("UNRESOLVED", out)
         self.assertNotIn("FAIL", out)
         code, out = run("commander", "--json", "-")
@@ -605,26 +693,25 @@ class CommanderReal(unittest.TestCase):
         self.assertEqual(json.loads(out.removeprefix("callers: "))["commander"], COUNTS)
 
 
-# Orbit document 245 (version 897): its ten historical /api/v1/conn gaps, as the migration lead
-# read them from the document.
+# Orbit document 245 (version 897): its historical /api/v1/conn gaps, as the migration lead read
+# them from the document. Its other two, the iPhone's push registration pair, left with 2D-4.
 DOC_245 = [("POST", "/api/v1/conn/managed/realtime"), ("POST", "/api/v1/conn/managed/authority"),
            ("POST", "/api/v1/conn/managed/introspect"), ("POST", "/api/v1/conn/managed/ack"),
            ("POST", "/api/v1/conn/environments/{environment}/pairings"),
            ("GET", "/api/v1/conn/environments/{environment}/pairings/{pairing}"),
            ("POST", "/api/v1/conn/environments/{environment}/threads"),
-           ("POST", "/api/v1/conn/managed/attention"), ("PUT", "/api/v1/conn/me/push-device"),
-           ("DELETE", "/api/v1/conn/me/push-device/{device_id}")]
+           ("POST", "/api/v1/conn/managed/attention")]
 
 
 class Document245(unittest.TestCase):
-    """The guard's baseline against document 245: its ten gaps are Station's and 2D-4's, and 245
-    names every baseline entry since 3L removed the test-only Commander panels call."""
+    """The guard's baseline against document 245: every gap it names has left the baseline, and
+    nothing outside it has joined, since 2D-4 removed the iPhone's push registration."""
 
     def test_the_baseline_is_within_245(self):
         data = callers.load(ROOT)
         baseline = {(e["method"], callers.shape(e["path"])): e for e in data["unsupported"]}
         doc = {(m, callers.shape(p)) for m, p in DOC_245}
-        self.assertEqual(len(doc), 10)
+        self.assertEqual(len(doc), 8)
         self.assertEqual(sorted(set(baseline) - doc), [])
         # 245's two Station pairing gaps left the baseline when 2B-7 removed their only caller, its
         # five managed gaps when 2D-3 removed managed mode, and the threads POST when 2D-7 removed
@@ -636,11 +723,9 @@ class Document245(unittest.TestCase):
             ("POST", "/api/v1/conn/managed/ack"), ("POST", "/api/v1/conn/managed/attention"),
             ("POST", "/api/v1/conn/managed/authority"), ("POST", "/api/v1/conn/managed/introspect"),
             ("POST", "/api/v1/conn/managed/realtime")])
-        owners = {baseline[k]["caller"] for k in doc & set(baseline)}
-        self.assertEqual(owners, {"iPhone PushRegistration"})
-        excluded = {(e["method"], callers.shape(e["path"])) for e in data["commander"]["excluded"]}
-        self.assertEqual(excluded, {("PUT", "/api/v1/conn/me/push-device"),
-                                    ("DELETE", "/api/v1/conn/me/push-device/{}")})
+        self.assertEqual(baseline, {})
+        self.assertEqual(data["commander"]["excluded"], [])
+        self.assertEqual(callers.EXCLUDABLE, {})
 
 
 class Commander(Mutations):
@@ -668,20 +753,25 @@ class Commander(Mutations):
         old = {h["id"]: h for h in callers.document_from(self.tmp)["historical"]}
         expected = [NOT_DECIDED.format(i, old[i]["method"], old[i]["path"])
                     for i in UNSUPPORTED_NOT_GAP]
-        expected += [
-            f"unclassified Commander call: PUT /api/v1/conn/me/push-device (iPhone PushRegistration) "
-            f"at {PUSH}:125",
-            "unclassified Commander call: DELETE /api/v1/conn/me/push-device/{} (iPhone "
-            f"PushRegistration) at {PUSH}:105"]
         self.assertEqual(found, expected)
-        self.assertEqual(len(found), 32)
+        self.assertEqual(len(found), 30)
         code, out = run("commander", "--root", str(self.tmp))
         self.assertEqual(code, 1)
-        self.assertIn("commander: unresolved 32, replaced 0 (0 with loss), removal 0, excluded 0, station 0 "
+        self.assertIn("commander: unresolved 30, replaced 0 (0 with loss), removal 0, excluded 0, station 0 "
                       "(0 GAP)", out)
-        self.assertEqual(out.count("UNRESOLVED"), 32)
+        self.assertEqual(out.count("UNRESOLVED"), 30)
+
+    def test_a_live_gap_without_an_exclusion_is_unclassified(self):
+        self.plant_beacon()
+        self.block(lambda b: b.update(excluded=[]))
+        self.assertEqual(problems(self.tmp), [
+            f"unclassified Commander call: PUT /api/v1/conn/me/beacon ({BEACON_CALLER}) "
+            f"at {BEACON}:{BEACON_PUT_SITE}",
+            f"unclassified Commander call: DELETE /api/v1/conn/me/beacon/{{}} ({BEACON_CALLER}) "
+            f"at {BEACON}:{BEACON_DELETE_SITE}"])
 
     def test_without_the_block_nothing_passes_and_nothing_crashes(self):
+        self.plant_beacon()
         path = self.tmp / callers.DATA
         data = json.loads(path.read_text())
         del data["commander"]
@@ -733,7 +823,7 @@ class Commander(Mutations):
         self.assertIn("/api/v1/conn/widgets", found[0])
         code, out = run("commander", "--root", str(self.tmp))
         self.assertEqual(code, 1, out)
-        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 10, excluded 2, "
+        self.assertIn("commander: unresolved 0, replaced 7 (5 with loss), removal 10, excluded 0, "
                       "station 13 (0 GAP); coverage incomplete: 1 inventory problems", out)
         self.assertIn(f"FAIL {found[0]}", out)
         code, out = run("commander", "--root", str(self.tmp), "--json", "-")
@@ -741,15 +831,16 @@ class Commander(Mutations):
         self.assertEqual(json.loads(out)["counts"]["inventory_problems"], 1)
 
     def test_a_gap_call_from_an_unlisted_client_is_rejected(self):
-        self.block(lambda b: b["clients"].remove("iPhone PushRegistration"))
+        self.plant_beacon()
+        self.block(lambda b: b["clients"].remove(BEACON_CALLER))
         found = problems(self.tmp)
         self.assertEqual(found[:2], [
-            f"unclassified client for an unsupported call: iPhone PushRegistration PUT "
-            f"/api/v1/conn/me/push-device at {PUSH}:125; list it in commander.clients or "
+            f"unclassified client for an unsupported call: {BEACON_CALLER} PUT "
+            f"/api/v1/conn/me/beacon at {BEACON}:{BEACON_PUT_SITE}; list it in commander.clients or "
             "commander.station_clients",
-            "unclassified client for an unsupported call: iPhone PushRegistration DELETE "
-            f"/api/v1/conn/me/push-device/{{}} at {PUSH}:105; list it in commander.clients or "
-            "commander.station_clients"])
+            f"unclassified client for an unsupported call: {BEACON_CALLER} DELETE "
+            f"/api/v1/conn/me/beacon/{{}} at {BEACON}:{BEACON_DELETE_SITE}; list it in "
+            "commander.clients or commander.station_clients"])
         self.assertEqual(len(found), 4, found)  # and both exclusions are now stale
         self.assertTrue(all(f.startswith("stale Commander exclusion") for f in found[2:]), found)
 
@@ -1098,46 +1189,67 @@ class Commander(Mutations):
             "commander station entry conn-environment-cleanup: needs an owner",
             "commander station entry conn-me: not an unsupported release 2214 id"])
 
-    def test_excluding_a_call_that_is_not_the_push_pair_fails(self):
+    def test_no_call_is_excludable_in_the_real_tree(self):
+        # The beacon pair, planted without patching EXCLUDABLE: the empty list admits neither.
+        self.add(BEACON, BEACON_SOURCE)
+        path = self.tmp / callers.DATA
+        data = json.loads(path.read_text())
+        data["extractors"].append(BEACON_EXTRACTOR)
+        data["rows"].extend(BEACON_ROWS)
+        data["unsupported"].extend(BEACON_UNSUPPORTED)
+        data["commander"]["clients"].append(BEACON_CALLER)
+        data["commander"]["excluded"].extend(BEACON_EXCLUDED)
+        path.write_text(json.dumps(data))
+        self.assertEqual(problems(self.tmp), [
+            f"Commander exclusion not allowed: {BEACON_CALLER} PUT /api/v1/conn/me/beacon; only a "
+            "call listed in EXCLUDABLE may be excluded, under its owning slice",
+            f"Commander exclusion not allowed: {BEACON_CALLER} DELETE "
+            "/api/v1/conn/me/beacon/{beacon}; only a call listed in EXCLUDABLE may be excluded, "
+            "under its owning slice"])
+
+    def test_excluding_a_call_that_is_not_excludable_fails(self):
+        self.plant_beacon()
         self.plant_panels_helper()
         def change(block):
             block["excluded"].append({"caller": "conn-orbit", "method": "GET",
                                       "path": "/api/v1/conn/panels", "file": PANELS,
-                                      "status": "test-only", "owner": "2D-4",
+                                      "status": "test-only", "owner": BEACON_OWNER,
                                       "reason": "an exclusion that nobody owns"})
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "Commander exclusion not allowed: conn-orbit GET /api/v1/conn/panels; only the iPhone "
-            "push-device calls owned by 2D-4 may be excluded",
+            "Commander exclusion not allowed: conn-orbit GET /api/v1/conn/panels; only a call "
+            "listed in EXCLUDABLE may be excluded, under its owning slice",
             "Commander call GET /api/v1/conn/panels (conn-orbit) is both decided and excluded"])
 
-    def test_excluding_the_push_pair_under_another_owner_fails(self):
+    def test_excluding_an_excludable_call_under_another_owner_fails(self):
+        self.plant_beacon()
         def change(block):
             block["excluded"][0]["owner"] = "Conn iPhone"
         self.block(change)
         self.assertEqual(problems(self.tmp), [
-            "Commander exclusion not allowed: iPhone PushRegistration PUT "
-            "/api/v1/conn/me/push-device; only the iPhone push-device calls owned by 2D-4 may be "
-            "excluded"])
+            f"Commander exclusion not allowed: {BEACON_CALLER} PUT /api/v1/conn/me/beacon; only a "
+            "call listed in EXCLUDABLE may be excluded, under its owning slice"])
 
     def test_an_exclusion_for_a_call_nobody_makes_is_stale(self):
         # Drop the DELETE call's row and baseline entry: no record is left for its exclusion.
+        self.plant_beacon()
         path = self.tmp / callers.DATA
         data = json.loads(path.read_text())
         data["rows"] = [r for r in data["rows"]
-                        if r["site"]["shape"] != "/api/v1/conn/me/push-device/{}"]
+                        if r["site"]["shape"] != "/api/v1/conn/me/beacon/{}"]
         data["unsupported"] = [u for u in data["unsupported"]
-                               if u["path"] != "/api/v1/conn/me/push-device/{device}"]
+                               if u["path"] != "/api/v1/conn/me/beacon/{beacon}"]
         path.write_text(json.dumps(data))
         found = problems(self.tmp)
-        self.assertIn("stale Commander exclusion: iPhone PushRegistration DELETE "
-                      "/api/v1/conn/me/push-device/{device} is not called any more; remove the "
+        self.assertIn(f"stale Commander exclusion: {BEACON_CALLER} DELETE "
+                      "/api/v1/conn/me/beacon/{beacon} is not called any more; remove the "
                       "entry", found)
 
     def test_a_duplicate_exclusion_fails(self):
+        self.plant_beacon()
         self.block(lambda b: b["excluded"].append(dict(b["excluded"][0])))
         self.assertEqual(problems(self.tmp), [
-            "Commander exclusion iPhone PushRegistration PUT /api/v1/conn/me/push-device: listed "
+            f"Commander exclusion {BEACON_CALLER} PUT /api/v1/conn/me/beacon: listed "
             "more than once"])
 
     def test_a_decision_naming_a_call_without_method_and_path_fails(self):

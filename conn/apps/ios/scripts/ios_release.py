@@ -94,9 +94,10 @@ APPLE_DEVELOPMENT_REQUIREMENT = (
 REQUIRED_APP_ENTITLEMENTS: dict[str, Any] = {
     "application-identifier": APP_IDENTIFIER,
     "com.apple.developer.team-identifier": TEAM_ID,
-    "aps-environment": "development",
     "keychain-access-groups": [APP_IDENTIFIER],
 }
+# Conn registers for no remote notifications, so the signed app carries no aps-environment.
+# An Apple-managed profile may still grant it; the profile may carry it, the app may not.
 ALLOWED_PROFILE_ENTITLEMENT_KEYS = frozenset({
     "application-identifier",
     "com.apple.developer.team-identifier",
@@ -998,8 +999,6 @@ def decode_and_validate_profile(
         raise ReleaseError("profile_entitlements_refused", "provisioning profile application-identifier mismatch")
     if p_ent.get("com.apple.developer.team-identifier") != TEAM_ID:
         raise ReleaseError("profile_entitlements_refused", "provisioning profile team-identifier mismatch")
-    if p_ent.get("aps-environment") != "development":
-        raise ReleaseError("profile_entitlements_refused", "provisioning profile must authorize sandbox aps-environment=development")
     p_kag = p_ent.get("keychain-access-groups")
     if (
         not isinstance(p_kag, list)

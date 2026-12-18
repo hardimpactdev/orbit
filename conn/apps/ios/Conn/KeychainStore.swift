@@ -102,19 +102,6 @@ enum KeychainStore {
         delete(account: environmentIdAccount + scope)
     }
 
-    private static let pushDeviceIdAccount = "push-device-id"
-
-    /// A stable UUID that names this install to the Orbit Gateway's push registry. It survives
-    /// sign-out, so a later registration replaces the same device row.
-    static func pushDeviceId() -> String {
-        if let existing = read(account: pushDeviceIdAccount), !existing.isEmpty {
-            return existing
-        }
-        let created = UUID().uuidString.lowercased()
-        write(created, account: pushDeviceIdAccount)
-        return created
-    }
-
     /// A named secret outside the session, such as the dictation sign-in.
     static func loadSecret(account: String) -> String? { read(account: account) }
 

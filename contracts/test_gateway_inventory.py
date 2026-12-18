@@ -266,9 +266,9 @@ class Inventory(unittest.TestCase):
         "             retirement={'owner': 'conn-server', 'caller': 'conn/caller.rs'}),\n"
         "        call(id=None, path='/api/v1/conn/panels', source='conn/panels.rs:4', kind='gateway-request',\n"
         "             status='test-only', retirement={'owner': 'Conn', 'reason': 'only its own tests call it'}),\n"
-        "        call(id=None, path='/api/v1/conn/me/push-device', method='PUT', source='conn/ios/P.swift:5',\n"
+        "        call(id=None, path='/api/v1/conn/me/beacon', method='PUT', source='conn/ios/B.swift:5',\n"
         "             kind='relative', status='deferred', client='iPhone',\n"
-        "             retirement={'owner': 'Conn iPhone', 'reason': 'kept for the push phase'}),\n"
+        "             retirement={'owner': 'Conn iPhone', 'reason': 'a synthetic deferred call'}),\n"
         "    ]\n"
         "def inventory(root, document):\n"
         "    other = [dict(BASE, id=None, method=None, path=None, client='attention sender', source='conn/att.rs',\n"
@@ -312,7 +312,7 @@ class Inventory(unittest.TestCase):
         unserved = {c["path"]: c for c in inventory["unserved_calls"]}
         self.assertEqual((unserved["/api/v1/conn/panels"]["use"], unserved["/api/v1/conn/panels"]["status"]),
                          ("test-only", "test-only"))
-        self.assertEqual(unserved["/api/v1/conn/me/push-device"]["retirement"]["owner"], "Conn iPhone")
+        self.assertEqual(unserved["/api/v1/conn/me/beacon"]["retirement"]["owner"], "Conn iPhone")
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"],
                           k["declared_only_ids"], k["test_only_ids"], k["allowlist_arms"]), (2, 1, 1, 1, 1, 0, 2))
@@ -446,7 +446,7 @@ class RealTree(unittest.TestCase):
         k = inventory["counts"]["callers"]
         self.assertEqual((k["shipped_ids"], k["conn_ids"], k["orbit_ids"], k["orbit_local_ids"], k["test_only_ids"],
                           k["allowlist_arms"]), (55, 51, 4, 2, 0, 46))
-        self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 2, "repair": 0, "test-only": 0})
+        self.assertEqual(k["unserved"], {"retirement-candidate": 0, "deferred": 0, "repair": 0, "test-only": 0})
         self.assertEqual(k["unserved_historical_gap"], 0)
         self.assertIsNone(k["non_calls"].get("inactive"))
         ops = {o["id"]: o for o in inventory["operations"]}
@@ -466,8 +466,10 @@ class RealTree(unittest.TestCase):
                 self.assertTrue(o["use"]["outside_tree"], o["id"])
         # 3L removed conn-orbit's test-only GET /api/v1/conn/panels helper.
         self.assertEqual([c for c in inventory["unserved_calls"] if c["path"] == "/api/v1/conn/panels"], [])
-        push = [c for c in inventory["unserved_calls"] if c["path"] == "/api/v1/conn/me/push-device"]
-        self.assertEqual([(c["status"], c["retirement"]["owner"]) for c in push], [("deferred", "Conn iPhone")])
+        # 2D-4 removed the iPhone's push registration: no push route and no deferred call is left.
+        self.assertEqual([c for c in inventory["unserved_calls"]
+                          if (c["path"] or "").startswith("/api/v1/conn/me/push")], [])
+        self.assertEqual([c for c in inventory["unserved_calls"] if c["status"] == "deferred"], [])
         self.assertEqual([c for c in inventory["unserved_calls"] if "/conn/managed/" in (c["path"] or "")], [])
         self.assertEqual([c for c in inventory["unserved_calls"] if (c["path"] or "").endswith("/threads")], [])
 
