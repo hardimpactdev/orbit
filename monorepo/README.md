@@ -65,7 +65,7 @@ Measured in a 4-CPU Linux feature Instance, through the Linux launcher's own she
 | HEAD already in the base | none: the helper refuses before planning | 1 | 0.05 s |
 | `monorepo/README.md` only | `[prose] links in the changed prose` | 0 | 2.3 s |
 | `--plan`, any range | printed only | 0 | 2.2–2.4 s |
-| One Orbit change (`crates/ext-tasks`, `ext-factory`, `extension`, a Gateway test, a flow chart) | 12 steps: fmt, clippy and tests of 24 Orbit packages, 4 flow steps, 4 Gateway inventory steps; live NATS `INAPPLICABLE` | not timed | compile-bound |
+| One Orbit change (`crates/ext-tasks`, `ext-factory`, `extension`, a Gateway test, a flow chart) | 12 steps: fmt, clippy and tests of 24 Orbit packages, 4 flow steps, 4 Gateway inventory steps; live NATS `INAPPLICABLE` (live NATS was `INAPPLICABLE` before `nats-server` was added; see below) | not timed | compile-bound |
 | `monorepo/`, `tools/ci-plan/` or a CI definition | the full check: 75 runnable steps over every workspace | 1 expected then: `musl-gcc`, `actionlint` and a browser were missing. Current `app-dev` nodes and refreshed development images provide them (see below) | not measured: stopped after about 2 minutes, in Orbit's clippy, with no failure so far |
 
 What a task container lacks decides the outcome under `--strict`:
