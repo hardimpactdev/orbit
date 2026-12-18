@@ -125,9 +125,10 @@ async fn applies_stored_private_dns_and_a_peer_rekey(app: Application) {
     assert_eq!(runs[0].params["peers"].as_array().unwrap().len(), 2);
     assert_eq!(runs[0].params["transport_ports"]["wireguard"], 51820);
     assert_eq!(runs[0].params["dns"]["suffixes"]["test"], "10.44.0.5");
+    // A stored `gateway.orbit` answer no longer claims the name: only the serving host answers it.
     assert_eq!(
         runs[0].params["dns"]["records"]["gateway.orbit"],
-        "10.44.0.2"
+        crate::api::tests::SERVING_IP.to_string()
     );
     assert_eq!(
         runs[0].params["dns"]["records"]["executor.nckrtl.com"],
