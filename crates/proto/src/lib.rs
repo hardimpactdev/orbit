@@ -29,6 +29,7 @@ pub use development_mail::DevelopmentMail;
 pub mod firewall;
 pub mod github_credentials;
 pub mod health_check;
+pub mod hub_switch;
 pub mod instance;
 pub mod instance_check;
 pub mod instance_publish;

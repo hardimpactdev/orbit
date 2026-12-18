@@ -159,7 +159,107 @@ final class CoreStore {
     }
 
     @ObservationIgnored private var session: ConnSession?
+    @ObservationIgnored private var hubOrbit: OrbitCore?
     private var core: ConnCore? { session?.core() }
+
+    private func orbitCore() throws -> OrbitCore {
+        if let hubOrbit { return hubOrbit }
+        let created = try OrbitCore(gatewayUrl: nil)
+        hubOrbit = created
+        return created
+    }
+
+    func hubListPullRequests<T: Decodable>(
+        state: String? = "open",
+        project: String? = nil,
+        query: String? = nil,
+        limit: UInt32? = 50,
+        cursor: String? = nil,
+        as: T.Type
+    ) async throws -> T {
+        let orbit = try orbitCore()
+        let raw = try await orbit.listPullRequestsJson(
+            state: state,
+            project: project,
+            query: query,
+            limit: limit,
+            cursor: cursor
+        )
+        return try JSONDecoder().decode(T.self, from: Data(raw.utf8))
+    }
+
+    func hubResolveProjectSlug(repository: String, number: Int, host: String?) async throws -> String {
+        struct LookupEntry: Decodable { let projectSlug: String?; let projectId: String }
+        struct LookupEnvelope: Decodable { let entry: LookupEntry }
+        let orbit = try orbitCore()
+        let raw = try await orbit.lookupPullRequestJson(
+            repository: repository,
+            number: Int64(number),
+            host: host
+        )
+        let lookup = try JSONDecoder().decode(LookupEnvelope.self, from: Data(raw.utf8))
+        return lookup.entry.projectSlug ?? lookup.entry.projectId
+    }
+
+    func hubShowPullRequestView<T: Decodable>(
+        project: String?,
+        repository: String,
+        host: String?,
+        number: Int,
+        view: String,
+        cursor: String? = nil,
+        as: T.Type
+    ) async throws -> T {
+        struct Envelope<Payload: Decodable>: Decodable { let data: Payload }
+        let orbit = try orbitCore()
+        let resolvedProject: String
+        if let project, !project.isEmpty {
+            resolvedProject = project
+        } else {
+            resolvedProject = try await hubResolveProjectSlug(repository: repository, number: number, host: host)
+        }
+        let raw = try await orbit.showPullRequestViewJson(
+            project: resolvedProject,
+            number: Int64(number),
+            view: view,
+            commit: nil,
+            cursor: cursor,
+            oldPath: nil,
+            newPath: nil,
+            changeType: nil
+        )
+        return try JSONDecoder().decode(Envelope<T>.self, from: Data(raw.utf8)).data
+    }
+
+    func hubRefreshPullRequests(project: String? = nil) async {
+        guard let orbit = try? orbitCore() else { return }
+        _ = try? await orbit.refreshPullRequestsJson(project: project)
+    }
+
+    func hubPostPullRequestWrite(
+        project: String?,
+        repository: String,
+        host: String?,
+        number: Int,
+        endpoint: String,
+        payload: [String: Any]
+    ) async throws {
+        let orbit = try orbitCore()
+        let resolvedProject: String
+        if let project, !project.isEmpty {
+            resolvedProject = project
+        } else {
+            resolvedProject = try await hubResolveProjectSlug(repository: repository, number: number, host: host)
+        }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        let json = String(decoding: data, as: UTF8.self)
+        _ = try await orbit.postPullRequestWriteJson(
+            project: resolvedProject,
+            number: Int64(number),
+            endpoint: endpoint,
+            payloadJson: json
+        )
+    }
 
     func pullRequest<T: Decodable>(_ operation: FfiPullRequestOperation, input: [String: Any], as: T.Type) async throws -> T {
         guard let core else { throw URLError(.notConnectedToInternet) }

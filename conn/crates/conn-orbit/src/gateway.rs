@@ -555,9 +555,26 @@ fn is_root_call(method: GatewayMethod, path: &str) -> bool {
             Get,
             Some(["projects" | "nodes" | "instances" | "tasks" | "task-insights" | "realtime"]),
         )
+        | (Get, Some(["pull-requests"]))
+        | (Get, Some(["pull-requests", "lookup"]))
+        | (Get, Some(["github", "oauth", "status"]))
         | (Post, Some(["instances"]))
-        | (Post, Some(["realtime", "auth"])) => true,
+        | (Post, Some(["realtime", "auth"]))
+        | (Post, Some(["pull-requests", "refresh"]))
+        | (Post, Some(["github", "oauth", "start"]))
+        | (Delete, Some(["github", "oauth"]))
+        | (Put | Delete, Some(["github", "personal-auth"])) => true,
         (Get, Some(["tasks", id])) | (Post, Some(["instances", id, "wake"])) => is_orbit_id(id),
+        (Get, Some(["pull-requests", project, number]))
+        | (Post, Some(["pull-requests", project, number, "actions"]))
+        | (Post, Some(["pull-requests", project, number, "comment"]))
+        | (Post, Some(["pull-requests", project, number, "review"]))
+        | (Post, Some(["pull-requests", project, number, "reply"]))
+        | (Post, Some(["pull-requests", project, number, "resolution"]))
+        | (Post, Some(["pull-requests", project, number, "reaction"]))
+        | (Post, Some(["pull-requests", project, number, "edit"])) => {
+            is_key(project) && is_orbit_id(number)
+        }
         (Get, Some(["operations", id])) => is_operation_id(id),
         _ => false,
     }
@@ -588,6 +605,25 @@ pub fn is_allowed_conn_query(request: &GatewayRequest) -> bool {
     if request.path == "/task-insights" {
         return is_task_insights_query(&request.query);
     }
+    if matches!(
+        segments(&request.path).as_deref(),
+        Some(["pull-requests", project, number]) if is_key(project) && is_orbit_id(number)
+    ) {
+        return request.query.iter().all(|(key, value)| match key.as_str() {
+            "view" => matches!(
+                value.as_str(),
+                "detail" | "activity" | "diff" | "file_contents"
+            ),
+            "commit" => (1..=128).contains(&value.len()) && !value.chars().any(char::is_control),
+            "cursor" | "old_path" | "new_path" => {
+                (1..=1024).contains(&value.len()) && !value.chars().any(char::is_control)
+            }
+            "change_type" => {
+                (1..=64).contains(&value.len()) && !value.chars().any(char::is_control)
+            }
+            _ => false,
+        });
+    }
     request
         .query
         .iter()
@@ -605,10 +641,24 @@ pub fn is_allowed_conn_query(request: &GatewayRequest) -> bool {
                     | "failed"
                     | "cancelled"
             ),
-            ("/tasks" | "/nodes" | "/instances" | "/projects", "limit") => {
+            ("/pull-requests", "state") => {
+                matches!(
+                    value.as_str(),
+                    "open" | "draft" | "closed" | "merged" | "all"
+                )
+            }
+            ("/pull-requests", "project") => is_key(value),
+            ("/pull-requests", "q") => {
+                (1..=256).contains(&value.len()) && !value.chars().any(char::is_control)
+            }
+            ("/pull-requests/lookup", "repository" | "host") => {
+                (1..=256).contains(&value.len()) && !value.chars().any(char::is_control)
+            }
+            ("/pull-requests/lookup", "number") => is_orbit_id(value),
+            ("/tasks" | "/nodes" | "/instances" | "/projects" | "/pull-requests", "limit") => {
                 value.parse::<u16>().is_ok_and(|n| (1..=200).contains(&n))
             }
-            ("/tasks" | "/nodes" | "/instances" | "/projects", "cursor") => {
+            ("/tasks" | "/nodes" | "/instances" | "/projects" | "/pull-requests", "cursor") => {
                 (1..=1024).contains(&value.len()) && !value.chars().any(char::is_control)
             }
             ("/instances" | "/projects", "node") | ("/instances", "project") => is_key(value),
@@ -644,6 +694,31 @@ mod tests {
             GatewayRequest::get(operation).at_root(),
             GatewayRequest::get("/realtime").at_root(),
             GatewayRequest::post("/realtime/auth").at_root(),
+            GatewayRequest::get("/pull-requests")
+                .at_root()
+                .with_query("state", "open")
+                .with_query("project", "orbit")
+                .with_query("limit", "50"),
+            GatewayRequest::get("/pull-requests/lookup")
+                .at_root()
+                .with_query("repository", "hardimpactdev/orbit")
+                .with_query("number", "399"),
+            GatewayRequest::get("/pull-requests/orbit/399")
+                .at_root()
+                .with_query("view", "detail"),
+            GatewayRequest::post("/pull-requests/refresh").at_root(),
+            GatewayRequest::get("/github/oauth/status").at_root(),
+            GatewayRequest::post("/github/oauth/start").at_root(),
+            GatewayRequest::delete("/github/oauth").at_root(),
+            GatewayRequest::put("/github/personal-auth").at_root(),
+            GatewayRequest::delete("/github/personal-auth").at_root(),
+            GatewayRequest::post("/pull-requests/orbit/399/actions").at_root(),
+            GatewayRequest::post("/pull-requests/orbit/399/comment").at_root(),
+            GatewayRequest::post("/pull-requests/orbit/399/review").at_root(),
+            GatewayRequest::post("/pull-requests/orbit/399/reply").at_root(),
+            GatewayRequest::post("/pull-requests/orbit/399/resolution").at_root(),
+            GatewayRequest::post("/pull-requests/orbit/399/reaction").at_root(),
+            GatewayRequest::post("/pull-requests/orbit/399/edit").at_root(),
             GatewayRequest::get("/me"),
             GatewayRequest::put("/me/profile"),
             GatewayRequest::get("/profiles"),

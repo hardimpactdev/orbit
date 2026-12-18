@@ -17,7 +17,11 @@ use crate::{
 };
 
 pub use orbit_gateway_core::operations::kinds::ROLE_RELOCATE as KIND;
-pub const RELOCATABLE: &[&str] = &["gateway", "websocket", "ingress"];
+/// Roles a new `node:role:relocate` request may move. Hub (`gateway`) stays on its serving host.
+pub const RELOCATABLE: &[&str] = &["websocket", "ingress"];
+/// Roles whose already-admitted relocation still resumes after a Gateway restart. A `gateway` relocation
+/// admitted before Hub moves were refused finishes its handoff instead of failing mid-cutover.
+const RESUMABLE: &[&str] = &["gateway", "websocket", "ingress"];
 
 const CUTOVER: &str = "cutover";
 const PREPARING: &str = "target.preparing";
@@ -27,7 +31,7 @@ const REMOVED: &str = "source.removed";
 pub(super) fn resume(state: &AppState, op: &Operation) -> Option<Resumed> {
     let role = op.input["role"].as_str()?;
     let from = op.input["from"].as_str()?;
-    if !RELOCATABLE.contains(&role) || from == op.node {
+    if !RESUMABLE.contains(&role) || from == op.node {
         return None;
     }
     let claim = state

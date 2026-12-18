@@ -18,7 +18,7 @@ use crate::{Caller, ClientCaller};
 /// The tools that run in a linked environment when `environmentId` names one.
 const LINKED_TARGETS: &str = include_str!("linked-targets.txt");
 
-/// The tools hidden while Linked environments is off (`hiddenWhileLinksOff`).
+/// The tools hidden where this server reaches no other environment (`hiddenWhileLinksOff`).
 const LINKS_HIDDEN: &str = include_str!("links-hidden.txt");
 
 pub(crate) fn takes_linked_environment(tool: &str) -> bool {
@@ -57,12 +57,9 @@ pub(crate) fn failure_code(code: &str) -> &'static str {
         .unwrap_or("orchestration_error")
 }
 
-/// `linkedEnvironmentsOff` in `PeerForwarding.ts`.
-pub(crate) const LINKED_ENVIRONMENTS_OFF: &str = "Linked environments is off on this machine. To reach an Orbit instance or an external machine the user explicitly requests, enable Linked environments in Settings → Labs; then list them with `conn_environment_links`.";
-
-/// `LINKED_ENVIRONMENTS_OFF` in `PeerLinks.ts`.
-pub const LINKS_OFF_HERE: &str =
-    "Linked environments is off on this machine. Turn it on in Settings → Labs.";
+/// Why a call for another environment fails where this server has no peer links at all (an
+/// inert copy). Orbit manages access between environments.
+pub(crate) const NO_LINKED_ENVIRONMENTS: &str = "This server reaches no other environment: Orbit manages access between environments, and this copy of the server does not use it.";
 
 /// The scope a native bearer session needs for a link or settings tool, as the matching RPC
 /// methods require (`peerLinks.*`, `server.updateSettings`).
@@ -135,8 +132,6 @@ pub struct LinkInfo {
 
 /// The server's peer links, as `/mcp` uses them.
 pub trait Peers: Send + Sync {
-    /// Whether the Linked environments beta (Settings → Labs) is on here.
-    fn enabled(&self) -> bool;
     /// `PeerLinkSummary` entries, each probed.
     fn list(&self) -> BoxFuture<'_, Result<Vec<Value>, String>>;
     fn get(&self, environment_id: &str) -> BoxFuture<'_, Result<Option<LinkInfo>, String>>;
@@ -325,11 +320,8 @@ impl Cx<'_> {
     /// `McpToolAccess.routed` and `PeerForwarding.call`: runs `tool` in `target`.
     pub(crate) async fn forward(&self, tool: &str, mut args: Args, target: String) -> ToolResult {
         let Some(peers) = self.peers() else {
-            return Err(fail("capability_denied", LINKED_ENVIRONMENTS_OFF));
+            return Err(fail("capability_denied", NO_LINKED_ENVIRONMENTS));
         };
-        if !peers.enabled() {
-            return Err(fail("capability_denied", LINKED_ENVIRONMENTS_OFF));
-        }
         self.remote_check(tool, &args).await?;
         let (limits, sender) = self.forwarding_caller().await?;
         // The peer refuses a mode above the link's access too, but as "broader than parent
@@ -472,8 +464,8 @@ pub(crate) fn scope_request(args: &mut Args, tool: &str, namespace: &str) {
 /// `conn_environment_links` (`PeerForwarding.links`).
 pub(crate) async fn links(cx: &Cx<'_>) -> ToolResult {
     cx.forwarding_caller().await?;
-    let Some(peers) = cx.peers().filter(|p| p.enabled()) else {
-        return Err(fail("capability_denied", LINKED_ENVIRONMENTS_OFF));
+    let Some(peers) = cx.peers() else {
+        return Err(fail("capability_denied", NO_LINKED_ENVIRONMENTS));
     };
     let listed = peers
         .list()

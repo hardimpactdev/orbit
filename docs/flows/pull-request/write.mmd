@@ -1,0 +1,20 @@
+sequenceDiagram
+  %% command: pull-request:write
+  %% kind: pull_request.write
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=writes tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane GH icon=cloud pill=mutations tone=amber
+  participant C as HTTP<br/>Conn Desktop · iOS
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>projects · github_node_grants · github_user_tokens · github_personal_tokens
+  participant GH as GitHub<br/>REST & GraphQL
+  C->>G: Execute pull request mutation<br/>POST /api/v1/pull-requests/{project}/{number}/{action}
+  Note over G: Verify caller can_write_github, PR ownership & expected_head<br/>403 · 409 · 422
+  G->>D: Resolve caller's personal GitHub auth (OAuth ghu_ or personal auth)
+  D-->>G: Decrypted user token (never leaves Hub)
+  G->>GH: Execute mutation on GitHub as @viewer
+  GH-->>G: Mutation result
+  Note over G: Evict DetailCache & enqueue PrObserver re-sync
+  G-->>C: 200 Mutation result

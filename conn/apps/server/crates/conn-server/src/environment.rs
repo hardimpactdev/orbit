@@ -406,8 +406,8 @@ pub fn capabilities(server_restart: bool) -> ExecutionEnvironmentCapabilities {
     capabilities.ignored_file_listing = Some(true);
     capabilities.ignored_file_search = Some(true);
     // `/mcp` narrowing an OAuth client by `T3-Mode-Limit`, and the link fence (`linkOrigin`).
-    // `peerLinks` and `peerLinkPairingCodes` stay off: this server creates, forgets and answers
-    // no peer link (Orbit grants the access). `peerLinks.list` still answers.
+    // `peerLinks` and `peerLinkPairingCodes` stay off: no `peerLinks.*` method is served
+    // (Orbit grants the access).
     capabilities.mcp_mode_limit_header = Some(true);
     capabilities.link_fence = Some(true);
     // Served features mobile gates on: `/clear` dispatch (`freshContext` in conn-engine),

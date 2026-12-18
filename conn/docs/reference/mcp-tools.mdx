@@ -11,7 +11,7 @@ Every `/mcp` request carries a bearer token resolved by `McpService::resolve_thr
 
 - **Thread caller:** Issued per thread by `McpService::issue_thread_credential` (formatted for Claude, Codex, or ACP). Sees the thread's workspace, projects, preview tabs, devices, and files; cannot escalate runtime modes above its own thread.
 - **Sub-agent caller:** Hides tools listed in `subagent-hidden.txt` and inherits narrowed permission ceilings from its parent.
-- **External / peer caller:** Hides thread-local interactive tools (`outside-hidden.txt`) and respects `PeerLinks::enabled()` and feature availability in `conn_mcp::Features`.
+- **External / peer caller:** Hides thread-local interactive tools (`outside-hidden.txt`) and hides `conn_environment_links` where the server has no peer links (an inert copy), and respects feature availability in `conn_mcp::Features`.
 - **Feature gating:** Any service set to `None` in `Features` (preview, devices, scheduled tasks, annotations, secrets, test logins, panels) reports cleanly that the feature is unavailable rather than failing unexpectedly.
 
 ## Deferred exposure (`tool_search`)

@@ -26,7 +26,7 @@ rusqlite.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 rustls.workspace = true
 serde.workspace = true
-# Match Laravel 0.3 inside the server without imposing its JSON representation on client crates.
+# Match Laravel 0.4 inside the server without imposing its JSON representation on client crates.
 serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
 # One-time codes for saved test logins (`test_logins/totp.rs`): HMAC with SHA-1.
 # Shares `digest` 0.11 with `sha2`.

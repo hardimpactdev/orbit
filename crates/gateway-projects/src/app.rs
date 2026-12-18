@@ -27,6 +27,11 @@ fn build(change: fn(&mut AppState), observer: bool) -> Application {
     orbit_gateway_test_support::with_routes(
         orbit_gateway_test_support::builder(change).with_services(move |services| {
             services.singleton(|_| async { Ok(crate::github::read_cache::ReadCache::default()) });
+            services.singleton(|_| async {
+                Ok(crate::github::pull_requests::observe::PrObserver::new(
+                    Arc::new(|| OBSERVER_NOW),
+                ))
+            });
             services
                 .singleton(|_| async { Ok(crate::github::scaleset::MacosScaleSetHub::default()) });
             if observer {
@@ -46,6 +51,7 @@ fn build(change: fn(&mut AppState), observer: bool) -> Application {
             crate::api::github::routes(api);
             crate::api::github::public_routes(api);
             crate::api::github_token::routes(api);
+            crate::api::pull_requests::routes(api);
             crate::api::ci_inventory::routes(api);
         },
     )

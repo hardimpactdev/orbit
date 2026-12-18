@@ -36,14 +36,14 @@ use orbit_gateway_core::db::{
 };
 use orbit_gateway_core::locks::{Key, ResourceKind};
 use orbit_gateway_core::macos_signing::{
-    APPROVED_REPOSITORY, ApprovedArtifact, ApprovedBinaryRelease, ApprovedRelease, BinaryTarget,
-    ReleaseTarget, RetainedOutcome, RetainedSignedArtifact, SignArtifactRequest, SignError,
+    APPROVED_REPOSITORY, ApprovedArtifact, ApprovedRelease, BinaryTarget, ReleaseTarget,
+    RetainedOutcome, RetainedSignedArtifact, SignArtifactRequest, SignError,
     SignedCefRuntimeBinding, SigningTimeouts, error_code, hub_caller,
     lookup_retained_darwin_technician, sign_artifact_retained_with_timeouts,
 };
 use orbit_proto::action;
 use orbit_proto::macos_signing::{
-    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_EXTRACTED_BYTES, ORBIT_AGENT_BINARY_NAME,
+    MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_BINARY_EXTRACTED_BYTES,
     ORBIT_CEF_ARCHIVE_BYTES_PLIST_KEY, ORBIT_CEF_ARCHIVE_SHA256_PLIST_KEY,
     ORBIT_CEF_VERSION_PLIST_KEY, SIGNING_HOST, Sha256Hex, is_valid_release_version,
     is_valid_source_commit,
@@ -89,6 +89,13 @@ pub(crate) const TRUSTED_BASELINE_SIGNER_TARBALL_SHA256: &str =
 pub(crate) const DARWIN_FIXED_PATH_CAPABLE_COMMIT: &str =
     "4397f0a3e78f52a436503c33f524f08c46c7cae3";
 
+/// Exact PR A1 merge commit on protected `refs/heads/main` that added `Orbit Agent.app` `.zip`
+/// bundle unpack/verify/install support in `agent_install`. Delivering a `.zip` Darwin Technician
+/// bundle to any macOS node is strictly gated on proving that the target Mac's currently running
+/// `orbit-agent` equals this commit or is a proven descendant on protected `refs/heads/main`.
+pub(crate) const DARWIN_APP_BUNDLE_CAPABLE_COMMIT: &str =
+    "858c68838f4bf2175925e2e641bcad634fed10cd";
+
 /// Audit path recorded alongside [`AUDIT_COMMAND`].
 const AUDIT_PATH: &str = "/api/v1/gateway/release-automation";
 
@@ -115,9 +122,6 @@ const COMMANDER_MACOS_ENTRIES: &[&str] = &[
 
 /// Local ZIP file header magic (`PK\x03\x04`).
 const ZIP_LOCAL_HEADER_MAGIC: [u8; 4] = *b"PK\x03\x04";
-
-/// Gzip stream header magic (`\x1f\x8b`, RFC 1952).
-const GZIP_HEADER_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
 /// Expected Station manifest schema version matching `conn/apps/server/tools/release/release-lib.mjs`.
 const STATION_MANIFEST_SCHEMA: u32 = 1;
@@ -1012,119 +1016,288 @@ fn extract_technician_outer_zip(
     candidate: &VerifiedCiSigningInput,
     archive: &mut zip::ZipArchive<File>,
 ) -> Result<BoundSigningInput, SignError> {
-    let expected_name = format!(
-        "orbit-agent-{}-darwin-arm64.tar.gz",
-        candidate.source_commit
-    );
-    let max_tarball = candidate.product.contract().max_inner_payload_bytes;
+    let expected_name = format!("orbit-agent-{}-darwin-arm64.zip", candidate.source_commit);
+    let max_zip = candidate.product.contract().max_inner_payload_bytes;
 
     let mut entries = read_checked_flat_zip_entries(archive, 1, |name| {
         if name == expected_name {
-            Ok(max_tarball)
+            Ok(max_zip)
         } else {
             Err(SignError::ArchiveInvalid(format!(
-                "expected single Darwin Technician tarball {expected_name:?}, got {name:?}"
+                "expected single Darwin Technician unsigned ZIP {expected_name:?}, got {name:?}"
             )))
         }
     })?;
-    let (_, tarball_bytes) = entries
-        .pop()
-        .ok_or_else(|| SignError::ArchiveInvalid("missing Darwin Technician tarball".into()))?;
+    let (_, zip_bytes) = entries.pop().ok_or_else(|| {
+        SignError::ArchiveInvalid("missing Darwin Technician unsigned ZIP".into())
+    })?;
 
-    if !tarball_bytes.starts_with(&GZIP_HEADER_MAGIC) {
+    if !zip_bytes.starts_with(&ZIP_LOCAL_HEADER_MAGIC) {
         return Err(SignError::ArchiveInvalid(
-            "Darwin Technician archive is missing gzip header".into(),
+            "extracted Darwin Technician unsigned archive is missing PK local ZIP header".into(),
         ));
     }
 
-    // Verify inner tar.gz before handing off: conventional ustar, mode 0755, single non-empty
-    // regular `orbit-agent` entry within `MAX_BINARY_EXTRACTED_BYTES`.
-    verify_darwin_technician_tarball(&tarball_bytes)?;
+    let version = verify_technician_unsigned_zip(&zip_bytes, &candidate.source_commit)?;
 
-    let actual_bytes = tarball_bytes.len() as u64;
-    let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&tarball_bytes));
+    let actual_bytes = zip_bytes.len() as u64;
+    let actual_sha_hex = HEXLOWER.encode(&Sha256::digest(&zip_bytes));
     let actual_sha = Sha256Hex::parse(&actual_sha_hex)
         .ok_or_else(|| SignError::Internal("computed Darwin Technician SHA-256 invalid".into()))?;
 
-    let release = ApprovedBinaryRelease::new(
-        BinaryTarget::DarwinTechnician,
+    let release = ApprovedRelease::new(
+        ReleaseTarget::OrbitAgent,
         APPROVED_REPOSITORY,
+        version,
         candidate.source_commit.clone(),
         actual_sha.clone(),
     )?;
 
     Ok(BoundSigningInput {
-        artifact: ApprovedArtifact::Binary(release),
+        artifact: ApprovedArtifact::App(release),
         input_sha256: actual_sha,
         input_bytes: actual_bytes,
-        payload_bytes: tarball_bytes,
+        payload_bytes: zip_bytes,
     })
 }
 
-fn verify_darwin_technician_tarball(tarball_bytes: &[u8]) -> Result<(), SignError> {
-    let decoder = flate2::read::GzDecoder::new(std::io::Cursor::new(tarball_bytes));
-    let mut tar = tar::Archive::new(decoder);
-    let mut entries = tar
-        .entries()
-        .map_err(|err| SignError::ArchiveInvalid(format!("read Darwin Technician tar.gz: {err}")))?
-        .raw(true);
+fn verify_technician_unsigned_zip(
+    zip_bytes: &[u8],
+    expected_commit: &str,
+) -> Result<String, SignError> {
+    let mut inner = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).map_err(|err| {
+        SignError::ArchiveInvalid(format!(
+            "Darwin Technician inner archive is not a valid ZIP: {err}"
+        ))
+    })?;
+    if inner.is_empty() || inner.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Darwin Technician inner ZIP entry count {} must be within 1..={MAX_ARCHIVE_ENTRIES}",
+            inner.len()
+        )));
+    }
 
-    let mut first = entries
-        .next()
-        .ok_or_else(|| SignError::ArchiveInvalid("Darwin Technician tar.gz is empty".into()))?
-        .map_err(|err| {
-            SignError::ArchiveInvalid(format!("read Darwin Technician tar entry: {err}"))
+    let policy = ReleaseTarget::OrbitAgent.policy();
+    let app_prefix = format!("{}/", policy.bundle_name());
+    let macos_prefix = format!("{app_prefix}Contents/MacOS/");
+    let info_plist_path = format!("{app_prefix}Contents/Info.plist");
+    let icon_path = format!("{app_prefix}{}", policy.bundle.icon_relative_path());
+
+    let mut seen_names = HashSet::with_capacity(inner.len());
+    let mut macos_entries = BTreeSet::new();
+    let mut info_plist_bytes: Option<Vec<u8>> = None;
+    let mut icon_valid = false;
+
+    for index in 0..inner.len() {
+        let mut entry = inner.by_index(index).map_err(|err| {
+            SignError::ArchiveInvalid(format!(
+                "read Darwin Technician inner ZIP entry {index}: {err}"
+            ))
         })?;
+        let name = entry
+            .name()
+            .map_err(|err| {
+                SignError::ArchiveInvalid(format!(
+                    "invalid Darwin Technician inner ZIP entry name at {index}: {err}"
+                ))
+            })?
+            .into_owned();
+        if name.is_empty()
+            || name.starts_with('/')
+            || name.contains('\\')
+            || name.as_bytes().contains(&0)
+            || name.split('/').any(|seg| seg == "..")
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unsafe path {name:?} in Darwin Technician unsigned ZIP"
+            )));
+        }
+        let folded_name = name.trim_end_matches('/').to_ascii_lowercase();
+        if !seen_names.insert(folded_name) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "duplicate or case-colliding entry {name:?} in Darwin Technician unsigned ZIP"
+            )));
+        }
+        if entry.is_symlink() {
+            return Err(SignError::ArchiveInvalid(format!(
+                "symlink entry {name:?} refused in Darwin Technician unsigned ZIP"
+            )));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let kind = mode & 0o170_000;
+            if kind != 0 && kind != 0o100_000 && kind != 0o040_000 {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "non-regular entry {name:?} (mode {mode:#o}) in Darwin Technician unsigned ZIP"
+                )));
+            }
+        }
+        if name.contains("_CodeSignature") {
+            return Err(SignError::PolicyViolation(format!(
+                "unsigned Darwin Technician ZIP unexpectedly contains code signature metadata {name:?}"
+            )));
+        }
+        if name
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .is_some_and(|leaf| leaf.starts_with("._"))
+        {
+            return Err(SignError::ArchiveInvalid(format!(
+                "AppleDouble entry {name:?} refused in Darwin Technician unsigned ZIP"
+            )));
+        }
+        if name != policy.bundle_name() && !name.starts_with(&app_prefix) {
+            return Err(SignError::ArchiveInvalid(format!(
+                "unexpected top-level entry {name:?} outside {app_prefix:?} in Darwin Technician unsigned ZIP"
+            )));
+        }
+        if entry.is_dir() {
+            continue;
+        }
 
-    if first.path_bytes().as_ref() != ORBIT_AGENT_BINARY_NAME.as_bytes() {
-        return Err(SignError::ArchiveInvalid(
-            "Darwin Technician tar.gz must contain only root-level 'orbit-agent'".into(),
-        ));
+        if let Some(rel) = name.strip_prefix(&macos_prefix) {
+            if rel.is_empty() || rel.contains('/') {
+                return Err(SignError::PolicyViolation(format!(
+                    "unexpected nested path {name:?} under Contents/MacOS/"
+                )));
+            }
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_BINARY_EXTRACTED_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Darwin Technician executable {name:?} size {declared} must be within 1..={MAX_BINARY_EXTRACTED_BYTES}"
+                )));
+            }
+            macos_entries.insert(rel.to_owned());
+        } else if name == info_plist_path {
+            let declared = entry.size();
+            if declared == 0 || declared > MAX_COMMANDER_INFO_PLIST_BYTES {
+                return Err(SignError::ArchiveInvalid(format!(
+                    "Darwin Technician Info.plist size {declared} must be within 1..={MAX_COMMANDER_INFO_PLIST_BYTES}"
+                )));
+            }
+            let mut raw = Vec::with_capacity(usize::try_from(declared).unwrap_or(0));
+            (&mut entry)
+                .take(MAX_COMMANDER_INFO_PLIST_BYTES.saturating_add(1))
+                .read_to_end(&mut raw)
+                .map_err(|err| {
+                    SignError::ArchiveInvalid(format!("read Darwin Technician Info.plist: {err}"))
+                })?;
+            if raw.len() as u64 != declared {
+                return Err(SignError::ArchiveInvalid(
+                    "Darwin Technician Info.plist extracted length disagreed with ZIP header"
+                        .into(),
+                ));
+            }
+            info_plist_bytes = Some(raw);
+        } else if name == icon_path {
+            let declared = entry.size();
+            if !(8..=MAX_ARCHIVE_BYTES).contains(&declared) {
+                return Err(SignError::PolicyViolation(format!(
+                    "Darwin Technician app icon {icon_path:?} size {declared} must be valid and within bounds"
+                )));
+            }
+            let mut probe = [0u8; 4];
+            entry.read_exact(&mut probe).map_err(|err| {
+                SignError::ArchiveInvalid(format!(
+                    "read Darwin Technician app icon {icon_path:?}: {err}"
+                ))
+            })?;
+            if &probe != b"icns" {
+                return Err(SignError::PolicyViolation(format!(
+                    "Darwin Technician app icon {icon_path:?} is missing 'icns' header magic"
+                )));
+            }
+            icon_valid = true;
+        }
     }
-    if !first.header().entry_type().is_file() {
-        return Err(SignError::ArchiveInvalid(
-            "Darwin Technician tar entry must be a regular file".into(),
-        ));
-    }
-    if first.header().as_ustar().is_none() {
-        return Err(SignError::ArchiveInvalid(
-            "Darwin Technician tar entry must use conventional ustar header".into(),
-        ));
-    }
-    let mode = first.header().mode().map_err(|err| {
-        SignError::ArchiveInvalid(format!("read Darwin Technician tar mode: {err}"))
-    })?;
-    if (mode & 0o7777) != 0o755 {
-        return Err(SignError::ArchiveInvalid(format!(
-            "Darwin Technician tar entry must have mode 0755 (got {:04o})",
-            mode & 0o7777
+
+    if !icon_valid {
+        return Err(SignError::PolicyViolation(format!(
+            "Darwin Technician unsigned ZIP is missing required app icon {icon_path}"
         )));
     }
-    let declared_size = first.size();
-    if declared_size == 0 || declared_size > MAX_BINARY_EXTRACTED_BYTES {
-        return Err(SignError::ArchiveInvalid(format!(
-            "Darwin Technician binary size {declared_size} must be within 1..={MAX_BINARY_EXTRACTED_BYTES}"
+
+    let expected_macos: BTreeSet<String> = [policy.bundle.executable_name().to_owned()].into();
+    if macos_entries != expected_macos {
+        return Err(SignError::PolicyViolation(format!(
+            "Darwin Technician Contents/MacOS entries {macos_entries:?} did not match exact approved set {expected_macos:?}"
         )));
     }
-    let mut drained = std::io::sink();
-    let copied = std::io::copy(
-        &mut (&mut first).take(MAX_BINARY_EXTRACTED_BYTES.saturating_add(1)),
-        &mut drained,
-    )
-    .map_err(|err| {
-        SignError::ArchiveInvalid(format!("decompress Darwin Technician binary: {err}"))
+
+    let Some(plist_raw) = info_plist_bytes else {
+        return Err(SignError::ArchiveInvalid(format!(
+            "Darwin Technician unsigned ZIP is missing {info_plist_path}"
+        )));
+    };
+    let plist_xml = std::str::from_utf8(&plist_raw).map_err(|_| {
+        SignError::PolicyViolation("Darwin Technician Info.plist is not valid UTF-8 XML".into())
     })?;
-    if copied != declared_size || copied > MAX_BINARY_EXTRACTED_BYTES {
-        return Err(SignError::ArchiveInvalid(
-            "Darwin Technician binary extracted size disagreed with tar header".into(),
-        ));
+    let plist = parse_top_level_plist_values(plist_xml)?;
+
+    let require_str = |key: &str, want: &str| -> Result<(), SignError> {
+        match plist.strings.get(key).map(String::as_str) {
+            Some(actual) if actual == want => Ok(()),
+            Some(actual) => Err(SignError::PolicyViolation(format!(
+                "Darwin Technician Info.plist {key} ({actual:?}) does not match expected {want:?}"
+            ))),
+            None => Err(SignError::PolicyViolation(format!(
+                "Darwin Technician Info.plist is missing required string key {key}"
+            ))),
+        }
+    };
+    require_str("CFBundleIdentifier", policy.bundle_id())?;
+    require_str("CFBundleName", "Orbit Agent")?;
+    require_str("CFBundleDisplayName", "Orbit Agent")?;
+    require_str("CFBundleExecutable", policy.bundle.executable_name())?;
+    require_str("CFBundlePackageType", "APPL")?;
+    require_str(policy.bundle.source_commit_plist_key(), expected_commit)?;
+    match plist.strings.get("CFBundleIconFile").map(String::as_str) {
+        Some(actual) if policy.bundle.matches_icon_plist_value(actual) => {}
+        Some(actual) => {
+            return Err(SignError::PolicyViolation(format!(
+                "Darwin Technician Info.plist CFBundleIconFile ({actual:?}) does not match expected {:?}",
+                policy.bundle.icon_name()
+            )));
+        }
+        None => {
+            return Err(SignError::PolicyViolation(
+                "Darwin Technician Info.plist is missing required string key CFBundleIconFile"
+                    .into(),
+            ));
+        }
     }
-    if entries.next().is_some() {
-        return Err(SignError::ArchiveInvalid(
-            "Darwin Technician tar.gz must contain strictly one entry".into(),
-        ));
+
+    let version = plist
+        .strings
+        .get("CFBundleShortVersionString")
+        .map(String::as_str)
+        .ok_or_else(|| {
+            SignError::PolicyViolation(
+                "Darwin Technician Info.plist is missing required string key CFBundleShortVersionString"
+                    .into(),
+            )
+        })?;
+    if !is_valid_release_version(version) {
+        return Err(SignError::ValidationFailed(format!(
+            "Darwin Technician Info.plist CFBundleShortVersionString ({version:?}) is not a valid semantic version"
+        )));
     }
-    Ok(())
+
+    for key in &plist.present_keys {
+        let lower = key.to_ascii_lowercase();
+        if key != policy.bundle.source_commit_plist_key()
+            && (lower.starts_with("orbit")
+                || lower.contains("cef")
+                || lower.contains("chromium")
+                || lower.contains("bootstrap"))
+        {
+            return Err(SignError::PolicyViolation(format!(
+                "Darwin Technician Info.plist contains disallowed key {key:?}"
+            )));
+        }
+    }
+
+    Ok(version.to_owned())
 }
 
 fn extract_commander_outer_zip(
@@ -2255,17 +2428,27 @@ pub(crate) async fn mini_has_migrated_to_signed_worker() -> db::Result<bool> {
         return Ok(true);
     }
 
-    let policy = BinaryTarget::DarwinTechnician.policy();
+    let binary_policy = BinaryTarget::DarwinTechnician.policy();
+    let app_policy = ReleaseTarget::OrbitAgent.policy();
     let signed_update: Option<i64> = db::sql(
         "SELECT 1
          FROM operations tu
          JOIN operations ms
            ON ms.kind = ?1
           AND ms.status = 'succeeded'
-          AND json_extract(ms.result, '$.policy') = ?2
-          AND json_extract(ms.result, '$.receipt.source_commit') = json_extract(tu.result, '$.installed_version')
-          AND json_extract(ms.result, '$.receipt.sha256') = json_extract(tu.result, '$.source_sha256')
-          AND json_extract(ms.result, '$.receipt.binary_sha256') = json_extract(tu.result, '$.binary_sha256')
+          AND (
+            (
+              json_extract(ms.result, '$.policy') = ?2
+              AND json_extract(ms.result, '$.receipt.source_commit') = json_extract(tu.result, '$.installed_version')
+              AND json_extract(ms.result, '$.receipt.sha256') = json_extract(tu.result, '$.source_sha256')
+              AND json_extract(ms.result, '$.receipt.binary_sha256') = json_extract(tu.result, '$.binary_sha256')
+            )
+            OR (
+              json_extract(ms.result, '$.policy') = ?9
+              AND json_extract(ms.result, '$.source_commit') = json_extract(tu.result, '$.installed_version')
+              AND json_extract(ms.result, '$.receipt.sha256') = json_extract(tu.result, '$.source_sha256')
+            )
+          )
          WHERE tu.node = ?3
            AND tu.kind IN (?4, ?5)
            AND tu.status = 'succeeded'
@@ -2276,13 +2459,14 @@ pub(crate) async fn mini_has_migrated_to_signed_worker() -> db::Result<bool> {
          LIMIT 1",
     )?
     .bind(action::MACOS_APP_SIGN)
-    .bind(policy.id)
+    .bind(binary_policy.id)
     .bind(SIGNING_HOST)
     .bind(crate::operations::tools::UPDATE)
     .bind(crate::operations::tools::INSTALL)
     .bind(tools::AGENT_MANAGER)
     .bind(tools::AGENT_PACKAGE)
     .bind(TRUSTED_BASELINE_SIGNER_COMMIT)
+    .bind(app_policy.id)
     .scalar()
     .await?;
     Ok(signed_update.is_some())
@@ -2385,11 +2569,11 @@ async fn check_darwin_technician_signer_ready(
             confirmed.installed_version, confirmed.desired_version
         )));
     }
-    let Some(confirmed_release) = confirmed
-        .release
-        .as_ref()
-        .filter(|rel| rel.source == tools::AGENT_PACKAGE && rel.unit.is_none())
-    else {
+    let Some(confirmed_release) = confirmed.release.as_ref().filter(|rel| {
+        (rel.source == tools::AGENT_PACKAGE
+            || rel.source == orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE)
+            && rel.unit.is_none()
+    }) else {
         return Ok(outdated(format!(
             "waiting for signing node {SIGNING_HOST} valid confirmed_intent release pin"
         )));
@@ -2411,6 +2595,12 @@ async fn check_darwin_technician_signer_ready(
         if migrated {
             return Ok(outdated(format!(
                 "refusing legacy baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {SIGNING_HOST} after migration to a signed worker"
+            )));
+        }
+        if confirmed_release.source != tools::AGENT_PACKAGE {
+            return Ok(outdated(format!(
+                "refusing baseline Technician {TRUSTED_BASELINE_SIGNER_COMMIT} on {SIGNING_HOST}: confirmed release source {:?} does not match legacy baseline",
+                confirmed_release.source
             )));
         }
         if !eq_hex_digest(confirmed_binary, TRUSTED_BASELINE_SIGNER_BINARY_SHA256)
@@ -2487,6 +2677,7 @@ async fn check_darwin_technician_signer_ready(
 
     if retained.source_commit() != running_sha
         || retained.repository() != APPROVED_REPOSITORY
+        || confirmed_release.source != retained.release_source()
         || eq_hex_digest(
             retained.binary_sha256().as_str(),
             retained.archive_sha256().as_str(),

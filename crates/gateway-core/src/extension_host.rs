@@ -178,7 +178,11 @@ fn classify_metrics_reply(
     if usage.is_none() && line_diff.is_none() {
         return TaskTurnStatus::Unknown;
     }
-    TaskTurnStatus::Active { usage, line_diff }
+    TaskTurnStatus::Active {
+        usage,
+        line_diff,
+        activity: reply.activity.map(Box::new),
+    }
 }
 
 /// Counts reserved Linux task slots on `node` (awake task copies + incoming task transfers) plus
@@ -1524,6 +1528,7 @@ mod tests {
                 TaskMetricsReply {
                     usage: Err("conn.request_failed: Conn returned HTTP 404".into()),
                     line_diff: Err("conn.request_failed: Conn returned HTTP 404".into()),
+                    activity: None,
                 }
             ),
             TaskTurnStatus::Failed { .. }
@@ -1551,6 +1556,7 @@ mod tests {
                         TaskMetricsReply {
                             usage: Err(u_err.into()),
                             line_diff: Err(d_err.into()),
+                            activity: None,
                         }
                     ),
                     TaskTurnStatus::Unknown
@@ -1566,13 +1572,34 @@ mod tests {
                 TaskMetricsReply {
                     usage: Ok(sample_usage("t1")),
                     line_diff: Err("conn.request_failed: Conn returned HTTP 404".into()),
+                    activity: None,
                 }
             ),
             TaskTurnStatus::Active {
                 usage: Some(_),
                 line_diff: None,
+                activity: None,
             }
         ));
+
+        // Live activity from a newer agent passes through with the metrics.
+        let TaskTurnStatus::Active { activity, .. } = classify_metrics_reply(
+            "t1",
+            TaskMetricsReply {
+                usage: Ok(sample_usage("t1")),
+                line_diff: Err("conn.request_failed: Conn returned HTTP 404".into()),
+                activity: Some(orbit_proto::conn::ThreadActivity {
+                    item_count: 193,
+                    work_settled: Some(false),
+                    ..Default::default()
+                }),
+            },
+        ) else {
+            panic!("expected Active");
+        };
+        let activity = activity.unwrap();
+        assert_eq!(activity.item_count, 193);
+        assert!(activity.busy());
 
         // Mismatched thread_id on both -> Unknown.
         assert!(matches!(
@@ -1587,6 +1614,7 @@ mod tests {
                         additions: 1,
                         deletions: 0,
                     }),
+                    activity: None,
                 }
             ),
             TaskTurnStatus::Unknown

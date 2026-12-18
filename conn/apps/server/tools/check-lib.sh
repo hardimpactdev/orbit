@@ -97,6 +97,7 @@ run() {
 skip() {
   printf '\n%s: skipping %s.\n' "$2" "$1"
   skipped_tools+=("$1")
+  printf 'skip %s\n' "$1" >>"$summary"
 }
 
 has_sdk_host() {
@@ -118,8 +119,7 @@ finish() {
   printf 'passed  %d\n' "${#passed[@]}"
   for name in "${failed[@]+"${failed[@]}"}"; do printf 'FAILED  %s\n' "$name"; done
   for name in "${skipped_tools[@]+"${skipped_tools[@]}"}"; do
-    printf 'skipped %s (a tool or npm ci is missing; see above)\n' "$name"
-    printf 'skip %s\n' "$name" >>"$summary"
+    printf 'skipped %s (see the reason above)\n' "$name"
   done
   [ "${#failed[@]}" -eq 0 ]
 }

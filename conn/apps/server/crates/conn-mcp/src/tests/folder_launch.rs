@@ -727,10 +727,6 @@ fn peer_refusal(error: crate::tools::ToolError) -> crate::PeerFailure {
 }
 
 impl crate::Peers for Bridge {
-    fn enabled(&self) -> bool {
-        true
-    }
-
     fn list(&self) -> conn_engine::BoxFuture<'_, Result<Vec<Value>, String>> {
         Box::pin(async { Ok(vec![]) })
     }

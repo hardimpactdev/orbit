@@ -30,13 +30,23 @@ Every provider adapter builds on `apps/server/crates/conn-provider-support` so p
 Rather than reimplementing private vendor wire protocols in Rust, SDK-based providers share one lightweight Node host (`apps/server/helpers/sdk-host`, documented in its `PROTOCOL.md`):
 
 - Started lazily when the first SDK-backed session launches and shut down automatically after the last session ends — preserving Conn Server's ~4.5 MiB idle RSS when no Claude turn is running.
+- Streams root text deltas to Conn Server as compact `{"t":"d"}` frames instead of nested JSON events. On Linux it reads the Claude CLI's process tree from the CLI's transient systemd `.scope` (`cgroup.procs`) instead of polling `ps`.
 - Run `(cd apps/server/helpers/sdk-host && npm ci)` once in a fresh checkout before launching real Claude sessions.
 - Verified with stub-CLI conformance checks (`crates/conn-provider-claude/tools/conformance/run.sh`) asserting identical `argv`, environment, and stdin framing against the upstream T3 server, plus transcript replay (`tools/t3-replay/run.sh`).
+
+## ACP MCP bridge
+
+ACP agents (`agy acp`, `grok agent stdio`) reach Conn's `/mcp` tools through `acp-mcp-bridge`. The bridge keeps one persistent, multiplexed Unix domain socket (`0600`, owner only), enabled by `CONN_ACP_MCP_UDS` or upgraded from HTTP through the `x-conn-mcp-uds` header. When the socket is unavailable it falls back to HTTP/1.1. After a server restart an ACP thread resumes lazily with `session/resume`, without an extra `session/new`.
+
+## Warm pool
+
+The presence-driven `WarmPool` (`CONN_WARM_POOL`) removes cold CLI start-up from the first turn without holding memory on idle servers. With no connected client it keeps no standby CLIs. While a client is connected it keeps one standby Claude `sdk-host` and at most one lazy ACP thread, which the next turn adopts. See [Streaming architecture](/concepts/streaming-and-vnext-architecture).
 
 ## Model manifest and upstream audit
 
 - **Capabilities & models:** `orchestrator_capabilities` exposes each provider's available instances, models, and effort/thinking options from the live server snapshot (`ServerConfig.providers`).
-- **Upstream comparison on demand:** Conn keeps upstream T3 comparisons completely out of normal builds and CI. Use `.agents/skills/audit-t3-providers/SKILL.md` and `apps/server/tools/audit.sh` against a separate pinned `CONN_T3_CHECKOUT` whenever upgrading a provider SDK or CLI pin.
+- **Vendor release maintenance:** The monorepo-root skill `.agents/skills/audit-ai-cli-providers/SKILL.md` checks new vendor releases of Codex, Claude Code, the Claude Agent SDK, Grok Unified and Antigravity, and proves a candidate against Conn's own drivers. The vendor's official CLI or SDK is the reference.
+- **Optional T3 comparison:** Conn keeps upstream T3 comparisons out of normal builds and CI. The same skill runs `apps/server/tools/audit.sh` against a separate pinned `CONN_T3_CHECKOUT` as a reference check. A T3 difference is a candidate to verify against the vendor, never a reason to port T3-only server machinery.
 
 ## Next steps
 

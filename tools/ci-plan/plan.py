@@ -24,6 +24,18 @@ NATS_PACKAGES = {
     "orbit-agent", "orbit-gateway", "orbit-gateway-core", "orbit-gateway-projects",
     "orbit-gateway-schedules", "orbit-gateway-websockets",
 }
+# Dynamic sharding splits for hosted Linux runners so full-workspace runs fan out across free
+# GitHub Team slots while small single-crate PRs only spawn the shard(s) they actually touch.
+# Any crate not in `orbit-gateway` or AGENT_SHARD_PACKAGES automatically lands in the `crates`
+# shard so newly added workspace crates can never be missed.
+AGENT_SHARD_PACKAGES = frozenset({
+    "orbit-agent", "orbit-agent-tools", "orbit-agent-vpn", "orbit-caddy", "orbit-command",
+    "orbit-firewall", "orbit-host", "orbit-incus", "orbit-power", PROOF,
+})
+NATS_CORE_PACKAGES = frozenset({
+    "orbit-gateway-core", "orbit-gateway-projects", "orbit-gateway-schedules",
+    "orbit-gateway-websockets",
+})
 CONFIG = {".cargo/config", ".cargo/config.toml", "rust-toolchain", "rust-toolchain.toml"}
 # The Core YAML nightly updater: a binary of orbit-core-yaml behind its `nightly` feature, which no
 # other package, binary or release links. Its own sources (and files they include) select only its
@@ -35,6 +47,12 @@ NIGHTLY_SOURCES = "crates/core-yaml/src/bin/nightly/"
 # nothing.
 AGENT = "orbit-agent"
 NODE_FILES = "node/"
+# Packaging inputs for the macOS `Orbit Agent.app` bundle built by `release-agent-darwin`.
+# Changing either must rebuild Darwin Technician (and triggers `orbit-agent` release selection).
+DARWIN_AGENT_PACKAGING = frozenset({
+    "scripts/package-orbit-agent-app.sh",
+    "apps/macos/Resources/Orbit.icns",
+})
 TEST_CONFIG = {"clippy.toml", ".clippy.toml", ".config/nextest.toml", ".github/workflows/ci.yml"}
 INCLUDE = re.compile(
     r'\binclude_(?:str|bytes)!\s*\(\s*'
@@ -255,6 +273,77 @@ def closure(seeds, graph):
     return seen
 
 
+def rust_shards(packages, doctests, nightly):
+    """Partition affected Orbit Rust tests into 1-4 balanced hosted shards.
+
+    - `gateway-1` / `gateway-2`: `orbit-gateway` alone is >53% of test CPU-s, split 50/50 by
+      nextest hash partition while sharing one `ci-dev-gateway` cache (only `gateway-1` saves).
+    - `agent`: agent/node/firewall/power/incus crates (~25% of test CPU-s), compiles no gateway.
+    - `crates`: every remaining workspace crate (~22% of test CPU-s) plus `core_yaml_nightly`.
+    """
+    pkg_set = set(packages)
+    doc_set = set(doctests)
+    shards = []
+    if "orbit-gateway" in pkg_set:
+        gw_docs = "orbit-gateway" if "orbit-gateway" in doc_set else ""
+        shards.append({
+            "id": "gateway-1",
+            "packages": "orbit-gateway",
+            "doctests": gw_docs,
+            "partition": "hash:1/2",
+            "nightly": False,
+            "cache_key": "gateway",
+            "save_cache": True,
+        })
+        shards.append({
+            "id": "gateway-2",
+            "packages": "orbit-gateway",
+            "doctests": "",
+            "partition": "hash:2/2",
+            "nightly": False,
+            "cache_key": "gateway",
+            "save_cache": False,
+        })
+    agent_pkgs = [p for p in packages if p in AGENT_SHARD_PACKAGES]
+    if agent_pkgs:
+        agent_docs = [p for p in doctests if p in AGENT_SHARD_PACKAGES]
+        shards.append({
+            "id": "agent",
+            "packages": " ".join(agent_pkgs),
+            "doctests": " ".join(agent_docs),
+            "partition": "",
+            "nightly": False,
+            "cache_key": "agent",
+            "save_cache": True,
+        })
+    crate_pkgs = [p for p in packages if p != "orbit-gateway" and p not in AGENT_SHARD_PACKAGES]
+    if crate_pkgs or nightly:
+        crate_docs = [p for p in doctests if p != "orbit-gateway" and p not in AGENT_SHARD_PACKAGES]
+        shards.append({
+            "id": "crates",
+            "packages": " ".join(crate_pkgs),
+            "doctests": " ".join(crate_docs),
+            "partition": "",
+            "nightly": bool(nightly),
+            "cache_key": "crates",
+            "save_cache": True,
+        })
+    return shards
+
+
+def nats_shards(packages):
+    """Partition affected live NATS packages into 1-2 balanced shards (`core` vs `bins`)."""
+    nats_pkgs = [p for p in packages if p in NATS_PACKAGES]
+    core_pkgs = [p for p in nats_pkgs if p in NATS_CORE_PACKAGES]
+    bin_pkgs = [p for p in nats_pkgs if p not in NATS_CORE_PACKAGES]
+    shards = []
+    if core_pkgs:
+        shards.append({"id": "core", "packages": " ".join(core_pkgs)})
+    if bin_pkgs:
+        shards.append({"id": "bins", "packages": " ".join(bin_pkgs)})
+    return shards
+
+
 @dataclass
 class Plan:
     packages: list[str]
@@ -269,7 +358,9 @@ class Plan:
         return {
             "rust": bool(self.packages),
             "packages": " ".join(self.packages),
+            "rust_shards": json.dumps(rust_shards(self.packages, self.doctests, self.nightly), separators=(",", ":")),
             "nats_packages": " ".join(p for p in self.packages if p in NATS_PACKAGES),
+            "nats_shards": json.dumps(nats_shards(self.packages), separators=(",", ":")),
             "macos_agent": "orbit-agent" in self.packages,
             "doctests": " ".join(self.doctests),
             "releases": json.dumps(self.releases, separators=(",", ":")),
@@ -306,6 +397,8 @@ def plan(current, base, changed, full=False):
     )
     if any(p.startswith(NODE_FILES) and not p.endswith(".md") for p in changed):
         sources.add(AGENT)
+    if changed & DARWIN_AGENT_PACKAGING:
+        release.add(AGENT)
     if all_tests:
         sources.update(current.paths)
     if changed & CONFIG:

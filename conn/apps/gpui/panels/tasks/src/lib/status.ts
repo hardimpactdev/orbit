@@ -185,6 +185,7 @@ export function subtaskDisplayStatus(task: TaskDetail, subtask: Subtask, impleme
 /** The display state of an agent from its observed state. */
 export function agentDisplayStatus(agent: TaskAgent): DisplayStatus {
   if (agent.needs_input === true || agent.state === "asking_for_input") return { state: "question", label: "Needs answer" };
+  if (agent.state === "awaiting_approval") return { state: "question", label: "Needs approval" };
   switch (agent.state) {
     case "working":
       return { state: "working", label: "Working" };

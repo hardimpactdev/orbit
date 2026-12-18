@@ -1,6 +1,8 @@
 use std::{
     convert::Infallible,
+    future::Future,
     net::{IpAddr, SocketAddr},
+    pin::Pin,
     sync::Arc,
     time::Duration,
 };
@@ -237,10 +239,42 @@ pub struct Forwarder {
     relay: Client<HttpConnector, Full<Bytes>>,
     body_read_timeout: Duration,
     live: Option<IdentityCheck>,
+    peers: Option<PeerResolver>,
 }
 
 /// Tells whether the Instance identity behind an authenticated placeholder still exists on this node.
 type IdentityCheck = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// What a node knows about the container behind a bridge peer address, read from its live container state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PeerIdentity {
+    /// The one live container that holds the address.
+    Container(String),
+    /// No live container holds the address, or more than one claims it.
+    Unknown,
+    /// The node could not read its container state.
+    Unavailable,
+}
+
+/// A boxed lookup of [`PeerIdentity`] for a bridge peer address.
+pub type PeerLookup = Pin<Box<dyn Future<Output = PeerIdentity> + Send>>;
+
+/// Answers which container holds a bridge peer address, at the time of the request.
+type PeerResolver = Arc<dyn Fn(IpAddr) -> PeerLookup + Send + Sync>;
+
+/// Refuses a request whose placeholder names a container other than the one that sent it.
+fn bind_peer(container: &str, peer: &PeerIdentity) -> Option<Response<Body>> {
+    match peer {
+        PeerIdentity::Container(owner) if owner == container => None,
+        PeerIdentity::Container(_) => Some(refusal(StatusCode::FORBIDDEN, "model_key_mismatch")),
+        PeerIdentity::Unknown => Some(refusal(StatusCode::FORBIDDEN, "model_peer_unknown")),
+        PeerIdentity::Unavailable => Some(refusal(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "model_peer_unavailable",
+        )),
+    }
+}
 
 impl std::fmt::Debug for Forwarder {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -273,6 +307,7 @@ impl Forwarder {
             relay,
             body_read_timeout: BODY_READ_TIMEOUT,
             live: None,
+            peers: None,
         })
     }
 
@@ -287,8 +322,21 @@ impl Forwarder {
         self
     }
 
+    /// Binds every request to the container that holds its bridge peer address: `resolve` answers that container from
+    /// live state, and a request is admitted only when its placeholder names that same container. Without it, as on
+    /// macOS, a placeholder is not tied to a peer address.
+    #[must_use]
+    pub fn with_peer_identity(
+        mut self,
+        resolve: impl Fn(IpAddr) -> PeerLookup + Send + Sync + 'static,
+    ) -> Self {
+        self.peers = Some(Arc::new(resolve));
+        self
+    }
+
     /// Serves the bridge listener, restricting clients to the actual Instance subnet. A refused client never takes one
-    /// of the [`LIMITS`] connection slots.
+    /// of the [`LIMITS`] connection slots. The admitted peer address goes with each of the connection's requests, so
+    /// [`Forwarder::with_peer_identity`] can bind it to the placeholder's container.
     ///
     /// # Errors
     ///
@@ -302,12 +350,15 @@ impl Forwarder {
         orbit_http1_server::serve(
             listener,
             LIMITS,
-            |_: &TcpStream, peer: &SocketAddr| allowed(peer.ip()).then_some(()),
-            |()| {
+            |_: &TcpStream, peer: &SocketAddr| {
+                let peer = peer.ip();
+                allowed(peer).then_some(peer)
+            },
+            |peer| {
                 let forwarder = Arc::clone(&forwarder);
                 service_fn(move |request| {
                     let forwarder = Arc::clone(&forwarder);
-                    async move { Ok::<_, Infallible>(forwarder.forward(request).await) }
+                    async move { Ok::<_, Infallible>(forwarder.forward(request, peer).await) }
                 })
             },
             std::future::pending(),
@@ -315,11 +366,16 @@ impl Forwarder {
         .await
     }
 
-    async fn forward(&self, request: Request<Incoming>) -> Response<Body> {
+    async fn forward(&self, request: Request<Incoming>, peer: IpAddr) -> Response<Body> {
         let (parts, body) = request.into_parts();
         let Some(container) = admitted(&self.seed, self.live.as_ref(), &parts.headers) else {
             return refusal(StatusCode::UNAUTHORIZED, "invalid_model_key");
         };
+        if let Some(resolve) = &self.peers
+            && let Some(refused) = bind_peer(container, &resolve(peer).await)
+        {
+            return refused;
+        }
         let Some(route) = route(&parts.method, &parts.uri) else {
             return refusal(StatusCode::NOT_FOUND, "model_route_not_found");
         };
@@ -535,6 +591,124 @@ mod tests {
         );
         assert_eq!(super::admitted("seed", Some(&gone), &headers), None);
         assert_eq!(super::admitted("other", Some(&live), &headers), None);
+    }
+
+    #[test]
+    fn a_placeholder_is_bound_to_the_container_that_holds_the_peer_address() {
+        use super::{PeerIdentity, bind_peer};
+        let status = |peer: &PeerIdentity| bind_peer("instance-7", peer).map(|r| r.status());
+        assert_eq!(status(&PeerIdentity::Container("instance-7".into())), None);
+        assert_eq!(
+            status(&PeerIdentity::Container("instance-8".into())),
+            Some(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(status(&PeerIdentity::Unknown), Some(StatusCode::FORBIDDEN));
+        assert_eq!(
+            status(&PeerIdentity::Unavailable),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+    }
+
+    /// Serves a forwarder on loopback whose peer address always resolves to `owner`, with no guard snapshot yet: a
+    /// request that passes the identity binding stops at `model_guards_unavailable`, before any task guard or relay.
+    async fn bound_forwarder(owner: Option<super::PeerIdentity>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("local addr");
+        // No NATS server: the client only exists, and no request here reaches the task guard.
+        let client = async_nats::ConnectOptions::new()
+            .retry_on_initial_connect()
+            .connect("nats://127.0.0.1:1")
+            .await
+            .expect("client");
+        let (_current, snapshot) = tokio::sync::watch::channel(None);
+        let forwarder = super::Forwarder::new(
+            "seed".into(),
+            "proof",
+            snapshot,
+            crate::TaskGuardClient::new(client, "orbit", "node-1"),
+        )
+        .expect("forwarder");
+        let forwarder = match owner {
+            None => forwarder,
+            Some(owner) => forwarder.with_peer_identity(move |peer| {
+                assert!(peer.is_loopback(), "{peer}");
+                let owner = owner.clone();
+                Box::pin(async move { owner })
+            }),
+        };
+        tokio::spawn(forwarder.serve(listener, |_| true));
+        address
+    }
+
+    async fn ask(address: std::net::SocketAddr, container: &str) -> String {
+        let token = crate::placeholder("seed", container);
+        let stream = TcpStream::connect(address).await.expect("connect");
+        let body = r#"{"model":"claude-x"}"#;
+        let request = format!(
+            "POST /v1/messages HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        write_all_raw(&stream, request.as_bytes()).await;
+        tokio::time::timeout(Duration::from_secs(5), read_to_end_raw(&stream))
+            .await
+            .expect("answer")
+    }
+
+    fn refused(response: &str, status: &str, code: &str) {
+        assert!(response.starts_with(status), "{response}");
+        assert!(
+            response.ends_with(&format!(r#"{{"error":{{"code":"{code}"}}}}"#)),
+            "{response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_container_presenting_its_own_placeholder_passes_the_peer_binding() {
+        let owner = super::PeerIdentity::Container("instance-7".into());
+        let address = bound_forwarder(Some(owner)).await;
+        refused(
+            &ask(address, "instance-7").await,
+            "HTTP/1.1 503",
+            "model_guards_unavailable",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_container_presenting_another_containers_placeholder_is_refused() {
+        let owner = super::PeerIdentity::Container("instance-8".into());
+        let address = bound_forwarder(Some(owner)).await;
+        refused(
+            &ask(address, "instance-7").await,
+            "HTTP/1.1 403",
+            "model_key_mismatch",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_peer_address_no_live_container_holds_is_refused() {
+        let address = bound_forwarder(Some(super::PeerIdentity::Unknown)).await;
+        refused(
+            &ask(address, "instance-7").await,
+            "HTTP/1.1 403",
+            "model_peer_unknown",
+        );
+        let address = bound_forwarder(Some(super::PeerIdentity::Unavailable)).await;
+        refused(
+            &ask(address, "instance-7").await,
+            "HTTP/1.1 503",
+            "model_peer_unavailable",
+        );
+    }
+
+    /// macOS sets no peer resolver: its placeholders stay governed by the identity check alone.
+    #[tokio::test]
+    async fn without_a_peer_resolver_a_placeholder_is_not_bound_to_an_address() {
+        let address = bound_forwarder(None).await;
+        refused(
+            &ask(address, "instance-8").await,
+            "HTTP/1.1 503",
+            "model_guards_unavailable",
+        );
     }
 
     #[test]

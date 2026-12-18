@@ -20,7 +20,6 @@ mod local_servers;
 mod mcp_apps;
 pub(crate) mod orchestration;
 mod panels;
-mod peer_links;
 mod preview;
 mod projects;
 pub mod provider;
@@ -70,7 +69,7 @@ pub struct Deps {
     pub provider_status: provider::ProviderStatus,
     /// MCP OAuth for outside agents and peer links (`crate::oauth`).
     pub oauth: Option<Arc<crate::oauth::McpOAuth>>,
-    /// Links to other environments (`crate::peers`); without it `peerLinks.*` is not served.
+    /// Links to other environments through Orbit (`crate::peers`), for `/mcp`.
     pub peers: Option<Arc<crate::peers::PeerLinks>>,
     /// `provider.auth.*` flows (`provider_auth`).
     pub provider_auth: provider_auth::AuthFlows,
@@ -114,6 +113,5 @@ pub fn register_all(table: &mut MethodTable, deps: &Deps) {
     devices::register(table, deps);
     source_control::register(table, deps);
     pull_requests::register(table, deps);
-    peer_links::register(table, deps);
     text_generation::register(table, deps);
 }

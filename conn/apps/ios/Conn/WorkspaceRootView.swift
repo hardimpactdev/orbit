@@ -384,9 +384,9 @@ struct WorkspaceRootView: View {
         let row = PullRequestRow(
             projectId: pr.projectId, projectTitle: projectTitle ?? "", host: host,
             repository: pr.repository, title: pr.title, url: pr.url,
-            headBranch: pr.headBranch, baseBranch: pr.baseBranch, number: Int(pr.number),
-            isDraft: pr.state == .draft, author: author,
-            labels: nil, checksState: nil, updatedAt: pr.updatedAt
+            headBranch: pr.headBranch, baseBranch: pr.baseBranch, projectSlug: nil,
+            number: Int(pr.number), isDraft: pr.state == .draft, additions: nil, deletions: nil,
+            author: author, labels: nil, checksState: nil, updatedAt: pr.updatedAt
         )
         navigationPath.append(.scopedPullRequest(row, scope: scope))
     }

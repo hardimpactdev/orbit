@@ -1,10 +1,10 @@
 # Repeat the saved Claude and Codex comparison
 
-Use this recipe for an explicitly requested repeat of the Linux x86_64 comparison. It needs no new scan. Keep the saved observations and the global checkpoint unchanged. Record the Conn revision you actually test. The native tests and examples use that source, while the separate package proofs use the supplied Station executable.
+**Historical baseline (2026-12-14, Instance 175).** The pins, SHAs and results below describe that comparison, not the current pins. Use this recipe only for an explicitly requested repeat of the Linux x86_64 comparison. It needs no new scan. Keep the saved observations and the global checkpoint unchanged. Record the Conn revision you actually test. The native tests and examples use that source, while the separate package proofs use the supplied Station executable.
 
 ## Start a private session
 
-Run the selected blocks in one fresh Bash shell from `conn/apps/server/`. Use an ordinary user on a dedicated Linux feature Instance with Orbit Node 24, Git with `GIT_NO_LAZY_FETCH` support and local history through `3fbc89be^`, GNU tools, Python 3.11+, noninteractive sudo for namespaces, the pinned Rust toolchain and a populated Cargo cache for the server lockfile. Follow [build hygiene](../../rust-build-hygiene/SKILL.md) before Cargo. Set `PRIVATE_ROOT` to an absolute, private, disk-backed directory outside the checkout with room for three installed trees and a build. Check inodes too. Set `JOBS` within the host's available build capacity.
+Run the selected blocks in one fresh Bash shell from `conn/apps/server/`. Use an ordinary user on a dedicated Linux feature Instance with Orbit Node 24, Git with `GIT_NO_LAZY_FETCH` support and local history through `3fbc89be^`, GNU tools, Python 3.11+, noninteractive sudo for namespaces, the pinned Rust toolchain and a populated Cargo cache for the server lockfile. Follow [build hygiene](../../../../conn/.agents/skills/rust-build-hygiene/SKILL.md) before Cargo. Set `PRIVATE_ROOT` to an absolute, private, disk-backed directory outside the checkout with room for three installed trees and a build. Check inodes too. Set `JOBS` within the host's available build capacity.
 
 ```bash
 set -euo pipefail
@@ -15,7 +15,7 @@ mkdir "$D/home" "$D/tmp"
 BASE=1068d8a6c6902353630c825fb45878b9c0ac43f1
 CL=67cbebd6bbc3713fe48a4263532a1aeb3a53895c
 CX=318b6bcd5274b74baa2c5803e60539405dd0f87c
-skill=../../.agents/skills/audit-t3-providers
+skill=../../../.agents/skills/audit-ai-cli-providers
 git rev-parse HEAD
 git status --short --branch
 git show 3fbc89be^:crates/core-yaml/core.yaml | sed -n '/^  claude-code:/,/^  incus:/p'
@@ -204,4 +204,4 @@ sha256sum docs/upkeep.md "$D/bin/"*/*
 
 In each work folder, check both `mcp/` and `device/`. Inspect `ts/stub.ndjson` and `rust/stub.ndjson` for ordered frames and one successful runtime exit per process. Confirm one completed turn per side in `ts/calls.json` and `rust/events.json`.
 
-Distinguish named `RAW` differences from `OPEN`. Check the [reviewed Codex MCP and device differences](../../../../apps/server/crates/conn-provider-codex/README.md#codex-mcp-and-device-comparison) for the Conn revision under test. Report both runs, including intermittent failures. Exit 1 with complete evidence is a real finding, even at the checkpoint. Exit 2 means missing coverage. Neither result alone attributes a change to vendor packages. Save sanitized findings, verify the checkpoint hash stayed unchanged, then remove only your private `$D` with `rm -rf -- "${D:?}"`.
+Distinguish named `RAW` differences from `OPEN`. Check the [reviewed Codex MCP and device differences](../../../../conn/apps/server/crates/conn-provider-codex/README.md#codex-mcp-and-device-comparison) for the Conn revision under test. Report both runs, including intermittent failures. Exit 1 with complete evidence is a real finding, even at the checkpoint. Exit 2 means missing coverage. Neither result alone attributes a change to vendor packages. Save sanitized findings, verify the checkpoint hash stayed unchanged, then remove only your private `$D` with `rm -rf -- "${D:?}"`.

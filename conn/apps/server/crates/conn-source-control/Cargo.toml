@@ -12,6 +12,7 @@ conn-contract.workspace = true
 conn-vcs.workspace = true
 # The registry, the remote text and a watch's wake: the part the engine needs too.
 conn-source-control-core.workspace = true
+orbit-github-pr.workspace = true
 conn-support = { workspace = true, features = ["tls"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,27 @@
+sequenceDiagram
+  %% command: pull-request:show
+  %% kind: pull_request.show
+  autonumber
+  %% lane C icon=terminal pill=caller tone=gray
+  %% lane G icon=gateway pill=reads tone=blue
+  %% lane D icon=database pill=records tone=purple
+  %% lane GH icon=cloud pill=external tone=green
+  participant C as HTTP<br/>Conn Desktop · iOS · API client
+  participant G as Gateway<br/>orbit-gateway
+  participant D as Database<br/>projects · pull_requests
+  participant GH as GitHub<br/>GraphQL & REST API
+  C->>G: Read PR view<br/>GET /api/v1/pull-requests/{project}/{number}?view=detail|activity|diff|file_contents
+  Note over G: Check WireGuard peer, Gateway access & params<br/>403 · 422
+  G->>D: Resolve Project by slug & verify GitHub App source
+  alt Project unknown or not GitHub App
+    G--xC: 404 not_found · 422 validation.failed
+  else authorized Project
+    G->>GH: Reuse short-TTL detail cache or fetch via ReadCache (viewer-free)<br/>8 MB diff cap · 1 MB file-contents cap
+    alt GitHub read succeeded
+      GH-->>G: Normalized detail, activity, diff, or file contents
+      G-->>C: 200 Pull request view
+    else PR missing, rate limited, or upstream error
+      GH--xG: 404 · 429 · 502 · 503
+      G--xC: Error reply
+    end
+  end

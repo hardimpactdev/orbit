@@ -27,7 +27,7 @@ use data_encoding::HEXLOWER;
 use laravel::http::client::reqwest::Method;
 use orbit_gateway_core::api::constant_time_eq;
 use orbit_gateway_core::macos_signing::APPROVED_REPOSITORY;
-use orbit_proto::macos_signing::{MAX_ARCHIVE_BYTES, MAX_BINARY_ARCHIVE_BYTES, Sha256Hex};
+use orbit_proto::macos_signing::{MAX_ARCHIVE_BYTES, Sha256Hex};
 use reqwest::{Client, Response, StatusCode, Url, header};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
@@ -165,8 +165,8 @@ const DARWIN_TECHNICIAN_CONTRACT: ProductContract = ProductContract {
     ],
     build_job_implies_signing_intent: false,
     build_after_checks_verdict: false,
-    max_outer_zip_bytes: MAX_BINARY_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
-    max_inner_payload_bytes: MAX_BINARY_ARCHIVE_BYTES,
+    max_outer_zip_bytes: MAX_ARCHIVE_BYTES + OUTER_ZIP_OVERHEAD_BYTES,
+    max_inner_payload_bytes: MAX_ARCHIVE_BYTES,
 };
 
 /// Step inside `Verify Commander unsigned provenance` that positively authorizes signing ONLY for

@@ -679,18 +679,22 @@ async fn resolve_rollout_pin(
     }
 }
 
-/// Verifies that `sha` equals [`macos_auto::DARWIN_FIXED_PATH_CAPABLE_COMMIT`] or is a proven
-/// descendant on protected `refs/heads/main` before any unmigrated macOS node performs its first
-/// signed install. Transient GitHub/source errors return [`fleet::MigrationEligibility::RetryableError`]
-/// so automation defers safely with retry rather than entering permanent `Idle`.
-async fn darwin_migration_commit_eligible(
+/// Verifies that `sha` equals `required_base` or is a proven descendant on protected
+/// `refs/heads/main`. Transient GitHub/source errors return
+/// [`fleet::MigrationEligibility::RetryableError`] so automation defers safely with retry rather
+/// than entering permanent `Idle`.
+async fn darwin_commit_descends_on_main(
     gateway: &AppState,
     release: &super::Service,
     sha: &str,
+    required_base: &'static str,
     retry: impl Fn(&github::GitHubError) -> bool + Copy,
 ) -> Result<fleet::MigrationEligibility> {
     if !is_valid_source_commit(sha) || sha == macos_auto::TRUSTED_BASELINE_SIGNER_COMMIT {
         return Ok(fleet::MigrationEligibility::Ineligible);
+    }
+    if sha == required_base {
+        return Ok(fleet::MigrationEligibility::Eligible);
     }
     let eligible = github::retry_webhook_read(
         || async {
@@ -699,7 +703,7 @@ async fn darwin_migration_commit_eligible(
                 release.source.is_same_or_descendant_on_main(
                     &gateway.github_api,
                     sha,
-                    macos_auto::DARWIN_FIXED_PATH_CAPABLE_COMMIT,
+                    required_base,
                 ),
             )
             .await
@@ -715,12 +719,50 @@ async fn darwin_migration_commit_eligible(
             tracing::warn!(
                 %error,
                 %sha,
-                required_base = macos_auto::DARWIN_FIXED_PATH_CAPABLE_COMMIT,
-                "could not verify Darwin migration commit ancestry on main; deferring with retry"
+                required_base,
+                "could not verify Darwin commit ancestry on main; deferring with retry"
             );
             Ok(fleet::MigrationEligibility::RetryableError)
         }
     }
+}
+
+/// Verifies that `sha` equals [`macos_auto::DARWIN_FIXED_PATH_CAPABLE_COMMIT`] or is a proven
+/// descendant on protected `refs/heads/main` before any unmigrated macOS node performs its first
+/// signed install.
+async fn darwin_migration_commit_eligible(
+    gateway: &AppState,
+    release: &super::Service,
+    sha: &str,
+    retry: impl Fn(&github::GitHubError) -> bool + Copy,
+) -> Result<fleet::MigrationEligibility> {
+    darwin_commit_descends_on_main(
+        gateway,
+        release,
+        sha,
+        macos_auto::DARWIN_FIXED_PATH_CAPABLE_COMMIT,
+        retry,
+    )
+    .await
+}
+
+/// Verifies that a macOS node's currently running `orbit-agent` commit equals
+/// [`macos_auto::DARWIN_APP_BUNDLE_CAPABLE_COMMIT`] or is a proven descendant on protected
+/// `refs/heads/main` before delivering an `Orbit Agent.app` `.zip` bundle.
+async fn darwin_app_bundle_commit_eligible(
+    gateway: &AppState,
+    release: &super::Service,
+    running_sha: &str,
+    retry: impl Fn(&github::GitHubError) -> bool + Copy,
+) -> Result<fleet::MigrationEligibility> {
+    darwin_commit_descends_on_main(
+        gateway,
+        release,
+        running_sha,
+        macos_auto::DARWIN_APP_BUNDLE_CAPABLE_COMMIT,
+        retry,
+    )
+    .await
 }
 
 /// Returns the running Gateway commit when an automatic handover fleet rollout is still pending
@@ -760,7 +802,7 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
         let retry = |error: &github::GitHubError| {
             webhook_configured && *error == github::GitHubError::Unavailable
         };
-        let result = tick_with_signing(
+        let result = tick_with_signing_gates(
             &gateway,
             || {
                 release
@@ -804,6 +846,9 @@ pub(crate) async fn run(gateway: AppState, release: super::Service) {
             async |commit, platform| resolve_rollout_pin(&gateway, &release, &commit, platform).await,
             async |commit| {
                 darwin_migration_commit_eligible(&gateway, &release, &commit, retry).await
+            },
+            async |running_sha| {
+                darwin_app_bundle_commit_eligible(&gateway, &release, &running_sha, retry).await
             },
             async |target_agent_sha, gate| {
                 let watermarks = macos_auto::settled_watermarks(&gateway)
@@ -1176,8 +1221,7 @@ where
     .await
 }
 
-/// Read GitHub outside each transaction and fence admissions against concurrent control and release changes,
-/// then reconcile automatic macOS release signing and Polar delivery when enabled, adopted, unpaused, and idle.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "injectable GitHub, pin, migration, signing, and Polar hooks for deterministic tests"
@@ -1198,6 +1242,48 @@ where
     P: Future<Output = ApiResult<fleet::ResolvedPin>> + Send,
     M: FnMut(String) -> MF + Send,
     MF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
+    S: Future<Output = Result<macos_auto::ReconcileOutcome>> + Send,
+    R: Future<Output = Result<polar_auto::PolarReconcileOutcome>> + Send,
+{
+    tick_with_signing_gates(
+        gateway,
+        current,
+        inspect,
+        newer_agent,
+        resolve_pin,
+        darwin_migration_eligibility,
+        async |_| Ok(fleet::MigrationEligibility::Ineligible),
+        reconcile_signing,
+        reconcile_polar,
+    )
+    .await
+}
+
+/// Read GitHub outside each transaction and fence admissions against concurrent control and release changes,
+/// then reconcile automatic macOS release signing and Polar delivery when enabled, adopted, unpaused, and idle.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injectable GitHub, pin, migration, app-bundle, signing, and Polar hooks for deterministic tests"
+)]
+async fn tick_with_signing_gates<I, A, P, M, MF, B, BF, S, R>(
+    gateway: &AppState,
+    current: impl Fn() -> Option<String> + Send + Sync,
+    inspect: impl FnOnce(String, HashSet<String>) -> I + Send,
+    newer_agent: impl FnOnce(Option<String>) -> A + Send,
+    resolve_pin: impl FnMut(String, github::release::Platform) -> P + Send,
+    darwin_migration_eligibility: M,
+    darwin_app_bundle_eligibility: B,
+    reconcile_signing: impl FnOnce(Option<String>, SigningGate) -> S + Send,
+    reconcile_polar: impl FnOnce(Option<String>, SigningGate) -> R + Send,
+) -> Result<Work>
+where
+    I: Future<Output = github::Result<Inspection>> + Send,
+    A: Future<Output = github::Result<Option<String>>> + Send,
+    P: Future<Output = ApiResult<fleet::ResolvedPin>> + Send,
+    M: FnMut(String) -> MF + Send,
+    MF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
+    B: FnMut(String) -> BF + Send,
+    BF: Future<Output = Result<fleet::MigrationEligibility>> + Send,
     S: Future<Output = Result<macos_auto::ReconcileOutcome>> + Send,
     R: Future<Output = Result<polar_auto::PolarReconcileOutcome>> + Send,
 {
@@ -1413,6 +1499,7 @@ where
         &gate,
         resolve_pin,
         darwin_migration_eligibility,
+        darwin_app_bundle_eligibility,
     )
     .await?;
     if !matches!(rollout.work, Work::Idle) {
