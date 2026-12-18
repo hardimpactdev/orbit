@@ -549,14 +549,27 @@ impl OperationOutput {
 
 /// Holds an extension-scoped claim until dropped.
 pub struct HostLock {
-    _guard: Box<dyn Send + Sync>,
+    guard: Box<dyn std::any::Any + Send + Sync>,
 }
 
 impl HostLock {
     /// Wraps the Gateway's lock guard and takes ownership of its lifetime.
     pub fn new(guard: impl Send + Sync + 'static) -> Self {
         Self {
-            _guard: Box::new(guard),
+            guard: Box::new(guard),
+        }
+    }
+
+    /// Extracts the concrete host guard if it matches `T`, allowing the Gateway to
+    /// bind an extension claim's release atomically to an Operation's terminal commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(self)` unchanged if the wrapped guard is not of type `T`.
+    pub fn into_inner<T: Send + Sync + 'static>(self) -> Result<T, Self> {
+        match self.guard.downcast::<T>() {
+            Ok(inner) => Ok(*inner),
+            Err(guard) => Err(Self { guard }),
         }
     }
 }
