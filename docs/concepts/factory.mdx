@@ -28,7 +28,7 @@ Configure autonomy per Project via extension-owned Project settings on [`project
 ## Dependency scanning and maintenance rounds
 
 - **Dependency inspection:** Inspect locked dependencies on a Project or Instance with [`project:dependencies:show`](/api/factory/project-dependencies-show) and [`instance:dependencies:show`](/api/factory/instance-dependencies-show).
-- **Maintenance rounds:** When `maintenance` is enabled, Factory observes outdated dependencies, groups updates into maintenance tasks, and merges verified updates automatically.
+- **Maintenance rounds:** When `maintenance` is enabled, Factory observes outdated dependencies, groups updates into maintenance tasks, and merges verified updates automatically. Each maintenance task is created in `todo`, so it starts at once (see [`task:start`](/api/task/start#behavior)).
 
 ## Docker Process CI runners
 

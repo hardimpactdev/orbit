@@ -399,6 +399,14 @@ async fn factory_routine_creates_bounded_groups_and_finishes_after_the_last_task
         assert_eq!(patch_project(&s, json!({"maintenance":"on"})).await.0, StatusCode::OK);
 
         tokio::join!(tick(routine), tick(routine));
+        // Each maintenance task entered todo and started by itself; this Gateway has no node, so each start fails.
+        crate::extensions::settle_background().await;
+        let provisions: Vec<String> = db::sql("SELECT id FROM operations WHERE kind = 'tasks.provision'")
+            .unwrap().select().await.unwrap().iter().map(|r| r.try_get(0).unwrap()).collect();
+        assert_eq!(provisions.len(), 4, "one automatic start per maintenance task");
+        for id in provisions {
+            host.wait_operation(id.parse().unwrap(), Duration::from_secs(5)).await.unwrap();
+        }
         let (status, list) = call(&s, Method::GET, "/api/v1/tasks", None).await;
         assert_eq!(status, StatusCode::OK, "{list}");
         let groups = list["data"].as_array().unwrap();
