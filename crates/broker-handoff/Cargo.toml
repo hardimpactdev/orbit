@@ -1,0 +1,37 @@
+[package]
+name = "orbit-broker-handoff"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The broker handoff the Technician and the local agentless Hub share: moving the live NATS broker and its JetStream store to another node"
+
+[features]
+# The shared fixtures (`transfer::test_support`) the Technician's and the Gateway's tests use.
+test-support = []
+
+[dependencies]
+orbit-proto = { path = "../proto" }
+orbit-atomic-file = { path = "../atomic-file" }
+orbit-broker-inspect = { path = "../broker-inspect" }
+base64.workspace = true
+chrono.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+tar = { version = "0.4", default-features = false }
+rustix = { version = "1", features = ["event", "fs", "process"] }
+# The archive encryption (ChaCha20-Poly1305); the same ring rustls uses.
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring", "x509-parser"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Moved unchanged from orbit-agent, which keeps its own lints: the stricter workspace lints are for the crates
+# ported from the old Orbit agent.
+[lints]

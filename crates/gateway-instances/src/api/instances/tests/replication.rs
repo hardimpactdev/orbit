@@ -59,7 +59,7 @@ fn replica_app() -> Application {
                     "probe" if p["action"]["inner_transfer"] == "zfs_refresh" => {
                         match p["plan"]["snapshot"].as_str() {
                             Some("seed-0000001") => json!("192.168.42.11"), // Old destination
-                            Some("seed-0000004") => {
+                            Some("seed-0000004" | "seed-0000006" | "seed-0000007") => {
                                 json!({"address":"192.168.42.11","root_transfer":"stage_refresh","inner_transfer":"zfs_refresh"})
                             }
                             Some("seed-0000002") => json!({"address":"192.168.42.11"}), // Non-ZFS
@@ -74,6 +74,20 @@ fn replica_app() -> Application {
                             && p["plan"]["snapshot"] != "seed-0000003" =>
                     {
                         json!({"sealed":"fixture","operation":"fixture","inner_transfer":"zfs_refresh"})
+                    }
+                    "offer"
+                        if matches!(
+                            p["plan"]["snapshot"].as_str(),
+                            Some("seed-0000006" | "seed-0000007")
+                        ) =>
+                    {
+                        json!({"sealed":"fixture","operation":"root","concurrent_parts":true})
+                    }
+                    "pull_root_refresh" if p["plan"]["snapshot"] == "seed-0000007" => {
+                        return Err(orbit_proto::ActionError::coded(
+                            "incus.api_failed",
+                            "root failed",
+                        ));
                     }
                     "offer" => json!({"sealed":"fixture","operation":"fixture"}),
                     "verify" if p["plan"]["destination"] == "broken" => {
@@ -1660,6 +1674,10 @@ async fn replication_negotiates_each_inner_offer_without_remembering_node_capabi
                 "pull"
             }
         );
+        assert_eq!(actions[4]["step"], "finish");
+        assert_eq!(actions[4]["part"], "container");
+        assert_eq!(actions[5]["step"], "offer");
+        assert_eq!(actions[5]["part"], "inner");
         assert_eq!(actions[5]["inner_transfer"] == "zfs_refresh", requested);
         assert_eq!(
             actions[6]["step"],
@@ -1695,6 +1713,85 @@ async fn replication_negotiates_each_inner_offer_without_remembering_node_capabi
     assert!(left[0].stage.is_some() && left[0].staging);
     assert!(!crate::operations::replicas::cleanup(&s).await.unwrap());
     assert!(db::replicas::pending().await.unwrap().is_empty());
+}
+
+#[laravel::test(app=replica_app)]
+async fn replica_overlap_drains_both_receipts_before_finish_or_failure(app: Application) {
+    let s = state(&app).await;
+    let (id, _, _) = nested_fixture(&s).await;
+    let agent = s.bus.agent().unwrap();
+    for commit in ["0000006", "0000007"] {
+        idb::set_seed(id, &format!("seed-{commit}"), commit, Utc::now())
+            .await
+            .unwrap();
+        let completed = agent
+            .runs()
+            .iter()
+            .filter(|r| r.kind == action::INSTANCE_REPLICA)
+            .count();
+        agent.hold_nth_kind(action::INSTANCE_REPLICA, completed + 4);
+        let op = set(&s, id, "remote", true).await;
+        // Neither receipt can arrive until both peers have the order.
+        while agent.pending_count() < 2 {
+            agent.wait_for_held_receipt().await;
+        }
+        let runs = || {
+            agent
+                .runs()
+                .into_iter()
+                .filter(|r| r.params["plan"]["generation"] == op["id"])
+                .collect::<Vec<_>>()
+        };
+        let orders = runs();
+        assert_eq!(orders.len(), 5);
+        let root = orders
+            .iter()
+            .find(|r| r.params["action"]["step"] == "pull_root_refresh")
+            .unwrap();
+        let inner = orders
+            .iter()
+            .find(|r| {
+                r.params["action"]["step"] == "offer" && r.params["action"]["part"] == "inner"
+            })
+            .unwrap();
+        let tracked = db::sql("SELECT count(*) FROM instance_replica_resources WHERE generation GLOB 'inner-stage:*' AND json_extract(plan,'$.generation')=?1")
+            .unwrap().bind(op["id"].as_str().unwrap()).scalar::<i64>().await.unwrap();
+        assert_eq!(tracked, Some(2));
+        assert!(s.bus.release_order(&root.order));
+        tokio::task::yield_now().await;
+        assert_eq!(runs().len(), 5);
+        agent.hold(false);
+        let (node, receipt) = agent.take_pending(&inner.order).unwrap();
+        assert!(
+            s.bus.deliver_receipt(&node, receipt),
+            "inner offer was cancelled"
+        );
+        let result = done(&s, &op).await;
+        let orders = runs();
+        let tail: Vec<_> = orders[5..]
+            .iter()
+            .map(|r| r.params["action"]["step"].as_str().unwrap())
+            .collect();
+        if commit == "0000007" {
+            assert_eq!(result["error_code"], "incus.api_failed", "{result}");
+            assert!(tail.iter().all(|step| *step == "cleanup"));
+        } else {
+            assert_eq!(result["status"], "succeeded", "{result}");
+            assert_replica_timings(&result["result"], true);
+            assert_eq!(
+                tail,
+                [
+                    "finish",
+                    "pull_inner_refresh",
+                    "finish",
+                    "inspect",
+                    "verify"
+                ]
+            );
+            assert_eq!(orders[5].params["action"]["operation"], "root");
+            assert_eq!(orders[7].params["action"]["part"], "inner");
+        }
+    }
 }
 
 #[laravel::test(app=replica_app)]

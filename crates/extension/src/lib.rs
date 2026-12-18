@@ -38,6 +38,7 @@ use laravel::{
 mod api;
 pub use api::{Api, Operation, ToolInput};
 pub mod ci_places;
+pub mod deployment;
 pub mod task_groups;
 pub mod task_insights;
 pub mod task_merge;
@@ -45,6 +46,7 @@ pub mod task_publication;
 pub mod task_pull_requests;
 use serde_json::{Map, Value, json};
 
+pub use deployment::{DeploymentOutcome, DeploymentSettled, DeploymentSource};
 pub use host::{
     AcceptedTaskTurn, AdmitOperation, ConnEnvironmentAccess, DatabaseConnection,
     DatabaseCredential, DatabaseCredentialKind, DatabaseCredentialTarget, DockerPort,
@@ -254,6 +256,17 @@ pub trait Extension: Send + Sync + 'static {
     /// or missed while it was offline, old or restarting may now succeed. The Gateway waits for the hook in a background
     /// task, so it may wait for the extension's own locks.
     fn node_agent_returned<'a>(&'a self, _node: &'a str) -> BoxFuture<'a, HostResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// The typed signal that a live release settled: a Gateway release, or a deploy or rollback of a Project's live
+    /// Instance. Sent once, after its record commits; a Gateway restart may lose it, so an extension that needs every
+    /// settlement also reads the latest ones at boot ([`Host::recent_settled_deployments`]). The Gateway waits for the
+    /// hook in a background task, so it may wait for the extension's own locks.
+    fn deployment_settled<'a>(
+        &'a self,
+        _event: &'a DeploymentSettled,
+    ) -> BoxFuture<'a, HostResult<()>> {
         Box::pin(async { Ok(()) })
     }
 
