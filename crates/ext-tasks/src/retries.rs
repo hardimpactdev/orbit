@@ -705,18 +705,7 @@ pub(crate) async fn probe_unknown(
 
 /// The active turn of `task` settled after its node answered: the probe count goes, and so does a `node_offline` flag.
 pub(crate) async fn turn_settled(task: i64) -> HostResult<()> {
-    tasks::transaction(async {
-        delete(task, RetryKind::Probe).await?;
-        let offline = store::get(task).await?.is_some_and(|row| {
-            row.attention
-                .is_some_and(|attention| attention.reason == AttentionReason::NodeOffline)
-        });
-        if offline && store::clear(task, Utc::now()).await? {
-            workflow::changed(task).await?;
-        }
-        Ok(())
-    })
-    .await
+    tasks::transaction(clear_probe(task, Running::Yes)).await
 }
 
 /// The node's Conn agent answered an active-turn probe of `task`: when the probed turn is still the active one, the
@@ -727,20 +716,25 @@ pub(crate) async fn probe_answered(
     running: Running,
 ) -> HostResult<()> {
     tasks::transaction(async {
-        if !workflow::same_active_turn(task, probed.agent, probed.run).await? {
-            return Ok(());
-        }
-        delete(task, RetryKind::Probe).await?;
-        let offline = store::get(task).await?.is_some_and(|row| {
-            row.attention
-                .is_some_and(|attention| attention.reason == AttentionReason::NodeOffline)
-        });
-        if offline && running == Running::Yes && store::clear(task, Utc::now()).await? {
-            workflow::changed(task).await?;
+        if workflow::same_active_turn(task, probed.agent, probed.run).await? {
+            clear_probe(task, running).await?;
         }
         Ok(())
     })
     .await
+}
+
+/// Drops `task`'s probe count in the caller's transaction, and its `node_offline` flag when the turn still runs.
+async fn clear_probe(task: i64, running: Running) -> HostResult<()> {
+    delete(task, RetryKind::Probe).await?;
+    let offline = store::get(task).await?.is_some_and(|row| {
+        row.attention
+            .is_some_and(|attention| attention.reason == AttentionReason::NodeOffline)
+    });
+    if offline && running == Running::Yes && store::clear(task, Utc::now()).await? {
+        workflow::changed(task).await?;
+    }
+    Ok(())
 }
 
 /// Whether a probe found the turn still running.
