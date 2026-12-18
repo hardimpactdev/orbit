@@ -706,6 +706,45 @@ fn put_receive(fake: &orbit_incus::fake::Fake, body: &Value, snapshots: &[(&str,
 }
 
 #[test]
+fn inner_stage_prefers_only_a_present_earlier_seed_over_the_newest_predecessor() {
+    let fake = orbit_incus::fake::Fake::new();
+    let store = stage_store(&fake);
+    let mut p = plan();
+    p.snapshot = "seed-eeeeeee".into();
+    let stage = Stage::new(&store, &p, Side::Source).unwrap();
+    let oldest = "seed-aaaaaaa";
+    let newest = "seed-ddddddd";
+    for (hint, expected) in [
+        (Some(oldest), oldest),
+        (None, newest),
+        (Some("seed-0000000"), newest),
+        (Some(p.snapshot.as_str()), newest),
+    ] {
+        stage
+            .copy_local(hint, |body| {
+                put_receive(
+                    &fake,
+                    body,
+                    &[
+                        (oldest, 1),
+                        ("seed-bbbbbbb", 2),
+                        ("seed-ccccccc", 3),
+                        (newest, 4),
+                        (&p.snapshot, 5),
+                    ],
+                );
+                Ok(())
+            })
+            .unwrap();
+        let snapshots = store
+            .local
+            .volume_snapshot_list("nested", "pool", &stage.name, deadline(5))
+            .unwrap();
+        assert_eq!(snapshots, [expected, &p.snapshot], "hint {hint:?}");
+    }
+}
+
+#[test]
 fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
     let fake = orbit_incus::fake::Fake::new();
     let store = stage_store(&fake);
@@ -724,9 +763,9 @@ fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
             .volume_snapshot_list("nested", "pool", &stage.name, deadline(5))
             .unwrap()
     };
-    for refresh in [false, true] {
+    for (refresh, hint) in [(false, "seed-2222222"), (true, "seed-invalid")] {
         stage
-            .copy_local(|body| {
+            .copy_local(Some(hint), |body| {
                 assert_eq!(body["source"]["refresh"], refresh);
                 assert_eq!(body["source"]["volume_only"], false);
                 if refresh {
@@ -741,6 +780,7 @@ fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
                     body,
                     &[
                         ("seed-1111111", 1),
+                        ("seed-invalid", 1),
                         ("seed-fffffff", 2),
                         (&p.snapshot, 3),
                         ("seed-2222222", 4),
@@ -770,7 +810,7 @@ fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
     );
     let mut attempts = Vec::new();
     stage
-        .copy_local(|body| {
+        .copy_local(None, |body| {
             attempts.push(body["source"]["refresh"].clone());
             if attempts.len() == 1 {
                 return Err(orbit_incus::Failure {
@@ -785,7 +825,7 @@ fn source_restores_only_the_requested_seed_and_keeps_one_ancestor_on_retake() {
         .unwrap();
     assert_eq!(attempts, [true, false]);
     assert!(
-        stage.copy_local(|_| Ok(())).is_err(),
+        stage.copy_local(None, |_| Ok(())).is_err(),
         "missing requested seed must never be offered"
     );
 }

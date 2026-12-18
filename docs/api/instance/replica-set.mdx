@@ -57,9 +57,11 @@ The source briefly holds the seed while Incus makes local copies of the containe
 
 Each enabled destination pulls a new generation after a successful default deployment. The source sends only the scrubbed container snapshot. A destination that supports root refresh keeps a private stopped container on ZFS. After the first transfer, Incus can reuse unchanged files. Orbit clones a snapshot of that container into each generation and changes the bridge address only in the clone. Other destinations receive a full copy.
 
-For nested defaults, when both agents support ZFS refresh, the source refreshes a private inner volume for that destination, then sends it to a private base on the destination. Each step can reuse a shared seed. Without a common seed, budget for a full transfer. Other pools and agents use the selected snapshot alone.
+A nested default keeps the current seed and up to four previous seeds. Each seed pairs a container snapshot with an inner volume snapshot. An ordinary default keeps the current seed and one previous seed.
 
-Allow space for one private inner volume on each node per nested replica and for each temporary staging pair on the source. The source restores its private volume to the selected seed before transfer. It sends at most that seed and its predecessor. The destination copies the selected snapshot into the new generation. The destination needs space for a 40 GiB root plus the configured inner volume alongside current and previous generations. Local copies can share unchanged blocks on copy-on-write pools.
+When both agents support ZFS refresh, the source refreshes a private inner volume for that destination. It restores the volume to the requested seed and sends at most two snapshots. Alongside the requested seed, it prefers the last seed verified by the destination if that seed is present and older. Otherwise it includes the newest earlier seed available. This lets a replica reuse a shared seed even when it skips deployments. Without a common seed, budget for a full transfer. Other pools and agents use the selected snapshot alone.
+
+Allow space for one private inner volume on each node per nested replica and for each temporary staging pair on the source. The destination copies the selected snapshot into the new generation. The destination needs space for a 40 GiB root plus the configured inner volume alongside current and previous generations. Local copies can share unchanged blocks on copy-on-write pools.
 
 A missing or changing source, a partial transfer or a failed verification prevents new copies there. Orbit never redirects a create to a different node.
 
