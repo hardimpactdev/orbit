@@ -398,6 +398,16 @@ impl Host for Fake {
         unreachable!("github_runner")
     }
 
+    fn github_job_log_tail(
+        &self,
+        _project: i64,
+        _repository_id: u64,
+        _job: u64,
+        _max_bytes: usize,
+    ) -> BoxFuture<'_, HostResult<String>> {
+        unreachable!("github_job_log_tail")
+    }
+
     fn github_runner_remove<'a>(
         &'a self,
         repository: &'a str,

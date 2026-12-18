@@ -20,7 +20,12 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use laravel::http::client::reqwest::{Method, header::HeaderMap};
+use futures::StreamExt as _;
+use laravel::http::client::{
+    self,
+    reqwest::{Method, header::HeaderMap},
+};
+use laravel::time::ToSpan;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -30,13 +35,25 @@ use model::{JobPage, JobRow, RunPage, RunRow};
 use super::checks::{PageFault, PageProgress, PageTally};
 use super::read_cache::{Permission, ReadCache};
 use super::token::{Token, checked};
-use super::{Credentials, GitHubError, PAGE_SIZE, PAGES, request, send};
+use super::{
+    CONNECT_TIMEOUT, Credentials, GitHubError, PAGE_SIZE, PAGES, READ_TIMEOUT, Repository, request,
+    send,
+};
 
 /// Pages of a run listing read before discovery reports itself incomplete.
 const RUN_PAGES: usize = PAGES;
 
 /// Pages of an attempt's jobs read before the read reports itself incomplete.
 const JOB_PAGES: usize = PAGES;
+
+/// The most of a job log read before the read stops: the tail of what was read is kept.
+const LOG_DOWNLOAD_LIMIT: usize = 8 * 1024 * 1024;
+
+/// The longest log tail [`ActionsClient::job_log_tail`] returns.
+pub const MAX_LOG_TAIL: usize = 16 * 1024;
+
+/// The most of a refused log answer read to classify it.
+const LOG_REFUSAL_LIMIT: usize = 64 * 1024;
 
 /// One repository the Hub observes through its GitHub App installation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -341,6 +358,75 @@ impl ActionsClient {
         Ok(jobs)
     }
 
+    /// The redacted end of one job's log (`GET /repositories/{id}/actions/jobs/{job_id}/logs`): at most `max_bytes`,
+    /// itself at most [`MAX_LOG_TAIL`], starting on a whole line when the log is longer. GitHub answers with a redirect
+    /// to its log storage, which drops the token on the way; the download stops after 8 MiB.
+    ///
+    /// # Errors
+    ///
+    /// [`ReadError::Unavailable`] for a job ID that is not positive or a log that cannot be read, and any refusal.
+    pub async fn job_log_tail(&self, job_id: i64, max_bytes: usize) -> Result<String> {
+        if job_id <= 0 {
+            return Err(ReadError::Unavailable);
+        }
+        let url = format!(
+            "{}/repositories/{}/actions/jobs/{job_id}/logs",
+            self.api.trim_end_matches('/'),
+            self.source.repository_id
+        );
+        let answer = client::request(Method::GET, url)
+            .configure_transport(|transport| {
+                orbit_http::HardenedClient::new(CONNECT_TIMEOUT, READ_TIMEOUT)
+                    .follow_https_redirects(3)
+                    .apply(transport)
+            })
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .user_agent("orbit-gateway")
+            .timeout(30.seconds())
+            .token(&self.token)
+            .stream()
+            .await
+            .map_err(|_| ReadError::Unavailable)?;
+        let (status, headers) = (answer.status(), answer.headers().clone());
+        if let Some(budget) = Budget::from_headers(&headers) {
+            *self.budget.lock().unwrap_or_else(PoisonError::into_inner) = Some(budget);
+        }
+        if !status.is_success() {
+            let body = orbit_http::read_bounded_stream(None, answer.chunks(), LOG_REFUSAL_LIMIT)
+                .await
+                .ok()
+                .and_then(|body| serde_json::from_slice(&body).ok())
+                .unwrap_or(Value::Null);
+            let refusal = classify::refusal(status, &headers, &body, Utc::now())
+                .unwrap_or(ReadError::Unavailable);
+            if matches!(
+                refusal,
+                ReadError::NotAuthorized(Denial::Unauthenticated | Denial::Forbidden)
+            ) {
+                self.cache
+                    .forget_source(self.source.installation_id, self.source.repository_id);
+            }
+            return Err(refusal);
+        }
+        let max = max_bytes.clamp(1, MAX_LOG_TAIL);
+        let mut chunks = answer.chunks();
+        let (mut kept, mut read) = (Vec::with_capacity(2 * max), 0_usize);
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.map_err(|_| ReadError::Unavailable)?;
+            let take = chunk.len().min(LOG_DOWNLOAD_LIMIT - read);
+            kept.extend_from_slice(&chunk[..take]);
+            read += take;
+            if kept.len() > 2 * max {
+                kept.drain(..kept.len() - max);
+            }
+            if read == LOG_DOWNLOAD_LIMIT {
+                break;
+            }
+        }
+        Ok(log_tail(&kept, max, read))
+    }
+
     async fn runs(&self, filter: Vec<(&'static str, String)>) -> Result<Vec<Run>> {
         let rows = self
             .paged::<RunPage>(&self.runs_path(), &filter, RUN_PAGES)
@@ -430,6 +516,86 @@ impl ActionsClient {
         }
         answer.json().map_err(|_| ReadError::Unavailable)
     }
+}
+
+/// The notice that opens a tail of a log the read stopped at [`LOG_DOWNLOAD_LIMIT`].
+const LOG_LIMIT_NOTICE: &str = "[The log passed 8 MiB: this is the end of its first 8 MiB.]\n";
+
+/// The redacted end of a log of which `kept` is the last part of the `read` bytes read: at most `max` bytes once
+/// redacted, from the first whole line when the log was cut.
+fn log_tail(kept: &[u8], max: usize, read: usize) -> String {
+    let start = kept.len().saturating_sub(max);
+    let mut tail = &kept[start..];
+    if read > tail.len()
+        && let Some(newline) = tail.iter().position(|byte| *byte == b'\n')
+    {
+        tail = &tail[newline + 1..];
+    }
+    // Redaction and lossy decoding can lengthen the text, so the bound applies to what is returned.
+    let text = orbit_redact::redact_credentials(&String::from_utf8_lossy(tail));
+    let notice = if read >= LOG_DOWNLOAD_LIMIT && LOG_LIMIT_NOTICE.len() <= max {
+        LOG_LIMIT_NOTICE
+    } else {
+        ""
+    };
+    format!("{notice}{}", text_end(&text, max - notice.len()))
+}
+
+/// The last `max` bytes of `text` on a character boundary, from its first whole line when there is one to start on.
+fn text_end(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let start = (text.len() - max..=text.len())
+        .find(|index| text.is_char_boundary(*index))
+        .unwrap_or(text.len());
+    let end = &text[start..];
+    match end.find('\n') {
+        Some(newline) if newline + 1 < end.len() => &end[newline + 1..],
+        _ => end,
+    }
+}
+
+/// The redacted end of job `job_id`'s log on `repository`, whose GitHub repository ID is `repository_id`, read with an
+/// `actions: read` token of the App's installation on it. The ID must name that repository.
+///
+/// # Errors
+///
+/// [`ReadError::Unavailable`] when the ID names another repository, and as [`ActionsClient::job_log_tail`].
+pub async fn repository_job_log_tail(
+    api: &str,
+    repository: &Repository,
+    repository_id: i64,
+    job_id: i64,
+    max_bytes: usize,
+) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    struct Named {
+        id: i64,
+        full_name: String,
+    }
+
+    let jwt = Credentials::stored().await?.jwt()?;
+    let (installation_id, _) = super::token::installation(api, repository, &jwt).await?;
+    let client = ActionsClient::connect(
+        api,
+        Source {
+            installation_id,
+            repository_id,
+        },
+    )
+    .await?;
+    let named: Named = client
+        .get(&format!("/repositories/{repository_id}"), &[])
+        .await?;
+    if named.id != repository_id
+        || !named
+            .full_name
+            .eq_ignore_ascii_case(&format!("{}/{}", repository.owner, repository.name))
+    {
+        return Err(ReadError::Unavailable);
+    }
+    client.job_log_tail(job_id, max_bytes).await
 }
 
 /// One page of a run listing.

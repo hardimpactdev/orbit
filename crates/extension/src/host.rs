@@ -696,6 +696,15 @@ pub trait Host: Transactions {
         &self,
         project: i64,
     ) -> BoxFuture<'_, HostResult<GitHubContentsAccess>>;
+    /// Reads the redacted end, at most `max_bytes`, of GitHub Actions job `job`'s log on the Project's GitHub App
+    /// repository, whose GitHub repository ID is `repository_id`, with an `actions: read` token.
+    fn github_job_log_tail(
+        &self,
+        project: i64,
+        repository_id: u64,
+        job: u64,
+        max_bytes: usize,
+    ) -> BoxFuture<'_, HostResult<String>>;
     /// Mints an uncached, short-lived registration token for a private GitHub repository.
     fn github_runner_registration<'a>(
         &'a self,

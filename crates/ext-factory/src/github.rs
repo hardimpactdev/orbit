@@ -519,6 +519,16 @@ impl CheckRun {
     pub fn workflow_run(&self) -> Option<u64> {
         workflow_run(self.details_url.as_deref()?)
     }
+
+    /// The GitHub Actions job this run reports: its ID, when the details URL names that ID as the job, as in
+    /// `.../actions/runs/{run_id}/job/{job_id}`.
+    pub fn job(&self) -> Option<u64> {
+        let id = self.id?;
+        let (_, rest) = self.details_url.as_deref()?.split_once("/actions/runs/")?;
+        let (_, job) = rest.split_once("/job/")?;
+        let job: u64 = job.split(['/', '?', '#']).next()?.parse().ok()?;
+        (job == id).then_some(id)
+    }
 }
 
 /// The workflow run ID in a GitHub Actions URL such as `https://github.com/o/r/actions/runs/{run_id}/job/{job_id}`.
