@@ -33,7 +33,8 @@ mod wire;
 
 pub use kernel::KernelObservation;
 pub use network::{
-    BrokerConnectionState, BrokerObservation, WireGuardInterfaceState, WireGuardObservation,
+    BrokerConnectionState, BrokerHealth, BrokerObservation, HealthReason, HealthStatus,
+    WireGuardHealth, WireGuardInterfaceState, WireGuardObservation, WireGuardPeerHealth,
     WireGuardPeerObservation,
 };
 pub use time::{

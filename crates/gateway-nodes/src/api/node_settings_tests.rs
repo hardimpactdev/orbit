@@ -609,6 +609,15 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
             assert_eq!(status, StatusCode::OK, "{reply}");
             assert_eq!(reply["data"]["reboot_required"], flag);
             assert_eq!(reply["data"].get("kernel"), Some(&Value::Null));
+            // No live presence heartbeat: the fresh report's network health is unknown, not failing.
+            for signal in ["wireguard", "broker"] {
+                assert_eq!(reply["data"][signal]["status"], "unknown", "{reply}");
+                assert_eq!(reply["data"][signal]["reason"], "offline", "{reply}");
+            }
+            assert_eq!(
+                reply["data"]["broker"]["configured_target"],
+                crate::converge::broker_target(gateway.broker.agent_url()).unwrap()
+            );
         }
     }
 
@@ -630,6 +639,10 @@ async fn doctor_and_node_status_report_the_latest_reboot_flag(app: Application) 
         let (status, reply) = call(&test, Method::GET, "/api/v1/nodes/beast", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(reply["data"].get("kernel"), Some(&Value::Null));
+        if agent == 0 {
+            assert_eq!(reply["data"]["broker"]["reason"], "agentless", "{reply}");
+            assert_eq!(reply["data"]["wireguard"]["reason"], "agentless", "{reply}");
+        }
     }
 }
 

@@ -28454,6 +28454,240 @@
         },
         "description": "Linux public DNS upstream observation. Null fields mean unknown or unavailable."
       },
+      "WireGuardHealth": {
+        "type": "object",
+        "required": [
+          "status",
+          "reason",
+          "observed_at",
+          "interface",
+          "interface_state",
+          "peers"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "`ok` when at least one peer has a live handshake, `failing` when every handshake the peers completed has expired, else `unknown`."
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HealthReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the tunnel is not `ok`; null when it is."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time the agent sampled the tunnel (RFC 3339), or null without an observation."
+          },
+          "interface": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The interface name the agent read."
+          },
+          "interface_state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/WireGuardInterfaceState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The interface state, or null when unknown."
+          },
+          "peers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Every peer sorted by public key: a hub lists one per Node, a Node one per hub it holds. Null when the device is not up or the observation is not usable.",
+            "items": {
+              "$ref": "#/components/schemas/WireGuardPeerHealth"
+            }
+          }
+        },
+        "description": "The Node's WireGuard tunnel health as the Hub reads its latest report. An observation only: it never marks the Node out of sync and never triggers a repair."
+      },
+      "HealthStatus": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "failing",
+          "unknown"
+        ],
+        "description": "How a Node's health signal reads from the Hub. Shared by every observed health signal, so each one reads the same way: `unknown` is never a failure."
+      },
+      "HealthReason": {
+        "type": "string",
+        "enum": [
+          "agentless",
+          "offline",
+          "no_report",
+          "not_reported",
+          "stale_observation",
+          "interface_unavailable",
+          "no_peers",
+          "no_handshake",
+          "handshake_expired",
+          "disconnected",
+          "pending"
+        ],
+        "description": "Why a health signal is `failing` or `unknown`. The first five apply to every observed signal, in this order: the Hub checks them before it reads the observation."
+      },
+      "WireGuardInterfaceState": {
+        "type": "string",
+        "enum": [
+          "up",
+          "down",
+          "missing"
+        ],
+        "description": "The administrative state of the Node's WireGuard interface."
+      },
+      "WireGuardPeerHealth": {
+        "type": "object",
+        "required": [
+          "public_key",
+          "status",
+          "reason",
+          "last_handshake_at",
+          "rx_bytes",
+          "tx_bytes"
+        ],
+        "properties": {
+          "public_key": {
+            "type": "string",
+            "description": "The peer's WireGuard public key (base64)."
+          },
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "`ok` with a handshake inside WireGuard's session lifetime, `failing` once it expired, `unknown` before the first."
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HealthReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the peer is not `ok`; null when it is."
+          },
+          "last_handshake_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time of the latest completed handshake (RFC 3339), or null before the first."
+          },
+          "rx_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Bytes received from the peer since the peer was configured."
+          },
+          "tx_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Bytes sent to the peer since the peer was configured."
+          }
+        },
+        "description": "One WireGuard peer and how its handshake reads."
+      },
+      "BrokerHealth": {
+        "type": "object",
+        "required": [
+          "status",
+          "reason",
+          "observed_at",
+          "state",
+          "target",
+          "configured_target",
+          "target_matches"
+        ],
+        "properties": {
+          "status": {
+            "$ref": "#/components/schemas/HealthStatus",
+            "description": "`ok` when connected, `failing` when disconnected or still connecting, else `unknown`. A target other than the configured one (as during a hub switch) shows in `target_matches` only."
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HealthReason"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why the connection is not `ok`; null when it is."
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "UTC time the agent sampled the connection (RFC 3339), or null without an observation."
+          },
+          "state": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BrokerConnectionState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The live client connection state, or null when unknown."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The broker servers the agent uses as `scheme://host:port`, comma separated, or null when unknown."
+          },
+          "configured_target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The broker servers the Hub tells agents to use, in the same form."
+          },
+          "target_matches": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether `target` names the same servers as `configured_target`; null when either is unknown."
+          }
+        },
+        "description": "The health of the agent's NATS broker connection as the Hub reads its latest report. An observation only: it never marks the Node out of sync and never triggers a repair. Neither target carries credentials."
+      },
+      "BrokerConnectionState": {
+        "type": "string",
+        "enum": [
+          "connected",
+          "disconnected",
+          "pending"
+        ],
+        "description": "The agent's own NATS client connection to its broker."
+      },
       "Node": {
         "type": "object",
         "required": [
@@ -28505,6 +28739,12 @@
                 "type": "null"
               }
             ]
+          },
+          "wireguard": {
+            "$ref": "#/components/schemas/WireGuardHealth"
+          },
+          "broker": {
+            "$ref": "#/components/schemas/BrokerHealth"
           },
           "reboot_required": {
             "type": [

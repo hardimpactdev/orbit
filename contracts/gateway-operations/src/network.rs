@@ -110,6 +110,115 @@ impl BrokerObservation {
     }
 }
 
+/// How a Node's health signal reads from the Hub. Shared by every observed health signal, so each one reads the same
+/// way: `unknown` is never a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum HealthStatus {
+    /// Fresh evidence shows the signal working.
+    Ok,
+    /// Fresh evidence measured a failure; `reason` names it.
+    Failing,
+    /// No fresh evidence either way; `reason` says why. Never counts as a failure.
+    Unknown,
+}
+
+/// Why a health signal is `failing` or `unknown`. The first five apply to every observed signal, in this order: the
+/// Hub checks them before it reads the observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum HealthReason {
+    /// Unknown: the Node has no agent to observe it.
+    Agentless,
+    /// Unknown: the agent's presence heartbeat expired, so its last report may be out of date.
+    Offline,
+    /// Unknown: no node state report arrived within the freshness window.
+    NoReport,
+    /// Unknown: the fresh report carries no such observation, as from an agent built before it.
+    NotReported,
+    /// Unknown: the observation has no sampling time, or was sampled well before its report.
+    StaleObservation,
+    /// Unknown: the WireGuard interface is missing, down, or could not be read.
+    InterfaceUnavailable,
+    /// Unknown: the WireGuard device has no peers.
+    NoPeers,
+    /// Unknown: no peer has completed a handshake yet.
+    NoHandshake,
+    /// Failing: the latest handshake is older than WireGuard keeps a session.
+    HandshakeExpired,
+    /// Failing: the agent's NATS client lost its broker and is reconnecting.
+    Disconnected,
+    /// Failing: the agent's NATS client has not connected yet.
+    Pending,
+}
+
+/// One WireGuard peer and how its handshake reads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WireGuardPeerHealth {
+    /// The peer's WireGuard public key (base64).
+    pub public_key: String,
+    /// `ok` with a handshake inside WireGuard's session lifetime, `failing` once it expired, `unknown` before the
+    /// first.
+    pub status: HealthStatus,
+    /// Why the peer is not `ok`; null when it is.
+    pub reason: Option<HealthReason>,
+    /// UTC time of the latest completed handshake (RFC 3339), or null before the first.
+    #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
+    pub last_handshake_at: Option<String>,
+    /// Bytes received from the peer since the peer was configured.
+    pub rx_bytes: Option<u64>,
+    /// Bytes sent to the peer since the peer was configured.
+    pub tx_bytes: Option<u64>,
+}
+
+/// The Node's WireGuard tunnel health as the Hub reads its latest report. An observation only: it never marks the
+/// Node out of sync and never triggers a repair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct WireGuardHealth {
+    /// `ok` when at least one peer has a live handshake, `failing` when every handshake the peers completed has
+    /// expired, else `unknown`.
+    pub status: HealthStatus,
+    /// Why the tunnel is not `ok`; null when it is.
+    pub reason: Option<HealthReason>,
+    /// UTC time the agent sampled the tunnel (RFC 3339), or null without an observation.
+    #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
+    pub observed_at: Option<String>,
+    /// The interface name the agent read.
+    pub interface: Option<String>,
+    /// The interface state, or null when unknown.
+    pub interface_state: Option<WireGuardInterfaceState>,
+    /// Every peer sorted by public key: a hub lists one per Node, a Node one per hub it holds. Null when the device
+    /// is not up or the observation is not usable.
+    pub peers: Option<Vec<WireGuardPeerHealth>>,
+}
+
+/// The health of the agent's NATS broker connection as the Hub reads its latest report. An observation only: it
+/// never marks the Node out of sync and never triggers a repair. Neither target carries credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct BrokerHealth {
+    /// `ok` when connected, `failing` when disconnected or still connecting, else `unknown`. A target other than
+    /// the configured one (as during a hub switch) shows in `target_matches` only.
+    pub status: HealthStatus,
+    /// Why the connection is not `ok`; null when it is.
+    pub reason: Option<HealthReason>,
+    /// UTC time the agent sampled the connection (RFC 3339), or null without an observation.
+    #[cfg_attr(feature = "schema", schemars(extend("format" = "date-time")))]
+    pub observed_at: Option<String>,
+    /// The live client connection state, or null when unknown.
+    pub state: Option<BrokerConnectionState>,
+    /// The broker servers the agent uses as `scheme://host:port`, comma separated, or null when unknown.
+    pub target: Option<String>,
+    /// The broker servers the Hub tells agents to use, in the same form.
+    pub configured_target: Option<String>,
+    /// Whether `target` names the same servers as `configured_target`; null when either is unknown.
+    pub target_matches: Option<bool>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
