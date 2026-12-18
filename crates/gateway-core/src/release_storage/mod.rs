@@ -8,6 +8,9 @@
 //! - `macos/chromium/<cef_version>/<platform>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `linux/station/<commit_40hex>/<filename>` (+ `.sha256`, `manifest.json`)
 //! - `static/<artifact_id>/<version_or_sha>/<filename>` (+ `.sha256`, `manifest.json`)
+//!
+//! `hub-backups/` belongs to [`crate::hub_backup`] and is never an artifact key: the pruner
+//! neither lists nor deletes below it.
 
 pub mod config;
 pub mod prune;
@@ -15,7 +18,7 @@ pub mod publish;
 pub mod s3;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::fmt;
 
