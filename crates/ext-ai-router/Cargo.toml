@@ -16,12 +16,14 @@ axum.workspace = true
 base64 = "0.22"
 chrono.workspace = true
 futures.workspace = true
+getrandom = "0.4"
 laravel-core = { package = "laravel-rust-core", version = "=0.4.0" }
 laravel-rust.workspace = true
 orbit-http = { path = "../http" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "query", "rustls-no-provider", "stream"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tracing.workspace = true

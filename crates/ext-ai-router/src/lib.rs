@@ -4,6 +4,7 @@ mod aliases;
 mod api;
 mod collector;
 mod compatibility;
+mod credentials;
 mod forwarding;
 mod grpc;
 mod lifecycle;
@@ -11,6 +12,7 @@ mod quota;
 mod runtime;
 mod snapshot;
 mod task_guard;
+pub use credentials::InstanceCredentials;
 pub use task_guard::TaskPolicy;
 
 use futures::future::BoxFuture;
@@ -109,13 +111,19 @@ impl Extension for AiRouter {
 
     fn encrypted_tables(&self) -> &'static [EncryptedTable] {
         const {
-            &[EncryptedTable::new(
-                "ai_router_setups",
-                &[
-                    EncryptedColumn::Text("management_key"),
-                    EncryptedColumn::Text("client_key"),
-                ],
-            )]
+            &[
+                EncryptedTable::new(
+                    "ai_router_setups",
+                    &[
+                        EncryptedColumn::Text("management_key"),
+                        EncryptedColumn::Text("client_key"),
+                    ],
+                ),
+                EncryptedTable::new(
+                    "ai_router_instance_credentials",
+                    &[EncryptedColumn::Text("credential")],
+                ),
+            ]
         }
     }
 }

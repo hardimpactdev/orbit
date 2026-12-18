@@ -56,23 +56,32 @@ pub fn conn_antigravity_secret_path(container: &str) -> Option<String> {
     conn_secrets_dir(container).map(|dir| format!("{dir}/{CONN_ANTIGRAVITY_API_KEY_SECRET_FILE}"))
 }
 
-/// Whether `bytes` has the shape of an Orbit bridge placeholder (`<container>.<base64url(hmac-sha256)>`).
+/// The longest Orbit-managed model credential: `instance-<i64>.` and a 43-character tag. A larger file in a credential
+/// slot is never Orbit's and is left to its owner.
+pub const CREDENTIAL_MAX_LEN: usize = "instance-".len() + 19 + 1 + 43;
+
+/// Whether `bytes` is an Orbit-managed model credential for `container`: a Hub-issued per-Instance credential
+/// (`<container>.<base64url(32 random bytes)>`) or a macOS seed placeholder (`<container>.<base64url(hmac-sha256)>`).
+/// Both have the same shape. A personal key never has it.
 pub fn is_placeholder_for(bytes: &[u8], container: &str) -> bool {
-    std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|value| value.strip_prefix(container))
-        .and_then(|rest| rest.strip_prefix('.'))
-        .is_some_and(is_placeholder_tag)
+    orbit_credential(bytes).is_some_and(|owner| owner == container)
 }
 
-/// Whether `bytes` has the shape of an Orbit bridge placeholder for any development Instance
-/// (`instance-<digits>.<base64url(hmac-sha256)>`). Used to distinguish Orbit-managed Antigravity credentials from
-/// personal user keys stored in the same slot.
+/// Whether `bytes` is an Orbit-managed model credential for any development Instance
+/// (`instance-<digits>.<43-character base64url tag of 32 bytes>`), Hub-issued or a seed placeholder. Used to tell
+/// Orbit-managed Antigravity credentials, including one a copy carried from another Instance, from personal user keys
+/// stored in the same slot.
 pub fn is_orbit_placeholder(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes)
-        .ok()
-        .and_then(|value| value.rsplit_once('.'))
-        .is_some_and(|(container, tag)| is_instance_container(container) && is_placeholder_tag(tag))
+    orbit_credential(bytes).is_some()
+}
+
+/// The container an Orbit-managed credential names.
+fn orbit_credential(bytes: &[u8]) -> Option<&str> {
+    if bytes.len() > CREDENTIAL_MAX_LEN {
+        return None;
+    }
+    let (container, tag) = std::str::from_utf8(bytes).ok()?.rsplit_once('.')?;
+    (is_instance_container(container) && is_placeholder_tag(tag)).then_some(container)
 }
 
 fn is_placeholder_tag(tag: &str) -> bool {
@@ -767,5 +776,38 @@ mod tests {
             b"demo.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
         ));
         assert!(!is_placeholder_for(b"instance-7.short", "instance-7"));
+    }
+
+    /// A Hub-issued credential (32 random bytes, never a seed HMAC) is Orbit-managed exactly like a seed placeholder,
+    /// whichever Instance it names; a personal key, a near miss or anything longer than a credential is not.
+    #[test]
+    fn hub_issued_credentials_are_orbit_managed_and_personal_keys_are_not() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+
+        let issued =
+            |id: i64, fill: u8| format!("instance-{id}.{}", URL_SAFE_NO_PAD.encode([fill; 32]));
+        let own = issued(7, 0x5a);
+        let borrowed = issued(8, 0xa5);
+        assert!(is_placeholder_for(own.as_bytes(), "instance-7"));
+        assert!(is_orbit_placeholder(own.as_bytes()));
+        assert!(!is_placeholder_for(borrowed.as_bytes(), "instance-7"));
+        assert!(is_orbit_placeholder(borrowed.as_bytes()));
+        let widest = issued(i64::MAX, 1);
+        assert_eq!(widest.len(), super::CREDENTIAL_MAX_LEN);
+        assert!(is_orbit_placeholder(widest.as_bytes()));
+        for personal in [
+            format!("{own}\n"),
+            format!("{own}x"),
+            format!("x{own}"),
+            format!("instance-7.{}", URL_SAFE_NO_PAD.encode([1_u8; 33])),
+            format!("instance-7.{}", "A".repeat(super::CREDENTIAL_MAX_LEN)),
+            "AIzaSyPersonalGeminiKey0000000000000000".to_owned(),
+        ] {
+            assert!(!is_orbit_placeholder(personal.as_bytes()), "{personal}");
+            assert!(
+                !is_placeholder_for(personal.as_bytes(), "instance-7"),
+                "{personal}"
+            );
+        }
     }
 }
