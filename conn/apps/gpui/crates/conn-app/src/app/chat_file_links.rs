@@ -5,6 +5,11 @@
 //! search of the thread's folder by file name (`projects.searchEntries`); one written absolute
 //! names one file and is only checked. A file found nowhere gets a short note in the composer's
 //! banner, so the panel never opens on a file it cannot show.
+//!
+//! A thread bound to a folder (`folderPath`) resolves a relative link in that folder alone: no
+//! project root and no search by file name, so a file of the same name in the project or the
+//! scratch folder never opens instead. A thread whose binding cannot be used (`Some("")`, a
+//! malformed path) opens no link at all and says so; it never falls back to another folder.
 
 use conn_contract::rpc::filesystem::get_metadata;
 use conn_contract::rpc::projects::search_entries;
@@ -12,10 +17,68 @@ use conn_contract::{
     FilesystemEntryMetadataKind, FilesystemGetMetadataInput, FilesystemGetMetadataResult,
     ProjectEntry, ProjectEntryKind, ProjectSearchEntriesInput,
 };
+use conn_state::thread_details::{ThreadFolder, thread_root};
 use gpui_kit::Context;
 
 use super::ConnApp;
 use crate::chat::markdown::FileLink;
+
+/// The selected thread's folder binding, as a link click reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum LinkBinding {
+    /// No binding: the thread's folder, then its project's root, then a search by name.
+    Unbound,
+    /// Bound to this folder: relative links resolve there and nowhere else.
+    Bound(String),
+    /// The binding cannot be used: no link opens.
+    Refused,
+}
+
+impl From<ThreadFolder<'_>> for LinkBinding {
+    fn from(folder: ThreadFolder<'_>) -> Self {
+        match folder {
+            ThreadFolder::Unbound => Self::Unbound,
+            ThreadFolder::Bound(path) => Self::Bound(path.to_owned()),
+            ThreadFolder::InvalidBinding => Self::Refused,
+        }
+    }
+}
+
+/// What a click asks the server: the host paths `filesystem.getMetadata` checks, in order, and
+/// the folder searched by file name when none is there (`None`: no search).
+#[derive(Debug, PartialEq, Eq)]
+struct LinkLookup {
+    paths: Vec<String>,
+    search: Option<String>,
+}
+
+/// The lookup for `path` (`relative` when written relative to the thread's folder) under
+/// `binding`. `workspace_root` is the root the chat shows and `project_root` the selected
+/// thread's project root. `Err` holds the note a refused binding shows.
+fn link_lookup(
+    path: &str,
+    relative: bool,
+    binding: &LinkBinding,
+    workspace_root: Option<&str>,
+    project_root: Option<&str>,
+) -> Result<LinkLookup, String> {
+    match binding {
+        LinkBinding::Refused => Err(FOLDER_REFUSED_NOTE.to_owned()),
+        LinkBinding::Bound(folder) => Ok(LinkLookup {
+            paths: host_paths(path, Some(folder), None),
+            search: None,
+        }),
+        LinkBinding::Unbound => {
+            let project_root = project_root.filter(|_| relative);
+            Ok(LinkLookup {
+                paths: host_paths(path, workspace_root, project_root),
+                search: workspace_root.filter(|_| relative).map(str::to_owned),
+            })
+        }
+    }
+}
+
+const FOLDER_REFUSED_NOTE: &str = "This thread's folder binding is not valid.";
 
 /// What the server's answer means for a click.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,13 +100,26 @@ impl ConnApp {
             relative,
         } = link;
         let root = self.chat.read(cx).workspace_root().map(str::to_owned);
-        let project_root = relative.then(|| self.selected_project_root()).flatten();
-        let paths = host_paths(&location.path, root.as_deref(), project_root.as_deref());
+        let project_root = self.selected_project_root();
+        let binding = self.selected_link_binding();
+        let LinkLookup { paths, search } = match link_lookup(
+            &location.path,
+            relative,
+            &binding,
+            root.as_deref(),
+            project_root.as_deref(),
+        ) {
+            Ok(lookup) => lookup,
+            Err(note) => {
+                self.chat
+                    .update(cx, |chat, cx| chat.set_error(Some(note), cx));
+                return;
+            }
+        };
         let Some(connection) = self.context_connection().filter(|_| !paths.is_empty()) else {
             self.show_source_location(&location, cx);
             return;
         };
-        let search = root.filter(|_| relative);
         let thread_id = self.layout.selected_thread_id.clone();
         cx.spawn(async move |this, cx| {
             let reply = connection
@@ -134,6 +210,17 @@ impl ConnApp {
             },
             cx,
         );
+    }
+
+    /// The selected thread's folder binding, from its shell row else its open record. A draft
+    /// or no selection is unbound.
+    fn selected_link_binding(&self) -> LinkBinding {
+        let Some(id) = self.layout.selected_thread_id.as_deref() else {
+            return LinkBinding::Unbound;
+        };
+        thread_root(&self.shell, self.thread(id), id, || None)
+            .0
+            .into()
     }
 
     /// The workspace root of the selected thread's project, which differs from the thread's own
@@ -330,5 +417,88 @@ mod tests {
             Some("a/routing.md")
         );
         assert_eq!(best_match("missing.md", &entries), None);
+    }
+
+    /// The same `notes.md` sits in the bound folder, the project and the scratch folder. A bound
+    /// thread looks only in its folder, with no search by name; an unbound thread keeps its
+    /// folder, project root and search.
+    #[test]
+    fn chat_file_links_of_a_bound_thread_resolve_in_its_folder_alone() {
+        let bound = LinkBinding::Bound("/Users/nick/notes".to_owned());
+        for (project, chat_root) in [
+            (Some("/Users/nick/apps"), Some("/Users/nick/notes")),
+            // Whatever root the chat shows, the record's folder decides.
+            (Some("/Users/nick/apps"), Some("/Users/nick/.conn/scratch")),
+            (None, None),
+        ] {
+            assert_eq!(
+                link_lookup("docs/notes.md", true, &bound, chat_root, project),
+                Ok(LinkLookup {
+                    paths: vec!["/Users/nick/notes/docs/notes.md".to_owned()],
+                    search: None,
+                })
+            );
+        }
+        // An absolute link names one file and is only checked; a folder link opens the tree.
+        assert_eq!(
+            link_lookup("/etc/hosts", false, &bound, None, Some("/Users/nick/apps")),
+            Ok(LinkLookup {
+                paths: vec!["/etc/hosts".to_owned()],
+                search: None,
+            })
+        );
+        assert_eq!(
+            link_lookup("docs/", true, &bound, None, Some("/Users/nick/apps")),
+            Ok(LinkLookup {
+                paths: Vec::new(),
+                search: None,
+            })
+        );
+
+        // Unbound: the thread's folder, then the project root, then a search.
+        assert_eq!(
+            link_lookup(
+                "notes.md",
+                true,
+                &LinkBinding::Unbound,
+                Some("/Users/nick/apps/.wt/a"),
+                Some("/Users/nick/apps"),
+            ),
+            Ok(LinkLookup {
+                paths: vec![
+                    "/Users/nick/apps/.wt/a/notes.md".to_owned(),
+                    "/Users/nick/apps/notes.md".to_owned(),
+                ],
+                search: Some("/Users/nick/apps/.wt/a".to_owned()),
+            })
+        );
+    }
+
+    /// A binding stored as `Some("")` (or any malformed path) is refused: no link opens, no
+    /// path under the scratch folder or the project is ever checked, and the note says why.
+    #[test]
+    fn chat_file_links_of_an_invalid_binding_never_fall_back_to_scratch() {
+        use conn_state::thread_details::ThreadFolder;
+        for stored in ["", "notes", "/Users/nick/notes/"] {
+            let binding = LinkBinding::from(ThreadFolder::of(Some(stored), None));
+            assert_eq!(binding, LinkBinding::Refused, "{stored:?}");
+            for (path, relative) in [("notes.md", true), ("docs/", true), ("/etc/hosts", false)] {
+                assert_eq!(
+                    link_lookup(
+                        path,
+                        relative,
+                        &binding,
+                        Some("/Users/nick/.conn/scratch"),
+                        Some("/Users/nick/.conn/scratch"),
+                    ),
+                    Err(FOLDER_REFUSED_NOTE.to_owned()),
+                    "{stored:?} {path}"
+                );
+            }
+        }
+        assert_eq!(
+            LinkBinding::from(ThreadFolder::of(None, None)),
+            LinkBinding::Unbound
+        );
     }
 }

@@ -252,6 +252,18 @@ impl<'a> ThreadFolder<'a> {
     pub fn is_bound(self) -> bool {
         !matches!(self, Self::Unbound)
     }
+
+    /// The folder Files, chat links and panels read for this binding: the bound folder, else
+    /// `unbound()` (the legacy worktree, project, draft or scratch chain) only when the record
+    /// carries no binding. An invalid binding has no folder; `unbound` is never asked for one.
+    #[must_use]
+    pub fn root_or_else(self, unbound: impl FnOnce() -> Option<String>) -> Option<String> {
+        match self {
+            Self::Unbound => unbound(),
+            Self::Bound(path) => Some(path.to_owned()),
+            Self::InvalidBinding => None,
+        }
+    }
 }
 
 /// `path` is absolute and already normalized: no empty part, no `.` or `..`, no trailing
@@ -283,17 +295,31 @@ fn is_canonical_absolute(path: &str) -> bool {
 #[must_use]
 pub fn thread_cwd<'a>(shell: &ShellState, thread: impl Into<ThreadRecord<'a>>) -> Option<String> {
     let thread = thread.into();
-    match thread.folder() {
-        ThreadFolder::Bound(path) => return Some(path.to_owned()),
-        ThreadFolder::InvalidBinding => return None,
-        ThreadFolder::Unbound => {}
-    }
-    thread.worktree_path().map(str::to_owned).or_else(|| {
-        shell
-            .project(thread.project_id())
-            .map(|p| p.workspace_root.clone())
-            .filter(|p| !p.is_empty())
+    thread.folder().root_or_else(|| {
+        thread.worktree_path().map(str::to_owned).or_else(|| {
+            shell
+                .project(thread.project_id())
+                .map(|p| p.workspace_root.clone())
+                .filter(|p| !p.is_empty())
+        })
     })
+}
+
+/// The folder of `thread_id` as Files and chat links read it, from `shell`'s row else the
+/// open-only `timeline` record (a thread opened from search, a link or a restored session
+/// before its shell row arrives). Returns the binding with the root: [`ThreadFolder::Bound`]
+/// gives exactly the bound folder, [`ThreadFolder::InvalidBinding`] gives `None`, and only an
+/// unbound or unknown thread takes `unbound()`.
+#[must_use]
+pub fn thread_root<'a>(
+    shell: &'a ShellState,
+    timeline: Option<&'a ThreadState>,
+    thread_id: &str,
+    unbound: impl FnOnce() -> Option<String>,
+) -> (ThreadFolder<'a>, Option<String>) {
+    let folder = ThreadRecord::resolve(shell, timeline, thread_id)
+        .map_or(ThreadFolder::Unbound, ThreadRecord::folder);
+    (folder, folder.root_or_else(unbound))
 }
 
 /// `path` with the home folder written as `~`: `/Users/nick/apps/conn` reads `~/apps/conn`.
@@ -1998,5 +2024,50 @@ mod tests {
                 "open-only {folder:?}"
             );
         }
+    }
+
+    #[test]
+    fn thread_root_uses_the_bound_folder_and_never_falls_back_for_an_invalid_binding() {
+        const SCRATCH: &str = "/Users/nick/.conn/scratch";
+        // (folderPath, worktreePath, expected root)
+        let cases: [(Option<Value>, Option<&str>, Option<&str>); 6] = [
+            // Unbound (missing or null): the legacy chain, here the scratch folder.
+            (None, None, Some(SCRATCH)),
+            (Some(Value::Null), None, Some(SCRATCH)),
+            // Bound: exactly the folder, never the worktree, project or scratch root.
+            (
+                Some(json!("/Users/nick/notes")),
+                None,
+                Some("/Users/nick/notes"),
+            ),
+            // `Some("")`, a non-string binding and a beside-worktree binding: no folder at all.
+            (Some(json!("")), None, None),
+            (Some(json!({"path": "/x"})), None, None),
+            (Some(json!("/Users/nick/notes")), Some("/w"), None),
+        ];
+        for (folder, worktree, expected) in cases {
+            let asked = std::cell::Cell::new(false);
+            let legacy = || {
+                asked.set(true);
+                Some(SCRATCH.to_owned())
+            };
+            let shell = shell_with_project(vec![thread("t", "p", bind(folder.clone(), worktree))]);
+            let (binding, root) = thread_root(&shell, None, "t", legacy);
+            assert_eq!(root.as_deref(), expected, "listed {folder:?}");
+            assert_eq!(asked.get(), !binding.is_bound(), "listed {folder:?}");
+
+            asked.set(false);
+            let shell = shell_with_project(Vec::new());
+            let timeline = open_only("t", bind(folder.clone(), worktree));
+            let (binding, root) = thread_root(&shell, Some(&timeline), "t", legacy);
+            assert_eq!(root.as_deref(), expected, "open-only {folder:?}");
+            assert_eq!(asked.get(), !binding.is_bound(), "open-only {folder:?}");
+        }
+        // An unknown thread (a draft) is unbound and takes the legacy chain.
+        let shell = shell_with_project(Vec::new());
+        assert_eq!(
+            thread_root(&shell, None, "draft", || Some(SCRATCH.to_owned())),
+            (ThreadFolder::Unbound, Some(SCRATCH.to_owned()))
+        );
     }
 }
