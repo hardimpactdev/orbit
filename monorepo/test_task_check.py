@@ -1,9 +1,13 @@
-"""monorepo/task-check.sh as Orbit's Linux launcher runs it: non-login `bash -e` with only HOME and USER,
-from the Instance's application folder. Scratch repositories hold a copy of the script and a stub
-check.py that records its arguments; HOME holds stub cargo, rustup and node."""
+"""monorepo/task-check.sh as Orbit's launchers run it, from the Instance's application folder: the Linux
+executor's (a fresh environment, then Orbit's runtime profile) and the Mac's `vmpal exec` body (the guest
+account's tool folders and Homebrew ahead of the system). Both launchers' shell is read from the agent's
+sources, so a change there runs here. Scratch repositories hold a copy of the script and a stub check.py that
+records its arguments and environment; HOME holds stub cargo, rustup and node."""
 
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -19,11 +23,31 @@ nested = subprocess.run(["python3", "-c", "import os, sys; print(sys.version_inf
 open(__file__ + ".python", "w").write("\\n".join([nested, os.path.realpath(sys.executable), shim,
                                                   oct(os.stat(shim).st_mode & 0o777)]))
 open(__file__ + ".args", "w").write(" ".join(sys.argv[1:]))
+open(__file__ + ".env", "w").write("\\n".join([os.environ["PATH"], os.environ.get("ORBIT_TEST_NATS_SERVER", "-"),
+                                               os.environ.get("CARGO_BUILD_JOBS", "-")]))
 print("stub", *sys.argv[1:])
 """
 GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
            "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@example.invalid", "PATH": "/usr/bin:/bin"}
+
+
+def launcher(source, name):
+    """A launcher's shell, as the agent's source holds it (`const NAME: &str = r#"..."#;`)."""
+    text = (ROOT / source).read_text()
+    match = re.search(rf'const {name}: &str = r#"(.*?)"#;', text, re.S)
+    assert match, f"{name} in {source}"
+    return match.group(1)
+
+
+# The Linux executor: `runuser -u agent -- env -i <unit variables> PATH=<system> /bin/bash -ec LAUNCH orbit-check
+# <runtime profile>`, the command on standard input.
+LINUX_LAUNCH = launcher("crates/agent/src/executor/instance/check.rs", "LAUNCH")
+LINUX_SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# The Mac: `vmpal exec /bin/bash -ec RUN_BODY orbit-check <folder> <command>`, in the guest account's environment.
+MAC_RUN_BODY = launcher("crates/agent/src/macos/vmpal/check.rs", "RUN_BODY")
+MAC_SYSTEM_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+USER_FOLDERS = (".vite-plus/bin", ".local/bin", ".cargo/bin", ".bun/bin")
 
 
 class TaskCheckTests(unittest.TestCase):
@@ -37,6 +61,8 @@ class TaskCheckTests(unittest.TestCase):
         shutil.copy(SCRIPT, self.repo / "monorepo/task-check.sh")
         (self.repo / "monorepo/check.py").write_text(STUB)
         self.home = self.tmp / "home"
+        self.runtime = self.tmp / "runtime/bin"
+        self.runtime.mkdir(parents=True)
         self.tools(["cargo", "rustup", "node"])
         self.git("init", "-q", "-b", "work")
         self.first = self.commit("docs/a.md", "a")
@@ -61,20 +87,78 @@ class TaskCheckTests(unittest.TestCase):
         self.git("commit", "-qm", text)
         return self.git("rev-parse", "HEAD")
 
-    def run_check(self, *args, base=None):
-        # The launcher: /usr/bin/env HOME=... USER=... /bin/bash -e, in the application folder.
-        env = {"HOME": str(self.home), "USER": "agent"}
-        if base is not None:
-            env["TASK_CHECK_BASE"] = base
+    def run_check(self, *args, base=None, mac=False, nats=None):
         # The documented command, started from a `docs` application folder.
-        run = subprocess.run(["/usr/bin/env", "-i", *[f"{k}={v}" for k, v in env.items()], "/bin/bash", "-e", "-c",
-                              'cd "$1/docs" && cd "$1" && monorepo/task-check.sh "${@:2}"', "launcher",
-                              str(self.repo), *args], capture_output=True, text=True)
+        command = " ".join(["cd", shlex.quote(str(self.repo)), "&&"]
+                           + ([f"TASK_CHECK_BASE={shlex.quote(base)}"] if base is not None else [])
+                           + ["monorepo/task-check.sh", *map(shlex.quote, args)])
+        folder = str(self.repo / "docs")
+        if mac:
+            env = {"HOME": str(self.home), "USER": "agent", "PATH": MAC_SYSTEM_PATH}
+            if nats:
+                env["ORBIT_TEST_NATS_SERVER"] = nats
+            run = subprocess.run(["/usr/bin/env", "-i", *[f"{k}={v}" for k, v in env.items()], "/bin/bash", "-ec",
+                                  MAC_RUN_BODY, "orbit-check", folder, command], capture_output=True, text=True)
+            # The body exits 0 and reports the command's status as its last line of standard error.
+            self.assertEqual(run.returncode, 0, run.stderr)
+            code, out = int(run.stderr.strip().splitlines()[-1]), run.stdout
+        else:
+            # A runtime profile like Orbit's: its runtime folders first, then the inherited PATH.
+            profile = self.tmp / "90-orbit-runtime.sh"
+            profile.write_text(f'PATH={self.runtime}:/opt/orbit-runtime/bin:$PATH\nexport PATH VP_HOME=/x\n'
+                               + (f"export ORBIT_TEST_NATS_SERVER={shlex.quote(nats)}\n" if nats else ""))
+            env = {"HOME": str(self.home), "XDG_RUNTIME_DIR": "/run/user/1000", "CARGO_BUILD_JOBS": "3",
+                   "USER": "agent", "LOGNAME": "agent", "PATH": LINUX_SYSTEM_PATH}
+            run = subprocess.run(["/usr/bin/env", "-i", *[f"{k}={v}" for k, v in env.items()], "/bin/bash", "-ec",
+                                  LINUX_LAUNCH, "orbit-check", str(profile)], cwd=folder, input=command,
+                                 capture_output=True, text=True)
+            code, out = run.returncode, run.stdout + run.stderr
         recorded = self.repo / "monorepo/check.py.args"
         args_seen = recorded.read_text() if recorded.exists() else None
         if recorded.exists():
             recorded.unlink()
-        return run.returncode, run.stdout + run.stderr, args_seen
+        return code, out, args_seen
+
+    def seen_env(self):
+        path, nats, jobs = (self.repo / "monorepo/check.py.env").read_text().split("\n")
+        return path.split(":"), nats, jobs
+
+    def test_both_launchers_keep_their_path_and_environment(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.first)
+        for folder in USER_FOLDERS:
+            (self.home / folder).mkdir(parents=True, exist_ok=True)
+        user = [str(self.home / folder) for folder in USER_FOLDERS]
+        launchers = {
+            # Orbit's runtime profile ahead of the system, as the Linux launcher leaves PATH.
+            "linux": [str(self.runtime), "/opt/orbit-runtime/bin", *LINUX_SYSTEM_PATH.split(":")],
+            # Homebrew ahead of the system, after the user folders, as the Mac's body sets PATH.
+            "mac": ["/opt/homebrew/bin", "/opt/homebrew/sbin", *MAC_SYSTEM_PATH.split(":")],
+        }
+        for name, inherited in launchers.items():
+            for mode, expected in (((), "run --strict"), (("--plan",), "plan")):
+                with self.subTest(launcher=name, mode=expected):
+                    code, out, seen = self.run_check(*mode, mac=name == "mac", nats="nats://127.0.0.1:4222")
+                    self.assertEqual((code, seen), (0, f"{expected} --diff {self.first}..{self.second}"), out)
+                    path, nats, jobs = self.seen_env()
+                    # The private python3 link, the user's tool folders, the launcher's PATH in its order, then
+                    # the fallbacks not already there; each folder once, no relative entry.
+                    fallbacks = [d for d in ("/opt/orbit-runtime/bin", "/usr/local/bin", "/usr/bin", "/bin",
+                                             "/opt/homebrew/bin", "/opt/homebrew/sbin") if d not in inherited]
+                    self.assertEqual(path[1:], [*user, *inherited, *fallbacks])
+                    self.assertTrue(path[0].startswith(tempfile.gettempdir()), path[0])
+                    self.assertEqual(nats, "nats://127.0.0.1:4222")
+                    self.assertEqual(jobs, "3" if name == "linux" else "-")
+
+    def test_a_relative_or_empty_path_entry_is_dropped(self):
+        self.git("update-ref", "refs/remotes/origin/main", self.first)
+        command = f"cd {shlex.quote(str(self.repo))} && monorepo/task-check.sh"
+        run = subprocess.run(["/usr/bin/env", "-i", f"HOME={self.home}", "PATH=.::bin:/usr/bin:/bin:/usr/bin",
+                              "/bin/bash", "-e", "-c", command], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        path, _, _ = self.seen_env()
+        self.assertEqual(path[1:6], [str(self.home / folder) for folder in USER_FOLDERS] + ["/usr/bin"])
+        self.assertEqual(len(path), len(set(path)))
+        self.assertTrue(all(entry.startswith("/") for entry in path), path)
 
     def test_the_remote_main_ref_is_the_base(self):
         self.git("update-ref", "refs/remotes/origin/main", self.first)
@@ -165,9 +249,10 @@ class TaskCheckTests(unittest.TestCase):
         for construct in ("@Q}", "@E}", "@P}", "mapfile", "readarray", "declare -A", "local -n", ",,}", "^^}", "&>>",
                           "${!", "coproc"):
             self.assertNotIn(construct, text)
-        code, out, _ = self.run_check(base="not a commit")
-        self.assertEqual(code, 1)
-        self.assertIn(r"not not\ a\ commit", out)
+        for mac in (False, True):
+            code, out, _ = self.run_check(base="not a commit", mac=mac)
+            self.assertEqual(code, 1)
+            self.assertIn(r"not not\ a\ commit", out)
 
     def test_it_takes_no_other_argument(self):
         code, _, seen = self.run_check("--diff", "x..y")
