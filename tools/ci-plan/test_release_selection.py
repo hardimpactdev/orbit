@@ -24,7 +24,7 @@ from unittest import mock
 
 import plan
 import release_selection as rs
-from release_selection import (COMMANDER_IOS, COMMANDER_MACOS, COMPONENTS, HUB, ORBIT_MACOS,
+from release_selection import (COMMANDER_IOS, COMMANDER_MACOS, COMPONENTS, DNS_LINUX, HUB, ORBIT_MACOS,
                                STATION_DARWIN, STATION_LINUX, TECHNICIAN_DARWIN, TECHNICIAN_LINUX)
 import surfaces
 
@@ -67,6 +67,7 @@ class InterfaceTests(unittest.TestCase):
             "hub-linux-x86_64": {"component": "hub", "platform": "linux-x86_64"},
             "technician-linux-x86_64": {"component": "technician", "platform": "linux-x86_64"},
             "technician-darwin-arm64": {"component": "technician", "platform": "darwin-arm64"},
+            "dns-linux-x86_64": {"component": "dns", "platform": "linux-x86_64"},
             "station-linux-x86_64": {"component": "station", "platform": "linux-x86_64"},
             "station-darwin-arm64": {"component": "station", "platform": "darwin-arm64"},
             "commander-darwin-arm64": {"component": "commander", "platform": "darwin-arm64"},
@@ -77,6 +78,12 @@ class InterfaceTests(unittest.TestCase):
         reached |= {a for ids in rs.CONN_PRODUCTS.values() for a in ids}
         reached.add(ORBIT_MACOS)
         self.assertEqual(reached, set(COMPONENTS), "every artifact has a real build root")
+
+    def test_orbit_dns_is_a_linux_only_artifact_of_release_binaries(self):
+        self.assertEqual(rs.BINARY_ARTIFACTS["orbit-dns"], (DNS_LINUX,))
+        self.assertIn(DNS_LINUX, rs.RELEASE_WORKFLOWS[".github/workflows/ci.yml"]["release-binaries"])
+        self.assertNotIn(DNS_LINUX, rs.RELEASE_WORKFLOWS[".github/workflows/ci.yml"]["release-agent-darwin"])
+        self.assertEqual([a for a in COMPONENTS if COMPONENTS[a]["component"] == "dns"], [DNS_LINUX])
 
     @real_graph
     def test_the_result_is_json_safe_and_complete(self):
@@ -524,6 +531,20 @@ class ScenarioTests(unittest.TestCase):
         self.assertSelects(select("crates/gateway/src/api/gateway.rs"), {HUB}, {HUB})
         # Embedded and served by the Gateway; Conn's generated client is checked in, so only the Hub.
         self.assertSelects(select("docs/openapi.json"), {HUB}, {HUB})
+
+    def test_dns_only_selects_the_dns_server_and_the_shared_zone_fans_out(self):
+        dns = {DNS_LINUX}
+        result = select("crates/dns/src/server.rs")
+        self.assertSelects(result, dns, dns)
+        self.assertEqual(result["artifacts"][DNS_LINUX], ["crates/dns/src/server.rs: release input of orbit-dns (plan.py)"])
+        self.assertNotIn("nats", result["checks"])
+        # The zone the Gateway builds and the agent and orbit-dns serve: every Orbit binary that links it.
+        self.assertSelects(select("crates/vpn-zone/src/lib.rs"), {*HUB_AND_TECHNICIANS, DNS_LINUX},
+                           {*HUB_AND_TECHNICIANS, DNS_LINUX})
+        # The agent's own DNS server and orbit-dns's tests reach no DNS release.
+        self.assertSelects(select("crates/agent-vpn/src/dns.rs"), {TECHNICIAN_LINUX, TECHNICIAN_DARWIN},
+                           {TECHNICIAN_LINUX, TECHNICIAN_DARWIN})
+        self.assertSelects(select("crates/dns/tests/standalone.rs"), set())
 
     def test_shared_runtime_selects_its_real_dependents(self):
         self.assertSelects(select("crates/proto/src/lib.rs"), HUB_AND_TECHNICIANS, HUB_AND_TECHNICIANS)

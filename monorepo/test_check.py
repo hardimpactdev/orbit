@@ -1022,7 +1022,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
     def test_the_whole_import_as_a_main_push_publishes_only_after_the_reviewed_opt_in(self):
         """The import range from the Orbit pin, planned for real, then ci.yml's release jobs and
         Required checks simulated for a main push: with builds-main off nothing builds, and with the
-        checked-in switch (on, Orbit's existing main builds) both Orbit binaries build and publish."""
+        checked-in switch (on, Orbit's existing main builds) every Orbit binary builds and publishes."""
         import json as _json
         import tempfile
         from unittest.mock import patch
@@ -1033,8 +1033,9 @@ class SelectorOnRealGraphs(unittest.TestCase):
         changed = plan.changed_paths(ROOT, base)
         self.assertGreater(len(changed), surfaces.LARGE_DIFF)
         orbit, selection = plan.plan_paths(ROOT, changed, base)
-        # The planner still describes what the import would release.
-        self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent"])
+        # The planner still describes what the import would release. orbit-dns is newer than the pin: the base
+        # has no such member, so it releases as a new one instead of being compared with base.
+        self.assertEqual(orbit.releases, ["orbit-gateway", "orbit-agent", "orbit-dns"])
         self.assertTrue(selection.full and selection.clean)
         with tempfile.TemporaryDirectory() as directory:
             switches = Path(directory) / "publishing.json"
