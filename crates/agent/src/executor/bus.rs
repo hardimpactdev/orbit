@@ -57,6 +57,11 @@ const _: () = assert!(SWAP_RESTART_WAIT.as_secs() >= agent_install::swap::COMMAN
 /// idle sleep) to end. A stuck one cannot hold the update back forever; the restart cuts it off and
 /// the next run of its loop redoes it.
 const BACKGROUND_SETTLE: Duration = Duration::from_secs(120);
+/// How long a prepared swap waits, in all, for the orders in flight, background host changes and
+/// the flush before it gives up and reopens the agent to orders. Well below the Gateway's 120s
+/// swap wait, so the Gateway reads the refusal instead of an unconfirmed swap, and below the 90s
+/// a task's `tasks.sync` waits for its order.
+const SWAP_DRAIN_LIMIT: Duration = Duration::from_secs(30);
 /// Tries to store the receipt of an order that prepared a swap. Without a stored receipt the
 /// swap does not start.
 const SWAP_RECEIPT_TRIES: usize = 3;
@@ -116,7 +121,7 @@ struct State {
 }
 
 /// How a swap attempt ended; see [`swap_when_drained`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Swap {
     /// The installer launched.
     Started,
@@ -125,6 +130,22 @@ enum Swap {
     /// A replica relay still streams from this node; the installer did not launch and the agent
     /// stays closed until the caller recorded the refusal ([`refuse_busy`]).
     Busy,
+    /// Orders, background host changes or the flush outlasted the drain deadline, for the reason
+    /// given; the installer did not launch and the agent stays closed until the caller recorded the
+    /// refusal ([`refuse`]).
+    Undrained(String),
+}
+
+/// How far [`Running::drain`] got by its deadline.
+#[derive(Debug, PartialEq, Eq)]
+enum Drained {
+    /// No order runs and the background host changes ended.
+    Settled,
+    /// No order runs, but background host changes still ran after `settle`; the restart cuts
+    /// them off.
+    Unsettled,
+    /// The deadline passed first, for the reason given.
+    Late(String),
 }
 
 impl Running {
@@ -255,20 +276,32 @@ impl Running {
     }
 
     /// Stops new orders and waits until the running ones ended, then stops new background changes
-    /// and waits up to `settle` until the running ones ended. The agent's own restart waits here,
-    /// so it cuts off no action. Returns whether the background changes ended in time. New orders
-    /// stay refused until [`Running::resume_swap`] or [`Running::resume`].
-    async fn drain(&self, settle: Duration) -> bool {
-        self.until_idle(|state| {
+    /// and waits up to `settle` until the running ones ended, all by `deadline`. The agent's own
+    /// restart waits here, so it cuts off no order. New orders stay refused until
+    /// [`Running::resume_swap`] or [`Running::resume`].
+    async fn drain(&self, settle: Duration, deadline: tokio::time::Instant) -> Drained {
+        let orders = self.until_idle(|state| {
             state.draining = true;
             state.running.is_empty()
-        })
-        .await;
+        });
+        if tokio::time::timeout_at(deadline, orders).await.is_err() {
+            let state = self.0.state.lock().expect("running orders");
+            let mut ids: Vec<&str> = state.running.keys().map(String::as_str).collect();
+            ids.sort_unstable();
+            return Drained::Late(format!("orders still ran: {}", ids.join(", ")));
+        }
         let background = self.until_idle(|state| {
             state.closed = true;
             state.background == 0
         });
-        tokio::time::timeout(settle, background).await.is_ok()
+        let settle_by = deadline.min(tokio::time::Instant::now() + settle);
+        if tokio::time::timeout_at(settle_by, background).await.is_ok() {
+            Drained::Settled
+        } else if settle_by < deadline {
+            Drained::Unsettled
+        } else {
+            Drained::Late("background host changes still ran".into())
+        }
     }
 
     /// Takes orders and background changes again, after a restart that did not happen.
@@ -549,7 +582,7 @@ async fn start_swap(
             agent_install::abandon_busy(
                 &super::tools::install_node(&ctx),
                 &plan,
-                orbit_proto::BusyReason::SwapPending,
+                Some(orbit_proto::BusyReason::SwapPending),
                 "another agent swap is already pending",
             );
         })
@@ -569,30 +602,42 @@ async fn start_swap(
         move || agent_install::start(&launch_node, &launch_plan),
         move || agent_install::release_swap(plan_id),
         BACKGROUND_SETTLE,
+        SWAP_DRAIN_LIMIT,
         SWAP_RESTART_WAIT,
     )
     .await;
-    if swap == Swap::Busy {
-        refuse_busy(&bus.running, generation, node, plan).await;
+    match swap {
+        Swap::Busy => refuse_busy(&bus.running, generation, node, plan).await,
+        Swap::Undrained(reason) => refuse(&bus.running, generation, node, plan, None, reason).await,
+        Swap::Started | Swap::NotStarted => {}
     }
 }
 
-/// Records that a replica transfer kept `plan`'s swap from starting, removes its plan file and
-/// releases the swap guard, then takes orders again if `generation` still owns the swap. The
-/// caller retries the update later; no update is scheduled here.
+/// [`refuse`] because a replica transfer kept `plan`'s swap from starting.
 async fn refuse_busy(
     running: &Running,
     generation: u64,
     node: agent_install::Node,
     plan: agent_install::swap::Plan,
 ) {
+    let reason = "a development replica transfer still streams from this node";
+    let busy = Some(orbit_proto::BusyReason::ReplicaTransfer);
+    refuse(running, generation, node, plan, busy, reason.into()).await;
+}
+
+/// Records `tool.agent_update_busy` with `busy` and `reason` for `plan`'s swap, removes its plan
+/// file and releases the swap guard, then takes orders again if `generation` still owns the swap.
+/// The caller retries the update later; no update is scheduled here.
+async fn refuse(
+    running: &Running,
+    generation: u64,
+    node: agent_install::Node,
+    plan: agent_install::swap::Plan,
+    busy: Option<orbit_proto::BusyReason>,
+    reason: String,
+) {
     let _ = tokio::task::spawn_blocking(move || {
-        agent_install::abandon_busy(
-            &node,
-            &plan,
-            orbit_proto::BusyReason::ReplicaTransfer,
-            "a development replica transfer still streams from this node",
-        );
+        agent_install::abandon_busy(&node, &plan, busy, &reason);
     })
     .await;
     running.resume_swap(generation);
@@ -601,8 +646,14 @@ async fn refuse_busy(
 /// Refuses at once, without draining, when a replica relay already lives ([`Swap::Busy`]).
 /// Otherwise waits until the orders in flight ended and background changes settled (at most
 /// `settle`), flushes, then runs `start` on a blocking thread unless a replica relay an Offer
-/// opened meanwhile still lives ([`Swap::Busy`]). A swap that did not start opens the agent to orders at once; one that started
+/// opened meanwhile still lives ([`Swap::Busy`]). The drain and the flush share one deadline,
+/// `drain_limit` from now: whatever still runs then refuses the swap ([`Swap::Undrained`]) and
+/// is never cut off. A swap that did not start opens the agent to orders at once; one that started
 /// but did not restart the agent within `restart_wait` does so then.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each wait is injected so tests run in milliseconds"
+)]
 async fn swap_when_drained(
     running: &Running,
     generation: u64,
@@ -610,11 +661,11 @@ async fn swap_when_drained(
     start: impl FnOnce() -> bool + Send + 'static,
     on_restart_timeout: impl FnOnce() + Send + 'static,
     settle: Duration,
+    drain_limit: Duration,
     restart_wait: Duration,
 ) -> Swap {
-    // A live transfer refuses the swap now: the drain may wait on an order of up to an hour, and the
-    // Gateway reads the refusal only within its swap wait. Orders are fenced already, so the
-    // refusal reopens them at once.
+    // A live transfer refuses the swap now: the Gateway reads the refusal only within its swap
+    // wait. Orders are fenced already, so the refusal reopens them at once.
     if !running.relays_idle() {
         tracing::warn!("a replica relay streams from this node; refusing the agent swap");
         return Swap::Busy;
@@ -622,13 +673,25 @@ async fn swap_when_drained(
     // The swap restarts this agent: the orders in flight end first, and no new one starts. Each of
     // them journals its answer before it leaves `running`, so a receipt the restart loses is
     // answered from the journal.
-    if !running.drain(settle).await {
-        tracing::warn!(
+    let deadline = tokio::time::Instant::now() + drain_limit;
+    match running.drain(settle, deadline).await {
+        Drained::Settled => {}
+        Drained::Unsettled => tracing::warn!(
             ?settle,
             "background host changes did not end in time; the restart cuts them off"
-        );
+        ),
+        Drained::Late(reason) => {
+            tracing::warn!(?drain_limit, %reason, "the drain outlasted its deadline; refusing the agent swap");
+            return Swap::Undrained(format!("{reason} after {drain_limit:?}"));
+        }
     }
-    flush.await;
+    if tokio::time::timeout_at(deadline, flush).await.is_err() {
+        tracing::warn!(
+            ?drain_limit,
+            "the flush outlasted the drain deadline; refusing the agent swap"
+        );
+        return Swap::Undrained(format!("the flush did not end within {drain_limit:?}"));
+    }
     // Orders are fenced and the drain closed the agent, so no relay opens after this check.
     if !running.relays_idle() {
         tracing::warn!("a replica relay still streams from this node; refusing the agent swap");
@@ -979,19 +1042,25 @@ mod tests {
     async fn the_swap_waits_for_background_changes_up_to_a_bound() {
         let running = Running::default();
         let reconcile = running.hold().expect("no swap pending");
-        let mut drained = std::pin::pin!(running.drain(Duration::from_secs(60)));
+        let mut drained = std::pin::pin!(running.drain(Duration::from_secs(60), far()));
         assert!(futures::poll!(&mut drained).is_pending());
         assert!(
             running.hold().is_none(),
             "a change started while the swap is next"
         );
         drop(reconcile);
-        assert_eq!(futures::poll!(&mut drained), std::task::Poll::Ready(true));
+        assert_eq!(
+            futures::poll!(&mut drained),
+            std::task::Poll::Ready(Drained::Settled)
+        );
 
         // A stuck change cannot hold the update back forever.
         running.resume();
         let _stuck = running.hold().unwrap();
-        assert!(!running.drain(Duration::from_millis(50)).await);
+        assert_eq!(
+            running.drain(Duration::from_millis(50), far()).await,
+            Drained::Unsettled
+        );
         running.resume();
         assert!(running.hold().is_some());
     }
@@ -1013,6 +1082,7 @@ mod tests {
             || false,
             || {},
             Duration::from_secs(1),
+            SWAP_DRAIN_LIMIT,
             Duration::from_secs(60),
         )
         .await;
@@ -1032,6 +1102,7 @@ mod tests {
             || true,
             move || seen_timeout.store(true, std::sync::atomic::Ordering::SeqCst),
             Duration::from_secs(1),
+            SWAP_DRAIN_LIMIT,
             Duration::from_millis(100),
         )
         .await;
@@ -1088,7 +1159,7 @@ mod tests {
         // The agent Tool's own order ended before its swap starts.
         drop(running.claim("op.tool-install.0").unwrap());
 
-        let mut drained = std::pin::pin!(running.drain(Duration::from_secs(1)));
+        let mut drained = std::pin::pin!(running.drain(Duration::from_secs(1), far()));
         assert!(
             futures::poll!(&mut drained).is_pending(),
             "the restart did not wait for the import"
@@ -1362,6 +1433,7 @@ mod tests {
             },
             || {},
             Duration::from_secs(5),
+            SWAP_DRAIN_LIMIT,
             Duration::from_secs(600),
         )
         .await;
@@ -1373,6 +1445,165 @@ mod tests {
         transfer.flows().await;
         running.resume_swap(token);
         super::super::instance::test_close(&ctx, transfer.id, Some(&transfer.operation)).unwrap();
+    }
+
+    /// A drain deadline no test reaches.
+    fn far() -> tokio::time::Instant {
+        tokio::time::Instant::now() + Duration::from_secs(3600)
+    }
+
+    /// A prepared swap plan for `node`, its plan file written.
+    fn prepared(node: &agent_install::Node) -> (agent_install::swap::Plan, std::path::PathBuf) {
+        let plan = agent_install::swap::Plan {
+            id: Uuid::new_v4(),
+            root: node.runtime.clone(),
+            version: "v2".into(),
+            previous: "v1".into(),
+            unit: node.unit.clone(),
+            state: node.state.clone(),
+            target_mode: agent_install::runtime::ActivationMode::Versioned,
+            previous_mode: agent_install::runtime::ActivationMode::Versioned,
+            target_binary_sha256: None,
+            previous_binary_sha256: None,
+            recovery_version: None,
+        };
+        let file = agent_install::plan_path(&node.state, plan.id);
+        agent_install::write_json(&file, &plan).unwrap();
+        (plan, file)
+    }
+
+    /// One swap attempt with a recording installer, the drain limited to `limit` and flushing with
+    /// `flush`. Answers the attempt and how many installers launched.
+    async fn swap_within(
+        running: &Running,
+        generation: u64,
+        flush: impl Future<Output = ()>,
+        limit: Duration,
+    ) -> (Swap, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let installs = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&installs);
+        let swap = swap_when_drained(
+            running,
+            generation,
+            flush,
+            move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            || {},
+            Duration::from_secs(5),
+            limit,
+            Duration::from_secs(600),
+        )
+        .await;
+        (swap, installs.load(Ordering::SeqCst))
+    }
+
+    /// An undrained swap keeps orders out until its refusal is recorded: `tool.agent_update_busy`
+    /// with no `busy_reason` and a message naming `ran`, the plan removed. Then the agent takes
+    /// orders and background changes again.
+    async fn refused_undrained(running: &Running, generation: u64, swap: Swap, ran: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let node = install_node(dir.path());
+        let (plan, file) = prepared(&node);
+        let Swap::Undrained(reason) = swap else {
+            panic!("expected an undrained refusal, got {swap:?}");
+        };
+        assert!(reason.starts_with(ran), "{reason}");
+        assert!(
+            matches!(running.claim("op.ping.0"), Err(ClaimBusy::Draining)),
+            "orders were admitted before the refusal was recorded"
+        );
+        refuse(
+            running,
+            generation,
+            node.clone(),
+            plan.clone(),
+            None,
+            reason,
+        )
+        .await;
+        assert!(!file.exists(), "the refused plan stayed prepared");
+        let record: orbit_proto::InstallRecord = serde_json::from_slice(
+            &std::fs::read(agent_install::record_path(&node.state)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record.id, plan.id);
+        assert_eq!(record.outcome, orbit_proto::InstallOutcome::RolledBack);
+        assert_eq!(record.error_code.as_deref(), Some("tool.agent_update_busy"));
+        assert_eq!(record.busy_reason, None);
+        assert!(record.error.unwrap().contains(ran));
+        drop(running.claim("op.ping.0").expect("orders are taken again"));
+        assert!(
+            running.hold().is_some(),
+            "background changes are taken again"
+        );
+    }
+
+    /// An order still running at the drain deadline (an Instance create's long `fleet` phase)
+    /// refuses the swap without launching the installer or cutting the order off, and the agent
+    /// takes new orders again at once.
+    #[tokio::test]
+    async fn an_order_past_the_drain_deadline_refuses_the_swap_and_takes_orders_again() {
+        let running = Running::default();
+        let create = running.claim("op.instance-create.0").unwrap();
+        let generation = running.try_begin_swap().unwrap();
+        let (swap, installs) =
+            swap_within(&running, generation, async {}, Duration::from_millis(50)).await;
+        assert_eq!(installs, 0, "the installer launched over a running order");
+        refused_undrained(
+            &running,
+            generation,
+            swap,
+            "orders still ran: op.instance-create.0",
+        )
+        .await;
+        assert!(
+            matches!(
+                running.claim("op.instance-create.0"),
+                Err(ClaimBusy::Running)
+            ),
+            "the long order was cut off"
+        );
+        drop(create);
+    }
+
+    /// A flush that stalls past the drain deadline refuses the swap the same way.
+    #[tokio::test]
+    async fn a_flush_past_the_drain_deadline_refuses_the_swap_and_takes_orders_again() {
+        let running = Running::default();
+        let generation = running.try_begin_swap().unwrap();
+        let (swap, installs) = swap_within(
+            &running,
+            generation,
+            std::future::pending(),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(installs, 0, "the installer launched before the flush");
+        refused_undrained(&running, generation, swap, "the flush did not end").await;
+    }
+
+    /// An order that ends before the drain deadline lets the swap launch the installer.
+    #[tokio::test]
+    async fn an_order_that_ends_before_the_drain_deadline_lets_the_swap_start() {
+        let running = Running::default();
+        let order = running.claim("op.instance-create.0").unwrap();
+        let generation = running.try_begin_swap().unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(order);
+        });
+        let (swap, installs) =
+            swap_within(&running, generation, async {}, Duration::from_secs(5)).await;
+        assert_eq!(swap, Swap::Started);
+        assert_eq!(installs, 1);
+        assert!(matches!(
+            running.claim("op.ping.0"),
+            Err(ClaimBusy::Draining)
+        ));
     }
 
     /// A Linux agent install folder in `dir`, as [`super::super::tools::install_node`] lays it out.
@@ -1425,6 +1656,7 @@ mod tests {
             },
             || {},
             Duration::from_secs(5),
+            SWAP_DRAIN_LIMIT,
             Duration::from_secs(600),
         )
         .await;
@@ -1619,6 +1851,7 @@ mod tests {
             },
             || {},
             Duration::from_secs(5),
+            SWAP_DRAIN_LIMIT,
             Duration::from_secs(600),
         )
         .await;
