@@ -13,6 +13,7 @@
 mod app_dev;
 mod app_prod;
 mod database;
+mod dns;
 mod ingress;
 pub(crate) mod nats;
 mod vpn;
@@ -47,6 +48,7 @@ static PLAYBOOKS: &[&dyn Playbook] = &[
     &database::Database,
     &nats::Nats,
     &vpn::Vpn,
+    &dns::Dns,
     &Hub,
 ];
 
