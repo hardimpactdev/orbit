@@ -75,6 +75,8 @@ pub(super) struct Fake {
     calls: Mutex<Vec<&'static str>>,
     /// The prompt of each agent turn sent, in order.
     pub(super) prompts: Mutex<Vec<String>>,
+    /// The client request ID of each `task_turn`, in order.
+    pub(super) request_ids: Mutex<Vec<Uuid>>,
     /// How the Conn Server refuses the next agent turns, while set.
     pub(super) turn_refusal: Mutex<Option<Refusal>>,
     /// The target of each agent turn sent, in order.
@@ -131,6 +133,8 @@ impl Drop for TaskLock {
 /// An internal Operation and its job, which runs on its own as the Gateway's do.
 struct Run {
     facts: OperationFacts,
+    /// The input the Operation recorded.
+    input: Value,
     job: Option<tokio::task::JoinHandle<HostResult<()>>>,
 }
 
@@ -166,6 +170,16 @@ impl Fake {
             .iter()
             .filter(|run| run.facts.kind == "tasks.check")
             .map(|run| run.facts.id)
+            .collect()
+    }
+
+    /// Each Operation started so far, its ID, kind and the input it recorded, in order.
+    pub(super) fn operation_inputs(&self) -> Vec<(Uuid, String, Value)> {
+        self.operations
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|run| (run.facts.id, run.facts.kind.clone(), run.input.clone()))
             .collect()
     }
 
@@ -440,6 +454,7 @@ impl Host for Fake {
         Box::pin(async move {
             self.awake("conn.instance_unavailable")?;
             self.prompts.lock().unwrap().push(call.prompt.clone());
+            self.request_ids.lock().unwrap().push(call.request_id);
             self.targets.lock().unwrap().push(call.target.clone());
             let turn = self.called("task_turn");
             if let Some(refusal) = self.turn_refusal.lock().unwrap().clone() {
@@ -657,7 +672,13 @@ impl Host for Fake {
         &self,
         clone: RestrictedClone,
     ) -> BoxFuture<'_, HostResult<(i64, OperationFacts)>> {
-        unreachable!("instance_clone")
+        // A start reaches core's clone and fails there cleanly: no copy is made.
+        Box::pin(async {
+            Err(Refusal::conflict(
+                "instance.default_missing",
+                "The Project has no default Instance.",
+            ))
+        })
     }
 
     fn instance_destroy(&self, id: i64) -> BoxFuture<'_, HostResult<Option<OperationFacts>>> {
@@ -825,26 +846,27 @@ impl Host for Fake {
         Box::pin(async move { Ok(self.find(id)) })
     }
 
-    fn start_operation_with_output(
+    fn start_operation_with_input(
         &self,
         kind: &'static str,
+        input: Value,
         lock: HostLock,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<axum::response::Response>> {
         // `task:complete` and `task:cancel` run here; their job runs as an internal Operation's would.
-        let job: BoxFuture<'static, HostResult<()>> =
-            Box::pin(async move { job.await.map(|_| ()) });
         Box::pin(async move {
-            self.start_internal_operation(kind, lock, job).await?;
+            self.start_internal_operation_with_input(kind, input, lock, job)
+                .await?;
             Ok(axum::response::IntoResponse::into_response(
                 axum::http::StatusCode::ACCEPTED,
             ))
         })
     }
 
-    fn start_admitted_operation(
+    fn start_admitted_operation_with_input(
         &self,
         kind: &'static str,
+        input: Value,
         lock: HostLock,
         admit: AdmitOperation,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
@@ -852,7 +874,8 @@ impl Host for Fake {
         Box::pin(async move {
             let id = Uuid::new_v4();
             admit(id).await?;
-            self.start_operation_with_output(kind, lock, job).await
+            self.start_operation_with_input(kind, input, lock, job)
+                .await
         })
     }
 
@@ -870,15 +893,16 @@ impl Host for Fake {
         })
     }
 
-    fn start_internal_operation(
+    fn start_internal_operation_with_input(
         &self,
         kind: &'static str,
+        input: Value,
         lock: HostLock,
-        job: BoxFuture<'static, HostResult<()>>,
+        job: BoxFuture<'static, HostResult<OperationOutput>>,
     ) -> BoxFuture<'_, HostResult<OperationFacts>> {
-        // The Operation holds its lock until its job ends.
+        // The Operation holds its lock until its job ends; a Fake keeps no results.
         let job = Box::pin(async move {
-            let result = job.await;
+            let result = job.await.map(drop);
             drop(lock);
             result
         });
@@ -893,15 +917,17 @@ impl Host for Fake {
             };
             self.operations.lock().unwrap().push(Run {
                 facts: facts.clone(),
+                input: input.clone(),
                 job: Some(laravel::task::spawn(job)),
             });
             Ok(facts)
         })
     }
 
-    fn start_admitted_internal_operation(
+    fn start_admitted_internal_operation_with_input(
         &self,
         kind: &'static str,
+        input: Value,
         lock: HostLock,
         admit: AdmitOperation,
         job: BoxFuture<'static, HostResult<OperationOutput>>,
@@ -920,10 +946,11 @@ impl Host for Fake {
                 facts.status = OperationStatus::Failed;
                 facts.error = Some(refusal.message.clone());
                 facts.error_code = Some(refusal.code.to_owned());
-                self.operations
-                    .lock()
-                    .unwrap()
-                    .push(Run { facts, job: None });
+                self.operations.lock().unwrap().push(Run {
+                    facts,
+                    input,
+                    job: None,
+                });
                 return Err(refusal);
             }
             // The Operation holds its lock until its job ends.
@@ -934,6 +961,7 @@ impl Host for Fake {
             });
             self.operations.lock().unwrap().push(Run {
                 facts: facts.clone(),
+                input: input.clone(),
                 job: Some(laravel::task::spawn(job)),
             });
             Ok(facts)

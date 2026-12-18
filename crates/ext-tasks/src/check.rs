@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use orbit_extension::{Host, HostResult, OperationStatus, Refusal};
+use orbit_extension::{Host, HostResult, OperationOutput, OperationStatus, Refusal};
 use orbit_proto::{instance_check::Checked, rpc};
 use serde_json::Value;
 
@@ -98,8 +98,9 @@ pub(crate) fn start(
             ..
         } = pending;
         let op = host
-            .start_internal_operation(
+            .start_internal_operation_with_input(
                 "tasks.check",
+                crate::operation_input(task),
                 lock,
                 Box::pin(async move {
                     let result = if let Some(output) = unchanged {
@@ -113,9 +114,10 @@ pub(crate) fn start(
                             .await
                     };
                     if matches!(&result, Err(error) if error.code == rpc::CANCELLED) {
-                        return result.map(|_| ());
+                        return result.map(|_| OperationOutput::default());
                     }
-                    workflow::check_finished(&worker, task, handoff_id, commit, result).await
+                    workflow::check_finished(&worker, task, handoff_id, commit, result).await?;
+                    Ok(OperationOutput::default())
                 }),
             )
             .await?;

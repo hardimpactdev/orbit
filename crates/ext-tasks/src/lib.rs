@@ -136,6 +136,8 @@ impl Extension for Tasks {
                 .into();
             if host.extension_enabled(SLUG).await? {
                 workflow::reconcile(&host).await?;
+                // A running task a restart cut off before its first turn was saved waits for `task:start`.
+                lifecycle::flag_stranded(&*host).await?;
                 // A merge recorded before the restart ends its task now, also one whose end the restart cut off.
                 merged::reconcile().await?;
                 // A task that entered `todo` just before a restart, before its start was queued, queues now.
@@ -410,6 +412,12 @@ pub async fn flag_attention(
         Ok(changed)
     })
     .await
+}
+
+/// The input a task's Operation records: the task's ID only, so `operation:show` and a restart that interrupts it name
+/// the task (`operation.interrupted`). It never holds a prompt, credential or other secret.
+pub(crate) fn operation_input(task: i64) -> Value {
+    json!({ "task_id": task })
 }
 
 /// Clears a task's `needs_attention`. Returns whether it needed attention.

@@ -998,6 +998,48 @@ fn interactive_followup_prompt(caller_prompt: &str) -> String {
     )
 }
 
+/// The workflow of a task's first implementer turn, pending with a new request ID. It reads only the Gateway's
+/// records, so it runs in the caller's transaction.
+async fn first_turn(task: i64) -> HostResult<Workflow> {
+    let group = tasks::find(task).await?;
+    let mut settings = tasks_store::orchestration(group.project_id).await?;
+    if group.mode.is_interactive() {
+        settings.implementer_agent = AgentScope::PerTaskGroup;
+        let mut workflow = queue(
+            &group,
+            &group,
+            settings,
+            Role::Implementer,
+            None,
+            INTERACTIVE_START_INSTRUCTION,
+        )
+        .await?;
+        workflow.interactive = Some(InteractiveWorkflow::default());
+        return Ok(workflow);
+    }
+    let subtask = next_subtask(task).await?;
+    let work = subtask.as_ref().unwrap_or(&group);
+    queue(
+        &group,
+        work,
+        settings,
+        Role::Implementer,
+        None,
+        "Implement the requested work.",
+    )
+    .await
+}
+
+/// Saves a newly bound task's first implementer turn, pending, in the caller's transaction: the transaction that binds
+/// the task's Instance. A restart after it commits resends the turn with its saved request ID ([`reconcile`]), so no
+/// running task is left with an Instance and no workflow. A task that already has a workflow keeps it.
+pub(crate) async fn queue_first_turn(task: i64) -> HostResult<()> {
+    if store::workflow(task).await?.is_none() {
+        store::save(task, &first_turn(task).await?).await?;
+    }
+    Ok(())
+}
+
 async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
     // Evidence goes only to a review a blocked review still holds, never dropped on one already released.
     if evidence.is_some()
@@ -1009,35 +1051,7 @@ async fn prepare_start(task: i64, evidence: Option<&str>) -> HostResult<bool> {
     }
     match store::workflow(task).await? {
         None => {
-            let group = tasks::find(task).await?;
-            let mut settings = tasks_store::orchestration(group.project_id).await?;
-            let workflow = if group.mode.is_interactive() {
-                settings.implementer_agent = AgentScope::PerTaskGroup;
-                let mut workflow = queue(
-                    &group,
-                    &group,
-                    settings,
-                    Role::Implementer,
-                    None,
-                    INTERACTIVE_START_INSTRUCTION,
-                )
-                .await?;
-                workflow.interactive = Some(InteractiveWorkflow::default());
-                workflow
-            } else {
-                let subtask = next_subtask(task).await?;
-                let work = subtask.as_ref().unwrap_or(&group);
-                queue(
-                    &group,
-                    work,
-                    settings,
-                    Role::Implementer,
-                    None,
-                    "Implement the requested work.",
-                )
-                .await?
-            };
-            store::save(task, &workflow).await?;
+            store::save(task, &first_turn(task).await?).await?;
             Ok(true)
         }
         Some(mut workflow) => {
@@ -5403,3 +5417,6 @@ mod finish_recovery_tests;
 
 #[cfg(test)]
 mod context_tests;
+
+#[cfg(test)]
+mod durable_start_tests;
