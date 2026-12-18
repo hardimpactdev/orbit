@@ -698,6 +698,7 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 None,
             );
             let health = converge::health(liveness, &items);
+            let reported = state.node_states.reported(&n.name, now);
             Some(json!({
                 "name": n.name,
                 "host": n.host,
@@ -708,6 +709,8 @@ fn decode_snapshot(state: &AppState, kind: &str, snapshot: &str) -> Option<Value
                 "kernel": fresh.and_then(|(report, _)| converge::kernel_observation(&db_node, report)),
                 "time": fresh.and_then(|(report, _)| converge::time_observation(&db_node, report)),
                 "dns": fresh.and_then(|(report, _)| converge::dns_observation(&db_node, report)),
+                "wireguard": converge::wireguard_health(&db_node, liveness, reported.as_ref()),
+                "broker": converge::broker_health(&db_node, liveness, reported.as_ref(), state.broker.agent_url()),
                 "agent": liveness.agent_json(),
                 "wireguard_ip": n.wireguard_ip,
                 "lan_ip": n.lan_ip,
