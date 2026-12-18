@@ -37,6 +37,7 @@ conn-contract = { path = "apps/server/crates/conn-contract" }
 # The typed Gateway operations, a standalone crate beside the server (its own workspace and lock).
 # Without its `gen` feature it builds on serde and serde_json only: no HTTP client, no generator.
 conn-gateway-api = { path = "apps/server/crates/conn-gateway-api" }
+orbit-github-pr = { path = "../contracts/github-pr" }
 
 # Same pins as apps/gpui, so both builds resolve the same versions.
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "json"] }

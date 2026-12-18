@@ -1,6 +1,6 @@
 # capture-ts
 
-Feeds recorded CLI and constructed workflow transcripts in `testdata/cli` through the TypeScript `ClaudeAdapterV2` and
+Feeds recorded CLI and constructed workflow transcripts in `testdata/cli` through the TypeScript Claude adapter and
 writes the events it emits to `testdata/ts/<name>.json` (`{note, offered, events}`, `driver` dropped).
 The Rust replay tests compare against those files.
 
@@ -14,7 +14,10 @@ Variables: `CAPTURE_CLI_DIR` (default `testdata/cli`),
 
 `run.sh` copies `claudeCapture.test.ts` into the upstream checkout's `apps/server/src/orchestration-v2/Adapters/`
 (its relative imports resolve only there), runs it with `vp test run`, and always deletes the copy.
-The test embeds a copy of the wake harness from `ClaudeAdapterV2.test.ts`; refresh it if that harness changes.
+The copy imports `ClaudeAdapter.ts`, or `ClaudeAdapterV2.ts` before upstream #55591 (`node tools/t3.mjs --adapter`),
+and takes renamed exports through `tools/t3-exports.mjs`.
+The test embeds a copy of the wake harness from `ClaudeAdapter.test.ts` (`ClaudeAdapterV2.test.ts` before #55591);
+refresh it if that harness changes.
 
 Expected noise on a rerun: random prompt uuids in `offered`, and random uuid suffixes in runtime request ids.
 `e06` runs with `approval-required`. Prompts are answered from the recorded `control_response`.

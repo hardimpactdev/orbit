@@ -178,17 +178,19 @@ export interface Subtask {
 export interface TaskAgent {
   id: number;
   role: "implementer" | "reviewer" | string;
+  scope?: "per_subtask" | "shared" | "task" | string | null;
+  subtask_id?: number | null;
   subtask_ids?: number[];
   current?: boolean;
   attempt?: number;
   provider?: string | null;
   model?: string | null;
   effort?: string | null;
-  state?: "idle" | "working" | "asking_for_input" | "done" | "failed" | string | null;
+  state?: "idle" | "working" | "asking_for_input" | "awaiting_approval" | "done" | "failed" | string | null;
   needs_input?: boolean;
   created_at?: string;
   observed_at?: string | null;
-  conn?: { environment_id: string; thread_id: string } | null;
+  conn?: { environment_id: string; thread_id: string; link?: string } | null;
 }
 
 export interface TaskDetail extends TaskSummary {

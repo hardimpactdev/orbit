@@ -137,8 +137,9 @@ const CHECK_HINTS = {
   "cargo clippy": "a changed contract type; follow the served methods below in crates/conn-server/src/methods",
   "cargo test": "a changed contract type or a hand-kept table; read the failing test",
   "release build": "a changed contract type",
-  "codex conformance": "what the server sends to codex differs from the T3 server; follow CodexAdapterV2",
-  "claude conformance": "what the claude CLI gets differs from the T3 server; follow ClaudeAdapterV2",
+  "codex conformance": "what the server sends to codex differs from the T3 server; follow CodexAdapter (CodexAdapterV2 before #55591)",
+  "claude conformance": "what the claude CLI gets differs from the T3 server; follow ClaudeAdapter (ClaudeAdapterV2 before #55591)",
+  "antigravity conformance": "what the server sends to agy differs from the T3 server; follow AntigravityAdapter (AntigravityAdapterV2 before #55591)",
   "claude t3-replay": "a T3 Claude transcript changed its result; see tools/t3-replay/expected-failures.txt",
   "check-copies": "a hand-kept table differs from upstream; the check prints the value",
   "decode coverage": "a newly served method has no decoding run; add a call to effect-client.mjs",
@@ -146,6 +147,7 @@ const CHECK_HINTS = {
   "settings-diff": "the T3 server's settings rules moved; follow the printed path in settings.rs",
 };
 const checkRows = [];
+const RETIRED_GROK_CHECKS = ["acp conformance", "grok probe conformance"];
 const checkState = (name) => {
   const row = checkRows.find((r) => r.slice(r.indexOf(" ") + 1) === name);
   return row === undefined ? "not run" : row.slice(0, row.indexOf(" ")).replace("FAIL", "FAILED").replace("ok", "passed").replace("skip", "skipped");
@@ -172,6 +174,14 @@ if (checksFile && NodeFS.existsSync(checksFile)) {
     act(`Red check: ${name}${CHECK_HINTS[name] ? ` (${CHECK_HINTS[name]})` : ""}. Read the log, then docs/upkeep.md "Fix a red bump".`);
   }
   line(`  passed ${by("ok").length}${by("skip").length ? `, skipped: ${by("skip").join(", ")}` : ""}`);
+  // tools/audit.sh skips these at an upstream revision without packages/provider-grok.
+  const retiredGrok = by("skip").filter((name) => RETIRED_GROK_CHECKS.includes(name));
+  if (retiredGrok.length > 0) {
+    line(
+      `  ${retiredGrok.join(", ")}: not run, not passed. T3 retired Grok ACP (#46363), so this revision has no ` +
+        "Grok adapter to compare. Conn keeps its Grok driver: use its native replays and the Grok release proof.",
+    );
+  }
 }
 
 // ---- Contract ----------------------------------------------------------------------------
@@ -632,6 +642,7 @@ if (parts.length === 0) {
     const proofs = {
       "crates/conn-provider-claude": ["claude conformance", "claude t3-replay"],
       "crates/conn-provider-codex": ["codex conformance"],
+      "crates/conn-provider-acp": ["antigravity conformance", ...RETIRED_GROK_CHECKS],
       "crates/conn-provider-support": ["claude conformance", "codex conformance"],
     }[part.name];
     if (proofs && rows.length > 0) {

@@ -27,7 +27,7 @@ function agentAttempt(agent: TaskAgent): number {
 }
 
 function asksForInput(agent: TaskAgent): boolean {
-  return agent.needs_input === true || agent.state === "asking_for_input";
+  return agent.needs_input === true || agent.state === "asking_for_input" || agent.state === "awaiting_approval";
 }
 
 /** The implementer that works on every subtask when Orbit runs a task with one shared agent. */
@@ -196,6 +196,8 @@ export function agentStateText(agent: TaskAgent): string {
       return "Working";
     case "asking_for_input":
       return "Needs input";
+    case "awaiting_approval":
+      return "Needs approval";
     case "idle":
       return "Idle";
     case "done":

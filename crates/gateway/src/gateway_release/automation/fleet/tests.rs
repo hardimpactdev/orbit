@@ -8,7 +8,10 @@ use laravel::Application;
 use orbit_proto::action;
 use serde_json::{Value, json};
 
-use super::super::{Change, change, macos_auto, polar_auto, records, tick, tick_with_signing};
+use super::super::{
+    Change, change, macos_auto, polar_auto, records, tick, tick_with_signing,
+    tick_with_signing_gates,
+};
 use super::*;
 use crate::{
     api::tests::{TestState, call, record_serving, state as gateway_state},
@@ -3062,4 +3065,289 @@ async fn newer_verified_green_commit_auto_heals_fleet_rollout_failed_pause(app: 
     };
     let rec = records::by_operation(op.id).await.unwrap().unwrap();
     assert_eq!(rec.sha, NEXT);
+}
+
+#[laravel::test(app = testing_with_darwin_origin)]
+async fn darwin_app_bundle_gate_blocks_pre_capable_mac_without_pausing_linux_and_allows_capable_macs(
+    app: Application,
+) {
+    use crate::gateway_release::macos_signing::auto::DARWIN_APP_BUNDLE_CAPABLE_COMMIT;
+    use orbit_gateway_core::release_assets::DARWIN_APP_BUNDLE_SOURCE;
+
+    const PRE_A1_COMMIT: &str = "7777777777777777777777777777777777777777";
+    const POST_A1_DESCENDANT: &str = "9999999999999999999999999999999999999999";
+
+    record_serving().await;
+    let mut gateway = (*gateway_state(&app).await).clone();
+    // Allow app-bundle source in test pin verification hook too.
+    gateway.hooks.verify_darwin_agent_pin = Some(|_, version, release| {
+        let version = version.to_owned();
+        let release = release.clone();
+        Box::pin(async move {
+            let origin = orbit_gateway_core::release_assets::AssetOrigin::configured()
+                .expect("configured test origin");
+            let expected = origin.pin_with_source(
+                &version,
+                Platform::DarwinArm64,
+                DIGEST.into(),
+                DARWIN_APP_BUNDLE_SOURCE,
+            );
+            if release != expected {
+                return Err(crate::api::ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "tool.release_invalid",
+                    "macOS agent pin does not match verified retained signed archive",
+                ));
+            }
+            Ok(orbit_gateway_core::release_assets::VerifiedDarwinPin {
+                commit: version,
+                release: expected,
+                archive_bytes: 256,
+                binary_sha256: DARWIN_BINARY_DIGEST.into(),
+                binary_bytes: 128,
+            })
+        })
+    });
+    gateway.hooks.verify_darwin_app_bundle_capable = Some(|_, _, running| {
+        let ok = running == DARWIN_APP_BUNDLE_CAPABLE_COMMIT || running == POST_A1_DESCENDANT;
+        Box::pin(async move {
+            if ok {
+                Ok(())
+            } else {
+                Err(crate::api::ApiError::conflict(
+                    "tool.darwin_app_bundle_unsupported",
+                    "pre-A1 macOS agent refused",
+                ))
+            }
+        })
+    });
+
+    change(Change::Enable).await.unwrap();
+    register_baseline_mac(&gateway, CANARY_MAC_HOST).await;
+
+    // Mark canary nick as already fixed-path migrated so only the app-bundle gate is under test.
+    let now = Utc::now();
+    let mut mig_op = operations::record(
+        CANARY_MAC_HOST,
+        operations::tools::UPDATE,
+        json!({"manager": tools::AGENT_MANAGER, "package": tools::AGENT_PACKAGE, "desired_version": PRE_A1_COMMIT}),
+    )
+    .await
+    .unwrap();
+    mig_op.status = db::Status::Succeeded;
+    mig_op.finished_at = Some(now);
+    db::finish_operation(&mig_op).await.unwrap();
+    record_migrated_audit_if_new(
+        CANARY_MAC_HOST,
+        PRE_A1_COMMIT,
+        mig_op.id,
+        json!({"outcome": "migrated", "node": CANARY_MAC_HOST, "source_commit": PRE_A1_COMMIT}),
+    )
+    .await
+    .unwrap();
+
+    let app_bundle_pin = || {
+        ResolvedPin::darwin(
+            test_origin().pin_with_source(
+                AGENT,
+                Platform::DarwinArm64,
+                DIGEST.into(),
+                DARWIN_APP_BUNDLE_SOURCE,
+            ),
+            DARWIN_BINARY_DIGEST.into(),
+        )
+    };
+    assert!(app_bundle_pin().is_app_bundle());
+
+    let set_nick_running = |running_sha: &str| {
+        let mut hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+        hb.runtime_version = Some(running_sha.to_owned());
+        gateway.presence.test_put(hb, Utc::now());
+    };
+
+    // 1. Pre-A1 Mac (`PRE_A1_COMMIT` -> Ineligible): blocked cleanly, 0 tool.update dispatched, not paused!
+    set_nick_running(PRE_A1_COMMIT);
+    let w = tick_with_signing_gates(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(Some(AGENT.into())),
+        async |_, _| Ok(app_bundle_pin()),
+        async |_| Ok(MigrationEligibility::Eligible),
+        async |running| {
+            assert_eq!(running, PRE_A1_COMMIT);
+            Ok(MigrationEligibility::Ineligible)
+        },
+        async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 0);
+    assert!(!paused().await);
+
+    // 2. Transient ancestry error (`RetryableError`): schedules retry without dispatching or pausing!
+    let w = tick_with_signing_gates(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(Some(AGENT.into())),
+        async |_, _| Ok(app_bundle_pin()),
+        async |_| Ok(MigrationEligibility::Eligible),
+        async |_| Ok(MigrationEligibility::RetryableError),
+        async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        w,
+        Work::WaitForMacosRollout {
+            deadline: Some(_),
+            ..
+        }
+    ));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 0);
+    assert!(!paused().await);
+
+    // 3. Exact `DARWIN_APP_BUNDLE_CAPABLE_COMMIT` (`858c6883...`): allowed via fast path (zero ancestry calls) and dispatches .zip tool.update!
+    set_nick_running(DARWIN_APP_BUNDLE_CAPABLE_COMMIT);
+    let w = tick_with_signing_gates(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(Some(AGENT.into())),
+        async |_, _| Ok(app_bundle_pin()),
+        async |_| Ok(MigrationEligibility::Eligible),
+        async |_| {
+            panic!(
+                "exact DARWIN_APP_BUNDLE_CAPABLE_COMMIT must succeed without external ancestry call"
+            )
+        },
+        async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(CANARY_MAC_HOST, AGENT).await, 1);
+    let op = latest_tool_update(CANARY_MAC_HOST, AGENT).await;
+    let nick_tool_after_dispatch =
+        tools::find(CANARY_MAC_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        nick_tool_after_dispatch
+            .release
+            .as_ref()
+            .map(|rel| rel.source.as_str()),
+        Some(DARWIN_APP_BUNDLE_SOURCE)
+    );
+
+    // Wait for nick's update to settle, then verify a proven descendant (`POST_A1_DESCENDANT`) on
+    // `mini` is also allowed when ancestry hook returns Eligible!
+    let _ = operations::wait_settled(&gateway, op.id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    let mut releases = gateway.locks.releases(None);
+    while gateway
+        .locks
+        .held(&Key::new(ResourceKind::Node, CANARY_MAC_HOST))
+    {
+        if !releases.next().await {
+            break;
+        }
+    }
+
+    // Mark nick healthy on AGENT and register mini on POST_A1_DESCENDANT.
+    let nick_tool = tools::find(CANARY_MAC_HOST, tools::AGENT_MANAGER, tools::AGENT_PACKAGE)
+        .await
+        .unwrap()
+        .unwrap();
+    tools::set_intent(
+        nick_tool.id,
+        Some(AGENT),
+        None,
+        Some(&app_bundle_pin().release),
+        "installed",
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tools::set_installed(
+        nick_tool.id,
+        Some(AGENT),
+        Some(DARWIN_BINARY_DIGEST),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    let mut nick_hb = gateway.presence.online_heartbeat(CANARY_MAC_HOST).unwrap();
+    nick_hb.runtime_version = Some(AGENT.into());
+    nick_hb.sha256 = Some(DARWIN_BINARY_DIGEST.into());
+    gateway.presence.test_put(nick_hb, Utc::now());
+
+    register_baseline_mac(&gateway, SIGNING_HOST).await;
+    let mut mini_mig_op = operations::record(
+        SIGNING_HOST,
+        operations::tools::UPDATE,
+        json!({"manager": tools::AGENT_MANAGER, "package": tools::AGENT_PACKAGE, "desired_version": POST_A1_DESCENDANT}),
+    )
+    .await
+    .unwrap();
+    mini_mig_op.status = db::Status::Succeeded;
+    mini_mig_op.finished_at = Some(Utc::now());
+    db::finish_operation(&mini_mig_op).await.unwrap();
+    record_migrated_audit_if_new(
+        SIGNING_HOST,
+        POST_A1_DESCENDANT,
+        mini_mig_op.id,
+        json!({"outcome": "migrated", "node": SIGNING_HOST, "source_commit": POST_A1_DESCENDANT}),
+    )
+    .await
+    .unwrap();
+    let mut mini_hb = gateway.presence.online_heartbeat(SIGNING_HOST).unwrap();
+    mini_hb.runtime_version = Some(POST_A1_DESCENDANT.into());
+    gateway.presence.test_put(mini_hb, Utc::now());
+
+    let w = tick_with_signing_gates(
+        &gateway,
+        || Some(GATEWAY.to_owned()),
+        async |_, _| {
+            Ok(Inspection {
+                head: AGENT.into(),
+                green: None,
+            })
+        },
+        async |_| Ok(Some(AGENT.into())),
+        async |_, _| Ok(app_bundle_pin()),
+        async |_| Ok(MigrationEligibility::Eligible),
+        async |running| {
+            assert_eq!(running, POST_A1_DESCENDANT);
+            Ok(MigrationEligibility::Eligible)
+        },
+        async |_, _| Ok(macos_auto::ReconcileOutcome::Idle),
+        async |_, _| Ok(polar_auto::PolarReconcileOutcome::Idle),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(w, Work::WaitForMacosRollout { .. }));
+    assert_eq!(count_tool_updates(SIGNING_HOST, AGENT).await, 1);
 }

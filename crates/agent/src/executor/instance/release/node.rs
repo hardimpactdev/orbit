@@ -121,7 +121,7 @@ fn atomic(path: &Path, content: &[u8], mode: u32) -> Result<(), ActionError> {
     )
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ActionError> {
+pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ActionError> {
     match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map(Some).map_err(|e| {
             ActionError::coded(
@@ -134,7 +134,7 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, ActionError>
     }
 }
 
-fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ActionError> {
+pub(super) fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), ActionError> {
     let mut text = serde_json::to_string(value).map_err(|e| e.to_string())?;
     text.push('\n');
     atomic(path, text.as_bytes(), 0o600)
@@ -738,6 +738,11 @@ impl<'a> Node<'a> {
     /// The Instance's release lock (`.release/lock`), held for the whole action.
     pub fn lock(&self) -> Result<Lock, ActionError> {
         lock(&self.paths.private.join("lock"))
+    }
+
+    /// The node's files of the Instance.
+    pub(super) fn paths(&self) -> &Paths {
+        &self.paths
     }
 
     pub(super) fn s(&self) -> &Settings {

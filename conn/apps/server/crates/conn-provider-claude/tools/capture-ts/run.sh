@@ -4,8 +4,11 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 crate="$(cd "$here/../.." && pwd)"
-repo="$(node "$here/../../../../tools/t3.mjs")"
+tools="$(cd "$here/../../../../tools" && pwd)"
+repo="$(node "$tools/t3.mjs")"
 adapters="$repo/apps/server/src/orchestration-v2/Adapters"
+# ClaudeAdapter.ts, or ClaudeAdapterV2.ts before upstream #55591; exit 2 when neither or both.
+adapter_module="$(node "$tools/t3.mjs" --adapter ClaudeAdapter.ts)" || exit 2
 # The copy's name carries this run's PID, so runs side by side on one checkout do not collide.
 name="claudeCapture.$$.tmp.test.ts"
 copy="$adapters/$name"
@@ -33,7 +36,8 @@ if [ -n "${CONN_CANARY_ROOT:-}" ]; then
 fi
 sealed() { env -i PATH="$PATH" HOME="$sealed_home" SHELL=/bin/sh TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-C}" ${canary_env[@]+"${canary_env[@]}"} "$@"; }
 trap 'rm -f "$copy"; rm -rf "$sealed_home"' EXIT
-cp "$here/claudeCapture.test.ts" "$copy"
+sed -e "s|__T3_CLAUDE_ADAPTER__|./${adapter_module##*/}|" -e "s|__T3_EXPORTS__|$tools/t3-exports.mjs|" \
+  "$here/claudeCapture.test.ts" >"$copy"
 cd "$repo/apps/server"
 sealed CAPTURE_CLI_DIR="$CAPTURE_CLI_DIR" CAPTURE_OUT_DIR="$CAPTURE_OUT_DIR" ${CAPTURE_LOG_DIR:+CAPTURE_LOG_DIR="$CAPTURE_LOG_DIR"} \
   node "$repo/node_modules/vite-plus/bin/vp" test run "src/orchestration-v2/Adapters/$name"

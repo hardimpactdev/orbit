@@ -990,6 +990,7 @@ fn openapi_and_middleware_cover_every_operation_starting_endpoint() {
     let excluded = [
         ("POST", "/mcp"),
         ("POST", "/api/v1/github/webhook"),
+        ("POST", "/api/v1/pull-requests/refresh"),
         ("GET", "/api/v1/conn/environments/{}/session"),
         ("POST", "/api/v1/operations/{}/cancel"),
     ];

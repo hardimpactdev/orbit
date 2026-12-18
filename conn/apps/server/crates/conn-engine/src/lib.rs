@@ -24,6 +24,7 @@ mod background_wait;
 mod calls;
 mod checkpoint;
 pub mod citations;
+mod claude_admission;
 mod clock;
 pub mod cold_pack;
 mod commands;
@@ -228,6 +229,14 @@ pub trait EngineHost: Send + Sync {
     /// dispatch, as T3's `assertDispatchTargetEnabled` does. The default allows all.
     fn provider_instance_enabled(&self, _project_id: Option<&str>, _instance_id: &str) -> bool {
         true
+    }
+
+    /// The provider listing (`ServerConfig.providers` entries, as `orchestrator_capabilities`
+    /// reads them) that the engine's selection admission checks a new command against. `None`,
+    /// the default, has the engine read its own provider instances'
+    /// (`Provider::server_provider_entry`), the same set the server lists.
+    fn provider_listing(&self) -> Option<Vec<Value>> {
+        None
     }
 
     /// Whether a queued run may start on `instance_id`, by T3's queue rule

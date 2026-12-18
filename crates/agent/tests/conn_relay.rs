@@ -5,9 +5,9 @@ use axum::{
     response::{IntoResponse as _, Response},
     routing::post,
 };
-use orbit_agent::conn_relay::{Access, Instances, Relay, Session};
+use orbit_agent::conn_relay::{Access, Instances, OpenRequests, Relay, Session};
 use orbit_proto::{
-    conn::ReceiptFile,
+    conn::{Event, Observation, ReceiptFile},
     rpc::{TaskTurn, TaskTurnModel, TaskTurnTarget},
 };
 use serde_json::{Value, json};
@@ -133,6 +133,9 @@ struct Station {
     saved: std::sync::Mutex<Value>,
     /// An older Conn Server: it stores a neutral `effort` as an unknown key and ignores it.
     old: std::sync::atomic::AtomicBool,
+    /// The client request IDs of launches Conn accepted: a retried launch with one replays it and answers with the
+    /// thread's selection as it is now, whatever selection the retry asks for.
+    launched: std::sync::Mutex<Vec<String>>,
 }
 
 impl Station {
@@ -146,6 +149,7 @@ impl Station {
             configure: Default::default(),
             saved: Default::default(),
             old: Default::default(),
+            launched: Default::default(),
         })
     }
 
@@ -227,13 +231,24 @@ async fn station(
             }
         },
         "conn_thread_launch" => {
-            let saved = station.save(&arguments["modelSelection"]);
-            match next(&station.launch) {
-                Reply::Result(mut result) if result["isError"] == false => {
-                    result["structuredContent"]["modelSelection"] = saved;
-                    Reply::Result(result)
+            let id = arguments["clientRequestId"].as_str().unwrap().to_owned();
+            if station.launched.lock().unwrap().contains(&id) {
+                let Reply::Result(mut result) = launched() else {
+                    unreachable!()
+                };
+                result["structuredContent"]["modelSelection"] =
+                    station.saved.lock().unwrap().clone();
+                Reply::Result(result)
+            } else {
+                match next(&station.launch) {
+                    Reply::Result(mut result) if result["isError"] == false => {
+                        let saved = station.save(&arguments["modelSelection"]);
+                        station.launched.lock().unwrap().push(id);
+                        result["structuredContent"]["modelSelection"] = saved;
+                        Reply::Result(result)
+                    }
+                    other => other,
                 }
-                other => other,
             }
         }
         "conn_thread_send" => {
@@ -693,6 +708,113 @@ async fn task_refusal_retries_are_idempotent_after_a_lost_acknowledgement() {
     );
 }
 
+/// 2E-20: an idle launch on X whose first send is refused, corrected to Y and back to X with the same request. Each
+/// retry replays the launch, which answers with the thread's selection as it is now; the relay configures the
+/// corrected selection on that thread before it sends the prompt, and the prompt is delivered once.
+#[tokio::test]
+async fn task_refusal_a_corrected_retry_configures_the_replayed_idle_launch_before_the_send() {
+    let request = uuid::Uuid::new_v4();
+    let x = model("claudeAgent", "claude-opus-5-5", Some("medium"));
+    let y = model("claudeAgent", "claude-sonnet-5-5", Some("low"));
+    let on = |model: &TaskTurnModel| {
+        turn_to(
+            request,
+            TaskTurnTarget::New {
+                title: "Task".into(),
+                model: model.clone(),
+            },
+        )
+    };
+    let station = Station::new(
+        false,
+        vec![launched()],
+        vec![
+            refused("model_refused", MODEL_TEXT),
+            refused("model_refused", MODEL_TEXT),
+            Reply::Result(sent()),
+        ],
+    );
+    let results = turns(&station, vec![on(&x), on(&y), on(&x)]).await;
+    for refused in &results[..2] {
+        assert_eq!(
+            refused.as_ref().unwrap_err(),
+            &format!("tasks.model_refused: {MODEL_TEXT}")
+        );
+    }
+    let accepted = results[2].as_ref().unwrap();
+    assert_eq!(
+        (accepted.thread_id.as_str(), accepted.run_id.as_str()),
+        ("task-thread", "run:task-thread:1")
+    );
+    assert_eq!(
+        station.names(),
+        [
+            "conn_project_list",
+            "conn_thread_launch",
+            "conn_thread_send",
+            // Y: the replayed launch is still on X.
+            "conn_project_list",
+            "conn_thread_launch",
+            "conn_thread_configure",
+            "conn_thread_configure",
+            "conn_thread_send",
+            // Back to X: the thread now holds Y, so X is configured again.
+            "conn_project_list",
+            "conn_thread_launch",
+            "conn_thread_configure",
+            "conn_thread_configure",
+            "conn_thread_send",
+        ]
+    );
+    let calls = station.calls.lock().unwrap().clone();
+    let configured: Vec<Value> = calls
+        .iter()
+        .filter(|(name, arguments)| {
+            name == "conn_thread_configure" && arguments.get("modelSelection").is_some()
+        })
+        .map(|(_, arguments)| arguments.clone())
+        .collect();
+    assert_eq!(
+        configured,
+        [
+            json!({"threadId": "task-thread", "modelSelection": {
+                "instanceId": "claudeAgent", "model": "claude-sonnet-5-5", "effort": "low", "exact": true
+            }}),
+            json!({"threadId": "task-thread", "modelSelection": {
+                "instanceId": "claudeAgent", "model": "claude-opus-5-5", "effort": "medium", "exact": true
+            }}),
+        ]
+    );
+    assert_eq!(
+        *station.saved.lock().unwrap(),
+        json!({"instanceId": "claudeAgent", "model": "claude-opus-5-5",
+               "options": [{"id": "driverEffort", "value": "medium"}]})
+    );
+    for (name, arguments) in calls
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "conn_thread_launch" | "conn_thread_send"))
+    {
+        assert_eq!(arguments["clientRequestId"], request.to_string(), "{name}");
+    }
+    assert_eq!(*station.delivered.lock().unwrap(), [request.to_string()]);
+
+    // An unchanged retry of the refused launch needs no configure.
+    let station = Station::new(
+        true,
+        vec![launched()],
+        vec![refused("model_refused", MODEL_TEXT), Reply::Result(sent())],
+    );
+    let results = turns(&station, vec![on(&x), on(&x)]).await;
+    assert!(results[0].is_err());
+    results[1].as_ref().unwrap();
+    assert!(
+        !station
+            .names()
+            .iter()
+            .any(|name| name == "conn_thread_configure")
+    );
+}
+
 #[tokio::test]
 async fn task_refusal_an_accepted_first_turn_is_dispatched() {
     for sse in [false, true] {
@@ -923,4 +1045,110 @@ async fn model_selection_a_refused_configure_relays_the_station_refusal_and_send
         format!("tasks.effort_refused: {EFFORT_TEXT}")
     );
     assert_eq!(station.names(), ["conn_thread_configure"]);
+}
+
+fn observed(thread: &str, event: Event) -> Observation {
+    let event_id = match &event {
+        Event::Input { request_id, .. } | Event::Approval { request_id, .. } => {
+            format!("{thread}:waiting_for_input:{request_id}")
+        }
+        Event::Cleared { request_id } => format!("{thread}:input_resolved:{request_id}"),
+        other => panic!("not a request event: {other:?}"),
+    };
+    Observation {
+        instance_id: 7,
+        event_id,
+        thread_id: thread.into(),
+        project_id: "p".into(),
+        delegated: false,
+        occurred_at: chrono::Utc::now(),
+        initial: false,
+        event,
+    }
+}
+
+fn question(thread: &str, id: &str) -> Observation {
+    observed(
+        thread,
+        Event::Input {
+            run_id: Some(format!("run:{thread}:1")),
+            request_id: id.into(),
+        },
+    )
+}
+
+fn approval(thread: &str, id: &str) -> Observation {
+    observed(
+        thread,
+        Event::Approval {
+            run_id: Some(format!("run:{thread}:1")),
+            request_id: id.into(),
+        },
+    )
+}
+
+fn ids(observations: &[Observation]) -> Vec<&str> {
+    observations.iter().map(|o| o.event_id.as_str()).collect()
+}
+
+/// A question and a higher-priority approval wait on one thread at once. The question is
+/// answered while the relay is disconnected: the reconnect snapshot reports only the
+/// approval, so the question resolves once and the approval stays open.
+#[test]
+fn a_hidden_question_answered_while_disconnected_resolves_once() {
+    let mut open = OpenRequests::default();
+    open.observe(question("t1", "q1"));
+    open.observe(approval("t1", "a1"));
+    assert_eq!(open.waiting("t1"), ["q1", "a1"]);
+
+    let snapshot = [approval("t1", "a1")];
+    let cleared = open.cleared(&snapshot, chrono::Utc::now());
+    assert_eq!(ids(&cleared), ["t1:input_resolved:q1"]);
+    assert_eq!(
+        cleared[0].event,
+        Event::Cleared {
+            request_id: "q1".into()
+        }
+    );
+    for observation in cleared {
+        open.observe(observation);
+    }
+    assert_eq!(open.waiting("t1"), ["a1"]);
+
+    // A second reconnect with the same snapshot resolves nothing again.
+    assert!(open.cleared(&snapshot, chrono::Utc::now()).is_empty());
+    assert_eq!(open.waiting("t1"), ["a1"]);
+}
+
+/// Each open request on a thread resolves on its own, a replayed wait is not counted twice,
+/// and other threads keep their waits.
+#[test]
+fn each_open_request_per_thread_resolves_on_its_own() {
+    let mut open = OpenRequests::default();
+    open.observe(question("t1", "q1"));
+    open.observe(approval("t1", "a1"));
+    open.observe(approval("t1", "a1"));
+    open.observe(question("t2", "q2"));
+    assert_eq!(open.waiting("t1"), ["q1", "a1"]);
+
+    open.observe(observed(
+        "t1",
+        Event::Cleared {
+            request_id: "a1".into(),
+        },
+    ));
+    assert_eq!(open.waiting("t1"), ["q1"]);
+    assert_eq!(open.waiting("t2"), ["q2"]);
+
+    // Both threads were answered while disconnected: each request resolves once.
+    let cleared = open.cleared(&[], chrono::Utc::now());
+    assert_eq!(
+        ids(&cleared),
+        ["t1:input_resolved:q1", "t2:input_resolved:q2"]
+    );
+    for observation in cleared {
+        open.observe(observation);
+    }
+    assert!(open.waiting("t1").is_empty());
+    assert!(open.cleared(&[], chrono::Utc::now()).is_empty());
 }

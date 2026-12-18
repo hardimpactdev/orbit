@@ -2,10 +2,17 @@ import type {
   ConnPanelBridgeConfig,
   ConnPanelContext,
   ConnPanelTheme,
+  HubPullRequestListResponse,
+  HubPullRequestLookupResponse,
+  HubPullRequestRefreshResponse,
+  HubPullRequestViewResponse,
   PullRequestDiffResult,
+  PullRequestListEntry,
   PullRequestRef,
   WebMcpTool,
 } from "@/types";
+
+export const ORBIT_GATEWAY_URL = "https://gateway.orbit";
 
 export interface SseEvent {
   event: string;
@@ -186,6 +193,194 @@ export async function connPullRequestDiffPage(
     throw parseRpcFailure(text, parsed, `PR diff request failed (${res.status})`);
   }
   return parsed.result;
+}
+
+export async function orbitGatewayRequest<T = unknown>(
+  bridge: ConnPanelBridgeConfig,
+  method: "GET" | "POST" | "PUT" | "DELETE",
+  path: string,
+  body?: unknown,
+): Promise<T> {
+  const baseUrl = bridge.url.replace(/\/+$/, "");
+  const headers = [{ name: "Accept", value: "application/json" }];
+  let encodedBody: string | null = null;
+  if (body !== undefined) {
+    headers.push({ name: "Content-Type", value: "application/json" });
+    encodedBody = JSON.stringify(body);
+  }
+  const res = await fetch(`${baseUrl}/api/send`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${bridge.token}`,
+    },
+    body: JSON.stringify({
+      method,
+      url: `${ORBIT_GATEWAY_URL}${path}`,
+      headers,
+      body: encodedBody,
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`Orbit bridge error (${res.status})`);
+  }
+  const reply = (await res.json()) as {
+    error?: string | null;
+    status: number;
+    body: string;
+  };
+  if (reply.error) {
+    throw new Error(reply.error);
+  }
+  let parsed: { data?: T; message?: unknown; error?: unknown } | null = null;
+  try {
+    parsed = JSON.parse(reply.body) as { data?: T; message?: unknown; error?: unknown };
+  } catch {
+    parsed = null;
+  }
+  if (reply.status < 200 || reply.status >= 300) {
+    const errObj =
+      parsed?.error && typeof parsed.error === "object"
+        ? (parsed.error as { message?: unknown; code?: unknown })
+        : null;
+    const message =
+      (typeof errObj?.message === "string" && errObj.message.trim()) ||
+      (typeof parsed?.message === "string" && parsed.message.trim()) ||
+      (typeof parsed?.error === "string" && parsed.error.trim()) ||
+      `Orbit Gateway returned ${reply.status}`;
+    throw new Error(message);
+  }
+  if (!parsed || parsed.data === undefined) {
+    throw new Error(`Unexpected Orbit Gateway response for ${path}`);
+  }
+  return parsed.data;
+}
+
+export function normalizeHubEntry(
+  raw: HubPullRequestListResponse["entries"][number],
+): PullRequestListEntry {
+  return {
+    ...raw,
+    provider: raw.provider ?? "github",
+    mergeability: raw.mergeability ?? "unknown",
+  };
+}
+
+export async function hubListPullRequests(
+  bridge: ConnPanelBridgeConfig,
+  params: {
+    state?: string;
+    project?: string;
+    q?: string;
+    limit?: number;
+    cursor?: string | null;
+  } = {},
+): Promise<Omit<HubPullRequestListResponse, "entries"> & { entries: PullRequestListEntry[] }> {
+  const qs = new URLSearchParams();
+  if (params.state) qs.set("state", params.state);
+  if (params.project) qs.set("project", params.project);
+  if (params.q) qs.set("q", params.q);
+  if (params.limit) qs.set("limit", String(params.limit));
+  if (params.cursor) qs.set("cursor", params.cursor);
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  const data = await orbitGatewayRequest<HubPullRequestListResponse>(
+    bridge,
+    "GET",
+    `/api/v1/pull-requests${suffix}`,
+  );
+  return {
+    ...data,
+    entries: (data.entries ?? []).map(normalizeHubEntry),
+  };
+}
+
+export async function hubLookupPullRequest(
+  bridge: ConnPanelBridgeConfig,
+  repository: string,
+  number: number,
+  host?: string | null,
+): Promise<PullRequestListEntry> {
+  const qs = new URLSearchParams({
+    repository,
+    number: String(number),
+  });
+  if (host && host.trim()) {
+    qs.set("host", host.trim());
+  }
+  const data = await orbitGatewayRequest<HubPullRequestLookupResponse>(
+    bridge,
+    "GET",
+    `/api/v1/pull-requests/lookup?${qs.toString()}`,
+  );
+  return normalizeHubEntry(data.entry);
+}
+
+export async function resolveHubProjectSlug(
+  bridge: ConnPanelBridgeConfig,
+  reference: PullRequestRef,
+): Promise<string> {
+  const slug = reference.projectSlug?.trim();
+  if (slug) return slug;
+  const entry = await hubLookupPullRequest(
+    bridge,
+    reference.repository,
+    reference.number,
+    reference.host,
+  );
+  return entry.projectSlug?.trim() || entry.projectId;
+}
+
+export async function hubShowPullRequestView<T = unknown>(
+  bridge: ConnPanelBridgeConfig,
+  projectSlug: string,
+  number: number,
+  view: "detail" | "activity" | "diff" | "file_contents",
+  query?: {
+    commit?: string | null;
+    cursor?: string | null;
+    old_path?: string | null;
+    new_path?: string | null;
+    change_type?: string | null;
+  },
+): Promise<HubPullRequestViewResponse<T>> {
+  const qs = new URLSearchParams({ view });
+  if (query?.commit) qs.set("commit", query.commit);
+  if (query?.cursor) qs.set("cursor", query.cursor);
+  if (query?.old_path) qs.set("old_path", query.old_path);
+  if (query?.new_path) qs.set("new_path", query.new_path);
+  if (query?.change_type) qs.set("change_type", query.change_type);
+  return orbitGatewayRequest<HubPullRequestViewResponse<T>>(
+    bridge,
+    "GET",
+    `/api/v1/pull-requests/${encodeURIComponent(projectSlug)}/${number}?${qs.toString()}`,
+  );
+}
+
+export async function hubRefreshPullRequests(
+  bridge: ConnPanelBridgeConfig,
+  project?: string | null,
+): Promise<HubPullRequestRefreshResponse> {
+  return orbitGatewayRequest<HubPullRequestRefreshResponse>(
+    bridge,
+    "POST",
+    "/api/v1/pull-requests/refresh",
+    project ? { project } : {},
+  );
+}
+
+export async function hubPullRequestWrite<T = unknown>(
+  bridge: ConnPanelBridgeConfig,
+  projectSlug: string,
+  number: number,
+  endpoint: "actions" | "comment" | "review" | "reply" | "resolution" | "reaction" | "edit",
+  payload: Record<string, unknown>,
+): Promise<T> {
+  return orbitGatewayRequest<T>(
+    bridge,
+    "POST",
+    `/api/v1/pull-requests/${encodeURIComponent(projectSlug)}/${number}/${endpoint}`,
+    payload,
+  );
 }
 
 export async function dispatchHostAction(

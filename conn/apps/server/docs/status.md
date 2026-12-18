@@ -176,7 +176,7 @@ call). Not yet proven on a lab fleet.
 **Native CI (2026-11-28):** CI runs no TypeScript for the Conn Server. `tools/check.sh` keeps
 the checks that need nothing outside `apps/server` (`--group rust`, `--group flows`). The
 provider comparisons against the T3 server moved to the audit kit, `tools/audit.sh`, which the
-`audit-t3-providers` skill runs. The generated contract, `/mcp` catalog, upstream tables,
+`audit-ai-cli-providers` skill (formerly `audit-t3-providers`) runs as an optional reference check. The generated contract, `/mcp` catalog, upstream tables,
 instruction texts and case files are hand-owned now; their generators and the checks against
 Conn's forked TypeScript client and Conn-only areas are gone (README.md, "Frozen files"). The
 server writes its bundled model manifest to `model-manifest.json` at start and fetches none.
@@ -428,6 +428,125 @@ idle, 5 probes 60 s apart, about Linux's 15 min write give-up). T3 sets no keepa
 because a silent dead socket would otherwise hold its session forever. Proof: session tests
 `a_suspended_client_stays_connected` (failed with 1001 before), `disconnect_stops_every_stream`,
 `a_dead_peer_is_cleaned_up_on_a_failed_write`, `accepted_sockets_get_keepalive`.
+
+## Remote launch in an existing folder (Phase 2G-5, 2026-12-17)
+
+A launch bound to a folder goes to a linked environment only when that environment says it can
+bind one. Before `/mcp` forwards a `conn_thread_launch` (or `delegate_task_launch`) that carries
+`existing_folder` or a `folderPath`, it asks the peer for `orchestrator_capabilities` and needs
+`features.existingFolderLaunch: true`. This holds for a top-level launch, one with
+`delegatedFrom`, and one that names no provider. A missing field, any other value, or a failed
+question refuses the launch with `capability_denied`. Nothing else is sent, so the peer makes no
+thread or run. Each attempt asks again, so a retry after the peer was downgraded is refused
+before it is sent. A launch without a folder is forwarded as before, without the question.
+
+This build advertises `existingFolderLaunch: true` from `orchestrator_capabilities`. The field is
+not in the catalog's `required` list. The engine switch `folder_launch` stays off, so this server
+still refuses a folder launch until 2G-8. That is also the answer when support changes between
+the question and the launch: the peer refuses. The path is never resolved or checked on the
+sending side. The destination resolves and checks it on its own host, even when a folder here
+has the same path.
+
+A remote `delegate_task` from a parent bound to its own folder needs `target.projectId`. Without
+it the task is refused with `target_required` before any call to the peer. It never falls back
+to a project matched or defaulted there.
+
+Proof (synthetic, in process, no model): conn-mcp `tests::folder_launch` (5 new). Two servers
+are linked through a bridge peer. One path string names a different temp folder on each side,
+each with its own marker. A supported peer binds its own folder, runs the provider there and
+writes the file there, for all three launch kinds. A missing field, `false`, an unknown
+environment and a downgrade between retries send only the question and make nothing. A path
+missing or locked there, another project's folder there, a conflicting `worktreePath` and the
+switch off there are refused by the peer and make nothing. Base 70958dae: 4 of the 5 new tests
+fail in behavior (the launch is forwarded and the peer makes the thread). The destination
+refusal test passes on base. On base the bound-parent `delegate_task` was also refused, but only
+because the test project has no repository identity, with a different message. Installed
+multi-machine checks stay in 2Z and 2G-8.
+
+## One provider admission check in the engine (Phase 2E-4, 2026-12-17)
+
+Station checks a command's model selection once, in `conn-engine`'s dispatch, before the
+command writes anything. `commands::admit_selection` runs in the command's own transaction,
+after the receipt check and the instance check (`provider_instance_enabled`) and before the
+handler. It covers thread create (and its first message's selection), `provider.switch`,
+`thread.model-selection.set` with or without a session, a message that carries a selection,
+and an idle thread's first run (a message without a selection on a thread with no run checks
+the thread's saved selection). A worktree launch runs the same check
+(`commands::check_selection`) before it makes the worktree.
+
+Codex's rule lives in the engine now. An explicit `reasoningEffort` must be one that the
+selected model lists in the current provider listing. The listing is `ServerConfig.providers`,
+the same one `orchestrator_capabilities` reads. MCP's object-form options are normalized
+first (`40c09888`). An omitted or blank effort keeps the model's default. An instance, model
+or effort select that the listing does not show is left to the instance check and the
+provider, as before. A refusal is one line of at most 512 bytes. It names the instance, the
+model, the refused value and the allowed choices, and never the prompt. It is not recorded,
+so the same command ID can be retried after a fix. It leaves no thread row, worktree,
+session, message or run, and nothing reaches the provider. An accepted command replays its
+receipt even after the listing changes. A new command is checked against the current listing.
+
+`EngineHost::provider_listing` is new and returns `None` by default. With `None`, the engine
+reads its own provider instances (`Provider::server_provider_entry`). That is the server's
+shared `ProviderSet`, so `conn-server`'s host needs no change, and the `conn-mcp` and
+`conn-server` fixtures compile unchanged. Their fake providers list nothing, so the check
+does nothing there. MCP's own checks in `tools/threads.rs` and `tools/manage.rs` still run
+first. They go in 2E-23. Claude moves here in 2E-21, ACP providers in 2E-22. The
+`folder_launch` switch stays off.
+
+Proof (synthetic, no model): `engine_tests::codex_selection` (11 tests). They cover the six
+paths, explicit, omitted and object-form efforts, a custom instance ID, a capability change
+after the selection, replay of accepted receipts after the change, no provider work and no
+leftover records on refusal, and the bound on the refusal text. They also cover the removed
+instance case. A thread is launched idle on custom instance A. A is then removed and its
+admission revoked. The repeated first queued send is refused, naming A and the project. The
+thread is then set to B, the identical send completes one run on B, and its replay returns
+the same IDs. A control keeps A admitted but unlisted. With `engine.rs` at its base
+revision (hook not wired), 7 of the 11 tests fail with "expected a refusal". The four
+controls pass both ways: the bound, the removed instance, the admitted control and the
+unlisted case. Installed checks stay in 2Z and 2Z-2.
+
+## Claude in the provider admission check (Phase 2E-21, 2026-12-18)
+
+Claude's selection rules now run in the engine's provider admission hook from 2E-4, on the
+same paths as Codex: thread create and its first message, a worktree launch before its
+worktree, `provider.switch`, `thread.model-selection.set` with or without a session, a
+message with a selection, and an idle thread's first run. They live in
+`conn-engine/src/claude_admission.rs`. One line in `commands::check_selection` hands it every
+selection on an enabled `claudeAgent` instance, whatever the instance's ID.
+
+The rules read the instance's current listing entry, as the Claude provider's own model switch
+does (`update_required_refusal`, `capped_effort_refusal`):
+
+- A model the entry says needs a newer Claude Code is refused whatever the effort. The
+  evidence must be exact: no `models` entry with the slug, and `updateRequiredModels` entries
+  that all name the same nonblank `minVersion`.
+- An explicit ranked effort (`low` to `max`) must be one the model's `effort` select lists
+  now. The listing already drops choices above the instance's `maxEffortLevel` caps
+  (`cap_effort`), so a capped effort is refused too.
+- Left to the provider, as before: an omitted or blank effort, custom and prompt efforts
+  (`ultrathink`, the legacy `ultracode`), other options, an unlisted model, a model without a
+  populated `effort` select, weak newer-CLI evidence and a disabled entry.
+
+A refusal has 2E-4's shape: a rejected command, one line within 512 bytes, not recorded, no
+prompt text. It names the instance, the model, and the refused effort with the allowed
+choices, or the required and installed Claude Code versions. Its text is the first sentence
+of MCP's matching refusal (`claude_effort_refusal`, `update_required_refusal`), without MCP's
+tool hints. A refusal leaves no thread, worktree, session, message or run, and nothing reaches
+the provider. Accepted receipts still replay after the listing changes. A fork and a restart
+continuation reuse the source run's accepted selection, so the hook does not check them.
+MCP's own Claude checks still run first and go in 2E-23. MCP's `conn_thread_configure`
+does not check newer-CLI models, but the engine does. The `conn-mcp` fixtures give the engine
+no Claude listing, so their tests do not see this difference. `folder_launch` stays off.
+
+Proof (synthetic, no model): `engine_tests::claude_selection` (10 tests). They cover the six
+paths, explicit and object-form efforts, a capped effort on the custom instance `claude-work`,
+a model needing a newer Claude Code, omitted efforts and the other controls, a capability
+change after the selection, replay of accepted receipts after the change, a fork after it,
+no provider work and no leftover records on refusal, the bound on the refusal text, and parity
+with MCP's refusal text and with the Codex refusal's public error fields. With the
+registration line removed, 9 of the 10 fail. The controls test passes both ways. The
+`conn-mcp` `idle_configure` (12) and `thread_send` (15) tests pass unchanged. Installed checks
+stay in 2Z and 2Z-2.
 
 ## Launch in an existing folder (Phase 2G-3, 2026-12-17)
 

@@ -192,6 +192,14 @@ private final class TasksListener: OrbitListener, @unchecked Sendable {
             model?.refreshProfile()
         }
     }
+
+    func onPullRequestsChanged() {
+        NotificationCenter.default.post(name: .orbitPullRequestsChanged, object: nil)
+    }
+}
+
+extension Notification.Name {
+    static let orbitPullRequestsChanged = Notification.Name("orbit.pullRequests.changed")
 }
 
 // MARK: - TasksTabView (1:1 port of TasksScreen.tsx)

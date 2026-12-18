@@ -21,16 +21,33 @@ pub enum Permission {
     Checks,
     /// GitHub Actions runs and jobs, for the Hub's Actions observation.
     Actions,
+    /// Pull request summaries, details, diffs, checks, and commit statuses.
+    PullRequests,
+    /// Minimal pull-requests-only read fallback when checks/statuses are not granted.
+    PullRequestsMinimal,
+    /// Pull request file contents expansion (`contents: read` + `pull_requests: read`).
+    PullRequestContents,
 }
 
 impl Permission {
     pub(super) fn grant(self) -> BTreeMap<String, String> {
-        let name = match self {
-            Self::Contents => "contents",
-            Self::Checks => "checks",
-            Self::Actions => "actions",
-        };
-        BTreeMap::from([(name.to_owned(), "read".to_owned())])
+        match self {
+            Self::Contents => BTreeMap::from([("contents".to_owned(), "read".to_owned())]),
+            Self::Checks => BTreeMap::from([("checks".to_owned(), "read".to_owned())]),
+            Self::Actions => BTreeMap::from([("actions".to_owned(), "read".to_owned())]),
+            Self::PullRequests => BTreeMap::from([
+                ("pull_requests".to_owned(), "read".to_owned()),
+                ("checks".to_owned(), "read".to_owned()),
+                ("statuses".to_owned(), "read".to_owned()),
+            ]),
+            Self::PullRequestsMinimal => {
+                BTreeMap::from([("pull_requests".to_owned(), "read".to_owned())])
+            }
+            Self::PullRequestContents => BTreeMap::from([
+                ("pull_requests".to_owned(), "read".to_owned()),
+                ("contents".to_owned(), "read".to_owned()),
+            ]),
+        }
     }
 }
 
@@ -55,6 +72,18 @@ impl ReadCache {
         repository: &Repository,
         permission: Permission,
     ) -> Result<String> {
+        self.token_with_installation(api, repository, permission)
+            .await
+            .map(|(token, _)| token)
+    }
+
+    /// Gets a scoped token together with its resolved GitHub installation ID.
+    pub async fn token_with_installation(
+        &self,
+        api: &str,
+        repository: &Repository,
+        permission: Permission,
+    ) -> Result<(String, i64)> {
         let slot = self.slot(key(repository));
         let mut entry = slot.lock().await;
         let credentials = Credentials::stored().await?;
@@ -76,22 +105,23 @@ impl ReadCache {
                 })
             }
         };
+        let installation_id = installation.id;
         if let Some(token) = installation
             .tokens
             .get(&permission)
             .filter(|token| token.usable(Instant::now(), Utc::now()))
         {
-            return Ok(token.secret().to_owned());
+            return Ok((token.secret().to_owned(), installation_id));
         }
         let jwt = credentials.jwt()?;
-        let token = mint(api, repository, &jwt, installation.id, permission.grant())
+        let token = mint(api, repository, &jwt, installation_id, permission.grant())
             .await
             .and_then(CachedToken::new);
         match token {
             Ok(token) => {
                 let secret = token.secret().to_owned();
                 installation.tokens.insert(permission, token);
-                Ok(secret)
+                Ok((secret, installation_id))
             }
             Err(error) => {
                 *entry = None;

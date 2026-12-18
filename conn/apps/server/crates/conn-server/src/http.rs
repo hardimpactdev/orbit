@@ -512,8 +512,7 @@ mod tests {
         serve_on_disk_with(dir, false).await
     }
 
-    /// [`serve_on_disk`], with peer links when `peers` (Linked environments as the folder's
-    /// `settings.json` says).
+    /// [`serve_on_disk`], with peer links when `peers`.
     async fn serve_on_disk_with(
         dir: &std::path::Path,
         peers: bool,
@@ -715,11 +714,6 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("conn-http-mcp-held-{}", conn_support::uuid_v4()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"linkedEnvironmentsEnabled":true}"#,
-        )
-        .unwrap();
         let (addr, auth) = serve_on_disk_with(&dir, true).await;
         let token = auth
             .issue_session(auth::SessionRequest {
@@ -779,9 +773,9 @@ mod tests {
     }
 
     /// `orbitHeld` on `POST /api/auth/pairing-token` marks the session its code grants as one
-    /// the Orbit Gateway holds for another environment. Such a session enters `/mcp` without
-    /// requiring the legacy Linked environments setting; an ordinary device session is still
-    /// refused with 401.
+    /// the Orbit Gateway holds for another environment. Such a session enters `/mcp` whatever
+    /// the retired `linkedEnvironmentsEnabled` setting says; an ordinary device session is
+    /// still refused with 401.
     #[tokio::test(flavor = "current_thread")]
     async fn an_orbit_held_session_enters_mcp_while_links_are_off() {
         let dir =
@@ -911,7 +905,8 @@ mod tests {
 
     // ---- Incoming access (plan 227, 2B-4): who may enter this server, by route ----
 
-    /// A disk-backed server with `/mcp`, Linked environments on or off, and the `/mcp` service
+    /// A disk-backed server with `/mcp`, a `settings.json` that may still hold the retired
+    /// `linkedEnvironmentsEnabled` (`links_on`), and the `/mcp` service
     /// so a test can issue thread credentials.
     struct Incoming {
         dir: std::path::PathBuf,
@@ -1461,7 +1456,8 @@ mod tests {
     /// Both kinds of session the Orbit Gateway holds enter every route: a host's
     /// (`orbit-held-session`, from a code only the Gateway's admin session mints) and an
     /// instance's (`orbit-held-<UUID>`, CLI-issued by the Node agent). Both enter `/mcp` whether
-    /// Linked environments is on or off. An MCP session stays with the principal that opened it.
+    /// the retired Linked environments setting is on or off. An MCP session stays with the
+    /// principal that opened it.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_admits_host_and_instance_hub_sessions() {
         let server = Incoming::start("hub-on", true).await;
@@ -1514,7 +1510,7 @@ mod tests {
             "the host session used the instance's MCP session"
         );
 
-        // With Linked environments off, both held sessions and the Gateway's own session still
+        // With the retired setting off, both held sessions and the Gateway's own session still
         // enter `/mcp`, each isolated to its own MCP session.
         let off = Incoming::start("hub-off", false).await;
         let admin = off.gateway();
@@ -1992,7 +1988,7 @@ mod tests {
     /// subject only resembles a Hub subject (wrong length, uppercase hex, the prefix alone, a
     /// stray character), with any label, is not held, cannot claim a remote `T3-Sender-Thread`,
     /// and mints no held code. The well-formed instance subject is recognized as held and enters
-    /// `/mcp` even while Linked environments is off.
+    /// `/mcp` even with the retired Linked environments setting off.
     #[tokio::test(flavor = "current_thread")]
     async fn incoming_access_reads_hub_issuance_from_the_subject_only() {
         let server = Incoming::start("subjects", false).await;
@@ -2093,7 +2089,8 @@ mod tests {
             let instance = server.instance_held();
 
             // Positive: both host-held and instance-held sessions initialize, list tools (with
-            // outbound `conn_environment_links` still hidden), and keep `orbit_held` provenance.
+            // `conn_environment_links` only where peer links exist), and keep `orbit_held`
+            // provenance.
             let mut opened = Vec::new();
             for (kind, token) in [("host", &host), ("instance", &instance)] {
                 let (status, session, reply) = server.mcp(Some(token), None, INCOMING_INIT).await;
@@ -2109,9 +2106,11 @@ mod tests {
                     .filter_map(|t| t["name"].as_str())
                     .map(str::to_owned)
                     .collect::<Vec<_>>();
-                assert!(
-                    !tools.iter().any(|t| t == "conn_environment_links"),
-                    "{mode}/{kind} exposed outbound conn_environment_links while off"
+                // The link tool follows the peer links alone, never the retired setting.
+                assert_eq!(
+                    tools.iter().any(|t| t == "conn_environment_links"),
+                    with_peers,
+                    "{mode}/{kind}: conn_environment_links with peers {with_peers}"
                 );
                 let attach = server.accept_attachment(token, &session, sender).await;
                 assert!(
@@ -5544,8 +5543,8 @@ done
     }
 
     /// Station offers no peer-link sign-in: registering with the peer-link software id is
-    /// refused whether Linked environments is unset, off or on, and never asks Orbit for a
-    /// session. An ordinary registration still works in each case.
+    /// refused whether the retired Linked environments setting is unset, off or on, and never
+    /// asks Orbit for a session. An ordinary registration still works in each case.
     #[tokio::test]
     async fn oauth_peer_registration_is_always_refused() {
         for enabled in [None, Some(false), Some(true)] {
@@ -5613,7 +5612,7 @@ done
             assert_eq!(response["error"], "invalid_client_metadata");
             assert_eq!(
                 response["error_description"],
-                crate::oauth::PEER_LINKS_OFF_DESCRIPTION,
+                crate::oauth::PEER_LINK_RETIRED_DESCRIPTION,
                 "links {enabled:?}"
             );
             assert!(response.get("client_id").is_none(), "{response}");
@@ -5644,11 +5643,6 @@ done
             conn_support::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"linkedEnvironmentsEnabled":true}"#,
-        )
-        .unwrap();
         let env = Arc::new(
             crate::environment::Environment::load(
                 &dir,
@@ -5778,11 +5772,6 @@ done
             conn_support::uuid_v4()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            r#"{"linkedEnvironmentsEnabled":true}"#,
-        )
-        .unwrap();
         let env = Arc::new(
             crate::environment::Environment::load(
                 &dir,

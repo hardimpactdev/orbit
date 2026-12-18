@@ -10,7 +10,7 @@ Paths and command examples here start in `conn/`, the Conn product root. Conn ha
 - `apps/server/` has a separate workspace and lockfile. Keep the server and its Linux releases independent of desktop dependencies.
 - `tools/design-labs/` contains the desktop and iPhone design mocks and their shared fixtures. Run them with their own npm package from `conn/` (`cd conn` at the monorepo root). Check affected labs locally. They have no CI jobs.
 - `docs/` is the Mintlify documentation site covering shared core, Desktop, iPhone, Server, and interactive sequence diagrams (`docs/flows/*.mmd`). After editing any `.mmd` diagram or placement, run `python3 docs/flows/build.py` and verify `cd docs && npx mint validate && npx mint broken-links`.
-- Compare upstream providers on demand with the [provider audit](.agents/skills/audit-t3-providers/SKILL.md). Its checkout and dependencies are separate from regular development and CI.
+- Check vendor AI CLI and SDK releases with the monorepo-root [provider skill](../.agents/skills/audit-ai-cli-providers/SKILL.md). Its optional T3 reference check uses a separate checkout and dependencies, outside regular development and CI.
 
 ## Build and verification
 

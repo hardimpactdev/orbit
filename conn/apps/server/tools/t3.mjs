@@ -113,6 +113,33 @@ export function t3ServerFixtureFile(relativePath, root = t3Root()) {
   return file;
 }
 
+// The provider adapters, under apps/server. Upstream #55591 (68e94006f) dropped the V2 suffix:
+// `ClaudeAdapterV2.ts` became `ClaudeAdapter.ts`, `CodexAdapterV2.testkit.ts` became
+// `CodexAdapter.testkit.ts`. Name a module by its current spelling; exactly one spelling must
+// exist, or none with `optional` (then null). tools/t3-exports.mjs resolves the renamed exports
+// the same way.
+export const T3_ADAPTERS_DIR = "src/orchestration-v2/Adapters";
+const ADAPTER_MODULE = /^[A-Za-z0-9]+Adapter(\.[a-z]+)*\.ts$/;
+
+export function t3AdapterModule(name, root = t3Root(), { optional = false } = {}) {
+  if (!ADAPTER_MODULE.test(name)) throw new Error(`Not an adapter module name: ${name}`);
+  const dir = NodePath.join(root, "apps/server", T3_ADAPTERS_DIR);
+  const candidates = [name, name.replace(/Adapter(?=\.)/, "AdapterV2")];
+  const found = candidates.filter((file) => NodeFS.existsSync(NodePath.join(dir, file)));
+  if (found.length === 1) return `${T3_ADAPTERS_DIR}/${found[0]}`;
+  if (found.length > 1) {
+    throw new Error(`Ambiguous upstream T3 adapter at ${dir}: found both ${found.join(" and ")}.`);
+  }
+  if (optional) return null;
+  throw new Error(`No upstream T3 adapter module at ${dir} (checked ${candidates.join(" and ")}).`);
+}
+
+// A module that exists only in some upstream revisions, such as `CodexAdapterSupport.ts`
+// (split out of the adapter by upstream #50768). Its path under apps/server, or null.
+export function t3OptionalServerModule(underServer, root = t3Root()) {
+  return NodeFS.existsSync(NodePath.join(root, "apps/server", underServer)) ? underServer : null;
+}
+
 export function t3ServerRelativeImport(fromDir, targetUnderServer, root = t3Root()) {
   const target = NodePath.join(root, "apps/server", targetUnderServer);
   const rel = NodePath.relative(fromDir, target).split(NodePath.sep).join("/");
@@ -139,8 +166,10 @@ if (isEntryPoint()) {
       console.log(t3ServerTestkitFixturesDir());
     } else if (flag === "--vp-bin") {
       console.log(t3VpBin());
+    } else if (flag === "--adapter" && process.argv[3]) {
+      console.log(t3AdapterModule(process.argv[3]));
     } else {
-      console.error("usage: node tools/t3.mjs [--testkit|--testkit-fixtures|--vp-bin]");
+      console.error("usage: node tools/t3.mjs [--testkit|--testkit-fixtures|--vp-bin|--adapter <Name>Adapter.ts]");
       process.exitCode = 2;
     }
   } catch (error) {

@@ -39,7 +39,7 @@ mod view;
 mod worktrees;
 
 pub use credentials::ThreadCredentialRequest;
-pub use peers::{LINKS_OFF_HERE, LinkInfo, PeerCall, PeerFailure, PeerLimits, PeerSender, Peers};
+pub use peers::{LinkInfo, PeerCall, PeerFailure, PeerLimits, PeerSender, Peers};
 pub use ports::{
     AnnotationsPort, ClaimCheck, PanelPortError, PanelsPort, ScheduledTaskRunOutcome,
     ScheduledTaskUpsertError, ScheduledTasksPort, SecretPermit, SecretsPort, TestLoginsPort,
@@ -706,8 +706,10 @@ impl McpService {
         }
     }
 
+    /// Whether this server reaches other environments: it has peer links, which only an inert
+    /// copy lacks. Orbit decides which environments those are.
     pub(crate) fn links_enabled(&self) -> bool {
-        self.config.peers.as_ref().is_some_and(|p| p.enabled())
+        self.config.peers.is_some()
     }
 
     fn lock_credentials(&self) -> std::sync::MutexGuard<'_, credentials::Credentials> {

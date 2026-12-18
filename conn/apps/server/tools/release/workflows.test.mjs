@@ -517,7 +517,7 @@ test("station: the shared build reuses the release Linux job's pins and locked s
   const reproduce = buildJobs.reproduce;
   const linux = jobBlocks(release).linux;
   for (const line of ["targets: x86_64-unknown-linux-musl", "sudo apt-get update -q && sudo apt-get install -y -q musl-tools",
-    "/contracts/gateway-operations/", "/contracts/target-notices/", "/conn/apps/server/"]) {
+    "/contracts/gateway-operations/", "/contracts/github-pr/", "/contracts/target-notices/", "/conn/apps/server/"]) {
     NodeAssert.ok(archive.includes(line), line);
     NodeAssert.ok(reproduce.includes(line), line);
     NodeAssert.ok(linux.includes(line), line);
@@ -553,7 +553,7 @@ test("station: hosted runners, pinned actions, no persisted credentials, writes 
     for (const runsOn of text.matchAll(/runs-on: (.+)/g)) NodeAssert.equal(runsOn[1].trim(), "ubuntu-24.04", name);
     for (const uses of text.matchAll(/uses: (\S+)/g)) {
       if (uses[1].startsWith("./")) NodeAssert.equal(uses[1], "./.github/workflows/station-linux-build.yml");
-      else NodeAssert.match(uses[1], /^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/, `${name}: ${uses[1]}`);
+      else NodeAssert.match(uses[1], /^[\w.-]+\/[\w.-]+(?:\/[\w.-]+)?@[0-9a-f]{40}$/, `${name}: ${uses[1]}`);
     }
     const checkouts = [...text.matchAll(/uses: actions\/checkout@/g)].length;
     NodeAssert.ok(checkouts > 0);

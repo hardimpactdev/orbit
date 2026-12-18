@@ -4,18 +4,9 @@ use super::{
 };
 use crate::http::Method;
 pub(super) use conn_support::ids::encode_component as encode;
+pub use orbit_github_pr::diff::files_patch;
+pub(super) use orbit_github_pr::diff::{contains_file, is_sha};
 use serde_json::{Value, json};
-fn is_sha(s: &str) -> bool {
-    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-pub(super) fn contains_file(files: &[Value], old: &str, new: &str) -> bool {
-    files.iter().any(|f| {
-        let path = text(f, "filename");
-        let previous = text(f, "previous_filename");
-        let old_path = if previous.is_empty() { path } else { previous };
-        old_path == old && path == new
-    })
-}
 impl Client {
     pub async fn diff_file_contents(&self, lookup: &Lookup, input: &Value) -> Result<Value, Error> {
         let commit = input.get("commit").and_then(Value::as_str);
@@ -150,101 +141,6 @@ impl Client {
     }
 }
 
-pub fn files_patch(files: &[Value]) -> Value {
-    let mut patch = String::new();
-    let mut omitted = Vec::new();
-    for file in files {
-        let Some(filename) = file.get("filename").and_then(Value::as_str) else {
-            continue;
-        };
-        let status = text(file, "status").trim().to_lowercase();
-        let hunks = text(file, "patch");
-        let added = file.get("additions").and_then(Value::as_i64).unwrap_or(0);
-        let deleted = file.get("deletions").and_then(Value::as_i64).unwrap_or(0);
-        if hunks.is_empty() && added + deleted > 0 {
-            omitted.push(json!({"path":filename,"additions":added,"deletions":deleted}));
-        }
-        let previous = text(file, "previous_filename");
-        let old = if status == "renamed" && !previous.is_empty() {
-            previous
-        } else {
-            filename
-        };
-        patch.push_str(&format!(
-            "diff --git {} {}\n",
-            quote_path(&format!("a/{old}")),
-            quote_path(&format!("b/{filename}"))
-        ));
-        match status.as_str() {
-            "added" => patch.push_str("new file mode 100644\n"),
-            "removed" => patch.push_str("deleted file mode 100644\n"),
-            "renamed" => patch.push_str(&format!(
-                "similarity index {}%\nrename from {}\nrename to {}\n",
-                if !hunks.is_empty() || added + deleted > 0 {
-                    0
-                } else {
-                    100
-                },
-                quote_path(old),
-                quote_path(filename)
-            )),
-            _ => {}
-        }
-        patch.push_str(&format!(
-            "--- {}\n+++ {}\n",
-            if status == "added" {
-                "/dev/null".into()
-            } else {
-                quote_path(&format!("a/{old}"))
-            },
-            if status == "removed" {
-                "/dev/null".into()
-            } else {
-                quote_path(&format!("b/{filename}"))
-            }
-        ));
-        if !hunks.is_empty() {
-            patch.push_str(hunks);
-            if !hunks.ends_with('\n') {
-                patch.push('\n');
-            }
-        }
-    }
-    let mut result = json!({"patch":patch,"truncated":!omitted.is_empty(),"nextCursor":null});
-    if !omitted.is_empty() {
-        result["omittedFileStats"] = json!(omitted);
-    }
-    result
-}
-fn quote_path(path: &str) -> String {
-    let mut body = String::new();
-    let mut quoted = false;
-    for ch in path.chars() {
-        let escape = match ch {
-            '"' => Some("\\\""),
-            '\\' => Some("\\\\"),
-            '\u{7}' => Some("\\a"),
-            '\u{8}' => Some("\\b"),
-            '\t' => Some("\\t"),
-            '\n' => Some("\\n"),
-            '\u{b}' => Some("\\v"),
-            '\u{c}' => Some("\\f"),
-            '\r' => Some("\\r"),
-            _ => None,
-        };
-        if let Some(escape) = escape {
-            body.push_str(escape);
-            quoted = true;
-        } else if ch < ' ' || ch == '\u{7f}' {
-            use std::fmt::Write;
-            let _ = write!(body, "\\{:03o}", ch as u32);
-            quoted = true;
-        } else {
-            body.push(ch);
-        }
-    }
-    if quoted { format!("\"{body}\"") } else { body }
-}
 impl Client {
     pub async fn diff(&self, lookup: &Lookup, input: &Value) -> Result<Value, Error> {
         if input.get("path").is_some() {

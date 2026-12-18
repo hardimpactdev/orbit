@@ -151,7 +151,7 @@ fn offered_addon<'a>(addons: &'a [addons::PanelAddon], id: &str) -> Option<&'a a
 pub(crate) fn surface_addon_id(tab: &RightPanelTab) -> Option<&str> {
     Some(match tab {
         RightPanelTab::Tasks => addons::TASKS_ADDON_ID,
-        RightPanelTab::PullRequest | RightPanelTab::PullRequests => addons::PULL_REQUEST_ADDON_ID,
+        RightPanelTab::PullRequests => addons::PULL_REQUEST_ADDON_ID,
         RightPanelTab::Api => addons::API_CLIENT_ADDON_ID,
         RightPanelTab::Mcp => addons::MCP_ADDON_ID,
         RightPanelTab::LinkedItems => addons::LINKED_ITEMS_ADDON_ID,
@@ -1458,13 +1458,13 @@ impl RightPanel {
                         _ => None,
                     };
                     self.pr_addon_last_mode = Some(PrAddonMode::Detail);
-                    (RightPanelTab::PullRequest, in_flight, prereq)
+                    (RightPanelTab::PullRequests, in_flight, prereq)
                 }
             }
             _ => {
                 self.pr_addon_last_mode = Some(PrAddonMode::Detail);
                 self.pending_pr_command = None;
-                (RightPanelTab::PullRequest, in_flight, None)
+                (RightPanelTab::PullRequests, in_flight, None)
             }
         }
     }
@@ -1781,10 +1781,7 @@ impl RightPanel {
                 || (self.tab == RightPanelTab::LinkedItems && id == addons::LINKED_ITEMS_ADDON_ID)
                 || (self.tab == RightPanelTab::Tasks && id == addons::TASKS_ADDON_ID)
                 || (id == addons::PULL_REQUEST_ADDON_ID
-                    && matches!(
-                        self.tab,
-                        RightPanelTab::PullRequest | RightPanelTab::PullRequests
-                    )));
+                    && self.tab == RightPanelTab::PullRequests));
         let serving = self.addon_serving_tab(id);
         let environment_id = self.environment_id.clone();
         host.update(cx, |panel, cx| {
@@ -2964,11 +2961,7 @@ impl RightPanel {
                     || (self.tab == RightPanelTab::LinkedItems
                         && id == addons::LINKED_ITEMS_ADDON_ID)
                     || (is_tasks && self.tab == RightPanelTab::Tasks)
-                    || (is_pull_request
-                        && matches!(
-                            self.tab,
-                            RightPanelTab::PullRequest | RightPanelTab::PullRequests
-                        )));
+                    || (is_pull_request && self.tab == RightPanelTab::PullRequests));
             host.update(cx, |p, cx| p.set_visible(show, cx));
         }
         // Diff loads only while shown, as in Conn.
@@ -3054,7 +3047,7 @@ impl RightPanel {
             }
             RightPanelTab::Addon(id) if id == addons::TASKS_ADDON_ID => RightPanelTab::Tasks,
             RightPanelTab::Addon(id) if id == addons::PULL_REQUEST_ADDON_ID => {
-                RightPanelTab::PullRequest
+                RightPanelTab::PullRequests
             }
             other => other,
         };
@@ -3077,32 +3070,12 @@ impl RightPanel {
         let tab_changed = self.tab != tab;
         let is_terminal = tab == RightPanelTab::Terminal;
         self.tab = tab.clone();
-        if sync_pr_mode {
-            if tab == RightPanelTab::PullRequests
-                && self.pr_addon_last_mode != Some(PrAddonMode::Inbox)
-            {
-                self.dispatch_or_queue_pr_command(
-                    PrAddonMode::Inbox,
-                    "open_inbox",
-                    serde_json::json!({}),
-                    cx,
-                );
-            } else if tab == RightPanelTab::PullRequest
-                && self.pr_addon_last_mode != Some(PrAddonMode::Detail)
-            {
-                let preserve_explicit_open =
-                    matches!(self.pending_pr_command, Some(("open_pull_request", _)));
-                if preserve_explicit_open {
-                    self.pr_addon_last_mode = Some(PrAddonMode::Detail);
-                } else {
-                    self.dispatch_or_queue_pr_command(
-                        PrAddonMode::Detail,
-                        "open_detail",
-                        serde_json::json!({}),
-                        cx,
-                    );
-                }
-            }
+        if sync_pr_mode
+            && tab == RightPanelTab::PullRequests
+            && self.pr_addon_last_mode.is_none()
+            && !matches!(self.pending_pr_command, Some(("open_pull_request", _)))
+        {
+            self.pr_addon_last_mode = Some(PrAddonMode::Inbox);
         }
         if !tab_changed {
             cx.notify();
@@ -3251,23 +3224,19 @@ impl RightPanel {
                 cx.emit(RightPanelEvent::CloseTaskAgent);
             }
         }
-        let is_pr_surface = matches!(
-            surface,
-            PanelSurface::Kind(RightPanelTab::PullRequest | RightPanelTab::PullRequests)
-        ) || matches!(
-            surface,
-            PanelSurface::Kind(RightPanelTab::Addon(id)) if id == addons::PULL_REQUEST_ADDON_ID
-        );
+        let is_pr_surface = matches!(surface, PanelSurface::Kind(RightPanelTab::PullRequests))
+            || matches!(
+                surface,
+                PanelSurface::Kind(RightPanelTab::Addon(id)) if id == addons::PULL_REQUEST_ADDON_ID
+            );
         let host = if is_pr_surface {
             let other_pr_open = self.tabs.tabs().iter().any(|open| {
-                matches!(
-                    open,
-                    PanelSurface::Kind(RightPanelTab::PullRequest | RightPanelTab::PullRequests)
-                ) || matches!(
-                    open,
-                    PanelSurface::Kind(RightPanelTab::Addon(id))
-                        if id == addons::PULL_REQUEST_ADDON_ID
-                )
+                matches!(open, PanelSurface::Kind(RightPanelTab::PullRequests))
+                    || matches!(
+                        open,
+                        PanelSurface::Kind(RightPanelTab::Addon(id))
+                            if id == addons::PULL_REQUEST_ADDON_ID
+                    )
             });
             if other_pr_open {
                 None
@@ -3477,7 +3446,6 @@ impl Render for RightPanel {
             },
             RightPanelTab::Tasks => self.render_tasks_surface(window, cx),
             RightPanelTab::PullRequests => self.render_pull_request_surface(true, window, cx),
-            RightPanelTab::PullRequest => self.render_pull_request_surface(false, window, cx),
             RightPanelTab::LinkedItems => {
                 match self.ensure_addon_host(addons::LINKED_ITEMS_ADDON_ID, window, cx) {
                     Some(host) => host.into_any_element(),
@@ -3493,7 +3461,7 @@ impl Render for RightPanel {
                 if id == addons::TASKS_ADDON_ID {
                     self.render_tasks_surface(window, cx)
                 } else if id == addons::PULL_REQUEST_ADDON_ID {
-                    self.render_pull_request_surface(false, window, cx)
+                    self.render_pull_request_surface(true, window, cx)
                 } else {
                     match self.ensure_addon_host(&id, window, cx) {
                         Some(host) => host.into_any_element(),
@@ -3697,6 +3665,29 @@ impl RightPanel {
 
 /// Handles host actions from bridged web panels, whatever their panel id.
 impl RightPanel {
+    /// Opens a specific pull request detail page inside the unified `Pull requests` panel,
+    /// dispatching or queuing `open_pull_request` and activating `RightPanelTab::PullRequests`.
+    pub(crate) fn open_pull_request(
+        &mut self,
+        project_id: Option<String>,
+        host: Option<String>,
+        repository: String,
+        number: i64,
+        url: String,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let args = serde_json::json!({
+            "projectId": project_id,
+            "host": host,
+            "repository": repository,
+            "number": number,
+            "url": url,
+        });
+        self.dispatch_or_queue_pr_command(PrAddonMode::Detail, "open_pull_request", args, cx);
+        self.set_tab_internal(RightPanelTab::PullRequests, false, cx);
+        cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequests));
+    }
+
     fn handle_web_panel_host_action(
         &mut self,
         owner: Option<conn_state::PanelOwner>,
@@ -3723,31 +3714,20 @@ impl RightPanel {
                 number,
                 url,
             } => {
-                let Some(project_id) = project_id
+                let project_id = project_id
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .or_else(|| self.project_id.clone())
-                else {
-                    open_external(url);
-                    return;
-                };
-                let args = serde_json::json!({
-                    "projectId": project_id,
-                    "host": host,
-                    "repository": repository,
-                    "number": number,
-                    "url": url,
-                });
-                self.dispatch_or_queue_pr_command(
-                    PrAddonMode::Detail,
-                    "open_pull_request",
-                    args,
+                    .or_else(|| self.project_id.clone());
+                self.open_pull_request(
+                    project_id,
+                    Some(host.clone()),
+                    repository.clone(),
+                    *number,
+                    url.clone(),
                     cx,
                 );
-                self.set_tab_internal(RightPanelTab::PullRequest, false, cx);
-                cx.emit(RightPanelEvent::OpenTab(RightPanelTab::PullRequest));
             }
             web_host_bridge::HostPanelAction::OpenPullRequestsInbox => {
                 self.dispatch_or_queue_pr_command(
@@ -3761,6 +3741,17 @@ impl RightPanel {
             }
             web_host_bridge::HostPanelAction::OpenIssue { url, .. }
             | web_host_bridge::HostPanelAction::OpenExternal { url } => open_external(url),
+            web_host_bridge::HostPanelAction::ConnectGitHub => {
+                if !conn_ui::in_test() {
+                    conn_ui::RT.spawn(async move {
+                        if let Ok(client) = conn_desktop::orbit::OrbitPullRequestsClient::live()
+                            && let Ok(started) = client.start_github_oauth().await
+                        {
+                            open_external(&started.authorize_url);
+                        }
+                    });
+                }
+            }
             web_host_bridge::HostPanelAction::SendPrompt { prompt } => {
                 cx.emit(RightPanelEvent::SendPrompt(prompt.clone()));
             }

@@ -305,7 +305,16 @@ async fn role_writes_refresh_the_hub_dns_after_commit(app: Application) {
     let agent = s.bus.agent().unwrap();
     node("vpn", "10.44.0.1", Some("vpn")).await;
     node("a-source", "10.44.0.61", Some("gateway")).await;
-    node("z-target", "10.44.0.62", None).await;
+    db::set_role("a-source", "websocket", "active", Utc::now())
+        .await
+        .unwrap();
+    // The websocket listener binds the destination's private host address.
+    db::insert_node("z-target", "10.44.0.62", &[], Utc::now())
+        .await
+        .unwrap();
+    store::set_wireguard_ip("z-target", Some("10.44.0.62".parse().unwrap()))
+        .await
+        .unwrap();
     for name in ["vpn", "a-source", "z-target"] {
         db::record_seal_key(name, &agent.seal_key(name))
             .await
@@ -328,23 +337,27 @@ async fn role_writes_refresh_the_hub_dns_after_commit(app: Application) {
             .await
             .unwrap();
     }
-    for (method, path, body, answer) in [
+    // Hub (`gateway`) does not relocate, so a websocket move covers relocation's DNS refresh.
+    for (method, path, body, record, answer) in [
         (
             Method::POST,
-            "/api/v1/nodes/z-target/roles/gateway/relocate",
+            "/api/v1/nodes/z-target/roles/websocket/relocate",
             json!({"force": true}),
+            "reverb.orbit",
             json!("10.44.0.62"),
         ),
         (
             Method::DELETE,
-            "/api/v1/nodes/z-target/roles/gateway",
+            "/api/v1/nodes/a-source/roles/gateway",
             json!({"force": true}),
+            "gateway.orbit",
             Value::Null,
         ),
         (
             Method::POST,
             "/api/v1/nodes/z-target/roles",
             json!({"role": "gateway"}),
+            "gateway.orbit",
             json!("10.44.0.62"),
         ),
     ] {
@@ -371,7 +384,7 @@ async fn role_writes_refresh_the_hub_dns_after_commit(app: Application) {
             .iter()
             .rfind(|r| r.kind == action::VPN_CONVERGE)
             .expect("a committed role change sends the hub new DNS");
-        assert_eq!(hub.params["dns"]["records"]["gateway.orbit"], answer);
+        assert_eq!(hub.params["dns"]["records"][record], answer, "{path}");
     }
 }
 

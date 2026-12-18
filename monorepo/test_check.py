@@ -491,13 +491,15 @@ class SelectorOnRealGraphs(unittest.TestCase):
                 self.assertTrue(folder.startswith(("conn/", "contracts/")), folder)
                 if folder.startswith("contracts/"):
                     shared.add(folder)
-        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/target-notices"})
-        # Orbit reaches contracts/ only for the operations its Gateway answers from. The crate sits
-        # below the root, so the root workspace resolves it as a member: plan.py plans and releases
-        # it like an Orbit crate. The exporter (gateway-openapi) is in no product's graph.
+        self.assertEqual(shared, {SHARED_OPERATIONS, "contracts/github-pr", "contracts/target-notices"})
+        # Orbit reaches contracts/ only for the operations its Gateway answers from and the shared
+        # pure PR helpers. The crates sit below the root, so the root workspace resolves them as
+        # members: plan.py plans and releases them like Orbit crates. The exporter (gateway-openapi)
+        # is in no product's graph.
         orbit = check.ci_plan.metadata(ROOT)
         self.assertTrue(all(not path.startswith("conn") for path in orbit.paths.values()))
-        self.assertEqual({p for p in orbit.paths.values() if p.startswith("contracts")}, {SHARED_OPERATIONS})
+        self.assertEqual({p for p in orbit.paths.values() if p.startswith("contracts")},
+                         {SHARED_OPERATIONS, "contracts/github-pr"})
         self.assertEqual(orbit.paths["orbit-gateway-operations"], SHARED_OPERATIONS)
         self.assertTrue({"orbit-gateway", "orbit-gateway-core", "orbit-extension"}
                         <= check.ci_plan.closure({"orbit-gateway-operations"}, orbit.normal))
@@ -833,7 +835,7 @@ class SelectorOnRealGraphs(unittest.TestCase):
                                        "conn-server-release.yml:linux", "conn-server-release.yml:macos"})
         workspaces = ("conn-server", "conn-gateway-api", "conn-decode-check")
         outside = {f for ws in workspaces for f in GRAPHS.packages[ws] if not f.startswith("conn/apps/server/")}
-        self.assertEqual(outside, {SHARED_OPERATIONS, "contracts/target-notices"})
+        self.assertEqual(outside, {SHARED_OPERATIONS, "contracts/github-pr", "contracts/target-notices"})
         for folder in sorted(outside):
             manifest = tomllib.loads((ROOT / folder / "Cargo.toml").read_text())
             # `x.workspace = true` (package keys, dependencies, lints) reads the workspace manifest,

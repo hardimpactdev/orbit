@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The audit kit: runs the comparisons against the T3 server's own code, in order, and prints a
-# summary. The `audit-t3-providers` skill runs it; CI never does. No tool calls a model: the
+# summary. The `audit-ai-cli-providers` skill runs it for its optional T3 reference check; CI
+# never does. No tool calls a model: the
 # providers run on stub CLIs and recordings.
 # Usage: tools/audit.sh [--from <upstream sha> --to <upstream sha>]
 # Set CONN_T3_CHECKOUT to the path printed by tools/t3-checkout.sh --install.
@@ -10,13 +11,13 @@
 #
 # Adopting upstream changes writes files, so it is not part of this run. Run these by hand:
 #   node crates/conn-provider-codex/tools/capture-ts-events.mjs        # testdata/ts, testdata/cli
-#   node crates/conn-provider-acp/tools/capture-ts-events.mjs grok     # grok, kiro, fx or acpRegistry
+#   node crates/conn-provider-acp/tools/capture-ts-events.mjs grok     # grok (before #46363), kiro, fx or acpRegistry
 #   crates/conn-provider-claude/tools/capture-ts/run.sh                # Claude testdata
 #   node crates/conn-provider-codex/tools/gen-model-catalog.mjs        # src/model_catalog.json
 #   node crates/conn-provider-acp/tools/gen-model-catalog.mjs          # antigravity_catalog.json
 #   crates/conn-provider-claude/tools/gen-catalog/run.sh               # src/model_catalog.json
-# and copy apps/server/src/provider/model-manifest.json to
-# crates/conn-server/src/model_manifest/bundled.json.
+# and merge apps/server/src/provider/model-manifest.json into
+# crates/conn-server/src/model_manifest/bundled.json, keeping Conn's own `grok` entry.
 set -u
 from=""
 to=""
@@ -74,12 +75,26 @@ run audit 120 "claude catalog --check" crates/conn-provider-claude/tools/gen-cat
 # T3's own Claude transcripts against our session; exactly the scenarios in
 # expected-failures.txt may fail.
 run audit 180 "claude t3-replay" node crates/conn-provider-claude/tools/t3-replay/check.mjs
+# T3 retired Grok ACP in #46363: packages/provider-grok and its adapter are gone from later
+# revisions. The two Grok comparators run only at a revision that still has them, such as the
+# checkpoint. Elsewhere they are skipped and the summary says so; they never count as passed.
+grok_retired=""
+[ -d "$CONN_T3_CHECKOUT/packages/provider-grok" ] \
+  || grok_retired="upstream T3 retired Grok ACP (#46363; no packages/provider-grok at $revision). Conn keeps its Grok driver; prove it with the native replays and the Grok release proof"
 # The T3 Grok adapter and conn-provider-acp against one stub agent (no agent, no model).
-run audit 480 "acp conformance" node crates/conn-provider-acp/tools/conformance.mjs
+if [ -z "$grok_retired" ]; then
+  run audit 480 "acp conformance" node crates/conn-provider-acp/tools/conformance.mjs
+else
+  skip "acp conformance" "$grok_retired"
+fi
 # T3's Antigravity driver and adapter against ours on a recorded `agy acp` (no agent, no model).
 run audit 240 "antigravity conformance" node crates/conn-provider-acp/tools/antigravity-conformance.mjs
 # T3's Grok status probe and ours against one stub CLI per scenario.
-run audit 180 "grok probe conformance" node crates/conn-provider-acp/tools/probe-conformance.mjs
+if [ -z "$grok_retired" ]; then
+  run audit 180 "grok probe conformance" node crates/conn-provider-acp/tools/probe-conformance.mjs
+else
+  skip "grok probe conformance" "$grok_retired"
+fi
 run audit 120 "antigravity model catalog --check" node crates/conn-provider-acp/tools/gen-model-catalog.mjs --check
 # T3's testkit fixtures through this engine and our providers, judged by T3's own assertions;
 # exactly the variants in its expected-failures.txt may fail (about 10 min).

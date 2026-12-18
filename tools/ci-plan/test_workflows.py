@@ -278,7 +278,7 @@ class _GHValue:
 
 _GH_EXPR_PART = re.compile(
     r"'[^']*'"
-    r"|\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|steps\.[\w-]+\.outputs\.[\w-]+|github\.[\w.]+|vars\.\w+|runner\.\w+|env\.\w+|inputs\.\w+|matrix\.\w+)\b"
+    r"|\b(?:needs\.[\w-]+\.(?:outputs\.[\w-]+|result)|steps\.[\w-]+\.outputs\.[\w-]+|github\.[\w.]+|vars\.\w+|runner\.\w+|env\.\w+|inputs\.\w+|matrix\.[\w.]+)\b"
     r"|&&|\|\||!(?!=)"
 )
 
@@ -307,6 +307,8 @@ def eval_github_expression(expression, context):
         {"__builtins__": {}},
         {
             "_GHValue": _GHValue,
+            "true": True,
+            "false": False,
             "always": lambda: True,
             "endsWith": lambda value, suffix: str(value).lower().endswith(str(suffix).lower()),
             "startsWith": lambda value, prefix: str(value).lower().startswith(str(prefix).lower()),
@@ -455,11 +457,14 @@ class WorkflowTests(unittest.TestCase):
         test_packages = rust["Nextest and doctests"]
         for value, runs in (("true", True), ("false", False), ("", False)):
             self.assertEqual(evaluate(nightly_clippy["if"], {"needs.plan.outputs.core_yaml_nightly": value}), runs)
-            self.assertEqual(evaluate(nightly_tests["if"], {"needs.plan.outputs.core_yaml_nightly": value}), runs)
+        for value, runs in ((True, True), (False, False)):
+            self.assertEqual(bool(eval_github_expression(nightly_tests["if"], {"matrix.shard.nightly": value})), runs)
         for value, runs in (("orbit-agent", True), ("", False)):
             self.assertEqual(evaluate(clippy_packages["if"], {"needs.plan.outputs.packages": value}), runs)
-            self.assertEqual(evaluate(test_packages["if"], {"needs.plan.outputs.packages": value}), runs)
+            self.assertEqual(bool(eval_github_expression(test_packages["if"], {"matrix.shard.packages": value})), runs)
         self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["core_yaml_nightly"], "${{ steps.plan.outputs.core_yaml_nightly }}")
+        self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["rust_shards"], "${{ steps.plan.outputs.rust_shards }}")
+        self.assertEqual(self.ci["jobs"]["plan"]["outputs"]["nats_shards"], "${{ steps.plan.outputs.nats_shards }}")
         # A selected macos-ipc or tooling job that is missing, skipped, cancelled or failed fails both
         # verdicts, for pull requests and merge groups alike; only success passes.
         for selected in (["macos-ipc"], ["tooling"], ["rust"]):
@@ -622,6 +627,7 @@ class WorkflowTests(unittest.TestCase):
             ("conn-ios-checks.yml", "checks"),
             ("conn-server-checks.yml", "checks"),
             ("conn-checks.yml", "panels"),
+            ("conn-checks.yml", "api-negative"),
             ("conn-checks.yml", "docs"),
             ("conn-checks.yml", "checks"),
             ("apple-signing-inputs.yml", "attest-station"),
@@ -2650,6 +2656,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("contracts/test_check_boundaries.py", steps["Boundary check unit tests"]["run"])
         self.assertIn("contracts", jobs["checks"]["needs"])
         self.assertIn('require "$CONTRACTS" "$WANT_CONTRACTS"', jobs["checks"]["steps"][0]["run"])
+        self.assertIn("api-negative", jobs["checks"]["needs"])
+        self.assertIn('require "$API_NEGATIVE" "$WANT_API_NEGATIVE"', jobs["checks"]["steps"][0]["run"])
+        self.assertEqual(jobs["api-negative"]["runs-on"], "ubuntu-24.04")
+        self.assertEqual(jobs["api-negative"]["if"], "inputs.gateway_api")
+        self.assertIn("--only-routes", api["Gateway API negative proof (exported route catalogue)"]["run"])
+        api_neg = {step.get("name"): step for step in jobs["api-negative"]["steps"]}
+        self.assertIn("--skip-routes", api_neg["Gateway API negative proofs (real callers and previous consumers)"]["run"])
         # Every pin a step installs exists, and every folder a step names is real.
         for folder in (".", "conn", "conn/apps/server", "contracts", "conn/apps/gpui"):
             self.assertTrue((ROOT / folder / "rust-toolchain.toml").exists(), folder)
@@ -3119,6 +3132,7 @@ class WorkflowTests(unittest.TestCase):
         import io
         import json
         import tarfile
+        import zipfile
         from unittest import mock
 
         wf = load("apple-signing-inputs.yml")
@@ -3250,9 +3264,12 @@ class WorkflowTests(unittest.TestCase):
                 return buf.getvalue()
 
             linux_name = f"orbit-agent-{sha}-linux-x86_64.tar.gz"
-            darwin_name = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+            darwin_name = f"orbit-agent-{sha}-darwin-arm64.zip"
             linux_bytes_a2 = make_ustar_gz(b"linux-attempt-2")
-            darwin_bytes_a2 = make_ustar_gz(b"darwin-attempt-2")
+            darwin_buf = io.BytesIO()
+            with zipfile.ZipFile(darwin_buf, "w") as zf:
+                zf.writestr("Orbit Agent.app/Contents/MacOS/orbit-agent", b"darwin-attempt-2")
+            darwin_bytes_a2 = darwin_buf.getvalue()
             (linux_dir / linux_name).write_bytes(linux_bytes_a2)
             (linux_dir / f"{linux_name}.sha256").write_text(
                 f"{hashlib.sha256(linux_bytes_a2).hexdigest()}  {linux_name}\n"
@@ -3509,17 +3526,41 @@ class WorkflowTests(unittest.TestCase):
                 bin_dir.mkdir()
                 write_gh_stub(bin_dir, fixtures)
 
-                archive_name = f"orbit-agent-{sha}-darwin-arm64.tar.gz"
+                archive_name = f"orbit-agent-{sha}-darwin-arm64.zip"
+                plist_obj = {
+                    "CFBundleIdentifier": "dev.hardimpact.orbit-agent",
+                    "CFBundleName": "Orbit Agent",
+                    "CFBundleDisplayName": "Orbit Agent",
+                    "CFBundleExecutable": "orbit-agent",
+                    "CFBundlePackageType": "APPL",
+                    "CFBundleIconFile": "Orbit",
+                    "CFBundleShortVersionString": "0.1.0",
+                    "CFBundleVersion": "0.1.0",
+                    "OrbitAgentCommit": "0" * 40 if mutate == "wrong_commit" else sha,
+                    "LSUIElement": True,
+                }
+                if mutate == "disallowed_orbit_key":
+                    plist_obj["OrbitExtraKey"] = "nope"
+                plist_bytes = plistlib.dumps(plist_obj)
                 buf = io.BytesIO()
-                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
-                    payload = b"macho-agent"
-                    info = tarfile.TarInfo("orbit-agent")
-                    info.size = len(payload)
-                    tf.addfile(info, io.BytesIO(payload))
-                    if mutate == "extra_tar_entry":
-                        extra = tarfile.TarInfo("other")
-                        extra.size = 1
-                        tf.addfile(extra, io.BytesIO(b"x"))
+                with zipfile.ZipFile(buf, "w") as zf:
+                    zf.writestr("Orbit Agent.app/Contents/Info.plist", plist_bytes)
+                    zf.writestr("Orbit Agent.app/Contents/MacOS/orbit-agent", b"macho-agent")
+                    if mutate != "missing_icon":
+                        zf.writestr(
+                            "Orbit Agent.app/Contents/Resources/Orbit.icns",
+                            b"BAD!" if mutate == "bad_icon" else b"icns\x00\x00\x00\x08",
+                        )
+                    if mutate == "extra_helper":
+                        zf.writestr("Orbit Agent.app/Contents/MacOS/helper", b"rogue")
+                    if mutate == "codesig":
+                        zf.writestr("Orbit Agent.app/Contents/_CodeSignature/CodeResources", b"sig")
+                    if mutate == "case_collision":
+                        zf.writestr("Orbit Agent.app/Contents/Resources/orbit.icns", b"icns\x00\x00\x00\x08")
+                    if mutate == "symlink":
+                        sym = zipfile.ZipInfo("Orbit Agent.app/Contents/Resources/link")
+                        sym.external_attr = (0o120777 << 16)
+                        zf.writestr(sym, "Orbit.icns")
                 archive_bytes = buf.getvalue()
                 (stage / archive_name).write_bytes(archive_bytes)
                 archive_sha = sha256_bytes(archive_bytes)
@@ -3547,8 +3588,19 @@ class WorkflowTests(unittest.TestCase):
 
         proc, verified_files = run_technician()
         self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
-        self.assertEqual(verified_files, [f"orbit-agent-{sha}-darwin-arm64.tar.gz"])
-        for bad in ("extra_tar_entry", "bad_sha256_file", "wrong_slsa_workflow"):
+        self.assertEqual(verified_files, [f"orbit-agent-{sha}-darwin-arm64.zip"])
+        for bad in (
+            "extra_helper",
+            "missing_icon",
+            "bad_icon",
+            "wrong_commit",
+            "codesig",
+            "case_collision",
+            "symlink",
+            "disallowed_orbit_key",
+            "bad_sha256_file",
+            "wrong_slsa_workflow",
+        ):
             with self.subTest(technician_negative=bad):
                 proc, _ = run_technician(bad)
                 self.assertNotEqual(proc.returncode, 0, bad)
@@ -3820,7 +3872,7 @@ class WorkflowTests(unittest.TestCase):
                 "technician-darwin-arm64",
                 "### Verified Darwin Technician Signing Input",
                 {
-                    "ARCHIVE_NAME": f"orbit-agent-{sha}-darwin-arm64.tar.gz",
+                    "ARCHIVE_NAME": f"orbit-agent-{sha}-darwin-arm64.zip",
                     "ARCHIVE_SHA256": "c" * 64,
                     "ARCHIVE_BYTES": "1234",
                 },
@@ -4158,7 +4210,7 @@ class WorkflowTests(unittest.TestCase):
 STATION_WORKFLOW = WORKFLOWS / "station-linux.yml"
 STATION_BUILD = WORKFLOWS / "station-linux-build.yml"
 SIGNING_RS = ROOT / "crates/gateway-projects/src/github/release/signing.rs"
-PINNED_ACTION = re.compile(r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+PINNED_ACTION = re.compile(r"^[\w.-]+/[\w.-]+(?:/[\w.-]+)?@[0-9a-f]{40}$")
 
 
 def main_push_workflows():
@@ -4296,7 +4348,7 @@ class StationWorkflowTests(unittest.TestCase):
             self.assertEqual(archive[name]["uses"] if "uses" in archive[name] else archive[name]["run"],
                              release_linux[name]["uses"] if "uses" in release_linux[name] else release_linux[name]["run"], name)
         sparse = archive["Checkout"]["with"]["sparse-checkout"]
-        for folder in ("/conn/apps/server/", "/contracts/gateway-operations/", "/contracts/target-notices/"):
+        for folder in ("/conn/apps/server/", "/contracts/gateway-operations/", "/contracts/github-pr/", "/contracts/target-notices/"):
             self.assertIn(folder, sparse)
         self.assertEqual(archive["Setup Rust"]["with"]["targets"], "x86_64-unknown-linux-musl")
         self.assertIn("cargo metadata --locked", archive["Version and commit epoch"]["run"])
