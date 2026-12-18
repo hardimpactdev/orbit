@@ -2685,19 +2685,50 @@ fn converge_container_runtime_env(
     name: &str,
     running: bool,
 ) -> Result<bool, String> {
-    use crate::executor::instance::incus;
-
-    let mut changed = false;
-    let mut systemd_changed = false;
-    for (path, content) in runtime_env_files(
+    let files = runtime_env_files(
         &host.egress.prefix,
         &rt.dirs(&host.runtime).join(":"),
         &host.vp_home,
         Some(proxy),
         pkg_cache,
         host.isolated,
-    ) {
-        if incus::push_file_changed(&host.project, name, &path, 0, 0, "0644", content.as_bytes())? {
+    );
+    push_runtime_env(&host.project, name, files, running)
+}
+
+/// Writes a container's runtime environment `files` ([`runtime_env_files`], or [`node_bound_files`] with apt's proxy)
+/// where they differ, and reloads a `running` container's systemd manager when its `DefaultEnvironment` drop-in
+/// changed, so units started from then on read it. Restarts nothing: a running unit keeps its environment. Answers
+/// whether a file changed.
+pub(crate) fn push_runtime_env(
+    project: &str,
+    name: &str,
+    files: impl IntoIterator<Item = (String, String)>,
+    running: bool,
+) -> Result<bool, String> {
+    use crate::executor::instance::incus;
+
+    push_runtime_env_with(
+        files,
+        running,
+        |path, content| incus::push_file_changed(project, name, path, 0, 0, "0644", content),
+        || {
+            let _ = incus::exec(project, name, 30, &["systemctl", "daemon-reload"]);
+        },
+    )
+}
+
+/// [`push_runtime_env`] through `push` (writes one file, answers whether it changed) and `reload`.
+fn push_runtime_env_with(
+    files: impl IntoIterator<Item = (String, String)>,
+    running: bool,
+    mut push: impl FnMut(&str, &[u8]) -> Result<bool, String>,
+    reload: impl FnOnce(),
+) -> Result<bool, String> {
+    let mut changed = false;
+    let mut systemd_changed = false;
+    for (path, content) in files {
+        if push(&path, content.as_bytes())? {
             changed = true;
             if path.contains("/systemd/system.conf.d/") {
                 systemd_changed = true;
@@ -2705,7 +2736,7 @@ fn converge_container_runtime_env(
         }
     }
     if running && systemd_changed {
-        let _ = incus::exec(&host.project, name, 30, &["systemctl", "daemon-reload"]);
+        reload();
     }
     Ok(changed)
 }
@@ -3885,6 +3916,62 @@ mod tests {
                 assert!(!text.contains(TEST_NATS_SERVER_ENV), "{text}");
             }
         }
+    }
+
+    /// A container frozen through a converge that changed its runtime environment gets it on the refresh its wake runs:
+    /// every file that differs is written once, a running container's systemd manager reloads once for the changed
+    /// `DefaultEnvironment`, and a refresh with nothing new writes and reloads nothing.
+    #[test]
+    fn a_runtime_env_refresh_writes_what_changed_and_reloads_a_running_manager_once() {
+        let s = settings("orbit");
+        let proxy = "http://10.253.0.1:3128";
+        let files = || node_bound_files(&s, &Runtime::Legacy, proxy, false, Flavor::Development);
+        // What the container held before the converge: the same files without the live NATS tests' variable.
+        let mut held: BTreeMap<String, Vec<u8>> = files()
+            .into_iter()
+            .map(|(path, content)| {
+                let old = content.replace(
+                    " ORBIT_TEST_NATS_SERVER=/opt/orbit-runtime/current/bin/nats-server",
+                    "",
+                );
+                (path, old.into_bytes())
+            })
+            .collect();
+        let mut refresh = |running: bool| {
+            let mut written = Vec::new();
+            let mut reloads = 0;
+            let changed = push_runtime_env_with(
+                files(),
+                running,
+                |path, content| {
+                    let differs = held.get(path).map(Vec::as_slice) != Some(content);
+                    if differs {
+                        held.insert(path.to_owned(), content.to_vec());
+                        written.push(path.to_owned());
+                    }
+                    Ok(differs)
+                },
+                || reloads += 1,
+            )
+            .unwrap();
+            (changed, written, reloads)
+        };
+        assert_eq!(
+            refresh(true),
+            (
+                true,
+                vec![
+                    "/etc/systemd/system.conf.d/90-orbit-runtime.conf".to_owned(),
+                    "/etc/profile.d/90-orbit-runtime.sh".to_owned(),
+                ],
+                1
+            )
+        );
+        assert_eq!(refresh(true), (false, Vec::new(), 0));
+        assert!(
+            String::from_utf8_lossy(&held["/etc/profile.d/90-orbit-runtime.sh"])
+                .contains("ORBIT_TEST_NATS_SERVER=/opt/orbit-runtime/current/bin/nats-server")
+        );
     }
 
     const PRODUCTION_IDENTITY: &str =
