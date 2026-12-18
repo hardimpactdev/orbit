@@ -268,7 +268,7 @@ fn held(message: &'static str) -> Refusal {
     refuse("tasks.repair_held", message)
 }
 
-fn github_unavailable() -> Refusal {
+pub(crate) fn github_unavailable() -> Refusal {
     Refusal::new(
         503,
         "github.unavailable",
@@ -291,7 +291,7 @@ async fn merge_queue() -> HostResult<Arc<dyn TaskMergeQueue>> {
 }
 
 /// Reads the pull request through Factory's reader, which checks its repository and its App author.
-async fn read(project: i64, number: u64) -> HostResult<LivePullRequest> {
+pub(crate) async fn read(project: i64, number: u64) -> HostResult<LivePullRequest> {
     match merge_queue().await?.conflict_pull(project, number).await {
         Ok(live) => Ok(live),
         Err(error) if error.code == "extension.disabled" => Err(error),

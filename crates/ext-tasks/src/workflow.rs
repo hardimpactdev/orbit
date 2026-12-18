@@ -2428,6 +2428,8 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
             workflow.review = ReviewRounds::default();
             if workflow.work != group.id {
                 store::progress(workflow.work, workflow.work, TaskStatus::Completed).await?;
+                // A published correction's own fix-up is approved here, even when more fix-ups wait after it.
+                crate::correction::approved(task, None, workflow.work, &commit, None).await?;
             }
             if let Some(next) = next_subtask(task).await? {
                 let mut next = if feedback::is_fixup(next.id).await? {
@@ -2458,7 +2460,7 @@ async fn apply_review(task: i64, workflow: &mut Workflow, receipt: Review) -> Ho
                     workflow.correction.as_ref(),
                     workflow.work,
                     &commit,
-                    &approval,
+                    Some(&approval),
                 )
                 .await?;
                 workflow.review_approval_id = Some(approval);

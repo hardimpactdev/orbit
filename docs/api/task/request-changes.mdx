@@ -68,9 +68,9 @@ The new approval is held even if the Project switched to `pr_when_done` during t
 
 ## On a published pull request
 
-When the approval is the head of the task's open pull request, the request revokes it in the same step and appends a fixup subtask that carries the exact feedback, the round number and the prior candidate commit. From there the round is the one trusted GitHub feedback starts:
+When the approval is the head of the task's recorded pull request, the Gateway first reads the pull request from GitHub, as trusted GitHub feedback does. A pull request that is closed, merged or on another head is refused with `409 tasks.publication_started`. A queued pull request leaves GitHub's merge queue before anything is recorded: when GitHub cannot be read or refuses the dequeue, the reply is `503 github.unavailable`, nothing is recorded, and the same `request_id` can be sent again. Then the request revokes the approval in the same step and appends a fixup subtask that carries the exact feedback, the round number and the prior candidate commit. From there the round is the one trusted GitHub feedback starts:
 
-1. The Gateway takes the pull request out of GitHub's merge queue if it is queued, then sends the implementer turn, waking the sleeping task instance first.
+1. The Gateway sends the implementer turn, waking the sleeping task instance first.
 2. The Project check and an independent reviewer check the new commit, as for any fixup round.
 3. When the reviewer approves, the task returns to `waiting_for_review` with a new `review_approval_id`, and the new commit is published to the same pull request.
 
@@ -104,8 +104,9 @@ When the task instance sleeps, the round wakes it before its first turn. When th
 | `409` | `extension.busy` | Another start, cancel, complete, finish, publication, merge step or correction request holds the task. |
 | `409` | `tasks.subtask_lifecycle` | The record is a subtask; request changes on its top-level task. |
 | `409` | `tasks.not_correctable` | The task is interactive, or not `waiting_for_review` with an approved candidate. |
-| `409` | `tasks.publication_started` | Before publication: a published branch or a publication that is pending or has no known outcome. After publication: the approval is not the pull request's head, a publication or conflict round runs, a merge is recorded, or the task needs attention. Either way: trusted feedback waits for its fixup round. |
+| `409` | `tasks.publication_started` | Before publication: a published branch or a publication that is pending or has no known outcome. After publication: the approval is not the pull request's head, GitHub shows the pull request closed, merged or on another head, a publication or conflict round runs, a merge is recorded, or the task needs attention. Either way: trusted feedback waits for its fixup round. |
 | `409` | `tasks.instance_unavailable` | The task has no active restricted copy of its own. |
 | `409` | `tasks.approval_stale` | `review_approval_id` is not the task's current approval. |
 | `409` | `tasks.idempotency_conflict` | `request_id` was already used with a different `feedback` or `review_approval_id`. |
 | `422` | `validation_failed` | Invalid task ID, `feedback`, `review_approval_id` or `request_id`. |
+| `503` | `github.unavailable` | On a published pull request, GitHub could not be read or did not dequeue it; nothing was recorded. |

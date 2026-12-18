@@ -40,10 +40,11 @@ sequenceDiagram
   %%> - no other start, cancel, complete, finish, publication, merge step or correction request holds the task (`409 extension.busy`)
   %%> - under the task lock: the task uses `mode: automated` and is `waiting_for_review` with an approved candidate (`409 tasks.not_correctable`)
   %%> - its approval is held for review before publication: no pull request, no published branch, no `merged_at`, and no publication Operation that is pending or ended without a known outcome; or, once publication started, the approval is the recorded pull request's head with no publication Operation, no conflict round, no `merged_at` and no `needs_attention`; and either way no trusted feedback waits for its fixup round (`409 tasks.publication_started`)
+  %%> - on a published pull request, after the approval check: GitHub still shows it open on the approved head (`409 tasks.publication_started`), and a queued pull request is dequeued before anything is recorded; when GitHub cannot be read or refuses the dequeue, `503 github.unavailable` records nothing, so the same `request_id` can retry
   %%> - its Instance is its own active restricted copy in the task's Project, not a production Instance (`409 tasks.instance_unavailable`)
   %%> - `review_approval_id` is the task's current verified approval (`409 tasks.approval_stale`); an approval that a later approval, an earlier correction or a later round replaced never admits a request
   alt refused
-    G--xC: Error reply<br/>403 · 404 · 409 · 422
+    G--xC: Error reply<br/>403 · 404 · 409 · 422 · 503
   else replay of a recorded request_id with the same inputs
     G->>D: Read the stored correction<br/>original Operation and result
     G-->>C: 202 Accepted<br/>the original tasks.request_changes Operation
@@ -62,9 +63,8 @@ sequenceDiagram
     %%> - the Operation result names `task_id`, `request_id`, `round`, `review_approval_id` (the revoked approval), `prior_candidate_commit`, `feedback_sha256` and `replayed`; it holds no receipt
   end
   opt admitted on a published pull request: one fixup round, as trusted GitHub feedback
-    G->>I: Withdraw from the merge queue, wake, send the fixup turn<br/>tasks.feedback_dispatch path · same pull request
+    G->>I: Wake, send the fixup turn<br/>tasks.feedback_dispatch path · same pull request
     %%> What it does:
-    %%> - takes the pull request out of GitHub's merge queue when it is queued; a GitHub failure only logs, the local hold stays
     %%> - wakes a sleeping task instance before the implementer turn, then runs the fixup round's check and independent review exactly as for trusted GitHub feedback (see `task/publish-and-merge` and `task/park-and-wake`)
     I-->>G: Approved fixup commit<br/>new review_approval_id
     G->>D: Record the round's candidate, publish to the same pull request<br/>waiting_for_review

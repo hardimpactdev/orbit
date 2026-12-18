@@ -255,7 +255,7 @@ pub(crate) async fn approved(
     round: Option<&CorrectionRound>,
     work: i64,
     commit: &Commit,
-    approval: &str,
+    approval: Option<&str>,
 ) -> HostResult<()> {
     store::sql(
         "UPDATE task_corrections SET candidate_commit = ?4, approval_id = ?5, approved_at = ?6
@@ -336,6 +336,13 @@ fn refusal(code: &'static str, message: &'static str) -> Refusal {
     Refusal::conflict(code, message)
 }
 
+fn publication_started() -> Refusal {
+    refusal(
+        "tasks.publication_started",
+        "The task's approval is neither held before publication nor the head of its open pull request with nothing else running: a release, a merge, a feedback or conflict round or a publication exists or may exist.",
+    )
+}
+
 /// Whether the task's Instance is its own active restricted copy in its Project.
 pub(crate) async fn own_copy(host: &dyn Host, task: &Row) -> HostResult<bool> {
     let Some(binding) = store::task_instance(task.id).await? else {
@@ -409,10 +416,7 @@ async fn eligible(host: &dyn Host, task: &Row) -> HostResult<Eligible> {
         approval.held && !failed_release
     };
     if !held || feedback::pending(task.id).await? {
-        return Err(refusal(
-            "tasks.publication_started",
-            "The task's approval is neither held before publication nor the head of its open pull request with nothing else running: a release, a merge, a feedback or conflict round or a publication exists or may exist.",
-        ));
+        return Err(publication_started());
     }
     if !own_copy(host, task).await? {
         return Err(refusal(
@@ -505,6 +509,27 @@ pub(crate) async fn request(
             "review_approval_id is not the task's current approval. Read the task again.",
         ));
     }
+    // As trusted GitHub feedback: only a pull request still open on the approved head takes the round, and it leaves
+    // GitHub's merge queue before anything is recorded, so a refusal or a failed withdrawal can be retried as it was.
+    if let Some(number) = published {
+        let live = crate::conflict::read(task.project_id, number)
+            .await
+            .map_err(|error| {
+                if error.status >= 500 {
+                    error
+                } else {
+                    publication_started()
+                }
+            })?;
+        if !live.open || live.head != prior {
+            return Err(publication_started());
+        }
+        if live.queued {
+            crate::conflict::withdraw(task.project_id, number)
+                .await
+                .map_err(|_| crate::conflict::github_unavailable())?;
+        }
+    }
     let orchestration = workflow::held_approval(id)
         .await?
         .map(|approval| approval.orchestration)
@@ -521,7 +546,6 @@ pub(crate) async fn request(
         replayed: false,
     };
     let subtasks = !store::subtasks(id).await?.is_empty();
-    let project = task.project_id;
     let admit: orbit_extension::AdmitOperation = Box::new(move |operation: Uuid| {
         Box::pin(async move {
             let correction = CorrectionRound {
@@ -578,16 +602,9 @@ pub(crate) async fn request(
         lock,
         admit,
         Box::pin(async move {
-            // A round on the published pull request goes as trusted GitHub feedback does: out of the merge queue, then
-            // its turn, waking the task instance first when it sleeps.
-            let dispatched = if let Some(number) = published {
-                if let Err(error) = crate::conflict::withdraw(project, number).await {
-                    tracing::warn!(
-                        task = id,
-                        code = error.code,
-                        "Could not withdraw a corrected pull request"
-                    );
-                }
+            // A round on the published pull request sends its turn as trusted GitHub feedback does, waking the task
+            // instance first when it sleeps.
+            let dispatched = if published.is_some() {
                 workflow::dispatch_feedback(&*worker, id).await
             } else {
                 workflow::dispatch_with_host(&worker, id).await

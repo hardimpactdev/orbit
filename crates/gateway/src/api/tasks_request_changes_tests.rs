@@ -5,8 +5,8 @@
 //! - a project switch to `pr_when_done`, a rejected review with rework, and a restart while waiting for re-review;
 //! - replay after a lost response, later rounds and restart; reuse with other inputs; stale and old approvals;
 //! - a completed group corrected as one parent round without reopening its slices;
-//! - a published approval sent back as a fix-up round on its pull request, waking its sleeping copy as GitHub feedback
-//!   does, with replay, stale approvals and busy or ended tasks refused;
+//! - a published approval offered on a sleeping copy, with stale approvals, busy or ended tasks and a pull request GitHub
+//!   cannot confirm refused;
 //! - refusals with no side effects: unauthorized, invalid, subtask, interactive, published, released, copy gone;
 //! - a concurrent Complete, a refused and a lost correction dispatch, and a failed release.
 
@@ -181,9 +181,6 @@ fn app(conn: Arc<FakeConn>) -> Application {
             }
             action::INSTANCE_CHECK => Ok(json!({"exit_code": 0, "output": "checks green"})),
             action::INSTANCE_DESTROY => Ok(json!({"removed": true})),
-            action::INSTANCE_WAKE => {
-                Ok(json!({"wake": "resumed", "restore": "complete", "automatic_sleep": true}))
-            }
             _ => Ok(json!({})),
         });
         state.bus = Arc::new(Bus::new(state.nats.clone(), &state.subject_prefix).with_agent(agent));
@@ -751,7 +748,7 @@ async fn publish_c1(task: &Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_published_approval_takes_a_fixup_round_that_wakes_its_copy_as_github_feedback_does() {
+async fn a_published_approval_is_offered_while_asleep_and_refused_while_ineligible() {
     let conn = Arc::new(FakeConn::default());
     let app = app(Arc::clone(&conn));
     app.scope(async || {
@@ -804,48 +801,11 @@ async fn a_published_approval_takes_a_fixup_round_that_wakes_its_copy_as_github_
         assert_eq!(count("SELECT COUNT(*) FROM operations").await, ops, "refusals start nothing");
         assert_eq!(show(&s, &task).await["hub"]["review_approval_id"], a1);
 
-        // The request revokes the approval into a fix-up subtask, then wakes the copy and sends the round's turn.
-        let r1 = Uuid::new_v4();
-        let (status, body) = request(&s, &task, &a1, F1, r1).await;
-        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-        let operation = body["data"]["id"].clone();
-        let op = lifecycle_done(&app, &body["data"], "tasks.request_changes").await;
-        assert_eq!(op.status, orbit_extension::OperationStatus::Succeeded);
-        for _ in 0..1000 {
-            if conn.carrying(F1) == 1 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert_eq!(conn.carrying(F1), 1);
-        assert_eq!(s.bus.agent().unwrap().runs().iter().filter(|run| run.kind == action::INSTANCE_WAKE).count(), 1);
-        let running = show(&s, &task).await;
-        assert_eq!(running["status"], "running", "{running}");
-        assert_eq!(running["hub"]["review_approval_id"], Value::Null, "{running}");
-        assert_eq!(running["subtasks"][0]["title"], "Address requested changes", "{running}");
-        assert_eq!(running["corrections"][0]["outcome"], "in_progress", "{running}");
-        assert_eq!(running["corrections"][0]["prior_candidate_commit"], C1);
-        let prompt = conn.last()["prompt"].as_str().unwrap().to_owned();
-        assert!(prompt.contains(F1) && prompt.contains(C1), "{prompt}");
-
-        // The same request replays its Operation and sends nothing; another body under its ID conflicts, and a new
-        // request waits until the round is approved.
-        let turns = conn.deliveries().len();
-        let (status, body) = request(&s, &task, &a1, F1, r1).await;
-        assert_eq!((status, &body["data"]["id"]), (StatusCode::ACCEPTED, &operation), "{body}");
-        let (status, body) = request(&s, &task, &a1, F2, r1).await;
-        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.idempotency_conflict"), "{body}");
-        let (status, body) = request(&s, &task, &a1, F2, Uuid::new_v4()).await;
-        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.not_correctable"), "{body}");
-        assert_eq!(conn.deliveries().len(), turns);
-
-        // The approved round records its candidate and publishes it to the same pull request.
-        deliver_and_approve(&app, &conn, instance, C2).await;
-        let approved = show(&s, &task).await;
-        assert_eq!(approved["status"], "waiting_for_review", "{approved}");
-        assert_eq!(approved["corrections"][0]["outcome"], "approved", "{approved}");
-        assert_eq!(approved["corrections"][0]["candidate_commit"], C2);
-        assert_eq!(approved["subtasks"][0]["status"], "completed");
+        // Without a live GitHub answer that the pull request is still open on the approved head, nothing is recorded.
+        // The admitted round runs in `api::extensions::tests::factory_merge`.
+        let (status, body) = request(&s, &task, &a1, F1, Uuid::new_v4()).await;
+        assert_eq!((status, code(&body)), (StatusCode::CONFLICT, "tasks.publication_started"), "{body}");
+        assert_eq!(show(&s, &task).await["corrections"], json!([]));
     })
     .await;
 }
