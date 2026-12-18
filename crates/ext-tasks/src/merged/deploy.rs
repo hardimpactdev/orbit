@@ -251,8 +251,8 @@ type Cursor = (String, i64);
 /// release recorded is left out of the answer, but not out of the paging.
 ///
 /// - [`Candidates::Undeployed`]: those with no `deployed_at`.
-/// - [`Candidates::Rollback`]: those not verified by a release that settled after it, and not verified at the commit
-///   it restored.
+/// - [`Candidates::Rollback`]: those not verified at the commit it restored. Release IDs, not clocks, decide which
+///   release came later.
 async fn batch(
     project: i64,
     event: &DeploymentSettled,
@@ -276,8 +276,7 @@ async fn batch(
              WHERE project_id = ?1 AND parent_id IS NULL AND merged_at IS NOT NULL AND merge_commit_sha IS NOT NULL
                AND deploy_release_id IS NOT ?2
                AND (?3 IS NULL OR merged_at < ?3 OR (merged_at = ?3 AND id < ?4))
-               AND (deployed_at IS NULL OR deployed_at <= ?6)
-               AND (?7 IS NULL OR deploy_commit IS NOT ?7)
+               AND (?6 IS NULL OR deploy_commit IS NOT ?6)
              ORDER BY merged_at DESC, id DESC LIMIT ?5",
         )?,
     };
@@ -288,9 +287,7 @@ async fn batch(
         .bind(before)
         .bind(page);
     if candidates == Candidates::Rollback {
-        query = query
-            .bind(store::ts(event.settled_at))
-            .bind(event.target_commit.as_deref());
+        query = query.bind(event.target_commit.as_deref());
     }
     let rows = query.select().await.map_err(crate::database_error)?;
     let read = |row: &laravel::db::Row| -> laravel::Result<(Merged, Option<String>, Cursor)> {
@@ -327,7 +324,8 @@ enum Record {
 }
 
 /// Records the release's outcome on task `task`, about release commit `commit`, unless the task changed since it was
-/// read: a verified `deployed_at` stays, and a rollback never clears one a later release recorded.
+/// read: a verified `deployed_at` stays, and a rollback never undoes an outcome a later release of the same kind
+/// recorded ([`superseded`], by release ID, so clock skew between releases does not matter).
 async fn record(
     task: i64,
     record: Record,
@@ -336,6 +334,18 @@ async fn record(
 ) -> HostResult<()> {
     let settled = store::ts(event.settled_at);
     tasks::transaction(async {
+        if record == Record::RolledBack {
+            let recorded: Option<String> =
+                store::sql("SELECT deploy_release_id FROM tasks WHERE id = ?1")?
+                    .bind(task)
+                    .scalar::<Option<String>>()
+                    .await
+                    .map_err(crate::database_error)?
+                    .flatten();
+            if superseded(recorded.as_deref(), &event.release_id) {
+                return Ok(());
+            }
+        }
         let query = match record {
             Record::Verified => store::sql(
                 "UPDATE tasks SET deployed_at = ?2, deploy_commit = ?3, deploy_release_id = ?4,
@@ -352,7 +362,7 @@ async fn record(
                 "UPDATE tasks SET deployed_at = NULL, deploy_commit = ?3, deploy_release_id = ?4,
                      deploy_outcome = 'rolled_back', updated_at = ?5
                  WHERE id = ?1 AND merge_commit_sha IS NOT NULL AND deploy_release_id IS NOT ?4
-                   AND (deployed_at IS NULL OR deployed_at <= ?2)",
+                   AND ?2 IS NOT NULL",
             )?,
         };
         let changed = query

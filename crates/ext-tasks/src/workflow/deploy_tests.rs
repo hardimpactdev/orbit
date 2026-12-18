@@ -683,3 +683,76 @@ async fn a_release_reads_merges_of_any_age_page_by_page(_app: Application) {
         );
     }
 }
+
+/// Release IDs, not clocks, order releases. Verified release 2 stamped after rollback 3 is still undone by it, and
+/// rollback 3 replayed with a stamp after verified release 4 does not undo release 4.
+#[laravel::test(app = app)]
+async fn clock_skew_never_reorders_a_rollback_and_a_verified_release(_app: Application) {
+    let fake = fake("awake").await;
+    let host = fake.host();
+    let task = merged_task(Some(MERGE)).await;
+    let (restored, bad) = (BASELINE, RELEASE);
+    knows(
+        &fake,
+        &[
+            (MERGE, bad, true),
+            (MERGE, restored, false),
+            (bad, restored, false),
+            (MERGE, LATER, true),
+        ],
+    );
+    let at = |seconds| Utc::now() + TimeDelta::seconds(seconds);
+
+    settle(
+        &host,
+        &DeploymentSettled {
+            settled_at: at(60),
+            ..deploy("deployment:2", DeploymentOutcome::Verified, Some(bad), None)
+        },
+    )
+    .await;
+    assert_eq!(
+        deploy_state(task).await.outcome.as_deref(),
+        Some("verified")
+    );
+    let rollback = DeploymentSettled {
+        settled_at: at(0),
+        ..deploy(
+            "deployment:3",
+            DeploymentOutcome::RolledBack,
+            Some(restored),
+            Some(bad),
+        )
+    };
+    settle(&host, &rollback).await;
+    let state = deploy_state(task).await;
+    assert_eq!(state.outcome.as_deref(), Some("rolled_back"));
+    assert_eq!(state.deployed_at, None);
+    assert_eq!(state.release_id.as_deref(), Some("deployment:3"));
+
+    settle(
+        &host,
+        &DeploymentSettled {
+            settled_at: at(-60),
+            ..deploy(
+                "deployment:4",
+                DeploymentOutcome::Verified,
+                Some(LATER),
+                None,
+            )
+        },
+    )
+    .await;
+    settle(
+        &host,
+        &DeploymentSettled {
+            settled_at: at(120),
+            ..rollback
+        },
+    )
+    .await;
+    let state = deploy_state(task).await;
+    assert_eq!(state.outcome.as_deref(), Some("verified"));
+    assert_eq!(state.release_id.as_deref(), Some("deployment:4"));
+    assert!(state.deployed_at.is_some());
+}
